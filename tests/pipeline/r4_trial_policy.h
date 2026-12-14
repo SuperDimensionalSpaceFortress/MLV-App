@@ -87,7 +87,19 @@ double timedVisit( Now now, Plant plant, Call call, Read read )
 
 // Whether a visit returned a picture, the probe LiveR4Ops::visit uses: plant() runs inside the timer before the reader's
 // call, classify() after the timer stops. Adversary pass-7 A1 on ff5d5d47: what classify() reads runs untimed before the
-// next visit, and a worker holding the cache lock can drain there, so wordsRead is work the bound never sees.
+// next visit, and a worker holding the cache lock can drain there, so wordsRead is work the bound never sees. A full scan
+// of a zeroed 1920x1080 RGB output (about 1 ms) let a damaged visit the base timed at 755.10 ms read 754.10 ms against
+// 754.90 ms. So the probe works on kWords canary words spread evenly over the output, whatever its size: plant() writes
+// canary(i) at each position, and every path of the reader for a frame inside the clip overwrites the whole output
+// (getMlvRawFrameDebayeredChecked in src/mlv/video_mlv.c: the known-bad shortcut and each failed decode or allocation
+// memset it to 0, each picture is a memcpy of a full frame). After the call:
+//   every canary word reads 0                          -> zeroed (a no-picture path);
+//   some word reads neither 0 nor its canary           -> a picture;
+//   anything else (the canaries survived: no write)    -> neither.
+// The residual is a picture whose kWords sampled words are all 0 or equal to their canary: it reads as no picture,
+// which refuses a row that expected a good frame (GoodFrameNoPicture) and never passes one; an all-zero picture is the
+// same class (pass-7 advisory A4). The bookkeeping after the timer is then O(kWords), the same order as the base's own
+// clock read and loop step.
 struct PictureProbe
 {
     static constexpr size_t kWords = 64;
@@ -95,21 +107,32 @@ struct PictureProbe
     size_t wordsRead = 0;      // words classify() read (after the timer, before the next visit)
     bool picture = false;      // the call wrote a picture
     bool zeroed = false;       // the call zeroed the output (every no-picture path of the reader)
-    void plant( uint16_t *, size_t ) { wordsPlanted = 0; }
+    static size_t words( size_t n ) { return n < kWords ? n : kWords; }
+    // Canary i's word: evenly spread over [0, n), first and last word included; distinct and increasing for n > kWords.
+    static size_t position( size_t i, size_t n )
+    {
+        return n <= kWords ? i : (size_t)( (unsigned long long)i * (unsigned long long)( n - 1 ) / ( kWords - 1 ) );
+    }
+    static uint16_t canary( size_t i ) { return (uint16_t)( 0xA500u + i ); }   // never 0, one value per position
+    void plant( uint16_t *buf, size_t n )
+    {
+        wordsPlanted = words( n );
+        for( size_t i = 0; i < wordsPlanted; ++i ) buf[position( i, n )] = canary( i );
+    }
     void classify( const uint16_t *buf, size_t n )
     {
-        wordsRead = 0;
+        wordsRead = words( n );
         picture = false;
-        for( size_t i = 0; i < n; ++i )
+        size_t zeros = 0;
+        for( size_t i = 0; i < wordsRead; ++i )
         {
-            ++wordsRead;
-            if( buf[i] != 0 )
-            {
+            const uint16_t v = buf[position( i, n )];
+            if( v == 0 )
+                ++zeros;
+            else if( v != canary( i ) )
                 picture = true;
-                break;
-            }
         }
-        zeroed = !picture;
+        zeroed = wordsRead > 0 && zeros == wordsRead;
     }
 };
 

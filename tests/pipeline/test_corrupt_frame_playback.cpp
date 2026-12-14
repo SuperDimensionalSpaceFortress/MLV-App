@@ -109,7 +109,9 @@ struct LiveR4Ops
     //   (1, frame)                          -> the foreground rendered this frame itself;
     //   anything else                       -> a failed decode, allocation or recentre on the foreground.
     // A worker served the visit when the sentinel survived with a picture, or after a recentre with a picture (the
-    // wait loop's copy). A visit took the known-bad shortcut when the sentinel survived with no picture (the shortcut
+    // wait loop's copy). The picture bit is r4policy::PictureProbe's (pass-7 A1 on ff5d5d47: kWords canary words planted
+    // inside the timer and read back after it, never a scan of the frame between visits). A visit took the known-bad
+    // shortcut when the sentinel survived with a zeroed output (the shortcut
     // zeroes the output; the reader never copies a bad frame out of the cache, and a slow path always ends in the
     // foreground's own decode attempt). The clock starts before the sentinel is planted (r4policy::timedVisit, pass-5
     // A1), and the plant and read-back take no lock, so the timed interval is the reader's call and every wait in it is
