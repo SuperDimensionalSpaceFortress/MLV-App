@@ -10654,6 +10654,62 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
             with self.subTest(fn=fn):
                 self.assertEqual(re.findall(r"\[IO\.Path\]::GetFullPath\b", body), [], f"{fn} normalises outside its bounded read: {body}")
 
+    def test_committed_spec_r9_p1_a1_the_real_um_run_by_its_8dot3_spelling_needs_no_content_read(self) -> None:
+        # adversary-b0cb1327.json A1: with both sides lexical, the 8.3 spelling of the real um-run.ps1 no longer equals its long path, so the runner fell through to Get-FileHash
+        # (a data read before -DeadlineUtc; a file held without read sharing gave an untyped startup failure). The base expanded the alias and short-circuited. The real file
+        # is held open with no sharing while the runner starts: it must still be classified the real one (LEASE_CAP_RELAXED) without reading its bytes.
+        real = RUNNER.parent.parent / "um-run.ps1"
+        short = self._r9_short_spelling(real)
+        if not short:
+            self.skipTest(f"no 8.3 spelling for {real}")
+        _repo, specs = self.committed_spec_repo("r9-p1-a1")
+        plan = self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)])
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        hold = k32.CreateFileW(str(real), 0x80000000, 0, None, 3, 0, None)   # GENERIC_READ, no sharing, OPEN_EXISTING
+        if hold in (None, ctypes.c_void_p(-1).value):
+            self.skipTest(f"could not hold {real} exclusively (error {ctypes.get_last_error()})")
+        try:
+            args, e = self.plan_cmd(plan, "-LeaseBudgetWindowSec", "3600")
+            args[args.index("-UmRunScript") + 1] = short
+            r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        finally:
+            k32.CloseHandle(hold)
+        self.assertIn("BATCH_USAGE LEASE_CAP_RELAXED -LeaseBudgetWindowSec 3600", r.stderr, f"{short}: {r.stdout} {r.stderr}")
+        self.assertEqual(self.kinds(), [], "nothing is submitted")
+
+    def test_committed_spec_r9_p1_a2_a_drive_path_is_not_looked_up_by_the_session_resolver(self) -> None:
+        # adversary-b0cb1327.json A2: the path check asked the session resolver (GetUnresolvedProviderPathFromPSPath) about every script path; for a drive letter that is no PSDrive
+        # yet it looks the drive up (and auto-mounts a mapped one, a volume request a stalled share holds) before -DeadlineUtc applies. -ExportBudgetScript has no startup
+        # Test-Path, so that lookup was its first. A drive-absolute or UNC spelling is a native path as written and is not looked up. An unmapped letter shows the lookup: the
+        # resolver throws DriveNotFound and the check refused SCRIPT_PATH_NOT_NATIVE; now the run gets to the later -ClaimRenewSec usage refusal.
+        if os.name != "nt":
+            self.skipTest("drive letters are Windows only")
+        import winreg
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        free = []
+        for i, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            if letter in "AB" or mask & (1 << i):
+                continue
+            try:
+                winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CURRENT_USER, f"Network\\{letter}"))
+                continue   # a persistent mapping, maybe disconnected: never this test's drive
+            except OSError:
+                free.append(letter)
+        if not free:
+            self.skipTest("no unused drive letter")
+        _repo, specs = self.committed_spec_repo("r9-p1-a2")
+        plan = self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)])
+        stop_later = ("-ClaimTtlSec", "100", "-ClaimRenewSec", "99")
+        for name, value in (("drive-absolute", f"{free[-1]}:\\r9-nowhere\\export-stage-job.ps1"), ("drive-forward-slash", f"{free[-1]}:/r9-nowhere/export-stage-job.ps1")):
+            with self.subTest(row=name):
+                self._fresh_run_dir()
+                r = self.run_plan(plan, "-ExportBudgetScript", value, *stop_later)
+                self.assertNotIn("SCRIPT_PATH_NOT_NATIVE", r.stderr, f"{name}: {r.stderr}")
+                self.assertIn("BATCH_USAGE -ClaimRenewSec 99 is over half", r.stderr, f"{name}: {r.stdout} {r.stderr}")
+
     def test_committed_spec_r9_a1_lexical_full_path_differential_against_get_full_path(self) -> None:
         # Oracle: [IO.Path]::GetFullPath of the same spelling with every '~' swapped for a private-use character and swapped back (GetFullPathNameW treats both as ordinary
         # characters, and with no '~' in the result .NET does not expand), run with a tilde-free current directory. Generated spellings: roots (drive, UNC, root-relative,
