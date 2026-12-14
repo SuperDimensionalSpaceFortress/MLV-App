@@ -4070,8 +4070,10 @@ static inline void border_interpolate(struct raw_info raw_info, uint32_t * raw_b
         
         for (int x = w-3; x < w; x ++)
         {
-            interp[x + y * w] = raw_get_pixel32(x-2, y-2);
-            native[x + y * w] = raw_get_pixel32(x-2, y);
+            /* As on the left, change exposure by moving two rows only.
+             * Moving two columns as well duplicates detail at the right edge. */
+            interp[x + y * w] = raw_get_pixel32(x, y-2);
+            native[x + y * w] = raw_get_pixel32(x, y);
         }
     }
 }

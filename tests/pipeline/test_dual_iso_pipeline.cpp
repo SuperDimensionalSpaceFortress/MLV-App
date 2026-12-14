@@ -983,6 +983,66 @@ TEST(DualIsoPipeline, MatchedBlackOffsetPreservesFinePrecisionInGpuState)
     }
 }
 
+TEST(DualIsoPipeline, BorderPlanesKeepTheOriginalSensorColumn)
+{
+    // A fourfold high exposure and exactly two stops of correction leave the
+    // same 20-bit ramp on both sets of rows. A spike makes x-2 copies obvious.
+    for (const int width : {768, 769})
+    for (const int method : {1, 0})
+    for (int pattern = 1; pattern <= 4; ++pattern)
+    {
+        const int height = width == 768 ? 96 : 97;
+        struct raw_info raw = {};
+        raw.width = raw.pitch = raw.active_area.x2 = width;
+        raw.height = raw.active_area.y2 = height;
+        if (width & 1)
+        {
+            // A crop changes the active rectangle, not the sensor row stride.
+            raw.active_area.x1 = 8;
+            raw.active_area.x2 = width - 5;
+        }
+        raw.black_level = 2048;
+        raw.white_level = 15000;
+        raw.bits_per_pixel = 14;
+        raw.cfa_pattern = 0x02010100;
+        auto high = [pattern](int y) { return ((y + pattern - 1) & 3) < 2; };
+        auto signal = [width](int x, int y) {
+            return 125 + x + 3 * y + (x == width - 2 ? 900 : 0);
+        };
+        std::vector<uint16_t> pixels(width * height);
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            pixels[y * width + x] = 2048 + (high(y) ? 4 : 1) * signal(x, y);
+
+        dualiso_full20bit_scratch_t scratch = {};
+        int phase = pattern, match = 0, delta = 0;
+        double ev = -2.0;
+        const int ok = diso_get_full20bit(raw, pixels.data(), 1, 100, 400, &phase,
+            &match, &ev, &delta, method, 0, 1, 0, 1, 1, &scratch);
+        std::vector<uint32_t> dark, bright;
+        if (ok && scratch.dark && scratch.bright)
+        {
+            dark.assign(scratch.dark, scratch.dark + pixels.size());
+            bright.assign(scratch.bright, scratch.bright + pixels.size());
+        }
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_EQ(1, ok);
+        ASSERT_EQ(pixels.size(), dark.size());
+        ASSERT_EQ(pixels.size(), bright.size());
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const bool side = x < 2 || x >= width - 3;
+            if (!side && y >= 3 && y < height - 4) continue;
+            // Column passes run last and use y-2 even at the row-2 corners.
+            const int other = y < 2 || (y == 2 && !side) ? y + 2 : y - 2;
+            const int i = y * width + x;
+            ASSERT_EQ(uint32_t(2048 + signal(x, y)) * 64u, high(y) ? bright[i] : dark[i]);
+            ASSERT_EQ(uint32_t(2048 + signal(x, other)) * 64u, high(y) ? dark[i] : bright[i]);
+        }
+    }
+}
+
 TEST(DualIsoPipeline, GbrgFallbackReconstructsTheSkippedBorderAtOutputPrecision)
 {
     constexpr int width = 768;

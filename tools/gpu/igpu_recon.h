@@ -116,7 +116,7 @@ int                 igpu_recon_abi_version(igpu_recon_backend* b);
 const char*         igpu_recon_describe(igpu_recon_backend* b); /* e.g. "CUDA / RTX 4090" */
 
 /* The smallest clip a backend accepts (DUALISO-GPU-AMAZE-RECON-CUDA-1 r5, DC-09). The border
- * stage every interpolation shares reads source row 4, row height - 6 and column width - 5, so
+ * stage every interpolation shares reads row 4 and row height - 6 and covers five side columns, so
  * width >= 5 and height >= 6: the CPU recon's own floor (dualiso.c
  * dualiso_checked_full20_frame_geometry). AMaZE (interp_method 0, igpu_recon_set_amaze_frame) also
  * needs the CPU AMaZE floor, 33 x 33 (diso_get_full20bit: its 16-pixel reflection border reads

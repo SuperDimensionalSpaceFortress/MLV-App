@@ -244,8 +244,8 @@ __global__ void k_border_cols(const uint32_t* __restrict raw32,
         native[x + y*W] = raw32[x + y*W];
     }
     for (int x=W-3; x<W; x++) {
-        interp[x + y*W] = raw32[(x-2) + (y-2)*W];
-        native[x + y*W] = raw32[(x-2) + y*W];
+        interp[x + y*W] = raw32[x + (y-2)*W];
+        native[x + y*W] = raw32[x + y*W];
     }
 }
 
@@ -1980,7 +1980,7 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
 {
     if (!b || !clip) return -1;
     /* r5 (sol r4 B2, DC-09): refuse a clip the STAGE 4 border kernels cannot index (igpu_recon.h:
-     * k_border_toprows reads row 4, k_border_botrows row H-6, k_border_cols column W-5), before
+     * k_border_toprows reads row 4, k_border_botrows row H-6, k_border_cols covers five columns), before
      * any state changes. 33 x 1 used to pass here and k_border_toprows read raw32[66] of 33 cells. */
     if (clip->width < IGPU_RECON_MIN_WIDTH || clip->height < IGPU_RECON_MIN_HEIGHT) return -1;
     if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
