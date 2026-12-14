@@ -4916,6 +4916,8 @@ def test_codex_pin_present_and_matching_runs_the_pinned_exe_on_its_promoted_sand
     ("version-array", "PIN_INVALID"),
     ("sandbox-array", "PIN_INVALID"),
     ("version-number", "PIN_INVALID"),
+    # adversary A8: a one-element ROOT array was unwrapped by ConvertFrom-Json into the pin object and read as a valid pin
+    ("root-array", "PIN_INVALID"),
 ])
 def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason(fixture_tree, case, state):
     kw = {"no-pin": dict(pin=False), "exe-missing": dict(create_exe=False),
@@ -4928,6 +4930,7 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
           "version-array": dict(pin={"version": [PIN_VERSION], "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}),
           "sandbox-array": dict(pin={"version": PIN_VERSION, "windowsSandbox": ["elevated"], "probedModels": ["gpt-6-sol"]}),
           "version-number": dict(pin={"version": 9, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}),
+          "root-array": dict(pin=json.dumps([{"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}])),
           "version-kelvin": dict(pin={"version": "0.168.0-K", "windowsSandbox": "elevated"}),
           # the exe directory is found case-insensitively and reports PIN_VERSION's own spelling
           "version-case": dict(pin={"version": PIN_VERSION.upper(), "windowsSandbox": "elevated"})}[case]
@@ -5932,7 +5935,7 @@ def test_codex_pin_promoter_refuses_when_its_evidence_cannot_be_written(tmp_path
     assert not list(tmp_path.glob("codex-pin.json.tmp*")), "the staged pin is removed"
 
 
-_PIN_MOVE = "Move-Item -LiteralPath $tmp -Destination $PinFile -Force"
+_PIN_MOVE = "[System.IO.File]::Move($tmp, $PinFile, $true)"
 # Opens promotion.json for read with read sharing only, as a reader of the evidence would, so every later
 # write of that file fails until the promoter exits.
 _HOLD_EVIDENCE = ("$script:heldEvidence = [System.IO.File]::Open((Join-Path $evidence.evidenceDir 'promotion.json'), "
@@ -6184,7 +6187,7 @@ def test_codex_lane_resolver_timeout_stops_the_resolvers_whole_tree(fixture_tree
 
 
 _R10_A4_OLD_START = "        $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)\n"
-_R10_A4_NEW_START = "        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $resolverDeadlineTs)\n"
+_R10_A4_NEW_START = "        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $Clock, $DeadlineMs)\n"
 
 
 def test_r10_a4_a_descendant_the_resolver_starts_at_once_is_inside_the_job_however_late_the_launcher_runs(fixture_tree):
@@ -7468,9 +7471,116 @@ def test_r11_f3_a_resolver_whose_job_assignment_ends_past_its_deadline_is_never_
     assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "timed out" in q["failure"], (q.get("failure"), r.stdout[-1500:])
     # The typed reason names WHERE the deadline was caught: before the resume. (The r10 launcher resumed the child and only then found the
     # wait budget spent, so its failure read 'resolver timed out after ...' and the resolver had already been released to run.)
-    assert "before the resolver was resumed" in q["failure"], q["failure"]
+    assert "before the suspended child was resumed" in q["failure"], q["failure"]
     time.sleep(2)
     assert not marker.exists(), "the resolver ran although its deadline had passed before it was resumed"
+
+
+def test_r11_a3_a_resolver_is_not_even_created_when_the_deadline_passes_during_pipe_setup(fixture_tree):
+    # Adversary A3 (pass on 93688add), its input: the launcher is descheduled during the pipe setup, after the start was entered with time
+    # left. The deadline is read again immediately before CreateProcess; nothing is created once it has passed.
+    check = 'if (clock.Elapsed.TotalMilliseconds >= deadlineMs) throw new TimeoutException("the deadline passed before the child was created");'
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    def mutation(text):
+        assert text.count(check) == 1 and text.count(needle) == 1, "the pre-create check moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 1000").replace(check, "System.Threading.Thread.Sleep(1600);\n      " + check)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    marker = fixture_tree["root"] / "resolver-ran.txt"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("open(%r, 'w').write('ran')\n" % str(marker), encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "before the child was created" in (q["failure"] or ""), (q.get("failure"), r.stdout[-1500:])
+    time.sleep(1.5)
+    assert not marker.exists()
+
+
+def test_r11_a2_the_resolver_deadline_is_read_on_the_lane_clock_with_no_second_sample(fixture_tree):
+    # Adversary A2, its input (a launcher descheduled between the two samples that the old timestamp conversion took): the start receives the
+    # lane's own Stopwatch and DeadlineMs, so there is no conversion left to go stale. Pinned structurally on the launcher text.
+    text = CANDIDATE.read_text(encoding="utf-8")
+    assert "[MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $Clock, $DeadlineMs)" in text
+    assert "resolverDeadlineTs" not in text and "deadlineTimestamp" not in text
+
+
+def test_r11_a5_a_stream_over_the_cap_observed_after_the_lane_deadline_is_the_lane_timeout(fixture_tree):
+    # Adversary A5, its input: with the lane deadline binding, the child's output crossed the cap while the launcher was descheduled past the
+    # deadline. The cap refusal used to win the race against the expiry check. The cap is mutated to 1 character and the launcher is delayed
+    # past a 2 s lane deadline after the probe started: the answer is the lane's timeout (124), never 'exceeded the ... character cap'.
+    cap = "$CODEX_MCP_LIST_STREAM_CAP_CHARS = 1048576"
+    started = "        $listProc.StandardInput.Close()\n"
+    def mutation(text):
+        assert text.count(cap) == 1 and text.count(started) == 1, "the MCP probe moved; update this fixture mutation"
+        return text.replace(cap, "$CODEX_MCP_LIST_STREAM_CAP_CHARS = 1").replace(started, started + "        Start-Sleep -Milliseconds 2600\n")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    cmd[cmd.index("-TimeoutSec") + 1] = "2"
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert r.returncode == 124 and "character cap" not in (q["failure"] or "") and "codex-mcp-list-unreadable" not in (q["failure"] or ""), (r.returncode, q.get("failure"))
+
+
+def test_r11_a4_the_initial_pin_version_probe_is_bounded_by_the_lane_budget_not_by_its_own_fifteen_seconds(fixture_tree):
+    # Adversary A4, its input: -TimeoutSec 1 and a pinned shim whose --version answers late. The check runs before the lane's stopwatch exists, so
+    # the probe got its own 15 s and a late answer pinned the CLI. It is now bounded by min(15 s, -TimeoutSec): the late answer is no answer.
+    anchor = "        if ($vProc.ExitCode -ne 0) { return $null }\n"
+    def mutation(text):
+        assert text.count(anchor) == 1, "the version probe moved; update this fixture mutation"
+        return text.replace(anchor, anchor + "        Start-Sleep -Milliseconds 1600\n")
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, extra_mutation=mutation)
+    cmd[cmd.index("-TimeoutSec") + 1] = "1"
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=120)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["codexExe"]["pinState"] != "PINNED", q["codexExe"]
+
+
+def test_r11_a1_a_pin_file_that_is_an_ancestor_of_the_evidence_dir_is_refused_before_anything_is_created(tmp_path):
+    # Adversary A1, its input: -PinFile C:\fixture\pins (absent) with -EvidenceDir C:\fixture\pins\evidence. The pin passed every check, the
+    # evidence dir then created the directory the pin names, and the staged pin was moved INTO it under its temporary name: exit 0.
+    pins = tmp_path / "pins"
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pins, evidence_arg=str(pins / "evidence"), read_evidence=False)
+    assert code == 2 and "ancestor" in log, log
+    assert not pins.exists(), "nothing may be created by a refused promotion"
+
+
+def test_r11_a1_the_pin_publication_never_moves_a_file_into_a_directory_named_by_the_pin(tmp_path):
+    # The backstop for a spelling the text compare cannot see: the publication is File.Move with overwrite, which throws for a directory
+    # destination (Move-Item moved INTO it). Here the destination is made a directory between the staging and the move.
+    pins = tmp_path / "pins-dir"
+    promoter = _promoter_copy_with(tmp_path, "New-Item -ItemType Directory -Force -Path $PinFile | Out-Null; " + _PIN_MOVE)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pins, promoter=promoter)
+    assert code == 16 and "pin write failed" in log, log
+    assert not list(pins.iterdir()), "the staged pin must not have been moved into the directory"
+
+
+_R11_CLEANUP_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+$stmt = '$cleanup = [System.Diagnostics.Stopwatch]::StartNew()'
+$text = $fn.Extent.Text.Replace($stmt, $stmt + '; Start-Sleep -Milliseconds 1300')
+if ($text -ceq $fn.Extent.Text) { throw 'the cleanup stopwatch statement moved' }
+. ([scriptblock]::Create($text))
+$CLEANUP_BUDGET_SEC = 1
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+$threw = $null; $run = $null
+try { $run = Invoke-Bounded -Step 'late-cleanup' -Exe $Py -ArgList @('-c', 'import time; time.sleep(30)') -Cwd (Split-Path -Parent $Out) -TimeoutSec 1 } catch { $threw = $_.Exception.Message }
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ threw = $threw; ran = ($null -ne $run) } | ConvertTo-Json -Compress))
+'''
+
+
+def test_r11_a7_an_exit_observed_after_the_cleanup_budget_is_expiry_not_success(tmp_path):
+    # Adversary A7, its input: the promoter is suspended between the cleanup stopwatch's start and the exit wait, so the exit is observed after
+    # the 1 s budget (scaled down from 10 s). The wait is the remainder, and an exit observed at or after the budget is exit-wait-expired.
+    harness = tmp_path / "cleanup.ps1"; harness.write_text(_R11_CLEANUP_HARNESS, encoding="ascii")
+    out = tmp_path / "cleanup.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER_SOURCE), "-Py", sys.executable,
+                           "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    row = json.loads(out.read_text(encoding="utf-8"))
+    assert row["threw"] is not None and "Stop-Promotion 20" in row["threw"] and "exit-wait-expired" in row["threw"], row
 
 
 def test_r11_f3_a_resolver_result_accepted_only_after_the_deadline_is_refused(fixture_tree):
@@ -7490,11 +7600,11 @@ def test_r11_f3_a_resolver_result_accepted_only_after_the_deadline_is_refused(fi
 def test_r11_f3_a_version_banner_decoded_after_the_probe_deadline_is_no_answer(fixture_tree):
     # r10 verdict INV-2, its input: a valid 'codex-cli <v>' banner, decoded after the version probe's deadline. The probe's budget is 3 s here
     # and the injected delay (after the last deadline check, before the banner is read) is 3.5 s, so the pin must NOT read as PINNED.
-    old = "        [int]$TimeoutMs = 15000\n"
+    old = "[math]::Min(15000.0, $TimeoutSec * 1000.0)"
     anchor = "        if ($vProc.ExitCode -ne 0) { return $null }\n"
     def mutation(text):
         assert text.count(old) == 1 and text.count(anchor) == 1, "the version probe moved; update this fixture mutation"
-        return text.replace(old, "        [int]$TimeoutMs = 3000\n").replace(anchor, anchor + "        Start-Sleep -Milliseconds 3500\n")
+        return text.replace(old, "[math]::Min(3000.0, $TimeoutSec * 1000.0)").replace(anchor, anchor + "        Start-Sleep -Milliseconds 3500\n")
     cmd, env, receipt, pinned = _pin_case(fixture_tree, extra_mutation=mutation)
     env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
     r = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=120)
@@ -7550,11 +7660,13 @@ foreach ($m in [regex]::Matches($text, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?
 $job = [MlvLaneJob]::CreateKillOnClose()
 $marker = Join-Path $Dir 'child-ran.txt'
 $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
-$deadline = if ($Mode -eq 'past') { [System.Diagnostics.Stopwatch]::GetTimestamp() - 1 } else { [long]::MaxValue }
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+# r11 (adversary A2): the deadline is a millisecond point on the CALLER'S OWN stopwatch, read between creation and resume on that same clock.
+$deadline = if ($Mode -eq 'past') { -1.0 } elseif ($Mode -eq 'create') { 0.0 } else { 3600000.0 }
 [MlvSuspendedChild]::CloseLog = [System.Collections.Generic.List[long]]::new()
 [MlvSuspendedChild]::FailAtStage = $Stage
 $threw = $null; $kind = $null; $child = $null
-try { $child = [MlvSuspendedChild]::Start($cmdExe, [string[]]@('/c', 'echo x>child-ran.txt'), $Dir, $job, $deadline) }
+try { $child = [MlvSuspendedChild]::Start($cmdExe, [string[]]@('/c', 'echo x>child-ran.txt'), $Dir, $job, $clock, $deadline) }
 catch { $threw = $_.Exception.GetBaseException().Message; $kind = $_.Exception.GetBaseException().GetType().Name }
 if ($null -ne $child) { [void]$child.WaitForExit(15000); $child.Dispose() }
 [MlvSuspendedChild]::FailAtStage = 0
@@ -7599,6 +7711,7 @@ def test_r11_f3_a_child_still_suspended_at_its_deadline_is_terminated_and_never_
     assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
     row = json.loads(done.stdout)
     assert row["kind"] == "TimeoutException" and row["ran"] is False, row
+    assert "before the child was created" in row["threw"], row   # adversary A3: not even created once the deadline has passed
     assert len(row["closed"]) == len(set(row["closed"])), row
 
 

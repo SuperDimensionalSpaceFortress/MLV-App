@@ -231,7 +231,11 @@ function Invoke-Bounded {
     # left of the same budget, and neither is ever an unbounded wait.
     $budgetMs = $CLEANUP_BUDGET_SEC * 1000
     $cleanup = [System.Diagnostics.Stopwatch]::StartNew()
-    $exited = $p.WaitForExit($budgetMs)
+    # r11 (adversary A7): the exit wait gets what is left of the cleanup budget at the moment it is asked for, and an exit OBSERVED at or
+    # after the budget is expiry (exit-wait-expired), however completely the streams drained: a full-budget wait started late could return
+    # true past the budget and the failure was never raised.
+    $exited = $p.WaitForExit((Get-RemainingMs $budgetMs $cleanup.Elapsed.TotalMilliseconds))
+    if ($exited -and $cleanup.Elapsed.TotalMilliseconds -ge $budgetMs) { $exited = $false }
     $drained = $false
     if ($exited) {
         $leftMs = Get-RemainingMs $budgetMs $cleanup.Elapsed.TotalMilliseconds
@@ -414,6 +418,16 @@ $evidenceFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Pat
 if ($PinFile.Equals($evidenceFull, [System.StringComparison]::Ordinal) -or
     $PinFile.StartsWith($evidenceFull + '\', [System.StringComparison]::Ordinal)) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is inside -EvidenceDir '$evidenceFull' (the evidence would overwrite it)"; exit 2
+}
+# r11 (adversary A1): the converse of the check above. A -PinFile that is an ANCESTOR of the evidence dir or of -PinRoot (or is -PinRoot)
+# was absent at entry, passed the directory check, and then the directories created below turned it into a directory: the staged
+# pin was moved INTO it and the run exited 0. Refused here, before anything is created; the publication below is a file move that
+# can never treat the destination as a container, which backs this up for a spelling this text compare cannot see.
+$pinRootFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinRoot)).TrimEnd('\', '/')
+foreach ($created in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull))) {
+    if ($created[1].Equals($PinFile, [System.StringComparison]::OrdinalIgnoreCase) -or $created[1].StartsWith($PinFile.TrimEnd('\', '/') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is -PinRoot/-EvidenceDir itself or an ancestor of $($created[0]) '$($created[1])' (creating it would turn the pin file into a directory)"; exit 2
+    }
 }
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 $EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir).Path
@@ -889,7 +903,9 @@ if (-not (Write-Evidence)) {
     Stop-Promotion 16 "evidence write failed ($evidencePath); no pin written"
 }
 try {
-    Move-Item -LiteralPath $tmp -Destination $PinFile -Force
+    # r11 (adversary A1): File.Move with overwrite replaces a FILE by name; unlike Move-Item it never moves into a directory that
+    # happens to be named $PinFile (it throws), so exit 0 can only mean the file named by -PinFile was published.
+    [System.IO.File]::Move($tmp, $PinFile, $true)
 } catch {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"

@@ -418,8 +418,8 @@ function Resolve-CodexModelTier {
         # it before it ran, and the throw below is the typed codex-tier-resolution-failed.
         # r11 (r10 verdict, sol): the deadline travels INTO the start as an absolute Stopwatch timestamp, so a child whose job assignment
         # finished at or after it is terminated suspended and never resumed (the launcher cannot check between the assignment and the resume).
-        $resolverDeadlineTs = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds) * [double][System.Diagnostics.Stopwatch]::Frequency / 1000.0)
-        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $resolverDeadlineTs)
+        # (adversary A2: the lane's own Stopwatch and DeadlineMs are passed as they are; converting them to a timestamp took two samples.)
+        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $Clock, $DeadlineMs)
         $resolverStdout = $resolverProc.StandardOutput.ReadToEndAsync()
         $resolverStderr = $resolverProc.StandardError.ReadToEndAsync()
         $resolverProc.StandardInput.Close()
@@ -431,7 +431,7 @@ function Resolve-CodexModelTier {
         if ($null -ne $resolverProc) { try { $resolverProc.Kill($true) } catch { } }
         if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
         if ($_.Exception.GetBaseException() -is [TimeoutException]) {
-            throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (the deadline passed before the resolver was resumed)"
+            throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out ($($_.Exception.GetBaseException().Message))"
         }
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
@@ -620,6 +620,7 @@ function Get-CodexMcpDisableArgs {
     $listPsi.RedirectStandardInput = $true
     $listPsi.RedirectStandardOutput = $true
     $listPsi.RedirectStandardError = $true
+    $listProc = $null
     try {
         # MCP-LIST-STREAM-BOUND-1: ONE shared deadline from the probe start covers the exit wait AND
         # the stream drain (the drain gets what is LEFT of $TimeoutMs, never a fresh timeout, and the
@@ -674,6 +675,9 @@ function Get-CodexMcpDisableArgs {
         $listErrText = $pipes[1].Text.ToString()
     } catch {
         if ($_.Exception -is [TimeoutException]) { throw }
+        # r11 (adversary A5): ANY failure observed at or after the deadline is the budget's expiry, whichever check saw it first: a stream
+        # over the cap, a faulted read or a start failure that landed after the deadline used to win the race against the expiry check.
+        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { Stop-McpProbeExpired $listProc }
         if ($_.Exception.Message -like 'codex-mcp-list-unreadable:*' -or $_.Exception.Message -like 'codex-shim-*' -or $_.Exception.Message -like 'codex-args-too-long:*') { throw }
         throw "codex-mcp-list-unreadable: could not run 'codex mcp list --json': $($_.Exception.Message)"
     }
@@ -806,7 +810,10 @@ function Resolve-CodexExe {
         [Parameter(Mandatory = $true)][string]$RealExe,
         [Parameter(Mandatory = $true)][bool]$ReadLane,
         [Parameter(Mandatory = $true)][string]$PinFile,
-        [Parameter(Mandatory = $true)][string]$PinRoot
+        [Parameter(Mandatory = $true)][string]$PinRoot,
+        # r11 (adversary A4): this check runs BEFORE the lane's stopwatch and shim deadline exist, so a version probe got its own full 15 s even
+        # on a 1 s lane. The caller passes min(15 s, the lane's -TimeoutSec); a version answered after it is no answer (Get-CodexCliVersion).
+        [int]$VersionTimeoutMs = 15000
     )
     $r = [ordered]@{
         path = $ConfiguredExe; version = $null; pinState = $null; pinVersion = $null
@@ -821,7 +828,9 @@ function Resolve-CodexExe {
         $r.pinState = 'PIN_ABSENT'; $r.detail = "no pin file at $PinFile"
     } else {
         $pin = $null
-        try { $pin = Get-Content -LiteralPath $PinFile -Raw | ConvertFrom-Json } catch { $pin = $null }
+        # r11 (adversary A8): -NoEnumerate keeps a root ARRAY an array; without it ConvertFrom-Json unwrapped [ {pin} ] into the pin object
+        # and a one-element root array was read as a valid pin.
+        try { $pin = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $PinFile -Raw) -NoEnumerate } catch { $pin = $null }
         $versionProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['version'] } else { $null }
         $sandboxProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['windowsSandbox'] } else { $null }
         # r11 (r10 verdict, sol): both fields must BE JSON strings; [string]@('0.168.0') and [string]@('elevated') cast a one-element array
@@ -849,7 +858,7 @@ function Resolve-CodexExe {
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
                 $r.pinState = 'PIN_EXE_MISSING'; $r.detail = "pinned exe absent: $candidate"
             } else {
-                $actual = Get-CodexCliVersion -CodexExe $candidate
+                $actual = Get-CodexCliVersion -CodexExe $candidate -TimeoutMs $VersionTimeoutMs
                 # Versions compare case-exactly; one that differs only in case is an invalid pin
                 # (the promoter writes the exe's own spelling), not a different version.
                 $sameVersion = [string]::Equals($actual, $pinVersion, [System.StringComparison]::Ordinal)
@@ -865,7 +874,7 @@ function Resolve-CodexExe {
             }
         }
     }
-    if ($null -eq $pinnedExe) { $r.version = Get-CodexCliVersion -CodexExe $ConfiguredExe }
+    if ($null -eq $pinnedExe) { $r.version = Get-CodexCliVersion -CodexExe $ConfiguredExe -TimeoutMs $VersionTimeoutMs }
     return $r
 }
 
@@ -1454,8 +1463,9 @@ public sealed class MlvSuspendedChild : IDisposable {
     FileStream fs = Adopt(ref h, FileAccess.Read);
     try { return new StreamReader(fs, enc, false); } catch { fs.Dispose(); throw; }
   }
-  // deadlineTimestamp is an absolute System.Diagnostics.Stopwatch.GetTimestamp() value: a child still suspended at or after it is terminated, never resumed.
-  public static MlvSuspendedChild Start(string exe, string[] args, string cwd, IntPtr job, long deadlineTimestamp) {
+  // The deadline is read on the CALLER'S OWN clock (a Stopwatch and a millisecond point on it), never converted to another clock from two separate
+  // samples: nothing is created at or after it, and a child still suspended at or after it is terminated, never resumed.
+  public static MlvSuspendedChild Start(string exe, string[] args, string cwd, IntPtr job, System.Diagnostics.Stopwatch clock, double deadlineMs) {
     StringBuilder cmd = new StringBuilder();
     if (exe.IndexOf('"') >= 0) throw new ArgumentException("an executable path cannot hold a double quote", "exe");
     cmd.Append('"').Append(exe).Append('"');
@@ -1469,6 +1479,8 @@ public sealed class MlvSuspendedChild : IDisposable {
       Pipe(out inR, out inW, false); Pipe(out outR, out outW, true); Pipe(out errR, out errW, true);
       STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si); si.dwFlags = STARTF_USESTDHANDLES;
       si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = errW;
+      // r11 (adversary A3): the pipe setup above takes time; a child is not even created once the deadline has passed.
+      if (clock.Elapsed.TotalMilliseconds >= deadlineMs) throw new TimeoutException("the deadline passed before the child was created");
       if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, IntPtr.Zero, cwd, ref si, out pi))
         throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess");
       started = true;
@@ -1476,7 +1488,7 @@ public sealed class MlvSuspendedChild : IDisposable {
       if (!AssignProcessToJobObject(job, pi.hProcess)) throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject");
       // r11 (r10 verdict, sol): the assignment can finish after the caller's deadline (the launcher was descheduled, the job call was slow).
       // A child suspended at or past the deadline is terminated by the cleanup below and never runs.
-      if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTimestamp) throw new TimeoutException("the deadline passed before the suspended child was resumed");
+      if (clock.Elapsed.TotalMilliseconds >= deadlineMs) throw new TimeoutException("the deadline passed before the suspended child was resumed");
       if (ResumeThread(pi.hThread) == -1) throw new Win32Exception(Marshal.GetLastWin32Error(), "ResumeThread");
       child = new MlvSuspendedChild();
       child.process = pi.hProcess; child.Id = pi.dwProcessId;
@@ -2636,7 +2648,8 @@ $CodexExeStamp = $null
 $CODEX_EXE_GLOBAL = $null
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
-        -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot
+        -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot `
+        -VersionTimeoutMs ([int][math]::Max(1.0, [math]::Min(15000.0, $TimeoutSec * 1000.0)))
     if ($CodexExeStamp.pinState -eq 'PINNED') {
         # MODEL-POSTURE-R16-1: the one [codex-pin] line for a pinned lane is written once the model
         # is resolved (the codex branch below), because a pinned exe that never probed that model
