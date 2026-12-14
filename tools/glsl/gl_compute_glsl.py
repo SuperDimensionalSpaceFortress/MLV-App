@@ -8,13 +8,16 @@ with its own negative control, so neither can pass by being blind:
 
 * `check` compiles every kernel with glslangValidator in its default OpenGL GLSL mode
   (`-S comp`, never -V, -G or --target-env), so a reserved word or a syntax error fails CI
-  without a GPU driver. Its negative control must fail with a glslang error naming `union`.
+  without a GPU driver. Its negative control must fail with glslang's own reserved-word error
+  for `union`.
 * `lint` (stdlib only) rejects a GLSL layout-qualifier name used as an identifier. Desktop
   GLSL 4.30 does not reserve these names and glslang accepts them, but a strict driver
-  rejected `packed` (renamed to `packedPair` by 7f8741161). Its negative control must fail
-  naming `packed` and the .cpp line it came from.
+  rejected `packed` (renamed to `packedPair` by 7f8741161). The lint runs the GLSL
+  preprocessor first (macros, `##`, #if/#ifdef), so it judges the tokens the driver parses.
+  Its negative control must fail naming `packed` and the .cpp line it came from.
 
-Any structural surprise fails closed: the tool refuses to guess what the driver would see.
+Any structural surprise fails closed: the tool refuses to guess what the driver would see. The
+whole shaderSpecs() function is pinned, so a change to how the sources are composed refuses.
 
     python -m tools.glsl.gl_compute_glsl extract --out-dir D
     python -m tools.glsl.gl_compute_glsl lint --negative-control F
@@ -28,11 +31,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+# MLV-LANE-CONSOLE-HIDDEN-1 standard one-liner: this module stays stdlib-only, so it does not import
+# tools.repo_hygiene.hidden_spawn (whose package pulls in the closeout tooling).
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_AMAZE_CPP = REPO_ROOT / "platform" / "qt" / "GpuGlComputeAmaze.cpp"
@@ -45,11 +55,13 @@ DELIMITER = "GLSL"
 CLOSER = ")" + DELIMITER + '"'
 GLSLANG_TIMEOUT_SEC = 120
 
-# The glslang negative control must fail with an error that quotes this token. glslang quotes
-# the offending token ("ERROR: 0:196: 'union' : Reserved word."), so a fixture path that happens
-# to contain the word cannot satisfy the check.
+# The glslang negative control must fail with glslang's reserved-word error for this token, on a
+# fixture line that holds it ("ERROR: 0:196: 'union' : Reserved word."). Another error that
+# merely mentions the word (an #error message, a path) is not proof of strictness.
 COMPILE_CONTROL_WORD = "union"
-COMPILE_CONTROL_ERROR = re.compile(r"^ERROR: [^\n]*'" + COMPILE_CONTROL_WORD + r"'[^\n]*$", re.M)
+COMPILE_CONTROL_ERROR = re.compile(
+    r"^ERROR: \d+:(\d+): '" + COMPILE_CONTROL_WORD + r"' : Reserved word\.[ \t]*$", re.M
+)
 # The lint negative control must be rejected for this name.
 LINT_CONTROL_WORD = "packed"
 
@@ -65,13 +77,32 @@ RAW_OPEN = re.compile(r'R"([^()\\\s"]{0,16})\(')
 HEADER_DECL = re.compile(r"const char (kGlsl\w+CommonHeader)\[\] = ")
 BODY_DECL = re.compile(r"const char \*(kSrc\w+) = ")
 TABLE_OPEN = "static const ShaderSpec bodies[] = {"
-TABLE_ENTRY = re.compile(r'\{\s*"([^"\\]*)"\s*,\s*([A-Za-z_]\w*)\s*\}')
+_ENTRY = r'\{\s*"([^"\\]*)"\s*,\s*([A-Za-z_]\w*)\s*\}'
+TABLE_ENTRY = re.compile(_ENTRY)
+_ENTRY_NC = r'\{\s*"[^"\\]*"\s*,\s*[A-Za-z_]\w*\s*\}'
+TABLE_BLOCK = re.compile(rf"\s*(?:{_ENTRY_NC}\s*(?:,\s*{_ENTRY_NC}\s*)*,?\s*)?")
 KERNEL_NAME = re.compile(r"k_[a-z0-9_]+")
 GLSLANG_LINE = re.compile(r"^(?:ERROR|WARNING): [^:\s]*:(\d+):", re.M)
+SPECS_SIGNATURE = re.compile(r"const std::vector<(\w+)::ShaderSpec> &(\w+)::shaderSpecs\(\)")
+# The whole shaderSpecs() after the bodies[] table, token for token (comments and whitespace
+# aside). HEADER_IDENT stands for the unit's common-header identifier.
+SPECS_TAIL = (
+    "}; static const std::vector<std::string> sources = []() { std::vector<std::string> out;"
+    " for (const ShaderSpec &body : bodies) { out.push_back(std::string(HEADER_IDENT) + body.source); }"
+    " return out; }(); static const std::vector<ShaderSpec> specs = []() {"
+    " std::vector<ShaderSpec> out; for (size_t i = 0; i < sources.size(); ++i)"
+    " { out.push_back({ bodies[i].name, sources[i].c_str() }); } return out; }(); return specs; }"
+)
+CPP_TOKEN = re.compile(r'"(?:[^"\\\n]|\\.)*"|[A-Za-z_]\w*|\d\w*|::|\+\+|&&|\|\||<<|>>|\S')
 # A preprocessing number is consumed whole so the letters of `1.0e-5` or `0xffu` never read as
-# words; then identifiers; then any other single character.
-LINT_TOKEN = re.compile(r"(?P<num>\.?\d(?:[eE][+-]|[\w.])*)|(?P<word>[A-Za-z_]\w*)|(?P<punct>\S)")
+# words; then identifiers; then operators (the two-character ones #if needs); then any other
+# single character.
+GLSL_TOKEN = re.compile(
+    r"(?P<num>\.?\d(?:[eE][+-]|[\w.])*)|(?P<word>[A-Za-z_]\w*)"
+    r"|(?P<punct>##|&&|\|\||==|!=|<=|>=|<<|>>|\S)"
+)
 DIRECTIVE = re.compile(r"[ \t]*#[ \t]*([A-Za-z_]\w*)?")
+PREDEFINED = {"__VERSION__": "430", "GL_core_profile": "1", "__FILE__": "0"}
 
 
 class ExtractError(Exception):
@@ -83,10 +114,11 @@ class Unit:
     label: str
     header_ident: str
     expected_count: int
+    cpp_class: str
 
 
-AMAZE = Unit("amaze", "kGlslAmazeCommonHeader", 28)
-RECON = Unit("recon", "kGlslReconCommonHeader", 19)
+AMAZE = Unit("amaze", "kGlslAmazeCommonHeader", 28, "GpuGlComputeAmaze")
+RECON = Unit("recon", "kGlslReconCommonHeader", 19, "GpuGlComputeRecon")
 UNITS = {AMAZE.label: AMAZE, RECON.label: RECON}
 
 
@@ -95,6 +127,8 @@ class RawString:
     prefix: str  # the text on the opener's line before R"
     text: str
     line: int  # 1-based line of the R"GLSL( opener
+    suffix: str  # the text after the closer, to the end of its line
+    end: int  # offset just past the closer
 
 
 @dataclass(frozen=True)
@@ -108,7 +142,8 @@ class Kernel:
     body_line: int
 
     def cpp_line(self, composed_line: int) -> int:
-        """Map a 1-based line of the composed source to its line in the .cpp file."""
+        """Map a 1-based line of the composed source to its line in the .cpp file. The header
+        always ends with a newline (enforced), so no composed line spans header and body."""
         if composed_line <= self.header_newlines:
             return self.header_line + composed_line - 1
         return self.body_line + composed_line - self.header_newlines - 1
@@ -123,9 +158,10 @@ class Kernel:
 
 @dataclass(frozen=True)
 class LintFinding:
-    line: int  # 1-based line of the composed source
+    line: int  # 1-based line of the composed source (a macro's use site when expanded)
     word: str
     text: str  # that source line, stripped
+    via: str = ""  # the macro whose expansion produced the name, if any
 
 
 def normalize_newlines(text: str) -> str:
@@ -150,17 +186,63 @@ def scan_raw_strings(text: str) -> list[RawString]:
         if end < 0:
             raise ExtractError(f"line {line}: raw string R\"{DELIMITER}( is never closed")
         line_start = text.rfind("\n", 0, match.start()) + 1
-        found.append(RawString(text[line_start : match.start()], text[match.end() : end], line))
-        pos = end + len(CLOSER)
+        after = end + len(CLOSER)
+        line_end = text.find("\n", after)
+        line_end = len(text) if line_end < 0 else line_end
+        found.append(
+            RawString(text[line_start : match.start()], text[match.end() : end], line, text[after:line_end], after)
+        )
+        pos = after
 
 
-def _exactly_once(text: str, line: str) -> None:
-    count = sum(1 for candidate in text.split("\n") if candidate.strip() == line)
-    if count != 1:
-        raise ExtractError(f"composition line {line!r} found {count} times, expected exactly 1")
+def _require_terminated(raw: RawString, source: str, what: str, terminator: str = ";") -> None:
+    """Adjacent string literals concatenate, so `)GLSL" "more";` would change what the driver gets.
+    The closer must be followed by exactly `terminator` (and optional space/comment) on its line."""
+    rest = re.sub(r"//.*$", "", raw.suffix).strip()
+    if rest != terminator:
+        raise ExtractError(
+            f"{source}:{raw.line}: {what} raw string is followed by {raw.suffix.strip()!r}, "
+            f"expected {terminator!r} (another literal would be concatenated)"
+        )
 
 
-def _table_entries(text: str) -> list[tuple[str, str]]:
+def _require_header_newline(header: RawString, source: str) -> None:
+    if not header.text.endswith("\n"):
+        raise ExtractError(f"{source}:{header.line}: the common header must end with a newline")
+
+
+def _cpp_tokens(text: str) -> list[str]:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    return CPP_TOKEN.findall(text)
+
+
+def _check_composition(text: str, unit: Unit, source: str, table_start: int, table_end: int) -> None:
+    """Pin shaderSpecs() whole: its signature, then the bodies[] table, then exactly the
+    composition below. Any extra statement (an append, a reorder, another literal) refuses."""
+    signatures = list(SPECS_SIGNATURE.finditer(text))
+    if len(signatures) != 1:
+        raise ExtractError(f"{source}: expected exactly one shaderSpecs() definition, found {len(signatures)}")
+    signature = signatures[0]
+    if signature.group(1) != unit.cpp_class or signature.group(2) != unit.cpp_class:
+        raise ExtractError(f"{source}: shaderSpecs() belongs to {signature.group(2)}, expected {unit.cpp_class}")
+    head = _cpp_tokens(text[signature.end() : table_start])
+    if head != ["{"]:
+        raise ExtractError(f"{source}: shaderSpecs() must open with the bodies[] table, found {' '.join(head)!r}")
+    returns = text.find("return specs;", table_end)
+    close = text.find("}", returns) if returns >= 0 else -1
+    if close < 0:
+        raise ExtractError(f"{source}: shaderSpecs() has no `return specs; }}` after the bodies[] table")
+    tail = _cpp_tokens(text[table_end : close + 1])
+    expected = [unit.header_ident if token == "HEADER_IDENT" else token for token in _cpp_tokens(SPECS_TAIL)]
+    if tail != expected:
+        raise ExtractError(
+            f"{source}: shaderSpecs() composition differs from the pinned "
+            f"`std::string({unit.header_ident}) + body.source` form"
+        )
+
+
+def _table_entries(text: str) -> tuple[list[tuple[str, str]], int, int]:
     start = text.find(TABLE_OPEN)
     if start < 0 or text.find(TABLE_OPEN, start + 1) >= 0:
         raise ExtractError(f"expected exactly one {TABLE_OPEN!r}")
@@ -169,11 +251,14 @@ def _table_entries(text: str) -> list[tuple[str, str]]:
     if end < 0:
         raise ExtractError("the bodies[] table is never closed")
     block = text[body_start:end]
+    if not TABLE_BLOCK.fullmatch(block):
+        leftover = TABLE_ENTRY.sub("", block)
+        raise ExtractError(
+            f"the bodies[] table is not a comma-separated list of {{ \"name\", kSrcX }} entries "
+            f"(left over: {leftover.strip()!r})"
+        )
     entries = [(m.group(1), m.group(2)) for m in TABLE_ENTRY.finditer(block)]
-    leftover = TABLE_ENTRY.sub("", block)
-    if not re.fullmatch(r"[\s,]*", leftover):
-        raise ExtractError(f"the bodies[] table holds text this tool cannot read: {leftover.strip()!r}")
-    return entries
+    return entries, start, end
 
 
 def extract_unit(text: str, unit: Unit, source: str) -> list[Kernel]:
@@ -190,11 +275,13 @@ def extract_unit(text: str, unit: Unit, source: str) -> list[Kernel]:
                     f"{source}:{raw.line}: unexpected header {header_match.group(1)!r}; "
                     f"expected one {unit.header_ident!r}"
                 )
+            _require_terminated(raw, source, unit.header_ident)
             header = raw
         elif body_match:
             ident = body_match.group(1)
             if ident in bodies:
                 raise ExtractError(f"{source}:{raw.line}: {ident} is defined twice")
+            _require_terminated(raw, source, ident)
             bodies[ident] = raw
         else:
             raise ExtractError(
@@ -203,22 +290,19 @@ def extract_unit(text: str, unit: Unit, source: str) -> list[Kernel]:
             )
     if header is None:
         raise ExtractError(f"{source}: no {unit.header_ident} raw string")
+    _require_header_newline(header, source)
 
-    for line in (
-        TABLE_OPEN,
-        "for (const ShaderSpec &body : bodies)",
-        f"out.push_back(std::string({unit.header_ident}) + body.source);",
-        "out.push_back({ bodies[i].name, sources[i].c_str() });",
-    ):
-        try:
-            _exactly_once(text, line)
-        except ExtractError as error:
-            raise ExtractError(f"{source}: {error}") from None
+    try:
+        entries, table_start, table_end = _table_entries(text)
+        _check_composition(text, unit, source, table_start, table_end)
+    except ExtractError as error:
+        message = str(error)
+        raise ExtractError(message if message.startswith(source) else f"{source}: {message}") from None
 
     kernels: list[Kernel] = []
     names: set[str] = set()
     used: set[str] = set()
-    for name, ident in _table_entries(text):
+    for name, ident in entries:
         if not KERNEL_NAME.fullmatch(name):
             raise ExtractError(f"{source}: kernel name {name!r} is not k_[a-z0-9_]+")
         if name in names:
@@ -265,30 +349,40 @@ def extract_all(amaze_cpp: Path, recon_cpp: Path) -> list[Kernel]:
 
 
 def write_kernels(kernels: list[Kernel], out_dir: Path) -> list[Path]:
-    """Write <name>.comp (LF, UTF-8, byte-exact) and manifest.json into an empty directory."""
-    if out_dir.exists() and any(out_dir.iterdir()):
-        raise ExtractError(f"out-dir {out_dir} is not empty")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    paths: list[Path] = []
-    manifest = []
-    for kernel in kernels:
-        data = kernel.text.encode("utf-8")
-        path = out_dir / f"{kernel.name}.comp"
-        path.write_bytes(data)
-        paths.append(path)
-        manifest.append(
-            {
-                "name": kernel.name,
-                "source": kernel.source,
-                "body": kernel.body_ident,
-                "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-            }
+    """Write <name>.comp (LF, UTF-8, byte-exact) and manifest.json into a new or empty directory.
+    Everything is written to a staging directory first and renamed into place, so a failure
+    leaves no partial set behind and the next attempt is not refused as non-empty."""
+    try:
+        if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+            raise ExtractError(f"out-dir {out_dir} is not an empty directory")
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent))
+    except OSError as error:
+        raise ExtractError(f"cannot prepare out-dir {out_dir}: {error}") from None
+    try:
+        manifest = []
+        for kernel in kernels:
+            data = kernel.text.encode("utf-8")
+            (staging / f"{kernel.name}.comp").write_bytes(data)
+            manifest.append(
+                {
+                    "name": kernel.name,
+                    "source": kernel.source,
+                    "body": kernel.body_ident,
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+        (staging / "manifest.json").write_text(
+            json.dumps({"kernels": manifest}, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
-    (out_dir / "manifest.json").write_text(
-        json.dumps({"kernels": manifest}, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
-    return paths
+        if out_dir.exists():
+            out_dir.rmdir()
+        staging.replace(out_dir)
+    except OSError as error:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise ExtractError(f"cannot write {out_dir}: {error}") from None
+    return [out_dir / f"{kernel.name}.comp" for kernel in kernels]
 
 
 def extract_legacy_kernel(text: str, header_macro: str, body_ident: str) -> Kernel:
@@ -305,6 +399,9 @@ def extract_legacy_kernel(text: str, header_macro: str, body_ident: str) -> Kern
             f"`const char *{body_ident} = {header_macro} R\"GLSL(`; "
             f"found {len(headers)} and {len(bodies)}"
         )
+    _require_terminated(headers[0], "legacy", header_macro, terminator="")
+    _require_terminated(bodies[0], "legacy", body_ident)
+    _require_header_newline(headers[0], "legacy")
     composed = headers[0].text + bodies[0].text
     if not composed.startswith(LEADING):
         raise ExtractError(f"{body_ident} does not start with {LEADING!r}")
@@ -314,16 +411,41 @@ def extract_legacy_kernel(text: str, header_macro: str, body_ident: str) -> Kern
 
 
 def rename_identifier(text: str, old: str, new: str) -> tuple[str, int]:
-    """Rename every whole-word `old` to `new`; refuse when `old` is absent or `new` is present."""
+    """Rename every whole-word `old` to `new`; refuse when `old` is absent, `new` is present, or a
+    line continuation could split an occurrence the word match cannot see."""
     for word in (old, new):
         if not re.fullmatch(r"[A-Za-z_]\w*", word):
             raise ExtractError(f"{word!r} is not an identifier")
+    if "\\\n" in normalize_newlines(text):
+        raise ExtractError("the source has a line continuation; a rename could miss a spliced name")
     if re.search(rf"\b{re.escape(new)}\b", text):
         raise ExtractError(f"{new!r} already occurs in the source")
     renamed, count = re.subn(rf"\b{re.escape(old)}\b", new, text)
     if count == 0:
         raise ExtractError(f"{old!r} does not occur in the source")
     return renamed, count
+
+
+# ---------------------------------------------------------------------------------------------
+# GLSL preprocessor (the subset GLSL 4.30 defines) for the lint. It exists so the lint judges
+# the token stream the driver parses: macros are expanded (object-like and function-like, with
+# ## pasting), inactive #if/#ifdef branches are dropped, and a name built by pasting or hidden
+# behind a macro is still seen. Anything it cannot model refuses (ExtractError), never passes.
+
+
+@dataclass(frozen=True)
+class Tok:
+    kind: str  # "num", "word" or "punct"
+    text: str
+    line: int
+    hide: frozenset[str] = frozenset()
+    via: str = ""
+
+
+@dataclass(frozen=True)
+class Macro:
+    params: tuple[str, ...] | None  # None for an object-like macro
+    body: tuple[Tok, ...]
 
 
 def _splice_and_strip(text: str) -> tuple[str, list[int]]:
@@ -364,67 +486,350 @@ def _splice_and_strip(text: str) -> tuple[str, list[int]]:
     return "".join(out), lines
 
 
-def _segments(code: str) -> list[tuple[int, int]]:
-    """Split comment-free code into spans that are tokenized on their own: each #define line is
-    one span (its tokens never pair with the code around it); every other directive (#version,
-    #if, #pragma, #error ...) is dropped, since it declares no GLSL identifier; the code between
-    directives forms the remaining spans."""
-    spans: list[tuple[int, int]] = []
-    start = 0
+def _tokens(code: str, lines: list[int], start: int, end: int) -> list[Tok]:
+    found = []
+    for match in GLSL_TOKEN.finditer(code, start, end):
+        kind = match.lastgroup or "punct"
+        found.append(Tok(kind, match.group(), lines[match.start()] if match.start() < len(lines) else 0))
+    return found
+
+
+def _paste(left: Tok, right: Tok) -> Tok:
+    text = left.text + right.text
+    match = GLSL_TOKEN.fullmatch(text)
+    if match is None:
+        raise ExtractError(f"line {left.line}: ## pastes {left.text!r} and {right.text!r} into no single token")
+    return Tok(match.lastgroup or "punct", text, left.line, left.hide | right.hide, left.via or right.via)
+
+
+def _apply_pastes(tokens: list[Tok], line: int) -> list[Tok]:
+    out: list[Tok] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i].text == "##":
+            if not out or i + 1 >= len(tokens):
+                raise ExtractError(f"line {line}: ## at the edge of a macro body")
+            out[-1] = _paste(out[-1], tokens[i + 1])
+            i += 2
+            continue
+        out.append(tokens[i])
+        i += 1
+    return out
+
+
+def _collect_args(stack: list[Tok], name: Tok) -> list[list[Tok]]:
+    """Pop `( a, b, ... )` off the reversed token stack; commas inside parentheses stay."""
+    stack.pop()  # "("
+    args: list[list[Tok]] = [[]]
+    depth = 0
+    while stack:
+        tok = stack.pop()
+        if tok.text == "(":
+            depth += 1
+        elif tok.text == ")":
+            if depth == 0:
+                return args
+            depth -= 1
+        elif tok.text == "," and depth == 0:
+            args.append([])
+            continue
+        args[-1].append(tok)
+    raise ExtractError(f"line {name.line}: the arguments of macro {name.text} are never closed")
+
+
+def _expand(tokens: list[Tok], macros: dict[str, Macro]) -> list[Tok]:
+    stack = list(reversed(tokens))
+    out: list[Tok] = []
+    while stack:
+        tok = stack.pop()
+        macro = macros.get(tok.text) if tok.kind == "word" and tok.text not in tok.hide else None
+        if macro is None:
+            out.append(tok)
+            continue
+        hide = tok.hide | {tok.text}
+        via = tok.via or tok.text
+
+        def place(body_tok: Tok) -> Tok:
+            return Tok(body_tok.kind, body_tok.text, tok.line, body_tok.hide | hide, via)
+
+        if macro.params is None:
+            body = _apply_pastes([place(t) for t in macro.body], tok.line)
+        else:
+            if not stack or stack[-1].text != "(":
+                out.append(tok)  # a function-like macro name without ( is an ordinary name
+                continue
+            args = _collect_args(stack, tok)
+            if args == [[]] and not macro.params:
+                args = []
+            if len(args) != len(macro.params):
+                raise ExtractError(
+                    f"line {tok.line}: macro {tok.text} takes {len(macro.params)} argument(s), got {len(args)}"
+                )
+            raw = dict(zip(macro.params, args))
+            body_list = list(macro.body)
+            substituted: list[Tok] = []
+            for index, body_tok in enumerate(body_list):
+                if body_tok.kind == "word" and body_tok.text in raw:
+                    pasted = (index > 0 and body_list[index - 1].text == "##") or (
+                        index + 1 < len(body_list) and body_list[index + 1].text == "##"
+                    )
+                    arg = raw[body_tok.text]
+                    replacement = arg if pasted else _expand(arg, macros)
+                    if pasted and not arg:
+                        raise ExtractError(f"line {tok.line}: ## with an empty macro argument")
+                    substituted.extend(
+                        Tok(t.kind, t.text, tok.line, t.hide | hide, via) for t in replacement
+                    )
+                else:
+                    substituted.append(place(body_tok))
+            body = _apply_pastes(substituted, tok.line)
+        stack.extend(reversed(body))
+    return out
+
+
+def _eval_if(tokens: list[Tok], macros: dict[str, Macro], line: int) -> int:
+    """Evaluate a #if/#elif expression the way GLSL 4.30 specifies: `defined` first, then macro
+    expansion; any identifier left over is an error (GLSL does not default it to 0)."""
+    resolved: list[Tok] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.text == "defined":
+            if i + 1 < len(tokens) and tokens[i + 1].text == "(":
+                if i + 3 >= len(tokens) or tokens[i + 3].text != ")" or tokens[i + 2].kind != "word":
+                    raise ExtractError(f"line {line}: malformed defined(...)")
+                name, i = tokens[i + 2].text, i + 4
+            elif i + 1 < len(tokens) and tokens[i + 1].kind == "word":
+                name, i = tokens[i + 1].text, i + 2
+            else:
+                raise ExtractError(f"line {line}: malformed defined")
+            resolved.append(Tok("num", "1" if name in macros or name in PREDEFINED else "0", line))
+            continue
+        resolved.append(tok)
+        i += 1
+    table = dict(macros)
+    for name, value in PREDEFINED.items():
+        table.setdefault(name, Macro(None, (Tok("num", value, line),)))
+    table.setdefault("__LINE__", Macro(None, (Tok("num", str(line), line),)))
+    expr = _expand(resolved, table)
+    for tok in expr:
+        if tok.kind == "word":
+            raise ExtractError(f"line {line}: undefined identifier {tok.text!r} in #if")
+    return _Expr(expr, line).parse()
+
+
+class _Expr:
+    BINARY = [
+        ("||",), ("&&",), ("|",), ("^",), ("&",), ("==", "!="), ("<", ">", "<=", ">="),
+        ("<<", ">>"), ("+", "-"), ("*", "/", "%"),
+    ]
+
+    def __init__(self, tokens: list[Tok], line: int) -> None:
+        self.tokens = [t.text for t in tokens]
+        self.pos = 0
+        self.line = line
+
+    def fail(self, why: str) -> ExtractError:
+        return ExtractError(f"line {self.line}: #if expression {' '.join(self.tokens)!r}: {why}")
+
+    def parse(self) -> int:
+        if not self.tokens:
+            raise self.fail("empty")
+        value = self.binary(0)
+        if self.pos != len(self.tokens):
+            raise self.fail(f"unexpected {self.tokens[self.pos]!r}")
+        return value
+
+    def peek(self) -> str | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def binary(self, level: int) -> int:
+        if level == len(self.BINARY):
+            return self.unary()
+        left = self.binary(level + 1)
+        while self.peek() in self.BINARY[level]:
+            op = self.tokens[self.pos]
+            self.pos += 1
+            right = self.binary(level + 1)
+            left = self.apply(op, left, right)
+        return left
+
+    def apply(self, op: str, a: int, b: int) -> int:
+        if op in ("/", "%"):
+            if b == 0:
+                raise self.fail("division by zero")
+            quotient = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+            return quotient if op == "/" else a - quotient * b
+        if op in ("<<", ">>"):
+            if b < 0 or b > 63:
+                raise self.fail("shift out of range")
+            return a << b if op == "<<" else a >> b
+        return {
+            "||": lambda: int(bool(a) or bool(b)), "&&": lambda: int(bool(a) and bool(b)),
+            "|": lambda: a | b, "^": lambda: a ^ b, "&": lambda: a & b,
+            "==": lambda: int(a == b), "!=": lambda: int(a != b), "<": lambda: int(a < b),
+            ">": lambda: int(a > b), "<=": lambda: int(a <= b), ">=": lambda: int(a >= b),
+            "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
+        }[op]()
+
+    def unary(self) -> int:
+        tok = self.peek()
+        if tok is None:
+            raise self.fail("ends early")
+        self.pos += 1
+        if tok in ("+", "-", "~", "!"):
+            value = self.unary()
+            return {"+": value, "-": -value, "~": ~value, "!": int(not value)}[tok]
+        if tok == "(":
+            value = self.binary(0)
+            if self.peek() != ")":
+                raise self.fail("missing )")
+            self.pos += 1
+            return value
+        match = re.fullmatch(r"(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)[uU]?", tok)
+        if match is None:
+            raise self.fail(f"{tok!r} is not an integer")
+        digits = match.group(1)
+        if digits[:2].lower() == "0x":
+            return int(digits, 16)
+        return int(digits, 8) if digits.startswith("0") and len(digits) > 1 else int(digits)
+
+
+def preprocess(text: str) -> tuple[list[Tok], list[LintFinding]]:
+    """The active, macro-expanded token stream of a GLSL source, plus a finding for every
+    #define whose macro name is on the denylist (a declared name, even if never used)."""
+    text = normalize_newlines(text)
+    code, lines = _splice_and_strip(text)
+    source_lines = text.split("\n")
+    macros: dict[str, Macro] = {}
+    conditions: list[list[bool]] = []  # [active, taken, else_seen] per open #if
+    pending: list[Tok] = []
+    out: list[Tok] = []
+    named: list[LintFinding] = []
+
+    def active() -> bool:
+        return all(frame[0] for frame in conditions)
+
+    def flush() -> None:
+        if pending and pending[-1].kind == "word":
+            macro = macros.get(pending[-1].text)
+            if macro is not None and macro.params is not None:
+                raise ExtractError(
+                    f"line {pending[-1].line}: function-like macro {pending[-1].text} is followed by a directive"
+                )
+        out.extend(_expand(pending, macros))
+        pending.clear()
+
     pos = 0
     while pos <= len(code):
         end = code.find("\n", pos)
         end = len(code) if end < 0 else end
         directive = DIRECTIVE.match(code, pos, end)
-        if directive is not None:
-            if start < pos:
-                spans.append((start, pos))
-            if directive.group(1) == "define":
-                spans.append((directive.end(), end))
-            start = end
+        if directive is None:
+            if active():
+                pending.extend(_tokens(code, lines, pos, end))
+            pos = end + 1
+            continue
+        line = lines[pos] if pos < len(lines) else 0
+        name = directive.group(1) or ""
+        rest = _tokens(code, lines, directive.end(), end)
+        if name in ("if", "ifdef", "ifndef"):
+            enclosing = active()
+            if not enclosing:
+                taken = False
+            elif name == "if":
+                taken = bool(_eval_if(rest, macros, line))
+            else:
+                if len(rest) != 1 or rest[0].kind != "word":
+                    raise ExtractError(f"line {line}: #{name} takes one name")
+                defined = rest[0].text in macros or rest[0].text in PREDEFINED
+                taken = defined if name == "ifdef" else not defined
+            conditions.append([taken, taken or not enclosing, False])
+        elif name in ("elif", "else", "endif"):
+            if not conditions:
+                raise ExtractError(f"line {line}: #{name} without #if")
+            frame = conditions[-1]
+            if name == "endif":
+                conditions.pop()
+            elif frame[2]:
+                raise ExtractError(f"line {line}: #{name} after #else")
+            elif name == "else":
+                frame[0], frame[1], frame[2] = not frame[1], True, True
+            else:
+                enclosing = all(f[0] for f in conditions[:-1])
+                taken = not frame[1] and enclosing and bool(_eval_if(rest, macros, line))
+                frame[0], frame[1] = taken, frame[1] or taken
+        elif not active():
+            pass
+        elif name == "define":
+            flush()
+            if not rest or rest[0].kind != "word":
+                raise ExtractError(f"line {line}: #define without a macro name")
+            macro_name = rest[0].text
+            if macro_name in LINT_DENYLIST:
+                named.append(LintFinding(line, macro_name, source_lines[line - 1].strip(), "#define"))
+            name_end = directive.end() + code[directive.end() : end].find(macro_name) + len(macro_name)
+            params: tuple[str, ...] | None = None
+            body = rest[1:]
+            if name_end < end and code[name_end] == "(":
+                close = next((i for i, t in enumerate(rest) if t.text == ")"), None)
+                if close is None:
+                    raise ExtractError(f"line {line}: #define {macro_name}( is never closed")
+                inner = rest[2:close]
+                names = [t.text for t in inner[0::2]]
+                if any(t.kind != "word" for t in inner[0::2]) or any(t.text != "," for t in inner[1::2]):
+                    raise ExtractError(f"line {line}: #define {macro_name} has a parameter list this tool cannot read")
+                params, body = tuple(names), rest[close + 1 :]
+            macros[macro_name] = Macro(params, tuple(body))
+        elif name == "undef":
+            flush()
+            if len(rest) != 1 or rest[0].kind != "word":
+                raise ExtractError(f"line {line}: #undef takes one name")
+            macros.pop(rest[0].text, None)
+        elif name in ("version", "extension", "pragma", "line", "error", ""):
+            pass  # no effect on the identifiers the parser sees; glslang `check` judges #error
+        else:
+            raise ExtractError(f"line {line}: unknown directive #{name}")
         pos = end + 1
-    if start < len(code):
-        spans.append((start, len(code)))
-    return spans
+    if conditions:
+        raise ExtractError("an #if is never closed by #endif")
+    flush()
+    return out, named
 
 
 def lint_source(text: str) -> list[LintFinding]:
-    """Every use of a LINT_DENYLIST name as an identifier: a variable, parameter, function,
-    struct, block, instance or member name, or a reference to one (a reference cannot exist
-    without a declaration). Two uses are allowed: anything inside `layout( ... )`, and `shared`
-    as a storage qualifier, i.e. directly followed by another word (a type or qualifier). A
-    name is never directly followed by a word in valid GLSL, and `x.shared` is a member name."""
+    """Every use of a LINT_DENYLIST name as an identifier in the token stream the driver parses
+    (after the preprocessor): a variable, parameter, function, struct, block, instance or member
+    name, or a reference to one (a reference cannot exist without a declaration), plus a macro
+    named after one. Two uses are allowed: anything inside `layout( ... )`, and `shared` as a
+    storage qualifier, i.e. directly followed by another word (a type or qualifier). A name is
+    never directly followed by a word in valid GLSL, and `x.shared` is a member name."""
     text = normalize_newlines(text)
-    code, lines = _splice_and_strip(text)
+    tokens, findings = preprocess(text)
     source_lines = text.split("\n")
-    findings: list[LintFinding] = []
-    for start, end in _segments(code):
-        tokens = [m for m in LINT_TOKEN.finditer(code, start, end)]
-        index = 0
-        while index < len(tokens):
-            token = tokens[index]
-            word = token.group("word")
-            if word == "layout" and index + 1 < len(tokens) and tokens[index + 1].group() == "(":
-                depth = 0
-                index += 1
-                while index < len(tokens):
-                    depth += {"(": 1, ")": -1}.get(tokens[index].group(), 0)
-                    if depth == 0:
-                        break
-                    index += 1
-                if depth != 0:
-                    raise ExtractError(f"line {lines[token.start()]}: layout( is never closed")
-                index += 1
-                continue
-            if word in LINT_DENYLIST:
-                after = tokens[index + 1] if index + 1 < len(tokens) else None
-                before = tokens[index - 1].group() if index > 0 else ""
-                qualifier = word == "shared" and before != "." and after is not None and after.group("word")
-                if not qualifier:
-                    line = lines[token.start()]
-                    findings.append(LintFinding(line, word, source_lines[line - 1].strip()))
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.text == "layout" and token.kind == "word" and index + 1 < len(tokens) and tokens[index + 1].text == "(":
+            depth = 0
             index += 1
-    return findings
+            while index < len(tokens):
+                depth += {"(": 1, ")": -1}.get(tokens[index].text, 0)
+                if depth == 0:
+                    break
+                index += 1
+            if depth != 0:
+                raise ExtractError(f"line {token.line}: layout( is never closed")
+            index += 1
+            continue
+        if token.kind == "word" and token.text in LINT_DENYLIST:
+            after = tokens[index + 1] if index + 1 < len(tokens) else None
+            before = tokens[index - 1].text if index > 0 else ""
+            qualifier = token.text == "shared" and before != "." and after is not None and after.kind == "word"
+            if not qualifier:
+                findings.append(LintFinding(token.line, token.text, source_lines[token.line - 1].strip(), token.via))
+        index += 1
+    return sorted(findings, key=lambda f: (f.line, f.word))
 
 
 def load_line_map(fixture: Path) -> tuple[str, dict[str, int]]:
@@ -434,19 +839,31 @@ def load_line_map(fixture: Path) -> tuple[str, dict[str, int]]:
     try:
         data = json.loads(provenance.read_text(encoding="utf-8"))
         mapping = data["line_map"]
-        values = {key: int(mapping[key]) for key in ("header_cpp_line", "header_newlines", "body_cpp_line")}
-        label = f"{data['source_path']}@{data['source_revision']}"
+        values = {key: mapping[key] for key in ("header_cpp_line", "header_newlines", "body_cpp_line")}
+        label_parts = (data["source_path"], data["source_revision"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ExtractError(f"negative control {fixture.as_posix()} has no usable line_map in {provenance.name}: {error}") from None
-    return label, values
+    if not all(isinstance(part, str) and part for part in label_parts):
+        raise ExtractError(f"{provenance.name}: source_path and source_revision must be non-empty strings")
+    for key, value in values.items():
+        if type(value) is not int or value < 1:
+            raise ExtractError(f"{provenance.name}: line_map.{key} must be a positive integer, got {value!r}")
+    return f"{label_parts[0]}@{label_parts[1]}", values
 
 
 def _map(line_map: dict[str, int], composed_line: int) -> int:
     return Kernel("", "", "", "", line_map["header_cpp_line"], line_map["header_newlines"], line_map["body_cpp_line"]).cpp_line(composed_line)
 
 
+def _describe(finding: LintFinding) -> str:
+    origin = {"": "", "#define": " (a macro name)"}.get(finding.via, f" (from macro {finding.via})")
+    return f"{finding.word!r} is a layout-qualifier name used as an identifier{origin}: {finding.text}"
+
+
 def lint(args: argparse.Namespace) -> int:
     kernels = extract_all(Path(args.amaze_cpp), Path(args.recon_cpp))
+    negative = Path(args.negative_control)
+    label, line_map = load_line_map(negative)
     print(f"lint: layout-qualifier names used as identifiers ({', '.join(LINT_DENYLIST)})")
     failures = 0
     for kernel in kernels:
@@ -456,13 +873,8 @@ def lint(args: argparse.Namespace) -> int:
             continue
         failures += 1
         for finding in found:
-            print(
-                f"FAIL {kernel.name} line {finding.line} -> {kernel.source}:{kernel.cpp_line(finding.line)}: "
-                f"{finding.word!r} is a layout-qualifier name used as an identifier: {finding.text}"
-            )
+            print(f"FAIL {kernel.name} line {finding.line} -> {kernel.source}:{kernel.cpp_line(finding.line)}: {_describe(finding)}")
 
-    negative = Path(args.negative_control)
-    label, line_map = load_line_map(negative)
     found = [f for f in lint_source(_read(negative)) if f.word == LINT_CONTROL_WORD]
     if not found:
         print(f"FAIL negative control {negative.as_posix()} passed the lint: no {LINT_CONTROL_WORD!r} identifier found")
@@ -471,7 +883,7 @@ def lint(args: argparse.Namespace) -> int:
         first = found[0]
         print(
             f"NEGATIVE CONTROL OK: {negative.as_posix()} rejected: line {first.line} -> "
-            f"{label}:{_map(line_map, first.line)}: {first.word!r} used as an identifier: {first.text}"
+            f"{label}:{_map(line_map, first.line)}: {_describe(first)}"
         )
     print(f"{len(kernels)} kernels, {failures} failure(s)")
     return 1 if failures else 0
@@ -487,37 +899,50 @@ def run_glslang(glslang: str, path: Path) -> tuple[int, str]:
             errors="replace",
             timeout=GLSLANG_TIMEOUT_SEC,
             check=False,
+            creationflags=_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         return -1, f"cannot run {glslang}: {error}"
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
-def compile_control_verdict(code: int, log: str) -> tuple[bool, str]:
-    """The glslang negative control passes only when glslang ran, failed, and quoted `union`
-    in an ERROR line. A crash (negative exit) or an unrelated error is not proof of strictness."""
+def compile_control_verdict(code: int, log: str, fixture_text: str) -> tuple[bool, str]:
+    """The glslang negative control passes only when glslang ran, failed, and reported its
+    reserved-word error for `union` at a fixture line that holds `union` as a word. A crash
+    (negative exit), another error, or an #error message naming the word is not proof."""
     if code == 0:
         return False, "negative control compiled: the compiler is not strict"
     if code < 0:
         return False, f"glslang did not run or crashed (exit {code}): {log}"
-    named = COMPILE_CONTROL_ERROR.search(log)
-    if named is None:
-        return False, f"failed (exit {code}) without an ERROR quoting {COMPILE_CONTROL_WORD!r}:\n{log}"
-    return True, named.group(0).strip()
+    lines = normalize_newlines(fixture_text).split("\n")
+    for match in COMPILE_CONTROL_ERROR.finditer(log):
+        number = int(match.group(1))
+        if 1 <= number <= len(lines) and re.search(rf"\b{COMPILE_CONTROL_WORD}\b", lines[number - 1]):
+            return True, match.group(0).strip()
+    return False, (
+        f"failed (exit {code}) without a reserved-word error for {COMPILE_CONTROL_WORD!r} "
+        f"at a fixture line that holds it:\n{log}"
+    )
 
 
 def check(args: argparse.Namespace) -> int:
     kernels = extract_all(Path(args.amaze_cpp), Path(args.recon_cpp))
     negative = Path(args.negative_control)
     label, line_map = load_line_map(negative)
-    paths = write_kernels(kernels, Path(args.out_dir))
+    negative_text = _read(negative)
     try:
         version = subprocess.run(
-            [args.glslang, "--version"], capture_output=True, text=True, timeout=60, check=True
+            [args.glslang, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+            creationflags=_NO_WINDOW,
         ).stdout.strip().splitlines()
     except (OSError, subprocess.SubprocessError) as error:
         print(f"ERROR cannot run {args.glslang} --version: {error}", file=sys.stderr)
         return 2
+    paths = write_kernels(kernels, Path(args.out_dir))
     print(f"glslang: {version[0] if version else '(no version output)'}")
     print(f"mode: {args.glslang} -S comp <file> (OpenGL GLSL, no -V/-G/--target-env)")
 
@@ -534,7 +959,7 @@ def check(args: argparse.Namespace) -> int:
             print(f"  {kernel.name} line {line} -> {kernel.source}:{kernel.cpp_line(line)}")
 
     code, log = run_glslang(args.glslang, negative)
-    ok, detail = compile_control_verdict(code, log)
+    ok, detail = compile_control_verdict(code, log, negative_text)
     if ok:
         mapped = ", ".join(
             f"line {n} -> {label}:{_map(line_map, n)}"
@@ -551,7 +976,10 @@ def check(args: argparse.Namespace) -> int:
 
 def _write_fixture(out: Path, kernel: Kernel, text: str) -> None:
     data = text.encode("utf-8")
-    out.write_bytes(data)
+    try:
+        out.write_bytes(data)
+    except OSError as error:
+        raise ExtractError(f"cannot write {out}: {error}") from None
     print(f"wrote {out.as_posix()} sha256={hashlib.sha256(data).hexdigest()} bytes={len(data)}")
     print(f"source kernel sha256={hashlib.sha256(kernel.text.encode('utf-8')).hexdigest()}")
     print(f"line_map={json.dumps(kernel.line_map())}")
@@ -615,7 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "lint":
             return lint(args)
         return check(args)
-    except ExtractError as error:
+    except (ExtractError, OSError) as error:
         print(f"ERROR {error}", file=sys.stderr)
         return 2
 
