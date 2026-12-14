@@ -3469,15 +3469,16 @@ def test_nr1_adv_a1_a_proven_content_filter_outranks_an_earlier_legacy_line(tmp_
 
 
 def test_nr1_adv_a2_no_step_starts_after_the_deadline_and_cleanup_shares_one_grace(tmp_path):
-    # (i) the deadline already spent before Start: the child is never started (so never killed)
+    # (i) the deadline already spent before Start: the child is never started (so never killed). The kill seam runs in
+    # its own runspace (r2, pass 2 A2), so it counts its calls in a file, not in a script variable.
+    kills = tmp_path / "a2-start-kills.txt"
     line = _nr1_pwsh(tmp_path, "a2-start.ps1", (
         f". '{REFUSAL_HELPER}'\n"
-        "$script:killed = 0\n"
-        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) $script:killed++; $proc.Kill($tree) }\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) [IO.File]::AppendAllText('" + str(kills) + "', 'k'); $proc.Kill($tree) }\n"
         "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) 1e9 }\n"
         "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 30') -StdinText 'x' -TimeoutMs 3000\n"
-        "'R=' + [string]($null -eq $r) + '|K=' + $script:killed\n"))
-    assert line == "R=True|K=0", line
+        "'R=' + [string]($null -eq $r)\n"))
+    assert line == "R=True" and not kills.exists(), line
     # (ii) two kill attempts that each take 300 ms and fail, the child alive for both reaps: one 2000 ms grace in total
     line = _nr1_pwsh(tmp_path, "a2-grace.ps1", (
         f". '{REFUSAL_HELPER}'\n"
@@ -3581,6 +3582,169 @@ def test_nr1_adv_a7_the_candidate_scan_is_linear_in_the_repeated_lines(tmp_path)
         assert k == "K=provider-content-filter", line
         times[n] = float(ms[len("MS="):])
     assert times[24000] / max(times[6000], 1.0) < 9, times
+
+
+# ---- NARROWED-1 r2, adversary pass 2 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r1-de25d1e0) ----
+def test_nr1_adv2_a2_a_kill_that_blocks_past_the_grace_still_returns_within_it(tmp_path):
+    # pass 2 A2, its exact input: the tree kill blocks 2500 ms and then fails, the child stays alive. The kill call ran on
+    # the caller's thread, so it alone carried the termination past the 2000 ms grace, and a second kill then started
+    # after the grace was spent. The kill is bounded by the grace: the call returns within it, no second kill starts,
+    # and the live child is registered as unconfirmed with its handle kept.
+    calls = tmp_path / "a2-kills.txt"
+    line = _nr1_pwsh(tmp_path, "adv2-a2-block.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($p, $tree) [IO.File]::AppendAllText('" + str(calls) + "', [string]$tree + ';'); "
+        "if ($tree) { Start-Sleep -Milliseconds 2500 }; throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+        "$owned = ($u.Count -eq 1) -and ($null -ne $u[0].Process)\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms + '|N=' + $u.Count + '|R=' + $(if ($u.Count) { $u[0].Reason } else { '' }) + '|OWNED=' + $owned\n"))
+    f = dict(kv.split("=", 1) for kv in line.split("|"))
+    assert f["OK"] == "False" and f["N"] == "1" and f["R"] == "process-survived-kill" and f["OWNED"] == "True", line
+    assert int(f["MS"]) <= 2000 + 250, line
+    # the second (single) kill never started: the grace was spent while the tree kill was still running
+    assert calls.read_text(encoding="utf-8") == "True;", (calls.read_text(encoding="utf-8"), line)
+
+
+def test_nr1_adv2_a2_the_kill_duration_is_charged_to_the_one_grace_sweep(tmp_path):
+    # TIMING_SWEEP: the grace clock seam reads (real + d) once the tree kill has been called, modelling a kill call that
+    # took d ms. Sweep d across the grace G (both sides, far from its edge) against a live child whose kills fail: the
+    # rest of the termination gets only G - d, and the single kill starts iff some of the grace is left.
+    G = 1000
+    sweep = [0, 200, 400, 600, 800, 1200, 1600, 2400]
+    rows = []
+    for d in sweep:
+        calls = tmp_path / f"a2-sweep-{d}.txt"
+        line = _nr1_pwsh(tmp_path, f"adv2-a2-sweep-{d}.ps1", (
+            f". '{REFUSAL_HELPER}'\n"
+            f"$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = {G}\n"
+            "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($p, $tree) [IO.File]::AppendAllText('" + str(calls) + "', [string]$tree + ';'); throw 'Access is denied' }\n"
+            "$script:LANE_BOUNDED_CHILD_GRACE_CLOCK_HOOK = { param($realMs, $point) $realMs + " + str(d) + " }\n"
+            "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' 3>$null\n"
+            "$ms = $sw.ElapsedMilliseconds\n"
+            "try { $p.Kill($true) } catch { }\n"
+            "'OK=' + $ok + '|MS=' + $ms\n"))
+        f = dict(kv.split("=", 1) for kv in line.split("|"))
+        rows.append((d, f["OK"], int(f["MS"]), calls.read_text(encoding="utf-8")))
+    slack = 350  # the kill seam's own runspace start and this host's scheduling noise
+    bad = [r for r in rows if r[1] != "False" or r[2] > max(0, G - r[0]) + slack
+           or r[3] != ("True;False;" if r[0] < G else "True;")]
+    assert not bad, (bad, rows)
+
+
+def test_nr1_adv2_a2_no_child_runs_on_when_the_deadline_passes_during_its_start(tmp_path):
+    # pass 2 A2, the start check-to-call gap: the check passed with 1 ms left, and the parent resumed past the deadline
+    # just before Process.Start. The deadline is re-read once the child exists: past it, the child goes straight to
+    # cleanup and nothing is written to it.
+    clock = "{ param($realMs, $point) if ($point -ceq 'start') { 2999 } elseif ($point -ceq 'started') { 3050 } else { $realMs } }"
+    r, ms = _nr1_bounded(tmp_path, "adv2-a2-started", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"],
+                         1, 3000, clock)
+    assert r is None, (r, ms)
+    # control: the same child with the deadline intact returns its output
+    r, _ = _nr1_bounded(tmp_path, "adv2-a2-started-control", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"],
+                        1, 3000, "{ param($realMs, $point) $realMs }")
+    assert r == "ok", r
+
+
+def test_nr1_adv2_a2_a_call_that_overruns_its_bound_is_recorded(tmp_path):
+    # pass 2 A2, the gap no check can close (the parent descheduled between a grant and its call): the wall clock of the
+    # call past TimeoutMs + the grace is recorded as an unconfirmed entry, so it reaches the receipt; a call inside the
+    # bound records nothing.
+    out = []
+    for label, sleep, timeout_ms in (("over", 1800, 1000), ("inside", 0, 20000)):
+        line = _nr1_pwsh(tmp_path, f"adv2-a2-overrun-{label}.ps1", (
+            f". '{REFUSAL_HELPER}'\n"
+            "$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = 300\n"
+            + (f"$script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = {{ Start-Sleep -Milliseconds {sleep} }}\n" if sleep else "") +
+            "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoLogo', '-NoProfile', '-Command', \"[Console]::Out.Write('ok')\") "
+            f"-StdinText '' -TimeoutMs {timeout_ms} 3>$null\n"
+            "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+            "'R=' + [string]$r + '|N=' + $u.Count + '|REASONS=' + (@($u | ForEach-Object { $_.Reason }) -join ',')\n"))
+        out.append((label, dict(kv.split("=", 1) for kv in line.split("|"))))
+    over, inside = out[0][1], out[1][1]
+    assert over["R"] == "" and "deadline-overrun" in over["REASONS"].split(","), out
+    assert inside["R"] == "ok" and inside["N"] == "0", out
+
+
+_ADV2_A4_PS = r"""
+$ErrorActionPreference = 'Stop'
+. 'HELPER'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$rights = [Security.AccessControl.FileSystemRights]'ReadAttributes,ReadData,ReadExtendedAttributes,Traverse'
+$nb = (Get-Date).ToUniversalTime().AddMinutes(-1)
+function Deny([string]$Path) {
+    $di = [IO.DirectoryInfo]::new($Path)
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($di)
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new($me, $rights, 'Deny')
+    $acl.AddAccessRule($rule)
+    [IO.FileSystemAclExtensions]::SetAccessControl($di, $acl)
+    return , @($di, $rule)
+}
+function Undeny($Pair) {
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($Pair[0])
+    $null = $acl.RemoveAccessRule($Pair[1])
+    [IO.FileSystemAclExtensions]::SetAccessControl($Pair[0], $acl)
+}
+foreach ($case in 'denied', 'denied-one-file', 'readable-one-file') {
+    $root = Join-Path 'TMP' ('sessions-' + $case)
+    $deny = @()
+    try {
+        $hidden = [IO.Path]::Combine($root, 'YDAY')
+        $null = [IO.Directory]::CreateDirectory($hidden)
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($root, 'TDAY'))
+        if ($case -ceq 'denied') { [IO.File]::Copy('ROLLOUT', [IO.Path]::Combine($hidden, 'rollout-2026-01-01T00-00-00-SID.jsonl')) }
+        [IO.File]::Copy('ROLLOUT', [IO.Path]::Combine($root, 'TDAY', 'rollout-2026-01-01T00-00-01-SID.jsonl'))
+        # a Deny on the day folder AND its month folder: Directory.Exists and File.Exists both read false (measured)
+        if ($case -cne 'readable-one-file') { $deny += , (Deny $hidden); $deny += , (Deny ([IO.Path]::GetDirectoryName($hidden))) }
+        $state = Get-LaneLocalPathState -Path $hidden
+        $gone = Get-LaneLocalPathState -Path ([IO.Path]::Combine($root, '1999', '01', '01'))
+        $k = Find-CodexRolloutProviderEventKind -SessionId 'SID' -Root $root -NotBefore $nb
+        ('CASE|{0}|state={1}|absent={2}|kind={3}' -f $case, $state, $gone, [string]$k)
+    } finally {
+        foreach ($pair in $deny) { Undeny $pair }
+    }
+}
+"""
+
+
+def test_nr1_adv2_a4_an_acl_denied_day_folder_reads_unreadable_never_missing(tmp_path):
+    # pass 2 A4, its exact shape: a matching rollout in yesterday's AND today's day folder, and an ACL that denies this
+    # user metadata access to yesterday's folder (and its month folder, which is what makes Exists() read false).
+    # Exists() collapsed the denial into 'missing', so today's file counted as the only match and proved the kind. A
+    # denied folder reads 'unreadable' and the lookup fails closed; an absent folder still reads 'missing'.
+    if os.name != "nt":
+        pytest.skip("Windows ACLs")
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text(_content_filter_rollout(sid=sid)[1], encoding="utf-8", newline="")
+    now = datetime.now()
+    yday = datetime.fromtimestamp(now.timestamp() - 86400)
+    script = tmp_path / "adv2-a4.ps1"
+    script.write_text(_ADV2_A4_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("TMP", str(tmp_path))
+                      .replace("ROLLOUT", str(rollout)).replace("SID", sid)
+                      .replace("YDAY", yday.strftime("%Y', '%m', '%d")).replace("TDAY", now.strftime("%Y', '%m', '%d")),
+                      encoding="utf-8", newline="")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], text=True,
+                         capture_output=True, timeout=120)
+    assert out.returncode == 0, out.stderr + out.stdout
+    cases = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("CASE|"):
+            parts = line.split("|")
+            cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
+    assert set(cases) == {"denied", "denied-one-file", "readable-one-file"}, out.stdout
+    for label in ("denied", "denied-one-file"):
+        assert cases[label]["state"] == "unreadable" and cases[label]["absent"] == "missing", (label, cases[label])
+        assert cases[label]["kind"] == "", (label, cases[label])
+    # control: the same folder readable, one matching rollout in today's folder: the kind is proved
+    c = cases["readable-one-file"]
+    assert c["state"] == "ok" and c["absent"] == "missing" and c["kind"] == "provider-content-filter", c
 
 
 def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):
