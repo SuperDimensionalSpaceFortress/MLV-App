@@ -1361,10 +1361,24 @@ function Get-VenueRollbackKeep {
     #>
     param($Hist, [long]$Ts, [long]$LaunchTs, [long]$ReadyTs, [bool]$ReadyRcvLate)
     if ($Ts -eq $LaunchTs -and $ReadyRcvLate) { return 0 }
+    # r21 (sol r20 B1): the ANCHOR, the line stamped -Ts that opened the rolled-back interval, is evidence whatever its receipt. The child names a stamp in 'HALT late'
+    # only after its own post-write stamp found that line delivered in time (its late record is set at the FIRST late delivery, and it writes a later line only after a
+    # timely one), and on the unconfirmed path the interval's start is the line the candidate after it confirmed (or one received in time). Either stamp bounds the
+    # delivery, so one in time is enough (r17b A1 is the receipt's half of the same rule). The anchor is exempt only when it is ONE line: when READY or a second line
+    # carries the same stamp (r17b A7's row), which of them opened the interval is unknown and each is judged by its receipt, as before. Never at the launch (no line).
+    $anchor = -1
+    if ($Ts -ne $LaunchTs -and $Ts -ne $ReadyTs) {
+        for ($i = 0; $i -lt $Hist.Count; $i++) {
+            $hs = [long]$Hist[$i][0]
+            if ($hs -gt $Ts) { break }
+            if ($hs -eq $Ts) { if ($anchor -ge 0) { $anchor = -1; break }; $anchor = $i }
+        }
+    }
     $keep = 0
     for ($i = 0; $i -lt $Hist.Count; $i++) {
         $h = $Hist[$i]
-        if ($null -ne $h[3]) { if ([long]$h[0] -ge $Ts -and [long]$h[3] -gt [long]$h[4]) { break } }
+        if ($i -eq $anchor) { }
+        elseif ($null -ne $h[3]) { if ([long]$h[0] -ge $Ts -and [long]$h[3] -gt [long]$h[4]) { break } }
         elseif ([long]$h[0] -gt $Ts) { break }
         $keep = $i + 1
     }
@@ -1687,7 +1701,14 @@ function Invoke-VenueArtifactHashChild {
             $closed = $null
             $blind = [bool]$script:VenueTestDrainBlindOnce -or ([double]([Diagnostics.Stopwatch]::GetTimestamp() - $launchTs) * 1000.0 / $freq -lt [double]$script:VenueTestDrainBlindUntilMs)
             $script:VenueTestDrainBlindOnce = $false
+            # r21 (sol r20 B2): set when the fixed end interrupted this drain ($drainCutTs: the counter read that found the end passed)
+            $drainCut = $false; $drainCutTs = [long]0
             while ($null -eq $v -and $pending.IsCompleted -and -not $blind) {
+                # r21 (sol r20 B2): a backlog of queued records (each judged by its own ticks, never by the clock) could hold the end's decision past the fixed end for as
+                # long as the drain takes. Between records the counter is read: once it is past the end, no further record is taken and the drain is judged as one that
+                # found nothing, by that read (below): the end (or an interval that expired before it), and termination starts. The first record of a drain is always taken,
+                # so the decision comes at most one record after the end, whatever the backlog.
+                if ($moved) { $drainCutTs = [Diagnostics.Stopwatch]::GetTimestamp(); if ($drainCutTs -gt $endTs) { $drainCut = $true; break } }
                 if ($pending.Status -ne [Threading.Tasks.TaskStatus]::RanToCompletion) { $closed = 'protocol'; $detail = 'its output could not be read'; break }
                 $line = $pending.Result
                 # r17 (sol r16 B1): the pump's [line, received tick]
@@ -1757,6 +1778,8 @@ function Invoke-VenueArtifactHashChild {
                 if ($kind -ceq 'LINE' -and $script:VenueTestPostLineDelayMs -gt 0) { $stallMs = $script:VenueTestPostLineDelayMs; $script:VenueTestPostLineDelayMs = 0; [Threading.Thread]::Sleep($stallMs) }
             }
             if ($null -ne $v) { break }
+            # r21 (sol r20 B2): a drain the end interrupted is judged as an empty one, by the read that found the end passed (past the end: no settle, below)
+            if ($drainCut) { $nowTs = $drainCutTs; $moved = $false }
             $bound = $(if ($ready) { $lastTs + $stallTicks } else { $launchTs + $startTicks })
             if (-not $moved -or $null -ne $closed) {
                 # r12 (sol r11 B2, pass 22 A4): an EOF or a fault is judged by a counter read taken AFTER the drain that found it (the read before it may be stale by
