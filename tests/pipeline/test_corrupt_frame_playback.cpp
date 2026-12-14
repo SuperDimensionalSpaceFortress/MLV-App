@@ -1125,10 +1125,13 @@ TEST(CorruptFramePlayback, R4_A1p5_TheTimerIncludesTheSentinelLockWait)
     ASSERT_EQ( 0, mismatches );
 }
 
-// Adversary pass-5 A1 on 6f72c6e5 (live): another thread holds g_mutexFind when the foreground's visit to a known-bad
-// frame starts. The visit cannot return before that lock is released, and the wait is inside its timed interval: the
-// time outside the timer (taken around the whole call) exceeds the timed time by no more than the read-back.
-TEST(CorruptFramePlayback, R4_A1p5_ALockHeldWhenTheVisitStartsIsTimed)
+// Adversary pass-5 A1 on 6f72c6e5 and pass-6 A1/A2/A5 on 601fdca9 (live): another thread (a publishing worker) holds
+// g_mutexFind for 400 ms when the foreground visits a known-bad frame. The reader's known-bad shortcut takes no cache
+// lock, so the visit must neither be charged that hold (pass-6 A1: a sentinel planted under the lock inside the timer
+// charged it) nor wait for it outside its timer (pass-5 A1 / pass-6 A2: a sentinel planted or read back under the lock
+// outside the timer absorbed it untimed). The visit returns, timed within the 41.7 ms known-bad budget, while the lock
+// is still held. (Only a foreground descheduled for the whole 400 ms hold could make this row read a release.)
+TEST(CorruptFramePlayback, R4_A1p6_AWorkerHoldingTheCacheLockIsNeitherChargedNorHidden)
 {
     Workspace ws;
     ASSERT_TRUE( ws.ready() );
@@ -1140,22 +1143,26 @@ TEST(CorruptFramePlayback, R4_A1p5_ALockHeldWhenTheVisitStartsIsTimed)
     ops.visit( 4 );   // the failed decode marks frame 4 bad
     ASSERT_TRUE( ops.knownBad( 4 ) );
     std::atomic<bool> held( false );
+    std::atomic<bool> released( false );
     std::thread holder( [&]
     {
         pthread_mutex_lock( &ops.video->g_mutexFind );
         held = true;
         std::this_thread::sleep_for( std::chrono::milliseconds( 400 ) );
+        released = true;
         pthread_mutex_unlock( &ops.video->g_mutexFind );
     } );
     while( !held ) std::this_thread::yield();
     const auto start = std::chrono::steady_clock::now();
     const double timed = ops.visit( 4 );
+    const bool releasedAtReturn = released;
     const double outside = msSince( start );
     holder.join();
-    std::fprintf( stderr, "R4 A1p5 live: timed %.1f ms, around the call %.1f ms, shortcut %d\n", timed, outside,
-                  ops.lastVisitTookShortcut() ? 1 : 0 );
+    std::fprintf( stderr, "R4 A1p6 live: timed %.1f ms, around the call %.1f ms, lock released at return %d, shortcut %d\n",
+                  timed, outside, releasedAtReturn ? 1 : 0, ops.lastVisitTookShortcut() ? 1 : 0 );
     ASSERT_TRUE( ops.lastVisitTookShortcut() );
-    ASSERT_TRUE( outside - timed <= 50.0 );
+    ASSERT_TRUE( !releasedAtReturn );
+    ASSERT_TRUE( timed <= 41.7 );
 }
 
 // Adversary pass-5 A3 on 6f72c6e5 (live): a good frame copied out of a worker's cache slot is served by the cache and
