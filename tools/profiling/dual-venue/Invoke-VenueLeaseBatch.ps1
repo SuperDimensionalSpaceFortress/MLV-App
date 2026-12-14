@@ -371,11 +371,17 @@ foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -Li
 # lease. When the leaf of -QuietScript or -LegScript holds '~', it is judged again on [IO.Path]::GetFullPath, the very name pwsh -File tests. The expansion is a metadata lookup
 # of the path the Test-Path above has just found, like the real um-run.ps1 comparison below. -ExportBudgetScript (an offline seam with no startup read) keeps the lexical rule;
 # an alias of a .ps1x budget seam stays OPEN, card=owed.
+# r10 pass 1 (adversary-84818a45.json A5): .NET expands when the full path holds a '~' ANYWHERE (an ancestor alias CTOUCH~1 makes it expand a custom short leaf QUIET.PS1 with
+# no '~' of its own), so that is the trigger here too (Test-VenueScriptPs1Expanded; the expander is a parameter so the rule is tested without a custom short name).
+function Test-VenueScriptPs1Expanded([string]$Path, [scriptblock]$Expand) {
+    $lexical = try { Get-LexicalFullPath ($Path.Replace('/', '\')) } catch { return [pscustomobject]@{ ok = $true; name = $Path } }
+    if (-not $lexical.Contains('~')) { return [pscustomobject]@{ ok = $true; name = $lexical } }
+    $expanded = try { [string](& $Expand $lexical) } catch { '' }
+    [pscustomobject]@{ ok = $expanded.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase); name = $expanded }
+}
 foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript))) {
-    $spelled = ([string]$named[1]).Replace('/', '\')
-    if (-not [IO.Path]::GetFileName($spelled).Contains('~')) { continue }
-    $expanded = try { [IO.Path]::GetFullPath($spelled) } catch { '' }
-    if (-not $expanded.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' is the short name of '$expanded', which does not end in .ps1: pwsh -File expands the name and refuses that file" }
+    $judged = Test-VenueScriptPs1Expanded ([string]$named[1]) { param($p) [IO.Path]::GetFullPath($p) }
+    if (-not $judged.ok) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' is the short name of '$($judged.name)', which does not end in .ps1: pwsh -File expands the name and refuses that file" }
 }
 # r8 pass 1 (adversary-42be4245.json A1): a script pwsh -File launches must be a file at the path pwsh -File opens, the .NET one. 'FileSystem::C:\...\Invoke-VenueLeg.ps1' is a Leaf
 # to Test-Path, but [IO.Path]::GetFullPath reads it as a folder under the current directory: the leg checkout above it did not exist, the commitment check had nothing to judge,
@@ -1912,13 +1918,22 @@ $gate = 'off'
     catch { "LEG_GONE the leg script '$legScript' cannot be read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
     if (@($scriptErrors).Count) { "LEG_GONE the leg script '$legScript' does not parse ($((@($scriptErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
     Test-LegRequirements $scriptAst "the leg script '$legScript'"
+    # r10 pass 1 (adversary-84818a45.json A1): the r6 wildcard guard (below) is decided by the leg script's OWN text. The leg now finds its checkout with Resolve-Path -LiteralPath
+    # (r10, A3), so a checkout under co[1] is the folder read here, and refusing it refused a valid batch. A leg from an older checkout still resolves with a wildcard, so a path
+    # holding a wildcard character fails closed while any Resolve-Path in the leg (parsed, never run; comments are not commands) lacks -LiteralPath.
+    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($legRepo)) {
+        $wildResolve = @($scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Resolve-Path', 'rvpa') -icontains [string]$n.GetCommandName() -and
+                -not @($n.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and (@('PSPath', 'LP') -icontains $_.ParameterName -or 'LiteralPath'.StartsWith([string]$_.ParameterName, [StringComparison]::OrdinalIgnoreCase)) -and $_.ParameterName }).Count }, $true))
+        if ($wildResolve.Count) { "GATE_UNKNOWN the leg checkout path '$legRepo' holds a wildcard character, and the leg script resolves a path with a wildcard Resolve-Path (line $($wildResolve[0].Extent.StartLineNumber)), so it may read another folder"; exit 0 }
+    }
 }
 # r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 322), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
 # that is not there now went away during the run (renamed, unmounted, deleted): the leg will not load, which is not "no check" (NO_CHECK reads as success). Off the offline seam only.
 if (-not $seam -and $legRepo) {
     # r6 (adversary-8ac44c9f.json A6): the leg finds its checkout with a wildcard Resolve-Path (Invoke-VenueLeg.ps1:134), so a checkout path holding a wildcard character
     # (C:\review\co[1]) may be another folder to the leg (co1) than the literal one read here: which checkout the leg reads is unknown, so the check fails closed
-    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($legRepo)) { "GATE_UNKNOWN the leg checkout path '$legRepo' holds a wildcard character, and the leg resolves its checkout with a wildcard Resolve-Path, so it may read another folder"; exit 0 }
+    # r10 pass 1 (adversary-84818a45.json A1): with a leg script to parse, Test-LegScriptParses decides this from the leg's own text; with none, which checkout a leg reads is unknown
+    if (-not $legScript -and [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($legRepo)) { "GATE_UNKNOWN the leg checkout path '$legRepo' holds a wildcard character, and the leg resolves its checkout with a wildcard Resolve-Path, so it may read another folder"; exit 0 }
     Assert-Room
     if (-not (Test-Path -LiteralPath $legRepo -PathType Container)) { 'LEG_GONE the checkout folder is gone'; exit 0 }
     Assert-Room
