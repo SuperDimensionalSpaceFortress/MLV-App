@@ -338,8 +338,11 @@ foreach ($pathArg in @(@('-PinFile', $PinFile), @('-EvidenceDir', $EvidenceDir))
 }
 $PinFile = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinFile))
 $evidenceFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir)).TrimEnd('\', '/')
-if ($PinFile.Equals($evidenceFull, [System.StringComparison]::OrdinalIgnoreCase) -or
-    $PinFile.StartsWith($evidenceFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+# r9 (r9 re-pass A1): an EXACT-case prefix only. Two paths that differ by case may be distinct directories (a
+# case-sensitive NTFS directory), so a different spelling is left to the file-system marker below, which applies
+# the file system's own case rules.
+if ($PinFile.Equals($evidenceFull, [System.StringComparison]::Ordinal) -or
+    $PinFile.StartsWith($evidenceFull + '\', [System.StringComparison]::Ordinal)) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is inside -EvidenceDir '$evidenceFull' (the evidence would overwrite it)"; exit 2
 }
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null

@@ -897,11 +897,16 @@ foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
     # read and the end of both checks; otherwise it is taken again (at most 20 times, then the harness fails loudly).
     $kept = $null
     for ($attempt = 0; $attempt -lt 20 -and $null -eq $kept; $attempt++) {
+        # r9 re-pass A17: the elapsed time is also read from a monotonic Stopwatch, so a wall clock that is stepped
+        # between the read and the check cannot make a bad measurement look quick.
+        $monotonic = [System.Diagnostics.Stopwatch]::new()
         do { $now = [DateTime]::UtcNow } while (($now.Ticks % 10000000) -gt 2000000)
+        $monotonic.Restart()
         $ahead = [DateTime]::new($now.AddDays(1).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
         $old = [DateTime]::new($now.AddDays(-7).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
         $measured = @([bool](Test-CodexFetchedAtFresh $ahead), [bool](Test-CodexFetchedAtFresh $old))
-        if (([DateTime]::UtcNow - $now).TotalMilliseconds -le 500) { $kept = $measured }
+        $wallMs = ([DateTime]::UtcNow - $now).TotalMilliseconds
+        if ($monotonic.ElapsedMilliseconds -le 500 -and $wallMs -ge 0 -and $wallMs -le 500) { $kept = $measured }
     }
     if ($null -eq $kept) { throw 'no uninterrupted measurement in 20 attempts' }
     $result[$pair[0]] = $kept
@@ -5060,10 +5065,11 @@ def test_codex_pin_provenance_fields_are_well_formed_and_consistent_with_the_pro
     assert pin["gate"]["writeProbe"].startswith("DENIED"), pin["gate"]["writeProbe"]
     # r9 (r9 pass A7): the entries are compared whole ("; " separated), never as substrings, so
     # model=gpt-6.2-solar cannot stand in for model=gpt-6.2-sol.
+    # (r9 re-pass A13: any positive ok count is a valid record; the promoter emits ok=<n> for n shell events.)
     entries = pin["gate"]["execProbe"].split("; ")
     assert len(entries) == len(pin["probedModels"]), entries
-    for model in pin["probedModels"]:
-        assert f"EXEC_OK ok=1 rejected=0 model={model}" in entries, (model, entries)
+    for model, entry in zip(pin["probedModels"], entries):
+        assert re.fullmatch(r"EXEC_OK ok=[1-9][0-9]* rejected=0 model=" + re.escape(model), entry), (model, entry)
 
 
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
@@ -5650,6 +5656,20 @@ def test_codex_pin_promoter_refuses_a_pin_file_physically_below_the_evidence_dir
     assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
     assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
     assert not [p.name for p in ev_dir.iterdir() if p.name.startswith(".pin-guard-")], "the marker is removed"
+
+
+def test_codex_pin_promoter_decides_a_differently_cased_pin_spelling_by_the_file_system_not_a_string_compare(tmp_path):
+    # r9 (r9 re-pass A1, Promote-CodexPin.ps1:342): the lexical containment check compared OrdinalIgnoreCase, which
+    # equates the distinct siblings evidence and Evidence of a case-sensitive directory. Only an exact-case prefix is
+    # refused lexically now; a differently cased spelling reaches the file-system marker, which applies the file
+    # system's own case rules (here, case-insensitive NTFS: the same directory, so still refused, but BY THE MARKER).
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    pin_file = Path(str(ev_dir).upper()) / "codex-pin.json"
+    pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "through another spelling of it" in log, log
+    assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
 
 
 def test_codex_pin_promoter_accepts_a_pin_file_beside_the_evidence_dir_through_a_junction(tmp_path):
