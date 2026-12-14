@@ -2531,6 +2531,8 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         f"$Prompt = [IO.File]::ReadAllText('{tmp_path / 'w.prompt.txt'}')\n"
         f"$exitCode = {exit_code}\n"
         f"$timedOut = {'$true' if timed_out else '$false'}\n"
+        # Invoke-Lane sets $failure = $null long before the K4 block (NARROWED-1 r2 pass on c998a5d6 A6 reads it there)
+        "$failure = $null\n"
         f"$env:MLV_CODEX_SESSIONS_DIR = '{sessions}'\n"
         "$startedUtc = (Get-Date).ToUniversalTime().AddMinutes(-1)\n"
         "$codexAnswerEvidence = ''\n"
