@@ -1203,6 +1203,46 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("reached through a link", got[1])
         self.assertEqual(got[2:], ["PINNED", "held", "held", "moved"])
 
+    def test_r13_pass_a1_every_folder_on_the_way_is_checked_for_a_link_whatever_its_letter_case(self) -> None:
+        """adversary r13 pass A1 (blocker, on the r13 A3 fix): the final-path comparison ignores case, so in a CASE-SENSITIVE folder a junction 'Run' to its sibling 'run'
+        compared equal and the pin was taken. Every folder on the way is now checked by its OWN attributes ([VenueLegSpecNative]::LinkOnTheWay, called by the pin before
+        that comparison): a junction anywhere on the way is named, in any letter case of its spelling; a plain path names none. (Per-folder case sensitivity cannot be
+        switched on without elevation, so the walk is pinned directly and by its call site.)"""
+        base = self.case / "r13pa1"
+        real = base / "real"
+        (real / "deep").mkdir(parents=True)
+        j = base / "Run"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        body = (f"$a = [VenueLegSpecNative]::LinkOnTheWay('{j / 'deep' / 'gate.log'}'); "
+                f"$b = [VenueLegSpecNative]::LinkOnTheWay('{str(j).upper()}\\DEEP\\gate.log'); "
+                f"$c = [VenueLegSpecNative]::LinkOnTheWay('{real / 'deep' / 'gate.log'}'); "
+                f"$p = Lock-VenueChainOutputName -Path '{j / 'deep' / 'gate.log'}'; if ($p.pin) {{ $p.pin.Dispose() }}; "
+                "ConvertTo-Json -Compress -InputObject @([string]$a, [string]$b, [string]$c, [string]$p.state, [string]$p.reason)")
+        got = self.preflight(body)
+        self.assertEqual(os.path.normcase(got[0]), os.path.normcase(str(j)))
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(str(j)))
+        self.assertEqual(got[2], "")
+        self.assertEqual(got[3], "REFUSED")
+        self.assertIn("is a junction or symbolic link", got[4])
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertLess(text.index("string link = LinkOnTheWay(path);"), text.index("string fin = FinalPath(h, path);"), "the walk runs before the case-blind comparison")
+
+    def test_r13_pass_a3_a_relative_leg_script_is_resolved_from_the_powershell_location(self) -> None:
+        """adversary r13 pass A3 (major, on the r13 A2 helper): a relative -LegScript is the script the child runs from the POWERSHELL location, but the helper resolved it
+        with GetFullPath, against the process directory that Set-Location does not move, and so derived another checkout's strip folder. It now resolves it from the
+        PowerShell location, as the child does."""
+        repo = self.case / "repo-r13pa3"
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        (leg_dir / "Invoke-VenueLeg.ps1").write_text("# fixture", encoding="utf-8")
+        body = (f"Set-Location -LiteralPath '{repo}'; "
+                "ConvertTo-Json -Compress -InputObject @([string](Get-VenueLegDefaultStripDir -LegScript '.\\tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1'), [Environment]::CurrentDirectory)")
+        got = self.preflight(body)
+        self.assertNotEqual(os.path.normcase(got[1]), os.path.normcase(str(repo)), "the process directory must differ from the PowerShell location for this row to mean anything")
+        self.assertEqual(os.path.normcase(got[0]), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
+
     def test_r13_a3_a_run_dir_junction_re_pointed_during_the_probe_never_takes_the_append_into_the_spec(self) -> None:
         """adversary r12 A3 (blocker), end to end: -RunDir is a junction to folder A; folder B holds gate.log as a hard link to the judged spec. The probe (the stand-in, with the
         real append by name) re-points the RunDir junction to B and then appends to its -GateLog. Before the fix the pin held A\\gate.log only and the append reached the spec;
