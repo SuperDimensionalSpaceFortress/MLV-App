@@ -125,6 +125,26 @@ bool pumpUntil( Pred pred, int ms )
     return pred();
 }
 
+// r13 (hosted CI 3371b35b: W10 saw no open at all): a row that needs its worker STUCK INSIDE the opener cannot get it there
+// with a short real deadline alone. A worker the host deschedules past the deadline before it reaches the opener gives the
+// job up and enters nothing (the r3 start check), which is right, but then the row proves nothing. So the load is repeated,
+// once that worker has left, with the deadline doubled from firstMs, until the opener was entered (entered() grew).
+clipload::Result stallInsideOpener( clipload::ClipLoader &loader, const clipload::Job &j, const std::function<int()> &entered,
+                                    int firstMs )
+{
+    const int before = entered();
+    for( int ms = firstMs;; ms *= 2 )
+    {
+        const int stuckBefore = loader.abandonedRunning();
+        const clipload::Result res = loader.load( j, ms );
+        // an abandon can land just after the worker's last start check: that worker then enters the opener after the wait
+        // returned (the one stated exception), so wait for it to either enter or leave before judging this attempt
+        pumpUntil( [&]() { return entered() > before || loader.abandonedRunning() <= stuckBefore; }, 5000 );
+        if( entered() > before ) return res;
+        ASSERT_TRUE( ms < 6400 );   // no worker reached the opener in 6.4 s: fail instead of looping
+    }
+}
+
 // A seeded clip object, as test_raw_levels_validator.cpp builds it: no file, no path, so clipKey reads nothing.
 struct Clip
 {
@@ -274,12 +294,14 @@ TEST(ClipLoadWorker, W2_LateResultOfAbandonedJobIsFreedOnceOnWorker)
     LatchReleaser releaseAtEnd{ latch };
     FreeLog freed;
     Clip clip( 2048, 16200 );
+    std::atomic<int> entered{ 0 };
     clipload::ClipLoader loader(
-        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++entered; latch.wait(); return &clip.video; },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
     DrainAtEnd drainAtEnd{ latch, loader };
     const int wakeupsBefore = clipload::ClipLoader::deliveredWakeups();
-    const clipload::Result res = loader.load( job( 1 ), 100 );
+    // r13: the late result this row frees needs a worker inside the opener, however the host schedules it
+    const clipload::Result res = stallInsideOpener( loader, job( 1 ), [&]() { return entered.load(); }, 100 );
     ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
     latch.release();
     ASSERT_TRUE( pumpUntil( [&]() { return freed.total() >= 1; }, 5000 ) );
@@ -297,10 +319,11 @@ TEST(ClipLoadWorker, W3_StaleGenerationResultIsDropped)
     FreeLog freed;
     Clip clipA( 2048, 16200 );
     Clip clipB( 2048, 16200 );
+    std::atomic<int> enteredA{ 0 };
     clipload::ClipLoader loader(
         [&]( const QString &path, int, int *, char * ) -> mlvObject_t *
         {
-            if( path == QStringLiteral( "seam:A" ) ) { slowA.wait(); return &clipA.video; }
+            if( path == QStringLiteral( "seam:A" ) ) { ++enteredA; slowA.wait(); return &clipA.video; }
             return &clipB.video;
         },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
@@ -309,7 +332,9 @@ TEST(ClipLoadWorker, W3_StaleGenerationResultIsDropped)
     clipload::Job b = job( 2 );
     b.path = QStringLiteral( "seam:B" );
     unsigned long long current = 1;
-    const clipload::Result ra = loader.load( a, 100, [&]() { return current == a.generation; } );
+    // r13: A's worker is inside the opener (its late result is what this row drops), however the host schedules it; the
+    // load is stalled, so its stillCurrent is never asked
+    const clipload::Result ra = stallInsideOpener( loader, a, [&]() { return enteredA.load(); }, 100 );
     ASSERT_TRUE( ra.outcome == clipload::Outcome::Stalled );
     current = 2;
     const clipload::Result rb = loader.load( b, 2000, [&]() { return current == b.generation; } );
@@ -490,8 +515,9 @@ TEST(ClipLoadWorker, W8_PastTheAbandonedCapANewLoadIsStalledWithoutStarting)
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
     DrainAtEnd drainAtEnd{ latch, loader };
     for( int i = 0; i < clipload::kMaxAbandonedRunning; ++i )
-        ASSERT_TRUE( loader.load( job( static_cast<unsigned long long>( i ), QStringLiteral( "seam:W8-%1" ).arg( i ) ), 30 ).outcome
-                     == clipload::Outcome::Stalled );
+        ASSERT_TRUE( stallInsideOpener( loader, job( static_cast<unsigned long long>( i ), QStringLiteral( "seam:W8-%1" ).arg( i ) ),
+                                        [&]() { return opens.load(); }, 30 ).outcome
+                     == clipload::Outcome::Stalled );   // r13: each worker is inside the opener, however the host schedules it
     ASSERT_EQ( clipload::kMaxAbandonedRunning, opens.load() );
     QElapsedTimer t;
     t.start();
@@ -532,7 +558,8 @@ static void runW10SameFileRefusal( int firstKeyDelayMs )
         if( delayNextKey.exchange( false ) ) std::this_thread::sleep_for( std::chrono::milliseconds( firstKeyDelayMs ) );
         return clipload::canonicalSidecarKey( path );
     } );
-    ASSERT_TRUE( loader.load( job( 1 ), 50 ).outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( stallInsideOpener( loader, job( 1 ), [&]() { return opensOfA.load(); }, 50 ).outcome
+                 == clipload::Outcome::Stalled );
     ASSERT_TRUE( loader.load( job( 3 ), 5000 ).outcome == clipload::Outcome::Stalled );
 #ifdef Q_OS_WIN
     ASSERT_TRUE( loader.load( job( 2, QStringLiteral( "SEAM:a" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
@@ -599,7 +626,8 @@ TEST(ClipLoadWorker, W12_DotSegmentSpellingOfAStuckFileIsRefused)
         [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
         []( mlvObject_t * ) {} );
     DrainAtEnd drainAtEnd{ latch, loader };
-    ASSERT_TRUE( loader.load( job( 1, QStringLiteral( "seam:dir/A" ) ), 50 ).outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( stallInsideOpener( loader, job( 1, QStringLiteral( "seam:dir/A" ) ), [&]() { return opens.load(); }, 50 ).outcome
+                 == clipload::Outcome::Stalled );   // r13
     ASSERT_TRUE( loader.load( job( 2, QStringLiteral( "seam:dir/./A" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
     ASSERT_TRUE( loader.load( job( 3, QStringLiteral( "seam:dir/x/../A" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
 #ifdef Q_OS_WIN
@@ -748,47 +776,76 @@ static R4A2SweepCounts runR4A2Sweep( const SweepRealDelayFn &realDelayMs )
             const bool readyBefore = finish + extra * c.fullReads < kDeadline;
             ++c.points;
             if( readyBefore ) ++c.adoptedPoints;
-            const int attempt = 0;
-            FakeClock clock;
-            FreeLog freed;
-            Clip clip( 2174, 16200 );
-            std::atomic<int> reads{ 0 };
-            const int delayMs = realDelayMs ? realDelayMs( extra, finish, attempt ) : 0;
-            clipload::ClipLoader loader(
-                [&clock, &clip, finish, delayMs]( const QString &, int, int *, char * ) -> mlvObject_t *
-                {
-                    if( delayMs > 0 ) std::this_thread::sleep_for( std::chrono::milliseconds( delayMs ) );
-                    clock.now.store( finish, std::memory_order_release );
-                    return &clip.video;
-                },
-                [&freed]( mlvObject_t *obj ) { freed.note( obj ); },
-                [&clock, extra, &reads]( mlvObject_t * ) { return advancingReader( clock, extra, &reads ); } );
-            loader.setClock( clock.fn() );
-            clipload::Job j = job( 1, QStringLiteral( "seam:sweep-%1-%2-%3" ).arg( extra ).arg( finish ).arg( attempt ) );
-            j.hasReceipt = true;
-            j.receipt = queuedReceipt();
-            j.policy = policy;
-            const clipload::Result res = loader.load( j, static_cast<int>( kDeadline ) );
-            if( readyBefore )
+            // One attempt at this point: true when it matched the oracle. *realTimerWon: an adopted point whose real wait
+            // reached the deadline first and ended exactly as a real deadline must (Stalled, Deadline, nothing handed over).
+            const auto attemptPoint = [&]( int attempt, bool *realTimerWon ) -> bool
             {
-                if( !( res.outcome == clipload::Outcome::Adopted && res.object == &clip.video && res.prefetch ) ) ++c.mismatches;
-            }
-            else
-            {
-                if( !( res.outcome == clipload::Outcome::Stalled && res.object == nullptr
-                       && res.stallReason == clipload::StallReason::Deadline ) )
+                *realTimerWon = false;
+                FakeClock clock;
+                FreeLog freed;
+                Clip clip( 2174, 16200 );
+                std::atomic<int> reads{ 0 };
+                const int delayMs = realDelayMs ? realDelayMs( extra, finish, attempt ) : 0;
+                clipload::ClipLoader loader(
+                    [&clock, &clip, finish, delayMs]( const QString &, int, int *, char * ) -> mlvObject_t *
+                    {
+                        if( delayMs > 0 ) std::this_thread::sleep_for( std::chrono::milliseconds( delayMs ) );
+                        clock.now.store( finish, std::memory_order_release );
+                        return &clip.video;
+                    },
+                    [&freed]( mlvObject_t *obj ) { freed.note( obj ); },
+                    [&clock, extra, &reads]( mlvObject_t * ) { return advancingReader( clock, extra, &reads ); } );
+                loader.setClock( clock.fn() );
+                clipload::Job j = job( 1, QStringLiteral( "seam:sweep-%1-%2-%3" ).arg( extra ).arg( finish ).arg( attempt ) );
+                j.hasReceipt = true;
+                j.receipt = queuedReceipt();
+                j.policy = policy;
+                const clipload::Result res = loader.load( j, static_cast<int>( kDeadline ) );
+                bool ok = true;
+                if( readyBefore )
                 {
-                    ++c.mismatches;
-                    std::printf( "[clip-load] R4 sweep mismatch finish=%lld extra=%lld outcome=%s\n",
-                                 static_cast<long long>( finish ), static_cast<long long>( extra ), clipload::outcomeName( res.outcome ) );
+                    ok = res.outcome == clipload::Outcome::Adopted && res.object == &clip.video && res.prefetch;
+                    if( !ok )
+                        *realTimerWon = res.outcome == clipload::Outcome::Stalled && res.stallReason == clipload::StallReason::Deadline
+                                        && res.object == nullptr && res.prefetch == nullptr && res.elapsedMs >= kDeadline;
                 }
-                // the late object is freed once, by the worker; nothing reaches the waiter
-                if( !pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) ) ++c.mismatches;
+                else
+                {
+                    if( !( res.outcome == clipload::Outcome::Stalled && res.object == nullptr
+                           && res.stallReason == clipload::StallReason::Deadline ) )
+                    {
+                        ok = false;
+                        std::printf( "[clip-load] R4 sweep mismatch finish=%lld extra=%lld outcome=%s\n",
+                                     static_cast<long long>( finish ), static_cast<long long>( extra ), clipload::outcomeName( res.outcome ) );
+                    }
+                    // the late object is freed once, by the worker; nothing reaches the waiter
+                    if( !pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) ) ok = false;
+                }
+                ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+                if( res.outcome == clipload::Outcome::Adopted ) ASSERT_EQ( 0, freed.total() );
+                ASSERT_TRUE( freed.total() <= 1 );   // never freed twice, whoever freed it
+                // no read starts at or after the deadline (A3 class): at most the one read that crossed it
+                if( !readyBefore && finish >= kDeadline ) ASSERT_EQ( 0, reads.load() );
+                return ok;
+            };
+            // r13: an attempt the real timer won says nothing about the fake-clock oracle, so the point is judged again
+            // (a fresh loader and job); only a result that contradicts the oracle on its own terms is a mismatch
+            constexpr int kAttempts = 3;
+            bool ok = false;
+            bool realTimerWon = false;
+            for( int attempt = 0; attempt < kAttempts; ++attempt )
+            {
+                ok = attemptPoint( attempt, &realTimerWon );
+                if( ok || !realTimerWon ) break;
+                ++c.retried;
             }
-            ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
-            if( res.outcome == clipload::Outcome::Adopted ) ASSERT_EQ( 0, freed.total() );
-            // no read starts at or after the deadline (A3 class): at most the one read that crossed it
-            if( !readyBefore && finish >= kDeadline ) ASSERT_EQ( 0, reads.load() );
+            if( !ok && realTimerWon )
+            {
+                ++c.hostSlow;
+                std::printf( "[clip-load] R4 sweep host-slow finish=%lld extra=%lld (the real timer won %d attempts)\n",
+                             static_cast<long long>( finish ), static_cast<long long>( extra ), kAttempts );
+            }
+            else if( !ok ) ++c.mismatches;
         }
     }
     std::printf( "[clip-load] R4 sweep points=%d adopted=%d mismatches=%d retried=%d hostSlow=%d fullReads=%d\n", c.points,
@@ -802,6 +859,7 @@ TEST(ClipLoadWorker, R4_A2_TimingSweepAdoptsOnlyAResultReadyBeforeTheDeadline)
     ASSERT_EQ( 123, c.points );
     ASSERT_TRUE( c.adoptedPoints > 0 && c.adoptedPoints < c.points );
     ASSERT_EQ( 0, c.mismatches );
+    ASSERT_TRUE( c.hostSlow < c.adoptedPoints );   // r13: the sweep saw real adoptions, it did not only excuse them
 }
 
 // r13: the same sweep with two points whose worker the host holds 250 real ms (> the 200 ms real timer): one only on its
@@ -1010,7 +1068,8 @@ TEST(ClipLoadWorker, R4_A7_ASharedSidecarIsNeverOpenedTwice)
             canonical.replace( QStringLiteral( "seam:link/" ), QStringLiteral( "seam:real/" ) );
             return clipload::sidecarStemKey( canonical );
         } );
-        ASSERT_TRUE( loader.load( job( 1, QStringLiteral( "seam:real/Take.one" ) ), 30 ).outcome == clipload::Outcome::Stalled );
+        ASSERT_TRUE( stallInsideOpener( loader, job( 1, QStringLiteral( "seam:real/Take.one" ) ), [&]() { return opens.load(); }, 30 )
+                         .outcome == clipload::Outcome::Stalled );   // r13
         const clipload::Result alias = loader.load( job( 2, QStringLiteral( "seam:link/Take.one" ) ), 5000 );
         ASSERT_TRUE( alias.outcome == clipload::Outcome::Stalled );
         ASSERT_TRUE( alias.stallReason == clipload::StallReason::Busy );
@@ -1079,12 +1138,15 @@ TEST(ClipLoadWorker, R4_A11_A8_StallReportAndStalledFileRecord)
         Latch latch;
         LatchReleaser releaseAtEnd{ latch };
         Clip clip( 2048, 16200 );
+        std::atomic<int> entered{ 0 };
         clipload::ClipLoader loader(
-            [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
+            [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++entered; latch.wait(); return &clip.video; },
             []( mlvObject_t * ) {} );
         DrainAtEnd drainAtEnd{ latch, loader };
         loader.setMaxAbandonedRunning( 1 );
-        const clipload::Result first = loader.load( job( 1, QStringLiteral( "seam:cap-1" ) ), 20 );
+        // r13: the cap is reached only by a worker still running (inside the opener), however the host schedules it
+        const clipload::Result first =
+            stallInsideOpener( loader, job( 1, QStringLiteral( "seam:cap-1" ) ), [&]() { return entered.load(); }, 20 );
         ASSERT_TRUE( first.stallReason == clipload::StallReason::Deadline );
         const clipload::Result capped = loader.load( job( 2, QStringLiteral( "seam:cap-2" ) ), 5000 );
         ASSERT_TRUE( capped.outcome == clipload::Outcome::Stalled );
