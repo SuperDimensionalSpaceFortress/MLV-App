@@ -1794,6 +1794,8 @@ if (-not $seam -and $legRepo) {
 }
 if ($legRepo) {
     $dv = [IO.Path]::Combine($legRepo, 'tools', 'profiling', 'dual-venue')
+    # r6 (adversary-5c360444.json A2): asked again here, so a leg script open that returned past the deadline starts no further read
+    Assert-Room
     $onDisk = Test-Path -LiteralPath ([IO.Path]::Combine($dv, 'venues.json')) -PathType Leaf
     Assert-Room
     if ($onDisk -and (Test-Path -LiteralPath ([IO.Path]::Combine($dv, 'venue-clip-consent.json')) -PathType Leaf)) { $gate = 'on' }
@@ -1834,11 +1836,29 @@ if (-not $seam -and $legRepo -and $gate -ceq 'off') {
         catch { "LEG_GONE the leg script '$legScript' went away during this check ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
     }
 }
-if (-not $seam -and $legRepo -and $legScript -and $gate -ceq 'on') {
-    $legModule = [IO.Path]::Combine([IO.Path]::GetDirectoryName($legScript), 'DualVenueRunner.psm1')
+# r6 (adversary-5c360444.json A3): and PARSED (never run): a module that opens but does not parse fails the leg's import under Stop just the same. Whether its functions answer the
+# commitment question as this runner's do stays this runner's module's call (one digest authority, adversary-b2f435be.json A5).
+# r6 (adversary-5c360444.json A5): the leg script and this module are probed once more right before DONE (Test-LegLoadable), so one lost during the check's reads is not a pass.
+    function Test-LegLoadable([bool]$Final) {
+    if ($Final) {
+        Assert-Room
+        try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+        catch { "LEG_GONE the leg script '$legScript' went away during this check ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    }
     Assert-Room
     try { $fs = [IO.FileStream]::new($legModule, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
     catch { "LEG_GONE the leg's module '$legModule' cannot be opened for read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    if ($Final) { return }
+    Assert-Room
+    $parseErrors = $null
+    try { [void][System.Management.Automation.Language.Parser]::ParseFile($legModule, [ref]$null, [ref]$parseErrors) }
+    catch { "LEG_GONE the leg's module '$legModule' cannot be read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    if (@($parseErrors).Count) { "LEG_GONE the leg's module '$legModule' does not parse ($((@($parseErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
+}
+$legLoad = -not $seam -and $legRepo -and $legScript -and $gate -ceq 'on'
+if ($legLoad) {
+    $legModule = [IO.Path]::Combine([IO.Path]::GetDirectoryName($legScript), 'DualVenueRunner.psm1')
+    Test-LegLoadable $false
 }
 if ($gate -cne 'on' -and $gate -cne 'off') { 'GATE_UNKNOWN ' + $gate; exit 0 }
 if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { 'NO_CHECK'; exit 0 }
@@ -1881,6 +1901,7 @@ if ($miss.Count) {
 Assert-Room
 $s2 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
 'HEAD_END ' + $(if ($s2.ok) { [string]$s2.headCommit } else { 'unreadable ' + [string]$s2.reason })
+if ($legLoad) { Test-LegLoadable $true }
 Assert-Room
 'DONE'
 '@
