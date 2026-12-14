@@ -3492,6 +3492,56 @@ bool MainWindow::everyFrameDisplayedPaintPending( bool *boundExpired )
     return pending;
 }
 
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (adversary A2 on 245169a5): the worker-prepared RGB8 image presentPlaybackPreparedFrame
+// converts on a display preview cache miss -- the owned QImage, else the prepared (or borrowed) buffer wrapped -- or a null image.
+// \a ownsData is set only with a non-null image.
+QImage MainWindow::playbackPrepPreparedSourceImage( const PlaybackPrepResult &result, bool *ownsData )
+{
+    if( !result.preparedOwnedImage.isNull() )
+    {
+        if( ownsData ) *ownsData = true;
+        return result.preparedOwnedImage;
+    }
+    const uint8_t *preparedImageData = nullptr;
+    if( !result.preparedImage.empty() )
+        preparedImageData = result.preparedImage.data();
+    else if( result.preparedBorrowedImage && result.preparedBorrowedImageSize > 0 )
+        preparedImageData = result.preparedBorrowedImage;
+    if( !preparedImageData ) return QImage();
+    QImage wrapped = playbackWrapRgb8Image( const_cast<uint8_t *>( preparedImageData ),
+                                            result.preparedWidth,
+                                            result.preparedHeight,
+                                            result.preparedBytesPerLine );
+    if( !wrapped.isNull() && ownsData ) *ownsData = false;
+    return wrapped;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (adversary A2 on 245169a5): whether the presenter would show nothing for \a result on the
+// CPU pixmap route -- no image to convert (its first present_nothing exit) or a null QPixmap conversion (its null-pixmap exit) --
+// decided BEFORE any paint wait, so such a result is never retained with its slot nor counted as a present-paint wait. Taken once per
+// result and stored on it (everyFrameCpuPresentProbe), under the decide-and-pop lock (the worker may replace the unconsumed results
+// otherwise); \a cpuPixmapRoute is sampled by the caller before that lock (no surface read under m_playbackPrepMutex). The probe
+// converts the same source the presenter does (playbackPrepPreparedSourceImage); a conversion input the probe cannot see (preview
+// cache, GPU-presentation rescale, the 16-bit fallback) is not classified and keeps the presenter's own exits.
+bool MainWindow::everyFramePrepCpuPresentShowsNothingLocked( PlaybackPrepResult &result, bool cpuPixmapRoute )
+{
+    if( result.everyFrameCpuPresentProbe != 0 ) return result.everyFrameCpuPresentProbe < 0;
+    const PlaybackPrepTask &task = result.task;
+    const bool inputIsPreparedSource = !task.displayPreviewCachingAllowed && !task.useGpuImagePresentation;
+    bool conversionNull = false;
+    bool preparedSourceNull = true;
+    if( cpuPixmapRoute && inputIsPreparedSource )
+    {
+        const QImage source = playbackPrepPreparedSourceImage( result, nullptr );
+        preparedSourceNull = source.isNull();
+        if( !preparedSourceNull ) conversionNull = QPixmap::fromImage( source ).isNull();
+    }
+    const bool showsNothing = playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource, preparedSourceNull,
+                                                                            task.gpu16PreviewActive, conversionNull );
+    result.everyFrameCpuPresentProbe = showsNothing ? -1 : 1;
+    return showsNothing;
+}
+
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the Drop Frame OFF tick hold (playbackHandling). The engine asks for no next frame while the
 // non-inline prep queue still owes a present -- a task pending, a result unconsumed, or (inside drawFrameReady's dispatch window,
 // whose accepted frame is about to be enqueued) the worker in flight -- or while the displayed frame's paint is still to come. Each
@@ -6551,14 +6601,18 @@ void MainWindow::onPlaybackPrepResultReady( void )
     // otherwise the decision is taken again on the fresh state (the paint state only moves pending -> not pending, on this thread,
     // so the second pass never holds on a stale sample). The surface read stays outside m_playbackPrepMutex (no new lock edge).
     bool everyFramePaintEscaped = false;
+    bool everyFramePresentsNothing = false;
     PlaybackPrepResult result;
     for( ;; )
     {
         bool everyFramePaintBoundExpired = false;
         const bool everyFramePaintPending = everyFrameDisplayedPaintPending( &everyFramePaintBoundExpired );
+        // r4 (adversary A2 on 245169a5): the CPU pixmap route, sampled outside the queue mutex like the paint state
+        const bool everyFrameCpuPixmapRoute = !GpuDisplayWindow::isActive() && !GpuDisplayViewport::isInstalledOn( ui->graphicsView );
         bool everyFrameHeldForPaint = false;
         uint64_t everyFrameHeldSerial = 0;
         everyFramePaintEscaped = false;
+        everyFramePresentsNothing = false;
         {
             std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
             if( m_playbackPrepResults.empty() ) return;
@@ -6567,10 +6621,14 @@ void MainWindow::onPlaybackPrepResultReady( void )
                 // r3 fix iteration 1 (adversary A3 on df91bcfe): only a result that will be presented waits for the paint; a stale
                 // (retired generation) one is popped now and dropped below, its render slot released at once
                 const PlaybackPrepTask &frontTask = m_playbackPrepResults.front().task;
+                const bool frontGenerationCurrent = playbackPrepCompletedResultShouldPresent(
+                    frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
+                // r4 (adversary A2 on 245169a5): nor one the presenter would show nothing for -- classified before the wait, only
+                // when it would otherwise wait, then popped and dropped below as a present-nothing (no slot kept, no wait counted)
+                everyFramePresentsNothing = everyFramePaintPending && frontGenerationCurrent
+                    && everyFramePrepCpuPresentShowsNothingLocked( m_playbackPrepResults.front(), everyFrameCpuPixmapRoute );
                 everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(
-                    everyFramePaintPending,
-                    playbackPrepCompletedResultShouldPresent(
-                        frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) ) );
+                    everyFramePaintPending, frontGenerationCurrent, everyFramePresentsNothing );
                 everyFramePaintEscaped = everyFramePaintBoundExpired;
                 everyFrameHeldSerial = frontTask.requestSerial;
             }
@@ -6621,6 +6679,30 @@ void MainWindow::onPlaybackPrepResultReady( void )
         m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
         m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
         postEveryFramePresentRetryIfQueued();   // r1 fix iteration 1 (adversary A1): a current result behind this stale one
+        return;
+    }
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (adversary A2 on 245169a5): a current result classified before the paint wait as one
+    // the presenter would show nothing for is dropped here exactly as the presenter's present_nothing exits drop it -- counted with
+    // the present_nothing drops, its render slot released -- without ever entering the wait: no slot was retained for it and no
+    // present-paint wait was counted. It is never handed to a surface, so it creates no hand-off, no paint debt and no escape.
+    if( everyFramePresentsNothing )
+    {
+        m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );
+        const bool preparedEmpty = playbackPrepPreparedSourceImage( result, nullptr ).isNull();
+        logInteractionEvent(
+            QStringLiteral("draw_frame_ready.present_nothing"),
+            QStringLiteral("serial=%1 display_frame=%2 classified_before_paint_wait=1 prepared_empty=%3 null_pixmap=%4")
+                .arg( static_cast<qulonglong>( result.task.requestSerial ) )
+                .arg( static_cast<qulonglong>( result.task.displayFrame ) )
+                .arg( bool01( preparedEmpty ) )
+                .arg( bool01( !preparedEmpty ) ) );
+        if( m_pRenderThread )
+            m_pRenderThread->releasePresentedFrameForRequestSerial( result.task.requestSerial );
+        m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );
+        m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
+        m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
+        openGuiPresentGap();
+        postEveryFramePresentRetryIfQueued();   // a current result behind this one gets its own turn
         return;
     }
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 2 (adversary A2 on 6cf8a9b4): a current-generation every-frame result is
@@ -8484,36 +8566,11 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         }
     }
 
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (adversary A2 on 245169a5): the prepared source, through the one helper the pre-wait
+    // present-nothing classification (everyFramePrepCpuPresentShowsNothingLocked) probes, so both see the same image
     if( displayImage.isNull() && !framePresentedByViewport )
     {
-        if( !result.preparedOwnedImage.isNull() )
-        {
-            displayImage = result.preparedOwnedImage;
-            displayImageOwnsData = true;
-        }
-    }
-
-    if( displayImage.isNull() && !framePresentedByViewport )
-    {
-        const uint8_t *preparedImageData = nullptr;
-        if( !result.preparedImage.empty() )
-        {
-            preparedImageData = result.preparedImage.data();
-        }
-        else if( result.preparedBorrowedImage
-              && result.preparedBorrowedImageSize > 0 )
-        {
-            preparedImageData = result.preparedBorrowedImage;
-        }
-
-        if( preparedImageData )
-        {
-            displayImage = playbackWrapRgb8Image( const_cast<uint8_t *>( preparedImageData ),
-                                                result.preparedWidth,
-                                                result.preparedHeight,
-                                                result.preparedBytesPerLine );
-            displayImageOwnsData = false;
-        }
+        displayImage = playbackPrepPreparedSourceImage( result, &displayImageOwnsData );
     }
 
     // Hybrid CPU-decode + OpenGL display shader fail-closed fallback: if prep skipped CPU RGB16->RGB8
@@ -15080,7 +15137,11 @@ void MainWindow::playbackHandling(int timeDiff)
             // Loop wrap wait for every frame the prep queue owes -- the one the worker is still computing too (the hold above lets an
             // in-flight task alone pass, for the ordinary advance's overlap). A Stop would retire it as stale; a wrap would show cut-in
             // ahead of it. No pace credit is spent while held.
-            if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent() ) )
+            // r4 (hub ruling, adversary A1 on 245169a5): and while drawFrameReady's dispatch window is open -- its early advance runs
+            // after the accept and before the enqueue, so the queue does not owe the accepted final frame yet. The window closes when
+            // that call returns; the periodic timer retries the held tick.
+            if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent(),
+                                                               m_playbackPresentDispatchFrame >= 0 ) )
             {
                 ++m_playbackEveryFramePrepHolds;
                 return;

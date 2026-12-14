@@ -894,6 +894,10 @@ private:
         QImage preparedOwnedImage;
         std::vector<uint8_t> preparedImage;
         std::vector<uint8_t> scopeSourceImage;
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (adversary A2 on 245169a5): the CPU pixmap route's present-nothing classification,
+        // taken once before any paint wait (MainWindow::everyFramePrepCpuPresentShowsNothingLocked): 0 = not yet, 1 = presents,
+        // -1 = shows nothing.
+        int everyFrameCpuPresentProbe = 0;
     };
 
     Ui::MainWindow *ui;
@@ -1691,6 +1695,8 @@ private:
     // holds share, each with its own bounded wait and escape counter.
     bool displayedPlaybackSerialSubmittedUnpainted();
     bool everyFrameDisplayedPaintPending( bool *boundExpired );
+    bool everyFramePrepCpuPresentShowsNothingLocked( PlaybackPrepResult &result, bool cpuPixmapRoute );
+    static QImage playbackPrepPreparedSourceImage( const PlaybackPrepResult &result, bool *ownsData );
     bool everyFramePrepAdvanceHeld();
     void postEveryFramePresentRetry();
     void postEveryFramePresentRetryIfQueued();

@@ -210,17 +210,40 @@ inline bool playbackPrepEveryFrameInlineRoutesThroughQueue( bool queueOwesPresen
 // in Drop Frame OFF, for EVERY frame the prep queue owes, the one the worker is computing included (\a queueOwesPresent:
 // playbackPrepQueueOwesPresentLocked). The ordinary next-frame advance keeps the in-flight overlap: the next accepted frame queues
 // behind it (FIFO), nothing is dropped.
-inline bool playbackPrepEveryFrameLastFrameTransitionHeld( bool dropFrameMode, bool queueOwesPresent )
+// r4 (hub ruling, adversary A1 on 245169a5): it also waits while drawFrameReady's dispatch window is open (\a dispatchActive:
+// m_playbackPresentDispatchFrame >= 0). drawFrameReady's early advance runs inside that window, after the accept and BEFORE the
+// enqueue, so the queue does not owe the accepted final frame yet: a Stop there retired it (the enqueue then rejects it as stale)
+// and a wrap went to cut-in ahead of it. The window is the call's own scope (PlaybackPresentDispatchWindow restores the slot on
+// every return), so this part never outlives drawFrameReady: the held early tick spends no credit and the periodic playback timer
+// retries it after the enqueue, when the queue part (bounded by the worker) and the paint hold (kConformPaintWaitMs escape) apply.
+inline bool playbackPrepEveryFrameLastFrameTransitionHeld( bool dropFrameMode, bool queueOwesPresent, bool dispatchActive )
 {
-    return !dropFrameMode && queueOwesPresent;
+    return !dropFrameMode && ( queueOwesPresent || dispatchActive );
 }
 
 // r3 fix iteration 1 (adversary A3 on df91bcfe): only a result that WILL be presented waits for the displayed frame's paint -- one of
 // the current presentation generation. A stale result is popped at once, dropped and its render slot released (the base behaviour);
 // it never enters the paint wait nor counts a present-paint wait. (Fix iteration 2: no serial-order "overtaken" input any more.)
-inline bool playbackPrepEveryFrameResultHeldForPaint( bool paintPending, bool generationCurrent )
+// r4 (adversary A2 on 245169a5): nor does a current result the presenter would show nothing for (\a presentsNothing:
+// playbackPrepEveryFrameCpuPresentShowsNothing). It is classified before any wait, popped and dropped as a present-nothing at once:
+// no slot is retained for it and no present-paint wait is counted.
+inline bool playbackPrepEveryFrameResultHeldForPaint( bool paintPending, bool generationCurrent, bool presentsNothing )
 {
-    return paintPending && generationCurrent;
+    return paintPending && generationCurrent && !presentsNothing;
+}
+
+// r4 (adversary A2 on 245169a5; siblings: the presenter's two present_nothing exits). Whether presentPlaybackPreparedFrame would show
+// nothing for a result on the CPU pixmap route (\a cpuPixmapRoute: no GL window active, no GL viewport installed). Decided only when
+// the presenter's conversion input is the prepared source unchanged in size and format (\a inputIsPreparedSource: no display preview
+// cache, no GPU-presentation rescale); otherwise false (the presenter's own exits stay the backstop). A null prepared source shows
+// nothing unless the presenter can still grade the 16-bit source (\a rgb16FallbackPossible); a non-null one shows nothing when its
+// QPixmap conversion is null (\a conversionNull: the probe of that same source).
+inline bool playbackPrepEveryFrameCpuPresentShowsNothing( bool cpuPixmapRoute, bool inputIsPreparedSource, bool preparedSourceNull,
+                                                          bool rgb16FallbackPossible, bool conversionNull )
+{
+    if( !cpuPixmapRoute || !inputIsPreparedSource ) return false;
+    if( preparedSourceNull ) return !rgb16FallbackPossible;
+    return conversionNull;
 }
 
 // r3 (adversary A3 on 94c04722): what the inline telemetry records -- the route the frame actually took. A frame eligible for the

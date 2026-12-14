@@ -823,9 +823,10 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "\n        }\n" ) ) );   // the lock's block does not close before the pop
     // r3 fix iteration 1 (adversary A3 on df91bcfe): only a presentable (current-generation) result is held; fix iteration 2
     // (adversary A2 on 6cf8a9b4): no serial-order input
+    // r4 (adversary A2 on 245169a5): the generation check and the present-nothing classification are its inputs
+    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "const bool frontGenerationCurrent = playbackPrepCompletedResultShouldPresent(" ) ) );
     ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(\n"
-                                                        "                    everyFramePaintPending,\n"
-                                                        "                    playbackPrepCompletedResultShouldPresent(" ) ) );
+                                                        "                    everyFramePaintPending, frontGenerationCurrent, everyFramePresentsNothing );" ) ) );
     ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "requestSerial, m_lastDisplayedPlaybackSerial" ) ) );
     ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "if( !everyFrameHeldForPaint )" ) ) );
     ASSERT_EQ( 1, static_cast<int>( ready.count( QStringLiteral( "lock_guard" ) ) ) );   // no separate peek of the queue before it
@@ -1079,9 +1080,9 @@ TEST(PlaybackPrepInFlightGate, EveryFrameResultIsPresentedInAcceptanceOrderNever
     ASSERT_TRUE( dropped6cf8a9b4( 102, 105 ) );
     // 102 is current-generation: held while 105's paint is due (bounded), then presented -- never dropped
     ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint( playback_frame_range::conformDisplayPaintPending( true, 5.0 ),
-                                                           playbackPrepCompletedResultShouldPresent( 8, 8 ) ) );
+                                                           playbackPrepCompletedResultShouldPresent( 8, 8 ), false ) );
     ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( playback_frame_range::conformDisplayPaintPending( true, 100.5 ),
-                                                            playbackPrepCompletedResultShouldPresent( 8, 8 ) ) );
+                                                            playbackPrepCompletedResultShouldPresent( 8, 8 ), false ) );
     // fix iteration 2 (adversary A1 on 417d5b1d): the pass's literal input -- 110 computing (in flight), queue otherwise empty, 111
     // accepted with a valid inline route: the queue owes a present, so 111 goes through the queue behind 110 (no overtake, no drop)
     PlaybackPrepInFlightGate idle;
@@ -1359,16 +1360,17 @@ TEST(PlaybackPrepInFlightGate, EveryFrameLastFrameTransitionWaitsForTheFrameStil
     // df91bcfe's only gate: not held (no pending, no result, outside the dispatch window, 110 painted)
     ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, false, computing111, false ) );
     // the last-frame transition: held while 111 computes, in Drop Frame OFF only
-    ASSERT_TRUE( playbackPrepEveryFrameLastFrameTransitionHeld( false, playbackPrepQueueOwesPresentLocked( false, 0, computing111, 0 ) ) );
-    ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( true, playbackPrepQueueOwesPresentLocked( false, 0, computing111, 0 ) ) );
-    ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( false, playbackPrepQueueOwesPresentLocked( false, 0, idle, 0 ) ) );
-    // every debt holds the Stop / wrap; none lets it run; Drop Frame ON never holds
-    for( int bits = 0; bits < 32; ++bits )
+    ASSERT_TRUE( playbackPrepEveryFrameLastFrameTransitionHeld( false, playbackPrepQueueOwesPresentLocked( false, 0, computing111, 0 ), false ) );
+    ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( true, playbackPrepQueueOwesPresentLocked( false, 0, computing111, 0 ), false ) );
+    ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( false, playbackPrepQueueOwesPresentLocked( false, 0, idle, 0 ), false ) );
+    // every debt holds the Stop / wrap (r4: the dispatch window too); none lets it run; Drop Frame ON never holds
+    for( int bits = 0; bits < 64; ++bits )
     {
         const bool owes = playbackPrepQueueOwesPresentLocked( bits & 1, ( bits & 2 ) ? 1u : 0u, ( bits & 4 ) ? computing111 : idle,
                                                               ( bits & 8 ) ? 1u : 0u );
         const bool dropFrame = ( bits & 16 ) != 0;
-        ASSERT_EQ( !dropFrame && ( bits & 15 ) != 0, playbackPrepEveryFrameLastFrameTransitionHeld( dropFrame, owes ) );
+        const bool dispatchActive = ( bits & 32 ) != 0;
+        ASSERT_EQ( !dropFrame && ( bits & 47 ) != 0, playbackPrepEveryFrameLastFrameTransitionHeld( dropFrame, owes, dispatchActive ) );
     }
     computing111.endLocked();
 }
@@ -1425,11 +1427,11 @@ TEST(PlaybackPrepInFlightGate, EveryFrameStaleResultNeverWaitsForPaint)
     ASSERT_TRUE( paintPendingAt5 );   // df91bcfe held on this alone
     const bool generationCurrent = playbackPrepCompletedResultShouldPresent( 7, 8 );
     ASSERT_FALSE( generationCurrent );
-    ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( paintPendingAt5, generationCurrent ) );
-    // a current result still waits (the r1/r2 rule is unchanged for it)
-    ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint( true, playbackPrepCompletedResultShouldPresent( 8, 8 ) ) );
-    for( int bits = 0; bits < 4; ++bits )
-        ASSERT_EQ( bits == 3, playbackPrepEveryFrameResultHeldForPaint( ( bits & 1 ) != 0, ( bits & 2 ) != 0 ) );
+    ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( paintPendingAt5, generationCurrent, false ) );
+    // a current result still waits (the r1/r2 rule is unchanged for it), unless it presents nothing (r4)
+    ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint( true, playbackPrepCompletedResultShouldPresent( 8, 8 ), false ) );
+    for( int bits = 0; bits < 8; ++bits )
+        ASSERT_EQ( bits == 3, playbackPrepEveryFrameResultHeldForPaint( ( bits & 1 ) != 0, ( bits & 2 ) != 0, ( bits & 4 ) != 0 ) );
 }
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 wiring (adversary A1-A4 on df91bcfe).
@@ -1442,7 +1444,9 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR3FixIteration1Wiring)
                                               QStringLiteral( "void MainWindow::showPerformanceProfilingDialog" ) );
     ASSERT_FALSE( handling.isEmpty() );
     const int branchAt = handling.indexOf( QStringLiteral( "if( playback_frame_range::outerLastFrameBranchHandlesTick(" ) );
-    const int lastHoldAt = handling.indexOf( QStringLiteral( "if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent() ) )" ) );
+    // r4 (hub ruling, adversary A1 on 245169a5): the dispatch window is an input too
+    const int lastHoldAt = handling.indexOf( QStringLiteral( "if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent(),\n"
+                                                             "                                                               m_playbackPresentDispatchFrame >= 0 ) )" ) );
     ASSERT_TRUE( branchAt > 0 );
     ASSERT_TRUE( lastHoldAt > branchAt );
     ASSERT_TRUE( lastHoldAt < handling.indexOf( QStringLiteral( "m_playbackPaceGuard.grantLoopWrap(" ) ) );
@@ -1482,7 +1486,9 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR3FixIteration1Wiring)
     const int heldAt = ready.indexOf( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(" ) );
     ASSERT_TRUE( heldAt > ready.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
     ASSERT_TRUE( heldAt < ready.indexOf( QStringLiteral( "m_playbackPrepResults.pop_front();" ) ) );
-    ASSERT_TRUE( ready.indexOf( QStringLiteral( "frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) ) );" ), heldAt ) > heldAt );
+    const int generationAt = ready.indexOf( QStringLiteral( "frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) );" ) );
+    ASSERT_TRUE( generationAt > ready.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
+    ASSERT_TRUE( generationAt < heldAt );   // r4: computed once, then fed to the hold (frontGenerationCurrent)
 
     // A4 (fix iteration 2, adversary A4 on 6cf8a9b4): a null pixmap is a present that shows nothing -- counted with the present_nothing
     // drops, the slot released, and a return BEFORE the swap, the serial label and finishPresentedFrame (no hand-off, no paint debt,
@@ -1535,4 +1541,155 @@ TEST(PlaybackPrepInFlightGate, SurfaceNewestHandOffIsPaintedOnlyByItsOwnComposed
             s.notePaint( composed );
             ASSERT_EQ( composed != newest, s.pendingFor( newest, newest ) );
         }
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (hub ruling, adversary A1 on 245169a5). The pass's literal input: 24 fps CPU playback, Cut In
+// 1, Cut Out 24, Fit off, Drop Frame OFF, frame 22 painted, frame 23 / serial 111 accepted, renderer and prep queue otherwise idle; Loop
+// off, or Loop on with one frame of credit. drawFrameReady's early tick runs inside the dispatch window, after the accept and before the
+// enqueue: the queue owes nothing yet, so on 245169a5 the Stop retired 111 (the enqueue then rejected it as stale) and the Loop spent its
+// credit and wrapped ahead of it. The last-frame transition now also waits while the dispatch window is open; the window is the call's
+// own scope, so the hold ends when drawFrameReady returns and the queue / paint holds take over.
+TEST(PlaybackPrepInFlightGate, EveryFrameLastFrameTransitionWaitsForTheDispatchWindow)
+{
+    const bool dropFrame = false;
+    PlaybackPrepInFlightGate idle;
+    long long dispatchSlot = -1;   // m_playbackPresentDispatchFrame
+    const auto heldOn245169a5 = []( bool dropFrameMode, bool queueOwesPresent ) { return !dropFrameMode && queueOwesPresent; };
+    {
+        PlaybackPresentDispatchWindow window( dispatchSlot, 23 );   // frame 23 / serial 111 accepted
+        const bool owes = playbackPrepQueueOwesPresentLocked( false, 0, idle, 0 );
+        ASSERT_FALSE( owes );                                        // not enqueued yet
+        // the ordinary hold lets the tick reach the last-frame branch (frame 22 painted, nothing pending or in flight)
+        ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, dispatchSlot >= 0, idle, false ) );
+        ASSERT_FALSE( heldOn245169a5( dropFrame, owes ) );          // RED: 245169a5 ran the Stop / the wrap here
+        ASSERT_TRUE( playbackPrepEveryFrameLastFrameTransitionHeld( dropFrame, owes, dispatchSlot >= 0 ) );
+        ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( true, owes, dispatchSlot >= 0 ) );   // Drop Frame ON: unchanged
+        {
+            PlaybackPresentDispatchWindow nested( dispatchSlot, 24 );   // a nested call restores its caller's frame
+            ASSERT_EQ( 24, static_cast<int>( dispatchSlot ) );
+        }
+        ASSERT_EQ( 23, static_cast<int>( dispatchSlot ) );
+    }
+    // bounded: the window closes when drawFrameReady returns; the timer's retry then sees the enqueued 111 (queue part) ...
+    ASSERT_EQ( -1, static_cast<int>( dispatchSlot ) );
+    ASSERT_TRUE( playbackPrepEveryFrameLastFrameTransitionHeld( dropFrame, playbackPrepQueueOwesPresentLocked( true, 0, idle, 0 ),
+                                                                dispatchSlot >= 0 ) );
+    // ... and, once 111 is presented, the Stop / wrap runs (the paint part is the ordinary hold's, with its kConformPaintWaitMs escape)
+    ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( dropFrame, playbackPrepQueueOwesPresentLocked( false, 0, idle, 0 ),
+                                                                 dispatchSlot >= 0 ) );
+    ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, false, idle, playback_frame_range::conformDisplayPaintPending( true, 100.5 ) ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (adversary A2 on 245169a5; TIMING-BOUND-SWEEP over the paint wait). The pass's literal input:
+// Drop Frame OFF, serial 210 submitted at 10.000 s and still unpainted, current-generation serial 211 serviced at 10.005 s, a valid
+// 1920x1080 CPU image whose QPixmap conversion returns null. On 245169a5 211 was retained with its slot and counted a present-paint wait
+// before the presenter classified it as a present-nothing. It is now classified before the wait and never waits. Siblings: the
+// presenter's no-image exit (a null prepared source with no 16-bit fallback) is classified the same way. Sweep the service time after
+// 210's hand-off (0..200 ms, 25 ms steps, +0.5 ms, and the literal 5 ms) against both classifications.
+TEST(PlaybackPrepInFlightGate, EveryFramePresentNothingResultNeverWaitsForPaintSweep)
+{
+    const bool cpuPixmapRoute = true;
+    const bool inputIsPreparedSource = true;
+    const bool generationCurrent = playbackPrepCompletedResultShouldPresent( 8, 8 );
+    const auto heldOn245169a5 = []( bool paintPending, bool current ) { return paintPending && current; };
+    // 211: a valid 1920x1080 source, null conversion
+    const bool nullPixmap211 = playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource, false, false, true );
+    ASSERT_TRUE( nullPixmap211 );
+    const bool pendingAt5 = playback_frame_range::conformDisplayPaintPending( true, 5.0 );
+    ASSERT_TRUE( pendingAt5 );
+    ASSERT_TRUE( heldOn245169a5( pendingAt5, generationCurrent ) );                                   // RED: 245169a5 waited
+    ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( pendingAt5, generationCurrent, nullPixmap211 ) );
+    // a presentable 211 still waits (the r1-r3 rule is unchanged for it)
+    ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint(
+        pendingAt5, generationCurrent,
+        playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource, false, false, false ) ) );
+    // the sibling: no image to convert, and no 16-bit fallback, is a present-nothing; with the fallback it is not classified
+    ASSERT_TRUE( playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource, true, false, false ) );
+    ASSERT_FALSE( playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource, true, true, false ) );
+    // never classified off the CPU pixmap route, nor for a conversion input the probe cannot see (the presenter's exits stay)
+    for( int bits = 0; bits < 8; ++bits )
+    {
+        ASSERT_FALSE( playbackPrepEveryFrameCpuPresentShowsNothing( false, inputIsPreparedSource, ( bits & 1 ) != 0, ( bits & 2 ) != 0, ( bits & 4 ) != 0 ) );
+        ASSERT_FALSE( playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, false, ( bits & 1 ) != 0, ( bits & 2 ) != 0, ( bits & 4 ) != 0 ) );
+    }
+    std::vector<double> ages;
+    for( int step = 0; step <= 8; ++step ) ages.push_back( step * 25.0 );
+    for( int step = 0; step <= 8; ++step ) ages.push_back( step * 25.0 + 0.5 );
+    ages.push_back( 5.0 );
+    int points = 0;
+    int oldRuleWaitsForNothing = 0;
+    for( double ageMs : ages )
+    {
+        const bool pending = playback_frame_range::conformDisplayPaintPending( true, ageMs );
+        ASSERT_EQ( ageMs < playback_frame_range::kConformPaintWaitMs, pending );
+        for( int bits = 0; bits < 8; ++bits )
+        {
+            const bool current = ( bits & 1 ) != 0;
+            const bool sourceNull = ( bits & 2 ) != 0;
+            const bool conversionNull = ( bits & 4 ) != 0;
+            const bool presentsNothing = playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource,
+                                                                                       sourceNull, false, conversionNull );
+            ASSERT_EQ( sourceNull || conversionNull, presentsNothing );
+            const bool held = playbackPrepEveryFrameResultHeldForPaint( pending, current, presentsNothing );
+            ASSERT_EQ( pending && current && !presentsNothing, held );
+            ASSERT_FALSE( held && presentsNothing );   // a present-nothing never waits, at any age
+            if( heldOn245169a5( pending, current ) && presentsNothing ) ++oldRuleWaitsForNothing;
+            ++points;
+        }
+    }
+    ASSERT_EQ( static_cast<int>( ages.size() ) * 8, points );
+    ASSERT_TRUE( oldRuleWaitsForNothing > 0 );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 wiring (adversary A1, A2 on 245169a5).
+TEST(PlaybackPrepInFlightGate, EveryFrameR4Wiring)
+{
+    const QString source = efpoReadRepoFile( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_FALSE( source.isEmpty() );
+    // A2: the route is sampled before the decide-and-pop lock; the classification runs under it, before the hold, only when the result
+    // would otherwise wait; the hold takes it as an input
+    const QString ready = efpoBodyBetween( source, QStringLiteral( "void MainWindow::onPlaybackPrepResultReady( void )" ),
+                                           QStringLiteral( "void MainWindow::openGuiPresentGap( void )" ) );
+    ASSERT_FALSE( ready.isEmpty() );
+    const int routeAt = ready.indexOf( QStringLiteral( "const bool everyFrameCpuPixmapRoute = !GpuDisplayWindow::isActive() && !GpuDisplayViewport::isInstalledOn( ui->graphicsView );" ) );
+    const int lockAt = ready.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) );
+    const int classifyAt = ready.indexOf( QStringLiteral( "everyFramePresentsNothing = everyFramePaintPending && frontGenerationCurrent\n"
+                                                          "                    && everyFramePrepCpuPresentShowsNothingLocked( m_playbackPrepResults.front(), everyFrameCpuPixmapRoute );" ) );
+    const int heldAt = ready.indexOf( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(" ) );
+    const int popAt = ready.indexOf( QStringLiteral( "m_playbackPrepResults.pop_front();" ) );
+    ASSERT_TRUE( routeAt > 0 );
+    ASSERT_TRUE( lockAt > routeAt );
+    ASSERT_TRUE( classifyAt > lockAt );
+    ASSERT_TRUE( heldAt > classifyAt );
+    ASSERT_TRUE( popAt > heldAt );
+    // the drop: after the generation check, before any present; counted with the present_nothing drops, slot released, no wait
+    const int staleAt = ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) );
+    const int dropAt = ready.indexOf( QStringLiteral( "    if( everyFramePresentsNothing )\n    {\n" ) );
+    const int presentAt = ready.indexOf( QStringLiteral( "presentPlaybackPreparedFrame( result );" ) );
+    ASSERT_TRUE( staleAt > popAt );
+    ASSERT_TRUE( dropAt > staleAt );
+    ASSERT_TRUE( presentAt > dropAt );
+    const QString drop = ready.mid( dropAt, presentAt - dropAt );
+    ASSERT_TRUE( drop.contains( QStringLiteral( "m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );" ) ) );
+    ASSERT_TRUE( drop.contains( QStringLiteral( "QStringLiteral(\"draw_frame_ready.present_nothing\")" ) ) );
+    ASSERT_TRUE( drop.contains( QStringLiteral( "classified_before_paint_wait=1" ) ) );
+    ASSERT_TRUE( drop.contains( QStringLiteral( "m_pRenderThread->releasePresentedFrameForRequestSerial( result.task.requestSerial );" ) ) );
+    ASSERT_TRUE( drop.contains( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) );
+    ASSERT_TRUE( drop.contains( QStringLiteral( "        return;\n    }\n" ) ) );
+    ASSERT_FALSE( drop.contains( QStringLiteral( "m_playbackEveryFramePresentPaintWaits" ) ) );
+    ASSERT_FALSE( drop.contains( QStringLiteral( "m_everyFramePresentEscapeArmedSerial" ) ) );
+    ASSERT_FALSE( drop.contains( QStringLiteral( "finishPresentedFrame" ) ) );
+    // the probe converts the presenter's own source (one helper, both sites), once per result, under the caller's lock
+    const QString classify = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePrepCpuPresentShowsNothingLocked( PlaybackPrepResult &result, bool cpuPixmapRoute )" ),
+                                              QStringLiteral( "\n}\n" ) );
+    ASSERT_FALSE( classify.isEmpty() );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "if( result.everyFrameCpuPresentProbe != 0 ) return result.everyFrameCpuPresentProbe < 0;" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "const QImage source = playbackPrepPreparedSourceImage( result, nullptr );" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "conversionNull = QPixmap::fromImage( source ).isNull();" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "const bool inputIsPreparedSource = !task.displayPreviewCachingAllowed && !task.useGpuImagePresentation;" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "task.gpu16PreviewActive, conversionNull );" ) ) );
+    ASSERT_FALSE( classify.contains( QStringLiteral( "lock_guard" ) ) );
+    ASSERT_FALSE( classify.contains( QStringLiteral( "GpuDisplayWindow::" ) ) );   // no surface read under the queue mutex
+    ASSERT_TRUE( source.contains( QStringLiteral( "        displayImage = playbackPrepPreparedSourceImage( result, &displayImageOwnsData );\n" ) ) );
+    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "playbackPrepPreparedSourceImage( result," ) ) ) );   // presenter, probe, drop log
 }
