@@ -724,6 +724,7 @@ def wvq_wall_clock_timing_lines(text: str) -> list[str]:
 
 
 RECEIPT_ROOT_HELPER_CALL = "    $rrCert = Test-DvLocalReceiptRoot -Path $ReceiptRoot\n"
+_VARIABLE_BY_NAME = re.compile(r"\b(?:Get|Set|New|Clear|Remove)-Variable\b|\bvariable:|\.PSVariable\b|\bgv\b|\bsv\b", re.IGNORECASE)
 _RECEIPT_ROOT_PRE_HELPER_ALLOWED = frozenset({"[string]$ReceiptRoot = '',", "if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) { $ReceiptRoot = '' }"})
 
 
@@ -743,9 +744,14 @@ def receipt_root_pre_helper_offenders(text: str) -> list[str]:
         if code.startswith("<#"):
             in_block = "#>" not in code[2:]
             continue
-        if code.startswith("#") or "receiptroot" not in code.lower():
+        if code.startswith("#"):
             continue
-        if code not in _RECEIPT_ROOT_PRE_HELPER_ALLOWED:
+        # r10 pass 1 (adversary-84818a45.json A7): an indirect reach (Get-Variable -Name ('Receipt' + 'Root'), variable:, PSVariable) named no 'ReceiptRoot'. Any code naming
+        # 'receipt' (any case, trailing comment left out) or reaching a variable by name is reported.
+        code_only = re.split(r"\s+#\s", code, maxsplit=1)[0]
+        if code in _RECEIPT_ROOT_PRE_HELPER_ALLOWED:
+            continue
+        if "receipt" in code_only.lower() or _VARIABLE_BY_NAME.search(code_only):
             offenders.append(f"{n}: {code[:160]}")
     return offenders
 
@@ -10299,10 +10305,13 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertNotIn("DONE", broken, f"the check answered DONE for a leg module that no longer parses: {broken}")
         self.assertTrue(broken[-1].startswith("LEG_GONE the leg's module ") and "does not parse" in broken[-1], broken)
         # A6: a stub checkout (no admission files) under a folder whose name holds [ ]; and the same stub under a plain name (control)
+        # r10 pass 1 (adversary-84818a45.json A1): the guard is decided by the leg's own text, so the stub carries the pre-r10 leg's wildcard default line (a leg from an older
+        # checkout); the r10 literal leg under co[1] is test_committed_spec_r10_p1_a1
+        wildcard_leg = "# stub\nif ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = (Resolve-Path (Join-Path $here '..\\..\\..')).Path }\n"
         for name, want in (("co[1]", "GATE_UNKNOWN "), ("co1", "NO_CHECK")):
             with self.subTest(checkout=name):
                 co = base / "wild" / name; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
-                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n", encoding="utf-8")
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text(wildcard_leg, encoding="utf-8")
                 lines = run_child(co, leg, DV / "DualVenueRunner.psm1")
                 self.assertEqual(len(lines), 1, lines)
                 self.assertTrue(lines[0].startswith(want), f"{name}: {lines}")
@@ -10310,6 +10319,38 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                     self.assertIn("wildcard", lines[0], lines)
                     d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[0]]])[0]
                     self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
+
+    def test_committed_spec_r10_p1_a1_a_wildcard_checkout_whose_leg_resolves_literally_is_checked(self) -> None:
+        # adversary-84818a45.json A1: r10 made the leg resolve its checkout with -LiteralPath, but the r6 guard still refused every checkout path holding [ ] as GATE_UNKNOWN, so a
+        # valid batch from C:\review\co[1] exited 2. The guard now reads the leg's own text: the REAL leg's default line under co[1] is checked (a stub with no admission files is
+        # NO_CHECK); a leg whose Resolve-Path lacks -LiteralPath (an older checkout) stays GATE_UNKNOWN; a comment naming the wildcard form is no command.
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r10-p1-", dir=self.case))
+        real_line = [ln for ln in (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8").splitlines() if ln.startswith("if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot =")]
+        self.assertEqual(len(real_line), 1, "the premise: the leg's default checkout line")
+        self.assertIn("Resolve-Path -LiteralPath", real_line[0], "the premise: the leg resolves its checkout literally")
+        wild = "if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = (Resolve-Path (Join-Path $here '..\\..\\..')).Path }"
+        rows = (("real-leg-line", "co[1]", real_line[0] + "\n", "NO_CHECK"),
+                ("abbreviated-literal", "co[2]", "$r = (Resolve-Path -lit (Join-Path $here '..')).Path\n$s = (rvpa -LP $here).Path\n", "NO_CHECK"),
+                ("comment-only", "co[3]", "# was: " + wild + "\n" + real_line[0] + "\n", "NO_CHECK"),
+                ("wildcard-leg", "co[4]", wild + "\n", "GATE_UNKNOWN "),
+                ("alias-wildcard", "co[5]", real_line[0] + "\n$x = rvpa $here\n", "GATE_UNKNOWN "))
+        for name, folder, text, want in rows:
+            with self.subTest(row=name):
+                co = base / folder; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n" + text, encoding="utf-8")
+                csc = uuid.uuid4().hex
+                e = dict(os.environ)
+                e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                          f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                          f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(DV / "DualVenueRunner.psm1"), f"MLV_CSC_{csc}_SHAS": ""})
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith(want), f"{name}: {lines}")
+                if want != "NO_CHECK":
+                    self.assertIn("wildcard", lines[0], lines)
 
     def test_committed_spec_r7_a1_a_leg_script_that_does_not_parse_is_not_a_pass(self) -> None:
         # adversary-27c50f53.json A1: the leg script was opened for read but never parsed (only the leg's module was), so a readable script whose text does not parse let the check
@@ -10844,6 +10885,45 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 self.assertIn(f"ROOT={root / 'co[1]'}\n", r.stdout + "\n", f"{name}: the leg must read the checkout the batch judged: {r.stdout} {r.stderr}")
                 lexical = os.path.normpath(os.path.join(str(here), "..", "..", ".."))
                 self.assertEqual(lexical, str(root / "co[1]"), "the premise: the batch's lexical leg checkout is co[1]")
+
+    def test_committed_spec_r10_p1_a5_any_tilde_in_the_path_triggers_the_expanded_name_check(self) -> None:
+        # adversary-84818a45.json A5: the expanded-name check ran only for a LEAF holding '~'. .NET expands when the full path holds a '~' anywhere, so with an ancestor alias
+        # (CTOUCH~1) a custom short leaf without '~' (QUIET.PS1, the alias of ActualQuiet.ps1x) was expanded by pwsh -File and refused after the lease opened, while the startup
+        # check skipped it. The runner's own Test-VenueScriptPs1Expanded is run with a fake expander (a custom short name needs an elevated fsutil): it must be called exactly
+        # when the lexical full path holds '~', and judge the expanded name. Generated paths put '~' in each segment position, or nowhere.
+        import random
+        text = RUNNER.read_text(encoding="utf-8")
+        lex = text[text.index("function Get-LexicalFullPath("):]
+        lex = lex[:lex.index("\n}\n\nfunction Test-VenueScriptPs1Name(") + 3]
+        fn = text[text.index("function Test-VenueScriptPs1Expanded("):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        rows = [("ancestor-alias-custom-leaf-ps1x", "C:\\review\\CTOUCH~1\\QUIET.PS1", "C:\\review\\Checkout With Space\\ActualQuiet.ps1x", False, True),
+                ("ancestor-alias-custom-leaf-ps1", "C:\\review\\CTOUCH~1\\QUIET.PS1", "C:\\review\\Checkout With Space\\Quiet.ps1", True, True),
+                ("leaf-alias-ps1x", "C:\\review\\x\\WAIT-V~1.PS1", "C:\\review\\x\\Wait-VenueQuiet.ps1x", False, True),
+                ("no-tilde-not-expanded", "C:\\review\\plain\\QUIET.PS1", "C:\\review\\plain\\ActualQuiet.ps1x", True, False)]
+        rng = random.Random(202612142)
+        for k in range(60):
+            segs = [rng.choice(["a", "Bb", "c d", "e.f"]) for _ in range(rng.randint(1, 4))] + ["s.PS1"]
+            at = rng.randint(-1, len(segs) - 1)
+            if at >= 0:
+                segs[at] = segs[at][:-4] + "~1.PS1" if segs[at].endswith(".PS1") else segs[at] + "~1"
+            rows.append((f"gen-{k}", "C:\\g\\" + "\\".join(segs), "C:\\g\\long\\x.ps1x", False if at >= 0 else True, at >= 0))
+        lst = self.tmp / "r10-p1-a5-rows.json"
+        lst.write_text(json.dumps([{"name": n, "path": p, "long": lg} for n, p, lg, _ok, _call in rows]), encoding="utf-8")
+        ps = (lex + fn + f"$rows = Get-Content -LiteralPath '{psq(lst)}' -Raw | ConvertFrom-Json\n"
+              "foreach ($row in $rows) { $c = @{ n = 0 }; $long = [string]$row.long\n"
+              "  $j = Test-VenueScriptPs1Expanded ([string]$row.path) { param($p) $c.n++; $long }.GetNewClosure()\n"
+              "  \"ROW $($row.name) ok=$($j.ok) calls=$($c.n)\" }\n'DONE'\n")
+        script = self.tmp / "r10-p1-a5.ps1"
+        script.write_text(ps, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=120)
+        self.assertTrue(r.stdout.strip().endswith("DONE"), r.stdout + r.stderr)
+        got = {ln.split()[1]: ln for ln in r.stdout.splitlines() if ln.startswith("ROW ")}
+        for name, _p, _lg, ok, call in rows:
+            with self.subTest(row=name):
+                self.assertIn(name, got, r.stdout + r.stderr)
+                self.assertIn(f" ok={ok} ", got[name] + " ", got[name])
+                self.assertIn(f" calls={1 if call else 0} ", got[name] + " ", f"{name}: the expander runs exactly when the full path holds '~': {got[name]}")
 
     def test_committed_spec_r10_a2_the_ps1_rule_differential_against_pwsh_file_normalisation(self) -> None:
         # Oracle for the lexical half of the rule (no 8.3 alias): pwsh -File's own test, [IO.Path]::GetFullPath(name with '/' made '\').EndsWith('.ps1', OrdinalIgnoreCase), run
@@ -12745,7 +12825,11 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         self.assertEqual(receipt_root_pre_helper_offenders(batch_text), [], "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
         for label, inserted in (("session-resolver", "    $ReceiptRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReceiptRoot)\n"),
                                 ("net-fullpath", "    $ReceiptRoot = [IO.Path]::GetFullPath($ReceiptRoot)\n"),
-                                ("copy-then-resolve", "    $rrRaw = (Resolve-Path -LiteralPath $ReceiptRoot).Path\n")):
+                                ("copy-then-resolve", "    $rrRaw = (Resolve-Path -LiteralPath $ReceiptRoot).Path\n"),
+                                # r10 pass 1 (adversary-84818a45.json A7): the indirect reach, as the adversary wrote it and with the name split so no 'receipt' is spelled
+                                ("indirect-a7", "    $v = Get-Variable -Name ('Receipt' + 'Root')\n    $v.Value = [IO.Path]::GetFullPath($v.Value)\n"),
+                                ("indirect-split-name", "    $v = Get-Variable -Name ('Rec' + 'eiptRoot')\n    $v.Value = [IO.Path]::GetFullPath($v.Value)\n"),
+                                ("variable-drive", "    $v = Get-Item ('variable:' + 'Rec' + 'eiptRoot')\n")):
             with self.subTest(control=label):
                 mutated = batch_text.replace(RECEIPT_ROOT_HELPER_CALL, inserted + RECEIPT_ROOT_HELPER_CALL, 1)
                 self.assertNotEqual(mutated, batch_text, "the control's anchor is gone")
