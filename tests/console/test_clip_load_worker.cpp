@@ -3448,3 +3448,304 @@ TEST(ClipLoadWorker, R17_A9_AStatQueryThatThrowsNeverEscapesItsThread)
     ASSERT_TRUE( outcome != clipload::StatOutcome::Answered );
     ASSERT_EQ( before, after );
 }
+
+namespace
+{
+// r18 (D1): prefetchRawLevels with the worker's key provider replaced (the r18 test seam), when the header has it. A header
+// without the seam keys the clip itself (no cost under the fake clock); *seam says which one ran.
+template <typename KeyFn>
+auto prefetchWithKeySeam( int, const ReceiptSettings &receipt, const rawlevels::Policy &policy, mlvObject_t *obj,
+                          const rawlevels::FrameReader &live, const clipload::MonoClock &clock, const KeyFn &key, bool *seam )
+    -> decltype( clipload::prefetchRawLevels( receipt, policy, obj, live, std::function<bool()>(), clock, key ) )
+{
+    *seam = true;
+    return clipload::prefetchRawLevels( receipt, policy, obj, live, std::function<bool()>(), clock, key );
+}
+template <typename KeyFn>
+std::shared_ptr<clipload::Prefetch> prefetchWithKeySeam( long, const ReceiptSettings &receipt, const rawlevels::Policy &policy,
+                                                         mlvObject_t *obj, const rawlevels::FrameReader &live,
+                                                         const clipload::MonoClock &clock, const KeyFn &, bool *seam )
+{
+    *seam = false;
+    return clipload::prefetchRawLevels( receipt, policy, obj, live, std::function<bool()>(), clock );
+}
+
+// r18 (D1): one point of the frame-admission contract under a fake clock (no real sleep). The key costs keyCostMs and every
+// frame read frameCostMs. Control: the base GUI shape, a live resolve whose reader is wrapped in MainWindow's admission rule
+// (budget started before the first key; at or past rawlevels::kBudgetMs no read starts and the frame is refused). Subject:
+// the worker's prefetchRawLevels under the same clock, replayed through resolveReceiptRawLevels as W14 does.
+struct D1Point
+{
+    ResolvedFields control;
+    ResolvedFields replay;
+    int controlAsked = 0;        // frames the control's resolver asked for
+    int workerLiveReads = 0;     // reads the worker's live reader started
+    int replayLiveReads = 0;     // reads the replay sent live
+    size_t unreadable = 0;
+    size_t recorded = 0;
+    bool seam = false;
+    bool hadPrefetch = false;
+};
+
+D1Point runD1Point( qint64 keyCostMs, qint64 frameCostMs )
+{
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    const QString kKey = QStringLiteral( "K-D1" );
+    D1Point out;
+    {
+        Clip clip( 2174, 16200 );
+        auto fake = std::make_shared<std::atomic<qint64>>( 0 );
+        const qint64 budgetStart = fake->load();   // budget.restart(): after the stat, before the resolver's first key
+        auto asked = std::make_shared<int>( 0 );
+        const rawlevels::FrameReader admitted = [fake, budgetStart, asked, frameCostMs]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            ++*asked;
+            if( static_cast<double>( fake->load() - budgetStart ) >= rawlevels::kBudgetMs ) return false;   // no read starts
+            *fake += frameCostMs;
+            const std::vector<uint16_t> px = makeFrame( frame );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+        ReceiptSettings r = queuedReceipt();
+        rawlevels::resolveReceiptRawLevels( &r, &clip.video, policy, admitted,
+                                            [fake]() { return static_cast<double>( fake->load() ); },
+                                            [fake, keyCostMs, kKey]() { *fake += keyCostMs; return kKey; } );
+        out.control = fieldsOf( r );
+        out.controlAsked = *asked;
+    }
+    {
+        Clip clip( 2174, 16200 );
+        auto fake = std::make_shared<std::atomic<qint64>>( 0 );
+        auto workerLive = std::make_shared<int>( 0 );
+        const rawlevels::FrameReader live = [fake, workerLive, frameCostMs]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            ++*workerLive;
+            *fake += frameCostMs;
+            const std::vector<uint16_t> px = makeFrame( frame );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+        const std::function<QString()> key = [fake, keyCostMs, kKey]() { *fake += keyCostMs; return kKey; };
+        const clipload::MonoClock clock = [fake]() { return fake->load(); };
+        const std::shared_ptr<clipload::Prefetch> prefetch =
+            prefetchWithKeySeam( 0, queuedReceipt(), policy, &clip.video, live, clock, key, &out.seam );
+        out.workerLiveReads = *workerLive;
+        out.hadPrefetch = prefetch != nullptr;
+        if( prefetch )
+        {
+            out.unreadable = prefetch->unreadable.size();
+            out.recorded = prefetch->frames.size();
+        }
+        CountingReader liveReader;
+        ReceiptSettings r = queuedReceipt();
+        clipload::Replay replay( prefetch, liveReader.reader(), [kKey]() { return kKey; } );
+        rawlevels::resolveReceiptRawLevels( &r, &clip.video, policy, replay.reader(), replay.clock(), replay.keyProvider() );
+        out.replay = fieldsOf( r );
+        out.replayLiveReads = liveReader.calls.load();
+    }
+    return out;
+}
+}
+
+// r18 (D1 = pass-10 A4 / pass-12 A5): MainWindow::resolveRawLevelsForReceipt starts its frame-admission budget before the
+// resolver's first key, and once 2000 ms have elapsed its reader starts no read and refuses the frame. The worker's recording
+// must make the same refusal, so the replay hands the resolver the same false. Here the first key costs 2100 ms (fake clock)
+// and frame reads cost nothing. Oracle: the replay's fields equal the admission-wrapped live control (which abstains and
+// keeps the queued Auto-fix); the recording holds every sampled frame as unreadable; the worker's live reader never ran.
+TEST(ClipLoadWorker, R18_D1_AKeyPastTheAdmissionBudgetRefusesEveryRecordedFrame)
+{
+    const D1Point p = runD1Point( 2100, 0 );
+    std::printf( "    seam=%d control version=%d verdict=%s asked=%d | replay version=%d verdict=%s workerLive=%d unreadable=%d "
+                 "recorded=%d replayLive=%d same=%d\n",
+                 p.seam ? 1 : 0, p.control.validatorVersion, qPrintable( p.control.verdict ), p.controlAsked,
+                 p.replay.validatorVersion, qPrintable( p.replay.verdict ), p.workerLiveReads, static_cast<int>( p.unreadable ),
+                 static_cast<int>( p.recorded ), p.replayLiveReads, sameFields( p.control, p.replay ) ? 1 : 0 );
+    ASSERT_EQ( rawlevels::kForcePendingVersion, p.control.validatorVersion );   // control: the base abstains, queue kept
+    ASSERT_TRUE( p.controlAsked > 0 );
+    ASSERT_TRUE( p.hadPrefetch );
+    ASSERT_TRUE( sameFields( p.control, p.replay ) );
+    ASSERT_EQ( static_cast<size_t>( p.controlAsked ), p.unreadable );   // every sampled frame refused
+    ASSERT_EQ( static_cast<size_t>( 0 ), p.recorded );
+    ASSERT_EQ( 0, p.workerLiveReads );
+    ASSERT_EQ( 0, p.replayLiveReads );
+}
+
+// r18 (D2 = pass-10 A5 / pass-12 A6, CONTRACT PIN: passes on a5cda719 by design). The staleness stat is a heuristic, not a
+// lock; what keeps its window harmless is point (4): a replayed stamp names the RECORDED key, the key of the bytes that were
+// measured, so the next validated open whose live key differs measures again. Oracle: the replay stamps "K1"; resolved
+// live with key "K1" the stamp is reused (control, no read); resolved live with key "K2" it is measured again.
+TEST(ClipLoadWorker, R18_D2_AReplayedStampNamesTheRecordedKey)
+{
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    Clip clip( 2174, 16200 );
+    auto prefetch = std::make_shared<clipload::Prefetch>();
+    prefetch->keys = { QStringLiteral( "K1" ), QStringLiteral( "K1" ) };
+    prefetch->frameElems = static_cast<size_t>( kW ) * kH;
+    for( uint32_t f = 0; f < static_cast<uint32_t>( clip.video.frames ); ++f ) prefetch->frames[f] = makeFrame( f );
+    CountingReader missReader;
+    ReceiptSettings receipt = queuedReceipt();
+    clipload::Replay replay( prefetch, missReader.reader(), []() { return QStringLiteral( "K-live" ); } );
+    const rawlevels::Resolution first = rawlevels::resolveReceiptRawLevels( &receipt, &clip.video, policy, replay.reader(),
+                                                                           replay.clock(), replay.keyProvider() );
+    const QString stampedKey = receipt.rawLevelsClipKey();
+    ReceiptSettings same = receipt;
+    CountingReader sameReader;
+    const rawlevels::Resolution reused = rawlevels::resolveReceiptRawLevels( &same, &clip.video, policy, sameReader.reader(),
+                                                                            rawlevels::Clock(), []() { return QStringLiteral( "K1" ); } );
+    ReceiptSettings changed = receipt;
+    CountingReader liveReader;
+    const rawlevels::Resolution again = rawlevels::resolveReceiptRawLevels( &changed, &clip.video, policy, liveReader.reader(),
+                                                                           rawlevels::Clock(), []() { return QStringLiteral( "K2" ); } );
+    std::printf( "    first=%s missed=%d stamp=%s version=%d | K1: %s reads=%d | K2: %s measured=%d reads=%d stamp=%s\n",
+                 qPrintable( first.action ), replay.missed() ? 1 : 0, qPrintable( stampedKey ), receipt.rawLevelsValidatorVersion(),
+                 qPrintable( reused.action ), sameReader.calls.load(), qPrintable( again.action ), again.measured ? 1 : 0,
+                 liveReader.calls.load(), qPrintable( changed.rawLevelsClipKey() ) );
+    ASSERT_FALSE( replay.missed() );   // control: the whole resolve was served from the recording
+    ASSERT_EQ( 0, missReader.calls.load() );
+    ASSERT_TRUE( stampedKey == QStringLiteral( "K1" ) );
+    ASSERT_EQ( rawlevels::kValidatorVersion, receipt.rawLevelsValidatorVersion() );
+    ASSERT_FALSE( reused.measured );   // control: the same key reuses the stamp
+    ASSERT_EQ( 0, sameReader.calls.load() );
+    ASSERT_TRUE( again.measured );     // another key measures again, never reuses the stamp
+    ASSERT_TRUE( liveReader.calls.load() > 0 );
+    ASSERT_TRUE( changed.rawLevelsClipKey() == QStringLiteral( "K2" ) );
+}
+
+// r18 (D3 = pass-10 A6 / pass-12 A3): a timer that falls due while load() waits. When the wait dispatched it, its nested
+// loop (a modal stands in for it, 700 ms) held load() past its 200 ms deadline. Oracle: the timer has not run when load()
+// returns, the load is Stalled (deadline) and returns before 700 ms; it runs afterwards, from the caller's own pump.
+TEST(ClipLoadWorker, R18_D3_ATimerDueDuringTheWaitIsNotRunInsideLoad)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip clip( 2048, 16200 );
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
+        []( mlvObject_t * ) {} );
+    DrainAtEnd drainAtEnd{ latch, loader };
+    auto ran = std::make_shared<std::atomic<int>>( 0 );
+    QTimer::singleShot( 20, [ran]()
+    {
+        ran->fetch_add( 1 );
+        QEventLoop modal;
+        QTimer::singleShot( 700, &modal, &QEventLoop::quit );
+        modal.exec();
+    } );
+    QElapsedTimer t;
+    t.start();
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:D3-timer" ) ), 200 );
+    const qint64 elapsedMs = t.elapsed();
+    const int ranInside = ran->load();
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0 && ran->load() == 1; }, 10000 ) );
+    std::printf( "    ranInside=%d elapsedMs=%lld outcome=%s stall=%s ranAfter=%d\n", ranInside, static_cast<long long>( elapsedMs ),
+                 clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ), ran->load() );
+    ASSERT_EQ( 0, ranInside );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
+    ASSERT_TRUE( elapsedMs < 700 );
+}
+
+// r18 (D3, pass-12 A10 at the loader seam): a queued call posted before load() (a drop or an OLE message stands in for it)
+// is not delivered inside load(). Oracle: not delivered at return, the load is Adopted, delivered by the caller's next pump.
+TEST(ClipLoadWorker, R18_D3_AQueuedCallPostedBeforeLoadIsNotDeliveredInsideLoad)
+{
+    Clip clip( 2048, 16200 );
+    clipload::ClipLoader loader( [&]( const QString &, int, int *, char * ) -> mlvObject_t * { return &clip.video; },
+                                 []( mlvObject_t * ) {} );
+    auto delivered = std::make_shared<std::atomic<int>>( 0 );
+    QMetaObject::invokeMethod( QCoreApplication::instance(), [delivered]() { delivered->fetch_add( 1 ); }, Qt::QueuedConnection );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:D3-queued" ) ), 5000 );
+    const int atReturn = delivered->load();
+    QCoreApplication::processEvents();
+    pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 );
+    std::printf( "    atReturn=%d afterPump=%d outcome=%s stall=%s\n", atReturn, delivered->load(),
+                 clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ) );
+    ASSERT_EQ( 0, atReturn );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Adopted && res.object == &clip.video );
+    ASSERT_EQ( 1, delivered->load() );
+}
+
+// r18 (D3, pass-12 A2): a quit that is pending before load() (the caller pumped it). With no event loop in the wait,
+// nothing swallows it: the load is Adopted, as fork/master's synchronous open adopted, and the quit is still pending for the
+// caller's own loop (a following exec returns at once).
+TEST(ClipLoadWorker, R18_D3_AQuitPendingBeforeLoadIsLeftToTheCallersLoop)
+{
+    Clip clip( 2048, 16200 );
+    clipload::ClipLoader loader( [&]( const QString &, int, int *, char * ) -> mlvObject_t * { return &clip.video; },
+                                 []( mlvObject_t * ) {} );
+    QCoreApplication::exit( 0 );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:D3-quit-pending" ) ), 5000 );
+    int rc = 0;
+    qint64 probeMs = 0;
+    {
+        QEventLoop probe;
+        QTimer guard;
+        guard.setSingleShot( true );
+        QObject::connect( &guard, &QTimer::timeout, &probe, [&probe]() { probe.exit( 7 ); } );
+        guard.start( 2000 );
+        QElapsedTimer t;
+        t.start();
+        rc = probe.exec();
+        probeMs = t.elapsed();
+    }
+    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
+    QCoreApplication::exec();
+    pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 );
+    std::printf( "    outcome=%s stall=%s probeRc=%d probeMs=%lld\n", clipload::outcomeName( res.outcome ),
+                 clipload::stallReasonName( res.stallReason ), rc, static_cast<long long>( probeMs ) );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Adopted && res.object == &clip.video );
+    ASSERT_TRUE( rc != 7 );            // the caller's loop saw the pending quit and returned at once
+    ASSERT_TRUE( probeMs < 1000 );
+}
+
+namespace
+{
+// r18 (D4): a directory alias (Windows: a junction, which needs no privilege; elsewhere a symbolic link).
+bool makeDirAlias( const QString &alias, const QString &target )
+{
+#ifdef Q_OS_WIN
+    const QStringList args{ QStringLiteral( "/c" ), QStringLiteral( "mklink" ), QStringLiteral( "/J" ),
+                            QDir::toNativeSeparators( alias ), QDir::toNativeSeparators( target ) };
+    return QProcess::execute( QStringLiteral( "cmd" ), args ) == 0 && QFileInfo( alias ).isDir();
+#else
+    return QProcess::execute( QStringLiteral( "ln" ), { QStringLiteral( "-s" ), target, alias } ) == 0 && QFileInfo( alias ).isDir();
+#endif
+}
+}
+
+// r18 (D4 = pass-12 A1): A.MAPP links to <root>/Alias/shared.MAPP and B.MAPP to <root>/Real/shared.MAPP, with Alias a
+// directory alias of Real and shared.MAPP absent. The loader writes one file through either link, so the two opens must
+// share a claim key; r17 keyed the chain's end by its spelling (alias/... vs real/...). Oracle: A and B share a key; a
+// closed start gate still yields no key.
+TEST(ClipLoadWorker, R18_D4_ADirectoryAliasInTheChainToOneAbsentIndexSharesAKey)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString root = QDir::fromNativeSeparators( dir.path() );
+    ASSERT_TRUE( QDir( root ).mkdir( QStringLiteral( "Real" ) ) );
+    ASSERT_TRUE( makeDirAlias( root + QStringLiteral( "/Alias" ), root + QStringLiteral( "/Real" ) ) );
+    for( const QString &name : { QStringLiteral( "A.bin" ), QStringLiteral( "B.bin" ) } )
+    {
+        QFile f( root + QLatin1Char( '/' ) + name );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 64, 'x' ) );
+    }
+    ASSERT_TRUE( makeSymLink( root + QStringLiteral( "/A.MAPP" ), root + QStringLiteral( "/Alias/shared.MAPP" ) ) );
+    ASSERT_TRUE( makeSymLink( root + QStringLiteral( "/B.MAPP" ), root + QStringLiteral( "/Real/shared.MAPP" ) ) );
+    ASSERT_FALSE( QFileInfo::exists( root + QStringLiteral( "/Real/shared.MAPP" ) ) );   // control: the shared index is absent
+    const QStringList a = clipload::physicalIndexKeys( root + QStringLiteral( "/A.bin" ) );
+    const QStringList b = clipload::physicalIndexKeys( root + QStringLiteral( "/B.bin" ) );
+    bool shared = false;
+    for( const QString &k : a )
+        if( b.contains( k ) ) shared = true;
+    std::printf( "    A=%s B=%s shared=%d\n", qPrintable( a.join( QLatin1Char( ',' ) ) ), qPrintable( b.join( QLatin1Char( ',' ) ) ),
+                 shared ? 1 : 0 );
+    ASSERT_TRUE( shared );
+    std::atomic<int> asks{ 0 };
+    clipload::clipOpenStartGate() = [&asks]() { ++asks; return false; };
+    const QStringList gated = clipload::physicalIndexKeys( root + QStringLiteral( "/A.bin" ) );
+    clipload::clipOpenStartGate() = nullptr;
+    ASSERT_TRUE( gated.isEmpty() );
+    ASSERT_TRUE( asks.load() >= 1 );
+}

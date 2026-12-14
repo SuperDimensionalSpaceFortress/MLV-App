@@ -1656,3 +1656,24 @@ TEST(ClipOpenAbortR12Wiring, A3_TheDispatchAsksTheStartGateAfterItsFolderQuery)
     ASSERT_TRUE(gate > query);
     ASSERT_TRUE(firstLoader > gate);
 }
+
+// r18 (D3 = pass-10 A6 / pass-12 A3): ClipLoader::load() runs no event loop. Its wait only reads the worker's state and
+// sleeps (the bounded poll the stat wait, PlaybackBackend and GpuCardIdentity use on the GUI thread), so no timer, posted
+// event, sent message or drop is dispatched inside it.
+TEST(ClipOpenR18Wiring, D3_TheClipLoadWaitRunsNoEventLoop)
+{
+    const QString path = repo_file_path(QStringLiteral("platform/qt/ClipLoadWorker.h"));
+    QFile file(path);
+    ASSERT_TRUE(!path.isEmpty() && file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QTextStream(&file).readAll();
+    const QString body = bodyBetween(source, QStringLiteral("Result load( const Job &job, int deadlineMs"),
+                                     QStringLiteral("private:"));
+    std::printf("    bodyChars=%d exec=%d processEvents=%d QEventLoop=%d\n", static_cast<int>(body.size()),
+                static_cast<int>(body.count(QStringLiteral("exec("))), static_cast<int>(body.count(QStringLiteral("processEvents"))),
+                static_cast<int>(body.count(QStringLiteral("QEventLoop"))));
+    ASSERT_FALSE(body.isEmpty());
+    ASSERT_TRUE(body.contains(QStringLiteral("abandonNow")));   // control: the body is the wait's
+    ASSERT_FALSE(body.contains(QStringLiteral("exec(")));
+    ASSERT_FALSE(body.contains(QStringLiteral("processEvents")));
+    ASSERT_FALSE(body.contains(QStringLiteral("QEventLoop")));
+}
