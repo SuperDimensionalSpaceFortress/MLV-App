@@ -7235,6 +7235,49 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertIn("p13a2", (self.run_dir / "gate.log").read_text(encoding="utf-8"), r.stdout + r.stderr)
                 self.assertEqual(os.stat(self.run_dir / "gate.log").st_nlink, 1, "gate.log became a link")
 
+    def _assert_usage_refused_before_the_claim(self, r: subprocess.CompletedProcess, marker: str) -> None:
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(marker, r.stderr, r.stdout + r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing is submitted: no open, no probe, no leg")
+        self.assertEqual(self.leg_calls(), [])
+        self.assertFalse(self.claim_path.exists(), "no claim was written")
+
+    def test_vcpp_r13_a1_a_sheet_copy_dir_of_only_white_space_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r13 (adversary r12 A1, the batch sibling): the leg reads a -SheetCopyDir of only white space (one U+00A0 included) as ABSENT and
+        copies its strip into its default folder, but the batch's truthiness test read it as supplied, so no guard listed that default folder. It is refused before any claim."""
+        for label, value in (("nbsp", " "), ("space", " "), ("tab", "\t")):
+            with self.subTest(label=label):
+                self._fresh_run_dir()
+                r = self.run_batch(None, "-SheetCopyDir", value)
+                self._assert_usage_refused_before_the_claim(r, "BATCH_USAGE SHEET_COPY_DIR_BLANK")
+
+    def test_vcpp_r13_a2_a_default_strip_folder_that_cannot_be_derived_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r13 (adversary r12 A2, the batch sibling): Get-VenueLegDefaultStripDir answers '' for a root it refuses and for one it could not
+        inspect alike, and the batch cached '' and dropped the zone from every later guard. '' is UNKNOWN now and refused before any claim. Input: no -ReceiptRoot, and the leg's
+        default receipts folder is a junction to a folder outside every .claude-state, so the helper derives ''."""
+        self._fresh_run_dir()
+        repo = self.case / "repo-vcpp-r13a2"
+        shutil.rmtree(repo, ignore_errors=True)
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        link = repo / ".claude-state" / "dual-venue" / "receipts"
+        link.parent.mkdir(parents=True)
+        # the junction's target is a fresh folder at the drive root, outside every .claude-state (the case folder itself may sit under one); the link is removed (never
+        # followed) before the folder, so cleanup cannot reach beyond it
+        far = Path(tempfile.mkdtemp(prefix="vcpp-r13a2-", dir=self.case.anchor)) / "receipts"
+        far.mkdir()
+        self.addCleanup(shutil.rmtree, far.parent, True)
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(far)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))
+        leg = leg_dir / "fake-leg.ps1"
+        shutil.copyfile(self.tmp / "fake-leg.ps1", leg)
+        args, e = self.batch_cmd(None)
+        args[args.index("-LegScript") + 1] = str(leg)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self._assert_usage_refused_before_the_claim(r, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder")
+
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes
         self._fresh_run_dir()

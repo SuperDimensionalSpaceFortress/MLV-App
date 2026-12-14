@@ -1118,6 +1118,122 @@ class VenueChainRunnerTests(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
 
+    # ---------------------------------------------------------------- r13 (adversary r12 on 002ac875: A1, A2, A3)
+    def assert_usage_refused_before_any_venue_work(self, r: subprocess.CompletedProcess, rd: Path, code: str) -> None:
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("CHAIN_USAGE " + code, r.stderr, r.stdout + r.stderr)
+        self.assertEqual(self.quiet_calls(), [], "no quiet probe may run")
+        self.assertEqual(self.leg_calls(), [], "no leg may start")
+        self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+        self.assertFalse((rd / "chain.log").exists() and "CHAIN_START" in (rd / "chain.log").read_text(encoding="utf-8"), "refused before CHAIN_START")
+
+    def test_r13_a1_a_sheet_copy_dir_of_only_white_space_is_refused_before_any_venue_work(self) -> None:
+        """adversary r12 A1 (blocker): the leg reads a -SheetCopyDir that is only white space (one U+00A0 included) as ABSENT ([string]::IsNullOrWhiteSpace, Invoke-VenueLeg.ps1)
+        and copies its strip into its default folder with -Force, but the chain's truthiness test read it as a supplied folder and left that default folder out of the census.
+        Such a value is now refused (fail closed) before any probe, claim or leg. Control: an empty -SheetCopyDir is plain absence and still runs."""
+        for label, value in (("nbsp", " "), ("space", " "), ("tab", "\t"), ("ideographic-space", "　")):
+            with self.subTest(label):
+                spec = self.case / f"spec-r13a1-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r13a1"}), encoding="utf-8")
+                rd = self.case / f"lane-r13a1-{label}"
+                r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", value)
+                self.assert_usage_refused_before_any_venue_work(r, rd, "SHEET_COPY_DIR_BLANK")
+        spec = self.case / "spec-r13a1-empty.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r13a1"}), encoding="utf-8")
+        r = self.run_chain(self.case / "lane-r13a1-empty", [spec], "-NoSupplementary", "-SheetCopyDir", "")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("SHEET_COPY_DIR_BLANK", r.stderr)
+
+    def test_r13_a2_a_default_strip_folder_that_cannot_be_derived_is_refused_not_dropped(self) -> None:
+        """adversary r12 A2 (blocker): Get-VenueLegDefaultStripDir answers '' both for a receipt root it refuses and for one it could not inspect (a venues.json held open, any
+        exception), and the chain read '' as "no folder" and left the zone out of the census, while the leg could still certify the root and copy its strip. '' is UNKNOWN now:
+        with no -SheetCopyDir the chain refuses before any venue work (fail closed). Input: the leg's receipts folder is a junction to a folder outside every
+        .claude-state, so the helper derives ''. The helper's transient answer is the same '' (a venues.json held with no sharing), so it takes the same refusal. Control: -SheetCopyDir still runs."""
+        repo = self.case / "repo-r13a2"
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        link = repo / ".claude-state" / "dual-venue" / "receipts"
+        link.parent.mkdir(parents=True)
+        # the junction's target is a fresh folder at the drive root, outside every .claude-state (the case folder itself may sit under one); the link is removed (never
+        # followed) before the folder, so cleanup cannot reach beyond it
+        far = Path(tempfile.mkdtemp(prefix="r13a2-", dir=self.case.anchor)) / "receipts"
+        far.mkdir()
+        self.addCleanup(shutil.rmtree, far.parent, True)
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(far)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))
+        leg = leg_dir / "fake-leg.ps1"
+        leg.write_text(FAKE_LEG, encoding="utf-8")
+        self.assertEqual(self.preflight(f"ConvertTo-Json -Compress -InputObject @([string](Get-VenueLegDefaultStripDir -LegScript '{leg}'))"), [""])
+        spec = self.case / "spec-r13a2.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r13a2"}), encoding="utf-8")
+        rd = self.case / "lane-r13a2"
+        args = self.chain_args(rd, [spec], "-NoSupplementary", "-Backend", "cpu")
+        args[args.index("-LegScript") + 1] = str(leg)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+        self.assert_usage_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT the leg's default strip folder")
+        sheets = self.case / "cs-r13a2" / ".claude-state" / "sheets"
+        sheets.mkdir(parents=True)
+        args = self.chain_args(self.case / "lane-r13a2-ctl", [spec], "-NoSupplementary", "-Backend", "cpu", "-SheetCopyDir", str(sheets))
+        args[args.index("-LegScript") + 1] = str(leg)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_r13_a3_the_gate_log_pin_refuses_a_name_reached_through_a_junction(self) -> None:
+        """adversary r12 A3 (blocker), the pin itself: the handle pinned the FILE it opened, not a junction among its ancestors, so a RunDir junction re-pointed after the pin sent
+        the child's append by name to another file. Lock-VenueChainOutputName now REFUSES a name whose final path is not its spelling (a junction on the way). A plain name is
+        still PINNED, and while it is held neither its folder nor that folder's parent can be renamed (so no link can take an ancestor's place); disposed, they can."""
+        base = self.case / "r13a3-unit"
+        real = base / "real"
+        (real / "sub").mkdir(parents=True)
+        j = base / "j"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        body = (
+            f"$a = Lock-VenueChainOutputName -Path '{j / 'gate.log'}'; if ($a.pin) {{ $a.pin.Dispose() }}; "
+            f"$b = Lock-VenueChainOutputName -Path '{real / 'sub' / 'gate.log'}'; "
+            f"$p = try {{ [IO.Directory]::Move('{real / 'sub'}', '{real / 'sub-moved'}'); 'moved' }} catch {{ 'held' }}; "
+            f"$g = try {{ [IO.Directory]::Move('{real}', '{base / 'real-moved'}'); 'moved' }} catch {{ 'held' }}; "
+            "if ($b.pin) { $b.pin.Dispose() }; "
+            f"$after = try {{ [IO.Directory]::Move('{real / 'sub'}', '{real / 'sub-moved'}'); 'moved' }} catch {{ 'held' }}; "
+            "ConvertTo-Json -Compress -InputObject @([string]$a.state, [string]$a.reason, [string]$b.state, $p, $g, $after)")
+        got = self.preflight(body)
+        self.assertEqual(got[0], "REFUSED", got)
+        self.assertIn("reached through a link", got[1])
+        self.assertEqual(got[2:], ["PINNED", "held", "held", "moved"])
+
+    def test_r13_a3_a_run_dir_junction_re_pointed_during_the_probe_never_takes_the_append_into_the_spec(self) -> None:
+        """adversary r12 A3 (blocker), end to end: -RunDir is a junction to folder A; folder B holds gate.log as a hard link to the judged spec. The probe (the stand-in, with the
+        real append by name) re-points the RunDir junction to B and then appends to its -GateLog. Before the fix the pin held A\\gate.log only and the append reached the spec;
+        now the name is refused as reached through a link, the probe gets no gate log, and the spec is byte-unchanged."""
+        attack = (
+            "if ($env:FAKE_QUIET_JUNCTION -and $GateLog) {\n"
+            "    cmd /c rmdir \"$env:FAKE_QUIET_JUNCTION\" | Out-Null\n"
+            "    cmd /c mklink /J \"$env:FAKE_QUIET_JUNCTION\" \"$env:FAKE_QUIET_RETARGET\" | Out-Null\n"
+            "    try { 'GATE quiet-probe bachelor queued=1 running=1 r13a3' | Add-Content -LiteralPath $GateLog -ErrorAction Stop } catch { }\n"
+            "}\n")
+        anchor = "$runDir = Split-Path -Parent $WorkDir\n"
+        self.assertEqual(FAKE_QUIET.count(anchor), 1)
+        quiet = self.case / "fake-quiet-r13a3.ps1"
+        quiet.write_text(FAKE_QUIET.replace(anchor, anchor + attack), encoding="utf-8")
+        cs = self.case / "cs-r13a3" / ".claude-state"
+        a = cs / "A"
+        b = cs / "B"
+        a.mkdir(parents=True)
+        b.mkdir()
+        spec = self.case / "spec-r13a3.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r13a3"}), encoding="utf-8")
+        os.link(spec, b / "gate.log")
+        before = spec.read_bytes()
+        rd = cs / "current"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(rd), str(a)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        r = self.run_chain(rd, [spec], "-NoSupplementary", "-NoTicket", quiet=quiet, env=self.env(FAKE_QUIET_JUNCTION=str(rd), FAKE_QUIET_RETARGET=str(b)))
+        self.assertEqual(spec.read_bytes(), before, "the probe's append by name reached the judged spec through the re-pointed junction:\n" + r.stdout + r.stderr)
+        self.assertIn("gate log not handed to the probe", r.stderr, r.stdout + r.stderr)
+        self.assertIn("reached through a link", r.stderr)
+
     def test_r7_a10_a_nan_bound_is_a_typed_timeout_never_a_throw(self) -> None:
         """adversary c329548b A10: [double]::NaN as -BoundSec ran through Min/Max/Floor into an [int] cast that threw before the typed answer was built. Both exported bounded
         helpers, and the lease batch's own reader (lifted by AST), now read a NaN bound as no room at all: TIMEOUT, no read started. Control: a finite bound reads OK."""
