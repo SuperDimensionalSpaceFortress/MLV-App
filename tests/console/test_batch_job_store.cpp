@@ -20,7 +20,9 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 
+#include <functional>
 #include <string>
+#include <type_traits>
 
 #ifdef Q_OS_WIN
 #include <QElapsedTimer>
@@ -799,7 +801,196 @@ TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
     CloseHandle(sleeper.handle);
     sleeper.handle = nullptr;
 }
+
+/* Adversary b44b6d63 A1 (the json's input is worker 4100 and encoder 4104, whose NEW_PROCESS is lost): the kill census
+ * lists the job's live processes, and a process that joined between the census and TerminateJobObject would be named only
+ * on the port. killTree freezes the job first, so none can join: here a job with one live member (sleeper a) is frozen,
+ * and a second process (sleeper b) is then refused. The freeze keeps kill-on-close. A member already past the active
+ * count when the census runs is the residual the PR body names (DISTINGUISH A1). */
+TEST(BatchWorkerPool, AFrozenJobAdmitsNoNewMemberBeforeItsKillCensus)
+{
+    struct Fixture
+    {
+        QProcess a;
+        QProcess b;
+        HANDLE job = nullptr;
+        ~Fixture()
+        {
+            for (QProcess *p : { &a, &b })
+                if (p->state() != QProcess::NotRunning)
+                {
+                    p->kill();
+                    p->waitForFinished(30000);
+                }
+            if (job) CloseHandle(job);
+        }
+    } f;
+    f.job = CreateJobObjectW(nullptr, nullptr);
+    ASSERT_TRUE(f.job != nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    ZeroMemory(&info, sizeof(info));
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    ASSERT_TRUE(SetInformationJobObject(f.job, JobObjectExtendedLimitInformation, &info, sizeof(info)) != FALSE);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("MLVAPP_TEST_BATCH_SLEEPER"), QStringLiteral("1"));
+    for (QProcess *p : { &f.a, &f.b })
+    {
+        p->setProcessEnvironment(env);
+        p->setProgram(QCoreApplication::applicationFilePath());
+        p->setArguments(QStringList() << QStringLiteral("--batch"));
+        p->start();
+        ASSERT_TRUE(p->waitForStarted(30000));
+    }
+    HANDLE a = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(f.a.processId()));
+    ASSERT_TRUE(a != nullptr);
+    const BOOL aJoined = AssignProcessToJobObject(f.job, a);
+    CloseHandle(a);
+    ASSERT_TRUE(aJoined != FALSE);
+
+    ASSERT_TRUE(BatchWorkerPool::freezeJob(f.job));
+
+    HANDLE b = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(f.b.processId()));
+    ASSERT_TRUE(b != nullptr);
+    const BOOL bJoined = AssignProcessToJobObject(f.job, b);
+    CloseHandle(b);
+    ASSERT_TRUE(bJoined == FALSE);
+    ZeroMemory(&info, sizeof(info));
+    ASSERT_TRUE(QueryInformationJobObject(f.job, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr) != FALSE);
+    ASSERT_TRUE((info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0);
+}
 #endif
+
+namespace {
+/* A stand-in for addMember: counts the asks and gives one fixed answer. */
+struct MemberAsks
+{
+    int asks = 0;
+    BatchWorkerPool::MemberCheck answer = BatchWorkerPool::MemberCheck::Undecided;
+};
+BatchWorkerPool::MemberCheck askMember(void *context, quint32)
+{
+    MemberAsks *m = static_cast<MemberAsks *>(context);
+    ++m->asks;
+    return m->answer;
+}
+bool neverSpent() { return false; }
+bool alwaysSpent() { return true; }
+}
+
+/* Adversary b44b6d63 A2 (the json's input): encoder 4104 is gone and its pid is reused by a long-lived process outside the
+ * job that denies OpenProcess (ERROR_ACCESS_DENIED, 5), while the job's census lists no 4104. That pid is not ours: gone.
+ * Still listed, or with no census to read, it stays undecided; ERROR_INVALID_PARAMETER (87) is gone as before. And an
+ * undecided name is never asked forever: it holds the slot for at most maxAttempts probes, then it is dropped. Scaling
+ * pin: n names cost n * maxAttempts asks and are dropped on the same probe, for n = 1, 2, 4. */
+TEST(BatchWorkerPool, AStaleNameHoldsTheSlotForABoundedNumberOfProbes)
+{
+    typedef BatchWorkerPool::MemberCheck M;
+    ASSERT_TRUE(BatchWorkerPool::openFailure(5, true, false) == M::Gone);
+    ASSERT_TRUE(BatchWorkerPool::openFailure(5, true, true) == M::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::openFailure(5, false, false) == M::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::openFailure(87, false, false) == M::Gone);
+    ASSERT_TRUE(BatchWorkerPool::openFailure(6, true, false) == M::Undecided);
+
+    const int maxAttempts = BatchWorkerPool::PendingNames::maxAttempts;
+    for (int n : { 1, 2, 4 })
+    {
+        BatchWorkerPool::PendingNames pending;
+        for (int i = 0; i < n; ++i) ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4104 + 4 * i));
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4104)); /* a name read twice is kept once */
+        ASSERT_EQ(n, pending.count);
+        MemberAsks m;
+        int probes = 0;
+        bool empty = false;
+        while (!empty && probes < 10 * maxAttempts)
+        {
+            ++probes;
+            empty = BatchWorkerPool::pendingRetry(pending, &askMember, &m, neverSpent);
+        }
+        ASSERT_TRUE(empty);
+        ASSERT_EQ(maxAttempts, probes);
+        ASSERT_EQ(n * maxAttempts, m.asks);
+        ASSERT_EQ(0, pending.count);
+    }
+
+    for (M answer : { M::Gone, M::Held })
+    {
+        BatchWorkerPool::PendingNames pending;
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4104));
+        MemberAsks m;
+        m.answer = answer;
+        ASSERT_TRUE(BatchWorkerPool::pendingRetry(pending, &askMember, &m, neverSpent)); /* decided: it leaves at once */
+        ASSERT_EQ(1, m.asks);
+    }
+}
+
+/* Adversary b44b6d63 A4 (the json's input): NEW_PROCESS(4104) is read, and the member list cannot grow (bad_alloc), so the
+ * check is undecided. The name is kept in fixed storage that needs no allocation and is asked again on the next probe; it
+ * is never put back on the port (a repost that fails loses the only name). A full list refuses a new name, so the caller
+ * leaves it on the port instead of reading it. */
+TEST(BatchWorkerPool, AnUndecidedNameIsKeptWithoutAllocatingOrReposting)
+{
+    static_assert(std::is_trivially_copyable<BatchWorkerPool::PendingNames>::value, "fixed storage, no heap");
+    BatchWorkerPool::PendingNames pending;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4104));
+    MemberAsks m; /* undecided, as addMember answers when reserve throws */
+    ASSERT_TRUE(!BatchWorkerPool::pendingRetry(pending, &askMember, &m, neverSpent));
+    ASSERT_EQ(1, pending.count);
+    ASSERT_EQ(4104, (int)pending.pid[0]);
+    ASSERT_EQ(1, pending.attempts[0]);
+
+    ASSERT_TRUE(!BatchWorkerPool::pendingRetry(pending, &askMember, &m, alwaysSpent)); /* a spent wait asks nothing */
+    ASSERT_EQ(1, m.asks);
+    ASSERT_EQ(1, pending.count);
+
+    BatchWorkerPool::PendingNames full;
+    for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(full, 8000 + 4 * i));
+    ASSERT_TRUE(!BatchWorkerPool::pendingAdd(full, 4104));
+    ASSERT_EQ((int)BatchWorkerPool::PendingNames::capacity, full.count);
+    ASSERT_EQ(8000, (int)full.pid[0]);
+}
+
+/* Adversary b44b6d63 A3 (the json's input): stopAndWaitAll(3000), the child's own process confirmed at 2900 ms, a tree
+ * probe starts at 2999 ms and its accounting query returns at 3025 ms. The probe is told the wait is spent and starts no
+ * further step (no port read, no member check). TB-01 sweep: a three-step probe, started at every ms from 2900 to 3100 in
+ * 5 ms steps, with step durations 0, 1, 10, 25, 50 and 100 ms: no step ever starts at or after the 3000 ms deadline, and
+ * the tree counts as gone exactly when all three steps end before it. */
+TEST(BatchWorkerPool, NoProbeStepStartsOnceTheSharedWaitIsSpent)
+{
+    qint64 now = 2999;
+    int laterSteps = 0;
+    const auto clock = [&]() { return now; };
+    const bool gone = BatchWorkerPool::waitForTree(
+        3000, clock,
+        [&](const std::function<bool()> &spent) { now = 3025; if (spent()) return false; ++laterSteps; return true; },
+        [&](int ms) { now += ms; });
+    ASSERT_TRUE(!gone);
+    ASSERT_EQ(0, laterSteps);
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int stepMs : { 0, 1, 10, 25, 50, 100 })
+        {
+            now = start;
+            int lateStarts = 0;
+            const bool sweptGone = BatchWorkerPool::waitForTree(
+                3000, clock,
+                [&](const std::function<bool()> &spent) {
+                    for (int s = 0; s < 3; ++s)
+                    {
+                        if (spent()) return false;
+                        if (now >= 3000) ++lateStarts;
+                        now += stepMs;
+                    }
+                    return true;
+                },
+                [&](int ms) { now += ms; });
+            ASSERT_EQ(0, lateStarts);
+            ASSERT_EQ(start + 3 * stepMs < 3000, sweptGone);
+            ++points;
+        }
+    ASSERT_EQ(41 * 6, points);
+}
 
 /* Adversary e242d87f A1 (the json's input): NEW_PROCESS(4100) was read, NEW_PROCESS(4104) never arrived (Windows does not
  * promise a job's port messages), and both processes have since exited: ActiveProcesses=0, TotalProcesses=2, one name
@@ -822,22 +1013,23 @@ TEST(BatchWorkerPool, NoTreeProbeCountsAfterTheSharedDeadline)
     qint64 now = 2900;
     int probes = 0;
     const auto clock = [&]() { return now; };
+    typedef const std::function<bool()> &Spent;
     const bool gone = BatchWorkerPool::waitForTree(
-        3000, clock, [&]() { ++probes; if (probes == 1) { now = 2999; return false; } return true; },
+        3000, clock, [&](Spent) { ++probes; if (probes == 1) { now = 2999; return false; } return true; },
         [&](int ms) { ASSERT_EQ(1, ms); now = 3025; });
     ASSERT_TRUE(!gone);
     ASSERT_EQ(1, probes);
 
     now = 2990;
-    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&]() { now = 3010; return true; }, [&](int) { now += 10; }));
+    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&](Spent) { now = 3010; return true; }, [&](int) { now += 10; }));
 
     now = 3000;
     probes = 0;
-    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&]() { ++probes; return true; }, [&](int) { now += 10; }));
+    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&](Spent) { ++probes; return true; }, [&](int) { now += 10; }));
     ASSERT_EQ(0, probes);
 
     now = 0;
-    ASSERT_TRUE(BatchWorkerPool::waitForTree(3000, clock, [&]() { now += 5; return true; }, [&](int) { now += 10; }));
+    ASSERT_TRUE(BatchWorkerPool::waitForTree(3000, clock, [&](Spent) { now += 5; return true; }, [&](int) { now += 10; }));
 }
 
 /* Adversary b18048d4 A2 (the json's input): stopAndWaitAll(3000), and the child's own process ended at 2900 ms. The

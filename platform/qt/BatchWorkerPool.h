@@ -65,9 +65,41 @@ public:
     static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );
     /* Adversary e242d87f A3: polls probe until it reports the tree gone, inside what is left of one waitMs on the child's
      * clock (elapsedMs, whole ms rounded up). No probe starts once the wait is spent, and one that ends after it does not
-     * count. sleepMs sleeps. Returns whether the tree was confirmed gone in time (public for tests). */
-    static bool waitForTree( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool()> &probe,
+     * count. sleepMs sleeps. Returns whether the tree was confirmed gone in time (public for tests). Adversary b44b6d63 A3:
+     * the probe is handed spent(), true once the wait is spent, and starts no further step of its own after that. */
+    static bool waitForTree( int waitMs, const std::function<qint64()> &elapsedMs,
+                             const std::function<bool( const std::function<bool()> &spent )> &probe,
                              const std::function<void( int )> &sleepMs );
+
+    /* Adversary b44b6d63 A2/A4: what one check of a named pid found. Held: a handle to the job member is kept. Gone: the
+     * pid names no process of this job any more. Undecided: it could not be told (out of memory, an unexpected error). */
+    enum class MemberCheck { Held, Gone, Undecided };
+    /* Undecided names, kept in place (fixed storage, nothing allocated, so keeping one cannot fail) and asked again on
+     * each probe, never put back on the port. One still undecided after maxAttempts asks is dropped, so a name can hold
+     * the slot only for a bounded number of probes. */
+    struct PendingNames
+    {
+        enum { capacity = 32, maxAttempts = 50 };
+        quint32 pid[capacity] = {};
+        int attempts[capacity] = {};
+        int count = 0;
+    };
+    /* Keeps pid (once); false only when the list is full, and then the caller leaves the name where it was (public for
+     * tests). */
+    static bool pendingAdd( PendingNames &pending, quint32 pid );
+    /* Asks decide once for each kept pid, until spent(): a decided one leaves the list, an undecided one counts an attempt
+     * and leaves after maxAttempts. Returns whether the list is empty (public for tests). */
+    static bool pendingRetry( PendingNames &pending, MemberCheck ( *decide )( void *context, quint32 pid ), void *context,
+                              const std::function<bool()> &spent );
+    /* What an OpenProcess failure (Windows error code) says of a named pid. ERROR_INVALID_PARAMETER: no such process, gone.
+     * ERROR_ACCESS_DENIED: every member runs as this user, so a pid that the job's census (when it could be read,
+     * censusKnown) does not list is a process of someone else's: gone from this job. Anything else: undecided (public for
+     * tests). */
+    static MemberCheck openFailure( unsigned long error, bool censusKnown, bool pidInCensus );
+    /* Adversary b44b6d63 A1: from here on the job admits no new process (an active-process limit of 1, met or exceeded by
+     * whatever already runs), so a kill census taken after it lists every member that can exist before TerminateJobObject.
+     * Keeps the job's other limits (kill-on-close). Windows; true elsewhere (public for tests). */
+    static bool freezeJob( void *job );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
@@ -129,6 +161,7 @@ private:
         QVector<quint32> memberPids;
         void *port = nullptr;
         quint32 membersSeen = 0;
+        PendingNames pending; /* adversary b44b6d63 A2/A4: names not yet decided, asked again on each probe */
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
@@ -136,10 +169,11 @@ private:
     };
 
     static void killTree( Child &child );
-    static void trackMembers( Child &child );
-    static bool addMember( Child &child, quint32 pid );
-    static bool readNews( Child &child );
-    static bool settledNow( Child &child );
+    static void trackMembers( Child &child, const std::function<bool()> &spent );
+    static MemberCheck addMember( Child &child, quint32 pid );
+    static MemberCheck decideMember( void *child, quint32 pid );
+    static bool readNews( Child &child, const std::function<bool()> &spent );
+    static bool settledNow( Child &child, const std::function<bool()> &spent );
     static bool treeAlive( const Child &child );
     static void closeTree( Child &child );
     void settle( const QString &jobId );
