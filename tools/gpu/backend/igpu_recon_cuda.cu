@@ -1135,6 +1135,7 @@ __global__ void k_source_mesh_stabilize(uint32_t* __restrict plane,
 }
 
 __global__ void k_flat_green_cell_balance(uint32_t* __restrict image,
+                                          const uint32_t* __restrict source,
                                           const int* __restrict raw2ev,
                                           const int* __restrict ev2raw,
                                           int W, int H)
@@ -1145,22 +1146,22 @@ __global__ void k_flat_green_cell_balance(uint32_t* __restrict image,
 
     const size_t g_red_idx = (size_t)(x + 1) + (size_t)y * (size_t)W;
     const size_t g_blue_idx = (size_t)x + (size_t)(y + 1) * (size_t)W;
-    const int g_red_left_ev = raw20_to_ev(raw2ev, image[g_red_idx - 2]);
-    const int g_red_right_ev = raw20_to_ev(raw2ev, image[g_red_idx + 2]);
-    const int g_red_up_ev = raw20_to_ev(raw2ev, image[g_red_idx - (size_t)2 * (size_t)W]);
-    const int g_red_down_ev = raw20_to_ev(raw2ev, image[g_red_idx + (size_t)2 * (size_t)W]);
-    const int g_blue_left_ev = raw20_to_ev(raw2ev, image[g_blue_idx - 2]);
-    const int g_blue_right_ev = raw20_to_ev(raw2ev, image[g_blue_idx + 2]);
-    const int g_blue_up_ev = raw20_to_ev(raw2ev, image[g_blue_idx - (size_t)2 * (size_t)W]);
-    const int g_blue_down_ev = raw20_to_ev(raw2ev, image[g_blue_idx + (size_t)2 * (size_t)W]);
+    const int g_red_left_ev = raw20_to_ev(raw2ev, source[g_red_idx - 2]);
+    const int g_red_right_ev = raw20_to_ev(raw2ev, source[g_red_idx + 2]);
+    const int g_red_up_ev = raw20_to_ev(raw2ev, source[g_red_idx - (size_t)2 * (size_t)W]);
+    const int g_red_down_ev = raw20_to_ev(raw2ev, source[g_red_idx + (size_t)2 * (size_t)W]);
+    const int g_blue_left_ev = raw20_to_ev(raw2ev, source[g_blue_idx - 2]);
+    const int g_blue_right_ev = raw20_to_ev(raw2ev, source[g_blue_idx + 2]);
+    const int g_blue_up_ev = raw20_to_ev(raw2ev, source[g_blue_idx - (size_t)2 * (size_t)W]);
+    const int g_blue_down_ev = raw20_to_ev(raw2ev, source[g_blue_idx + (size_t)2 * (size_t)W]);
     const int red_green_axis_ev = imax(iabs_(g_red_left_ev - g_red_right_ev),
                                        iabs_(g_red_up_ev - g_red_down_ev));
     const int blue_green_axis_ev = imax(iabs_(g_blue_left_ev - g_blue_right_ev),
                                         iabs_(g_blue_up_ev - g_blue_down_ev));
     if (imax(red_green_axis_ev, blue_green_axis_ev) > EV_RESOLUTION * 3 / 2) return;
 
-    const int g_red_ev = raw20_to_ev(raw2ev, image[g_red_idx]);
-    const int g_blue_ev = raw20_to_ev(raw2ev, image[g_blue_idx]);
+    const int g_red_ev = raw20_to_ev(raw2ev, source[g_red_idx]);
+    const int g_blue_ev = raw20_to_ev(raw2ev, source[g_blue_idx]);
     const int delta = g_red_ev - g_blue_ev;
     if (iabs_(delta) <= EV_RESOLUTION / 64) return;
 
@@ -2681,8 +2682,12 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         IGPU_LT_LAUNCH("k_source_mesh_stabilize", gt, bt, b->recon_stream,
                        k_source_mesh_stabilize<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->d_fullres,
                                                                             b->dd_raw2ev,dd_ev2raw_origin,W,H));
+        /* Reuse the previous stage's scratch. The green edge gate reads
+         * adjacent cells, including cells written by other thread blocks. */
+        CK(cudaMemcpyAsync(b->d_fullres,b->d_raw32,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice,b->recon_stream));
         IGPU_LT_LAUNCH("k_flat_green_cell_balance", gt, bt, b->recon_stream,
-                       k_flat_green_cell_balance<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->dd_raw2ev,dd_ev2raw_origin,W,H));
+                       k_flat_green_cell_balance<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->d_fullres,
+                                                                           b->dd_raw2ev,dd_ev2raw_origin,W,H));
         IGPU_LT_LAUNCH("k_flat_chroma_guard", gt, bt, b->recon_stream,
                        k_flat_chroma_guard<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->dd_raw2ev,dd_ev2raw_origin,W,H));
         IGPU_LT_LAUNCH("k_convert16", gt, bt, b->recon_stream,

@@ -1234,10 +1234,10 @@ static QByteArray export_tiny_dng_via_async_writer_for_pipeline_prep(int raw_sta
 }
 
 struct GpuExportDualIsoConfig {
-    int interp;   // DISOI_MEAN23 (GPU-eligible) or DISOI_AMAZE (ineligible)
+    int interp;   // DISOI_MEAN23 or DISOI_AMAZE on an AMaZE-capable backend
     int alias;    // FR_OFF / FR_ON
     int fullres;  // FR_OFF / FR_ON
-    int chroma;   // CS_OFF (GPU-eligible) / CS_2x2 / CS_3x3 / CS_5x5 (ineligible)
+    int chroma;   // CS_OFF or CS_2x2 eligible, CS_3x3 and CS_5x5 ineligible
 };
 
 static const GpuExportDualIsoConfig kGpuExportSupportedDualIsoConfig = {
@@ -1266,6 +1266,10 @@ static const GpuExportEligibleRow kGpuExportEligibleRows[] = {
     // does (igpu_recon_cuda.cu STAGE 7). Ultra-Magnus 4090 2026-12-01: run_attempted=1
     // replaced=1 mismatch=0, byte-equal DNGs (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1).
     { "alias-off-fr-on", { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF } },
+    // These settings select green balancing at x1 playback. Export must
+    // retain hint zero and remain byte-exact without that correction.
+    { "mean23-alias-off-chroma-2x2", { DISOI_MEAN23, FR_OFF, FR_ON, CS_2x2 } },
+    { "amaze-alias-off-chroma-2x2",  { DISOI_AMAZE,  FR_OFF, FR_ON, CS_2x2 } },
     // DUALISO-GPU-AMAZE-RECON-CUDA-1 r5 (sol r4 B1): AMaZE is GPU-eligible on a backend that
     // exports igpu_recon_set_amaze_frame (the export prepare diso_prepare_gpu_export_recon_state,
     // admitted unless MLVAPP_GPU_EXPORT_AMAZE is false). Ultra-Magnus 4090 2026-12-02 (r2,
@@ -1404,6 +1408,78 @@ public:
 private:
     int previous_;
 };
+
+TEST(DualIsoPipeline, GreenBalanceReadsOneStabilizedPlaneAcrossThreads)
+{
+    // Mixed edges exercise both sides of the 1.5-stop green gate. In-place
+    // neighbor reads let an earlier cell's adjustment change that decision.
+    constexpr int w = 768, h = 96, stop = 65536;
+    struct raw_info raw = {};
+    raw.width = raw.pitch = raw.active_area.x2 = w;
+    raw.height = raw.active_area.y2 = h;
+    raw.black_level = 2048;
+    raw.white_level = 15000;
+    raw.bits_per_pixel = 14;
+    raw.cfa_pattern = 0x02010100;
+    std::vector<uint16_t> input(w * h), serial;
+    for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x)
+    {
+        const int signal = 1 + (37*x + 1237*y + 737*x*y) % 3600;
+        input[y*w + x] = std::min(15000, 2048 + (y % 4 < 2 ? 4 : 1) * signal);
+    }
+
+    for (int threads : {1, 4})
+    {
+        OpenMpThreadCountScope team(threads);
+        auto frame = input;
+        dualiso_full20bit_scratch_t scratch = {};
+        int phase = 1, match = 0, delta = 0;
+        double ev = -2.0;
+        const int ok = diso_get_full20bit(raw, frame.data(), 1, 100, 400,
+            &phase, &match, &ev, &delta, 1, 0, 1, 1, 1, threads, &scratch);
+        int changed = 0, skipped = 0, errors = 0;
+        if (ok && scratch.fullres && scratch.raw_buffer_32 &&
+            scratch.ev_raw2ev && scratch.ev2raw_0)
+        {
+            const auto *before = scratch.fullres;
+            const auto *after = scratch.raw_buffer_32;
+            auto level = [&](int i) { return scratch.ev_raw2ev[before[i]]; };
+            auto edge = [&](int i) {
+                return std::max(std::abs(level(i-2) - level(i+2)),
+                                std::abs(level(i-w*2) - level(i+w*2)));
+            };
+            auto sample = [&](int e) {
+                const int index = std::max(0, std::min(24*stop-1, 10*stop + e));
+                return uint32_t(scratch.ev2raw_0[index]);
+            };
+            for (int y = 2; y < h-3; y += 2)
+            for (int x = 2; x < w-3; x += 2)
+            {
+                const int a = y*w + x + 1, b = (y+1)*w + x;
+                const int gap = level(a) - level(b);
+                if (std::max(edge(a), edge(b)) > 3*stop/2 || std::abs(gap) <= stop/64)
+                {
+                    ++skipped;
+                    errors += after[a] != before[a] || after[b] != before[b];
+                }
+                else
+                {
+                    ++changed;
+                    const int shift = std::max(-stop/2, std::min(stop/2, gap/2));
+                    errors += after[a] != sample(level(a)-shift) ||
+                              after[b] != sample(level(b)+shift);
+                }
+            }
+        }
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_EQ(1, ok);
+        ASSERT_TRUE(changed > 0 && skipped > 0);
+        ASSERT_EQ(0, errors);
+        if (threads == 1) serial = frame;
+        else ASSERT_TRUE(frame == serial);
+    }
+}
 
 static void apply_receipt_for_raw_processing(MlvPipelineFixture & fixture,
                                              const QString & receipt_path,

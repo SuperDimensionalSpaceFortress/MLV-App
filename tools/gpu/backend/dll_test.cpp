@@ -738,6 +738,24 @@ int main(int argc, char** argv)
     if (rc != 0) { fprintf(stderr, "[dll_test] run() returned %d\n", rc); return 4; }
     printf("[dll_test] run OK\n");
 
+    // Cells on opposite sides of a CUDA block boundary must see the same
+    // unmodified green neighbors. Use a textured x1 vector (e.g. 1920x512).
+    if (frame.playback_preview_scale_factor == 1 && frame.use_fullres &&
+        !frame.use_alias_map && frame.chroma_smooth_method == 1) {
+        uint16_t* repeat = dll_test_alloc_u16_zeroed(n, "mesh repeat", malloc);
+        if (!repeat) return 4;
+        for (int i = 1; i <= 20; ++i) {
+            const int repeat_rc = f_run(b, &frame, h_in, IGPU_OUT_CPU16, repeat, 0);
+            if (repeat_rc || memcmp(result, repeat, n * sizeof(uint16_t)) != 0) {
+                fprintf(stderr, "[dll_test] x1 mesh repeat %d failed (rc=%d)\n", i, repeat_rc);
+                free(repeat);
+                return repeat_rc ? 4 : 1;
+            }
+        }
+        free(repeat);
+        printf("[dll_test] x1 mesh 20 byte-identical repeats PASS\n");
+    }
+
     /* ---- 4. compare to oracle out.u16 ---- */
     long long maxabs = compare_to_oracle("CPU16", result, h_out, n, (size_t)clip.width);
     if (!dump_path.empty()) {

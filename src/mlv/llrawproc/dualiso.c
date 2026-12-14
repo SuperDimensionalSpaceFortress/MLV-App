@@ -4390,6 +4390,7 @@ static inline void dualiso_output_flat_chroma_guard(struct raw_info raw_info,
 
 static inline void dualiso_output_flat_green_cell_balance(struct raw_info raw_info,
                                                           uint32_t * image,
+                                                          uint32_t * source,
                                                           const int * raw2ev,
                                                           const int * ev2raw)
 {
@@ -4405,6 +4406,10 @@ static inline void dualiso_output_flat_green_cell_balance(struct raw_info raw_in
     printf("Dual ISO output flat green cell balance...\n");
 #endif
 
+    /* Adjacent cells use each other's greens for the edge gate. Read the
+     * stabilized plane before any cell writes, even in the serial loop. */
+    memcpy(source, image, (size_t)w * (size_t)h * sizeof(*source));
+
     #pragma omp parallel for
     for (int y = 2; y < h - 3; y += 2)
     {
@@ -4413,14 +4418,14 @@ static inline void dualiso_output_flat_green_cell_balance(struct raw_info raw_in
             const size_t green_red_row_idx = (size_t)(x + 1) + (size_t)y * (size_t)w;
             const size_t green_blue_row_idx = (size_t)x + (size_t)(y + 1) * (size_t)w;
 
-            const int g_red_left_ev = dualiso_raw20_to_ev(raw2ev, image[green_red_row_idx - 2]);
-            const int g_red_right_ev = dualiso_raw20_to_ev(raw2ev, image[green_red_row_idx + 2]);
-            const int g_red_up_ev = dualiso_raw20_to_ev(raw2ev, image[green_red_row_idx - (size_t)2 * (size_t)w]);
-            const int g_red_down_ev = dualiso_raw20_to_ev(raw2ev, image[green_red_row_idx + (size_t)2 * (size_t)w]);
-            const int g_blue_left_ev = dualiso_raw20_to_ev(raw2ev, image[green_blue_row_idx - 2]);
-            const int g_blue_right_ev = dualiso_raw20_to_ev(raw2ev, image[green_blue_row_idx + 2]);
-            const int g_blue_up_ev = dualiso_raw20_to_ev(raw2ev, image[green_blue_row_idx - (size_t)2 * (size_t)w]);
-            const int g_blue_down_ev = dualiso_raw20_to_ev(raw2ev, image[green_blue_row_idx + (size_t)2 * (size_t)w]);
+            const int g_red_left_ev = dualiso_raw20_to_ev(raw2ev, source[green_red_row_idx - 2]);
+            const int g_red_right_ev = dualiso_raw20_to_ev(raw2ev, source[green_red_row_idx + 2]);
+            const int g_red_up_ev = dualiso_raw20_to_ev(raw2ev, source[green_red_row_idx - (size_t)2 * (size_t)w]);
+            const int g_red_down_ev = dualiso_raw20_to_ev(raw2ev, source[green_red_row_idx + (size_t)2 * (size_t)w]);
+            const int g_blue_left_ev = dualiso_raw20_to_ev(raw2ev, source[green_blue_row_idx - 2]);
+            const int g_blue_right_ev = dualiso_raw20_to_ev(raw2ev, source[green_blue_row_idx + 2]);
+            const int g_blue_up_ev = dualiso_raw20_to_ev(raw2ev, source[green_blue_row_idx - (size_t)2 * (size_t)w]);
+            const int g_blue_down_ev = dualiso_raw20_to_ev(raw2ev, source[green_blue_row_idx + (size_t)2 * (size_t)w]);
             const int red_green_axis_ev = MAX(ABS(g_red_left_ev - g_red_right_ev),
                                               ABS(g_red_up_ev - g_red_down_ev));
             const int blue_green_axis_ev = MAX(ABS(g_blue_left_ev - g_blue_right_ev),
@@ -4430,8 +4435,8 @@ static inline void dualiso_output_flat_green_cell_balance(struct raw_info raw_in
                 continue;
             }
 
-            const int g_red_ev = dualiso_raw20_to_ev(raw2ev, image[green_red_row_idx]);
-            const int g_blue_ev = dualiso_raw20_to_ev(raw2ev, image[green_blue_row_idx]);
+            const int g_red_ev = dualiso_raw20_to_ev(raw2ev, source[green_red_row_idx]);
+            const int g_blue_ev = dualiso_raw20_to_ev(raw2ev, source[green_blue_row_idx]);
             const int delta = g_red_ev - g_blue_ev;
             if (ABS(delta) <= correction_floor)
             {
@@ -8535,6 +8540,7 @@ int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark
                                               output_ev2raw);
                 dualiso_output_flat_green_cell_balance(raw_info,
                                                        raw_buffer_32,
+                                                       fullres,
                                                        output_raw2ev,
                                                        output_ev2raw);
                 dualiso_output_flat_chroma_guard(raw_info,
