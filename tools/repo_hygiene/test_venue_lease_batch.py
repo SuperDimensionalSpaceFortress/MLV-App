@@ -13146,26 +13146,84 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         # r13 (A2 above): the refusal admits an AllScope variable only when its name is one the engine itself makes AllScope. A pwsh that adds one would refuse every run,
         # so the list is pinned against a fresh pwsh, in -Command and in -File form: every AllScope name there is on the runner's list (the refusal assigns nothing, so the
         # runner spells the list three times, in its test and twice in its message, and every copy must be equal).
+        # r14 (adversary-60b1bbd1.json A1): the names are admitted only as the engine's own variables, so the runner now spells three lists, each twice (the refusal's
+        # test and its message, which tests the census last): the engine names, the '<name>|<type>|<options>[|<value>:<value type>]' signatures, and the names whose
+        # value is part of the signature. Every copy must be equal, and the signatures, evaluated in a fresh pwsh, must equal that pwsh's own AllScope variables,
+        # read with the same formula, in -Command and in -File form (a pwsh whose engine variables differ would refuse every run).
         src = RUNNER.read_text(encoding="utf-8")
-        marker = "[Linq.Enumerable]::Contains([string[]]@("
-        lists = []
-        at = src.find(marker)
-        while at >= 0:
-            end = src.index(")", at + len(marker))
-            lists.append(re.findall(r"'((?:[^']|'')*)'", src[at + len(marker):end]))
-            at = src.find(marker, end)
-        self.assertEqual(len(lists), 3, "the engine AllScope list appears in the refusal's test and twice in its message")
-        self.assertEqual([x for x in lists if x != lists[0]], [], "every copy of the engine AllScope list is equal")
-        allowed = {n.lower() for n in lists[0]}
-        probe = "[Console]::Out.Write((@(Get-Variable | Where-Object { $_.Options -band [Management.Automation.ScopedItemOptions]::AllScope } | ForEach-Object Name) -join \"`n\"))"
+
+        def copies(start: str, end: str) -> list[str]:
+            found, at = [], src.find(start)
+            while at >= 0:
+                stop = src.index(end, at + len(start))
+                found.append(src[at + len(start):stop])
+                at = src.find(start, stop)
+            return found
+
+        names_copies = copies("(@($ExecutionContext.InvokeProvider.ChildItem.Get('Variable:\\', $false)) + [string[]]@(", ")).Where(")
+        sig_copies = copies("[Linq.Enumerable]::Contains([string[]]@('?|", "), [string]$_.Name + '|'")
+        valued_copies = copies("[Linq.Enumerable]::Contains([string[]]@('HOME', ", "), [string]$_.Name, [StringComparer]::Ordinal)")
+        for what, found in (("engine names", names_copies), ("signatures", sig_copies), ("valued names", valued_copies)):
+            self.assertEqual(len(found), 2, f"the {what} list appears in the refusal's test and in its message")
+            self.assertEqual(found[0], found[1], f"both copies of the {what} list are equal")
+        names = re.findall(r"'((?:[^']|'')*)'", names_copies[0])
+        sig_text = "@('?|" + sig_copies[0] + ")"
+        sig_heads = [s for s in re.findall(r"'((?:[^']|'')*)'", sig_text) if "|System.Management.Automation." in s]
+        self.assertEqual([h.split("|")[0] for h in sig_heads], names, "every engine name has one signature, in the same order and spelling")
+        valued = ["HOME"] + re.findall(r"'((?:[^']|'')*)'", valued_copies[0])
+        self.assertEqual(valued, [h.split("|")[0] for h in sig_heads if h.count("|") >= 3], "the valued names are the signatures that carry a value")
+        valued_ps = "@(" + ", ".join(f"'{n}'" for n in valued) + ")"
+        probe = (f"[string[]]$vlbSig = {sig_text}\n[string[]]$vlbValued = {valued_ps}\n"
+                 "$vlbGot = @(Get-Variable | Where-Object { $_.Options -band [Management.Automation.ScopedItemOptions]::AllScope } | ForEach-Object { [string]$_.Name + '|' + "
+                 "$_.GetType().FullName + '|' + $_.Options + $(if ([Linq.Enumerable]::Contains($vlbValued, [string]$_.Name, [StringComparer]::Ordinal)) { '|' + [string]$_.Value "
+                 "+ ':' + $(if ($null -eq $_.Value) { '' } else { $_.Value.GetType().FullName }) }) })\n"
+                 "[Console]::Out.Write(($vlbSig -join \"`n\") + \"`n---`n\" + ($vlbGot -join \"`n\"))\n")
         probe_file = self.case / "allscope-probe.ps1"
-        probe_file.write_text(probe + "\n", encoding="utf-8")
+        probe_file.write_text(probe, encoding="utf-8")
         for form in (["-Command", probe], ["-File", str(probe_file)]):
             out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", *form], capture_output=True, text=True, timeout=120)
             self.assertEqual(out.returncode, 0, out.stderr[-1000:])
-            names = [n for n in out.stdout.splitlines() if n]
-            self.assertGreater(len(names), 5, out.stdout)
-            self.assertEqual([n for n in names if n.lower() not in allowed], [], f"{form[0]}: engine AllScope names missing from the runner's list")
+            want, _, got = out.stdout.partition("\n---\n")
+            want_set, got_set = sorted(x for x in want.splitlines() if x), sorted(x for x in got.splitlines() if x)
+            self.assertGreater(len(got_set), 5, out.stdout)
+            self.assertEqual(got_set, want_set, f"{form[0]}: the engine's AllScope variables are exactly the runner's signatures")
+
+    def test_deadline_utc_caller_replaced_engine_variable_is_refused_typed(self) -> None:
+        # r14 (adversary-60b1bbd1.json A1, introduced by the r13 census): the census admitted an AllScope variable by its NAME alone, so a caller that removed an engine
+        # variable (Remove-Variable IsWindows -Scope Global -Force; eight of them are ReadOnly, not Constant, so -Force removes them) and made its own AllScope one of that
+        # name was admitted, and the spoofed $IsWindows reached DualVenueRunner.psm1 (Start-DvGitInJob) in place of the engine's. An engine name is now admitted only
+        # when the variable seen here is the engine's: its exact type (QuestionMarkVariable, PSCultureVariable, PSUICultureVariable, else PSVariable), its exact options,
+        # and, for $IsWindows, $IsLinux, $IsMacOS, $IsCoreCLR and $HOME, the engine's value; every engine name must also be AllScope and the same variable as the global
+        # one, so a removed one, or one re-made without AllScope (which the modules read through the global scope), is refused too. Every row: BATCH_USAGE
+        # CALLER_ALLSCOPE_VARIABLE naming the variable, exit 2, nothing written. 60b1bbd1 is RED (every row reaches DEADLINE_UTC_NOT_ISO8601 instead). Control: an
+        # untouched session is admitted (it reaches the -DeadlineUtc refusal).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        spoof = {"IsWindows": "(-not $IsWindows)", "IsLinux": "(-not $IsLinux)", "IsMacOS": "(-not $IsMacOS)", "IsCoreCLR": "$false",
+                 "HOME": "'C:\\vlb-spoof-home'", "PSCulture": "'xx-XX'", "PSUICulture": "'xx-XX'", "?": "$true"}
+        forms = {"allscope-readonly": "-Option ReadOnly,AllScope", "allscope": "-Option AllScope", "plain": "", "removed": None}
+        report = "finally { [Console]::Out.WriteLine('RC=' + $LASTEXITCODE) }\n"
+        bad = []
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        r = subprocess.run(args[:i] + ["-Command", f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report],
+                           capture_output=True, text=True, timeout=600, env=e)
+        usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+        if len(usage) != 1 or usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or "UNTYPED" in r.stderr or "RC=2" not in r.stdout:
+            bad.append({"row": "control (untouched session)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        for name, value in spoof.items():
+            for form, opts in forms.items():
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                script = (f"$vlbSpoof = {value}\n"
+                          f"Remove-Variable -Name '{name}' -Scope Global -Force\n"
+                          + ("" if opts is None else f"New-Variable -Name '{name}' -Scope Global -Value $vlbSpoof {opts}\n")
+                          + f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report)
+                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or f"${name} " not in usage[0] or "UNTYPED" in r.stderr
+                        or "RC=2" not in r.stdout or self.run_dir.exists()):
+                    bad.append({"name": name, "form": form, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
 
     def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
         # r7 (adversary-8dc21bae.json A1, introduced): the provider-qualified resolution keeps the caller's spelling ('/' separators, a '\.' or '\sub\..' segment, a doubled
