@@ -13265,8 +13265,10 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         # (r6, adversary-1e1d7a76.json A1: plus the drive-letter form of a \\?\ drive path and the refusal of a run dir this location reads in another provider)
         # (r7, adversary-8dc21bae.json A1: plus the one GetFullPath canonicalisation of the resolved value)
         # (r8, adversary-c47aee4a.json A1: plus adopting the re-read's spelling, which differs from the resolved value at most in the drive letter's case)
+        # (r10, hosted CI 49195096843: the canonicalisation is the lexical Get-DvFullPathAsSpelled, its typed refusal, then adopting its value: two lines more)
         self.assertIn("\n    $RunDir = $rdRead\n    Assert-DvDeadlineAhead\n", setup[mk:nk + 40])
-        self.assertEqual(setup[mk:nk].count("\n"), 10, "nothing but the resolution, its refusals and the deadline re-check stands between the try and the write")
+        self.assertIn("\n    $rdFull = Get-DvFullPathAsSpelled $RunDir\n    if ($null -eq $rdFull) { Stop-DvRunDirUsage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ", setup[mk:nk])
+        self.assertEqual(setup[mk:nk].count("\n"), 12, "nothing but the resolution, its refusals and the deadline re-check stands between the try and the write")
         mk = nk
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
         # (r7, the r6 A2 sibling: the failed-write re-check also reads the wall clock first and the monotonic clock last; see its fake-clock sweep)
