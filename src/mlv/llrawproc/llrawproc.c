@@ -8070,7 +8070,9 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
      * further downscale: it is the x1 recon of a smaller image, so it takes the
      * x1 playback hint (which arms the fullres mesh guard). Passing the preview
      * scale here left the 4-row ISO mesh in flat areas on the first venue leg. */
-    const int playback_hint = processingPlaybackPreviewModeEnabled() ? 1 : 0;
+    /* This function is only reached for an admitted GPU playback texture.
+     * ReconWorker does not inherit the render thread's CPU preview mode. */
+    const int playback_hint = 1;
     memset(&gpu_playback_state, 0, sizeof(gpu_playback_state));
     const double prepare_start = mlv_stage_timing_now();
     const int prepared = diso_prepare_gpu_recon_state(raw_info,

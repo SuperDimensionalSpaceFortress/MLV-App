@@ -524,11 +524,20 @@ TEST(GpuDualIsoPreviewScale, ReducedTextureRouteReconstructsTheReducedBayer)
     for (const int scale : { 4, 2 })
     {
         GpuReducedFrame frame;
-        ASSERT_TRUE(gpuReducedFrame(fixture, 1, scale, &frame));
+        // ReconWorker does not inherit the render thread's preview mode.
+        // The GPU route still presents the reduced Bayer at its native size.
+        const int previousMode = processingPlaybackPreviewModeEnabled();
+        processingSetPlaybackPreviewMode(0);
+        const bool preparedOnWorker = gpuReducedFrame(fixture, 1, scale, &frame);
+        const int modeAfter = processingPlaybackPreviewModeEnabled();
+        processingSetPlaybackPreviewMode(previousMode);
+        ASSERT_TRUE(preparedOnWorker);
+        ASSERT_EQ(0, modeAfter);
         ASSERT_EQ(frame.plan.reducedWidth, frame.device.width);
         ASSERT_EQ(frame.plan.reducedHeight, frame.device.height);
         llrpGpuPlaybackReconState_t prepared = {};
         ASSERT_NE(0, llrpGpuPlaybackReconGetLastPreparedState(&prepared));
+        ASSERT_EQ(1, prepared.playback_preview_scale_factor);
         ASSERT_EQ(frame.plan.reducedWidth, prepared.width);
         ASSERT_EQ(frame.plan.reducedHeight, prepared.height);
         ASSERT_EQ(frame.preparedInput.size(), frame.retained.size());
