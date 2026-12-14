@@ -1237,11 +1237,17 @@ class VenueChainRunnerTests(unittest.TestCase):
         leg_dir.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
         (leg_dir / "Invoke-VenueLeg.ps1").write_text("# fixture", encoding="utf-8")
+        # r13 pass 3 A1: the bounded supplementary and lease-batch children resolve the same relative text against the PROCESS directory, so while the two differ the
+        # relative script is ambiguous and the answer is UNKNOWN (''), which both callers refuse; once they agree it is the PowerShell location's script
         body = (f"Set-Location -LiteralPath '{repo}'; "
-                "ConvertTo-Json -Compress -InputObject @([string](Get-VenueLegDefaultStripDir -LegScript '.\\tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1'), [Environment]::CurrentDirectory)")
+                "$split = [string](Get-VenueLegDefaultStripDir -LegScript '.\\tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1'); $proc = [Environment]::CurrentDirectory; "
+                f"[Environment]::CurrentDirectory = '{repo}'; "
+                "$agreed = [string](Get-VenueLegDefaultStripDir -LegScript '.\\tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1'); "
+                "ConvertTo-Json -Compress -InputObject @($split, $proc, $agreed)")
         got = self.preflight(body)
         self.assertNotEqual(os.path.normcase(got[1]), os.path.normcase(str(repo)), "the process directory must differ from the PowerShell location for this row to mean anything")
-        self.assertEqual(os.path.normcase(got[0]), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
+        self.assertEqual(got[0], "", "a relative leg script the children would resolve in two places is UNKNOWN")
+        self.assertEqual(os.path.normcase(got[2]), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
 
     def test_r13_a3_a_run_dir_junction_re_pointed_during_the_probe_never_takes_the_append_into_the_spec(self) -> None:
         """adversary r12 A3 (blocker), end to end: -RunDir is a junction to folder A; folder B holds gate.log as a hard link to the judged spec. The probe (the stand-in, with the
