@@ -10553,6 +10553,40 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 self.assertEqual(self.kinds(), [], "nothing is submitted")
                 self.assertFalse(self.claim_path.exists())
 
+    def test_committed_spec_r8_pass1_a1_a_provider_qualified_script_path_is_refused_at_startup(self) -> None:
+        # adversary-42be4245.json A1: -LegScript 'FileSystem::<the leg>' is a Leaf to Test-Path and ends in .ps1, but [IO.Path]::GetFullPath reads it as a folder under the current
+        # directory, so the leg checkout three folders above it was a path that does not exist, the commitment check had nothing to judge, and pwsh -File (which opens the
+        # .NET path) refused the leg inside the lease. Siblings: -QuietScript and -ExportBudgetScript (also launched with pwsh -File). Each script Test-Path finds must be a file at
+        # the path pwsh -File opens; otherwise BATCH_USAGE SCRIPT_PATH_NOT_NATIVE before anything is read or claimed. The premise is probed: pwsh -File refuses the provider path.
+        # The sibling rows add -ClaimRenewSec over half of -ClaimTtlSec (a later usage refusal), so code that admits the path stops there; the control (the plain path) reaches it.
+        repo, specs, leg = self.committed_spec_leg_checkout("r8-p1-a1")
+        launch = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", f"FileSystem::{leg}"], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(launch.returncode, 0, f"the premise: pwsh -File refuses a provider-qualified path: {launch.stdout} {launch.stderr}")
+        budget = self.tmp / "fake-budget-p1.ps1"; budget.write_text("'DUAL_VENUE_EXPORT_TIME_BUDGET_OK'\n", encoding="utf-8")
+        stop_later = ("-ClaimTtlSec", "100", "-ClaimRenewSec", "99")
+        rows = [("leg-provider", "-LegScript", f"FileSystem::{leg}", (), "-LegScript"),
+                ("leg-provider-long", "-LegScript", f"Microsoft.PowerShell.Core\\FileSystem::{leg}", stop_later, "-LegScript"),
+                ("quiet-provider", "-QuietScript", f"FileSystem::{self.tmp / 'fake-quiet.ps1'}", stop_later, "-QuietScript"),
+                ("budget-provider", None, None, ("-ExportBudgetScript", f"FileSystem::{budget}", *stop_later), "-ExportBudgetScript"),
+                ("control-plain", None, None, ("-ExportBudgetScript", str(budget), *stop_later), None)]
+        plan = self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)])
+        for name, param, value, extra, want in rows:
+            with self.subTest(row=name):
+                self._fresh_run_dir()
+                args, e = self.plan_cmd(plan, *extra)
+                args[args.index("-LegScript") + 1] = str(leg)
+                if param:
+                    args[args.index(param) + 1] = value
+                r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+                if want is None:
+                    self.assertNotIn("SCRIPT_PATH_NOT_NATIVE", r.stderr, f"{name}: {r.stderr}")
+                    self.assertIn("BATCH_USAGE -ClaimRenewSec 99 is over half", r.stderr, f"{name}: the control must get past the path check: {r.stdout} {r.stderr}")
+                    continue
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"BATCH_USAGE SCRIPT_PATH_NOT_NATIVE {want} '", r.stderr, f"{name}: {r.stdout} {r.stderr}")
+                self.assertEqual(self.kinds(), [], "nothing is submitted")
+                self.assertFalse(self.claim_path.exists())
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
