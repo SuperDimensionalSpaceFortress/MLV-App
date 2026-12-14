@@ -1780,6 +1780,9 @@ $gate = 'off'
 # r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 316), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
 # that is not there now went away during the run (renamed, unmounted, deleted): the leg will not load, which is not "no check" (NO_CHECK reads as success). Off the offline seam only.
 if (-not $seam -and $legRepo) {
+    # r6 (adversary-8ac44c9f.json A6): the leg finds its checkout with a wildcard Resolve-Path (Invoke-VenueLeg.ps1:134), so a checkout path holding a wildcard character
+    # (C:\review\co[1]) may be another folder to the leg (co1) than the literal one read here: which checkout the leg reads is unknown, so the check fails closed
+    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($legRepo)) { "GATE_UNKNOWN the leg checkout path '$legRepo' holds a wildcard character, and the leg resolves its checkout with a wildcard Resolve-Path, so it may read another folder"; exit 0 }
     Assert-Room
     if (-not (Test-Path -LiteralPath $legRepo -PathType Container)) { 'LEG_GONE the checkout folder is gone'; exit 0 }
     Assert-Room
@@ -1848,7 +1851,7 @@ if (-not $seam -and $legRepo -and $gate -ceq 'off') {
     Assert-Room
     try { $fs = [IO.FileStream]::new($legModule, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
     catch { "LEG_GONE the leg's module '$legModule' cannot be opened for read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
-    if ($Final) { return }
+    # r6 (adversary-8ac44c9f.json A1): parsed on the final probe too, so a module rewritten during the check to text that does not parse is not a pass
     Assert-Room
     $parseErrors = $null
     try { [void][System.Management.Automation.Language.Parser]::ParseFile($legModule, [ref]$null, [ref]$parseErrors) }
