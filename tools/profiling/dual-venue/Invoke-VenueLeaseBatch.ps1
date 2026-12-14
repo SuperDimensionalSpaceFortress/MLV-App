@@ -322,11 +322,15 @@ foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript
 foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
 # r8 pass 1 (adversary-42be4245.json A1): a script pwsh -File launches must be a file at the path pwsh -File opens, the .NET one. 'FileSystem::C:\...\Invoke-VenueLeg.ps1' is a Leaf
 # to Test-Path, but [IO.Path]::GetFullPath reads it as a folder under the current directory: the leg checkout above it did not exist, the commitment check had nothing to judge,
-# and pwsh -File refused the leg inside the lease. A script Test-Path finds that is no file at its .NET path is refused here (& resolves provider paths, so -UmRunScript is not).
+# and pwsh -File refused the leg inside the lease. A script whose path PowerShell resolves to another file than pwsh -File opens is refused here (& resolves provider paths, so
+# -UmRunScript is not).
+# r8 pass 2 (adversary-4acaa79e.json A1): decided with NO filesystem read (a second Test-Path and an [IO.File]::Exists stalled on a share before -DeadlineUtc applies): both sides
+# are lexical, the path PowerShell resolves (GetUnresolvedProviderPathFromPSPath) and the .NET path pwsh -File opens (GetFullPath). The Test-Path above stays each script's one read.
 foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
-    if (-not $named[1] -or -not (Test-Path -LiteralPath $named[1] -PathType Leaf)) { continue }
-    $nativeFile = try { [IO.File]::Exists([IO.Path]::GetFullPath([string]$named[1])) } catch { $false }
-    if (-not $nativeFile) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' is no file at the path pwsh -File opens ([IO.Path]::GetFullPath); a PowerShell provider path such as FileSystem::C:\... is not one" }
+    if (-not $named[1]) { continue }
+    $psSide = try { [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])) } catch { '' }
+    $netSide = try { [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([string]$named[1])) } catch { '' }
+    if (-not $psSide -or -not [string]::Equals($psSide, $netSide, [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' resolves to '$psSide' here, but pwsh -File opens '$netSide' ([IO.Path]::GetFullPath); a PowerShell provider path such as FileSystem::C:\... is not a path pwsh -File opens" }
 }
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
 $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
