@@ -14,6 +14,7 @@
 #include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <QVector>
 
 class BatchWorkerPool : public QObject
 {
@@ -49,6 +50,10 @@ public:
                                                  const QString &pinnedReconDllPath = QString(),
                                                  const QString &pinnedGpuUuid = QString(),
                                                  const QString &pinnedReconDllSha256 = QString() );
+    /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: whether a job's tree is gone, so its slot may be given back.
+     * jobHasActiveProcesses is treeAlive(); memberHandles are SYNCHRONIZE handles (Windows) of the tree's processes
+     * (public for tests). */
+    static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.

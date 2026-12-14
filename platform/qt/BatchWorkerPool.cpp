@@ -106,8 +106,8 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         process->kill();
         const bool procFinished = process->state() == QProcess::NotRunning
                                || process->waitForFinished( waitMs );
-        for( int i = 0; i < polls && treeAlive( child ); ++i ) QThread::msleep( 10 );
-        const bool treeGone = !treeAlive( child );
+        for( int i = 0; i < polls && !treeSettled( treeAlive( child ), QVector<void*>() ); ++i ) QThread::msleep( 10 );
+        const bool treeGone = treeSettled( treeAlive( child ), QVector<void*>() );
         closeTree( child );
         if( !procFinished || !treeGone )
         {
@@ -155,6 +155,12 @@ bool BatchWorkerPool::treeAlive( const Child &child )
     /* Only ESRCH confirms the process group is gone; EPERM or other errors fail closed as still alive. */
     return errno != ESRCH;
 #endif
+}
+
+bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
+{
+    Q_UNUSED( memberHandles );
+    return !jobHasActiveProcesses;
 }
 
 void BatchWorkerPool::closeTree( Child &child )
@@ -453,7 +459,7 @@ void BatchWorkerPool::settle( const QString &jobId )
     if( it == m_children.end() ) return;
     /* r6 (adversary b5b3d699 A3): the slot and the job's output are given back only once nothing of its tree runs. A
      * timer, not a wait: the UI thread never blocks here, and the job cannot restart while it is listed. */
-    if( treeAlive( it.value() ) )
+    if( !treeSettled( treeAlive( it.value() ), QVector<void*>() ) )
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;

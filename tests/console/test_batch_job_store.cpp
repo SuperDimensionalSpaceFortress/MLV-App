@@ -758,6 +758,47 @@ TEST(BatchWorkerPool, StoppingAJobEndsItsEncoderBeforeTheSlotIsFree)
     ASSERT_TRUE(waited == WAIT_OBJECT_0);
     ASSERT_TRUE(pool.hasFreeSlot());
 }
+
+/* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 (hosted runs 49214616812, 49186129637 at :758 above): the kernel lowers a
+ * job's ActiveProcesses before the exiting process object is signaled, so a job that counts no processes can still hold
+ * one that a zero-timeout wait sees running. The slot is free only once every process handle of the tree is signaled.
+ * The process here is a live sleeper (this executable in --batch mode) outside any job: its count says "none active"
+ * while its handle is still unsignaled, which is the race window held open. */
+TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
+{
+    struct SleeperGuard
+    {
+        QProcess process;
+        HANDLE handle = nullptr;
+        ~SleeperGuard()
+        {
+            if (process.state() != QProcess::NotRunning)
+            {
+                process.kill();
+                process.waitForFinished(30000);
+            }
+            if (handle) CloseHandle(handle);
+        }
+    } sleeper;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("MLVAPP_TEST_BATCH_SLEEPER"), QStringLiteral("1"));
+    sleeper.process.setProcessEnvironment(env);
+    sleeper.process.setProgram(QCoreApplication::applicationFilePath());
+    sleeper.process.setArguments(QStringList() << QStringLiteral("--batch"));
+    sleeper.process.start();
+    ASSERT_TRUE(sleeper.process.waitForStarted(30000));
+    sleeper.handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(sleeper.process.processId()));
+    ASSERT_TRUE(sleeper.handle != nullptr);
+
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle));
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(true, QVector<void*>()));
+
+    sleeper.process.kill();
+    ASSERT_TRUE(sleeper.process.waitForFinished(30000));
+    ASSERT_TRUE(BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle));
+    CloseHandle(sleeper.handle);
+    sleeper.handle = nullptr;
+}
 #endif
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
