@@ -39,8 +39,8 @@ struct QueuedJob
      * started, or it was read back with frames done). Persisted, and kept through resume, retry and reorder, so
      * the job stays the owner of that output name until it is removed. */
     bool outputClaimed = false;
-    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: asked for GPU export. It is used only while a GPU export proof is valid
-     * for this machine (BatchManager::gpuExportAllowed); otherwise the job runs on the CPU. */
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: asked for GPU export. It is used only while GPU export is available (the dev
+     * proof is recorded and the CUDA backend is usable, BatchManager::gpuExportAllowed); otherwise the job runs on the CPU. */
     bool gpuExport = false;
 
     /* Run-local (not persisted): per-clip counts, the rate window, and any CPU fallback reason of the current child. */

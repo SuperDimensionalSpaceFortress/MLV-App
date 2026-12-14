@@ -5,6 +5,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -99,14 +100,14 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     choices->addWidget( m_naming, 1 );
     layout->addLayout( choices );
 
-    /* GPU export (IN-APP-BATCH-GPU-EXPORT-GATE-1): locked until verified bit-exact on this machine. */
+    /* GPU export (IN-APP-BATCH-GPU-EXPORT-GATE-1, owner ruling 2026-11-29): available wherever the developers' dev proof
+     * is recorded and the CUDA backend is usable. Compare GPU and CPU export is an opt-in check; a delta never locks. */
     QHBoxLayout *gpuRow = new QHBoxLayout();
     m_gpu = new QCheckBox( tr( "Use GPU for Dual ISO (CUDA)" ), body );
-    m_verifyGpu = new QPushButton( tr( "Verify GPU export" ), body );
+    m_verifyGpu = new QPushButton( tr( "Compare GPU and CPU export" ), body );
     m_verifyGpu->setToolTip( tr( "Exports the selected CinemaDNG job once on the CPU and once on the GPU, in a local "
-                                 "scratch folder (.mlvapp-gpu-proof), and compares every file byte for byte. The GPU "
-                                 "option unlocks only if they are identical, and only for this MLV App build, CUDA "
-                                 "backend, GPU and driver." ) );
+                                 "scratch folder (.mlvapp-gpu-proof), and compares every file byte for byte. A "
+                                 "difference is saved as a report for a defect; the GPU option stays available." ) );
     m_gpuStatus = new QLabel( body );
     m_gpuStatus->setWordWrap( true );
     gpuRow->addWidget( m_gpu );
@@ -200,6 +201,7 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateGpuGate );
     connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateButtons );
     connect( m_manager, &BatchManager::gpuProofStatus, m_gpuStatus, &QLabel::setText );
+    connect( m_manager, &BatchManager::gpuCompareDelta, this, &BatchPanel::showGpuCompareDelta );
     connect( m_manager, &BatchManager::queueChanged, this, [this]() {
         updateGpuGate();
         m_manager->refreshGpuGateAsync( false );
@@ -234,10 +236,10 @@ void BatchPanel::updateGpuGate()
     const bool cancelling = m_manager->gpuVerificationCancelling();
     m_verifyGpu->setEnabled( !cancelling );
     m_verifyGpu->setText( cancelling ? tr( "Cancelling..." )
-                                     : ( verifying ? tr( "Cancel verification" ) : tr( "Verify GPU export" ) ) );
+                                     : ( verifying ? tr( "Cancel compare" ) : tr( "Compare GPU and CPU export" ) ) );
     if( verifying )
     {
-        /* Keep UI strictly non-blocking while verification runs; gpuProofStatus() drives m_gpuStatus. */
+        /* Keep UI strictly non-blocking while the compare runs; gpuProofStatus() drives m_gpuStatus. */
         m_gpu->setEnabled( false );
         return;
     }
@@ -246,19 +248,17 @@ void BatchPanel::updateGpuGate()
     const BatchManager::GpuGateSnapshot snap = m_manager->cachedGpuGateSnapshot();
     const bool allowed = snap.allowed;
     m_gpu->setEnabled( allowed );
-    m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU. Verified identical to the CPU export on this machine." )
-                               : tr( "Locked: %1. Use Verify GPU export." ).arg( snap.reason ) );
+    m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU (validated byte-identical by the developers). "
+                                     "Use Compare to check this machine." )
+                               : tr( "Unavailable: %1" ).arg( snap.reason ) );
+    /* The latest compare's DELTA or inconclusive status stays visible; it never changes the option. */
     const QString lastErr = m_manager->lastGpuVerificationError();
     if( !lastErr.isEmpty() )
     {
         m_gpuStatus->setText( lastErr );
         return;
     }
-    if( allowed && snap.hasProof )
-        m_gpuStatus->setText( tr( "GPU verified %1: %2 files identical to the CPU export (%3 frames from the GPU)." )
-                              .arg( snap.proofDate ).arg( snap.filesCompared ).arg( snap.gpuFramesTotal ) );
-    else
-        m_gpuStatus->setText( tr( "GPU locked: %1." ).arg( snap.reason ) );
+    m_gpuStatus->setText( allowed ? tr( "GPU export available." ) : tr( "GPU export unavailable: %1." ).arg( snap.reason ) );
 }
 
 void BatchPanel::verifyGpuExport()
@@ -270,8 +270,23 @@ void BatchPanel::verifyGpuExport()
     }
     QString error;
     if( !m_manager->verifyGpuExport( currentJobId(), &error ) )
-        QMessageBox::information( this, tr( "Verify GPU export" ), error );
+        QMessageBox::information( this, tr( "Compare GPU and CPU export" ), error );
     updateGpuGate();
+}
+
+void BatchPanel::showGpuCompareDelta( const QString &defectReport, const QString &reportPath )
+{
+    /* open(), not exec(): the manager is still finishing the compare when it emits this, so no nested loop. */
+    QMessageBox *box = new QMessageBox( QMessageBox::Warning, tr( "GPU and CPU exports differ" ), QString(),
+                                        QMessageBox::Ok, this );
+    box->setAttribute( Qt::WA_DeleteOnClose );
+    box->setText( tr( "The GPU export differs from the CPU export. Please raise a defect with this report." ) );
+    box->setInformativeText( defectReport
+                             + ( reportPath.isEmpty()
+                                     ? tr( "\nThe report could not be saved." )
+                                     : tr( "\nReport saved to %1" ).arg( QDir::toNativeSeparators( reportPath ) ) ) );
+    box->setTextInteractionFlags( Qt::TextSelectableByMouse );
+    box->open();
 }
 
 bool BatchPanel::jobTemplate( BatchJob *job, QString *error ) const
