@@ -10414,6 +10414,41 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[-1]]])[0]
                 self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
 
+    def test_committed_spec_r7_pass2_a1_a2_requirements_follow_pwshs_own_rule(self) -> None:
+        # adversary-5bbf54a8.json A1: the -Version requirement was compared as a full version, but pwsh accepts a version when one of its $PSVersionTable.PSCompatibleVersions has
+        # the same major and a minor at least as high, the build never compared: -Version 5.2 (no compatible 5.x reaches minor 2) passed the check and fails pwsh -File, and
+        # -Version <this major>.<this minor>.999 was refused although pwsh runs it. adversary-5bbf54a8.json A2: a -ShellId requirement was not read, and pwsh -File refuses any
+        # (RequiresShellIDInvalidForSingleShell). Each row is checked against a real pwsh -File launch of the same script text first, so the expected answer is pwsh's own.
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r7-p2-", dir=self.case))
+        ver = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", "$v = $PSVersionTable.PSVersion; '{0}.{1}' -f $v.Major, $v.Minor"], capture_output=True, text=True, timeout=60).stdout.strip()
+        self.assertRegex(ver, r"^\d+\.\d+$")
+        rows = [("version-5.2", "#requires -Version 5.2\n"), ("version-this-minor-high-build", f"#requires -Version {ver}.999\n"), ("shellid", "#requires -ShellId Foo\n"),
+                ("version-5.1", "#requires -Version 5.1\n"), ("version-7.0", "#requires -Version 7.0\n")]
+        for name, text in rows:
+            with self.subTest(row=name):
+                co = base / name; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text(text + "'LAUNCHED'\n", encoding="utf-8")
+                launch = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(leg)], capture_output=True, text=True, timeout=60)
+                runs = launch.returncode == 0 and "LAUNCHED" in launch.stdout
+                if name in ("version-5.2", "shellid"):
+                    self.assertFalse(runs, f"the premise: pwsh -File refuses {text!r}: {launch.stdout} {launch.stderr}")
+                else:
+                    self.assertTrue(runs, f"the premise: pwsh -File runs {text!r}: {launch.stdout} {launch.stderr}")
+                csc = uuid.uuid4().hex
+                e = dict(os.environ)
+                e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                          f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                          f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(DV / "DualVenueRunner.psm1"), f"MLV_CSC_{csc}_SHAS": ""})
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+                if runs:
+                    self.assertEqual(lines, ["NO_CHECK"], f"{name}: a leg pwsh runs was refused: {lines}")
+                else:
+                    self.assertEqual(len(lines), 1, lines)
+                    self.assertTrue(lines[0].startswith("LEG_GONE the leg script ") and "#requires" in lines[0], f"{name}: a leg pwsh refuses passed: {lines}")
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
