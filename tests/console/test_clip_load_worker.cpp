@@ -805,9 +805,11 @@ static R4A2SweepCounts runR4A2Sweep( const SweepRealDelayFn &realDelayMs )
                 if( readyBefore )
                 {
                     ok = res.outcome == clipload::Outcome::Adopted && res.object == &clip.video && res.prefetch;
+                    // r16: the real timer may fire up to 1 ms before QElapsedTimer's truncated count reaches the deadline
+                    // (measured on Virtual-Ten: Stalled, Deadline, nothing handed over, elapsed=199), so one ms of slack
                     if( !ok )
                         *realTimerWon = res.outcome == clipload::Outcome::Stalled && res.stallReason == clipload::StallReason::Deadline
-                                        && res.object == nullptr && res.prefetch == nullptr && res.elapsedMs >= kDeadline;
+                                        && res.object == nullptr && res.prefetch == nullptr && res.elapsedMs >= kDeadline - 1;
                     if( !ok && !*realTimerWon )
                         std::printf( "[clip-load] R4 sweep adopted-point mismatch finish=%lld extra=%lld attempt=%d delay=%d "
                                      "outcome=%s stall=%s elapsed=%lld object=%d prefetch=%d\n",
