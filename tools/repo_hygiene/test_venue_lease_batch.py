@@ -10354,6 +10354,66 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertEqual(self.kinds(), [], "nothing is submitted")
         self.assertFalse(self.claim_path.exists())
 
+    def test_committed_spec_r7_pass1_a5_every_success_answer_asks_the_deadline_after_the_last_read(self) -> None:
+        # adversary-6013b961.json A5: the gate-off answer NO_CHECK followed the leg script's parse with no deadline ask after it, so a parse that ended past the child's deadline still
+        # answered NO_CHECK (the same answer as success), unlike DONE, which asks right before it. Read in order over the program text, full-line comments left out: the token nearest
+        # before each success answer ('NO_CHECK', 'DONE') is a deadline ask, never a read. Fail-closed answers (LEG_GONE, GATE_UNKNOWN, SEAM_REFUSED) need none.
+        prog = self._r5_child_program()
+        code = "\n".join(ln for ln in prog[prog.index("function Assert-Room"):].splitlines()[1:] if not ln.strip().startswith("#"))
+        token = re.compile(r"Assert-Room|Test-Path\b|\[IO\.FileStream\]::new|::ParseFile\(|& git\b|Import-Module\b|Get-Module\b|Resolve-DvAdmissionSources\b|Find-DvCommittedLegSpec\b|Get-DvBlobById\b|'NO_CHECK'|'DONE'")
+        last, answers, bare = "", 0, []
+        for m in token.finditer(code):
+            if m.group(0) in ("'NO_CHECK'", "'DONE'"):
+                answers += 1
+                if last != "Assert-Room":
+                    bare.append(f"{m.group(0)} after {last}")
+                continue
+            last = m.group(0)
+        self.assertEqual(answers, 2, "the premise: the scan sees both success answers")
+        self.assertEqual(bare, [], "a success answer follows a read with no deadline ask after it")
+
+    def test_committed_spec_r7_pass1_a6_a_leg_requirement_this_pwsh_cannot_meet_is_not_a_pass(self) -> None:
+        # adversary-6013b961.json A6: a leg script or leg module whose text parses but carries a #requires line this pwsh cannot meet (-Version 999.0, -PSEdition Desktop, a -Modules
+        # name no module path holds) passed every probe, and the leg's -File launch (or its Import-Module under Stop) failed inside the lease. The parsed requirements are checked
+        # against this pwsh: one it cannot meet is LEG_GONE, UNKNOWN. Controls: #requires -Version 7.0 is met (DONE with the gate on, NO_CHECK with it off).
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r7-a6-", dir=self.case))
+        rows = [("script-version-gate-on", "on", "script", "#requires -Version 999.0\n", "LEG_GONE the leg script "),
+                ("script-version-gate-off", "off", "script", "#requires -Version 999.0\n", "LEG_GONE the leg script "),
+                ("script-edition-gate-on", "on", "script", "#requires -PSEdition Desktop\n", "LEG_GONE the leg script "),
+                ("script-module-gate-off", "off", "script", "#requires -Modules NoSuchModuleR7A6x\n", "LEG_GONE the leg script "),
+                ("module-version-gate-on", "on", "module", "#requires -Version 999.0\n", "LEG_GONE the leg's module "),
+                ("control-gate-on", "on", "script", "#requires -Version 7.0\n", "DONE"),
+                ("control-gate-off", "off", "script", "#requires -Version 7.0\n", "NO_CHECK")]
+        for name, gate, where, text, want in rows:
+            with self.subTest(row=name):
+                co = base / name; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text((text if where == "script" else "") + "# stub\n", encoding="utf-8")
+                module_input = DV / "DualVenueRunner.psm1"
+                if gate == "on":
+                    (dv / "venues.json").write_text("{}\n", encoding="utf-8"); (dv / "venue-clip-consent.json").write_text("{}\n", encoding="utf-8")
+                    (dv / "DualVenueRunner.psm1").write_text((text if where == "module" else "") + "# the leg's own module\n", encoding="utf-8")
+                    module_input = base / f"{name}-fake" / "DualVenueRunner.psm1"; module_input.parent.mkdir()
+                    module_input.write_text("function Invoke-DvGit { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs) [pscustomobject]@{ exitCode = 0; bytes = [byte[]]@(); stderr = '' } }\n"
+                                            "function Resolve-DvAdmissionSources { param($RepoRoot, $ConsentPath, $VenueTablePath, [switch]$OfflineTestMode) [pscustomobject]@{ ok = $true; headCommit = ('c' * 40); reason = '' } }\n"
+                                            "Export-ModuleMember -Function *\n", encoding="utf-8")
+                csc = uuid.uuid4().hex
+                e = dict(os.environ)
+                e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                          f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                          f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(module_input), f"MLV_CSC_{csc}_SHAS": ""})
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+                if want in ("DONE", "NO_CHECK"):
+                    self.assertEqual(lines[-1], want, f"{name}: {lines} {r.stderr}")
+                    continue
+                self.assertNotIn("DONE", lines, f"{name}: the check answered DONE for a leg whose #requires this pwsh cannot meet: {lines}")
+                self.assertNotIn("NO_CHECK", lines, f"{name}: the check answered NO_CHECK for a leg whose #requires this pwsh cannot meet: {lines}")
+                self.assertTrue(lines[-1].startswith(want) and "#requires" in lines[-1], f"{name}: {lines} {r.stderr}")
+                d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[-1]]])[0]
+                self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
