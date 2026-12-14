@@ -412,7 +412,7 @@ re-measured on 0.168.0 2026-12-05; the live mode for pinned lanes) is
 | Probe | Unsandboxed control | Elevated read-only (pin mode) | Unelevated read-only (fallback) |
 |---|---|---|---|
 | DNS resolve | OK | OK (A records returned) | OK (A records returned) |
-| TCP 443 connect | OK | BLOCKED (`TcpTestSucceeded=False`; connect fails in about 20 ms: "Bad access" on 0.160.1, curl "Could not connect to server" on 0.168.0) | OK (`TcpTestSucceeded=True`) |
+| TCP 443 connect | OK | BLOCKED (`TcpTestSucceeded=False`; on 0.160.1 the connect failed with "Bad access"; the HTTPS curl probes on 0.168.0 failed in about 20 ms with "Could not connect to server", the timing the TCP probe itself did not record) | OK (`TcpTestSucceeded=True`) |
 | HTTPS GET, default client | 200 | BLOCKED (curl exit 7); no proxy variables are injected | fails: `HTTP(S)_PROXY`/`ALL_PROXY` are set to `http://127.0.0.1:9` inside the sandbox (control: empty) and nothing listens there |
 | HTTPS GET, proxy bypassed (`curl --noproxy "*"`) | 200 | BLOCKED (curl exit 7) | fails locally: schannel `SEC_E_NO_CREDENTIALS` under the restricted token, not a network block |
 | HTTP GET :80, proxy bypassed | 200 | BLOCKED (curl exit 7) | 200 |

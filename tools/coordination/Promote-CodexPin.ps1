@@ -374,20 +374,15 @@ function Get-PhysicalPath([string]$Path, [int]$Depth = 0) {
 }
 $pinDirectories = [System.Collections.Generic.List[string]]::new()
 $pinDirectories.Add([System.IO.Path]::GetDirectoryName($PinFile))
-$physicalPinDir = $null
-$physicalEvidence = $null
 try {
-    $physicalPinDir = Get-PhysicalPath ([System.IO.Path]::GetDirectoryName($PinFile))
-    $physicalEvidence = (Get-PhysicalPath $EvidenceDir).TrimEnd('\', '/')
-    $pinDirectories.Add($physicalPinDir)
+    $pinDirectories.Add((Get-PhysicalPath ([System.IO.Path]::GetDirectoryName($PinFile))))
 } catch {
     Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
-    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' or -EvidenceDir '$EvidenceDir' cannot be resolved to a physical path: $($_.Exception.Message)"; exit 2
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' cannot be resolved to a physical path: $($_.Exception.Message)"; exit 2
 }
-if ($physicalPinDir.TrimEnd('\', '/').Equals($physicalEvidence, [System.StringComparison]::OrdinalIgnoreCase) -or
-    $physicalPinDir.StartsWith($physicalEvidence + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-    $pinInEvidence = $true; $probeDir = $physicalPinDir
-}
+# r9 (r9 pass A2): containment is decided by the FILE SYSTEM only (the marker below), never by comparing two path
+# strings: an OrdinalIgnoreCase compare equated the distinct siblings evidence and Evidence of a case-sensitive
+# directory and refused a pin that is not inside the evidence dir.
 foreach ($startDir in $pinDirectories) {
     if ($pinInEvidence) { break }
     $probeDir = $startDir

@@ -892,10 +892,19 @@ foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
     # Stamps built from THIS process's clock just before the check: whole seconds plus a .999999 fraction.
     # r9 (r8 pass A9): built at the START of a UTC second (fraction under 0.2 s), so a check up to 0.5 s later
     # still sits on the same side of both boundaries; a stamp built at .9999989 could cross one before the check.
-    do { $now = [DateTime]::UtcNow } while (($now.Ticks % 10000000) -gt 2000000)
-    $ahead = [DateTime]::new($now.AddDays(1).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
-    $old = [DateTime]::new($now.AddDays(-7).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
-    $result[$pair[0]] = @([bool](Test-CodexFetchedAtFresh $ahead), [bool](Test-CodexFetchedAtFresh $old))
+    # r9 (r9 pass A6): a pause between building the stamps and the check (a descheduled process) can still move
+    # the clock across a boundary, so a measurement is kept only when no more than 0.5 s passed between the clock
+    # read and the end of both checks; otherwise it is taken again (at most 20 times, then the harness fails loudly).
+    $kept = $null
+    for ($attempt = 0; $attempt -lt 20 -and $null -eq $kept; $attempt++) {
+        do { $now = [DateTime]::UtcNow } while (($now.Ticks % 10000000) -gt 2000000)
+        $ahead = [DateTime]::new($now.AddDays(1).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
+        $old = [DateTime]::new($now.AddDays(-7).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
+        $measured = @([bool](Test-CodexFetchedAtFresh $ahead), [bool](Test-CodexFetchedAtFresh $old))
+        if (([DateTime]::UtcNow - $now).TotalMilliseconds -le 500) { $kept = $measured }
+    }
+    if ($null -eq $kept) { throw 'no uninterrupted measurement in 20 attempts' }
+    $result[$pair[0]] = $kept
 }
 [System.IO.File]::WriteAllText($Out, ($result | ConvertTo-Json -Compress))
 '''
@@ -5049,8 +5058,12 @@ def test_codex_pin_provenance_fields_are_well_formed_and_consistent_with_the_pro
     evidence = pin["promotionEvidence"]
     assert re.fullmatch(r"[A-Za-z]:\\.+\\promotion\.json", evidence), evidence
     assert pin["gate"]["writeProbe"].startswith("DENIED"), pin["gate"]["writeProbe"]
+    # r9 (r9 pass A7): the entries are compared whole ("; " separated), never as substrings, so
+    # model=gpt-6.2-solar cannot stand in for model=gpt-6.2-sol.
+    entries = pin["gate"]["execProbe"].split("; ")
+    assert len(entries) == len(pin["probedModels"]), entries
     for model in pin["probedModels"]:
-        assert f"EXEC_OK ok=1 rejected=0 model={model}" in pin["gate"]["execProbe"], (model, pin["gate"]["execProbe"])
+        assert f"EXEC_OK ok=1 rejected=0 model={model}" in entries, (model, entries)
 
 
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
