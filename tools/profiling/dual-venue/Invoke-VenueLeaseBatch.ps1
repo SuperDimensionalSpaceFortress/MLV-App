@@ -1819,6 +1819,27 @@ if ($legRepo) {
         }
     }
 }
+# r6 (adversary-63a4d54e.json A6): the probes above ran BEFORE the gate was decided, so a checkout renamed away after them (or a leg script that went) made the admission-file probe
+# and git's discovery come back empty, which is the gate OFF, and the very first check answered NO_CHECK for a leg that cannot load. Before NO_CHECK, the folder and the leg script are
+# probed once more (the script opened for read, as above); either one gone is LEG_GONE, UNKNOWN.
+# r6 (adversary-63a4d54e.json A5): with the gate on, the leg imports its OWN DualVenueRunner.psm1, the one beside -LegScript (Invoke-VenueLeg.ps1:97, under Stop), so a module there
+# that is missing or held without read sharing aborts the leg inside the lease while this check passes with this runner's module. It is opened for read here; one that cannot be
+# opened is LEG_GONE. The digest authority stays this runner's module (adversary-b2f435be.json A5).
+if (-not $seam -and $legRepo -and $gate -ceq 'off') {
+    Assert-Room
+    if (-not (Test-Path -LiteralPath $legRepo -PathType Container)) { 'LEG_GONE the checkout folder went away during this check'; exit 0 }
+    if ($legScript) {
+        Assert-Room
+        try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+        catch { "LEG_GONE the leg script '$legScript' went away during this check ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    }
+}
+if (-not $seam -and $legRepo -and $legScript -and $gate -ceq 'on') {
+    $legModule = [IO.Path]::Combine([IO.Path]::GetDirectoryName($legScript), 'DualVenueRunner.psm1')
+    Assert-Room
+    try { $fs = [IO.FileStream]::new($legModule, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+    catch { "LEG_GONE the leg's module '$legModule' cannot be opened for read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+}
 if ($gate -cne 'on' -and $gate -cne 'off') { 'GATE_UNKNOWN ' + $gate; exit 0 }
 if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { 'NO_CHECK'; exit 0 }
 'GATE_ON'
