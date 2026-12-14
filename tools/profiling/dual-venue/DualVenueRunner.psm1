@@ -2110,6 +2110,11 @@ $script:DvLogRecordPrefix = '(\[[^\]]*\] \[[A-Za-z]+\] (\[0x[0-9A-Fa-f]+\] )?)?'
 # another record (a run_metadata command line, a path, a field value). Every reader that selects the measured session or reads a session record anchors on it.
 $script:DvRecordStart = '^(?:\[[^\]]*\] ){0,3}'
 
+# VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r8 (adversary pass 9 A1, A2): the ONE exact Qt location a record may end with, ` (<path>:<digits or %2>)`, where
+# the path holds no `=` (a field the cut lost could hide there) and no second ` (` (body text could pass as path). The start reader's exact shape ends with
+# the same group; the omp_teams reader requires the text Get-DvLogRecordDiscardedText returns to be this or nothing.
+$script:DvExactLocation = '\A \((?:(?! \()[^=])+:(?:[0-9]+|%2)\)\z'
+
 function Get-DvCanonicalRecordPattern {
     <#
     .SYNOPSIS
@@ -2843,12 +2848,19 @@ function Get-DvTeamPartitionEvidence {
             # the bodies. (The prep_route and recon_release readers have the same cut gap from before this card: OPEN, card=owed.)
             $bodies = Get-DvLogRecordBodies -LogText $LogText
             $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)
+            # r8 (adversary pass 9 A1, A2 on cf7b9ff1): the discarded text must be EXACTLY one Qt location ($script:DvExactLocation: no `=`, no second ` (`),
+            # the start reader's rule, or nothing; and a record of the marker (any prefix depth) whose discarded text is not, competes BEFORE the session its
+            # cut body shows can exclude it (`session=4 ... (session=3 override=1/M.cpp:1)` and `override=0 (override:1 (C:/B/M.cpp:1)` are unreadable)
+            $ompRecordRx = [regex]::new('\A(?:\[[^\]]*\] )*playback_smoke\.omp_teams(?!' + $script:DvNameChar + ')', $script:DvCi)
             for ($bi = 0; $bi -lt $bodies.Count; $bi++) {
                 $l = $bodies[$bi]
+                $discarded = Get-DvLogRecordDiscardedText -Line $rawLines[$bi]
+                $cleanLocation = ($discarded.Length -eq 0 -or $discarded -cmatch $script:DvExactLocation)
+                if (-not $cleanLocation -and $ompRecordRx.IsMatch($rawLines[$bi])) { $mentions++; continue }
                 if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields -AnchoredOnly)) { continue }
                 $mentions++
                 $m = [regex]::Match($l, $whole)
-                if ($m.Success -and (Get-DvLogRecordDiscardedText -Line $rawLines[$bi]).IndexOf([char]'=') -lt 0) {
+                if ($m.Success -and $cleanLocation) {
                     $records++
                     $rec = [ordered]@{ part = $m.Groups['part'].Value; reconReq = $m.Groups['pr'].Value; prepReq = $m.Groups['pp'].Value
                                        recon = [long]$m.Groups['r'].Value; prep = [long]$m.Groups['q'].Value; cores = [long]$m.Groups['rc'].Value
@@ -2928,7 +2940,8 @@ function Get-DvLookKeyTokens {
     lookahead below). A mention followed by a plain `=` yields its value (`\S*`, empty included); any other mention -- a masked `=` (U+001A), a space,
     a colon, nothing -- yields the mask token, UNREADABLE and never an applied flavor. So a malformed key is a token, never absent; it never proves one.
     #>
-    param([AllowEmptyString()][string]$Body, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Key)
+    # r8 pass 9 (advisory A3 sibling): \A...\z, so a key with a trailing line feed is refused, never interpolated into the mention pattern
+    param([AllowEmptyString()][string]$Body, [Parameter(Mandatory)][ValidatePattern('\A[a-z_]+\z')][string]$Key)
     $mask = [string]$script:DvQuotedEqualsMask
     foreach ($m in [regex]::Matches($Body, ($script:DvLookKeyStart + $Key + '(?!(?-i:[A-Za-z0-9_]))(?<eq>=(?<v>\S*))?'), $script:DvCi)) {
         if ($m.Groups['eq'].Success) { $m.Groups['v'].Value } else { $mask }
@@ -3241,7 +3254,8 @@ function Get-DvSmokeSessionLineFields {
     #>
     # r8 (adversary pass 8 A7 on c9c6c02d): the app's marker spelling is lowercase and case-sensitive, so the validator is too (Options None, not the
     # default IgnoreCase); `START` is refused, never interpolated into the case-sensitive exact pattern
-    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$', Options = 'None')][string]$Marker)
+    # r8 pass 9 (advisory A3): \A...\z, since `$` admitted a trailing line feed (`start<LF>`)
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('\A[a-z_]+\z', Options = 'None')][string]$Marker)
     (Get-DvSmokeSessionLineRead -LogText $LogText -Marker $Marker).fields
 }
 
@@ -3268,7 +3282,7 @@ function Get-DvSmokeSessionLineRead {
     r8 (adversary pass 8 A5-A7 on c9c6c02d): the forbidden-character test reads the whole RAW line, log prefix included (A5); the session is the app's
     uint64_t counter, any canonical decimal from 0 to 18446744073709551615 (A6); the marker is validated case-sensitively, lowercase only (A7).
     #>
-    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$', Options = 'None')][string]$Marker)
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('\A[a-z_]+\z', Options = 'None')][string]$Marker)
     $fields = @{}
     # keys compare case-insensitively, like the @{} table every caller indexes
     $duplicates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)

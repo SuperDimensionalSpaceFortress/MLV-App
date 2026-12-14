@@ -26583,6 +26583,32 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         r = self.read_line(log, marker="start")
         self.assertEqual((r["found"], r["unreadable"], r["wt"]), (True, True, None), r)
 
+    def test_r8_pass9_a1_a2_an_omp_teams_location_is_exact_and_judged_before_its_session(self) -> None:
+        # adversary pass 9 on cf7b9ff1 (sol, introduced majors), each input verbatim.
+        # A1: a second ` (` in the discarded text hid `override:1`; the location must be the exact Qt shape (no `=`, no second ` (`)
+        v = self.team("playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16\n" + self.OMP_OFF
+                      + " (override:1 (C:/Build !/MainWindow.cpp:1)")
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # A2: a session-4 record whose discarded text holds `session=3 override=1` competes BEFORE its apparent session can exclude it
+        v = self.team("playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16\n"
+                      "playback_smoke.omp_teams session=4 partition=off recon_omp=0 recon_cpu_cores=16 prep_omp=0 prep_pointwise=16 prefetch_decoders=2"
+                      " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0 (session=3 override=1/MainWindow.cpp:1)\n"
+                      + self.OMP_OFF)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # controls: an exact location keeps the record readable, and a clean session-4 record is still skipped
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF + " (C:/Build !/MainWindow.cpp:1)"))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF.replace("session=3", "session=4") + " (C:/b/MainWindow.cpp:2)",
+                                self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r8_pass9_a3_a_marker_with_a_trailing_line_feed_is_refused(self) -> None:
+        # adversary pass 9 advisory A3: `$` admitted "start\n"; the validator anchors with \z
+        log = "playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16"
+        for fn in ("Get-DvSmokeSessionLineRead", "Get-DvSmokeSessionLineFields"):
+            with self.subTest(function=fn):
+                self.assertEqual(self.read_line(log, marker="start\n", function=fn), {"refused": True})
+
     def test_r8_property_the_start_reader_admits_exactly_the_canonical_uint64_session_ids(self) -> None:
         # pass 8 A6 differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): session ids of every length from 1 to 22 digits, on and around the uint64_t
         # bound, and non-canonical spellings, against the exact oracle (Python int: canonical decimal, 0 <= n <= 2**64 - 1)
