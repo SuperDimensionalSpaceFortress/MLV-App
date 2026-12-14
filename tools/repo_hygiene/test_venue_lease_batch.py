@@ -12698,7 +12698,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         shy, ignorable = "\u00ad", ["\u00ad", "\u200d", "\u200c", "\ufeff", "\u0301"]
         stems = (["run", "x", "venue-r9", "a b", "caf\u00e9", "CONSOLE", "COM10", "LPT10", "NULL", "conin", "con\u0131n$", "COM\u2070", "COM\uff11", "conout$", "CONIN$", "cOnIn$"]
                  + [f"{p}{d}" for p in ("COM", "LPT", "com", "Lpt") for d in "0123456789\u00b9\u00b2\u00b3"] + ["CON", "PRN", "AUX", "NUL", "nul", "aux"])
-        segs = {".", "..", "." + shy, ".." + shy, shy + ".", "run." + shy, "run" + shy + ".", "run.", "run ", "run" + shy, "COM0", "LPT0", "COM0.txt", "LPT0.log", "CO" + shy + "M1"}
+        segs = {".", "..", "." + shy, ".." + shy, shy + ".", "run." + shy, "run" + shy + ".", "run.", "run ", "run" + shy, "COM0", "LPT0", "COM0.txt", "LPT0.log", "CO" + shy + "M1",
+                "CONIN$.txt", "CONOUT$.log", "conin$.x.y", "CONIN$", "conout$", "NUL.txt", "COM1.log"}
         for _ in range(600):
             s = rnd.choice(stems)
             k = rnd.randrange(7)
@@ -12719,9 +12720,11 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         def ascii_upper(t: str) -> str:
             return "".join(c.upper() if "a" <= c <= "z" else c for c in t)
 
+        # r9 iteration 1 (adversary-c45a9d7b.json A1, introduced): the extension rule ('NUL.txt' is NUL) is for the documented names only; the console names are devices only
+        # when spelled whole ('CONIN$', any case), so 'CONIN$.txt' and 'CONOUT$.log' are ordinary names and keep the drive form.
         def oracle_keeps_extended(seg: str) -> bool:
             stem = ascii_upper(seg.split(".", 1)[0])
-            return seg in (".", "..") or seg.endswith(".") or seg.endswith(" ") or stem in DOCUMENTED_DOS_DEVICE_STEMS or stem in ("CONIN$", "CONOUT$")
+            return seg in (".", "..") or seg.endswith(".") or seg.endswith(" ") or stem in DOCUMENTED_DOS_DEVICE_STEMS or ascii_upper(seg) in ("CONIN$", "CONOUT$")
 
         inners = []
         for seg in segs:
@@ -12745,7 +12748,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(wrong, [], f"{len(wrong)} of {len(inners)} paths judged unlike the oracle, first: {wrong[:5]}")
         # the adversary's literal inputs, through the runner's own setup lines, from Env: and from a file-system location
         bad = []
-        for name, leaf in (("a1-com0", ["COM0"]), ("a1-lpt0", ["LPT0"]), ("a1-com0-ext", ["COM0.txt"]), ("a2-run-dot-shy", ["run." + shy]), ("a2-dot-shy-component", ["." + shy, "run"])):
+        for name, leaf in (("a1-com0", ["COM0"]), ("a1-lpt0", ["LPT0"]), ("a1-com0-ext", ["COM0.txt"]), ("a2-run-dot-shy", ["run." + shy]), ("a2-dot-shy-component", ["." + shy, "run"]),
+                           ("c45a-conin-ext", ["CONIN$.txt"]), ("c45a-conout-ext-middle", ["CONOUT$.log", "run"])):
             target = self.case.joinpath("r9-" + name, *leaf)
             spec = "FileSystem::\\\\?\\" + str(target)
             for loc_name, prelude in (("env", "Set-Location Env:\n"), ("filesystem", "")):

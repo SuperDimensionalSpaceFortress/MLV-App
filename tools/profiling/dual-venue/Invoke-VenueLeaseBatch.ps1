@@ -530,6 +530,8 @@ function Test-DvSameSpelling([string]$A, [string]$B) {
 # r9 (adversary-a915a1f7.json A1, A2): the device names are the DOCUMENTED reserved set only (COM1-COM9, LPT1-LPT9 and the superscripts 1-3; COM0 and LPT0 are ordinary
 # names), matched case-insensitively WITHOUT culture folding; and the '.' / '..' / trailing '.' or ' ' tests are ORDINAL: EndsWith(string) and -ceq are culture-aware and
 # read 'run.' + U+00AD (a soft hyphen) as a trailing dot and '.' + U+00AD as a '.' segment, so the \\?\ form was kept and refused from Env:.
+# r9 iteration 1 (adversary-c45a9d7b.json A1): the extension rule ('NUL.txt' is NUL) is for those documented names only; CONIN$ and CONOUT$ are devices only when spelled
+# whole, so 'CONIN$.txt' and 'CONOUT$.log' are ordinary names and keep the drive form.
 function Get-DvDriveFormOf([string]$Inner) {
     if ($Inner.Contains('/')) { return $null }
     $segs = $Inner.Substring(3).Split('\')
@@ -537,7 +539,7 @@ function Get-DvDriveFormOf([string]$Inner) {
         $s = $segs[$i]
         if ($s.Length -eq 0) { if ($i -eq $segs.Count - 1) { continue }; return $null }
         if ([string]::Equals($s, '.', [StringComparison]::Ordinal) -or [string]::Equals($s, '..', [StringComparison]::Ordinal) -or $s.EndsWith('.', [StringComparison]::Ordinal) -or $s.EndsWith(' ', [StringComparison]::Ordinal)) { return $null }
-        if ([regex]::IsMatch($s, '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\..*)?\z', [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Singleline')) { return $null }
+        if ([regex]::IsMatch($s, '\A(?:(?:CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\..*)?|CONIN\$|CONOUT\$)\z', [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Singleline')) { return $null }
     }
     $full = [IO.Path]::GetFullPath($Inner)
     if ($full.Length -lt 3 -or -not (Test-DvSameSpelling $full.Substring(0, 3) $Inner.Substring(0, 3))) { return $null }
