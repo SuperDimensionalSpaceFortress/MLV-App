@@ -257,6 +257,26 @@ class AutoDefaultVenueProofShapeTests(unittest.TestCase):
         self.assertNotIn("Get-DvSha256OfFile", body, "um-run.json must be hashed from the bytes that are parsed, not re-read")
         self.assertIn("EVIDENCE_UNREADABLE", body)
 
+    def test_r4_a10_class_no_function_hashes_a_file_and_then_reads_it_again(self) -> None:
+        """r4 (A10 class sweep, hash-then-reread): no function of the module hashes a path with Get-DvSha256OfFile (one open) and then reads the SAME path
+        again (ReadAllBytes / ReadAllText / OpenRead): bytes swapped between the two reads would be parsed unhashed. The export receipt branch did this with
+        um-run.json (Test-DvExportReceiptValid); the auto-session branch was fixed in r2."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        starts = [m.start() for m in re.finditer(r"(?m)^function [A-Za-z0-9-]+", text)] + [len(text)]
+        hits = []
+        for a, b in zip(starts, starts[1:]):
+            body = text[a:b]
+            name = body.split(None, 2)[1].split("(")[0].split("{")[0]
+            for var in sorted(set(re.findall(r"Get-DvSha256OfFile \$([A-Za-z0-9_.]+)", body))):
+                if re.search(r"(?:ReadAllBytes|ReadAllText|OpenRead)\(\$" + re.escape(var) + r"\)", body):
+                    hits.append(f"{name}: ${var}")
+        self.assertEqual(hits, [], "a function hashes a file and then re-reads it; hash the bytes it parses (Get-DvSha256OfBytes)")
+        # the export branch hashes um-run.json from the bytes it parses, read once
+        start = text.index("function Test-DvExportReceiptValid {")
+        body = text[start:text.index("\nfunction ", start + 10)]
+        self.assertEqual(len(re.findall(r"ReadAllBytes\(\$umFile\)", body)), 1, "um-run.json is read exactly once in the export receipt branch")
+        self.assertIn("Get-DvSha256OfBytes $umBytes", body)
+
     def test_adversary_ddbc1624_a4_the_planner_refuses_an_auto_session_spec_off_its_shape(self) -> None:
         good = leg("m16-1243-backend-auto-session-fullscreen-s1")
         name = good["legId"]

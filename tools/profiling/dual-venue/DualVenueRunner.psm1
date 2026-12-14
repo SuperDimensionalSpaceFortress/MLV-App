@@ -6989,11 +6989,17 @@ function Test-DvExportReceiptValid {
     else {
         $umClaim = [string](Get-DvProp $evidence 'umRunJsonSha256')
         $umFile = Join-Path $dir 'um-run.json'
-        if ($umClaim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $umFile -PathType Leaf)) { $Incomplete.Add('EVIDENCE_ABSENT: um-run.json (evidence.umRunJsonSha256) is not in the evidence') }
-        elseif ((Get-DvSha256OfFile $umFile) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
+        # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r4 (A10 class sweep): um-run.json is read ONCE and the bytes hashed are the bytes parsed (it was hashed through
+        # one open and parsed from a second read, so bytes swapped in between were parsed unhashed). A read that throws still reaches Write-DvReceipt, which
+        # writes it as DVE_EVIDENCE_VALIDATION_IO (a typed UNRESOLVED), exactly as the open in Get-DvSha256OfFile did.
+        $umBytes = $null
+        $umPresent = ($umClaim -cmatch '^[0-9a-f]{64}$' -and (Test-Path -LiteralPath $umFile -PathType Leaf))
+        if ($umPresent) { $umBytes = [IO.File]::ReadAllBytes($umFile) }
+        if (-not $umPresent) { $Incomplete.Add('EVIDENCE_ABSENT: um-run.json (evidence.umRunJsonSha256) is not in the evidence') }
+        elseif ((Get-DvSha256OfBytes $umBytes) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
         else {
             $parsed = $false
-            try { $umRun = (ConvertTo-DvText ([IO.File]::ReadAllBytes($umFile))) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON') }
+            try { $umRun = (ConvertTo-DvText $umBytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON') }
             # adversary r1 A2: JSON null parses without an exception and is no um-run record
             if ($parsed -and $umRun -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not one JSON object'); $umRun = $null }
             if ($null -ne $umRun -and [string](Get-DvProp $umRun 'schema') -cne $script:UmRunSchema) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not a dual-venue um-run record'); $umRun = $null }
