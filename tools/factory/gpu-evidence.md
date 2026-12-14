@@ -22,6 +22,10 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
   through Update-CardQueue. Dispatch uses Test-DispatchPreflight and a
   when-slot-free dispatch-perf-lane action. The acknowledgment follows readback
   of both the card and the exact action. A replay reconciles the same identities.
+  Without -Dispatch the card stays eligible and no sent marker is written.
+  A scheduler usage hold can delay both scans and worker launches. Inspect
+  pending-actions.json and the latest autopilot beat before diagnosing a stall.
+  If the dispatch checkout has advanced, use a private exact-revision build.
 - The worker reads request.json. Its parent directory is the evidence directory.
   Follow the board's existing venue claims, quiet and thermal gates, exact
   revision stage cache, space floor and owner-footage admission. Verify the
@@ -77,6 +81,10 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    An independently approved binding.reference[scale][mode] provides trace,
    backend, actual_scale, display_hash, rawc_width and rawc_height. A supported
    cpu-fallback control needs its expected reason and zero accelerated frames.
+   The CUDA texture path clamps an 8× request to 1×. Paused or scrubbed texture
+   frames can also resolve to 1×. For a clamp, record the dual-venue verdict
+   DECLARED_CLAMP as reason in both the reference and measured row. Verify the presented
+   scale against the pin. Active 2× and 4× no-readback controls must stay native.
    The no-readback case requires CUDA and zero readbacks. Do not invent a
    reference or silently substitute unavailable coverage.
 

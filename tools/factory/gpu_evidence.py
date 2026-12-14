@@ -127,12 +127,20 @@ def check_preview(rows, baseline):
     for r in rows:
         pin = baseline[str(r['scale'])][r['mode']]
         cuda = pin['backend'] == 'cuda'
+        # MainWindowGpuPreviewPolicy honours 2x/4x only during active texture
+        # playback. At 8x the no-readback route always presents full resolution.
+        clamped = cuda and r['actual_scale'] != r['scale']
+        if clamped:
+            require(r['actual_scale'] == 1 and (r['scale'] == 8 or r['mode'] in ('seek', 'pause'))
+                    and pin.get('reason') == 'DECLARED_CLAMP'
+                    and r.get('reason') == pin['reason'], 'unexpected scale clamp')
+        if r['mode'] == 'no-readback' and r['scale'] == 8:
+            require(clamped, '8x texture route must be clamped')
         require(pin['backend'] in ('cuda', 'cpu-fallback') and
                 (cuda or (r['mode'] != 'no-readback' and r['reason'] == pin['reason'] != '')) and
                 r['frames'] == len(r['trace']) >= (3 if r['mode'] == 'aba' else 1) and
                 r['cuda_frames'] == r['frames'] * cuda and r['trace'] == pin['trace'] and
                 r['actual_scale'] == pin['actual_scale'] and
-                (not cuda or r['scale'] == r['actual_scale']) and
                 r['display_hash'] == pin['display_hash'] != '0'*64 and HEX.fullmatch(r['display_hash']) and
                 pin['rawc_height'] == r['display_height'] > 1 and
                 pin['rawc_width'] == r['display_width'] > 1 and

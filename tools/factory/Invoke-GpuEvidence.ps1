@@ -30,6 +30,8 @@ Hardware evidence assignment for $($Item.card). Scope is limited to the requeste
 Read the operating instructions in $PSScriptRoot\gpu-evidence.md and the exact request at $Request.
 Role $($Item.role). Work from $($Item.plan.source) on $($Item.plan.host). Acquire standard venue
 admission. Preserve owner media, use verified private clip views, and respect simultaneous claims.
+Build the exact requested commit in a separate private checkout if the dispatch worktree differs.
+Do not merge into the measurement tree. Verify the source stamp before any hardware measurement.
 Record actual backend and binary identities. Write result.json last. Never mark missing coverage as a pass.
 For RECONCILE establish prior termination before any replay. For REVIEW adjudicate the three failures
 before further execution. For REPAIR preserve failing input, add regression, route repair and independent
@@ -99,7 +101,11 @@ try {
             $row = @(Get-RequestedCard)
         }
         if ($row.Count -ne 1 -or !$row[0].notes.Contains($request)) { throw "Unconfirmed queue receipt for $card" }
-        if ($Dispatch) { Register-ProofWorker $item $request }
+        if (!$Dispatch) {
+            Write-Output "QUEUED ONLY $card (awaiting dispatch)"
+            continue
+        }
+        Register-ProofWorker $item $request
         [IO.File]::WriteAllText((Join-Path $item.folder "$card.sent"), [datetime]::UtcNow.ToString('o'))
         Write-Output "QUEUED $card"
     }

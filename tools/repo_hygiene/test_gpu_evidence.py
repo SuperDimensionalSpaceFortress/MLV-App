@@ -119,13 +119,26 @@ class GpuEvidenceTests(unittest.TestCase):
         for scale in (1, 2, 4, 8):
             reference[str(scale)] = {}
             for mode in ('cold', 'warm', 'seek', 'pause', 'aba', 'no-readback'):
-                pin = dict(backend='cuda', actual_scale=scale, trace=['a', 'b', 'a'],
+                actual = 1 if scale == 8 or mode in ('pause', 'seek') else scale
+                reason = 'DECLARED_CLAMP' if scale != actual else ''
+                pin = dict(backend='cuda', actual_scale=actual, reason=reason, trace=['a', 'b', 'a'],
                            display_hash=HEX, rawc_height=756, rawc_width=1808)
                 reference[str(scale)][mode] = pin
-                rows.append(dict(scale=scale, actual_scale=scale, frames=3, cuda_frames=3,
+                rows.append(dict(scale=scale, actual_scale=actual, reason=reason, frames=3, cuda_frames=3,
                                  mode=mode, trace=list(pin['trace']), display_hash=HEX,
                                  display_height=756, display_width=1808, readbacks=0))
         gate.check_preview(rows, reference)
+        for scale, mode, actual, reason in ((8, 'no-readback', 8, ''), (4, 'no-readback', 1, 'DECLARED_CLAMP'),
+                                            (2, 'warm', 1, 'DECLARED_CLAMP'), (8, 'pause', 1, '')):
+            pin = reference[str(scale)][mode]
+            changed = dict(actual_scale=actual, reason=reason)
+            reference[str(scale)][mode] = dict(pin, **changed)
+            with self.assertRaises(ValueError):
+                gate.check_preview([dict(r, **changed) if (r['scale'], r['mode']) == (scale, mode)
+                                    else r for r in rows], reference)
+            reference[str(scale)][mode] = pin
+        with self.assertRaises(ValueError):
+            gate.check_preview([dict(r, reason='unrelated') for r in rows], reference)
         for bad in [rows[:-1], [dict(r, actual_scale=1) for r in rows],
                     [dict(r, display_width=1) for r in rows], [dict(r, readbacks=3) for r in rows],
                     [dict(r, trace=['a', 'a', 'a']) for r in rows]]:
@@ -257,6 +270,10 @@ Add-Content "$PSScriptRoot/calls" $Id
  ConvertTo-Json -Depth 4 | Set-Content "$PSScriptRoot/card-queue.json"
 """)
             for count in (1, 0):
+                if count:
+                    queued = subprocess.run(command[:-1], capture_output=True, timeout=30)
+                    self.assertEqual(queued.returncode, 0, queued.stderr)
+                    self.assertFalse(list(req.parent.glob('*.sent')))
                 res = subprocess.run(command, capture_output=True, timeout=30)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout.count(b'QUEUED GPU-'), count)
