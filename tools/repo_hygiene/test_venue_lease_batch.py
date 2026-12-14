@@ -12744,6 +12744,35 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} wrong, first: {bad[:4]}\n{out.stderr[-2000:]}")
         self.assertTrue(all("~" in got[i] for i, _, _, _ in rows), "every run dir keeps the caller's alias")
 
+    def test_deadline_utc_run_dir_canonicalisation_never_runs_out_of_a_hold_character(self) -> None:
+        # r10 adversary-bea5afe6.json A3 (introduced by bea5afe6): Get-DvFullPathAsSpelled searched only U+E000..U+F8FF for a character to hold each '~', so a valid path holding
+        # every private-use character (the adversary's input: C:\mlvtmp\ + 32 segments of 200 characters partitioning U+E000..U+F8FF) was refused with
+        # RUN_DIR_NOT_A_FILE_SYSTEM_PATH, although it needs no hold at all. Without a '~', and with one (a hold is then found outside the private-use area), the helper and
+        # the \\?\ drive form must return GetFullPathNameW of the text (os.path.abspath, the exact oracle), alias kept. bea5afe6 is RED (both came back $null).
+        import base64
+        pua = "".join(chr(c) for c in range(0xE000, 0xF900))
+        segs = [pua[k:k + 200] for k in range(0, len(pua), 200)]
+        self.assertEqual(len(segs), 32)
+        cases = {"no-tilde": "C:\\mlvtmp\\" + "\\".join(segs), "tilde": "C:\\mlvtmp\\RUN~1\\" + "\\".join(segs) + "\\x~y\\.\\z"}
+        src = RUNNER.read_text(encoding="utf-8")
+        fns = src[src.index("function Test-DvSameSpelling("):src.index("\n$dlWriteStarted = $false\n")]
+        b64 = lambda s: base64.b64encode(s.encode("utf-16-le")).decode("ascii")
+        probe = fns + "\nfunction Show($v) { if ($null -eq $v) { 'NULL' } else { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($v)) } }\n"
+        for name, p in cases.items():
+            probe += (f"$p = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{b64(p)}'))\n"
+                      f"[Console]::Out.WriteLine('{name}|full|' + (Show (Get-DvFullPathAsSpelled $p)))\n"
+                      f"[Console]::Out.WriteLine('{name}|drive|' + (Show (Get-DvDriveFormOf $p)))\n")
+        ps1 = self.case / "r10-a3-hold.ps1"
+        ps1.write_text(probe, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {tuple(ln.split("|")[:2]): ln.split("|")[2] for ln in out.stdout.splitlines() if ln.count("|") == 2}
+        self.assertEqual(got.get(("no-tilde", "full")), b64(os.path.abspath(cases["no-tilde"])), out.stderr)
+        self.assertEqual(got.get(("no-tilde", "drive")), b64(os.path.abspath(cases["no-tilde"])), out.stderr)
+        self.assertEqual(got.get(("tilde", "full")), b64(os.path.abspath(cases["tilde"])), out.stderr)
+        self.assertIn("~", base64.b64decode(got[("tilde", "full")]).decode("utf-16-le"))
+        self.assertEqual(got.get(("tilde", "drive")), "NULL", "a '.' segment keeps the \\\\?\\ form, as before")
+
     def test_deadline_utc_run_dir_drive_form_filter_matches_an_exact_ordinal_oracle_on_generated_segments(self) -> None:
         # r9 (adversary-a915a1f7.json A1 + A2, introduced): Get-DvDriveFormOf kept the \\?\ form (so the setup refused the run dir from Env: with
         # RUN_DIR_NOT_READ_FROM_THIS_LOCATION, exit 2) for two kinds of ordinary segment: (A1) COM0 / LPT0 / COM0.txt, which its device regex matched although they are not on the
@@ -12964,7 +12993,22 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         i = args.index("-File")
         call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
         bad = []
-        for opts in ("AllScope,ReadOnly", "AllScope", "ReadOnly"):
+        # r10 (adversary-bea5afe6.json A2, introduced by the r8 guard): ReadOnly alone is no shared map: run with & the script's own scope shadows it, and the caller's map is
+        # untouched, so it is no longer refused (here it reaches the -DeadlineUtc read: DEADLINE_UTC_PAST). A DOT-SOURCED run's scope is the caller's, so the reset
+        # replaced a writable caller map (or threw untyped on a ReadOnly one): it is refused typed, before the reset, the caller's map unchanged. bea5afe6 is RED
+        # (ReadOnly with &: refused; dot-sourced writable: the caller's map emptied; dot-sourced ReadOnly: untyped).
+        for opts, how in (("ReadOnly", "&"), ("None", "."), ("ReadOnly", ".")):
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            script = (f"Set-Variable -Name PSDefaultParameterValues -Value @{{'Get-Content:Encoding'='utf8'}} -Option {opts} -Force\n"
+                      f"try {{ {how} {call[2:]} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                      "finally { [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER_MAP=' + (@($PSDefaultParameterValues.Keys) -join ',')) }\n")
+            r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+            usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+            want = "BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED this script was dot-sourced" if how == "." else "BATCH_USAGE DEADLINE_UTC_PAST "
+            if (len(usage) != 1 or not usage[0].startswith(want) or "UNTYPED" in r.stderr
+                    or "RC=2 CALLER_MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                bad.append({"options": opts, "how": how, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
+        for opts in ("AllScope,ReadOnly", "AllScope"):
             shutil.rmtree(self.run_dir, ignore_errors=True)
             script = (f"Set-Variable -Name PSDefaultParameterValues -Value @{{'Get-Content:Encoding'='utf8'}} -Option {opts} -Force\n"
                       f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
@@ -13015,7 +13059,10 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(bad, [], f"{len(bad)} rows refused or misplaced, first: {bad[:3]}")
         src = RUNNER.read_text(encoding="utf-8")
         setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
-        self.assertIn("    $RunDir = [IO.Path]::GetFullPath($RunDir)\n", setup, "the resolved value is canonicalised once, before the re-read compares it")
+        # (r10, adversary-bea5afe6.json A1: the canonicalisation is lexical, Get-DvFullPathAsSpelled, so 8.3 aliases are kept; a bare GetFullPath would expand them)
+        self.assertIn("    $rdFull = Get-DvFullPathAsSpelled $RunDir\n", setup, "the resolved value is canonicalised once, before the re-read compares it")
+        self.assertIn("    $RunDir = $rdFull\n", setup)
+        self.assertNotIn("GetFullPath($RunDir)", setup, "no canonicalisation that expands an 8.3 alias")
 
     def test_deadline_utc_run_dir_refusals_inside_the_setup_report_a_deadline_that_passed_first(self) -> None:
         # r7 (adversary-8dc21bae.json A3, introduced): a -RunDir refusal inside the setup's try (a drive the re-read cannot find, a non-file-system provider path) ran Stop-Usage

@@ -294,9 +294,13 @@ $PSNativeCommandUseErrorActionPreference = $false
 # r8 (adversary-a1cc9796.json A3): a caller map that is AllScope (one variable shared by every scope, so the reset below would replace the CALLER's map) or ReadOnly /
 # Constant (the reset throws untyped, before -DeadlineUtc is read) cannot be reset in this scope alone; it is refused typed (exit 2), nothing changed or written. Read with
 # the engine API, never a cmdlet, so no caller default reaches the read.
+# r10 (adversary-bea5afe6.json A2): ReadOnly or Constant alone is NOT shared: run with & (or by path) this script has its own scope, and the reset below makes a new variable
+# there, leaving the caller's map as it is, so it is no longer refused. What does reach the caller is AllScope, and a DOT-SOURCED run, whose scope IS the caller's: the
+# reset would replace the caller's writable map (or throw untyped on a ReadOnly one). Both are refused typed (exit 2) before the reset, nothing changed or written.
 $pdpVar = $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues')
-if ($null -ne $pdpVar -and ($pdpVar.Options -band [Management.Automation.ScopedItemOptions]'AllScope, ReadOnly, Constant')) {
-    [Console]::Error.WriteLine("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED the caller's `$PSDefaultParameterValues is $($pdpVar.Options): this script cannot start its own scope with no caller default without changing or failing on the caller's map; nothing was written")
+$pdpShared = ($null -ne $pdpVar -and ($pdpVar.Options -band [Management.Automation.ScopedItemOptions]::AllScope))
+if ($pdpShared -or [string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) {
+    [Console]::Error.WriteLine("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED $(if ($pdpShared) { "the caller's `$PSDefaultParameterValues is $($pdpVar.Options)" } else { 'this script was dot-sourced, so its scope is the caller''s' }): this script cannot start its own scope with no caller default without changing the caller's map; run it with & or by path; nothing was written")
     exit 2
 }
 $PSDefaultParameterValues = @{}
@@ -537,12 +541,19 @@ function Test-DvSameSpelling([string]$A, [string]$B) {
 # file=) and every output-zone comparison against the caller's own spelling of its inputs stopped matching, where the base kept the caller's spelling (Resolve-Path never
 # expands). Both canonicalisations here are now LEXICAL only (GetFullPathName: separators, '.', '..', doubled separators, trailing dots and spaces): each '~' is held as a
 # private-use character the text does not contain, which GetFullPathName treats as an ordinary character, and put back afterwards, so no alias is expanded. A \\?\ drive
-# path that passes the filter above is therefore used in its drive form exactly as spelled, 8.3 aliases included, as a plain run dir is. $null when the text already holds
-# every private-use character (no hold is free).
+# path that passes the filter above is therefore used in its drive form exactly as spelled, 8.3 aliases included, as a plain run dir is.
+# (adversary-bea5afe6.json A3: a valid path holding every private-use character, and no '~', exhausted the hold search and was refused. Text with no '~' needs no hold:
+# both callers pass a fully qualified path, whose GetFullPathName result holds only characters of the text, so GetFullPath finds no '~' and expands nothing. Otherwise the
+# hold is the first character the text does not hold, private-use first, then every other BMP character GetFullPathName treats as ordinary (U+0100 up, no surrogate):
+# over 63,000 candidates for a path of at most 32,767 characters, so one is always free; $null is kept only as a typed refusal should that ever fail.)
 function Get-DvFullPathAsSpelled([string]$Path) {
-    for ($h = 0xE000; $h -le 0xF8FF; $h++) {
-        $hold = [char]$h
-        if ($Path.IndexOf($hold) -lt 0) { return [IO.Path]::GetFullPath($Path.Replace('~', $hold)).Replace($hold, '~') }
+    if ($Path.IndexOf('~') -lt 0) { return [IO.Path]::GetFullPath($Path) }
+    $seen = [bool[]]::new(65536)
+    foreach ($c in $Path.ToCharArray()) { $seen[[int]$c] = $true }
+    foreach ($span in @(@(0xE000, 0xF8FF), @(0x0100, 0xD7FF), @(0xF900, 0xFFFD))) {
+        for ($h = $span[0]; $h -le $span[1]; $h++) {
+            if (-not $seen[$h]) { $hold = [char]$h; return [IO.Path]::GetFullPath($Path.Replace('~', $hold)).Replace($hold, '~') }
+        }
     }
     return $null
 }
@@ -565,7 +576,7 @@ try {
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
     if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
     $rdFull = Get-DvFullPathAsSpelled $RunDir
-    if ($null -eq $rdFull) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' holds every private-use character, so it cannot be canonicalised without expanding its 8.3 aliases; nothing was written" }
+    if ($null -eq $rdFull) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' leaves no character free to hold its '~', so it cannot be canonicalised without expanding its 8.3 aliases; nothing was written" }
     $RunDir = $rdFull
     if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z') { $rdDriveForm = Get-DvDriveFormOf $Matches[1]; if ($null -ne $rdDriveForm) { $RunDir = $rdDriveForm } }
     $rdReadProvider = $null; $rdReadDrive = $null
