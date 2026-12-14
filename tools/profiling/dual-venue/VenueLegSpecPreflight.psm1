@@ -218,6 +218,11 @@ public static class VenueLegSpecNative {
             // link on the way: the handle's final path (every link resolved) must be the name as spelled (8.3 short names expanded). Otherwise REFUSED (fail closed: the caller
             // hands the child no gate log). With no link on the way the path cannot be re-pointed while the pin is held: an ancestor would have to be renamed or deleted to put a
             // link in its place, and NTFS refuses both for a folder with an open file under it.
+            // r13 (adversary r13 pass A1): the spelling comparison below ignores case, so in a CASE-SENSITIVE folder a junction 'Run' to its sibling 'run' compared equal.
+            // Every folder on the way is therefore checked by its own attributes first (a reparse point at any of them is a link, whatever its letter case); the final-path
+            // comparison stays for what has no reparse point of its own (a substituted or mapped drive letter).
+            string link = LinkOnTheWay(path);
+            if (link != null) { error = "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; h.Dispose(); return 1; }
             string fin = FinalPath(h, path);
             string lex = LongPath(path);
             if (!string.Equals(fin, lex, StringComparison.OrdinalIgnoreCase)) { error = "'" + path + "' is reached through a link (a junction or symbolic link on its way: final path '" + fin + "'), which a later write by name could follow elsewhere"; h.Dispose(); return 1; }
@@ -267,6 +272,25 @@ public static class VenueLegSpecNative {
         if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { return @"\\" + s.Substring(8); }
         if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { return s.Substring(4); }
         return s;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFileAttributesW(string name);
+    // r13 (adversary r13 pass A1): the first folder on the way to `full` (below its root, above its leaf) that is a reparse point (a junction or symbolic link), or null.
+    // GetFileAttributesW does not follow the LAST component of what it is given, so each prefix reports its own attributes. An unreadable folder throws (fail closed).
+    public static string LinkOnTheWay(string full) {
+        string root = Path.GetPathRoot(full) ?? "";
+        int i = root.Length;
+        while (true) {
+            int j = full.IndexOf('\\', i);
+            if (j < 0) { return null; }
+            if (j > i) {
+                string prefix = full.Substring(0, j);
+                uint a = GetFileAttributesW(prefix);
+                if (a == 0xFFFFFFFFu) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the attributes of '" + prefix + "'"); }
+                if ((a & 0x400u) != 0) { return prefix; }
+            }
+            i = j + 1;
+        }
     }
     // the name as spelled with every existing 8.3 short component expanded (no link is followed); the spelling itself when it cannot be expanded
     static string LongPath(string path) {
@@ -664,7 +688,10 @@ function Get-VenueLegDefaultStripDir {
     param([Parameter(Mandatory)][string]$LegScript, [string]$ReceiptRoot = '')
     try {
         if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {
-            $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($LegScript))) '..\..\..') -ErrorAction Stop).Path
+            # r13 (adversary r13 pass A3): a relative -LegScript is the one the child runs, which resolves it against the POWERSHELL location; GetFullPath alone used the
+            # process directory, which Set-Location does not move, and so inspected another checkout
+            $legFull = $(if ([IO.Path]::IsPathFullyQualified($LegScript)) { $LegScript } else { Join-Path (Get-Location -PSProvider FileSystem).ProviderPath $LegScript })
+            $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($legFull))) '..\..\..') -ErrorAction Stop).Path
             $common = (& git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)
             $mainRoot = $(if ($LASTEXITCODE -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $repo })
             $ReceiptRoot = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
