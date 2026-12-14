@@ -1714,10 +1714,12 @@ function Get-ExportBudgetRefusal([string]$Path) {
     return '', ''
 }
 
-function Get-UncommittedLegRefusal([object[]]$Legs, [double]$CapSec = [double]::PositiveInfinity) {
+function Get-UncommittedLegRefusal([object[]]$Legs, [double]$CapSec = [double]::PositiveInfinity, [DateTime]$CapUtc = [DateTime]::MaxValue) {
     # r4 (adversary-67b88b8a.json A5): -CapSec, when given, bounds the WHOLE check (every child, its cleanup included) from this call's start, on top of -DeadlineUtc: the claim loop
     # passes what is left of a just-granted claim's renewal margin, so a check that cannot answer in it is the typed UNKNOWN and never a claim that lapses and is asked for again.
-    $capUtc = $(if ([double]::IsPositiveInfinity($CapSec)) { [DateTime]::MaxValue } else { [DateTime]::UtcNow.AddSeconds([Math]::Max(-1.0, [Math]::Min(86400.0, $CapSec))) })
+    # r5 (adversary-e8732c68.json A3): the claim loop passes -CapUtc, the ABSOLUTE end of that margin; a relative -CapSec added to a later clock read moved the cap late by however
+    # long the caller was held between sampling the claim's age and this line
+    $capUtc = $(if ($CapUtc -ne [DateTime]::MaxValue) { $CapUtc.ToUniversalTime() } elseif ([double]::IsPositiveInfinity($CapSec)) { [DateTime]::MaxValue } else { [DateTime]::UtcNow.AddSeconds([Math]::Max(-1.0, [Math]::Min(86400.0, $CapSec))) })
     # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 (receipt f53762f1, 2026-12-12T23:47Z: a plan of uncommitted specs was accepted and its first leg was refused LEG_SPEC_NOT_COMMITTED inside the
     # open Bachelor lease, one lease and a cooldown spent): $null when the leg would find every planned leg's bytes committed, else @{ code; legs; detail }. It asks the leg's OWN question
     # with the leg's own module functions, never a second implementation: Find-DvCommittedLegSpec at the HEAD Resolve-DvAdmissionSources reads, over Get-DvLegSpecSha256 of the bytes the
@@ -1782,6 +1784,13 @@ if (-not $seam -and $legRepo) {
     if (-not (Test-Path -LiteralPath $legRepo -PathType Container)) { 'LEG_GONE the checkout folder is gone'; exit 0 }
     Assert-Room
     if ($legScript -and -not (Test-Path -LiteralPath $legScript -PathType Leaf)) { "LEG_GONE the leg script '$legScript' is gone"; exit 0 }
+    # r5 (adversary-e8732c68.json A6): and OPENED for read, sharing everything (as pwsh -File opens it): a script held without read sharing passes both metadata probes and only
+    # fails at the leg's launch, inside the lease. A script that cannot be opened is UNKNOWN too.
+    if ($legScript) {
+        Assert-Room
+        try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+        catch { "LEG_GONE the leg script '$legScript' cannot be opened for read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    }
 }
 if ($legRepo) {
     $dv = [IO.Path]::Combine($legRepo, 'tools', 'profiling', 'dual-venue')
@@ -1814,9 +1823,16 @@ if ($gate -cne 'on' -and $gate -cne 'off') { 'GATE_UNKNOWN ' + $gate; exit 0 }
 if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { 'NO_CHECK'; exit 0 }
 'GATE_ON'
 Assert-Room
-Import-Module (Get-CscInput 'MODULE') -Force -DisableNameChecking
+$dvModule = @(Import-Module (Get-CscInput 'MODULE') -Force -DisableNameChecking -PassThru) | Where-Object { $_.Name -eq [IO.Path]::GetFileNameWithoutExtension((Get-CscInput 'MODULE')) } | Select-Object -First 1
+# r5 (adversary-e8732c68.json A2): Assert-Room ran only between the module calls, so a call that makes several git reads (Resolve-DvAdmissionSources) could start one after the
+# child's deadline. In THIS process only, the module's own Invoke-DvGit (every git read the module makes) first asks the same absolute deadline: past it, PAST_DEADLINE and exit
+if ($null -eq $dvModule) { 'GATE_UNKNOWN the module could not be bounded by the deadline'; exit 0 }
+& $dvModule { param($d) $script:CscDeadlineUtc = $d; Set-Item -LiteralPath function:script:Invoke-DvGitCscInner -Value ${function:Invoke-DvGit}
+    Set-Item -LiteralPath function:script:Invoke-DvGit -Value { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs)
+        if ([DateTime]::UtcNow -ge $script:CscDeadlineUtc) { [Console]::Out.WriteLine('PAST_DEADLINE'); [Console]::Out.Flush(); [Environment]::Exit(0) }
+        Invoke-DvGitCscInner -RepoRoot $RepoRoot -GitArgs $GitArgs } } $deadlineUtc
 Assert-Room
-$s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
+$s1 =Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
 if (-not $s1.ok) { 'SOURCES_NOT_OK ' + [string]$s1.reason; exit 0 }
 $head = [string]$s1.headCommit
 'HEAD ' + $head
@@ -1902,7 +1918,9 @@ Assert-Room
         if ($chunkGate -ceq 'off' -and $script:CommittedSpecGateWasOn) { return (& $unknown "the leg checkout '$($script:CommittedSpecLegRepo)' was readable at an earlier check of this run and now reads as no checkout the leg could load from") }
         if ($chunkGate -ceq 'on') { $script:CommittedSpecGateWasOn = $true }
         if ($chunkGate -ceq 'off') { return $null }   # only the FIRST child can say so (a later one is compared above), so no earlier miss is discarded
-        if ($chunkGate -ceq 'seam') { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
+        # r5 (adversary-e8732c68.json A5): RETURNED as a usage refusal (usage = $true), never Stop-Usage from in here: on the grant re-check the caller must release the claim and set
+        # the run summary first, as for every other refusal, and the pre-claim caller turns it into the same Stop-Usage as before
+        if ($chunkGate -ceq 'seam') { return [pscustomobject]@{ code = 'BATCH_USAGE'; usage = $true; legs = @(); detail = '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' } }
         $gateSeen = $chunkGate
         if ($null -ne $unrecorded) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @($unrecorded); detail = "'$($unrecorded.spec)' cannot be run: no line-ending-normalised identity of its judged bytes was recorded, so whether it is committed is unknown; no claim or lease is taken on it" } }
         $notOk = @($lines | Where-Object { $_.StartsWith('SOURCES_NOT_OK', [StringComparison]::Ordinal) })
@@ -2156,6 +2174,7 @@ if (-not $legPlanMode) { foreach ($p in $plan) { $p | Add-Member -NotePropertyNa
 # names, the accepted identities, the -LegSet alias guard: adversary-03615f38.json A2) and before any claim. Its refusal writes no batch.log line (Stop-PlanRefused's list below).
 $uncommitted = Get-UncommittedLegRefusal @($plan)
 if ($null -ne $uncommitted) {
+    if ($uncommitted.PSObject.Properties['usage'] -and $uncommitted.usage) { Stop-Usage ([string]$uncommitted.detail) }   # r5 (A5): the seam refusal, unchanged at this site
     if ($legPlanMode) { Stop-PlanRefused $uncommitted.code $(if (@($uncommitted.legs).Count) { [int]@($uncommitted.legs)[0].planItem } else { 0 }) $uncommitted.detail }
     else { Stop-Usage "$($uncommitted.code) $($uncommitted.detail)" }
 }
@@ -2906,7 +2925,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # it is the typed LEG_SPEC_COMMIT_UNKNOWN (the claim released), and one that answers leaves its guard the rest (sweep test
         # test_committed_spec_r4_a5_a_recheck_past_the_renewal_margin_never_loops_fake_clock_sweep).
         if ($req.granted -and -not $retryRoomGone) {
-            $rejudge = Get-UncommittedLegRefusal @($pending) ([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - (& $grantedAgeSec))
+            # r5 (adversary-e8732c68.json A3): the margin's END as one absolute time: the clock is read FIRST, then the claim's age, so a pause between them only makes the start
+            # earlier (the cap earlier, never later); the helper no longer adds a relative allowance to its own later clock read
+            $capNowUtc = [DateTime]::UtcNow; $capAgeSec = [Math]::Max(($capNowUtc - $grantReadUtc).TotalSeconds, [double]$(& $grantedAgeSec))
+            $rejudge = Get-UncommittedLegRefusal @($pending) -CapUtc $capNowUtc.AddSeconds([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - $capAgeSec)
             if ($null -ne $rejudge) {
                 # r4 pass 2 (adversary-0d08fb36.json A6): this refusal can come seconds before -DeadlineUtc (the check is bounded by it), so its release is the bounded one whichever
                 # request granted the claim (Invoke-ClaimRetryRelease: the reserve at most, never past the refusal's own print; one not answered turns the write suppression on)
@@ -2929,6 +2951,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         why = "the committed-spec re-check refused after a batch receipt, so nothing more is written into -RunDir (an input alias may have been retargeted while it ran)" })
                     Set-Stop $rejudge.code 2; $script:summaryBeforeExit = { Write-RunSummary }
                 }
+                # r5 (adversary-e8732c68.json A5): the seam refusal reaches here as a usage refusal, after the release and the summary above, and exits as the usage error it is
+                if ($rejudge.PSObject.Properties['usage'] -and $rejudge.usage) { Stop-Usage "$([string]$rejudge.detail)$letGoText" }
                 if ($legPlanMode) { Stop-PlanRefused $rejudge.code $(if (@($rejudge.legs).Count) { [int]@($rejudge.legs)[0].planItem } else { 0 }) $rejudgeDetail } else { Stop-Usage "$($rejudge.code) $rejudgeDetail" }
             }
         }
