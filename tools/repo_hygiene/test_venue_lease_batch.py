@@ -12685,6 +12685,137 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(os.path.normcase(r2), os.path.normcase(str(target)), p.stdout + p.stderr)   # (the leaf's on-disk case is whatever the last row made)
         self.assertNotIn("~", r2, "the alias is expanded")
 
+    def test_deadline_utc_run_dir_drive_form_filter_matches_an_exact_ordinal_oracle_on_generated_segments(self) -> None:
+        # r9 (adversary-a915a1f7.json A1 + A2, introduced): Get-DvDriveFormOf kept the \\?\ form (so the setup refused the run dir from Env: with
+        # RUN_DIR_NOT_READ_FROM_THIS_LOCATION, exit 2) for two kinds of ordinary segment: (A1) COM0 / LPT0 / COM0.txt, which its device regex matched although they are not on the
+        # documented reserved list (DOCUMENTED_DOS_DEVICE_STEMS: digits 1-9 and the superscripts 1-3); (A2) a segment such as 'run.' + U+00AD or '.' + U+00AD, which the
+        # culture-aware EndsWith('.') and -ceq '.' read as a trailing dot or a '.' segment. DIFFERENTIAL test over generated segments against an exact oracle: the drive form is
+        # refused iff the segment is ordinally '.' or '..', ends ordinally in '.' or ' ', or its stem before the first dot is a documented device name (ASCII case-insensitive)
+        # or CONIN$ / CONOUT$. Space-before-extension device spellings ('COM1 .txt') are left out: the helper hands those to GetFullPath, whose answer is host-dependent.
+        # Then the adversary's literal inputs run through the runner's own setup lines from Env: and must make batch-jobs in the given directory. a915a1f7 is RED.
+        import random
+        rnd = random.Random(20261214)
+        shy, ignorable = "\u00ad", ["\u00ad", "\u200d", "\u200c", "\ufeff", "\u0301"]
+        stems = (["run", "x", "venue-r9", "a b", "caf\u00e9", "CONSOLE", "COM10", "LPT10", "NULL", "conin", "con\u0131n$", "COM\u2070", "COM\uff11", "conout$", "CONIN$", "cOnIn$"]
+                 + [f"{p}{d}" for p in ("COM", "LPT", "com", "Lpt") for d in "0123456789\u00b9\u00b2\u00b3"] + ["CON", "PRN", "AUX", "NUL", "nul", "aux"])
+        segs = {".", "..", "." + shy, ".." + shy, shy + ".", "run." + shy, "run" + shy + ".", "run.", "run ", "run" + shy, "COM0", "LPT0", "COM0.txt", "LPT0.log", "CO" + shy + "M1"}
+        for _ in range(600):
+            s = rnd.choice(stems)
+            k = rnd.randrange(7)
+            if k == 1:
+                s += rnd.choice([".txt", ".tar.gz", ".", ".log"])
+            elif k == 2:
+                s += rnd.choice([".", " ", ". ", " ."]) + rnd.choice(ignorable)
+            elif k == 3:
+                i = rnd.randrange(len(s) + 1)
+                s = s[:i] + rnd.choice(ignorable) + s[i:]
+            elif k == 4:
+                s += rnd.choice([".", " "])
+            elif k == 5:
+                s = rnd.choice([".", ".."]) + rnd.choice(ignorable)
+            segs.add(s)
+        segs = sorted(segs)
+
+        def ascii_upper(t: str) -> str:
+            return "".join(c.upper() if "a" <= c <= "z" else c for c in t)
+
+        def oracle_keeps_extended(seg: str) -> bool:
+            stem = ascii_upper(seg.split(".", 1)[0])
+            return seg in (".", "..") or seg.endswith(".") or seg.endswith(" ") or stem in DOCUMENTED_DOS_DEVICE_STEMS or stem in ("CONIN$", "CONOUT$")
+
+        inners = []
+        for seg in segs:
+            if not oracle_keeps_extended(seg) and " ." in seg:
+                continue   # a stem + spaces + extension the helper defers to GetFullPath (host-dependent); never generated as an ordinary name
+            inners.append(["C:\\x\\" + seg + "\\r", oracle_keeps_extended(seg)])
+            inners.append(["C:\\x\\" + seg, oracle_keeps_extended(seg)])
+        src = RUNNER.read_text(encoding="utf-8")
+        fns = src[src.index("function Test-DvSameSpelling("):src.index("\n$dlWriteStarted = $false\n")]
+        cases_file = self.case / "drive-form-segments.json"
+        cases_file.write_text(json.dumps([x[0] for x in inners], ensure_ascii=True), encoding="utf-8")
+        script = (fns + f"\n$p = Get-Content -Raw -Encoding utf8 -LiteralPath '{psq(cases_file)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "[Console]::Out.Write((@(foreach ($x in $p) { [int]($null -eq (Get-DvDriveFormOf ([string]$x))) }) -join ''))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip()
+        self.assertEqual(len(got), len(inners), out.stdout[-500:])
+        wrong = [{"inner": x[0].encode("unicode_escape").decode(), "helper_keeps": g == "1", "oracle_keeps": x[1]} for x, g in zip(inners, got) if (g == "1") != x[1]]
+        self.assertGreater(sum(1 for x in inners if x[1]), 100, "the sweep has segments the drive form would rewrite")
+        self.assertGreater(sum(1 for x in inners if not x[1]), 100, "and ordinary ones")
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(inners)} paths judged unlike the oracle, first: {wrong[:5]}")
+        # the adversary's literal inputs, through the runner's own setup lines, from Env: and from a file-system location
+        bad = []
+        for name, leaf in (("a1-com0", ["COM0"]), ("a1-lpt0", ["LPT0"]), ("a1-com0-ext", ["COM0.txt"]), ("a2-run-dot-shy", ["run." + shy]), ("a2-dot-shy-component", ["." + shy, "run"])):
+            target = self.case.joinpath("r9-" + name, *leaf)
+            spec = "FileSystem::\\\\?\\" + str(target)
+            for loc_name, prelude in (("env", "Set-Location Env:\n"), ("filesystem", "")):
+                shutil.rmtree(self.case / ("r9-" + name), ignore_errors=True)
+                r = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude=prelude)
+                made = (target / "batch-jobs").is_dir()
+                if r.returncode != 0 or not made or "BATCH_USAGE" in r.stderr:
+                    bad.append({"row": name, "location": loc_name, "rc": r.returncode, "made": made, "stderr": r.stderr.strip()[-300:]})
+        self.assertEqual(bad, [], f"{len(bad)} ordinary run dirs refused or misplaced, first: {bad[:3]}")
+
+    def test_temp_outside_run_dir_separator_test_matches_an_exact_ordinal_oracle_on_generated_pairs(self) -> None:
+        # r9 sibling sweep (class of adversary-a915a1f7.json A2, a culture-aware compare in a path-spelling test): Assert-TempOutsideRunDir appended the separator only when
+        # EndsWith('\') was false, and EndsWith(string) is culture-aware: a run dir whose last segment ends in '\' + U+00AD (a soft hyphen, or another ignorable code point)
+        # read as already ending in '\', so the prefix lost its separator and a SIBLING TEMP ('C:\x\<U+00AD>other') was refused as inside -RunDir. DIFFERENTIAL test over
+        # generated pairs against an exact oracle: inside iff the TEMP spelling plus one '\' starts, ASCII case-insensitively, with the run dir's spelling (trailing '\' removed,
+        # a drive root kept) plus one '\'. a915a1f7 is RED.
+        import random
+        rnd = random.Random(2026121409)
+        ignorable = ["\u00ad", "\u200d", "\u200c", "\ufeff", "\u0301"]
+        bases = ["C:\\x\\run", "d:\\venue\\r9", "C:\\", "\\\\host\\share\\run", "C:\\a b"]
+        pairs = []
+        for _ in range(300):
+            rd = rnd.choice(bases)
+            if rnd.random() < 0.6 and not rd.endswith("\\"):
+                rd += "\\" + rnd.choice(ignorable)
+            elif rnd.random() < 0.5 and not rd.endswith("\\"):
+                rd += rnd.choice(ignorable)
+            k = rnd.randrange(5)
+            stem = rd.rstrip("\\") + ("\\" if re.fullmatch(r"[A-Za-z]:", rd.rstrip("\\")) else "")   # (a drive root stays rooted: 'C:other' is drive-relative)
+            if k == 0:
+                tp = stem.rstrip("\\") + "\\t"
+            elif k == 1:
+                tp = stem + rnd.choice(["other", "x\\t", "\u00adq"])
+            elif k == 2:
+                tp = rd.rstrip("\\")[:-1] if len(rd.rstrip("\\")) > 3 else "C:\\elsewhere"
+            elif k == 3:
+                tp = rd.rstrip("\\").upper() + "\\T"
+            else:
+                tp = rnd.choice(bases).rstrip("\\") + "\\tmp" + rnd.choice(ignorable + [""])
+            pairs.append([rd + rnd.choice(["", "\\"]), tp])
+
+        def ascii_upper(t: str) -> str:
+            return "".join(c.upper() if "a" <= c <= "z" else c for c in t)
+
+        def prefix(p: str) -> str:
+            t = p.rstrip("\\")
+            if re.fullmatch(r"[A-Za-z]:", t):
+                t += "\\"
+            return t if t.endswith("\\") else t + "\\"
+
+        oracle = lambda rd, tp: ascii_upper(prefix(tp)).startswith(ascii_upper(prefix(rd)))
+        src = RUNNER.read_text(encoding="utf-8")
+        trim_at = src.index("function Remove-TrailingSeparator(")
+        assert_at = src.index("function Assert-TempOutsideRunDir(")
+        fns = src[trim_at:src.index("\n}\n", trim_at) + 3] + src[assert_at:src.index("\n}\n", assert_at) + 3]
+        pairs_file = self.case / "temp-prefix-pairs.json"
+        pairs_file.write_text(json.dumps(pairs, ensure_ascii=True), encoding="utf-8")
+        script = (fns + f"$p = Get-Content -Raw -Encoding utf8 -LiteralPath '{psq(pairs_file)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "[Console]::Out.Write((@(foreach ($x in $p) { try { Assert-TempOutsideRunDir ([string]$x[0]) ([string]$x[1]) 'T'; 0 } catch { 1 } }) -join ''))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip()
+        self.assertEqual(len(got), len(pairs), out.stdout[-500:])
+        want = "".join(str(int(oracle(rd, tp))) for rd, tp in pairs)
+        wrong = [{"runDir": rd.encode("unicode_escape").decode(), "temp": tp.encode("unicode_escape").decode(), "helper_inside": g == "1", "oracle_inside": w == "1"}
+                 for (rd, tp), g, w in zip(pairs, got, want) if g != w]
+        self.assertGreater(want.count("1"), 50, "the sweep has TEMP paths inside the run dir")
+        self.assertGreater(want.count("0"), 50, "and outside it")
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(pairs)} pairs judged unlike the ordinal oracle, first: {wrong[:4]}")
+
     def test_deadline_utc_run_dir_spelling_helper_matches_an_exact_ordinal_oracle_on_generated_pairs(self) -> None:
         # r8 (adversary-a1cc9796.json A5, advisory): PowerShell's -ceq is culture-aware, so the spelling helper called 'C:\review\run' and 'c:\review\ru<U+00AD>n' (a soft
         # hyphen inside) the same path. DIFFERENTIAL test over generated pairs against an exact oracle: the same iff ordinally equal, or both start with an ASCII drive

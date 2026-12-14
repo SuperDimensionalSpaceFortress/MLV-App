@@ -527,14 +527,17 @@ function Test-DvSameSpelling([string]$A, [string]$B) {
 # literal) and an ancestor whose on-disk case differs ('MLVTMP' for 'mlvtmp') failed it. The test is now on the GIVEN text alone: the drive form names the same file as the
 # \\?\ form unless the text holds something only the drive form rewrites: a '/', a '.' or '..' segment, an empty segment (a doubled separator), a segment ending in '.' or
 # ' ', or a DOS device name (CON, NUL, COM1, ...). Otherwise GetFullPath only expands 8.3 aliases (and their ancestors' case), which name the same file; its result is used.
+# r9 (adversary-a915a1f7.json A1, A2): the device names are the DOCUMENTED reserved set only (COM1-COM9, LPT1-LPT9 and the superscripts 1-3; COM0 and LPT0 are ordinary
+# names), matched case-insensitively WITHOUT culture folding; and the '.' / '..' / trailing '.' or ' ' tests are ORDINAL: EndsWith(string) and -ceq are culture-aware and
+# read 'run.' + U+00AD (a soft hyphen) as a trailing dot and '.' + U+00AD as a '.' segment, so the \\?\ form was kept and refused from Env:.
 function Get-DvDriveFormOf([string]$Inner) {
     if ($Inner.Contains('/')) { return $null }
     $segs = $Inner.Substring(3).Split('\')
     for ($i = 0; $i -lt $segs.Count; $i++) {
         $s = $segs[$i]
         if ($s.Length -eq 0) { if ($i -eq $segs.Count - 1) { continue }; return $null }
-        if ($s -ceq '.' -or $s -ceq '..' -or $s.EndsWith('.') -or $s.EndsWith(' ')) { return $null }
-        if ($s -imatch '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3])(?:\..*)?\z') { return $null }
+        if ([string]::Equals($s, '.', [StringComparison]::Ordinal) -or [string]::Equals($s, '..', [StringComparison]::Ordinal) -or $s.EndsWith('.', [StringComparison]::Ordinal) -or $s.EndsWith(' ', [StringComparison]::Ordinal)) { return $null }
+        if ([regex]::IsMatch($s, '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\..*)?\z', [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Singleline')) { return $null }
     }
     $full = [IO.Path]::GetFullPath($Inner)
     if ($full.Length -lt 3 -or -not (Test-DvSameSpelling $full.Substring(0, 3) $Inner.Substring(0, 3))) { return $null }
@@ -1299,8 +1302,10 @@ function Invoke-InputGuard {
 
 function Assert-TempOutsideRunDir([string]$RunDirPath, [string]$TempPath, [string]$Shown) {
     # TEMP set inside -RunDir would put the close redirect back in it: a pure comparison of two spellings (no file system call), thrown as the redirect's failure
-    $runDirPrefix = Remove-TrailingSeparator $RunDirPath; if (-not $runDirPrefix.EndsWith('\')) { $runDirPrefix += '\' }
-    $tp = Remove-TrailingSeparator ([IO.Path]::GetFullPath($TempPath)); if (-not $tp.EndsWith('\')) { $tp += '\' }
+    # (r9 sibling of adversary-a915a1f7.json A2: the separator test is ORDINAL; the culture-aware EndsWith('\') read a run dir ending in '\' + U+00AD as ending in '\', so
+    # the prefix lost its separator and a sibling TEMP, 'C:\x\<U+00AD>other', was refused as inside -RunDir)
+    $runDirPrefix = Remove-TrailingSeparator $RunDirPath; if (-not $runDirPrefix.EndsWith('\', [StringComparison]::Ordinal)) { $runDirPrefix += '\' }
+    $tp = Remove-TrailingSeparator ([IO.Path]::GetFullPath($TempPath)); if (-not $tp.EndsWith('\', [StringComparison]::Ordinal)) { $tp += '\' }
     if ($tp.StartsWith($runDirPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "TEMP ($Shown) is inside -RunDir (physical $TempPath)" }
 }
 
