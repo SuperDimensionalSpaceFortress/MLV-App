@@ -875,7 +875,14 @@ function Read-LaneFileEndLines {
         $i = $lines.Count - 1
         while ($i -ge 0 -and [string]::IsNullOrWhiteSpace($lines[$i])) { $i-- }
         # the last line must start inside the window: at the window's first byte only when that is a line start
-        if ($i -lt 0 -or ($i -eq 0 -and $tailStart -ne ($nl + 1))) { return $null }
+        # r2 (adversary pass on c998a5d6 A5): the window's first byte also starts a line when the byte just before it is
+        # an LF (a last line exactly the window's size); that one byte is read to tell, so such a line is not "cut"
+        $startsLine = ($tailStart -eq ($nl + 1))
+        if (-not $startsLine -and $i -eq 0) {
+            [void]$fs.Seek($tailStart - 1, [System.IO.SeekOrigin]::Begin)
+            $startsLine = ($fs.ReadByte() -eq 10)
+        }
+        if ($i -lt 0 -or ($i -eq 0 -and -not $startsLine)) { return $null }
         return [pscustomobject]@{ first = $first; last = $lines[$i] }
     } finally { $fs.Dispose() }
 }
@@ -1069,6 +1076,21 @@ function Start-LaneBoundedChildKill {
     return [pscustomobject]@{ Task = [System.Threading.Tasks.Task]::Run($action); Ps = $null; Async = $null }
 }
 
+# r2 (adversary pass on c998a5d6 A1, blocker): start the child off the caller's thread (Process.Start can block) as a
+# Task[Process] whose worker re-reads $Stopwatch when it BEGINS and launches nothing once $UntilMs has passed (Result
+# $null). A compiled delegate: it needs no runspace on the pool thread.
+function Start-LaneBoundedChildProcess {
+    param([Parameter(Mandatory)][System.Diagnostics.ProcessStartInfo]$StartInfo,
+        [Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Stopwatch, [Parameter(Mandatory)][double]$UntilMs)
+    $x = [System.Linq.Expressions.Expression]
+    $start = $x::Call([System.Diagnostics.Process].GetMethod('Start', [Type[]]@([System.Diagnostics.ProcessStartInfo])), $x::Constant($StartInfo))
+    $now = $x::Property($x::Property($x::Constant($Stopwatch), 'Elapsed'), 'TotalMilliseconds')
+    $gated = $x::Condition($x::LessThan($now, $x::Constant($UntilMs)), $start, $x::Constant($null, [System.Diagnostics.Process]))
+    $task = [System.Threading.Tasks.Task[System.Diagnostics.Process]]::new($x::Lambda([Func[System.Diagnostics.Process]], $gated).Compile())
+    $task.Start()
+    return $task
+}
+
 # Wait at most $WaitMs for a kill started above. Returns $null when the call returned cleanly (InvalidOperationException,
 # a child that already exited, is clean), otherwise the error text. A call still running is left to finish on its own
 # thread and reads as a failed kill.
@@ -1096,8 +1118,16 @@ function Stop-LaneBoundedChild {
         [Parameter(Mandatory)][string]$Context,
         # r2 adversary pass 1 A2: the caller passes what is left of ITS bound (TimeoutMs + grace), so a parent that
         # reaches cleanup late does not open a fresh full grace; never more than the grace
-        [double]$GraceMs = [double]::NaN
+        [double]$GraceMs = [double]::NaN,
+        # r2 (adversary pass on c998a5d6 A2): or the caller's CLOCK and bound, read here on entry, so a caller
+        # descheduled between computing a duration and this call cannot regrant time it already spent
+        [System.Diagnostics.Stopwatch]$Clock = $null,
+        [double]$BoundMs = [double]::NaN
     )
+    if ($null -ne $Clock -and -not [double]::IsNaN($BoundMs)) {
+        $fromClock = $BoundMs - $Clock.Elapsed.TotalMilliseconds
+        $GraceMs = if ([double]::IsNaN($GraceMs)) { $fromClock } else { [Math]::Min($GraceMs, $fromClock) }
+    }
     # r4 adversary A1: the two reaps SHARE one grace, so the caller's wall clock stays within TimeoutMs + one grace
     # however many kills fail (two full reaps doubled it).
     # NARROWED-1 r1 (adversary A2): the grace is ONE clock for the whole termination path, kill calls included: each reap
@@ -1172,26 +1202,35 @@ function Invoke-LaneBoundedChild {
         # r2 adversary pass 1 A2: Process.Start is itself a synchronous call that can block (3500 ms in the finding). It
         # runs off this thread and is waited for only for what is left of the deadline. A start that returns later is
         # killed by a continuation the moment it does, and that is recorded, so no caller waits on it.
-        $x = [System.Linq.Expressions.Expression]
-        $startCall = $x::Call([System.Diagnostics.Process].GetMethod('Start', [Type[]]@([System.Diagnostics.ProcessStartInfo])), $x::Constant($psi))
-        $startTask = [System.Threading.Tasks.Task[System.Diagnostics.Process]]::new($x::Lambda([Func[System.Diagnostics.Process]], $startCall).Compile())
-        $startTask.Start()
+        # r2 (adversary pass on c998a5d6 A1, blocker): the queued start re-reads the deadline when its worker BEGINS and
+        # launches nothing past it; a late start that did launch is recorded with its real pid and handle once it returns.
+        $startTask = Start-LaneBoundedChildProcess -StartInfo $psi -Stopwatch $sw -UntilMs $TimeoutMs
         if (-not $startTask.Wait((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'start-wait'))) {
+            $x = [System.Linq.Expressions.Expression]
             $t = $x::Parameter([System.Threading.Tasks.Task[System.Diagnostics.Process]], 't')
             $killLate = $x::TryCatch(
                 $x::Call($x::Property($t, 'Result'), [System.Diagnostics.Process].GetMethod('Kill', [Type[]]@([bool])), $x::Constant($true)),
                 $x::Catch([System.Exception], $x::Empty()))
             $null = $startTask.ContinueWith($x::Lambda([Action[System.Threading.Tasks.Task[System.Diagnostics.Process]]], $killLate, $t).Compile())
             Register-LaneUnconfirmedChild -ProcessId 0 -Process $null -Reason 'start-overran' `
-                -Detail ('Process.Start did not return within the {0} ms deadline; the child is killed when it does' -f $TimeoutMs)
+                -Detail ('Process.Start did not return within the {0} ms deadline; the child (if one launched) is killed when it does' -f $TimeoutMs)
+            # the entry names the late child once its start returns: Pid and Process read the start task's result
+            $entry = $script:LANE_BOUNDED_CHILD_UNCONFIRMED[$script:LANE_BOUNDED_CHILD_UNCONFIRMED.Count - 1]
+            $entry | Add-Member -NotePropertyName StartTask -NotePropertyValue $startTask -Force
+            $entry | Add-Member -MemberType ScriptProperty -Name Process -Force -Value {
+                if ($this.StartTask.IsCompletedSuccessfully) { $this.StartTask.Result } else { $null } }
+            $entry | Add-Member -MemberType ScriptProperty -Name Pid -Force -Value {
+                $r = if ($this.StartTask.IsCompletedSuccessfully) { $this.StartTask.Result } else { $null }
+                if ($null -ne $r) { try { [int]$r.Id } catch { 0 } } else { 0 } }
             return $null
         }
         $p = $startTask.Result
+        if ($null -eq $p) { return $null }
         # NARROWED-1 r2 (adversary pass 2 A2): the check above and the start are two steps; a parent descheduled between
         # them starts the child past the deadline. The deadline is read again once the child exists: past it, the child
         # goes straight to cleanup, and nothing is written to it.
         if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'started') -le 0) {
-            if (-not (Stop-LaneBoundedChild -Process $p -Context 'started-after-deadline' -GraceMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds))) { $keep = $true }
+            if (-not (Stop-LaneBoundedChild -Process $p -Context 'started-after-deadline' -Clock $sw -BoundMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS))) { $keep = $true }
             return $null
         }
         # stdout is read as RAW BYTES: a StreamReader would silently drop a leading byte-order mark, so a child printing
@@ -1220,7 +1259,7 @@ function Invoke-LaneBoundedChild {
         if (-not $wrote -or -not $p.WaitForExit($left) -or (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'exited') -gt $TimeoutMs) {
             # r2 adversary pass 1 A2: a stale exit grant spent late must not open a fresh full grace: cleanup gets only
             # what is left of TimeoutMs + grace on this call's clock
-            if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout' -GraceMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds))) { $keep = $true }
+            if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout' -Clock $sw -BoundMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS))) { $keep = $true }
             return $null
         }
         # WaitForExit() without a deadline would also wait for the redirected streams, which a grandchild can hold open.
@@ -1245,7 +1284,7 @@ function Invoke-LaneBoundedChild {
         if ($null -ne $p) {
             $live = $true
             try { $live = -not $p.HasExited } catch { $live = $true }
-            if ($live -and -not (Stop-LaneBoundedChild -Process $p -Context 'exception' -GraceMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds))) { $keep = $true }
+            if ($live -and -not (Stop-LaneBoundedChild -Process $p -Context 'exception' -Clock $sw -BoundMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS))) { $keep = $true }
         }
         return $null
     } finally {
@@ -1325,7 +1364,11 @@ function Find-CodexRolloutProviderEventKind {
         # r2 adversary pass 1 A3: the first folder is the local date of the EARLIEST eligible start (the UTC floor below,
         # NotBefore - 1 day), less one more day for a clock or zone step; across a DST change the local date of the floor
         # can be two days before NotBefore's, which the old "NotBefore's local date - 1" never read.
-        for ($d = $nb.AddDays(-1).ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
+        # r2 (adversary pass on c998a5d6 A3): the last folder is one day past the LATER of the live clock's date and
+        # NotBefore's own local date, so a clock stepped back during the run still reads the day the run started in
+        $lastDay = (Get-Date).Date
+        if ($nb.ToLocalTime().Date -gt $lastDay) { $lastDay = $nb.ToLocalTime().Date }
+        for ($d = $nb.AddDays(-1).ToLocalTime().Date.AddDays(-1); $d -le $lastDay.AddDays(1); $d = $d.AddDays(1)) {
             $dir = [System.IO.Path]::Combine($root, $d.ToString('yyyy', $inv), $d.ToString('MM', $inv), $d.ToString('dd', $inv))
             $state = Get-LaneLocalPathState -Path $dir
             if ($state -ceq 'missing') { continue }
@@ -1367,7 +1410,9 @@ function Find-CodexRolloutProviderEventKind {
         if ($last -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         if ($last.payload -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         if (-not (Test-LaneOrdinalEq $last.type 'event_msg') -or -not (Test-LaneOrdinalEq $last.payload.type 'task_complete')) { return $null }
-        if ($null -ne $last.payload.last_agent_message) { return $null }
+        # r2 (adversary pass on c998a5d6 A4): the key must be PRESENT and null; a missing member also reads as null
+        $lam = $last.payload.PSObject.Properties['last_agent_message']
+        if ($null -eq $lam -or $null -ne $lam.Value) { return $null }
         $err = $last.payload.PSObject.Properties['error']
         if ($null -eq $err -or $err.Value -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         $info = $err.Value.PSObject.Properties['codex_error_info']
