@@ -57,7 +57,7 @@ REQUIRED_RESULT_FIELDS = ("analysis", "scene", "final_temp", "final_tint")
 _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
-_FIELD_RX = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
+_FIELD_RX = re.compile(r"(?<!\S)(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
 
 
 DYNAMIC_INPUT_FIELDS = (
@@ -79,7 +79,8 @@ def parse_log(text, *, strict_inputs=False):
             if strict_inputs and key in fields:
                 if match.group("event") == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS:
                     value = None
-                elif match.group("event") in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete"):
+                elif match.group("event") in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
+                                               "frame_refresh.request", "play.toggled.begin"):
                     value = None
             fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
@@ -271,7 +272,7 @@ def dynamic_replay(rows, arm):
             if key in ("inputs_sha256", "curve_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
                     return events, f"{arm}: missing or invalid {event}.{key} at line {number}"
-            elif _int_or_none(fields.get(key)) is None:
+            elif not re.fullmatch(r"-?[0-9]+", fields.get(key) or "") or _int_or_none(fields[key]) is None:
                 return events, f"{arm}: invalid {event}.{key} at line {number}"
         events.append((event, {key: fields[key] for key in keys}))
     if state != "played":

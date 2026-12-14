@@ -348,6 +348,19 @@ class DynamicCompletionTests(unittest.TestCase):
                     bad = good.replace(field, replacement)
                     self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
 
+    def test_strict_replay_only_accepts_whole_field_names(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for key, value in (("dual_iso_mode", "1"), ("position", "0"), ("anchor", "30")):
+            for malformed in (value + "_0", "+" + value, value + " " + key + "=" + value):
+                with self.subTest(key=key, malformed=malformed):
+                    bad = good.replace(key + "=" + value, key + "=" + malformed)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        for prefix in ("x", "0", "other.", "-", "!"):
+            for key in ("dual_iso_mode", "inputs_sha256", "curve_sha256", "raw_fixes_enabled"):
+                with self.subTest(prefix=prefix, key=key):
+                    bad = good.replace(key + "=", prefix + key + "=")
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
     def test_strict_replay_requires_matching_raw_inputs(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)
         for field in ("dual_iso_mode=1", "dual_iso_interp=0", "dual_iso_alias_map=0",
