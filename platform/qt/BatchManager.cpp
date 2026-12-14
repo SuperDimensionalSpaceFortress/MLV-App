@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QCryptographicHash>
 #include <QHash>
 #include <QJsonDocument>
 #include <QSet>
@@ -19,6 +20,7 @@
 #include <QStorageInfo>
 #include <QThread>
 #include <QUuid>
+#include <QXmlStreamReader>
 
 #include <vector>
 
@@ -1817,7 +1819,8 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
             failSetup( unusable );
             return;
         }
-        res->inputFingerprint = exportInputsFingerprint( sourceJob );
+        res->inputFingerprint = exportInputsFingerprint( sourceJob, QFileInfo( probeCfg.programPath ).absolutePath(),
+                                                         cancelFlag.get() );
         if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
         {
             res->cancelled = true;
@@ -2215,7 +2218,14 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             /* Evaluate the completed hardware/binary identity probe BEFORE checking late cancel so a
              * detected GPU/driver/DLL swap always makes the compare inconclusive. */
             QString changed = describeIdentityChange( expectedId, res->nowIdentity );
-            if( changed.isEmpty() ) changed = describeExportInputChange( inputFingerprint, exportInputsFingerprint( sourceJob ) );
+            if( changed.isEmpty() )
+            {
+                /* A cancel cuts the hashing short; that incomplete fingerprint is never reported as a changed input. */
+                const QStringList nowInputs = exportInputsFingerprint( sourceJob, QFileInfo( probeCfg.programPath ).absolutePath(),
+                                                                       cancelFlag.get() );
+                if( !( cancelFlag && cancelFlag->load( std::memory_order_acquire ) ) )
+                    changed = describeExportInputChange( inputFingerprint, nowInputs );
+            }
             if( changed.isEmpty() && !gpu_export_proof::exportBackendSelectorUsable( &changed ) )
                 changed = QStringLiteral("the GPU backend became unusable (%1)").arg( changed );
             if( !changed.isEmpty() )
@@ -2404,7 +2414,10 @@ void BatchManager::compareProof()
                     state->nowIdentity = probeGpuIdentityOffThread( probeCfg, nullptr );
                     state->hasProbedIdentity = true;
                     QString changed = describeIdentityChange( state->work.identity, state->nowIdentity );
-                    if( changed.isEmpty() ) changed = describeExportInputChange( inputFingerprint, exportInputsFingerprint( sourceJob ) );
+                    /* No cancel flag: the result is decided, and a late cancel never cuts this re-check short. */
+                    if( changed.isEmpty() )
+                        changed = describeExportInputChange( inputFingerprint,
+                                                             exportInputsFingerprint( sourceJob, QFileInfo( probeCfg.programPath ).absolutePath() ) );
                     if( !changed.isEmpty() )
                         state->work.comparisonError = QStringLiteral("%1 during the compare").arg( changed );
                 }
@@ -2598,26 +2611,102 @@ QString BatchManager::compareDeltaStatus( const GpuExportProof &p, const QString
     return tr( "DELTA: %1 file(s) differ (%2); %3" ).arg( differ ).arg( where, saved );
 }
 
-QStringList BatchManager::exportInputsFingerprint( const BatchJob &job )
+namespace {
+
+/* SHA-256 of the whole file, read in 1 MiB blocks; empty when it cannot be read or cancelFlag is set. */
+QString contentSha256( const QString &path, const std::atomic<bool> *cancelFlag )
+{
+    QFile f( path );
+    if( !f.open( QIODevice::ReadOnly ) ) return QString();
+    QCryptographicHash h( QCryptographicHash::Sha256 );
+    while( !f.atEnd() )
+    {
+        if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) ) return QString();
+        const QByteArray block = f.read( 1 << 20 );
+        if( block.isEmpty() ) return f.error() == QFileDevice::NoError && f.atEnd() ? QString::fromLatin1( h.result().toHex() ) : QString();
+        h.addData( block );
+    }
+    return QString::fromLatin1( h.result().toHex() );
+}
+
+/* The external dark frame a receipt names (<darkFrameFileName>, ReceiptLoader.cpp), or empty. */
+QString receiptDarkFrame( const QString &receiptPath )
+{
+    QFile f( receiptPath );
+    if( !f.open( QIODevice::ReadOnly ) ) return QString();
+    QXmlStreamReader xml( &f );
+    while( !xml.atEnd() )
+    {
+        if( xml.readNext() == QXmlStreamReader::StartElement && xml.name() == QLatin1String("darkFrameFileName") )
+            return xml.readElementText().trimmed();
+    }
+    return QString();
+}
+
+} // namespace
+
+QStringList BatchManager::exportInputsFingerprint( const BatchJob &job, const QString &childWorkDir,
+                                                   const std::atomic<bool> *cancelFlag )
 {
     QStringList out;
-    auto digest = [&out]( const QString &label, const QString &path ) {
+    const QDir workDir( childWorkDir );
+    /* adversary 14b07074 A1: the child opens relative paths from its own working directory (BatchWorkerPool), so they
+     * resolve there, never against this process's CWD. */
+    auto resolve = [&workDir]( const QString &path ) {
+        return path.isEmpty() ? QString() : QDir::cleanPath( workDir.absoluteFilePath( path ) );
+    };
+    /* Size and the full content hash: an in-place edit with its length and time restored is still seen. */
+    auto digest = [&out, cancelFlag]( const QString &label, const QString &path ) {
         if( path.isEmpty() ) return;
         const QFileInfo fi( path );
         out << QStringLiteral("%1 %2|%3").arg( label, QDir::toNativeSeparators( path ),
-                                                fi.exists() ? gpu_export_proof::fileSha256( path ) : QStringLiteral("missing") );
+                                                fi.isFile() ? QStringLiteral("%1:%2").arg( fi.size() ).arg( contentSha256( path, cancelFlag ) )
+                                                            : QStringLiteral("missing") );
+    };
+    /* A clip and the chunks the MLV reader opens beside it (video_mlv.c load_all_chunks): for an .mlv, its name with the
+     * last two characters replaced by 00, 01, ... 98, up to the first one missing (recorded, so a new chunk counts). */
+    auto digestClip = [&]( const QString &label, const QString &path ) {
+        digest( label, path );
+        if( path.size() < 2 || QFileInfo( path ).suffix().compare( QLatin1String("mlv"), Qt::CaseInsensitive ) != 0 ) return;
+        for( int n = 0; n < 99; ++n )
+        {
+            const QString chunk = path.left( path.size() - 2 ) + QStringLiteral("%1").arg( n, 2, 10, QLatin1Char('0') );
+            if( !QFileInfo( chunk ).isFile() )
+            {
+                out << QStringLiteral("%1 chunk %2|missing").arg( label, QDir::toNativeSeparators( chunk ) );
+                break;
+            }
+            digest( label + QStringLiteral(" chunk"), chunk );
+        }
+    };
+    /* A receipt and the external dark frame it names (ReceiptApplier.cpp loads it from the child's working directory). */
+    auto digestReceipt = [&]( const QString &label, const QString &path ) {
+        if( path.isEmpty() ) return;
+        digest( label, path );
+        const QString dark = receiptDarkFrame( path );
+        if( !dark.isEmpty() ) digestClip( label + QStringLiteral(" dark frame"), resolve( dark ) );
     };
     digest( QStringLiteral("DNG properties"), QStandardPaths::writableLocation( QStandardPaths::DocumentsLocation )
                                                   + QStringLiteral("/mlv-dng-params.txt") );
-    digest( QStringLiteral("job receipt"), job.receiptPath );
+    digestReceipt( QStringLiteral("job receipt"), resolve( job.receiptPath ) );
+    /* With no job receipt, a clip with no receipt of its own uses the GUI default receipt when it is enabled
+     * (BatchRunner.cpp, receipt priorities 2 and 3). */
+    bool clipUsesRunReceipt = false;
+    for( const BatchJobClip &clip : job.clips )
+        if( clip.receiptPath.isEmpty() ) clipUsesRunReceipt = true;
+    if( job.receiptPath.isEmpty() && clipUsesRunReceipt )
+    {
+        std::unique_ptr<QSettings> set = automation_settings::openAppSettings();
+        if( set->value( QStringLiteral("defaultReceiptEnabled"), false ).toBool() )
+        {
+            const QString def = set->value( QStringLiteral("defaultReceiptFileName") ).toString();
+            if( !def.isEmpty() && def != QDir::homePath() ) digestReceipt( QStringLiteral("default receipt"), resolve( def ) );
+        }
+    }
     for( const BatchJobClip &clip : job.clips )
     {
-        digest( QStringLiteral("clip receipt"), clip.receiptPath );
-        const QFileInfo fi( clip.path );
-        out << QStringLiteral("clip %1|%2").arg( QDir::toNativeSeparators( clip.path ),
-                                                 fi.exists() ? QStringLiteral("%1@%2").arg( fi.size() )
-                                                                   .arg( fi.lastModified().toMSecsSinceEpoch() )
-                                                             : QStringLiteral("missing") );
+        digestReceipt( QStringLiteral("clip receipt"), resolve( clip.receiptPath ) );
+        digestClip( QStringLiteral("clip"), resolve( clip.path ) );
     }
     return out;
 }

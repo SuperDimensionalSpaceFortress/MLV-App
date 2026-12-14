@@ -255,9 +255,14 @@ private:
     void reportCompareInconclusive( const QString &reason );
     /* Emits a compare's final status and keeps it for lastGpuCompareStatus(). */
     void endCompareStatus( const QString &text );
-    /* adversary 6e788946 A2: what the export reads besides the app, DLL and GPU: <Documents>/mlv-dng-params.txt and the
-     * job and clip receipts by SHA-256, each clip by size and time. A change between the stages is inconclusive. */
-    static QStringList exportInputsFingerprint( const BatchJob &job );
+    /* adversary 6e788946 A2 + 14b07074 A1: what the export reads besides the app, DLL and GPU, each file by size and full
+     * SHA-256: <Documents>/mlv-dng-params.txt; each clip and the spanned chunks the MLV reader opens beside it (its name
+     * minus the last two characters + 00..98, up to the first missing one); the job and clip receipts, the GUI default
+     * receipt when a clip would use it, and the dark frame each receipt names. Relative paths resolve against
+     * childWorkDir, where the child export runs (BatchWorkerPool: the program's folder), never the parent's CWD. A change
+     * between the stages is inconclusive. cancelFlag stops the hashing early (the result is then incomplete). */
+    static QStringList exportInputsFingerprint( const BatchJob &job, const QString &childWorkDir,
+                                                const std::atomic<bool> *cancelFlag = nullptr );
     static QString describeExportInputChange( const QStringList &before, const QStringList &now );
     ProofProbeConfig currentProbeConfig() const;
     static GpuExportIdentity probeGpuIdentityOffThread( const ProofProbeConfig &cfg, QString *errorOut = nullptr );
