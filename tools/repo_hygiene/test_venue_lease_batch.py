@@ -10587,6 +10587,19 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 self.assertEqual(self.kinds(), [], "nothing is submitted")
                 self.assertFalse(self.claim_path.exists())
 
+    def test_committed_spec_r8_pass2_a1_the_script_path_check_reads_no_file(self) -> None:
+        # adversary-4acaa79e.json A1: the SCRIPT_PATH_NOT_NATIVE check added a second Test-Path and an [IO.File]::Exists per script, synchronous filesystem reads before -DeadlineUtc
+        # is in force, so a stalled share (\\review-fs\...) held the parent past the deadline. The check is now lexical (the path PowerShell resolved against the .NET path pwsh
+        # -File opens), so it adds no read: the startup Test-Path stays each script's one read, as before r8. Program-text pin over the check's own block, comment lines left out.
+        text = RUNNER.read_text(encoding="utf-8")
+        at = text.index("SCRIPT_PATH_NOT_NATIVE $(")
+        start = text.rindex("foreach ($named in", 0, at)
+        end = text.index("\n}\n", at)
+        code = "\n".join(ln for ln in text[start:end].splitlines() if not ln.strip().startswith("#"))
+        reads = re.findall(r"Test-Path\b|\[IO\.(?:File|Directory|FileInfo|DirectoryInfo|FileStream)\]|Get-Item\b|Resolve-Path\b|Get-ChildItem\b|Get-FileHash\b|Get-Content\b|Convert-Path\b", code)
+        self.assertEqual(reads, [], f"the script path check reads the filesystem: {code}")
+        self.assertIn("GetFullPath", code, "the premise: the block is the path check")
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
