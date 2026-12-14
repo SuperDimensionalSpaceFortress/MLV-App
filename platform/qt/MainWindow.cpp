@@ -26746,15 +26746,34 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.wbBounds = wbBounds;
     job.downscaleFactor = ds;
 
+    // Bind smoke comparisons to the private worker snapshot. Hash the receipt
+    // in memory so neither its contents nor external file paths enter the log.
+    QByteArray samplingInputs;
+    QXmlStreamWriter writer( &samplingInputs );
+    writer.writeStartElement( QStringLiteral("sampling") );
+    writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
+    writer.writeAttribute( QStringLiteral("frames"), QString::number( totalFrames ) );
+    writer.writeAttribute( QStringLiteral("downscale"), QString::number( job.downscaleFactor ) );
+    writer.writeAttribute( QStringLiteral("minTemp"), QString::number( job.wbBounds.minTemperature ) );
+    writer.writeAttribute( QStringLiteral("maxTemp"), QString::number( job.wbBounds.maxTemperature ) );
+    writer.writeAttribute( QStringLiteral("minTint"), QString::number( job.wbBounds.minTint ) );
+    writer.writeAttribute( QStringLiteral("maxTint"), QString::number( job.wbBounds.maxTint ) );
+    writeXmlElementsToFile( &writer, &job.receipt );
+    writer.writeEndElement();
+    const QString inputsDigest = writer.hasError() ? QStringLiteral("invalid")
+        : QString::fromLatin1( QCryptographicHash::hash( samplingInputs, QCryptographicHash::Sha256 ).toHex() );
+
     logInteractionEvent(
         QStringLiteral("look_assist.dynamic.sample_start"),
-        QStringLiteral("cut_in=%1 cut_out=%2 anchor=%3 exp=%4 temp=%5 tint=%6")
+        QStringLiteral("cut_in=%1 cut_out=%2 anchor=%3 exp=%4 temp=%5 tint=%6 raw_fixes_enabled=%7 inputs_sha256=%8")
             .arg( cutIn0 )
             .arg( cutOut0 )
             .arg( job.anchorKeyframe.frameIndex )
             .arg( job.anchorKeyframe.exposure )
             .arg( job.anchorKeyframe.temperature )
-            .arg( job.anchorKeyframe.tint ) );
+            .arg( job.anchorKeyframe.tint )
+            .arg( bool01( job.receipt.rawFixesEnabled() ) )
+            .arg( inputsDigest ) );
 
     const int launchExp = job.anchorKeyframe.exposure;
     const int launchTemp = job.anchorKeyframe.temperature;
@@ -26824,12 +26843,14 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
-                QStringLiteral("keyframes=%1 dynamic=%2 trim_exp=%3 trim_temp=%4 trim_tint=%5")
+                QStringLiteral("keyframes=%1 dynamic=%2 trim_exp=%3 trim_temp=%4 trim_tint=%5 curve_sha256=%6")
                     .arg( static_cast<int>( landedCurve.keyframes.size() ) )
                     .arg( bool01( landedCurve.isDynamic() ) )
                     .arg( dExp )
                     .arg( dTemp )
-                    .arg( dTint ) );
+                    .arg( dTint )
+                    .arg( QString::fromLatin1( QCryptographicHash::hash(
+                        ACTIVE_RECEIPT->lookAssistKeyframes().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) ) );
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );

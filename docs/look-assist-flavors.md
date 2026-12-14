@@ -37,8 +37,11 @@ threshold. If either frame lacks usable neutral samples, it keeps the anchor bal
 For regression checks, compare the same frame, clip, receipt, anchor, flavor and display
 scale before and after sampling. Strict log comparisons require matching RAW levels,
 chroma smoothing, Dual ISO mode, interpolation, alias map, full-resolution setting,
-requested scale, quality mode and receipt presence. Verify the actual clip and receipt
-separately since the logged settings do not identify the files. The first Play after
+requested scale, quality mode and receipt presence. The sampler logs RAW correction
+status and SHA-256 digests of the job inputs and the landed keyframes. The input
+digest includes the saved receipt fields, clip GUID, frame count, downscale and
+white-balance bounds. Verify source and external file contents separately. Strict
+comparison requires new logs containing both digests. The first Play after
 completion must start on the frame requested by the refresh. Record both luma and
 RGB on neutral surfaces. Include a
 lighting change as a control and compare complete curves across worker counts. Run

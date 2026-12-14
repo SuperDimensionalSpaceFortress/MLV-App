@@ -277,9 +277,9 @@ class CompareLookAssistApply(unittest.TestCase):
 
 class DynamicCompletionTests(unittest.TestCase):
     start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
-                 "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0")
+                 "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0 raw_fixes_enabled=1 inputs_sha256=" + "a" * 64)
     done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
-                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0")
+                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64)
     refresh = line("10.951", "0x1", "frame_refresh.request",
                    "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 position=0")
     play = line("11.000", "0x1", "play.toggled.begin", "checked=1 position=0")
@@ -334,6 +334,19 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
         trace = self.trace(self.start, self.done, self.refresh, self.play).replace("position=0", "position=45")
         self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+
+    def test_strict_replay_binds_private_job_receipt_and_landed_curve(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for key, before, after in (("raw_fixes_enabled", "1", "0"),
+                                   ("inputs_sha256", "a" * 64, "c" * 64),
+                                   ("curve_sha256", "b" * 64, "d" * 64)):
+            field = key + "=" + before
+            with self.subTest(key=key):
+                other = good.replace(field, key + "=" + after)
+                self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+                for replacement in ("", key + "=2", field + " " + field):
+                    bad = good.replace(field, replacement)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
 
     def test_strict_replay_requires_matching_raw_inputs(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)

@@ -76,8 +76,11 @@ def parse_log(text, *, strict_inputs=False):
         fields = {}
         for key, value in _FIELD_RX.findall(match.group("body")):
             # A duplicate cannot establish which RAW setting was applied.
-            if strict_inputs and match.group("event") == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS and key in fields:
-                value = None
+            if strict_inputs and key in fields:
+                if match.group("event") == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS:
+                    value = None
+                elif match.group("event") in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete"):
+                    value = None
             fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
     return rows
@@ -232,10 +235,12 @@ def dynamic_replay(rows, arm):
         if event == VISUAL_STATE_EVENT:
             keys = DYNAMIC_INPUT_FIELDS
         elif event == "look_assist.dynamic.sample_start":
-            keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint")
+            keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
+            if fields.get("raw_fixes_enabled") not in ("0", "1"):
+                return events, f"{arm}: missing or invalid RAW correction status at line {number}"
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
-            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint")
+            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256")
             count = _int_or_none(fields.get("keyframes"))
             if state != "sampling" or not count or count < 1 or fields.get("dynamic") != str(int(count > 1)):
                 return events, f"{arm}: invalid dynamic completion at line {number}"
@@ -263,7 +268,10 @@ def dynamic_replay(rows, arm):
         else:
             continue
         for key in keys:
-            if _int_or_none(fields.get(key)) is None:
+            if key in ("inputs_sha256", "curve_sha256"):
+                if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
+                    return events, f"{arm}: missing or invalid {event}.{key} at line {number}"
+            elif _int_or_none(fields.get(key)) is None:
                 return events, f"{arm}: invalid {event}.{key} at line {number}"
         events.append((event, {key: fields[key] for key in keys}))
     if state != "played":
