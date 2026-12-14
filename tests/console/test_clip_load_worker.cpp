@@ -2436,3 +2436,173 @@ TEST(ClipLoadWorker, R11_A4_AQuitAfterALatePublicationIsQuittingNotDeadline)
     ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
     ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
 }
+
+namespace
+{
+struct R12PostAfterDecision
+{
+    std::atomic<bool> ran{ false };
+    std::atomic<bool> posted{ false };
+    std::atomic<int> variant{ 0 };
+};
+R12PostAfterDecision &r12PostAfterDecision()
+{
+    static R12PostAfterDecision state;
+    return state;
+}
+}
+
+// r12 (adversary 351d96d2 A1 + A2): once the wait has decided, load() runs no event loop before it returns. An event posted
+// after the decision (here while the waiter polls for a missing stamp, a late publication: the worker's check reads 199 ms,
+// the exchange 205 ms, deadline 200 ms) is NOT dispatched inside load(): A2, a close request whose save prompt has no
+// deadline would hold load() for as long as the prompt stays open; A1, a QCoreApplication::exit(0) dispatched in such a
+// nested loop made it return 0 and read "not quitting". Variant 0 posts exit(0) (A1), variant 1 a plain marker (A2).
+// Oracle: nothing posted after the decision ran inside load(); and a quit that did run inside load() is reported Quitting.
+TEST(ClipLoadWorker, R12_A1_A2_NoEventRunsInsideLoadAfterTheWaitDecided)
+{
+    for( const int variant : { 0, 1 } )
+    {
+        auto clock = std::make_shared<StampClock>();
+        clock->blockStamp.store( true, std::memory_order_release );
+        FreeLog freed;
+        Clip clip( 2174, 16200 );
+        clipload::ClipLoader loader(
+            [clock, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+            {
+                clock->arm( 199, 205 );
+                return &clip.video;
+            },
+            [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
+        loader.setClock( stampClockFn( clock ) );
+        // the sleep seam is a plain function pointer: its state lives in r12PostAfterDecision (file scope)
+        std::atomic<bool> *const ran = &r12PostAfterDecision().ran;
+        std::atomic<bool> *const posted = &r12PostAfterDecision().posted;
+        ran->store( false );
+        posted->store( false );
+        r12PostAfterDecision().variant.store( variant );
+        loader.setStampWaitClock( steady_poll::steadyNow, []( steady_poll::Duration span )
+        {
+            if( !r12PostAfterDecision().posted.exchange( true ) )
+            {
+                QMetaObject::invokeMethod( QCoreApplication::instance(), []()
+                {
+                    r12PostAfterDecision().ran.store( true, std::memory_order_release );
+                    if( r12PostAfterDecision().variant.load() == 0 ) QCoreApplication::exit( 0 );
+                }, Qt::QueuedConnection );
+            }
+            steady_poll::relativeSleep( span );
+        } );
+        auto stop = std::make_shared<Latch>();
+        std::thread watchdog( [clock, stop]()
+        {
+            std::unique_lock<std::mutex> lock( stop->m );
+            stop->cv.wait_for( lock, std::chrono::milliseconds( 1500 ), [&stop]() { return stop->open; } );
+            lock.unlock();
+            clock->gate.release();
+        } );
+        const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A1A2-%1" ).arg( variant ) ), 200 );
+        const bool ranInside = ran->load( std::memory_order_acquire );
+        stop->release();
+        watchdog.join();
+        // let the posted event run now (variant 0: its exit(0) ends this exec; if it already ran, a fresh one does)
+        if( variant == 1 || ranInside ) QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );
+        QCoreApplication::exec();
+        ASSERT_TRUE( pumpUntil( [&]() { return clock->stampTaken.load() && loader.abandonedRunning() == 0; }, 5000 ) );
+        std::printf( "    variant=%d posted=%d ranInsideLoad=%d outcome=%s stall=%s\n", variant, posted->load() ? 1 : 0,
+                     ranInside ? 1 : 0, clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ) );
+        ASSERT_TRUE( posted->load() );   // control: the event really was posted after the decision, during load()
+        ASSERT_TRUE( ran->load() );      // control: and it ran once load() had returned
+        ASSERT_FALSE( ranInside );
+        ASSERT_TRUE( !ranInside || res.stallReason == clipload::StallReason::Quitting );
+        ASSERT_TRUE( res.object == nullptr );
+        ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+        ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
+    }
+}
+
+// r12 (adversary 351d96d2 A1, the adoption route): the worker publishes in time (its check reads 10 ms, deadline 200 ms)
+// and the application quits, with a non-zero code, while the wait is in exec. The wait's exec then returns the
+// application's code, which is not the wait's own wake code: the publication is not adopted (nothing is handed to a window
+// that is shutting down), its object is freed exactly once off the waiter, and the wait reports Quitting.
+TEST(ClipLoadWorker, R12_A1_ATimelyPublicationIsNotAdoptedUnderAQuit)
+{
+    auto clock = std::make_shared<StampClock>();
+    auto opened = std::make_shared<Latch>();
+    Clip clip( 2048, 16200 );
+    FreeLog freed;
+    clipload::ClipLoader loader(
+        [clock, opened, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            opened->wait();
+            clock->arm( 10, 11 );
+            return &clip.video;
+        },
+        [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
+    loader.setClock( stampClockFn( clock ) );
+    QTimer::singleShot( 20, [clock, opened]()
+    {
+        opened->release();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+        while( !clock->stampTaken.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until )
+            std::this_thread::yield();
+        QCoreApplication::exit( 3 );
+    } );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A1-quit-timely" ) ), 200 );
+    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
+    QCoreApplication::exec();
+    std::printf( "    quit after timely publish: outcome=%s stall=%s stamped=%d\n", clipload::outcomeName( res.outcome ),
+                 clipload::stallReasonName( res.stallReason ), clock->stampTaken.load() ? 1 : 0 );
+    ASSERT_TRUE( clock->stampTaken.load() );   // control: the publication was timely and complete before the quit
+    ASSERT_TRUE( res.object == nullptr );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1 && loader.abandonedRunning() == 0; }, 5000 ) );
+}
+
+// r12 (adversary 351d96d2 A3): the worker's canonical lookups are two filesystem queries (the file's sidecar key, then the
+// index it writes). A first query that returns after the deadline, or after the waiter abandoned the job, starts NO second
+// query and never the loader. Variant 0: the first query moves the (fake) clock to the deadline before it returns.
+// Variant 1: the first query returns only once the waiter has abandoned the job (its real 100 ms deadline fired).
+// Oracle: the index query and the opener are never called; the load is Stalled (deadline); nothing stays registered.
+TEST(ClipLoadWorker, R12_A3_NoCanonicalQueryStartsAfterTheFirstReturnedLate)
+{
+    for( const int variant : { 0, 1 } )
+    {
+        FakeClock clock;
+        std::atomic<int> opens{ 0 };
+        std::atomic<int> indexQueries{ 0 };
+        Clip clip( 2048, 16200 );
+        clipload::ClipLoader loader(
+            [&opens, &clip]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; return &clip.video; },
+            []( mlvObject_t * ) {} );
+        clipload::ClipLoader *self = &loader;
+        if( variant == 0 ) loader.setClock( clock.fn() );
+        loader.setSidecarKey( [&clock, self, variant]( const QString &path ) -> QString
+        {
+            if( variant == 0 ) clock.now.store( 60000, std::memory_order_release );   // returned at the deadline
+            else
+            {
+                // returned after the waiter's abandon (it registers the job's path before its exchange)
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+                while( self->abandonedRunning() == 0 && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
+                std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+            }
+            return clipload::sidecarStemKey( path );
+        } );
+        loader.setIndexKey( [&indexQueries]( const QString &path ) -> QString
+        {
+            ++indexQueries;
+            return clipload::fileSpellingKey( path );
+        } );
+        const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A3-%1" ).arg( variant ) ),
+                                                  variant == 0 ? 60000 : 100 );
+        ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+        pumpUntil( []() { return false; }, 20 );
+        std::printf( "    variant=%d outcome=%s stall=%s indexQueries=%d opens=%d\n", variant, clipload::outcomeName( res.outcome ),
+                     clipload::stallReasonName( res.stallReason ), indexQueries.load(), opens.load() );
+        ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+        ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
+        ASSERT_EQ( 0, opens.load() );
+        ASSERT_EQ( 0, indexQueries.load() );
+    }
+}

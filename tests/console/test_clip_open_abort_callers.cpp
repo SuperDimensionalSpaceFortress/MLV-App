@@ -1565,3 +1565,41 @@ TEST(ClipOpenAbortR8Wiring, A9_ARefusedAdoptedObjectIsRetiredOffTheGuiThread)
         ASSERT_FALSE(body.mid(after, empty - after).contains(QStringLiteral("freeMlvObject( new_MlvObject );")));
     }
 }
+
+// r12 (adversary 351d96d2 A7): a session is an automatic open of each row. A row whose file stalled since the last
+// successful open (an earlier row of the same session naming that file, or a file sharing its sidecar) is not opened again:
+// the stall was reported, and a retry would only stall again. The check comes before both open calls of the row.
+TEST(ClipOpenAbortR12Wiring, A7_ASessionRowNeverReopensAFileThatStalled)
+{
+    const QString source = mainWindowSource();
+    const QString body = bodyBetween(source, QStringLiteral("void MainWindow::openSession(QString fileNameSession)"),
+                                     QStringLiteral("void MainWindow::saveSession(QString fileName)"));
+    ASSERT_FALSE(body.isEmpty());
+    const int check = body.indexOf(QStringLiteral("if( clipLoadStalledSinceLastOpen( fileName ) ) openResult = kClipOpenAbortedStalled;"));
+    const int preview = body.indexOf(QStringLiteral("else if( ui->actionFastOpen->isChecked() ) openResult = openMlvForPreview( fileName );"));
+    const int full = body.indexOf(QStringLiteral("else openResult = openMlv( fileName );"));
+    std::printf("    check=%d preview=%d full=%d\n", check, preview, full);
+    ASSERT_TRUE(check >= 0);
+    ASSERT_TRUE(preview > check);
+    ASSERT_TRUE(full > preview);
+    ASSERT_EQ(body.count(QStringLiteral("openResult = openMlvForPreview( fileName );")), 1);
+    ASSERT_EQ(body.count(QStringLiteral("openResult = openMlv( fileName );")), 1);
+}
+
+// r12 (adversary 351d96d2 A3): the dispatch's own filesystem query (is the path a CinemaDNG folder?) can return after the
+// waiter abandoned the open; the native loader is entered only when the worker's start gate still allows it, asked AFTER
+// that query, and no loader call precedes the gate.
+TEST(ClipOpenAbortR12Wiring, A3_TheDispatchAsksTheStartGateAfterItsFolderQuery)
+{
+    const QString path = repo_file_path(QStringLiteral("platform/qt/ClipLoadOpen.h"));
+    QFile file(path);
+    ASSERT_TRUE(!path.isEmpty() && file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QTextStream(&file).readAll();
+    const int query = source.indexOf(QStringLiteral("const bool isDngFolder = QFileInfo( fileName ).isDir();"));
+    const int gate = source.indexOf(QStringLiteral("if( !clipload::clipOpenMayStart() )"));
+    const int firstLoader = source.indexOf(QStringLiteral("return initMlvObjectWith"));
+    std::printf("    query=%d gate=%d firstLoader=%d\n", query, gate, firstLoader);
+    ASSERT_TRUE(query >= 0);
+    ASSERT_TRUE(gate > query);
+    ASSERT_TRUE(firstLoader > gate);
+}
