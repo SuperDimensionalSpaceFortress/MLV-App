@@ -10449,6 +10449,110 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                     self.assertEqual(len(lines), 1, lines)
                     self.assertTrue(lines[0].startswith("LEG_GONE the leg script ") and "#requires" in lines[0], f"{name}: a leg pwsh refuses passed: {lines}")
 
+    def test_committed_spec_r8_a1_the_version_rule_is_pwshs_own_over_a_generated_grid(self) -> None:
+        # adversary-c5f7f0c8.json A1: the -Version rule was a re-implementation over $PSVersionTable.PSCompatibleVersions plus this pwsh's major.minor, and pwsh 7.6 runs
+        # #requires -Version 6.1 and 6.2 (its 6.x reaches 6.2, its table lists 6.0), so a valid leg was refused before the claim. Differential over a GENERATED grid (every major.minor
+        # from 0.0 to 9.9, a .999 build of each x.0..x.3, and this pwsh's own <major>.<minor>.999 and <major>.<minor+1>): the child's own Test-LegRequirements (its program text, run
+        # in a nested runspace so its exit ends only that row) must agree with the exact oracle, pwsh invoking a stub that carries the same #requires line. The oracle itself is
+        # first pinned to a real pwsh -File launch on the rows the finding names (5.2, 6.1, 6.2, 6.3, <major>.<minor>.999, <major>.<minor+1>).
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r8-a1-", dir=self.case))
+        ver = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", "$v = $PSVersionTable.PSVersion; '{0}.{1}' -f $v.Major, $v.Minor"], capture_output=True, text=True, timeout=60).stdout.strip()
+        self.assertRegex(ver, r"^\d+\.\d+$")
+        major, minor = (int(x) for x in ver.split("."))
+        named = ["5.2", "6.1", "6.2", "6.3", f"{ver}.999", f"{major}.{minor + 1}"]
+        grid = [f"{a}.{b}" for a in range(10) for b in range(10)] + [f"{a}.{b}.999" for a in range(10) for b in range(4)] + named
+        stubs = base / "stubs"; stubs.mkdir()
+        oracle_file = {}
+        for v in named:
+            stub = stubs / f"file-{v.replace('.', '_')}.ps1"
+            stub.write_text(f"#requires -Version {v}\n'RAN'\n", encoding="utf-8")
+            launch = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(stub)], capture_output=True, text=True, timeout=60)
+            oracle_file[v] = "run" if launch.returncode == 0 and "RAN" in launch.stdout else "refuse"
+        self.assertEqual((oracle_file["6.1"], oracle_file["6.2"], oracle_file["5.2"], oracle_file["6.3"]), ("run", "run", "refuse", "refuse"), f"the premise: pwsh -File's own answers {oracle_file}")
+        (base / "program.txt").write_text(program, encoding="utf-8")
+        (base / "versions.txt").write_text("\n".join(grid) + "\n", encoding="utf-8")
+        driver = base / "driver.ps1"
+        driver.write_text(
+            "param([string]$ProgramFile, [string]$StubDir, [string]$VersionsFile)\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "$past = [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($ProgramFile), [ref]$null, [ref]$null)\n"
+            "$fn = $past.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Test-LegRequirements' }, $true).Extent.Text\n"
+            "$i = 0\n"
+            "foreach ($v in [IO.File]::ReadAllLines($VersionsFile)) {\n"
+            "    if (-not $v) { continue }; $i++\n"
+            "    $stub = Join-Path $StubDir \"g$i.ps1\"; [IO.File]::WriteAllText($stub, \"#requires -Version $v`n'RAN'`n\")\n"
+            "    $errs = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile($stub, [ref]$null, [ref]$errs)\n"
+            "    if (@($errs).Count) { \"$v`tPARSE`tPARSE`t\"; continue }\n"
+            "    $oracle = try { if ((& $stub) -ceq 'RAN') { 'run' } else { 'refuse' } } catch { 'refuse' }\n"
+            "    $ps = [powershell]::Create()\n"
+            "    [void]$ps.AddScript(\"param(`$Ast)`nfunction Assert-Room { }`n$fn`nTest-LegRequirements `$Ast 'the leg script'`n'MET'\").AddArgument($ast)\n"
+            "    $o = @($ps.Invoke() | ForEach-Object { [string]$_ }); $ps.Dispose()\n"
+            "    $check = if ($o -contains 'MET') { 'run' } else { 'refuse' }\n"
+            "    \"$v`t$oracle`t$check`t$($o -join ' | ')\"\n"
+            "}\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), "-ProgramFile", str(base / "program.txt"), "-StubDir", str(stubs), "-VersionsFile", str(base / "versions.txt")],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = [ln.split("\t") for ln in r.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(rows), len(grid), r.stdout + r.stderr)
+        judged = {row[0]: row for row in rows if row[1] != "PARSE"}
+        self.assertGreaterEqual(len(judged), 130, "the premise: the grid is judged, not skipped as unparsable")
+        for v in named:
+            self.assertEqual(judged[v][1], oracle_file[v], f"the premise: the in-process oracle is pwsh -File's own answer for {v}: {judged[v]}")
+        diff = [f"{row[0]}: pwsh={row[1]} check={row[2]} ({row[3]})" for row in judged.values() if row[1] != row[2]]
+        self.assertEqual(diff, [], "the check's -Version rule differs from pwsh's own")
+
+    def test_committed_spec_r8_a1_the_whole_runner_admits_a_leg_requiring_version_6_2(self) -> None:
+        # adversary-c5f7f0c8.json A1, its own input: '#requires -Version 6.2' prepended to an otherwise unchanged leg script in the admitted checkout, the committed cs-a spec planned.
+        # pwsh 7.6 runs it, so it is not refused LEG_SPEC_COMMIT_UNKNOWN (it was: LEG_GONE, exit 2 before the claim).
+        repo, specs, leg = self.committed_spec_leg_checkout("r8-a1-v62")
+        leg.write_text("#requires -Version 6.2\n" + leg.read_text(encoding="utf-8"), encoding="utf-8")
+        r =self.run_plan_with_leg(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), leg)
+        self.assertNotIn("LEG_SPEC_COMMIT_UNKNOWN", r.stdout + r.stderr)
+        self.assertNotIn("#requires -Version", r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr)
+
+    def test_committed_spec_r8_a3_a_script_pwsh_will_not_run_as_a_script_is_refused_at_startup(self) -> None:
+        # adversary-c5f7f0c8.json A3: -LegScript Invoke-VenueLeg.txt (the leg's unchanged text) passed line 316 and every probe (ParseFile reads any name), and pwsh -File refuses a
+        # file whose extension is not .ps1 only at the leg's launch, inside the open lease. Siblings: -QuietScript and -ExportBudgetScript (launched with pwsh -File) and -UmRunScript
+        # (invoked with &, which hands any other file to its file association). pwsh's own rule, probed per row: the extension is .ps1 in any case. Each is now a BATCH_USAGE
+        # SCRIPT_NOT_PS1 before anything is read or claimed. The sibling rows and the control add -ClaimRenewSec over half of -ClaimTtlSec, a usage refusal AFTER line 316, so code
+        # that admits the name stops there (no & of a .txt ever runs on this host); the control (.PS1) must reach that later refusal.
+        repo, specs, leg = self.committed_spec_leg_checkout("r8-a3")
+        txt_leg = leg.with_name("Invoke-VenueLeg.txt"); txt_leg.write_bytes(leg.read_bytes())
+        upper_leg = leg.with_name("Invoke-VenueLeg-upper.PS1"); upper_leg.write_bytes(leg.read_bytes())
+        for src, dst in (("fake-quiet.ps1", "fake-quiet.txt"), ("fake-umrun.ps1", "fake-umrun.txt")):
+            (self.tmp / dst).write_bytes((self.tmp / src).read_bytes())
+        (self.tmp / "fake-budget.txt").write_text("'DUAL_VENUE_EXPORT_TIME_BUDGET_OK'\n", encoding="utf-8")
+        for p in (txt_leg, self.tmp / "fake-quiet.txt"):
+            launch = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(p)], capture_output=True, text=True, timeout=60)
+            self.assertIn(".ps1", launch.stdout + launch.stderr, f"the premise: pwsh -File refuses '{p.name}': {launch.stdout} {launch.stderr}")
+            self.assertNotEqual(launch.returncode, 0, f"the premise: pwsh -File refuses '{p.name}'")
+        stop_later = ("-ClaimTtlSec", "100", "-ClaimRenewSec", "99")
+        rows = [("leg-txt", "-LegScript", str(txt_leg), (), "-LegScript"),
+                ("quiet-txt", "-QuietScript", str(self.tmp / "fake-quiet.txt"), stop_later, "-QuietScript"),
+                ("umrun-txt", "-UmRunScript", str(self.tmp / "fake-umrun.txt"), stop_later, "-UmRunScript"),
+                ("budget-txt", None, str(self.tmp / "fake-budget.txt"), ("-ExportBudgetScript", str(self.tmp / "fake-budget.txt"), *stop_later), "-ExportBudgetScript"),
+                ("control-upper-PS1", "-LegScript", str(upper_leg), stop_later, None)]
+        plan = self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)])
+        for name, param, value, extra, want in rows:
+            with self.subTest(row=name):
+                self._fresh_run_dir()
+                args, e = self.plan_cmd(plan, *extra)
+                args[args.index("-LegScript") + 1] = str(leg)
+                if param:
+                    args[args.index(param) + 1] = value
+                r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+                if want is None:
+                    self.assertNotIn("SCRIPT_NOT_PS1", r.stderr, f"{name}: {r.stderr}")
+                    self.assertIn("BATCH_USAGE -ClaimRenewSec 99 is over half", r.stderr, f"{name}: the control must get past the extension check: {r.stdout} {r.stderr}")
+                    continue
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"BATCH_USAGE SCRIPT_NOT_PS1 {want} '", r.stderr, f"{name}: {r.stdout} {r.stderr}")
+                self.assertEqual(self.kinds(), [], "nothing is submitted")
+                self.assertFalse(self.claim_path.exists())
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
