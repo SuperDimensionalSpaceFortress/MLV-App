@@ -365,10 +365,14 @@ foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -Li
 # r9 pass 1 (adversary-b0cb1327.json A2): a drive-absolute (X:\, X:/) or UNC (\\, //) spelling is a native path as written, so it is not handed to the session resolver, which
 # looks a drive letter up (and auto-mounts a mapped letter that is no PSDrive yet: a volume request a stalled share holds) before any bound; -ExportBudgetScript has no startup
 # Test-Path to have done that already. Only another spelling (relative, provider-qualified, a PSDrive name) is resolved by the session, the one place it can differ.
+# r9 pass 2 (adversary-c40121f3.json A3): that shortcut is for -ExportBudgetScript ALONE. A drive letter can be a session-only PSDrive (New-PSDrive Q -Root C:\x in a session
+# that runs this script with &): Test-Path finds the file through the provider and pwsh -File cannot open Q:\... -QuietScript and -LegScript had their startup Test-Path, which
+# looked the drive up already, so the session resolver answers them with no new lookup and refuses that spelling. (-ExportBudgetScript is an offline test seam, refused with
+# the real um-run.ps1; a session PSDrive spelling of it stays OPEN, card=owed.)
 foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
     if (-not $named[1]) { continue }
     $netSide = try { [IO.Path]::TrimEndingDirectorySeparator((Get-LexicalFullPath ([string]$named[1]))) } catch { '' }
-    $psSide = $(if ([string]$named[1] -match '^([A-Za-z]:[\\/]|[\\/]{2})') { $netSide } else { try { [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])) } catch { '' } })
+    $psSide = $(if ($named[0] -ceq '-ExportBudgetScript' -and [string]$named[1] -match '^([A-Za-z]:[\\/]|[\\/]{2})') { $netSide } else { try { [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])) } catch { '' } })
     if (-not $psSide -or -not [string]::Equals($psSide, $netSide, [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' resolves to '$psSide' here, but pwsh -File opens '$netSide' (GetFullPathNameW); a PowerShell provider path such as FileSystem::C:\... is not a path pwsh -File opens" }
 }
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
