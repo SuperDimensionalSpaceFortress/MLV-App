@@ -18,9 +18,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -278,11 +280,11 @@ TEST(CorruptFramePlayback, R4_DebayeredEntryDoesNotStallOnABadFrame)
     const std::string path = ws.build( Damage::C1_SoiOverwritten, k );
     ASSERT_TRUE( !path.empty() );
     r4policy::Reference reference;
-    const int passingTrial = firstTrialWithinBounds( kR4Trials, [&]( int trial ) -> bool
+    // r4policy::runRow: the first Held trial passes the row; a refusal fails it at once (-2); a verdict that is not counted
+    // runs the next trial (adversary A1 on 93fb8829: the old in-lambda assert failed the row on one).
+    const int passingTrial = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
     {
-        const r4policy::Outcome outcome = runLiveEntryTrial( path, k, &reference, trial );
-        ASSERT_TRUE( outcome == r4policy::Outcome::Held || outcome == r4policy::Outcome::OutOfBounds );
-        return outcome == r4policy::Outcome::Held;
+        return runLiveEntryTrial( path, k, &reference, trial );
     } );
     ASSERT_TRUE( passingTrial >= 0 );
 }
@@ -522,6 +524,360 @@ TEST(CorruptFramePlayback, R4_A3_TheBadFrameMustBeKnownBadBeforeTheSecondVisit)
     ASSERT_TRUE( r4policy::runEntryTrial( prompt, 4, &reference, &s ) == r4policy::Outcome::Held );
 }
 
+// Adversary A1 on 93fb8829 (pure, the row level): a trial that is NOT COUNTED (its bad frame was in another state before
+// the timed first visit than trial 1's) must not fail the row; the next comparable trial still counts. Trial 1 is
+// contended on a good frame (800 ms worst good: out of bounds), trial 2 is not comparable, trial 3 holds.
+TEST(CorruptFramePlayback, R4_A1r2_ANotCountedTrialDoesNotFailTheRow)
+{
+    FakeR4Ops trials[3];
+    trials[0].visits = { 3.0, 3.2, 800.0 };
+    trials[1].visits = { 3.0, 3.2, 400.0 };
+    trials[1].badBeforeVisits = true;
+    trials[2].visits = { 3.0, 3.2, 400.0 };
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4 };
+    }
+    r4policy::Reference reference;
+    std::vector<r4policy::Outcome> outcomes;
+    const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
+    {
+        r4policy::EntrySample s;
+        outcomes.push_back( r4policy::runEntryTrial( trials[trial], 4, &reference, &s ) );
+        return outcomes.back();
+    } );
+    std::fprintf( stderr, "R4 A1r2: passing trial %d after %zu trial(s)\n", passing, outcomes.size() );
+    ASSERT_EQ( 2, passing );
+    ASSERT_TRUE( outcomes[1] == r4policy::Outcome::NotComparable );
+}
+
+// Adversary A2 on 93fb8829 (pure, its input): an 800 ms delayed BAD mark timed in trial 1's first visit (803 ms); in
+// the retry the probe read UNKNOWN but BAD was published before the timer started, so its first visit took the
+// known-bad shortcut (3 ms) and it looked comparable. A bad-frame visit past its bound is a stall, refused at once,
+// whatever a later trial or a racy probe reads: the row fails after trial 1.
+TEST(CorruptFramePlayback, R4_A2r2_ASlowBadFrameVisitFailsTheRowAtOnce)
+{
+    FakeR4Ops trials[2];
+    trials[0].visits = { 803.0, 3.2, 400.0 };
+    trials[1].visits = { 3.0, 3.2, 400.0 };
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4 };
+    }
+    r4policy::Reference reference;
+    std::vector<r4policy::Outcome> outcomes;
+    const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
+    {
+        r4policy::EntrySample s;
+        outcomes.push_back( r4policy::runEntryTrial( trials[trial < 2 ? trial : 1], 4, &reference, &s ) );
+        return outcomes.back();
+    } );
+    std::fprintf( stderr, "R4 A2r2: row verdict %d after %zu trial(s)\n", passing, outcomes.size() );
+    ASSERT_EQ( -2, passing );
+    ASSERT_EQ( (size_t)1, outcomes.size() );
+    ASSERT_TRUE( outcomes[0] == r4policy::Outcome::BadFrameStalled );
+    // The second visit (known bad: no decode, no wait) past 41.7 ms is the same stall.
+    FakeR4Ops second;
+    second.clean = 356.6;
+    second.damaged = { 4 };
+    second.visits = { 3.0, 41.8, 400.0 };
+    r4policy::Reference secondReference;
+    r4policy::EntrySample s;
+    ASSERT_TRUE( r4policy::runEntryTrial( second, 4, &secondReference, &s ) == r4policy::Outcome::BadFrameStalled );
+}
+
+// Adversary A3 on 93fb8829 (pure, its input): span 4..7, seek 12. Trial 1 times a 900 ms stall in damaged frame 4;
+// the retry found every span frame premarked and took the shortcut everywhere. A damaged-span visit past two renders is
+// a stall, refused at once. And the span row now has the entry row's comparability rule: trial 1 contended on the seek
+// (a good frame) with no span frame known bad before the visits, a retry with the span premarked is not counted.
+TEST(CorruptFramePlayback, R4_A3r2_ASlowDamagedSpanVisitFailsTheRowAtOnce)
+{
+    FakeR4Ops trials[2];
+    trials[0].visits = { 100.0, 900.0, 3.0, 3.0, 3.0, 400.0 };
+    trials[1].visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    trials[1].badBeforeVisits = true;
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4, 5, 6, 7 };
+    }
+    r4policy::Reference reference;
+    std::vector<r4policy::Outcome> outcomes;
+    const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
+    {
+        r4policy::SpanSample s;
+        outcomes.push_back( r4policy::runSpanTrial( trials[trial < 2 ? trial : 1], 4, 7, 12, &reference, &s ) );
+        return outcomes.back();
+    } );
+    std::fprintf( stderr, "R4 A3r2: row verdict %d after %zu trial(s)\n", passing, outcomes.size() );
+    ASSERT_EQ( -2, passing );
+    ASSERT_TRUE( outcomes[0] == r4policy::Outcome::BadFrameStalled );
+
+    FakeR4Ops seek[2];
+    seek[0].visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 900.0 };   // the seek (good frame 12) contended
+    seek[1].visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    seek[1].badBeforeVisits = true;
+    for( FakeR4Ops &t : seek )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4, 5, 6, 7 };
+    }
+    r4policy::Reference seekReference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( r4policy::runSpanTrial( seek[0], 4, 7, 12, &seekReference, &s ) == r4policy::Outcome::OutOfBounds );
+    ASSERT_TRUE( r4policy::runSpanTrial( seek[1], 4, 7, 12, &seekReference, &s ) == r4policy::Outcome::NotComparable );
+}
+
+// Adversary A4 on 93fb8829 (pure, its input): a worker published eligible frame 5 (entry) or 3 (span) only AFTER the
+// foreground had rendered it itself, so a residency read after the visits counted a visit no worker served. What
+// counts is whether the visit itself was served by a cache worker (LiveR4Ops reads it from the visit: no foreground
+// debayer, a picture, not the foreground's own last frame).
+TEST(CorruptFramePlayback, R4_A4r2_AFramePublishedAfterAForegroundRenderIsNotCounted)
+{
+    FakeR4Ops entry;
+    entry.clean = 356.6;
+    entry.visits = { 3.0, 3.2, 650.0 };
+    entry.damaged = { 4 };
+    entry.cacheEverything = false;
+    entry.cachedOnly = { 5 };
+    entry.servedFollowsCache = false;
+    r4policy::Reference reference;
+    r4policy::EntrySample s;
+    ASSERT_TRUE( r4policy::runEntryTrial( entry, 4, &reference, &s ) == r4policy::Outcome::NoCache );
+    FakeR4Ops served = entry;   // the same trial with frame 5 served by a worker: counted
+    served.next = 0;
+    served.visitsToBad.clear();
+    served.servedOnly = { 5 };
+    ASSERT_TRUE( r4policy::runEntryTrial( served, 4, &reference, &s ) == r4policy::Outcome::Held );
+
+    FakeR4Ops span;
+    span.clean = 356.6;
+    span.visits = { 650.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    span.damaged = { 4, 5, 6, 7 };
+    span.cacheEverything = false;
+    span.cachedOnly = { 3, 12 };
+    span.servedFollowsCache = false;
+    r4policy::Reference spanReference;
+    r4policy::SpanSample spanSample;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &spanSample ) == r4policy::Outcome::NoCache );
+}
+
+// Adversary A5 on 93fb8829 (pure, its input): trial 1 valid (356.6 ms clean, 774.9 ms worst good: out of bounds), trial
+// 2's clean render fails in 1 ms (a one-shot float-scratch allocation failure), trial 3 valid (356.6 ms, 400 ms). A
+// failed clean render is not counted and never enters the reference, so trial 3 is held to 356.6 ms and passes.
+TEST(CorruptFramePlayback, R4_A5r2_AFailedCleanRenderNeverEntersTheReference)
+{
+    FakeR4Ops trials[3];
+    trials[0].clean = 356.6;
+    trials[0].visits = { 3.0, 3.2, 774.9 };
+    trials[1].clean = 1.0;
+    trials[1].cleanOk = false;
+    trials[1].visits = { 3.0, 3.2, 400.0 };
+    trials[2].clean = 356.6;
+    trials[2].visits = { 3.0, 3.2, 400.0 };
+    for( FakeR4Ops &t : trials ) t.damaged = { 4 };
+    r4policy::Reference reference;
+    std::vector<r4policy::Outcome> outcomes;
+    const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
+    {
+        r4policy::EntrySample s;
+        outcomes.push_back( r4policy::runEntryTrial( trials[trial], 4, &reference, &s ) );
+        return outcomes.back();
+    } );
+    std::fprintf( stderr, "R4 A5r2: passing trial %d, reference %.1f ms\n", passing, reference.ms );
+    ASSERT_EQ( 2, passing );
+    ASSERT_TRUE( outcomes[1] == r4policy::Outcome::CleanRenderFailed );
+    ASSERT_TRUE( reference.ms == 356.6 );
+    // The span sibling: a failed clean render is not admitted either.
+    FakeR4Ops span;
+    span.clean = 1.0;
+    span.cleanOk = false;
+    span.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    span.damaged = { 4, 5, 6, 7 };
+    r4policy::Reference spanReference;
+    r4policy::SpanSample spanSample;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &spanSample ) ==
+                 r4policy::Outcome::CleanRenderFailed );
+    ASSERT_TRUE( !spanReference.seen );
+}
+
+// Advisory A7 on 93fb8829 (pure, its input): a NaN visit time was dropped by the maximum and the trial held. Any
+// non-finite time refuses the trial; a non-finite clean render is a failed one.
+TEST(CorruptFramePlayback, R4_A7r2_ANonFiniteTimingIsRefused)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    FakeR4Ops entry;
+    entry.clean = 356.6;
+    entry.visits = { 3.0, 3.2, nan };
+    entry.damaged = { 4 };
+    r4policy::Reference reference;
+    r4policy::EntrySample s;
+    ASSERT_TRUE( r4policy::runEntryTrial( entry, 4, &reference, &s ) == r4policy::Outcome::TimingNotFinite );
+    FakeR4Ops span;
+    span.clean = 356.6;
+    span.visits = { nan, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    span.damaged = { 4, 5, 6, 7 };
+    r4policy::Reference spanReference;
+    r4policy::SpanSample spanSample;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &spanSample ) ==
+                 r4policy::Outcome::TimingNotFinite );
+    FakeR4Ops cleanNan = entry;
+    cleanNan.clean = std::numeric_limits<double>::infinity();
+    cleanNan.visits = { 3.0, 3.2, 400.0 };
+    cleanNan.next = 0;
+    cleanNan.visitsToBad.clear();
+    r4policy::Reference cleanReference;
+    ASSERT_TRUE( r4policy::runEntryTrial( cleanNan, 4, &cleanReference, &s ) == r4policy::Outcome::CleanRenderFailed );
+    ASSERT_TRUE( !cleanReference.seen );
+}
+
+// Advisory A8 on 93fb8829 (pure, its input): frames outside the clip (frameCount 16: entry k = 16, a k with no good
+// frame after it, span seek 16, spanFirst 0, a seek inside the span) are refused before any visit.
+TEST(CorruptFramePlayback, R4_A8r2_FramesOutsideTheClipAreRefused)
+{
+    for( uint64_t k : { (uint64_t)16, (uint64_t)15, (uint64_t)~0ull } )
+    {
+        FakeR4Ops entry;
+        entry.clean = 356.6;
+        entry.visits = { 3.0, 3.2, 400.0 };
+        entry.damaged = { k };
+        r4policy::Reference reference;
+        r4policy::EntrySample s;
+        ASSERT_TRUE( r4policy::runEntryTrial( entry, k, &reference, &s ) == r4policy::Outcome::InvalidFrames );
+        ASSERT_EQ( (size_t)0, entry.next );
+    }
+    struct SpanCase { uint64_t first, last, seek; };
+    for( const SpanCase c : { SpanCase{ 4, 7, 16 }, SpanCase{ 0, 3, 12 }, SpanCase{ 4, 7, 6 }, SpanCase{ 7, 4, 12 },
+                              SpanCase{ 4, 16, 12 } } )
+    {
+        FakeR4Ops span;
+        span.clean = 356.6;
+        span.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+        span.damaged = { 4, 5, 6, 7 };
+        r4policy::Reference reference;
+        r4policy::SpanSample s;
+        ASSERT_TRUE( r4policy::runSpanTrial( span, c.first, c.last, c.seek, &reference, &s ) ==
+                     r4policy::Outcome::InvalidFrames );
+        ASSERT_EQ( (size_t)0, span.next );
+        ASSERT_EQ( (uint64_t)0, span.outOfRangeVisits );
+    }
+}
+
+// TIMING-BOUND SWEEP (CI-FLAKE-CORRUPT-FRAME-R4-WORSTGOOD-TIMING-1 r2): every timing input of both trial protocols, swept
+// from 0 to three times its bound in 1/40 steps plus the bound itself and the next double above it, for three clean
+// references (100, 242.4, 356.6 ms), against an oracle written from the stated budgets: a bad-frame visit past its bound
+// is a stall (refused, never retried), a good-frame visit past its bound is out of bounds (retried), anything else
+// holds. The retry budget is swept too: k contended trials before a holding one pass at trial k for k < kR4Trials and
+// fail the row after exactly kR4Trials trials otherwise; a stall in trial k ends the row after k + 1 trials.
+TEST(CorruptFramePlayback, R4_Sweep_EveryTimingInputAcrossItsBound)
+{
+    using r4policy::Outcome;
+    int points = 0;
+    int mismatches = 0;
+    auto check = [&]( const char *what, double ref, double x, Outcome got, Outcome want )
+    {
+        ++points;
+        if( got != want )
+        {
+            ++mismatches;
+            if( mismatches <= 10 )
+                std::fprintf( stderr, "R4 sweep MISMATCH %s ref %.3f x %.6f: got %s, want %s\n", what, ref, x,
+                              r4policy::outcomeName( got ), r4policy::outcomeName( want ) );
+        }
+    };
+    for( double ref : { 100.0, 242.4, 356.6 } )
+    {
+        const double firstBound = ref + r4policy::kSlackMs;
+        const double secondBound = r4policy::kSlackMs;
+        const double twoRenders = 2.0 * ref + r4policy::kSlackMs;
+        auto sweep = [&]( double bound, auto body )
+        {
+            for( int step = 0; step <= 120; ++step ) body( bound * step / 40.0 );
+            body( bound );
+            body( std::nextafter( bound, 1e300 ) );
+        };
+        auto entry = [&]( double first, double second, double good ) -> Outcome
+        {
+            FakeR4Ops ops;
+            ops.clean = ref;
+            ops.visits = { first, second, good };
+            ops.damaged = { 4 };
+            r4policy::Reference reference;
+            r4policy::EntrySample s;
+            return r4policy::runEntryTrial( ops, 4, &reference, &s );
+        };
+        auto span = [&]( double before, double damagedVisit, double seek ) -> Outcome
+        {
+            FakeR4Ops ops;
+            ops.clean = ref;
+            ops.visits = { before, 3.0, damagedVisit, 3.0, 3.0, seek };
+            ops.damaged = { 4, 5, 6, 7 };
+            r4policy::Reference reference;
+            r4policy::SpanSample s;
+            return r4policy::runSpanTrial( ops, 4, 7, 12, &reference, &s );
+        };
+        sweep( firstBound, [&]( double x ) {
+            check( "entry first visit", ref, x, entry( x, 3.2, ref ),
+                   x <= firstBound ? Outcome::Held : Outcome::BadFrameStalled );
+        } );
+        sweep( secondBound, [&]( double x ) {
+            check( "entry second visit", ref, x, entry( 3.0, x, ref ),
+                   x <= secondBound ? Outcome::Held : Outcome::BadFrameStalled );
+        } );
+        sweep( twoRenders, [&]( double x ) {
+            check( "entry worst good", ref, x, entry( 3.0, 3.2, x ),
+                   x <= twoRenders ? Outcome::Held : Outcome::OutOfBounds );
+            check( "span frame before", ref, x, span( x, 3.0, ref ),
+                   x <= twoRenders ? Outcome::Held : Outcome::OutOfBounds );
+            check( "span damaged visit", ref, x, span( ref, x, ref ),
+                   x <= twoRenders ? Outcome::Held : Outcome::BadFrameStalled );
+            check( "span seek", ref, x, span( ref, 3.0, x ),
+                   x <= twoRenders ? Outcome::Held : Outcome::OutOfBounds );
+        } );
+    }
+    // The retry budget: `contended` out-of-bounds trials (worst good 800 ms on 356.6) before holding ones.
+    for( int contended = 0; contended <= kR4Trials + 1; ++contended )
+    {
+        r4policy::Reference reference;
+        int calls = 0;
+        const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> Outcome
+        {
+            ++calls;
+            FakeR4Ops ops;
+            ops.clean = 356.6;
+            ops.visits = { 3.0, 3.2, trial < contended ? 800.0 : 400.0 };
+            ops.damaged = { 4 };
+            r4policy::EntrySample s;
+            return r4policy::runEntryTrial( ops, 4, &reference, &s );
+        } );
+        ++points;
+        const bool ok = contended < kR4Trials ? ( passing == contended && calls == contended + 1 )
+                                              : ( passing == -1 && calls == kR4Trials );
+        if( !ok ) ++mismatches;
+        // A stall in trial `contended` (when it runs) ends the row at once.
+        reference = r4policy::Reference();
+        calls = 0;
+        const int stalled = r4policy::runRow( kR4Trials, [&]( int trial ) -> Outcome
+        {
+            ++calls;
+            FakeR4Ops ops;
+            ops.clean = 356.6;
+            ops.visits = { trial == contended ? 803.0 : 3.0, 3.2, trial < contended ? 800.0 : 400.0 };
+            ops.damaged = { 4 };
+            r4policy::EntrySample s;
+            return r4policy::runEntryTrial( ops, 4, &reference, &s );
+        } );
+        ++points;
+        const bool stallOk = contended < kR4Trials ? ( stalled == -2 && calls == contended + 1 )
+                                                   : ( stalled == -1 && calls == kR4Trials );
+        if( !stallOk ) ++mismatches;
+    }
+    std::fprintf( stderr, "R4 sweep: %d points, %d mismatches\n", points, mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
 // R2 (decode registry), C1: each bad frame is BAD after one request, a second request does not call the decoder, the
 // count is exact, and no clean frame is ever marked.
 TEST(CorruptFramePlayback, R2_BadFrameIsDecodedOnceAndCountedExactly)
@@ -693,7 +1049,7 @@ TEST(CorruptFramePlayback, R4_SeekPastADamagedSpanIsBounded)
     const std::string path = ws.buildMany( Damage::C1_SoiOverwritten, { 4, 5, 6, 7 }, "C1_span" );
     ASSERT_TRUE( !path.empty() );
     r4policy::Reference reference;
-    const int passingTrial = firstTrialWithinBounds( kR4Trials, [&]( int trial ) -> bool
+    const int passingTrial = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
     {
         MlvPipelineFixture fixture;
         ASSERT_TRUE( openDamaged( &fixture, path ) );
@@ -706,8 +1062,7 @@ TEST(CorruptFramePlayback, R4_SeekPastADamagedSpanIsBounded)
                       s.cleanMs, s.worstSpanMs, s.seekMs, s.seekMs <= 500.0 ? "met" : "MISSED", s.refMs,
                       (unsigned long long)s.cachedGood, trial + 1, kR4Trials, r4policy::outcomeName( outcome ) );
         disableMlvCaching( ops.video );
-        ASSERT_TRUE( outcome == r4policy::Outcome::Held || outcome == r4policy::Outcome::OutOfBounds );
-        return outcome == r4policy::Outcome::Held;
+        return outcome;
     } );
     ASSERT_TRUE( passingTrial >= 0 );
 }

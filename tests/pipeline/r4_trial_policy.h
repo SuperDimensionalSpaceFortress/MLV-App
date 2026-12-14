@@ -67,8 +67,32 @@ enum class Outcome
     NotComparable,         // the bad frame's state before the timed first visit differs from the first trial's
     NoCache,               // the cache never held a frame, or no TIMED good frame was served by a cache worker
     BadFrameNotKnownBad,   // the second visit to the bad frame would not measure the known-bad path
-    SpanNotKnownBad        // a frame of the damaged span is not known bad after the trial
+    SpanNotKnownBad,       // a frame of the damaged span is not known bad after the trial
+    BadFrameStalled,       // a visit to a bad frame went past its bound: a stall, never retried
+    CleanRenderFailed,     // the clean render failed (not counted; never enters the reference)
+    TimingNotFinite,       // a recorded visit time is NaN or infinite
+    InvalidFrames          // the frames asked for are outside the clip, or the row has no good frame to time
 };
+
+// The live rows' predicate: whether the row may run another trial after this verdict.
+inline bool trialMayContinue( Outcome o )
+{
+    return o == Outcome::Held || o == Outcome::OutOfBounds;
+}
+
+// Runs trial(0), trial(1), ... (each returns an Outcome) until one is Held (its index), one is a refusal (-2), or
+// maxTrials have run (-1).
+template <typename Trial>
+int runRow( int maxTrials, Trial trial )
+{
+    for( int t = 0; t < maxTrials; ++t )
+    {
+        const Outcome o = trial( t );
+        if( o == Outcome::Held ) return t;
+        if( !trialMayContinue( o ) ) return -2;
+    }
+    return -1;
+}
 
 inline const char *outcomeName( Outcome o )
 {
@@ -80,6 +104,10 @@ inline const char *outcomeName( Outcome o )
     case Outcome::NoCache: return "REFUSED: cache path not exercised";
     case Outcome::BadFrameNotKnownBad: return "REFUSED: bad frame not known bad after the first visit";
     case Outcome::SpanNotKnownBad: return "REFUSED: a span frame is not known bad";
+    case Outcome::BadFrameStalled: return "REFUSED: a bad-frame visit went past its bound (stall)";
+    case Outcome::CleanRenderFailed: return "NOT COUNTED: the clean render failed";
+    case Outcome::TimingNotFinite: return "REFUSED: a visit time is not finite";
+    case Outcome::InvalidFrames: return "REFUSED: frames outside the clip";
     }
     return "?";
 }
@@ -168,16 +196,36 @@ struct FakeOps
     int badAfterVisits = 1;         // a damaged frame is known bad after this many visits (A3: 2 = visit 1 left UNKNOWN)
     bool badBeforeVisits = false;   // the open's prefetch already marked every damaged frame (pass-2 A4)
     std::vector<uint64_t> damaged;
+    bool cleanOk = true;            // false: the clean render failed (a scratch allocation, say) and took `clean` ms
+    // Which timed visits a cache worker served: by default the frames isCached() names; with servedFollowsCache false,
+    // only the frames in servedOnly (a worker may publish a frame AFTER the foreground rendered it itself).
+    bool servedFollowsCache = true;
+    std::vector<uint64_t> servedOnly;
+    bool lastServed = false;
+    uint64_t outOfRangeVisits = 0;  // visits to a frame past frameCount (never written into visitsToBad)
     double cleanRender() { return clean; }
+    bool cleanRender( double *ms )
+    {
+        *ms = clean;
+        return cleanOk;
+    }
     bool startCache() { return cacheHolds; }
     double visit( uint64_t frame )
     {
         if( visitsToBad.size() < frameCount ) visitsToBad.assign( frameCount, 0 );
-        ++visitsToBad[frame];
+        if( frame < frameCount )
+            ++visitsToBad[frame];
+        else
+            ++outOfRangeVisits;
+        lastServed = false;
+        if( servedFollowsCache ) lastServed = isCached( frame );
+        else
+            for( uint64_t f : servedOnly ) lastServed = lastServed || f == frame;
         const double ms = visits.empty() ? 0.0 : visits[next < visits.size() ? next : visits.size() - 1];
         ++next;
         return ms;
     }
+    bool lastVisitServedByCache() { return lastServed; }
     bool knownBad( uint64_t frame )
     {
         bool isDamaged = false;
