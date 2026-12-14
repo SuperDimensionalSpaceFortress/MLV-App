@@ -4095,6 +4095,59 @@ def test_content_filter_r5b_a1_a_result_arriving_after_the_deadline_reads_null(t
     assert cases["control"]["count"] == "0" and cases["control"]["warn"] == "0", cases["control"]
 
 
+_BOUNDED_CHILD_OVERRUN_AFTER_ACCEPT_PS = r"""
+$ErrorActionPreference = 'Stop'
+. 'HELPER'
+$exe = (Get-Process -Id $PID).Path
+$say = "[Console]::Out.Write('provider-content-filter'); exit 0"
+$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = 200
+function Invoke-Paused([string]$Label, $Hook) {
+    $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = $Hook
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED = [System.Collections.Generic.List[object]]::new()
+    $r = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs 3000 -StdinText '' -WarningAction SilentlyContinue -ArgumentList @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $say)
+    $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = $null
+    $reasons = @(foreach ($u in $script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray()) { [string]$u.Reason }) -join ','
+    ('CASE|{0}|null={1}|reasons={2}' -f $Label, ($null -eq $r), $reasons)
+}
+# real: the accept check passes, then the caller is descheduled until past TimeoutMs + grace + slack (3450 ms)
+Invoke-Paused 'paused' { param($ms, $pt) if ($pt -ceq 'accept') { Start-Sleep -Milliseconds ([Math]::Max(0, [int](3700 - $ms))) }; $ms }
+# fake clock: the finally's read swept across the overrun bound
+foreach ($f in 0, 1000, 3000, 3200, 3449, 3450, 3451, 3500, 4000, 6000, 9000) {
+    $script:F = [double]$f
+    Invoke-Paused "sweep-$f" { param($ms, $pt) if ($pt -ceq 'finally') { $script:F } else { $ms } }
+}
+Invoke-Paused 'control' $null
+"""
+
+
+def test_nr1_r3_p4a3_a_result_accepted_before_a_diagnosed_overrun_reads_null(tmp_path):
+    # pass on e1ec1c42 A3 (major, introduced): the accept check passed at <= TimeoutMs, then the caller was descheduled past
+    # TimeoutMs + grace + slack before the finally. The finally recorded deadline-overrun, but `return $res` had already
+    # handed the kind out, so one receipt carried a diagnosed overrun AND refused/125. A recorded overrun now voids the
+    # result. Sweep (TIMING_SWEEP): the finally's clock read from 0 to 9000 ms across the 3450 ms bound, plus one real pause.
+    script = tmp_path / "bounded-child-overrun.ps1"
+    script.write_text(_BOUNDED_CHILD_OVERRUN_AFTER_ACCEPT_PS.replace("HELPER", str(REFUSAL_HELPER)), encoding="utf-8",
+                      newline="")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], text=True,
+                         capture_output=True, timeout=300)
+    assert out.returncode == 0, out.stderr + out.stdout
+    cases = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("CASE|"):
+            parts = line.split("|")
+            cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
+    assert cases["paused"] == {"null": "True", "reasons": "deadline-overrun"}, cases["paused"]
+    bad = []
+    for f in (0, 1000, 3000, 3200, 3449, 3450, 3451, 3500, 4000, 6000, 9000):
+        over = f > 3000 + 200 + 250
+        want = {"null": str(over), "reasons": "deadline-overrun" if over else ""}
+        if cases[f"sweep-{f}"] != want:
+            bad.append((f, cases[f"sweep-{f}"], want))
+    assert not bad, bad
+    assert cases["control"] == {"null": "False", "reasons": ""}, cases["control"]
+
+
 _BOUNDED_CHILD_TERMINATION_PS = r"""
 $ErrorActionPreference = 'Stop'
 . 'HELPER'
