@@ -1043,6 +1043,7 @@ bool assignGpuPlaybackReconTextureState(
     destination.useAliasMap = source.use_alias_map != 0;
     destination.useFullres = source.use_fullres != 0;
     destination.chromaSmoothMethod = source.chroma_smooth_method;
+    destination.playbackPreviewScaleFactor = source.playback_preview_scale_factor;
     for( size_t i = 0; i < destination.isBright.size(); ++i )
     {
         destination.isBright[i] = source.is_bright[i];

@@ -148,6 +148,8 @@ public:
         bool useAliasMap = false;
         bool useFullres = false;
         int chromaSmoothMethod = 0;
+        // Per-frame Dual ISO correction selection, independent of the LUT contents.
+        int playbackPreviewScaleFactor = 0;
         std::array<int, 4> isBright{{0, 0, 0, 0}};
         bool applyDither = false;
         bool reducedIsoNotch = false;

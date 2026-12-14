@@ -211,11 +211,13 @@ TEST(CudaReducedReconFallbackTexNr, PartAGpuDualIsoReconTelemetryPreservedAndNot
         rft, QStringLiteral("bool assignGpuPlaybackReconTextureState("));
     ASSERT_FALSE(assignBody.isEmpty());
     ASSERT_TRUE(assignBody.contains(QStringLiteral("destination.reducedIsoNotch = source.reduced_iso_notch != 0;")));
+    ASSERT_TRUE(assignBody.contains(QStringLiteral("destination.playbackPreviewScaleFactor = source.playback_preview_scale_factor;")));
 
     const QString buildBody = extractFunctionBody(
         mw, QStringLiteral("static bool buildGpuPlaybackReconStateForTexturePresent("));
     ASSERT_FALSE(buildBody.isEmpty());
     ASSERT_TRUE(buildBody.contains(QStringLiteral("destination->reduced_iso_notch = source.reducedIsoNotch ? 1 : 0;")));
+    ASSERT_TRUE(buildBody.contains(QStringLiteral("destination->playback_preview_scale_factor = source.playbackPreviewScaleFactor;")));
 }
 
 TEST(CudaReducedReconFallbackTexNr, PartBRenderFrameThreadWiresFailSafeAndDownstreamScaleConsistency)
