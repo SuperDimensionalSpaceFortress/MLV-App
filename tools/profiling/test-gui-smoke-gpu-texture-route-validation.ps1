@@ -26,6 +26,19 @@ function New-LaunchEnv([hashtable]$Overrides = @{}) {
     $env
 }
 
+# Exercise the release runner's actual environment decision without launching the app.
+$runner = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'run-release-gui-smoke.ps1') -Raw
+$begin = $runner.IndexOf('$validationKey = "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"')
+$end = $runner.IndexOf('$glOutputProof = ', $begin)
+Assert-True ($begin -ge 0 -and $end -gt $begin) 'Missing validation flag selection in release runner.'
+$selection = [scriptblock]::Create($runner.Substring($begin, $end - $begin) + "`n" + '$glOutputValidationRequested')
+$effectiveGpuRouteEnvironment = [ordered]@{}
+Assert-True (-not (& $selection)) 'Missing flag must leave output validation disabled.'
+foreach ($value in @('', '0', 'no', 'trueish', 'true', 'on', '01', '1x', '+1', '2', '1 1', ' 1 ', '1', "`t1`r`n")) {
+    $effectiveGpuRouteEnvironment['MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT'] = $value
+    Assert-True ((& $selection) -eq ($value -in @(' 1 ', '1', "`t1`r`n"))) "Bad output validation decision for '$value'."
+}
+
 # --- Test-GuiSmokeEnvironmentPairTruthy -------------------------------------
 
 Assert-True (-not (Test-GuiSmokeEnvironmentPairTruthy -Env (New-LaunchEnv) -Key 'MLVAPP_GPU_PLAYBACK_RECON')) `

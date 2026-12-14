@@ -224,9 +224,16 @@ TEST(GlComputeRecon, ReadbackAndSwapObserveCompletedWork)
 TEST(GlComputeRecon, ExplicitEmptyAndFalseAreOffInAllStages)
 {
     ASSERT_FALSE(llrpPlaybackValidationRequested(nullptr));
+    ASSERT_TRUE(llrpPlaybackRouteRequested("true"));
+    ASSERT_TRUE(llrpPlaybackRouteRequested("on"));
+    ASSERT_FALSE(llrpPlaybackRouteRequested(" Off "));
+    ASSERT_FALSE(llrpPlaybackRouteRequested("FALSE"));
     for (const char *flag : {"", " ", "0", "False", "false", "FALSE", " FaLsE ", "OFF", " off "})
         ASSERT_FALSE(llrpPlaybackValidationRequested(flag));
-    ASSERT_TRUE(llrpPlaybackValidationRequested("1"));
+    for (const char *flag : {"1", " 1 ", "\t1\r\n", "\v1\f"})
+        ASSERT_TRUE(llrpPlaybackValidationRequested(flag));
+    for (const char *flag : {"trueish", "no", "01", "1x", "+1", "2", "1 1", "true", "on"})
+        ASSERT_FALSE(llrpPlaybackValidationRequested(flag));
     const auto main = readRepoText("platform/qt/MainWindow.cpp");
     const auto worker = readRepoText("platform/qt/RenderFrameThread.cpp");
     ASSERT_TRUE(main.contains("!qEnvironmentVariableIsSet(\"MLVAPP_GPU_PLAYBACK_RECON\")"));

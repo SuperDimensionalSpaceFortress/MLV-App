@@ -2671,7 +2671,7 @@ static bool playback_recon_texture_present_requested_by_environment()
             && openGlComputePlaybackActive();
     }
     if (playback_backend::openGlComputeRequested())
-        return llrpPlaybackValidationRequested(value.toLatin1().constData());
+        return llrpPlaybackRouteRequested(value.toLatin1().constData());
     return value != QStringLiteral("0")
         && value.compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
 }
@@ -2688,7 +2688,7 @@ static bool playback_recon_requested_by_environment()
         return !qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON") && openGlComputePlaybackActive();
     }
     if (playback_backend::openGlComputeRequested())
-        return llrpPlaybackValidationRequested(value.toLatin1().constData());
+        return llrpPlaybackRouteRequested(value.toLatin1().constData());
     return value != QStringLiteral("0")
         && value.compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
 }

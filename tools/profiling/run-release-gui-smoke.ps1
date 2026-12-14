@@ -2477,7 +2477,7 @@ foreach ($probe in $glProbeActiveObjects) {
 }
 $validationKey = "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"
 $glOutputValidationRequested = $effectiveGpuRouteEnvironment.Contains($validationKey) -and
-    ([string]$effectiveGpuRouteEnvironment[$validationKey]).Trim([char[]]" `t`r`n`v`f") -notin @("", "0", "false", "off")
+    [string]::Equals(([string]$effectiveGpuRouteEnvironment[$validationKey]).Trim([char[]]" `t`r`n`v`f"), "1", [StringComparison]::Ordinal)
 $glOutputProof = [pscustomobject]@{
     requested = [bool]$glOutputValidationRequested
     probeCount = @($glProbeObjects).Count

@@ -32,8 +32,18 @@
 extern "C" {
 #endif
 
-/* Use the same decision on the GUI, render and native preparation paths. */
+/* Only the documented value 1 opts into the extra output-validation work.
+ * Use identical ASCII trimming in the GUI, worker, native and smoke paths. */
 static inline int llrpPlaybackValidationRequested(const char *value)
+{
+    if (!value) return 0;
+    const char *space = " \t\r\n\v\f";
+    value += strspn(value, space);
+    return *value == '1' && value[1 + strspn(value + 1, space)] == '\0';
+}
+
+/* Route switches retain their existing opt-out behavior. */
+static inline int llrpPlaybackRouteRequested(const char *value)
 {
     if (!value) return 0;
     value += strspn(value, " \t\r\n\v\f");
