@@ -797,15 +797,6 @@ jobs:
       # dual-ISO clip); the curve-only Film tests are near-free. The whole Debayered16ReconReuse
       # class runs alone, so does each of those 7 Film tests, like the renders above, so a window's budget no longer depends
       # on how many of them sort into it when a test is added.
-      # EXACT08-SHARD-BUDGET-1: two single tests dominate their windows. Measured on the same
-      # build, one process per test, so only the ratios carry: GpuExportParityMatrixMissingDllFallback
-      # IsByteInertAcrossConfigs is about 70 % of exact-08 (101 of 143 s), and DngFramePayloadMatchesSave
-      # DngFrameForPipelinePrep about 27 % of exact-05 (34 of 127 s). Each runs alone, like the fixture
-      # renders above, so the shared remainder of its window stops inheriting that cost.
-      # The three CorruptFramePlayback R8 sweeps reopen a 62 MB fixture copy 35-117 times (42-72 s each locally);
-      # together they held exact-08 past 240 s (run 47619195713), so each runs alone too.
-      # Run 49215976983 hit 240 s in exact-94. Five RAW-level Look Assist tests accounted
-      # for 105 of 119 s locally. Give each its own bounded child, as for the identity tests.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -829,6 +820,15 @@ jobs:
           ) | Sort-Object -Unique
           if ($testNames.Count -eq 0) { throw "pipeline test registry discovery returned no tests" }
           $testsPerShard = 12
+          # EXACT08-SHARD-BUDGET-1: two single tests dominate their windows. Measured on the same
+          # build, one process per test, so only the ratios carry: GpuExportParityMatrixMissingDllFallback
+          # IsByteInertAcrossConfigs is about 70 % of exact-08 (101 of 143 s), and DngFramePayloadMatchesSave
+          # DngFrameForPipelinePrep about 27 % of exact-05 (34 of 127 s). Each runs alone, like the fixture
+          # renders above, so the shared remainder of its window stops inheriting that cost.
+          # The three CorruptFramePlayback R8 sweeps reopen a 62 MB fixture copy 35-117 times (42-72 s each locally);
+          # together they held exact-08 past 240 s (run 47619195713), so each runs alone too.
+          # Run 49215976983 hit 240 s in exact-94. Five RAW-level Look Assist tests accounted
+          # for 105 of 119 s locally. Give each its own bounded child, as for the identity tests.
           $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^RawLevelsPipeline\.(P5|P6|R13B1)_|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^CorruptFramePlayback\.(R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp|R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad|R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)$|^BatchRunnerCli\.(R15B3|R17bA1|R17bA2|R18K1|R19)_|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$|^LookAssistAnalysisThreadIdentity\.EachPrimitiveGivesTheSameBytesOnTheWorkerAt(FourThreads|OneThread)$'
           $shards = @()
           for ($offset = 0; $offset -lt $testNames.Count; $offset += $testsPerShard) {
