@@ -524,14 +524,16 @@ function Test-ForeignToken([string]$Tok, [long]$Pr) {
     $path = $null; $hosted = $false
     $um = [regex]::Match($Tok, '(?i)^(?:[a-z][a-z0-9+.-]*:)?//([^/?#]*)(.*)$')
     if ($um.Success) {
-        if ($um.Groups[1].Value -notmatch '(?i)^(?:www\.|api\.)?github\.com(?::\d*)?$') { return $true }
+        # r12 (pass 12 A4): local means the repository's own host (Set-RefHost), and an Enterprise host's REST paths sit under /api/v3
+        if ($um.Groups[1].Value -notmatch ('(?i)^(?:' + $script:LocalHostRx + ')(?::\d*)?$')) { return $true }
         $path = $um.Groups[2].Value; $hosted = $true
     } else {
-        $bm = [regex]::Match($Tok, '(?i)^(?:www\.|api\.)?github\.com(?::\d*)?([/?#].*)?$')
+        $bm = [regex]::Match($Tok, '(?i)^(?:' + $script:LocalHostRx + ')(?::\d*)?([/?#].*)?$')
         if ($bm.Success) { $path = $bm.Groups[1].Value; $hosted = $true }
         elseif ($Tok -match '(?i)^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d*)?[/?#]') { return $true }
         else { $path = $Tok }
     }
+    if ($hosted -and $script:ApiPrefixRx) { $path = $path -replace $script:ApiPrefixRx, '' }
     $rest = $path
     $rm = if ($hosted) { [regex]::Match($path, '^/(?:repos/)?([\w.-]+)/([\w.-]+)(.*)$') } else { [regex]::Match($path, '(?i)^/?repos/([\w.-]+)/([\w.-]+)(.*)$') }
     if (-not $rm.Success -and -not $hosted) { $rm = [regex]::Match($path, '(?i)^/?([\w.-]+)/([\w.-]+)(/(?:pull|pulls|issues)/\d.*)$') }
@@ -546,8 +548,23 @@ function Test-ForeignToken([string]$Tok, [long]$Pr) {
 # (it is cut, and an id inside it makes the reply targeted at something that is no comment here), a token with parentheses is judged whole (https://example.com/(notes)#issuecomment-1 is one
 # foreign URL), and a comment id that is glued to other text, or sits on a path that is not a PR/issue page or a comments API path of this repository, names nothing here.
 $script:CommentIdRx = '(?i)(?:issuecomment-|discussion_r|/comments/)\d'
-$script:CanonWebPath = '(?i)^(?:(?:(?:https?:)?//)?(?:www\.)?github\.com(?::\d*)?)?/[\w.-]+/[\w.-]+/(?:pull|issues)/\d+(?:/(?:files|commits))?/?$'
-$script:CanonApiPath = '(?i)^(?:(?:https?:)?//api\.github\.com(?::\d*)?)?/?(?:repos/[\w.-]+/[\w.-]+/)?(?:(?:issues|pulls)/\d+/comments(?:/\d+)?|(?:issues/|pulls/)?comments/\d+)/?$'
+# r12 (pass 12 A4): the LOCAL host is the repository's own, the one gh reads (GH_HOST; unset = github.com), never github.com by default: on a GitHub Enterprise host a
+# github.com URL names another repository, and that host's own URLs (web pages, and its REST API under /api/v3) name comments here. Set from GH_HOST below.
+function Set-RefHost([string]$HostName) {
+    $h = if ([string]::IsNullOrWhiteSpace($HostName)) { 'github.com' } else { $HostName.Trim().ToLowerInvariant() }
+    $api = '/?(?:repos/[\w.-]+/[\w.-]+/)?(?:(?:issues|pulls)/\d+/comments(?:/\d+)?|(?:issues/|pulls/)?comments/\d+)/?$'
+    if ($h -ceq 'github.com') {
+        $script:LocalHostRx = '(?:www\.|api\.)?github\.com'; $script:ApiPrefixRx = ''
+        $script:CanonWebPath = '(?i)^(?:(?:(?:https?:)?//)?(?:www\.)?github\.com(?::\d*)?)?/[\w.-]+/[\w.-]+/(?:pull|issues)/\d+(?:/(?:files|commits))?/?$'
+        $script:CanonApiPath = '(?i)^(?:(?:(?:https?:)?//)?api\.github\.com(?::\d*)?)?' + $api
+    } else {
+        $e = [regex]::Escape($h)
+        $script:LocalHostRx = $e; $script:ApiPrefixRx = '(?i)^/api/v3(?=/)'
+        $script:CanonWebPath = '(?i)^(?:(?:(?:https?:)?//)?' + $e + '(?::\d*)?)?/[\w.-]+/[\w.-]+/(?:pull|issues)/\d+(?:/(?:files|commits))?/?$'
+        $script:CanonApiPath = '(?i)^(?:(?:(?:https?:)?//)?' + $e + '(?::\d*)?/api/v3)?' + $api
+    }
+}
+Set-RefHost $env:GH_HOST
 function Get-DecodedToken([string]$Tok) {
     $v = $Tok
     for ($i = 0; $i -lt 3; $i++) { $d = $null; try { $d = [Uri]::UnescapeDataString($v) } catch { break }; if ($d -ceq $v) { break }; $v = $d }
@@ -562,26 +579,34 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
         [void]$sb.Append($norm, $last, $m.Index - $last)
         $core = $m.Value.TrimStart('(', '[')
         $lead = $m.Value.Substring(0, $m.Value.Length - $core.Length)
-        $dec = Get-DecodedToken $core
+        # r12 (pass 12 A3): the closing bracket of a wrapper ("[alpha](<url>)", "(see <url>)") and trailing sentence punctuation are not part of the address
+        $bare = $core.TrimEnd(')', ']', '.', ',', ';', ':', '!', '?')
+        $trail = $core.Substring($bare.Length)
+        $dec = Get-DecodedToken $bare
         $blank = $false
         if (Test-ForeignToken $dec $Pr) { $blank = $true }
         elseif ($dec -match $script:CommentIdRx) {
             $qm = [regex]::Match($dec, '\?[^#]*')
-            if ($dec.Contains('/') -and $qm.Success) {
+            $hi = $dec.IndexOf('#')
+            # a "?" inside the fragment is fragment text, never a query (r12)
+            if ($dec.Contains('/') -and $qm.Success -and ($hi -lt 0 -or $qm.Index -lt $hi)) {
                 # a query string never names a comment
                 if ($qm.Value -match $script:CommentIdRx) { $blank = $true } else { $dec = $dec.Remove($qm.Index, $qm.Length) }
             }
             if (-not $blank) {
+                $hi = $dec.IndexOf('#')
                 $pathPart = ($dec -split '[?#]', 2)[0]
                 if ($dec.Contains('/') -and $pathPart -cnotmatch $script:CanonWebPath -and $pathPart -cnotmatch $script:CanonApiPath) { $blank = $true }
                 # a fragment glued to other text ("(notes)#issuecomment-1") is no address
                 elseif (-not $dec.Contains('/') -and $dec -match '(?i)[^#\s]#(?:issuecomment-|discussion_r)\d') { $blank = $true }
+                # r12 (pass 12 A3): a fragment that holds a comment id IS the address, so nothing may follow the id ("#issuecomment-1/notes", "#issuecomment-1_2", "#issuecomment-1?x")
+                elseif ($hi -ge 0 -and $dec.Substring($hi + 1) -match '(?i)(?:issuecomment-|discussion_r)\d' -and $dec.Substring($hi + 1) -notmatch '(?i)^(?:issuecomment-|discussion_r)\d+$') { $blank = $true }
             }
         }
         if ($blank) {
             if ($dec -match $script:CommentIdRx) { $script:ForeignHit = $true }
             [void]$sb.Append($lead).Append(' ')
-        } else { [void]$sb.Append($lead).Append($dec) }
+        } else { [void]$sb.Append($lead).Append($dec).Append($trail) }
         $last = $m.Index + $m.Length
     }
     [void]$sb.Append($norm, $last, $norm.Length - $last)
@@ -665,7 +690,9 @@ function Get-LineHashes([string]$Body, [bool]$Quoted) {
 # A quoted line that two asks share names neither (ambiguous). Every doubt keeps the ask open: a wake is cheap, a silence is not. Review-thread replies answer nothing (the scan's rule).
 # -NoBare: one endpoint was read over several pages, which are not one snapshot (a deletion between page reads shifts an older comment past the page boundary), so the set
 # of asks that stood is not known and an untargeted reply resolves nothing (pass 3 A13/A14).
-function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false) {
+# -LostAt (r12, pass 12 A8): the PR's history was rebuilt after it was lost, and a comment deleted before this moment is gone without a tombstone: a reply posted at or before
+# it may have seen such a rival, so it counts one unseen rival (no bare close, no quote target, no untyped id), exactly as an unsure comment does.
+function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false, $LostAt = $null) {
     # Only the CURRENT text of each comment is known. A comment edited after a reply (updated later than the reply) may have said something else when that reply was posted: it may have been
     # an ask, and its lines may have been others. So such a comment never narrows a decision about the reply: it counts as a possible standing ask and a possible carrier of any quoted line
     # ($unsure below), which keeps asks open (A1, A2). An answer edited after it was first posted is judged as of its last edit (A3): that is when its current text came into being.
@@ -692,6 +719,8 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false) {
         # r10 (sol r8 B3): a comment is unsure when it may have changed at ANY time from the reply's first posting on, not only from its last edit: an edited reply was written, in its current text,
         # at $eff, but what it saw of the others is only known from $at. For a reply never edited the two are the same moment.
         $unsure = @($others | Where-Object { $_.made -le $eff -and $_.at -ge $at }).Count
+        $hazy = [int]($null -ne $LostAt -and ($null -eq $at -or $at -le $LostAt))
+        $unsure += $hazy
         # an ask past the line cap may carry any quoted line (A4)
         $unsureQ = $unsure + @($asks | Where-Object { $_.over -and $_.made -le $eff -and $_.at -lt $eff }).Count
         $named = [Collections.Generic.List[object]]::new()
@@ -706,7 +735,7 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false) {
             # may have been one when this reply was posted (edited since, or deleted: $edited holds both): a later edit of that comment never makes the id unique (r6 B3).
             if ($ns -eq 'c' -and $hit.Count -eq 1) {
                 $rival = @($edited | Where-Object { $_.id -eq $tid -and $_.src -ne $hit[0].src -and $_.made -le $eff -and $_.at -ge $at })
-                if ($rival.Count -gt 0) { continue }
+                if ($rival.Count -gt 0 -or $hazy) { continue }
             }
             if ($hit.Count -eq 1 -and -not $named.Contains($hit[0])) { $named.Add($hit[0]) }
         }
@@ -732,7 +761,7 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false) {
             # still counted as one of the asks the reply saw, and so does a comment that was edited into something else after it (A1). Counting by the ask's current updated time let an edit
             # of B make A look like the sole ask (Dot r2 B2). An ask closed by an answer whose text existed only in the reply's own second (or later) still stood (pass 7 A1 sibling).
             $standing = @($asks | Where-Object { $_.made -le $eff -and -not ($_.done -and $null -ne $_.doneEff -and $_.doneEff -lt $at) })
-            $phantom = @($edited | Where-Object { -not ($_.src -eq 'issue' -and $_.id -eq $self) -and $_.made -le $eff -and $_.at -ge $eff }).Count
+            $phantom = @($edited | Where-Object { -not ($_.src -eq 'issue' -and $_.id -eq $self) -and $_.made -le $eff -and $_.at -ge $eff }).Count + $hazy
             # the reply answers the one standing ask only for the revision it saw: an edit after the reply keeps that ask open (the old reply never answers the new revision)
             if (-not $NoBare -and $standing.Count -eq 1 -and $phantom -eq 0 -and -not $standing[0].done -and $standing[0].at -lt $at) { $standing[0].done = $true; $standing[0].doneEff = $eff }
         }
@@ -747,9 +776,11 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false) {
 # HasAskText alone misses both, so an owner ask on a PR with no bus file read as chatter. A lane's own publication comment (its first line is an Adversary verdict or "<card> r<n>: head")
 # quotes the ask it answers in that heading and is never an ask. These two markers are the census's own, verbatim; the ask test proper stays the scan's HasAskText.
 function Test-CensusAsk([string]$Body) {
-    $first = @(($Body -split '\r?\n') | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
-    if ($first.Count -eq 0) { return $false }
-    if ($first[0] -match '^\s*#{1,3}\s+Adversary\s+verdict,\s+pass\s+\d+\b' -or $first[0] -match '^\s*#{1,3}\s+.*\br\d+\w*:\s+head\b') { return $false }
+    $lines = @($Body -split '\r?\n')
+    $fi = 0; while ($fi -lt $lines.Count -and $lines[$fi].Trim() -eq '') { $fi++ }
+    if ($fi -ge $lines.Count) { return $false }
+    # r12 (pass 12 A7): a publication header excludes only ITSELF (the heading that quotes the ask it answers); a census heading of its own further down is still an ask
+    if ($lines[$fi] -match '^\s*#{1,3}\s+Adversary\s+verdict,\s+pass\s+\d+\b' -or $lines[$fi] -match '^\s*#{1,3}\s+.*\br\d+\w*:\s+head\b') { $Body = @($lines | Select-Object -Skip ($fi + 1)) -join "`n" }
     return [bool]($Body -match '(?m)^#{1,3}\s.*CoS ask' -or $Body -match '(?m)^#{1,3}\s+(Grok\s+)?G\d+\b.*\bask\b')
 }
 function ConvertTo-OwnerRows($Rows, [long]$Pr, $Prior = $null) {
@@ -788,6 +819,9 @@ function ConvertTo-OwnerRows($Rows, [long]$Pr, $Prior = $null) {
         # kept as kind=edited (times only) so that Get-UnhandledAsks counts it among the comments a reply may have seen (A1; pass 3 A2); it is never reported as an ask itself
         if (-not $kind) { $kind = 'edited' }
         $row = @{ id = $id; created = (Fmt $created); updated = (Fmt $updated); kind = $kind; ids = @(); qh = @(); qx = $false; qr = $false }
+        # a digest of the whole body (never the text), for EVERY owner row (r12, pass 12 A1): two texts of one answer that name the same asks ("ACK: investigating",
+        # "ACK: ready") are still two texts, and only the digest tells them apart
+        $bodyDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($body))).Substring(0, 16).ToLowerInvariant()
         # reply targeting keeps hashes and ids only, never text: an answer names the comment ids it addresses (in its AUTHORED lines) and hashes the lines it quotes; an ask hashes its own lines.
         # A comment link inside the quote does not name an ask, but the reply was pointed at something: qr marks it targeted (it never falls back to the bare-ACK rule) (r6 B2).
         if ($kind -eq 'answer') {
@@ -798,11 +832,11 @@ function ConvertTo-OwnerRows($Rows, [long]$Pr, $Prior = $null) {
         elseif ($kind -eq 'ask') {
             $lh = Get-LineHashes $body $false; $row.qh = @($lh.h); $row.qx = [bool]$lh.over
             # a digest of the whole body (never the text): the wake key tells two revisions apart even when they share an updated_at second (A20)
-            $row.bh = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($body))).Substring(0, 16).ToLowerInvariant()
+            $row.bh = $bodyDigest
         }
-        # sig: what the decision reads of this comment. ed: it is KNOWN to have been edited after it was first seen, even when the whole-second stamps show no edit; sticky once set. A prior row
-        # without a sig (rebuilt history, an older cache) proves nothing and is never compared.
-        $row.sig = "$($row.kind)|$($row.ids -join ',')|$($row.qh -join ',')|$($row.qx)|$($row.qr)|$($row['bh'])"
+        # sig: what the decision reads of this comment, and the digest of its whole text (r12). ed: it is KNOWN to have been edited after it was first seen, even when the whole-second
+        # stamps show no edit; sticky once set. A prior row without a sig (an older cache, history from another binding) proves nothing and is never compared.
+        $row.sig = "$($row.kind)|$($row.ids -join ',')|$($row.qh -join ',')|$($row.qx)|$($row.qr)|$bodyDigest"
         $row.ed = $false
         $p0 = $priorById[$id]
         if ($null -ne $p0) {
@@ -848,28 +882,54 @@ $askFnHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Te
 $repoKey = $Repo.ToLowerInvariant()
 # v8 (r11, sol r8 B7): gh reads GH_HOST, so one owner/repo slug on another GitHub host is another repository: the host is part of the binding (unset = github.com, gh's default).
 $hostKey = if ([string]::IsNullOrWhiteSpace($env:GH_HOST)) { 'github.com' } else { $env:GH_HOST.Trim().ToLowerInvariant() }
-$binding = "rows.v8|owner=$($ownerKey.Length):$ownerKey|marker=$($AckMarker.Length):$AckMarker|repo=$($repoKey.Length):$repoKey|host=$($hostKey.Length):$hostKey|ask=$askFnHash"
+# v9 (r12, pass 12 A1): every owner row's sig carries its body digest, so a v8 sig of an answer is not comparable (history from it keeps ed, never sig)
+$binding = "rows.v9|owner=$($ownerKey.Length):$ownerKey|marker=$($AckMarker.Length):$AckMarker|repo=$($repoKey.Length):$repoKey|host=$($hostKey.Length):$hostKey|ask=$askFnHash"
 # Rows kept for HISTORY only (pass 3 A3): ids and times, no etag, kind=edited. They answer no 304 (etag '') and classify nothing; they only let the next full read see that
 # a comment the watcher saw before is gone (its tombstone), after a binding change or while a PR is closed.
 # A row (or an entry) that cannot be read back is LOST history, never skipped in silence (pass 7 A3): the entry carries lost=true, and the pass that would rely on it reports
 # UNKNOWN once (the next full read rebuilds the entry, as on a cold start).
-function ConvertTo-HistoryEntry($Entry) {
+# r12 (pass 12 A2): a history row keeps what is KNOWN about the comment's edits: ed (sticky) always, and its sig when the history stays under the binding that wrote it
+# (a close and reopen, a cache that failed validation), so a reply seen to change inside one stamp second never turns back into an unedited one. Under a new binding (-KeepSig
+# $false) the sig was computed by other settings and proves nothing; ed still holds. lostAt (A8) is carried as it is.
+function ConvertTo-HistoryEntry($Entry, [bool]$KeepSig = $true) {
     if ($null -eq $Entry) { return $null }
-    $lost = ($Entry -is [hashtable] -and $Entry['lost'] -is [bool] -and $Entry['lost'])
+    $lost = Test-HistoryLost $Entry
     if ($Entry -isnot [hashtable] -or $Entry['rows'] -isnot [array]) { return @{ etag = ''; multipage = $false; rows = @(); lost = $true } }
     $rows = [Collections.Generic.List[object]]::new()
     foreach ($r in $Entry['rows']) {
         if ($r -isnot [hashtable] -or $r['id'] -isnot [string] -or $r['id'] -notmatch '^\d{1,20}$') { $lost = $true; continue }
         $c = ToUtc $r['created']; $u = ToUtc $r['updated']
         if ($null -eq $c -or $null -eq $u -or $u -lt $c) { $lost = $true; continue }
-        $rows.Add(@{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; tomb = ($r['tomb'] -is [bool] -and $r['tomb']) })
+        $h = @{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; tomb = ($r['tomb'] -is [bool] -and $r['tomb']) }
+        # an edit flag or a sig of the wrong type cannot say what it knew: that row's edit history is lost
+        if ($r.ContainsKey('ed') -and $r['ed'] -isnot [bool]) { $lost = $true } elseif ($r['ed']) { $h.ed = $true }
+        if ($r.ContainsKey('sig') -and $r['sig'] -isnot [string]) { $lost = $true } elseif ($KeepSig -and $r['sig'] -is [string] -and $r['sig'] -ne '') { $h.sig = $r['sig'] }
+        $rows.Add($h)
     }
     $e = @{ etag = ''; multipage = $false; rows = @($rows) }
     if ($lost) { $e['lost'] = $true }
+    $la = Get-LostAt $Entry
+    if ($null -ne $la) { $e['lostAt'] = Fmt $la }
     return $e
 }
 function New-LostPrEntry { return @{ issues = @{ etag = ''; multipage = $false; rows = @(); lost = $true }; pulls = @{ etag = ''; multipage = $false; rows = @(); lost = $true }; emitted = @{} } }
-function Test-HistoryLost($Entry) { return [bool]($Entry -is [hashtable] -and $Entry['lost'] -is [bool] -and $Entry['lost']) }
+# r12 (pass 12 A9): an entry is lost unless its lost flag is ABSENT or the JSON boolean false: a string "true", a number or an array cannot say the history is whole. A lostAt
+# that does not read back as a time the watcher wrote is lost too.
+function Test-HistoryLost($Entry) {
+    if ($Entry -isnot [hashtable]) { return $false }
+    if ($Entry.ContainsKey('lost') -and -not ($Entry['lost'] -is [bool] -and -not $Entry['lost'])) { return $true }
+    if ($Entry.ContainsKey('lostAt') -and $null -eq (Get-LostAt $Entry)) { return $true }
+    return $false
+}
+# r12 (pass 12 A8): lostAt = the moment up to which the endpoint's history is known to be INCOMPLETE (a rebuild after lost history: the server time of the read that rebuilt
+# it plus the deletion margin, $script:NoDate when that read had no Date). A comment deleted before then may have stood at any reply posted up to it and is never seen again,
+# so such a reply decides nothing that a rival would change (Get-UnhandledAsks -LostAt). It is sticky: a later rebuild keeps the later of the two.
+function Get-LostAt($Entry) {
+    if ($Entry -isnot [hashtable] -or $Entry['lostAt'] -isnot [string]) { return $null }
+    $d = ToUtc $Entry['lostAt']
+    if ($null -eq $d -or (Fmt $d) -cne $Entry['lostAt']) { return $null }
+    return $d
+}
 # compared CASE-EXACTLY (-cne): the marker test is ordinal, so a cache built under MARK never answers for mark (A5)
 if ($state['binding'] -isnot [string] -or $state['binding'] -cne $binding) {
     # History belongs to the OWNER whose rows it holds (pass 7 A5): rows of another owner are no history for this one (they would turn into tombstones of comments that still
@@ -883,7 +943,7 @@ if ($state['binding'] -isnot [string] -or $state['binding'] -cne $binding) {
         foreach ($ep in 'issues', 'pulls') {
             $old = $state['prs'][$k][$ep]
             if ($null -eq $old) { continue }
-            if ($sameOwner) { $state['prs'][$k][$ep] = ConvertTo-HistoryEntry $old }
+            if ($sameOwner) { $state['prs'][$k][$ep] = ConvertTo-HistoryEntry $old $false }
             elseif ($bindingReadable) { $state['prs'][$k][$ep] = $null }
             else { $state['prs'][$k][$ep] = @{ etag = ''; multipage = $false; rows = @(); lost = $true } }
         }
@@ -1049,9 +1109,12 @@ function Invoke-Pass([int]$PassNo) {
         $pe = $state['prs'][[string]$n]
         if ($pe['emitted'] -isnot [hashtable]) { $pe['emitted'] = @{} }
         if ($pe.ContainsKey('closed_at')) { $pe.Remove('closed_at') }   # reopened: its wake history (kept while it was closed) applies again
+        # r12 (pass 12 A9): a PR entry is written with BOTH endpoint keys (null = never read): one without a key cannot say what that endpoint held, so it is lost, never a cold start
+        foreach ($ep in @('issues', 'pulls')) { if (-not $pe.ContainsKey($ep)) { $pe[$ep] = @{ etag = ''; multipage = $false; rows = @(); lost = $true } } }
         $okAll = $true
         $owner = @{}
         $multi = $false
+        $prLostAt = $null
         foreach ($ep in @('issues', 'pulls')) {
             $res = $resolved["$ep-$n"]
             $cache = Get-CachedEntry $pe[$ep]
@@ -1068,7 +1131,15 @@ function Invoke-Pass([int]$PassNo) {
                 $kept = [Collections.Generic.List[object]]::new(); foreach ($x in $rowsOwner) { $kept.Add($x) }
                 # a cache that fails validation still holds the ids and times it saw: they are kept as history (kind=edited) so a deletion is never forgotten because one OTHER row was bad (pass 5 A2)
                 # history that could not be read back may have held the rival a reply saw: this pass decides nothing for the PR (UNKNOWN once); the fresh entry below replaces it (pass 7 A3)
-                if ((Test-HistoryLost $pe[$ep]) -or (Test-HistoryLost $hist)) { $out.Add("UNKNOWN pr=$n reason=history-unreadable endpoint=$ep (a cached row could not be read back; rebuilt from this read)"); $unknown++; $okAll = $false }
+                # r12 (pass 12 A8): the rebuilt entry stays marked: lostAt bounds the replies whose rivals may be gone for good (see Get-LostAt); a lostAt already held is kept
+                $lostAt = Get-LostAt $pe[$ep]
+                $la2 = Get-LostAt $hist; if ($null -ne $la2 -and ($null -eq $lostAt -or $la2 -gt $lostAt)) { $lostAt = $la2 }
+                if ((Test-HistoryLost $pe[$ep]) -or (Test-HistoryLost $hist)) {
+                    $out.Add("UNKNOWN pr=$n reason=history-unreadable endpoint=$ep (a cached row could not be read back; rebuilt from this read)"); $unknown++; $okAll = $false
+                    $la2 = if ($null -ne $res.date) { $res.date.AddSeconds(300) } else { $script:NoDate }
+                    foreach ($x in $rowsOwner) { foreach ($tv in @((ToUtc $x.created), (ToUtc $x.updated))) { if ($null -ne $tv -and $tv -gt $la2) { $la2 = $tv } } }
+                    if ($null -eq $lostAt -or $la2 -gt $lostAt) { $lostAt = $la2 }
+                }
                 if ($hist) {
                     $freshIds = @{}; foreach ($x in $rowsOwner) { $freshIds[[string]$x.id] = $true }
                     # A deletion is dated by the SERVER (pass 7 A2): the read that missed the row was answered at its Date, so the deletion was no later than that; a 300 s margin is
@@ -1086,11 +1157,13 @@ function Invoke-Pass([int]$PassNo) {
                     }
                 }
                 $pe[$ep] = @{ etag = $res.etag; multipage = [bool]$res.multipage; rows = @($kept) }
+                if ($null -ne $lostAt) { $pe[$ep]['lostAt'] = Fmt $lostAt; if ($null -eq $prLostAt -or $lostAt -gt $prLostAt) { $prLostAt = $lostAt } }
                 $owner[$ep] = @($kept)
             } elseif ($res.kind -eq 'notmod') {
                 if ($null -eq $cache -or -not $res.trusted) { $out.Add("UNKNOWN pr=$n reason=not-modified-without-cache endpoint=$ep"); $unknown++; $okAll = $false; continue }
                 $owner[$ep] = @($cache['rows'])
                 if ($cache['multipage']) { $multi = $true }
+                $la2 = Get-LostAt $cache; if ($null -ne $la2 -and ($null -eq $prLostAt -or $la2 -gt $prLostAt)) { $prLostAt = $la2 }
             } elseif ($res.unparsable) {
                 $out.Add("UNKNOWN pr=$n reason=comments-unparsable endpoint=$ep"); $unknown++; $okAll = $false
             } else {
@@ -1107,7 +1180,7 @@ function Invoke-Pass([int]$PassNo) {
             foreach ($ek in @($pe['emitted'].Keys)) { if ($kindNow.ContainsKey($ek) -and $kindNow[$ek] -cne 'ask') { $pe['emitted'].Remove($ek) } }
         }
         # handled = a later owner ANSWER issue comment that names the ask, or the one untargeted ACK that can only mean it (Get-UnhandledAsks); asks from either endpoint
-        foreach ($a in (Get-UnhandledAsks $owner['issues'] $owner['pulls'] $multi)) {
+        foreach ($a in (Get-UnhandledAsks $owner['issues'] $owner['pulls'] $multi $prLostAt)) {
             $askUtc = ToUtc $a.row.updated
             $unhandledTotal++
             if ($assertMode) { $out.Add("UNHANDLED pr=$n src=$($a.src) comment=$($a.row.id) ask_utc=$(Fmt $askUtc)"); continue }
@@ -1137,7 +1210,8 @@ function Invoke-Pass([int]$PassNo) {
             if ($pe -isnot [hashtable]) { $pe = New-LostPrEntry; $state['prs'][$k] = $pe }
             if ($pe['emitted'] -isnot [hashtable]) { $pe['emitted'] = @{} }
             # its rows are kept as HISTORY (no etag): on reopen the first full read still sees a comment deleted while it was closed (pass 3 A3)
-            foreach ($ep in 'issues', 'pulls') { $pe[$ep] = ConvertTo-HistoryEntry $pe[$ep] }
+            # (r12, pass 12 A9: an entry without an endpoint key holds lost history, never a cold start; A2: the history keeps each row's sig and edit flag)
+            foreach ($ep in 'issues', 'pulls') { $pe[$ep] = if ($pe.ContainsKey($ep)) { ConvertTo-HistoryEntry $pe[$ep] } else { @{ etag = ''; multipage = $false; rows = @(); lost = $true } } }
             if (-not $pe.ContainsKey('closed_at') -or $null -eq (ToUtc $pe['closed_at'])) { $pe['closed_at'] = Fmt $nowUtc }
             elseif ((ToUtc $pe['closed_at']) -lt $nowUtc.AddDays(-30)) { $state['prs'].Remove($k) }
         }

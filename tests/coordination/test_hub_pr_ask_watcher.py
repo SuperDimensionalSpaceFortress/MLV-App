@@ -8,6 +8,7 @@ comments, unreadable call.
 """
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -2605,6 +2606,198 @@ class TestAdversaryR9(WatchCase):
                     for th in (False, True):
                         at = {p['n']: p['max'] for p in points if p['timeout'] == t and p['start'] == s * t and p['kill'] == k and p['throws'] == th}
                         self.assertLessEqual(at[8] - at[2], 0.15, f'timeout={t} start={s * t} kill={k} throws={th} {at}')
+
+
+# r12 (B4 oracle, FIX-ROUND-CLASS-SWEEP-1 item 4): the watcher's own reference parser, lifted out of the script by its AST, run over generated inputs in ONE process.
+URL_ORACLE_HARNESS = r'''
+param([string]$Watcher, [string]$InFile, [string]$Repo)
+$ErrorActionPreference = 'Stop'
+$tok = $null; $perr = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Watcher, [ref]$tok, [ref]$perr)
+foreach ($name in 'Get-DecodedToken', 'Test-ForeignToken', 'Remove-ForeignRefs', 'Get-NamedCommentIds', 'Set-RefHost') {
+    $fn = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name }, $true)
+    if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
+$hasHost = [bool](Get-Command Set-RefHost -ErrorAction SilentlyContinue)
+foreach ($as in $ast.EndBlock.Statements) {
+    if ($as -is [Management.Automation.Language.AssignmentStatementAst] -and $as.Left.Extent.Text -in '$script:CommentIdRx', '$script:CanonWebPath', '$script:CanonApiPath') { . ([scriptblock]::Create($as.Extent.Text)) }
+}
+$res = [Collections.Generic.List[object]]::new()
+foreach ($c in (Get-Content -Raw -LiteralPath $InFile | ConvertFrom-Json)) {
+    if ($hasHost) { Set-RefHost ([string]$c.host) }
+    $res.Add(@(Get-NamedCommentIds ([string]$c.body) ([long]$c.pr)))
+}
+ConvertTo-Json -InputObject $res.ToArray() -Depth 4 -Compress
+'''
+
+
+def oracle_ref_cases(seed=1072, n=640):
+    """Generated reply references with the EXACT answer computed from their parts (not from the watcher): a reference names its comment (typed i:/r:) only when it is a
+    complete canonical address of a comment of this PR on the repository's own host; anything else is targeted and names nothing (c:0). Wrapping and trailing sentence
+    punctuation never change the target."""
+    rng = random.Random(seed)
+    pr = 1072
+    cases = []
+
+    def part(good, bad):
+        # each part is a good value three times in four, so a quarter of the cases or so are canonical and the rest break one or more parts
+        return rng.choice(good) if rng.random() < 0.75 else rng.choice(bad)
+
+    for _ in range(n):
+        env = rng.choice(['github.com', 'github.example.test'])
+        kind = rng.choice(['web-pull-ic', 'web-issues-ic', 'web-pull-disc', 'api-issue', 'api-pull'])
+        hosts = ['github.com', 'www.github.com', 'api.github.com', 'GitHub.com', 'github.example.test', 'example.com']
+        if env == 'github.com':
+            url_host = part(['github.com', 'www.github.com', 'GitHub.com'] if kind.startswith('web') else ['api.github.com', 'API.GitHub.com'], hosts)
+        else:
+            url_host = part(['github.example.test'], hosts)
+        scheme = part(['https://', 'http://', '//', ''], ['ftp://', 'https:/', 'mailto:'])
+        repo = part([REPO, REPO.lower()], ['other-owner/MLV-App', REPO.split('/')[0] + '/other'])
+        num = part([pr], [pr + 1, 72])
+        cid = rng.choice([5000001, 5000002, 123456789])
+        junk = part([''], ['/notes', 'abc', '-x', '_1'] + (['#frag', '/', '?x=1'] if kind.startswith('web') else []))
+        trail = rng.choice(['', '', '.', ',', ')', ';'])
+        wrap = rng.choice(['plain', 'md', 'angle', 'paren'])
+        h = url_host.lower()
+        if kind.startswith('web'):
+            page = 'issues' if kind == 'web-issues-ic' else 'pull'
+            frag = f'discussion_r{cid}' if kind == 'web-pull-disc' else f'issuecomment-{cid}'
+            path = f'/{repo}/{page}/{num}#{frag}{junk}'
+        else:
+            prefix = '/api/v3' if h == 'github.example.test' else ''
+            path = f'{prefix}/repos/{repo}/{"issues" if kind == "api-issue" else "pulls"}/comments/{cid}{junk}'
+        url = f'{scheme}{url_host}{path}'
+        ref = {'plain': url, 'md': f'[alpha]({url})', 'angle': f'<{url}>', 'paren': f'(see {url})'}[wrap] + trail
+        if env == 'github.com':
+            local = (h in ('github.com', 'www.github.com')) if kind.startswith('web') else (h == 'api.github.com')
+        else:
+            local = h == 'github.example.test'
+        ok = (scheme in ('https://', 'http://', '//', '') and local and repo.lower() == REPO.lower()
+              and (num == pr or not kind.startswith('web')) and junk == '')
+        want = [(('r' if kind in ('web-pull-disc', 'api-pull') else 'i') + f':{cid}')] if ok else ['c:0']
+        cases.append({'body': f'ACK: alpha {ref}', 'pr': pr, 'host': env, 'want': want})
+    return cases
+
+
+class TestAdversaryR12(WatchCase):
+    """Adversary pass 12 on 8747d4ce (introduced blockers A1-A4, A7-A9; A5, A6 and A10 are majors the hub ruling leaves OPEN). One class per finding: A1 an answer's
+    edit is seen whatever part of its text changed; A2 edit evidence survives history conversion; A3 only a complete canonical address names a comment, whatever wraps it;
+    A4 only the repository's own host is local; A7 a census heading after a publication header is an ask; A8 lost history stays lost for the replies it could have
+    held a rival for; A9 a missing or mistyped history field is lost history, never a cold start."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    GH = 'https://github.com/' + REPO
+
+    def warm_state(self):
+        return json.loads(self.state.read_text(encoding='utf-8'))
+
+    def write_state(self, st):
+        self.state.write_text(json.dumps(st), encoding='utf-8')
+
+    def test_r12_a1_an_answer_edited_inside_its_stamp_second_never_closes_by_the_bare_rule(self):
+        pr = 850
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: investigating', created=T2)], etag='"e1"')
+        self.watch()
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: ready', created=T2)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    def test_r12_a2_edit_evidence_survives_a_close_and_reopen(self):
+        pr = 851
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: comment 7777777', created=T2)], etag='"e1"')
+        self.watch()
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        self.watch()
+        self.open_list(etag='"L2"')
+        self.watch()
+        self.open_list((pr, f'product/CARD-T{pr}'), etag='"L3"')
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e3"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    def test_r12_a3_trailing_text_after_the_id_names_nothing_and_a_wrapped_api_link_names_its_ask(self):
+        for k, (ref, expect) in enumerate([(f'{self.GH}/pull/{{pr}}#issuecomment-5000001/notes', [ID_A, ID_B]),
+                                           (f'[alpha](https://api.github.com/repos/{REPO}/issues/comments/5000001)', [ID_B])]):
+            with self.subTest(ref=ref):
+                pr = 852 + k
+                self.two_asks(pr, comment(5000003, OWNER, 'ACK: ' + ref.format(pr=pr), created=T2))
+                self.both_modes(pr, expect)
+
+    def test_r12_a4_only_the_repository_host_is_local(self):
+        env = {'GH_HOST': 'github.example.test'}
+        for k, (base, expect) in enumerate([('https://github.example.test/', [ID_B]), ('https://github.com/', [ID_A, ID_B])]):
+            with self.subTest(base=base):
+                pr = 854 + k
+                self.two_asks(pr, comment(5000003, OWNER, f'ACK: {base}{REPO}/pull/{pr}#issuecomment-5000001', created=T2))
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr), extra_env=env)
+                self.assertEqual(self.unhandled(out), [str(i) for i in expect], out + err)
+                self.assertEqual(code, 10, out + err)
+
+    def test_r12_a7_a_census_heading_after_a_publication_header_is_an_ask(self):
+        pr = 856
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        self.issues(pr, [comment(ID_A, OWNER, '## CARD r4: head abcdef12\n\n## CoS ask\n\nPlease reconsider the retry bound.', created=T0)])
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A)], out + err)
+
+    def test_r12_a8_a_rebuilt_entry_never_lets_an_older_reply_close_by_the_bare_rule(self):
+        pr = 857
+        self.two_asks(pr, comment(5000003, OWNER, 'ACK: on it', created=T2))
+        self.watch()
+        st = self.warm_state()
+        for r in st['prs'][str(pr)]['issues']['rows']:
+            if r['id'] == str(ID_B):
+                r['id'] = None
+        self.write_state(st)
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.watch()
+        self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=history-unreadable endpoint=issues', out + err)
+        self.issues(pr, None, status='304 Not Modified', etag='"e2"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertNotEqual(code, 0, out + err)
+
+    def test_r12_a9_a_missing_or_mistyped_history_field_is_lost_history(self):
+        pr = 858
+        self.two_asks(pr, comment(5000003, OWNER, 'ACK: on it', created=T2))
+        self.watch()
+        st = self.warm_state()
+        del st['prs'][str(pr)]['issues']
+        self.write_state(st)
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, 'a missing endpoint key: ' + out + err)
+        pr = 859
+        self.two_asks(pr)
+        self.watch()
+        st = self.warm_state()
+        st['prs'][str(pr)]['issues'] = {'etag': '"e1"', 'multipage': False, 'rows': [], 'lost': 'true'}
+        self.write_state(st)
+        self.issues(pr, None, status='304 Not Modified', etag='"e1"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, 'a string lost flag: ' + out + err)
+
+    def test_r12_b4_oracle_generated_references_match_the_exact_target(self):
+        cases = oracle_ref_cases()
+        inp = self.tmp / 'refs.json'
+        inp.write_text(json.dumps([{k: c[k] for k in ('body', 'pr', 'host')} for c in cases]), encoding='utf-8')
+        script = self.tmp / 'url-oracle.ps1'
+        script.write_text(URL_ORACLE_HARNESS, encoding='ascii', newline='\n')
+        r = subprocess.run([*PWSH, '-File', str(script), '-Watcher', str(WATCHER), '-InFile', str(inp), '-Repo', REPO],
+                           text=True, capture_output=True, timeout=540, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        got = json.loads(r.stdout)
+        self.assertEqual(len(got), len(cases))
+        valid = sum(1 for c in cases if c['want'] != ['c:0'])
+        self.assertGreater(valid, 40, 'the generator must reach enough canonical references to test both answers')
+        bad = [(c['host'], c['body'], c['want'], g) for c, g in zip(cases, got) if (g if isinstance(g, list) else [g]) != c['want']]
+        self.assertEqual(bad[:12], [], f'{len(bad)} of {len(cases)} generated references disagree with the oracle')
 
 
 if __name__ == '__main__':
