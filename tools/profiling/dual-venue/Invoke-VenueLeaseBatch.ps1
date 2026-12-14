@@ -313,6 +313,12 @@ $LegSpec = @($LegSpec | ForEach-Object { if (Test-Path -LiteralPath $_) { $_ } e
 if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
 if (-not $UmRunScript) { $UmRunScript = Join-Path $here '..\um-run.ps1' }
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r8 (adversary-c5f7f0c8.json A3): pwsh -File's own rule on Windows: the file's extension is .ps1, in any case. A -LegScript, -QuietScript or
+# -ExportBudgetScript named otherwise (Invoke-VenueLeg.txt) parses at every probe and is refused by pwsh -File only at its launch, the leg's inside the open lease; a -UmRunScript
+# named otherwise is no script for & at all (& hands it to its file association). Each is refused here, before anything is read or claimed.
+foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-UmRunScript', $UmRunScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
+    if ($named[1] -and -not [string]::Equals([IO.Path]::GetExtension([string]$named[1]), '.ps1', [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' does not end in .ps1: pwsh -File refuses any other file, and & would hand it to its file association" }
+}
 foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
 $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
@@ -340,7 +346,7 @@ $legCheckout = try { [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDir
 if ($CommittedSpecRepoRoot -and ($umRunIsReal -or ([bool]$legCheckout -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venue-clip-consent.json') -PathType Leaf)))) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
 $script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } else { $legCheckout })
 $script:CommittedSpecLegRepo = $legCheckout
-$script:CommittedSpecLegScript = try { [IO.Path]::GetFullPath($LegScript) } catch { '' }   # r5 (adversary-a4296bcc.json A2): line 316 found it; the child says LEG_GONE when it is not there any more
+$script:CommittedSpecLegScript = try { [IO.Path]::GetFullPath($LegScript) } catch { '' }   # r5 (adversary-a4296bcc.json A2): line 322 found it; the child says LEG_GONE when it is not there any more
 $script:SpecBudgetLegSpecSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # spec digest key -> Get-DvLegSpecSha256 of the bytes the export budget preflight judged
 $script:CommittedSpecCheckCapSec = 300   # the bounded child's hard cap (the first lookup reads every committed leg blob once: about 21 s for 195 legs on this host)
 $script:CommittedSpecCheckReserveSec = 2
@@ -1786,11 +1792,17 @@ $gate = 'off'
     $req = $Ast.ScriptRequirements
     if ($null -eq $req) { return }
     # r7 pass 2 (adversary-5bbf54a8.json A1): pwsh's own rule, never a full-version compare: a -Version is met when one of $PSVersionTable.PSCompatibleVersions has its major and a
-    # minor at least as high; the build is never compared (5.2 fails on pwsh 7, whose 5.x stops at 5.1; <this major>.<this minor>.999 runs). The table lists 7.0 last on pwsh 7.6, and
-    # pwsh still runs -Version 7.6, so this pwsh's own major.minor is a compatible version too
+    # minor at least as high; the build is never compared (5.2 fails on pwsh 7, whose 5.x stops at 5.1; <this major>.<this minor>.999 runs).
+    # r8 (adversary-c5f7f0c8.json A1): that table was still a re-implementation, and pwsh 7.6 runs -Version 6.1 and 6.2 (its 6.x reaches 6.2; its table lists 6.0). The answer is
+    # now the engine's OWN: pwsh -File refuses a -Version exactly when PSVersionInfo.IsValidPSVersion says no (CommandDiscovery.VerifyPSVersion; agreed on every row of a 146-version
+    # grid). A pwsh whose engine has no such method leaves the rule unknown, which fails closed.
     $want = $req.RequiredPSVersion
-    $compat = @($PSVersionTable.PSCompatibleVersions) + @([version]::new($PSVersionTable.PSVersion.Major, $PSVersionTable.PSVersion.Minor))
-    if ($null -ne $want -and -not @($compat | Where-Object { $_.Major -eq $want.Major -and $want.Minor -le $_.Minor }).Count) { "LEG_GONE $What has #requires -Version $want, which this pwsh $($PSVersionTable.PSVersion) cannot meet"; exit 0 }
+    if ($null -ne $want) {
+        $versionInfo = [psobject].Assembly.GetType('System.Management.Automation.PSVersionInfo')
+        $rule = $(if ($null -ne $versionInfo) { $versionInfo.GetMethod('IsValidPSVersion', [Reflection.BindingFlags]'NonPublic,Static', $null, [type[]]@([version]), $null) })
+        if ($null -eq $rule -or $rule.ReturnType -ne [bool]) { "LEG_GONE $What has #requires -Version $want, and this pwsh's own -Version rule (PSVersionInfo.IsValidPSVersion) cannot be read"; exit 0 }
+        if (-not $rule.Invoke($null, @($want))) { "LEG_GONE $What has #requires -Version $want, which this pwsh $($PSVersionTable.PSVersion) cannot meet"; exit 0 }
+    }
     # r7 pass 2 (adversary-5bbf54a8.json A2): every other requirement field too. pwsh -File refuses any -ShellId (RequiresShellIDInvalidForSingleShell), and an -Assembly the check
     # cannot load-test is not known to load, so either one fails closed
     if (-not [string]::IsNullOrEmpty([string]$req.RequiredApplicationId)) { "LEG_GONE $What has #requires -ShellId $($req.RequiredApplicationId), which pwsh -File refuses"; exit 0 }
@@ -1813,7 +1825,7 @@ $gate = 'off'
     if (@($scriptErrors).Count) { "LEG_GONE the leg script '$legScript' does not parse ($((@($scriptErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
     Test-LegRequirements $scriptAst "the leg script '$legScript'"
 }
-# r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 316), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
+# r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 322), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
 # that is not there now went away during the run (renamed, unmounted, deleted): the leg will not load, which is not "no check" (NO_CHECK reads as success). Off the offline seam only.
 if (-not $seam -and $legRepo) {
     # r6 (adversary-8ac44c9f.json A6): the leg finds its checkout with a wildcard Resolve-Path (Invoke-VenueLeg.ps1:134), so a checkout path holding a wildcard character
@@ -1991,7 +2003,7 @@ Assert-Room
         if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s$(if ($capBound) { ' (what the claim just granted had left of its renewal margin)' }) ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
         $lines = @(([string]$bp.stdout) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         if (@($lines | Where-Object { $_ -ceq 'PAST_DEADLINE' }).Count) { return (& $unknown $(if ($childDeadlineIsCap) { "the check reached $($childDeadlineUtc.ToString('o')), the end of what the claim just granted had left of its renewal margin less the cleanup budget, before it could answer" } else { "the check reached -DeadlineUtc $($deadline.ToUniversalTime().ToString('o')) before it could answer" })) }
-        # r5 (adversary-a4296bcc.json A2): the leg checkout folder or the -LegScript in it is gone since this run found the script at startup (line 316): the leg will not load from it,
+        # r5 (adversary-a4296bcc.json A2): the leg checkout folder or the -LegScript in it is gone since this run found the script at startup (line 322): the leg will not load from it,
         # so it is UNKNOWN whether or not an earlier check saw it readable (the r4 pass 2 A5 case keeps its words)
         $legGone = @($lines | Where-Object { $_.StartsWith('LEG_GONE ', [StringComparison]::Ordinal) })
         if ($legGone.Count) { return (& $unknown "the leg checkout '$($script:CommittedSpecLegRepo)' $(if ($script:CommittedSpecGateWasOn) { 'was readable at an earlier check of this run' } else { 'held -LegScript when this run started' }) and now reads as no checkout the leg could load from ($($legGone[0].Substring(9)))") }
