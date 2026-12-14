@@ -18507,9 +18507,14 @@ void MainWindow::openSession(QString fileNameSession)
                                                                        tr("Search MLV path"),
                                                                        fileName,
                                                                        QFileInfo( fileName ).fileName() );
-                                if( QFile( fn ).exists() )
+                                // r17 (adversary pass 10 A3): the pick is checked against the stalled set BEFORE its probe,
+                                // a stalled pick is never probed, and stalledRow is re-taken when the pick becomes the row's
+                                // file (the loop and the open guard below then skip their probes, the r12 refusal applies)
+                                const bool pickStalled = !fn.isEmpty() && clipLoadStalledSinceLastOpen( fn );
+                                if( pickStalled || QFile( fn ).exists() )
                                 {
                                     fileName = fn;
+                                    stalledRow = pickStalled;
                                 }
                             }
                             /*else if( ret == 3 )

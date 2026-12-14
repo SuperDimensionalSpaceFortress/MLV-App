@@ -1613,7 +1613,8 @@ TEST(ClipOpenAbortR15Wiring, P8A5_TheStalledCheckComesBeforeEverySessionRowProbe
     std::printf("    probes=%d guarded=%d\n", probes, guarded);
     ASSERT_EQ(3, probes);
     ASSERT_EQ(probes, guarded);
-    ASSERT_TRUE(body.contains(QStringLiteral("if( QFile( fn ).exists() )")));   // the user's Search pick
+    // the user's Search pick (r17 A3: guarded by the pick's own stalled check)
+    ASSERT_TRUE(body.contains(QStringLiteral("if( pickStalled || QFile( fn ).exists() )")));
     // the r12 refusal stays: a stalled row opens nothing
     ASSERT_TRUE(body.contains(QStringLiteral("if( clipLoadStalledSinceLastOpen( fileName ) ) openResult = kClipOpenAbortedStalled;")));
 }

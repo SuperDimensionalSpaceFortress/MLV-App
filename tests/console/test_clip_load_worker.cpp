@@ -1837,13 +1837,17 @@ TEST(ClipLoadWorker, R7_A2_SidecarKeyIsTheIndexNameTheLoaderWrites)
             if( oracleSame ) ++shared;
             if( oracleSame != keySame ) ++pairMismatches;
             // r7b: the stalled-file and abandoned-path relation is one file OR one index (spellings of a file still match)
-            QString fa = QDir::cleanPath( QDir::fromNativeSeparators( paths[i] ) );
-            QString fb = QDir::cleanPath( QDir::fromNativeSeparators( paths[j] ) );
+            // r17 (adversary pass 10 A2): after each spelling is made absolute against the working directory
+            const QString ai = clipload::absoluteSpelling( paths[i] );
+            const QString aj = clipload::absoluteSpelling( paths[j] );
+            QString fa = QDir::cleanPath( QDir::fromNativeSeparators( ai ) );
+            QString fb = QDir::cleanPath( QDir::fromNativeSeparators( aj ) );
 #if defined( Q_OS_WIN ) || defined( Q_OS_MACOS )
             fa = fa.toCaseFolded();
             fb = fb.toCaseFolded();
 #endif
-            if( clipload::sameFileOrSidecar( paths[i], paths[j] ) != ( oracleSame || fa == fb ) ) ++relationMismatches;
+            const bool oracleSameAbs = oracleIndexKey( ai ) == oracleIndexKey( aj );
+            if( clipload::sameFileOrSidecar( paths[i], paths[j] ) != ( oracleSameAbs || fa == fb ) ) ++relationMismatches;
             ++pairs;
         }
     std::printf( "    sidecar key differential: paths=%d pairs=%d shared=%d keyMismatches=%d pairMismatches=%d\n",

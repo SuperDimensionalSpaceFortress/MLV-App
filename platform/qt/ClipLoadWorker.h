@@ -300,7 +300,18 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
         {
             const std::function<void()> work = [state, fn, base, filenum, now, cancelled]()
             {
-                QString print = fn( base, filenum, cancelled );
+                // r17 (adversary pass 10 A9 sibling): a query that throws never escapes this thread (std::terminate). It is
+                // never published (the waiter reads it as unverified at its deadline) and its slot is returned.
+                QString print;
+                try
+                {
+                    print = fn( base, filenum, cancelled );
+                }
+                catch( ... )
+                {
+                    statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );
+                    return;
+                }
                 if( state->cancelSeen.load( std::memory_order_acquire ) )
                 {
                     statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );   // r10 (A5): never published
@@ -698,10 +709,21 @@ inline QString fileSpellingKey( const QString &path )
     return key;
 }
 
+// r17 (adversary pass 10 A2): a relative spelling names the file in the working directory (QFile resolves it there), so
+// it is made absolute against that directory before two spellings are compared. Process state, no filesystem call.
+inline QString absoluteSpelling( const QString &path )
+{
+    const QString native = QDir::fromNativeSeparators( path );
+    return QDir::isRelativePath( native ) ? QDir::current().absoluteFilePath( native ) : native;
+}
+
 // r7b: two paths are one file, or two files that write one index sidecar. Lexical, no filesystem call.
+// r17 (A2): each spelling is absolute first (a session row naming "Take" and a stalled "<cwd>/Take" are one file)
 inline bool sameFileOrSidecar( const QString &a, const QString &b )
 {
-    return fileSpellingKey( a ) == fileSpellingKey( b ) || sidecarStemKey( a ) == sidecarStemKey( b );
+    const QString x = absoluteSpelling( a );
+    const QString y = absoluteSpelling( b );
+    return fileSpellingKey( x ) == fileSpellingKey( y ) || sidecarStemKey( x ) == sidecarStemKey( y );
 }
 
 // r4 (adversary 7b5bdc50 A8): the files whose open stalled since the clip-open generation they were noted under (the GUI
@@ -732,6 +754,9 @@ inline QString finalPathOf( const QString &path )
 {
 #ifdef Q_OS_WIN
     const QString native = QDir::toNativeSeparators( QFileInfo( path ).absoluteFilePath() );
+    // r17 (adversary pass 10 A9): allocated BEFORE the handle is opened, so an allocation failure never holds a handle
+    // (the worker refuses the open on it: runWorker)
+    std::vector<wchar_t> buf( 32768 );
     const HANDLE h = CreateFileW( reinterpret_cast<const wchar_t *>( native.utf16() ), 0,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr );
@@ -742,7 +767,6 @@ inline QString finalPathOf( const QString &path )
         CloseHandle( h );
         return QString();
     }
-    std::vector<wchar_t> buf( 32768 );
     const DWORD n = GetFinalPathNameByHandleW( h, buf.data(), static_cast<DWORD>( buf.size() ),
                                                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS );
     CloseHandle( h );
@@ -791,6 +815,10 @@ inline QString canonicalIndexKey( const QString &path )
 // dangling link included, so it collides with the clip whose index it names), and "id:" the volume and file index of the
 // file it opens to (stat dev:ino off Windows), when it exists. The start gate is asked between each two queries. Empty
 // for an index that does not exist and is no link. Worker only (filesystem calls).
+// r17 (adversary pass 10 A1): the link chain is followed to its END (a link to a link to one absent shared index): the
+// key is the last target, so two chains ending at one file share it even before that file exists. The start gate is asked
+// before each further query; at most kMaxLinkHops links are followed (a loop stops there, keyed by where it stopped).
+constexpr int kMaxLinkHops = 40;
 inline QStringList physicalIndexKeys( const QString &path )
 {
     QStringList keys;
@@ -801,7 +829,17 @@ inline QStringList physicalIndexKeys( const QString &path )
     if( index.isSymbolicLink() )
     {
         if( !clipOpenMayStart() ) return keys;
-        const QString target = index.symLinkTarget();
+        QString target = index.symLinkTarget();
+        for( int hop = 1; hop < kMaxLinkHops && !target.isEmpty(); ++hop )
+        {
+            if( !clipOpenMayStart() ) return keys;
+            const QFileInfo next( target );
+            if( !next.isSymbolicLink() ) break;
+            if( !clipOpenMayStart() ) return keys;
+            const QString further = next.symLinkTarget();
+            if( further.isEmpty() ) break;
+            target = further;
+        }
         if( !target.isEmpty() ) keys << fileSpellingKey( target );
     }
     if( !clipOpenMayStart() ) return keys;
@@ -991,8 +1029,16 @@ public:
             worker = new std::thread( [shared, job, opener, readerFactory, sidecarKey, indexKey, indexIdentity, abandoned,
                                        receiver, clock, deadlineAt]()
             {
-                runWorker( shared, job, opener, readerFactory, sidecarKey, indexKey, indexIdentity, abandoned, receiver, clock,
-                           deadlineAt );
+                // r17 (adversary pass 10 A9): nothing escapes a detached thread entry (std::terminate). runWorker handles
+                // its own throw sites (a refused open); this catch is the last resort, and the waiter's deadline bounds it.
+                try
+                {
+                    runWorker( shared, job, opener, readerFactory, sidecarKey, indexKey, indexIdentity, abandoned, receiver,
+                               clock, deadlineAt );
+                }
+                catch( ... )
+                {
+                }
             } );
         }
         catch( const std::system_error & ) { worker = nullptr; }
@@ -1040,8 +1086,17 @@ public:
             if( onSlow ) QObject::connect( &slow, &QTimer::timeout, &loop, [&onSlow]() { onSlow(); } );
             deadline.start( static_cast<int>( std::max<qint64>( 0, std::min<qint64>( deadlineAt - clock(), deadlineMs ) ) ) );
             if( onSlow ) slow.start( std::max( 0, slowMs ) );
+            // r17 (adversary pass 10 A7): a worker that published BEFORE the first check below skips every exec, so a quit
+            // that the CALLER's own event pump dispatched (between two loads of a batch) went unseen and the clip was
+            // adopted. One exec runs then, ended by a zero timer: under a pending quit QEventLoop::exec returns at once with
+            // a code that is not the wake code, so the load reports Quitting and m_quitSeen refuses every later load.
+            if( shared->state.load( std::memory_order_acquire ) != kRunning )
+            {
+                QTimer::singleShot( 0, &loop, [&loop]() { loop.exit( kWaitWakeExitCode ); } );
+                if( loop.exec( QEventLoop::ExcludeUserInputEvents ) != kWaitWakeExitCode ) quitting = true;
+            }
             // latch then quit: a result published before exec() is seen by this condition, one published during it posts a quit
-            while( shared->state.load( std::memory_order_acquire ) == kRunning && !deadlinePassed )
+            while( !quitting && shared->state.load( std::memory_order_acquire ) == kRunning && !deadlinePassed )
             {
                 if( clock() >= deadlineAt ) break;   // r3 (A2): the clock, not the timer, ends the wait
                 // r3 (Dot 1339a2e): once the application is quitting, QEventLoop::exec returns -1 at once and runs no
@@ -1069,6 +1124,8 @@ public:
             // r8 (adversary d6f72f9e A10): QCoreApplication::exit makes the running exec return the exit code (0, not -1);
             // r12 (A1/A2): that return is not the wait's wake code, so the loop above already set quitting (no probe)
             result.stallReason = quitting ? StallReason::Quitting : StallReason::Deadline;
+            // r17 (A9): a worker whose preparation failed gave itself up: no resource, not a stalled file
+            if( !quitting && shared->prepFailed.load( std::memory_order_acquire ) ) result.stallReason = StallReason::NoThread;
             result.elapsedMs = elapsed.elapsed();
             return result;
         }
@@ -1102,11 +1159,13 @@ public:
         bool late = false;
         if( !provenByWaiter )
         {
-            steady_poll::waitSteadyPolled( [&shared]() { return shared->stamped.load( std::memory_order_acquire ); },
-                                           m_stampNow() + std::chrono::milliseconds( kStampGraceMs ), 1, m_stampNow,
-                                           m_stampSleep );
-            // publishedAt is read only after stamped's acquire load saw it true
-            late = !shared->stamped.load( std::memory_order_acquire ) || shared->publishedAt >= deadlineAt;
+            // r17 (adversary pass 10 A8): the decision is the poll's own: a stamp that was not there by the grace cutoff is
+            // missing, even when it lands before the line below (it is never re-read after the poll returned false)
+            const bool stampSeen = steady_poll::waitSteadyPolled(
+                [&shared]() { return shared->stamped.load( std::memory_order_acquire ); },
+                m_stampNow() + std::chrono::milliseconds( kStampGraceMs ), 1, m_stampNow, m_stampSleep );
+            // publishedAt is read only after the poll's acquire load of stamped saw it true
+            late = !stampSeen || shared->publishedAt >= deadlineAt;
         }
         if( late )
         {
@@ -1160,6 +1219,10 @@ private:
     struct Shared
     {
         std::atomic<int> state{ kRunning };
+        // r17 (adversary pass 10 A9): the worker's preparation failed (an exception, e.g. std::bad_alloc). Written before
+        // the worker's Running -> Abandoned exchange, read by the waiter after it saw Abandoned: reported NoThread. Atomic:
+        // the waiter may have abandoned first and read it while the worker writes it.
+        std::atomic<bool> prepFailed{ false };
         // written by the worker BEFORE its Running -> Published exchange, read by the waiter only after it saw Published
         mlvObject_t *object = nullptr;
         int err = 0;
@@ -1205,6 +1268,7 @@ private:
             std::lock_guard<std::mutex> lock( mutex );
             for( const QString &key : keys )
                 if( std::find( claimed.begin(), claimed.end(), key ) != claimed.end() ) return false;
+            claimed.reserve( claimed.size() + static_cast<size_t>( keys.size() ) );   // r17 (A9): a throw claims nothing
             for( const QString &key : keys ) claimed.push_back( key );
             return true;
         }
@@ -1253,11 +1317,19 @@ private:
     static void postWake( const std::shared_ptr<Shared> &shared, QObject *receiver )
     {
         // r6 (adversary 22a419ce A10): never through a raw pointer to an application that may be gone
-        postThroughWakeGate( receiver, [shared]()
+        // r17 (adversary pass 10 A9): a post that throws (no memory) is lost, never escapes: the waiter's deadline timer
+        // still ends its wait, and the state it reads then was decided before this post
+        try
         {
-            wakeups().fetch_add( 1, std::memory_order_acq_rel );
-            if( shared->loop ) shared->loop->exit( kWaitWakeExitCode );   // r12 (A1): the wait's own wake code
-        } );
+            postThroughWakeGate( receiver, [shared]()
+            {
+                wakeups().fetch_add( 1, std::memory_order_acq_rel );
+                if( shared->loop ) shared->loop->exit( kWaitWakeExitCode );   // r12 (A1): the wait's own wake code
+            } );
+        }
+        catch( ... )
+        {
+        }
     }
 
     static void stampPublished( const std::shared_ptr<Shared> &shared, const MonoClock &clock )
@@ -1346,39 +1418,55 @@ private:
         // r8 (adversary d6f72f9e A2): and the index the loader really writes (the requested spelling's index, its folder
         // resolved): a file link resolves elsewhere while its index stays beside the link, so the two keys can differ, and
         // a junction makes two folders' indexes one file. Both are claimed together; either one held refuses the open.
-        const QString key = sidecarKey ? sidecarKey( job.path ) : canonicalSidecarKey( job.path );
-        // r12 (A3): the first query returned after the abandon or the deadline: the second one never starts
-        if( !running() )
+        // r17 (adversary pass 10 A9): an exception in this preparation (no memory for a path, a key list or the claim)
+        // refuses the open: nothing is claimed (claimAll reserves before it adds), the loader is never entered, and the
+        // worker gives itself up like a late query (reported NoThread) instead of letting it escape the thread.
+        QStringList keys;
+        bool claimedAll = false;
+        try
         {
-            abandoned->remove( job.path );
-            return;
+            const QString key = sidecarKey ? sidecarKey( job.path ) : canonicalSidecarKey( job.path );
+            // r12 (A3): the first query returned after the abandon or the deadline: the second one never starts
+            if( !running() )
+            {
+                abandoned->remove( job.path );
+                return;
+            }
+            if( pastDeadline() )
+            {
+                giveUp();
+                abandoned->remove( job.path );
+                return;
+            }
+            const QString written = indexKey ? indexKey( job.path ) : canonicalIndexKey( job.path );
+            // r16 (adversary P8-A2): as between the first two keys, a late index query starts no identity query
+            if( !running() )
+            {
+                abandoned->remove( job.path );
+                return;
+            }
+            if( pastDeadline() )
+            {
+                giveUp();
+                abandoned->remove( job.path );
+                return;
+            }
+            // r16 (adversary P8-A2): the index's physical identity too, so two index names of one file (a hard link, links
+            // to one shared index) never overlap; every non-empty, distinct key is claimed together
+            keys << key;
+            if( written != key ) keys << written;
+            for( const QString &id : indexIdentity ? indexIdentity( job.path ) : physicalIndexKeys( job.path ) )
+                if( !id.isEmpty() && !keys.contains( id ) ) keys << id;
+            claimedAll = abandoned->claimAll( keys );
         }
-        if( pastDeadline() )
+        catch( ... )
         {
+            shared->prepFailed.store( true, std::memory_order_release );
             giveUp();
             abandoned->remove( job.path );
             return;
         }
-        const QString written = indexKey ? indexKey( job.path ) : canonicalIndexKey( job.path );
-        // r16 (adversary P8-A2): as between the first two keys, a late index query starts no identity query
-        if( !running() )
-        {
-            abandoned->remove( job.path );
-            return;
-        }
-        if( pastDeadline() )
-        {
-            giveUp();
-            abandoned->remove( job.path );
-            return;
-        }
-        // r16 (adversary P8-A2): the index's physical identity too, so two index names of one file (a hard link, links to
-        // one shared index) never overlap; every non-empty, distinct key is claimed together
-        QStringList keys{ key };
-        if( written != key ) keys << written;
-        for( const QString &id : indexIdentity ? indexIdentity( job.path ) : physicalIndexKeys( job.path ) )
-            if( !id.isEmpty() && !keys.contains( id ) ) keys << id;
-        if( !abandoned->claimAll( keys ) )
+        if( !claimedAll )
         {
             // r6 (A3 sibling): a canonical query that returned past the deadline reports the deadline, not Busy
             if( pastDeadline() )
@@ -1432,7 +1520,15 @@ private:
         }
         shared->object = obj;
         shared->err = err;
-        shared->errMsg = QString::fromLocal8Bit( msg );
+        // r17 (A9 sibling): the object is held here, so a failed message copy never escapes (the message is dropped)
+        try
+        {
+            shared->errMsg = QString::fromLocal8Bit( msg );
+        }
+        catch( ... )
+        {
+            shared->errMsg.clear();
+        }
         shared->prefetch = prefetch;
         // r3 (A2): published only before the deadline. The clock is read here, immediately before the exchange; a result
         // that is ready at or after the deadline is never adopted, however late the waiter runs its timer.
