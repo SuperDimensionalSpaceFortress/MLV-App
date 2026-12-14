@@ -5457,6 +5457,12 @@ void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )
     // guard so the next (correct) frame is shown regardless of the previous run.
     m_lastPresentedPlaybackFrame = -1;
     m_lastDisplayedPlaybackFrame = -1;
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 (adversary A4 on 94c04722): the displayed serial goes with the displayed frame. The old
+    // generation's frame is no longer this playback's, so the every-frame paint predicate (everyFrameDisplayedPaintPending) asks about
+    // none until finishPresentedFrame records the new generation's first frame: a new Play never holds on, nor charges an escape for,
+    // the previous session's unpainted serial. Its hand-off stamp goes with it (the stamp is read only for a matching serial).
+    m_lastDisplayedPlaybackSerial = 0;
+    m_everyFramePaintSubmitSerial = 0;
     std::vector<uint64_t> serialsToRelease;
     bool droppedPending = false;
     size_t droppedBacklog = 0;
@@ -44979,21 +44985,29 @@ void MainWindow::drawFrameReady()
             && task.readyFrame.playbackScaledImage8
             && task.readyFrame.playbackScaledWidth > 0
             && task.readyFrame.playbackScaledHeight > 0 ) );
-    task.readyFrame.stageTimingTelemetry.insert(
-        QStringLiteral("playback_prep_gpu_tex_nr_inline_present"),
-        inlineGpuPlaybackReconTextureNoReadbackPrep );
-    task.readyFrame.stageTimingTelemetry.insert(
-        QStringLiteral("playback_prep_inline_present"),
-        inlineFastPlaybackPrep );
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2 (adversary A1 on d5ea984b and on 417d5b1d): Drop Frame OFF never
     // presents a frame inline AHEAD of an accepted frame the prep queue still owes (pending, queued, in flight or an unconsumed
     // result): presenting it would either step the display backward when the older one comes up, or force the older one to be
     // dropped. It goes through the queue instead (the general route), so frames present in acceptance order and none is lost.
+    // r3 (adversary A1 on 94c04722): nor over a displayed frame whose paint is still to come -- the GL window's or viewport's one
+    // pending slot (deferred paint, e.g. PAINT_PER_SUBMIT=0 with the GPU-tex-NR immediate drain) or the CPU pixmap. Through the queue
+    // the present waits for that paint or takes the bounded, counted escape (onPlaybackPrepResultReady); inline it would replace the
+    // unpainted serial with no escape. The surface read stays outside m_playbackPrepMutex.
     const bool everyFrameInlineQueuedBehindPrep =
         inlineFastPlaybackPrep && ui->actionPlay->isChecked() && !ui->actionDropFrameMode->isChecked()
-        && everyFramePrepQueueOwesPresent();
+        && playbackPrepEveryFrameInlineRoutesThroughQueue( everyFramePrepQueueOwesPresent(),
+                                                           displayedPlaybackSerialSubmittedUnpainted() );
+    // r3 (adversary A3 on 94c04722): the inline telemetry is written AFTER the route is decided, so a frame diverted to the queue
+    // (worker-prepared) is never counted as an inline present
+    const bool inlinePresentTaken = playbackPrepInlinePresentTaken( inlineFastPlaybackPrep, everyFrameInlineQueuedBehindPrep );
+    task.readyFrame.stageTimingTelemetry.insert(
+        QStringLiteral("playback_prep_gpu_tex_nr_inline_present"),
+        inlineGpuPlaybackReconTextureNoReadbackPrep && inlinePresentTaken );
+    task.readyFrame.stageTimingTelemetry.insert(
+        QStringLiteral("playback_prep_inline_present"),
+        inlinePresentTaken );
 
-    if( inlineFastPlaybackPrep && !everyFrameInlineQueuedBehindPrep )
+    if( inlinePresentTaken )
     {
         notePlaybackPrepOwnershipTelemetry();
         m_latestRequestedSerial.store( task.requestSerial, std::memory_order_release );

@@ -1305,7 +1305,7 @@ void GpuDisplayViewport::setPresentedImage(const QImage &image, const Presentati
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
     m_texturePresentationActive = false;
     if ( m_fallbackItem ) m_fallbackItem->setVisible(false);
-    update();
+    postPresentedSerialUpdate();
 }
 
 void GpuDisplayViewport::setPresentedRgb16(const uint16_t *imageData,
@@ -1341,7 +1341,7 @@ void GpuDisplayViewport::setPresentedRgb16(const uint16_t *imageData,
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
     m_texturePresentationActive = false;
     if ( m_fallbackItem ) m_fallbackItem->setVisible(false);
-    update();
+    postPresentedSerialUpdate();
 }
 
 void GpuDisplayViewport::setPresentedBayer16(const uint16_t *imageData,
@@ -1367,7 +1367,7 @@ void GpuDisplayViewport::setPresentedBayer16(const uint16_t *imageData,
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
     m_texturePresentationActive = false;
     if ( m_fallbackItem ) m_fallbackItem->setVisible(false);
-    update();
+    postPresentedSerialUpdate();
 }
 
 bool GpuDisplayViewport::setPresentedGpuPlaybackReconTexture(
@@ -1531,7 +1531,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconTexture(
     m_texturePresentationActive = false;
     if ( m_fallbackItem ) m_fallbackItem->setVisible(false);
     if ( madeCurrent ) doneCurrent();
-    update();
+    postPresentedSerialUpdate();
     postMs = elapsedMs() - postStartMs;
     if ( timingTarget )
     {
@@ -1978,7 +1978,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
     m_texturePresentationActive = false;
     if ( m_fallbackItem ) m_fallbackItem->setVisible(false);
     if ( madeCurrent ) doneCurrent();
-    update();
+    postPresentedSerialUpdate();
     postMs = elapsedMs() - postStartMs;
     if ( handoffMode ) *handoffMode = handoffModeValue;
     if ( timing )
@@ -2091,7 +2091,7 @@ bool GpuDisplayViewport::setPresentedAmazePostWbTexture(const float *rawFrame,
     m_texturePresentationActive = false;
     if ( m_fallbackItem ) m_fallbackItem->setVisible(false);
     if ( madeCurrent ) doneCurrent();
-    update();
+    postPresentedSerialUpdate();
     return true;
 }
 
@@ -2284,9 +2284,19 @@ void GpuDisplayViewport::setPresentationOptions(const PresentationOptions &optio
         m_processingTexturesDirty = true;
     }
     m_presentationOptions = options;
-    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2 (adversary A2 on 417d5b1d): every present stores its serial here; this
-    // is the moment the viewport took it (the presenter can return much later)
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 (adversary A2 on 94c04722): storing the serial is NOT its hand-off -- on the AMaZE route
+    // the texture is completed much later. The stamp is cleared here and taken where the update for this serial is posted
+    // (postPresentedSerialUpdate); a present that fails before that leaves no stamp (0: the caller's other stamps bound it).
+    m_presentationSerialStageTime = 0.0;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 (adversary A2 on 94c04722): every successful present ends here, after its texture or image
+// is complete: the moment the stored serial is handed off for paint, which the every-frame paint bound starts from
+// (MainWindow::everyFrameDisplayedPaintPending, via pendingSerialSubmitStageTime).
+void GpuDisplayViewport::postPresentedSerialUpdate()
+{
     m_presentationSerialStageTime = mlv_stage_timing_now();
+    update();
 }
 
 double GpuDisplayViewport::pendingSerialSubmitStageTime(const QGraphicsView *view, quint64 serial)

@@ -195,6 +195,23 @@ inline bool playbackPrepQueueOwesPresentLocked( bool pendingValid, size_t backlo
     return pendingValid || backlogSize > 0 || gate.inFlightLocked() || unconsumedResults > 0;
 }
 
+// r3 (adversary A1 on 94c04722): a Drop Frame OFF frame eligible for the inline route goes through the queue instead while the queue
+// owes a present (\a queueOwesPresent) OR the frame last handed to a surface is still unpainted there (\a displayedSerialUnpainted:
+// the GL window's or viewport's one pending slot, or the CPU pixmap). An inline present would replace that unpainted serial in the
+// surface's slot before its paint and without an escape; through the queue, the present waits for the paint or takes the bounded,
+// counted escape (onPlaybackPrepResultReady). The caller samples \a displayedSerialUnpainted outside the queue mutex.
+inline bool playbackPrepEveryFrameInlineRoutesThroughQueue( bool queueOwesPresent, bool displayedSerialUnpainted )
+{
+    return queueOwesPresent || displayedSerialUnpainted;
+}
+
+// r3 (adversary A3 on 94c04722): what the inline telemetry records -- the route the frame actually took. A frame eligible for the
+// inline route but diverted to the queue is a worker-prepared frame: neither inline field is true for it.
+inline bool playbackPrepInlinePresentTaken( bool inlineEligible, bool divertedToQueue )
+{
+    return inlineEligible && !divertedToQueue;
+}
+
 inline bool playbackPrepEveryFrameResultOvertaken( uint64_t resultSerial, uint64_t displayedSerial )
 {
     return displayedSerial != 0 && resultSerial < displayedSerial;

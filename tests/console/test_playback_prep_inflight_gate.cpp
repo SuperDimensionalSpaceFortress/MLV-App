@@ -858,8 +858,10 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     // still owes -- it goes through the queue, so the overtaken drop below is a guard that order makes unreachable
     const QString drawBody = efpoBodyBetween( source, QStringLiteral( "void MainWindow::drawFrameReady()\n{" ),
                                               QStringLiteral( "//Paintmode for gradient enabled/disabled" ) );
-    const int owesAt = drawBody.indexOf( QStringLiteral( "&& everyFramePrepQueueOwesPresent();" ) );
-    const int inlineIfAt = drawBody.indexOf( QStringLiteral( "if( inlineFastPlaybackPrep && !everyFrameInlineQueuedBehindPrep )" ) );
+    // r3 (adversary A1/A3 on 94c04722): the guard also asks whether the displayed serial is still unpainted, and the inline route is
+    // taken only on the route decision (inlinePresentTaken); EveryFrameR3WiringInlineGuardTelemetryViewportStampAndInvalidation pins the rest
+    const int owesAt = drawBody.indexOf( QStringLiteral( "&& playbackPrepEveryFrameInlineRoutesThroughQueue( everyFramePrepQueueOwesPresent()," ) );
+    const int inlineIfAt = drawBody.indexOf( QStringLiteral( "if( inlinePresentTaken )" ) );
     ASSERT_TRUE( owesAt > 0 );
     ASSERT_TRUE( inlineIfAt > owesAt );
     ASSERT_TRUE( drawBody.indexOf( QStringLiteral( "!ui->actionDropFrameMode->isChecked()" ), drawBody.indexOf( QStringLiteral( "const bool everyFrameInlineQueuedBehindPrep =" ) ) ) < owesAt );
@@ -924,8 +926,10 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     const QString viewport = efpoReadRepoFile( QStringLiteral( "platform/qt/GpuDisplayViewport.cpp" ) );
     const QString setOptions = efpoBodyBetween( viewport, QStringLiteral( "void GpuDisplayViewport::setPresentationOptions(const PresentationOptions &options)" ),
                                                 QStringLiteral( "\n}\n" ) );
-    ASSERT_TRUE( setOptions.indexOf( QStringLiteral( "m_presentationSerialStageTime = mlv_stage_timing_now();" ) )
+    // r3 (adversary A2 on 94c04722): storing the options CLEARS the stamp; it is taken where the update is posted (see the r3 wiring row)
+    ASSERT_TRUE( setOptions.indexOf( QStringLiteral( "m_presentationSerialStageTime = 0.0;" ) )
                  > setOptions.indexOf( QStringLiteral( "m_presentationOptions = options;" ) ) );
+    ASSERT_FALSE( setOptions.contains( QStringLiteral( "mlv_stage_timing_now()" ) ) );
     ASSERT_TRUE( viewport.contains( QStringLiteral( "viewport->m_presentationOptions.presentationSerial != serial ) return 0.0;" ) ) );
     ASSERT_TRUE( bound.contains( QStringLiteral( "( mlv_stage_timing_now() - submitStageTime ) * 1000.0" ) ) );
     // the window stamps the moment it takes the serial, at every place it does
@@ -1095,4 +1099,244 @@ TEST(PlaybackPrepInFlightGate, EveryFramePresentEscapeCountsOnlyAnActualPresent)
     ASSERT_TRUE( playbackPrepEveryFramePresentEscapeCounts( true, 211, 211 ) );
     ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( false, 211, 211 ) );  // the bound had not run out
     ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( true, 0, 0 ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 (adversary A1 on 94c04722; TIMING-BOUND-SWEEP). The pass's literal input: Drop Frame OFF,
+// admitted no-readback GL window, MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0 (deferred paint), MLVAPP_GPU_TEX_NR_IMMEDIATE_DRAIN_READY=1,
+// empty prep queue, serial 110 submitted at 0 ms, lookahead 111 Ready for the immediate drain at 5 ms. On 94c04722 the inline guard
+// looked only at prep-queue debt (none), so 111 went inline and replaced the unpainted 110 in the window's one pending slot, with
+// no escape. Now an unpainted displayed serial routes 111 through the queue, whose present waits for the paint or takes the
+// bounded, counted escape. Sweep 111's arrival (0..200 ms in 25 ms steps, off-grid +0.5 ms, and the literal 5 ms) against 110's
+// paint time (never, or 0..200 ms in 25 ms steps +1 ms): no inline present ever replaces an unpainted serial.
+TEST(PlaybackPrepInFlightGate, EveryFrameInlineNeverReplacesAnUnpaintedDisplayedSerialSweep)
+{
+    // the literal input
+    const bool queueOwesAt5 = false;
+    const bool unpaintedAt5 = true;
+    ASSERT_TRUE( playbackPrepEveryFrameInlineRoutesThroughQueue( queueOwesAt5, unpaintedAt5 ) );
+    ASSERT_FALSE( queueOwesAt5 );   // 94c04722's guard: queue debt alone -> 111 went inline over the unpainted 110
+    ASSERT_TRUE( playbackPrepEveryFrameHeldAfterResample( true, playback_frame_range::conformDisplayPaintPending( true, 5.0 ) ) );
+    // truth table: either debt diverts; neither keeps the inline fast route
+    for( int bits = 0; bits < 4; ++bits )
+        ASSERT_EQ( bits != 0, playbackPrepEveryFrameInlineRoutesThroughQueue( ( bits & 1 ) != 0, ( bits & 2 ) != 0 ) );
+
+    std::vector<double> arrivals;
+    for( int i = 0; i <= 8; ++i ) { arrivals.push_back( i * 25.0 ); arrivals.push_back( i * 25.0 + 0.5 ); }
+    arrivals.push_back( 5.0 );
+    std::vector<double> paints { -1.0 };   // never painted (hidden surface)
+    for( int i = 0; i <= 8; ++i ) paints.push_back( i * 25.0 + 1.0 );
+    int points = 0;
+    int unpaintedReplacedInline = 0;
+    int oldRuleReplacedUnpainted = 0;
+    int held = 0;
+    int countedEscapes = 0;
+    for( double arrivalMs : arrivals )
+    {
+        for( double paintMs : paints )
+        {
+            const bool unpainted = paintMs < 0.0 || paintMs > arrivalMs;
+            const bool diverted = playbackPrepEveryFrameInlineRoutesThroughQueue( false, unpainted );
+            if( !diverted && unpainted ) ++unpaintedReplacedInline;
+            if( unpainted ) ++oldRuleReplacedUnpainted;   // 94c04722 (queue debt only) took the inline route here
+            if( diverted )
+            {
+                ASSERT_TRUE( unpainted );
+                // the queue's present (onPlaybackPrepResultReady): held while the bound runs, else presented and counted
+                const bool pending = playback_frame_range::conformDisplayPaintPending( true, arrivalMs );
+                ASSERT_EQ( arrivalMs < playback_frame_range::kConformPaintWaitMs, pending );
+                if( pending ) ++held;
+                else
+                {
+                    ASSERT_TRUE( playbackPrepEveryFramePresentEscapeCounts( true, 111, 111 ) );
+                    ++countedEscapes;
+                }
+            }
+            else
+            {
+                ASSERT_FALSE( unpainted );   // only over a painted serial does the inline route stay
+            }
+            ++points;
+        }
+    }
+    ASSERT_EQ( static_cast<int>( arrivals.size() * paints.size() ), points );
+    ASSERT_EQ( 0, unpaintedReplacedInline );
+    ASSERT_TRUE( oldRuleReplacedUnpainted > 0 );
+    ASSERT_TRUE( held > 0 );
+    ASSERT_TRUE( countedEscapes > 0 );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 (adversary A2 on 94c04722; TIMING-BOUND-SWEEP). The pass's literal input: embedded
+// viewport, AMaZE serial 210 stores its options at 10.000 s, completes its texture and posts its update at 10.120 s, still unpainted
+// when current-generation result 211 is checked at 10.121 s. 94c04722 stamped the viewport at the options (10.000 s): the
+// earliest-stamp rule measured 121 ms and let 211 replace 210 after 1 ms of paint eligibility. The stamp is now taken where the
+// update is posted. Sweep the completion delay (0..200 ms in 25 ms steps, and the literal 120 ms) against the check time after the
+// post (0..200 ms in 25 ms steps, off-grid +0.5 ms): the bound runs kConformPaintWaitMs from the post, whatever the delay.
+TEST(PlaybackPrepInFlightGate, EveryFrameViewportPaintBoundStartsWhereTheUpdateIsPostedSweep)
+{
+    const double optionsAt = 10.000;
+    const double postedAt = 10.120;
+    const double checkAt = 10.121;
+    // the presenter's hand-off stamp is its return (after the post), the finish entry later still
+    const double start = playbackPrepEveryFramePaintBoundStart( postedAt + 0.002, postedAt + 0.001, postedAt );
+    ASSERT_TRUE( start == postedAt );
+    ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending( true, ( checkAt - start ) * 1000.0 ) );
+    const double oldStart = playbackPrepEveryFramePaintBoundStart( postedAt + 0.002, postedAt + 0.001, optionsAt );
+    ASSERT_FALSE( playback_frame_range::conformDisplayPaintPending( true, ( checkAt - oldStart ) * 1000.0 ) );   // 94c04722
+
+    std::vector<double> delays;
+    for( int i = 0; i <= 8; ++i ) delays.push_back( i * 25.0 );
+    delays.push_back( 120.0 );
+    int points = 0;
+    int oldRuleExpiredEarly = 0;
+    for( double delayMs : delays )
+    {
+        for( int step = 0; step <= 8; ++step )
+        {
+            const double afterPostMs = step * 25.0 + 0.5;
+            const double opts = 10.0;
+            const double post = opts + delayMs / 1000.0;
+            const double check = post + afterPostMs / 1000.0;
+            const double boundStart = playbackPrepEveryFramePaintBoundStart( post + 0.002, post + 0.001, post );
+            ASSERT_TRUE( boundStart == post );
+            ASSERT_EQ( afterPostMs < playback_frame_range::kConformPaintWaitMs,
+                       playback_frame_range::conformDisplayPaintPending( true, ( check - boundStart ) * 1000.0 ) );
+            const double staleStart = playbackPrepEveryFramePaintBoundStart( post + 0.002, post + 0.001, opts );
+            if( afterPostMs < playback_frame_range::kConformPaintWaitMs
+             && !playback_frame_range::conformDisplayPaintPending( true, ( check - staleStart ) * 1000.0 ) )
+                ++oldRuleExpiredEarly;
+            ++points;
+        }
+    }
+    ASSERT_EQ( static_cast<int>( delays.size() ) * 9, points );
+    ASSERT_TRUE( oldRuleExpiredEarly > 0 );
+    // a present that fails after storing its options leaves no viewport stamp (0): the other stamps bound it
+    ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( postedAt + 0.002, postedAt + 0.001, 0.0 ) == postedAt + 0.001 );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 (adversary A3 on 94c04722). The pass's literal input: Drop Frame OFF, serial 110 in prep,
+// valid inline-eligible no-readback serial 111 accepted and diverted to the worker. 94c04722 wrote both inline fields true before
+// the diversion, so the smoke summary counted an inline present for a worker-prepared frame. The fields record the route taken.
+TEST(PlaybackPrepInFlightGate, InlineTelemetryRecordsTheRouteTaken)
+{
+    const bool eligible111 = true;
+    const bool diverted111 = playbackPrepEveryFrameInlineRoutesThroughQueue( true, false );   // 110 in prep
+    ASSERT_TRUE( diverted111 );
+    ASSERT_FALSE( playbackPrepInlinePresentTaken( eligible111, diverted111 ) );
+    ASSERT_TRUE( eligible111 );   // what 94c04722 wrote into playback_prep_inline_present
+    ASSERT_TRUE( playbackPrepInlinePresentTaken( true, false ) );
+    ASSERT_FALSE( playbackPrepInlinePresentTaken( false, false ) );
+    ASSERT_FALSE( playbackPrepInlinePresentTaken( false, true ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 (adversary A4 on 94c04722). The pass's literal input: generation-7 CPU pixmap serial 210
+// submitted at 10.000 s with its paint deferred; Stop and restart in Drop Frame OFF; new-generation result 211 checked at 10.010 s
+// and again past 10.101 s while the old paint is still deferred. 94c04722's invalidation reset the displayed frame but kept 210, so
+// the every-frame predicate held 211 on 210 and then charged 210's expiry to the new session. The model mirrors
+// MainWindow::everyFrameDisplayedPaintPending (serial 0 asks about nothing); the wiring row pins that invalidation clears the serial.
+TEST(PlaybackPrepInFlightGate, EveryFrameNewPlayNeverHoldsOnThePreviousSessionsSerialSweep)
+{
+    const auto predicate = []( uint64_t displayedSerial, uint64_t unpaintedSerial, double sinceHandOffMs, bool *expired ) {
+        *expired = false;
+        if( displayedSerial == 0 || displayedSerial != unpaintedSerial ) return false;
+        const bool pending = playback_frame_range::conformDisplayPaintPending( true, sinceHandOffMs );
+        *expired = !pending;
+        return pending;
+    };
+    int oldHolds = 0;
+    int oldEscapes = 0;
+    int points = 0;
+    for( int step = 0; step <= 8; ++step )
+    {
+        const double checkMs = step * 25.0 + 0.5;   // 211's check after 210's hand-off (10.000 s)
+        bool expired = false;
+        // after the invalidation (r3): the displayed serial is 0
+        ASSERT_FALSE( predicate( 0, 210, checkMs, &expired ) );
+        ASSERT_FALSE( expired );
+        // 94c04722 kept 210
+        bool oldExpired = false;
+        if( predicate( 210, 210, checkMs, &oldExpired ) ) ++oldHolds;
+        if( oldExpired ) ++oldEscapes;
+        ++points;
+    }
+    ASSERT_EQ( 9, points );
+    ASSERT_TRUE( oldHolds > 0 );     // 211 held on the previous session's 210 (10.010 s)
+    ASSERT_TRUE( oldEscapes > 0 );   // and 210's expiry charged to the new session (past 10.101 s)
+    bool literalExpired = false;
+    ASSERT_FALSE( predicate( 0, 210, 10.0, &literalExpired ) );
+    ASSERT_FALSE( predicate( 0, 210, 101.0, &literalExpired ) );
+    ASSERT_FALSE( literalExpired );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 wiring (adversary A1-A4 on 94c04722): every row above is the production code's shape.
+TEST(PlaybackPrepInFlightGate, EveryFrameR3WiringInlineGuardTelemetryViewportStampAndInvalidation)
+{
+    const QString source = efpoReadRepoFile( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_FALSE( source.isEmpty() );
+    const QString draw = efpoBodyBetween( source, QStringLiteral( "void MainWindow::drawFrameReady()\n{" ),
+                                          QStringLiteral( "//Paintmode for gradient enabled/disabled" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    // A1: the inline guard asks the queue AND the displayed serial's surfaces (sampled outside the queue mutex)
+    const int guardAt = draw.indexOf( QStringLiteral( "const bool everyFrameInlineQueuedBehindPrep =" ) );
+    const int routesAt = draw.indexOf( QStringLiteral( "&& playbackPrepEveryFrameInlineRoutesThroughQueue( everyFramePrepQueueOwesPresent(),\n"
+                                                       "                                                           displayedPlaybackSerialSubmittedUnpainted() );" ) );
+    ASSERT_TRUE( guardAt > 0 );
+    ASSERT_TRUE( routesAt > guardAt );
+    const QString surfaces = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::displayedPlaybackSerialSubmittedUnpainted()" ),
+                                              QStringLiteral( "\n}\n" ) );
+    ASSERT_TRUE( surfaces.contains( QStringLiteral( "GpuDisplayWindow::paintPendingForSerialIfActive( m_lastDisplayedPlaybackSerial )" ) ) );
+    ASSERT_TRUE( surfaces.contains( QStringLiteral( "GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, m_lastDisplayedPlaybackSerial )" ) ) );
+    ASSERT_TRUE( surfaces.contains( QStringLiteral( "ui->graphicsView->pixmapPaintPendingForSerial( m_lastDisplayedPlaybackSerial )" ) ) );
+    ASSERT_FALSE( surfaces.contains( QStringLiteral( "m_playbackPrepMutex" ) ) );
+    // A3: the route is decided first; both inline fields are written from it, once, after it; the inline branch is that decision
+    const int takenAt = draw.indexOf( QStringLiteral( "const bool inlinePresentTaken = playbackPrepInlinePresentTaken( inlineFastPlaybackPrep, everyFrameInlineQueuedBehindPrep );" ) );
+    const int texNrFieldAt = draw.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep_gpu_tex_nr_inline_present\")," ) );
+    const int inlineFieldAt = draw.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep_inline_present\")," ) );
+    const int branchAt = draw.indexOf( QStringLiteral( "if( inlinePresentTaken )" ) );
+    ASSERT_TRUE( takenAt > routesAt );
+    ASSERT_TRUE( texNrFieldAt > takenAt );
+    ASSERT_TRUE( inlineFieldAt > takenAt );
+    ASSERT_TRUE( branchAt > inlineFieldAt && branchAt > texNrFieldAt );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "inlineGpuPlaybackReconTextureNoReadbackPrep && inlinePresentTaken );" ) ) );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "QStringLiteral(\"playback_prep_inline_present\"),\n        inlinePresentTaken );" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "QStringLiteral(\"playback_prep_inline_present\")," ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "QStringLiteral(\"playback_prep_gpu_tex_nr_inline_present\")," ) ) ) );
+    // the smoke summary counts only what the field says
+    ASSERT_TRUE( source.contains( QStringLiteral( "if( telemetryBoolValue( timing, \"playback_prep_inline_present\" ) )\n        ++m_playbackSmokePrepInlinePresentFrames;" ) ) );
+
+    // A2: the viewport clears the stamp where it stores the options and takes it where it posts the update, at every present
+    const QString viewport = efpoReadRepoFile( QStringLiteral( "platform/qt/GpuDisplayViewport.cpp" ) );
+    ASSERT_FALSE( viewport.isEmpty() );
+    const QString post = efpoBodyBetween( viewport, QStringLiteral( "void GpuDisplayViewport::postPresentedSerialUpdate()" ), QStringLiteral( "\n}\n" ) );
+    const int stampAt = post.indexOf( QStringLiteral( "m_presentationSerialStageTime = mlv_stage_timing_now();" ) );
+    ASSERT_TRUE( stampAt > 0 );
+    ASSERT_TRUE( post.indexOf( QStringLiteral( "update();" ) ) > stampAt );
+    ASSERT_EQ( 1, static_cast<int>( viewport.count( QStringLiteral( "m_presentationSerialStageTime = mlv_stage_timing_now();" ) ) ) );
+    const QString setter = QStringLiteral( "    setPresentationOptions(options);\n" );
+    const QString poster = QStringLiteral( "    postPresentedSerialUpdate();\n" );
+    const int setters = static_cast<int>( viewport.count( setter ) );
+    ASSERT_EQ( 6, setters );
+    ASSERT_EQ( setters, static_cast<int>( viewport.count( poster ) ) );
+    int from = 0;
+    for( int i = 0; i < setters; ++i )
+    {
+        const int setAt = viewport.indexOf( setter, from );
+        const int postAt = viewport.indexOf( poster, setAt );
+        const int nextSetAt = viewport.indexOf( setter, setAt + 1 );
+        ASSERT_TRUE( setAt >= 0 );
+        ASSERT_TRUE( postAt > setAt );
+        ASSERT_TRUE( nextSetAt < 0 || postAt < nextSetAt );   // each present posts its own serial's update, after storing it
+        from = setAt + 1;
+    }
+
+    // A4: invalidation clears the displayed serial with the displayed frame, before the queue is dropped
+    const QString invalidate = efpoBodyBetween( source, QStringLiteral( "void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )" ),
+                                                QStringLiteral( "\n}\n" ) );
+    const int frameResetAt = invalidate.indexOf( QStringLiteral( "    m_lastDisplayedPlaybackFrame = -1;\n" ) );
+    const int serialResetAt = invalidate.indexOf( QStringLiteral( "    m_lastDisplayedPlaybackSerial = 0;\n" ) );
+    ASSERT_TRUE( frameResetAt > 0 );
+    ASSERT_TRUE( serialResetAt > frameResetAt );
+    ASSERT_TRUE( serialResetAt < invalidate.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
+    ASSERT_TRUE( invalidate.contains( QStringLiteral( "    m_everyFramePaintSubmitSerial = 0;\n" ) ) );
+    // the only writers of the displayed serial: finishPresentedFrame (records) and the invalidation (clears)
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "    m_lastDisplayedPlaybackSerial = " ) ) ) );
 }

@@ -74,8 +74,10 @@ public:
      * presentationSerial >= serial that its paintGL() has not drawn yet (a deferred paint still to come). False when no
      * viewport is installed, serial is 0, or the viewport was never handed that frame. */
     static bool paintPendingForSerial(const QGraphicsView *view, quint64 serial);
-    /* EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2: mlv_stage_timing_now() at which the viewport took \a serial as its
-     * presentation serial (setPresentationOptions); 0 when it holds another serial or there is no viewport. GUI-thread only. */
+    /* EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2: mlv_stage_timing_now() at which the viewport handed \a serial off for
+     * paint -- r3 (adversary A2 on 94c04722): where it posts its update for that serial, after the completed-texture hand-off
+     * (postPresentedSerialUpdate), never where the options are stored; 0 when it holds another serial, has not posted that serial's
+     * update yet, or there is no viewport. GUI-thread only. */
     static double pendingSerialSubmitStageTime(const QGraphicsView *view, quint64 serial);
     static SamplingMode samplingModeFor(const QGraphicsView *view);
     static QString rendererDescriptionFor(const QGraphicsView *view);
@@ -203,6 +205,7 @@ private:
     void destroyProcessingTextures(void);
     void applySamplingMode(void);
     void setPresentationOptions(const PresentationOptions &options);
+    void postPresentedSerialUpdate(void);   // r3: stamps the hand-off of the stored serial, then posts its update
     QRectF targetRectInViewport(void) const;
     int pendingWidth(void) const;
     int pendingHeight(void) const;
@@ -229,7 +232,7 @@ private:
     int m_pendingTextureWidth;
     int m_pendingTextureHeight;
     PresentationOptions m_presentationOptions;
-    double m_presentationSerialStageTime = 0.0;   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: when m_presentationOptions was last set
+    double m_presentationSerialStageTime = 0.0;   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3: when the stored serial's update was posted
     QString m_rendererDescription;
     QOpenGLShaderProgram *m_program;
     QOpenGLTexture *m_texture;
