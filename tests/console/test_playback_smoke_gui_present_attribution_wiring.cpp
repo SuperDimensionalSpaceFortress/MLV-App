@@ -1216,7 +1216,12 @@ TEST(PlaybackPrepOwnership, EnqueueAndDequeueMoveNeverCopy)
     const int releaseAt = enqueue.indexOf(QStringLiteral("m_playbackPrepPending.requestSerial );"));
     const int storeAt = enqueue.indexOf(QStringLiteral("m_playbackPrepPending = std::move( ownedTask );"));
     ASSERT_TRUE(releaseAt >= 0 && storeAt > releaseAt);
-    ASSERT_EQ(2, enqueue.count(QStringLiteral("rebindOwnedImagePointers();")));
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (deliberate re-pin 2 -> 3): the every-frame FIFO append is a third move, also
+    // rebound; moved, never copied
+    ASSERT_EQ(3, enqueue.count(QStringLiteral("rebindOwnedImagePointers();")));
+    ASSERT_TRUE(enqueue.contains(QStringLiteral("m_playbackPrepEveryFrameBacklog.push_back( std::move( ownedTask ) );\n"
+                                                "            m_playbackPrepEveryFrameBacklog.back().rebindOwnedImagePointers();")));
+    ASSERT_FALSE(enqueue.contains(QStringLiteral("m_playbackPrepEveryFrameBacklog.push_back( ownedTask );")));
     ASSERT_TRUE(enqueue.contains(QStringLiteral("QStringLiteral(\"playback_prep_handoff_ms\")")));
     // The header takes an rvalue: a caller cannot hand it a copy by accident.
     ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/MainWindow.h"))
@@ -1226,6 +1231,9 @@ TEST(PlaybackPrepOwnership, EnqueueAndDequeueMoveNeverCopy)
     ASSERT_FALSE(loop.isEmpty());
     ASSERT_TRUE(loop.contains(QStringLiteral("task = std::move( m_playbackPrepPending );\n            task.rebindOwnedImagePointers();\n            m_playbackPrepPending = PlaybackPrepTask();")));
     ASSERT_FALSE(loop.contains(QStringLiteral("task = m_playbackPrepPending;")));
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: the FIFO's front is promoted into the head by a move, rebound
+    ASSERT_TRUE(loop.contains(QStringLiteral("m_playbackPrepPending = std::move( m_playbackPrepEveryFrameBacklog.front() );\n"
+                                             "                m_playbackPrepPending.rebindOwnedImagePointers();")));
     // The worker re-hashes the borrowed frame after its build, while the slot is still pinned.
     const int buildAt = loop.indexOf(QStringLiteral("PlaybackPrepResult result = buildPlaybackPrepResult( task, &threadState );"));
     const int hashAt = loop.indexOf(QStringLiteral("playbackPrepSampledRgb16Fnv( task.sourceImage16, task.borrowedRgb16Words )"));
