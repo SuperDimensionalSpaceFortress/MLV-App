@@ -1258,6 +1258,50 @@ TEST(CorruptFramePlayback, R4_A2p5_ASpanRetryWithSwappedShortcutPathsIsNotCounte
     ASSERT_TRUE( r4policy::runSpanTrial( wide, 1, 64, 70, &wideReference, &s ) != r4policy::Outcome::InvalidFrames );
 }
 
+// Adversary pass-7 A2 on ff5d5d47 (pure, its input): a visit at a position the row expects to be good (the frames after
+// the entry's bad frame, the span's predecessor, the seek target) that returns no picture is a damaged frame. Past its
+// bound it must refuse the row at once like any bad-frame stall, never be retried as a good frame OUT OF BOUNDS (a
+// retry could then hold on the shortcut path).
+TEST(CorruptFramePlayback, R4_A2p7_ADamagedFrameAtAGoodPositionIsNeverRetried)
+{
+    FakeR4Ops entry[2];
+    entry[0].visits = { 3.0, 3.2, 900.0, 400.0 };
+    entry[1].visits = { 3.0, 3.2, 3.0, 400.0 };
+    entry[1].markedBeforeTimer = { 5 };
+    for( FakeR4Ops &t : entry )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4, 5 };
+    }
+    r4policy::Reference reference;
+    int calls = 0;
+    const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
+    {
+        ++calls;
+        r4policy::EntrySample s;
+        return r4policy::runEntryTrial( entry[trial < 2 ? trial : 1], 4, &reference, &s );
+    } );
+    std::fprintf( stderr, "R4 A2p7 entry: row verdict %d after %d trial(s)\n", passing, calls );
+    ASSERT_EQ( -2, passing );
+    ASSERT_EQ( 1, calls );
+
+    // The span siblings: a damaged seek target, and a damaged predecessor, each past two renders.
+    FakeR4Ops seek;
+    seek.clean = 356.6;
+    seek.damaged = { 4, 5, 6, 7, 12 };
+    seek.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 900.0 };
+    seek.badBeforeVisits = true;
+    r4policy::Reference seekReference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( !r4policy::trialMayContinue( r4policy::runSpanTrial( seek, 4, 7, 12, &seekReference, &s ) ) );
+    FakeR4Ops before;
+    before.clean = 356.6;
+    before.damaged = { 3, 4, 5, 6, 7 };
+    before.visits = { 900.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    r4policy::Reference beforeReference;
+    ASSERT_TRUE( !r4policy::trialMayContinue( r4policy::runSpanTrial( before, 4, 7, 12, &beforeReference, &s ) ) );
+}
+
 // Adversary pass-5 A4 on 6f72c6e5 (pure, its input): a worker's late BAD mark persists in the fake's registry after the
 // shortcut, also when the fake's own visit counter would mark the frame only on a second visit (badAfterVisits = 2).
 TEST(CorruptFramePlayback, R4_A4p5_AWorkersLateMarkPersistsInTheFake)
