@@ -4425,6 +4425,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # the OTHER line endings than this checkout's, and (adversary-03615f38.json A1) one trailing comment: no script is classified by its bytes any more
         leg_copy.write_bytes((lf if b"\r\n" in original else lf.replace(b"\n", b"\r\n")) + b"# an alternate checkout's trailing comment\n")
         self.assertNotEqual(leg_copy.read_bytes(), original, "the premise: the copy differs from the real leg script in line endings only")
+        (leg_copy.parent / "DualVenueRunner.psm1").write_bytes((RUNNER.parent / "DualVenueRunner.psm1").read_bytes())   # r6 A5: the leg's own module, as in a real checkout
         loose = self.uncommitted_spec("cs-loose")
         args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
         args[args.index("-LegScript") + 1] = str(leg_copy)
@@ -4511,6 +4512,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         repo, specs = self.committed_spec_repo(name)
         leg = repo / "tools" / "profiling" / "dual-venue" / "fake-leg-args.ps1"
         leg.write_bytes((self.tmp / "fake-leg-args.ps1").read_bytes())
+        # r6 (adversary-63a4d54e.json A5): a leg checkout the gate reads as on carries the leg's own module beside the script, as a real checkout does (the check opens it)
+        (leg.parent / "DualVenueRunner.psm1").write_bytes((RUNNER.parent / "DualVenueRunner.psm1").read_bytes())
         return repo, specs, leg
 
     def run_plan_with_leg(self, plan: Path, leg: Path, *extra: str) -> subprocess.CompletedProcess:
@@ -10088,6 +10091,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertEqual(run_child(base / "co", DV / "DualVenueRunner.psm1", 600), ["NO_CHECK"], "control: the same script, not held")
         # A2: both admission files on disk (gate on), and a module named DualVenueRunner whose admission read makes two git reads 8 s apart under a deadline 5 s after the module loads
         (dv / "venues.json").write_text("{}\n", encoding="utf-8"); (dv / "venue-clip-consent.json").write_text("{}\n", encoding="utf-8")
+        (dv / "DualVenueRunner.psm1").write_text("# the leg's own module (r6 A5: the gate-on check opens it)\n", encoding="utf-8")
         fake = base / "fake-module" / "DualVenueRunner.psm1"; fake.parent.mkdir()
         fake.write_text("function Invoke-DvGit { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs) [Console]::Out.WriteLine('GITCALL'); [Console]::Out.Flush(); [pscustomobject]@{ exitCode = 0; bytes = [byte[]]@(); stderr = '' } }\n"
                         "function Resolve-DvAdmissionSources { param($RepoRoot, $ConsentPath, $VenueTablePath, [switch]$OfflineTestMode)\n"
@@ -10098,6 +10102,84 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertEqual(late.count("GITCALL"), 1 if "GITCALL" in late else 0, f"a module git read started after the child's deadline: {late}")
         self.assertIn("PAST_DEADLINE", late, late)
         self.assertNotIn("DONE", late, late)
+
+    def test_committed_spec_r6_a6_a_checkout_that_goes_away_during_the_first_check_is_not_no_check(self) -> None:
+        # adversary-63a4d54e.json A6: the child probed the checkout folder and opened the leg script, and only THEN decided the gate. A checkout renamed away after those probes made
+        # the admission-file probe and the git discovery read come back empty, which is the gate OFF, so the very first check answered NO_CHECK (the same answer as success) and the
+        # run went on to take a claim for a leg that cannot load. The child now probes the folder and the leg script once more before it answers NO_CHECK. Deterministic: a git.cmd
+        # ahead of git on PATH hands the call to the real git and, after git answers, renames the checkout (or the leg script). Control: the same shim moving nothing is NO_CHECK.
+        program = self._r5_child_program()
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        rows = [("checkout-renamed-after-git", "folder", "LEG_GONE "), ("leg-script-renamed-after-git", "script", "LEG_GONE "), ("control-nothing-moves", "", "NO_CHECK")]
+        for name, what, want in rows:
+            with self.subTest(row=name):
+                base = Path(tempfile.mkdtemp(prefix="r6-a6-", dir=self.case))
+                co = base / "co"; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n", encoding="utf-8")
+                shim = base / "shim"; shim.mkdir()
+                move = {"folder": f"move \"{co}\" \"{co}-away\" >nul 2>&1\r\n", "script": f"move \"{leg}\" \"{leg}.away\" >nul 2>&1\r\n", "": ""}[what]
+                (shim / "git.cmd").write_text("@echo off\r\n" f"\"{real_git}\" %*\r\n" "set e=%ERRORLEVEL%\r\n" + move + "exit /b %e%\r\n", encoding="ascii")
+                csc = uuid.uuid4().hex
+                e = dict(os.environ)
+                e["PATH"] = str(shim) + os.pathsep + os.environ.get("PATH", "")
+                e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                          f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                          f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(DV / "DualVenueRunner.psm1"), f"MLV_CSC_{csc}_SHAS": ""})
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+                lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                if what == "folder":
+                    self.assertTrue((base / "co-away").is_dir(), f"the premise: the shim ran git and renamed the checkout: {lines} {r.stderr}")
+                if what == "script":
+                    self.assertTrue(Path(str(leg) + ".away").is_file(), f"the premise: the shim ran git and renamed the leg script: {lines} {r.stderr}")
+                self.assertEqual(len(lines), 1, r.stdout + r.stderr)
+                self.assertTrue(lines[0].startswith(want), f"{name}: {lines} {r.stderr}")
+                if want == "LEG_GONE ":
+                    d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[0]]])[0]
+                    self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
+                    self.assertIn("now reads as no checkout the leg could load from", d["detail"], d)
+
+    def test_committed_spec_r6_a5_the_legs_own_module_must_open_when_the_gate_is_on(self) -> None:
+        # adversary-63a4d54e.json A5: with the gate on, the child opened only the leg script; the leg's own DualVenueRunner.psm1 (Invoke-VenueLeg.ps1:97 imports it under Stop) could be
+        # missing or held without read sharing, the check still passed with THIS runner's module, and the leg aborted inside the lease. The child now opens the module beside
+        # -LegScript for read when the gate is on: one it cannot open is LEG_GONE (UNKNOWN). The digest authority stays this runner's module (adversary-b2f435be.json A5).
+        # Control: the module there and readable, the check runs to DONE.
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r6-a5-", dir=self.case))
+        fake = base / "fake-module" / "DualVenueRunner.psm1"; fake.parent.mkdir()
+        fake.write_text("function Invoke-DvGit { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs) [pscustomobject]@{ exitCode = 0; bytes = [byte[]]@(); stderr = '' } }\n"
+                        "function Resolve-DvAdmissionSources { param($RepoRoot, $ConsentPath, $VenueTablePath, [switch]$OfflineTestMode) [pscustomobject]@{ ok = $true; headCommit = ('c' * 40); reason = '' } }\n"
+                        "Export-ModuleMember -Function *\n", encoding="utf-8")
+        for name in ("module-missing", "module-held", "control-readable"):
+            with self.subTest(row=name):
+                co = base / name; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n", encoding="utf-8")
+                (dv / "venues.json").write_text("{}\n", encoding="utf-8"); (dv / "venue-clip-consent.json").write_text("{}\n", encoding="utf-8")
+                module = dv / "DualVenueRunner.psm1"
+                if name != "module-missing":
+                    module.write_text("# the leg's own module\n", encoding="utf-8")
+                csc = uuid.uuid4().hex
+                e = dict(os.environ)
+                e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                          f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                          f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(fake), f"MLV_CSC_{csc}_SHAS": ""})
+                hold = ExclusiveHold(module) if name == "module-held" else None
+                try:
+                    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+                finally:
+                    if hold is not None:
+                        hold.release()
+                lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                if name == "control-readable":
+                    self.assertEqual(lines[0], "GATE_ON", lines)
+                    self.assertEqual(lines[-1], "DONE", lines)
+                    continue
+                self.assertEqual(len(lines), 1, f"{name}: the check went on past a leg module it cannot open: {lines} {r.stderr}")
+                self.assertTrue(lines[0].startswith("LEG_GONE the leg's module ") and "cannot be opened for read" in lines[0], f"{name}: {lines}")
+                d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[0]]])[0]
+                self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
 
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
