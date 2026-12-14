@@ -1,0 +1,14 @@
+{
+  "fixture": "tests/glsl/fixtures/amaze_k_tile_load_bayer16_ssbo_post_wb_pre_7f8741161.comp",
+  "kernel": "k_tile_load_bayer16_ssbo_post_wb",
+  "source_path": "platform/qt/GpuGlComputeAmaze.cpp",
+  "source_revision": "7f8741161^",
+  "source_revision_note": "The bare identifier `packed` was only ever in GpuGlComputeAmaze.cpp (kSrcTileLoadBayer16SsboPostWb, lines 259-260), never in GpuGlComputeRecon.cpp. On fork/master it was added by 84e4a6274 and renamed to `packedPair` by 7f8741161 (A7). The PR #1080 lineage (7146dc19^) holds the identical blob.",
+  "source_blob": "efe9c96ef5736cea1bf343a9cceb3dcb8e52692f",
+  "same_blob_at": ["7f8741161^", "7146dc19^", "84e4a6274"],
+  "other_kernels_using_packed": [],
+  "layout": "pre-r2-A32: #define GLSL_AMAZE_COMMON_HEADER R\"GLSL(...)GLSL\" and const char *kSrcX = GLSL_AMAZE_COMMON_HEADER R\"GLSL(...)GLSL\"; adjacent literals concatenate to header + body",
+  "extractor_command": "git show 7f8741161^:platform/qt/GpuGlComputeAmaze.cpp > <temp dir outside the tree>/GpuGlComputeAmaze.pre-7f8741161.cpp && python -m tools.glsl.gl_compute_glsl extract-legacy-kernel --cpp <that file> --header-macro GLSL_AMAZE_COMMON_HEADER --body-ident kSrcTileLoadBayer16SsboPostWb --out tests/glsl/fixtures/amaze_k_tile_load_bayer16_ssbo_post_wb_pre_7f8741161.comp",
+  "bytes": 4688,
+  "sha256": "3d583bc4c5c87fd06be323d3e1bfb72ae7c768c8ae901c9d112594db93bcf345"
+}
