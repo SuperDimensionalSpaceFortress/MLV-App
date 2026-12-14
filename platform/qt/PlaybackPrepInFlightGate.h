@@ -186,6 +186,15 @@ inline bool playbackPrepEveryFrameHeldAfterResample( bool heldUnderLock, bool pa
 // r2 fix iteration 1 (adversary A1 on d5ea984b): an every-frame prep result is overtaken when a NEWER request serial already reached
 // the display by another route (a later frame's inline present while this one waited in the queue). Request serials only grow, so
 // presenting it would step the display backward; it is dropped instead.
+// r2 fix iteration 2 (adversary A1 on 417d5b1d): the prep queue owes a present while anything is pending, queued behind the head, in
+// flight or unconsumed. A Drop Frame OFF frame accepted then goes through the queue, never inline ahead of it. The caller holds the
+// queue mutex.
+inline bool playbackPrepQueueOwesPresentLocked( bool pendingValid, size_t backlogSize, const PlaybackPrepInFlightGate &gate,
+                                                size_t unconsumedResults )
+{
+    return pendingValid || backlogSize > 0 || gate.inFlightLocked() || unconsumedResults > 0;
+}
+
 inline bool playbackPrepEveryFrameResultOvertaken( uint64_t resultSerial, uint64_t displayedSerial )
 {
     return displayedSerial != 0 && resultSerial < displayedSerial;

@@ -74,6 +74,9 @@ public:
      * presentationSerial >= serial that its paintGL() has not drawn yet (a deferred paint still to come). False when no
      * viewport is installed, serial is 0, or the viewport was never handed that frame. */
     static bool paintPendingForSerial(const QGraphicsView *view, quint64 serial);
+    /* EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2: mlv_stage_timing_now() at which the viewport took \a serial as its
+     * presentation serial (setPresentationOptions); 0 when it holds another serial or there is no viewport. GUI-thread only. */
+    static double pendingSerialSubmitStageTime(const QGraphicsView *view, quint64 serial);
     static SamplingMode samplingModeFor(const QGraphicsView *view);
     static QString rendererDescriptionFor(const QGraphicsView *view);
     static bool readPresentedBayer16Texture(QGraphicsView *view,
@@ -226,6 +229,7 @@ private:
     int m_pendingTextureWidth;
     int m_pendingTextureHeight;
     PresentationOptions m_presentationOptions;
+    double m_presentationSerialStageTime = 0.0;   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: when m_presentationOptions was last set
     QString m_rendererDescription;
     QOpenGLShaderProgram *m_program;
     QOpenGLTexture *m_texture;

@@ -3479,10 +3479,14 @@ bool MainWindow::everyFrameDisplayedPaintPending( bool *boundExpired )
     // r2 fix iteration 1 (adversary A8 on 61ab4b0c, A2 on d5ea984b): the earliest of the finish entry (fallback), the presenter's
     // hand-off stamp for this serial, and the GL window's own stamp of the moment it took this serial (the deferred route's real
     // hand-off, which the presenter's return can trail by a long way). Never a stamp from before the hand-off (no entry stamp).
+    // Fix iteration 2 (adversary A2 on 417d5b1d): the embedded GL viewport's own stamp too (both deferred GL surfaces).
+    const double surfaceSubmitStageTime = playbackPrepEveryFramePaintBoundStart(
+        GpuDisplayWindow::pendingSerialSubmitStageTimeIfActive( m_lastDisplayedPlaybackSerial ),
+        GpuDisplayViewport::pendingSerialSubmitStageTime( ui->graphicsView, m_lastDisplayedPlaybackSerial ), 0.0 );
     const double submitStageTime = playbackPrepEveryFramePaintBoundStart(
         m_lastDisplayedPlaybackStageTime,
         m_everyFramePaintSubmitSerial == m_lastDisplayedPlaybackSerial ? m_everyFramePaintSubmitStageTime : 0.0,
-        GpuDisplayWindow::pendingSerialSubmitStageTimeIfActive( m_lastDisplayedPlaybackSerial ) );
+        surfaceSubmitStageTime );
     const bool pending = playback_frame_range::conformDisplayPaintPending( true, ( mlv_stage_timing_now() - submitStageTime ) * 1000.0 );
     if( !pending && boundExpired ) *boundExpired = true;
     return pending;
@@ -3513,6 +3517,16 @@ bool MainWindow::everyFramePrepAdvanceHeld()
         ++m_playbackEveryFrameHoldPaintEscapes;
     }
     return displayedPaintPending;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2 (adversary A1 on 417d5b1d): whether the non-inline prep queue still owes
+// a present -- a task pending or queued behind it, the worker in flight, or a result unconsumed. drawFrameReady then routes a
+// Drop Frame OFF frame through the queue rather than inline, so it cannot overtake the older frame.
+bool MainWindow::everyFramePrepQueueOwesPresent()
+{
+    std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
+    return playbackPrepQueueOwesPresentLocked( m_playbackPrepPendingValid, m_playbackPrepEveryFrameBacklog.size(),
+                                               m_playbackPrepInFlight, m_playbackPrepResults.size() );
 }
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: at most one posted retry of onPlaybackPrepResultReady (a present deferred for the displayed
@@ -6631,17 +6645,14 @@ void MainWindow::onPlaybackPrepResultReady( void )
             true );
     }
 
-    const quint64 everyFrameSupersededSerial = m_lastDisplayedPlaybackSerial;
+    // r2 (adversary A7 on 61ab4b0c; fix iteration 1, A4 on d5ea984b; fix iteration 2, A3 on 417d5b1d): the present-paint escape
+    // counts only a result actually handed to the display, and it is counted the moment finishPresentedFrame records its serial --
+    // before that call's tail, which can reach a natural Stop and print the session summary synchronously. Armed here, disarmed
+    // after the present whatever happened (a presenter that submitted nothing never reaches finishPresentedFrame).
+    m_everyFramePresentEscapeArmedSerial = everyFramePaintEscaped ? static_cast<quint64>( result.task.requestSerial ) : 0;
+    m_everyFramePresentEscapeSupersededSerial = m_lastDisplayedPlaybackSerial;
     presentPlaybackPreparedFrame( result );
-    // r2 (adversary A7 on 61ab4b0c; fix iteration 1, adversary A4 on d5ea984b): the present-paint escape counts only a result that
-    // was actually handed to the display (finishPresentedFrame recorded its serial) -- never a stale one dropped above, nor one the
-    // presenter could not submit (present_nothing_drops)
-    if( playbackPrepEveryFramePresentEscapeCounts( everyFramePaintEscaped, m_lastDisplayedPlaybackSerial, result.task.requestSerial )
-     && m_everyFramePresentPaintEscapedSerial != everyFrameSupersededSerial )
-    {
-        m_everyFramePresentPaintEscapedSerial = everyFrameSupersededSerial;
-        ++m_playbackEveryFramePresentPaintEscapes;
-    }
+    m_everyFramePresentEscapeArmedSerial = 0;
     // CPU-S1-PACE-NEXT-LEVER-1 r3: the present is done with the developed frame (nothing keeps a
     // pointer into it past this point: it used to be freed right here), so its buffer goes back
     // to the prep worker's pool.
@@ -43027,6 +43038,18 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     // HFR-NATIVE-60FPS-FULLRES-1 r28 (CoS B1 on c4efe7e3): this frame is on screen; the tail advance below may move past it
     m_lastDisplayedPlaybackFrame = static_cast<long long>( displayFrame );
     m_lastDisplayedPlaybackSerial = static_cast<quint64>( readyFrame.requestSerial );
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2 (adversary A3 on 417d5b1d): an armed present-paint escape is counted
+    // here, as the result reaches the display, before this call's tail can stop playback and print the session summary
+    if( playbackPrepEveryFramePresentEscapeCounts( m_everyFramePresentEscapeArmedSerial != 0, m_lastDisplayedPlaybackSerial,
+                                                   m_everyFramePresentEscapeArmedSerial ) )
+    {
+        if( m_everyFramePresentPaintEscapedSerial != m_everyFramePresentEscapeSupersededSerial )
+        {
+            m_everyFramePresentPaintEscapedSerial = m_everyFramePresentEscapeSupersededSerial;
+            ++m_playbackEveryFramePresentPaintEscapes;
+        }
+        m_everyFramePresentEscapeArmedSerial = 0;
+    }
     m_lastDisplayedPlaybackStageTime = mlv_stage_timing_now();
     const int displaySourceWidth = rgb8DisplaySourceWidth > 0
         ? rgb8DisplaySourceWidth : readyFrame.renderedImageWidth;
@@ -44962,8 +44985,15 @@ void MainWindow::drawFrameReady()
     task.readyFrame.stageTimingTelemetry.insert(
         QStringLiteral("playback_prep_inline_present"),
         inlineFastPlaybackPrep );
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2 (adversary A1 on d5ea984b and on 417d5b1d): Drop Frame OFF never
+    // presents a frame inline AHEAD of an accepted frame the prep queue still owes (pending, queued, in flight or an unconsumed
+    // result): presenting it would either step the display backward when the older one comes up, or force the older one to be
+    // dropped. It goes through the queue instead (the general route), so frames present in acceptance order and none is lost.
+    const bool everyFrameInlineQueuedBehindPrep =
+        inlineFastPlaybackPrep && ui->actionPlay->isChecked() && !ui->actionDropFrameMode->isChecked()
+        && everyFramePrepQueueOwesPresent();
 
-    if( inlineFastPlaybackPrep )
+    if( inlineFastPlaybackPrep && !everyFrameInlineQueuedBehindPrep )
     {
         notePlaybackPrepOwnershipTelemetry();
         m_latestRequestedSerial.store( task.requestSerial, std::memory_order_release );

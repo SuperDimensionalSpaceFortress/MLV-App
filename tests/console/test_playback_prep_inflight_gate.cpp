@@ -838,13 +838,34 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     ASSERT_TRUE( ready.contains( QStringLiteral( "for( ;; )" ) ) );
     // r2 (adversary A7 on 61ab4b0c; fix iteration 1, A4 on d5ea984b): the present-paint escape is counted only after the generation
     // check AND the present, and only when the present handed the result to the display (its serial is the displayed one)
-    const int escapeAt = ready.indexOf( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) );
+    // fix iteration 2 (adversary A3 on 417d5b1d): armed before the present, counted in finishPresentedFrame the moment it records
+    // the serial (before its tail can stop playback and print the summary), disarmed after the present
     const int presentAt = ready.indexOf( QStringLiteral( "presentPlaybackPreparedFrame( result );" ) );
-    ASSERT_TRUE( escapeAt > ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) ) );
-    ASSERT_TRUE( escapeAt > presentAt );
-    ASSERT_TRUE( ready.indexOf( QStringLiteral( "const quint64 everyFrameSupersededSerial = m_lastDisplayedPlaybackSerial;" ) ) < presentAt );
-    ASSERT_TRUE( ready.indexOf( QStringLiteral( "playbackPrepEveryFramePresentEscapeCounts( everyFramePaintEscaped, m_lastDisplayedPlaybackSerial, result.task.requestSerial )" ) ) > presentAt );
-    ASSERT_EQ( 1, static_cast<int>( ready.count( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) ) ) );
+    const int armAt = ready.indexOf( QStringLiteral( "m_everyFramePresentEscapeArmedSerial = everyFramePaintEscaped ? static_cast<quint64>( result.task.requestSerial ) : 0;" ) );
+    ASSERT_TRUE( armAt > ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) ) );
+    ASSERT_TRUE( armAt > 0 && armAt < presentAt );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "m_everyFramePresentEscapeArmedSerial = 0;" ), presentAt ) > presentAt );
+    ASSERT_EQ( 0, static_cast<int>( ready.count( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) ) ) );
+    const int displayedAt = source.indexOf( QStringLiteral( "    m_lastDisplayedPlaybackSerial = static_cast<quint64>( readyFrame.requestSerial );\n" ) );
+    const int escapeAt = source.indexOf( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) );
+    ASSERT_TRUE( displayedAt > 0 );
+    ASSERT_TRUE( escapeAt > displayedAt );
+    const QString countBlock = source.mid( displayedAt, escapeAt - displayedAt );
+    ASSERT_TRUE( countBlock.contains( QStringLiteral( "playbackPrepEveryFramePresentEscapeCounts( m_everyFramePresentEscapeArmedSerial != 0, m_lastDisplayedPlaybackSerial," ) ) );
+    ASSERT_TRUE( countBlock.size() < 1200 );   // counted right where the serial is recorded, not after the call's tail
+    // fix iteration 2 (adversary A1 on 417d5b1d): a Drop Frame OFF frame is never presented inline ahead of a frame the prep queue
+    // still owes -- it goes through the queue, so the overtaken drop below is a guard that order makes unreachable
+    const QString drawBody = efpoBodyBetween( source, QStringLiteral( "void MainWindow::drawFrameReady()\n{" ),
+                                              QStringLiteral( "//Paintmode for gradient enabled/disabled" ) );
+    const int owesAt = drawBody.indexOf( QStringLiteral( "&& everyFramePrepQueueOwesPresent();" ) );
+    const int inlineIfAt = drawBody.indexOf( QStringLiteral( "if( inlineFastPlaybackPrep && !everyFrameInlineQueuedBehindPrep )" ) );
+    ASSERT_TRUE( owesAt > 0 );
+    ASSERT_TRUE( inlineIfAt > owesAt );
+    ASSERT_TRUE( drawBody.indexOf( QStringLiteral( "!ui->actionDropFrameMode->isChecked()" ), drawBody.indexOf( QStringLiteral( "const bool everyFrameInlineQueuedBehindPrep =" ) ) ) < owesAt );
+    const QString owes = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePrepQueueOwesPresent()" ), QStringLiteral( "\n}\n" ) );
+    ASSERT_TRUE( owes.contains( QStringLiteral( "playbackPrepQueueOwesPresentLocked( m_playbackPrepPendingValid, m_playbackPrepEveryFrameBacklog.size()," ) ) );
+    ASSERT_TRUE( owes.contains( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
     // r2 fix iteration 1 (adversary A1 on d5ea984b): an every-frame result a newer displayed serial has overtaken is dropped before
     // the present (the display never steps backward), and the next queued result gets its turn
     const int overtakenAt = ready.indexOf( QStringLiteral( "playbackPrepEveryFrameResultOvertaken( result.task.requestSerial, m_lastDisplayedPlaybackSerial )" ) );
@@ -896,7 +917,16 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     ASSERT_FALSE( bound.isEmpty() );
     ASSERT_TRUE( bound.contains( QStringLiteral( "const double submitStageTime = playbackPrepEveryFramePaintBoundStart(" ) ) );
     ASSERT_TRUE( bound.contains( QStringLiteral( "m_everyFramePaintSubmitSerial == m_lastDisplayedPlaybackSerial ? m_everyFramePaintSubmitStageTime : 0.0," ) ) );
-    ASSERT_TRUE( bound.contains( QStringLiteral( "GpuDisplayWindow::pendingSerialSubmitStageTimeIfActive( m_lastDisplayedPlaybackSerial ) );" ) ) );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "GpuDisplayWindow::pendingSerialSubmitStageTimeIfActive( m_lastDisplayedPlaybackSerial )," ) ) );
+    // fix iteration 2 (adversary A2 on 417d5b1d): the embedded GL viewport's stamp too, taken where it stores every present's serial
+    ASSERT_TRUE( bound.contains( QStringLiteral( "GpuDisplayViewport::pendingSerialSubmitStageTime( ui->graphicsView, m_lastDisplayedPlaybackSerial ), 0.0 );" ) ) );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "        surfaceSubmitStageTime );" ) ) );
+    const QString viewport = efpoReadRepoFile( QStringLiteral( "platform/qt/GpuDisplayViewport.cpp" ) );
+    const QString setOptions = efpoBodyBetween( viewport, QStringLiteral( "void GpuDisplayViewport::setPresentationOptions(const PresentationOptions &options)" ),
+                                                QStringLiteral( "\n}\n" ) );
+    ASSERT_TRUE( setOptions.indexOf( QStringLiteral( "m_presentationSerialStageTime = mlv_stage_timing_now();" ) )
+                 > setOptions.indexOf( QStringLiteral( "m_presentationOptions = options;" ) ) );
+    ASSERT_TRUE( viewport.contains( QStringLiteral( "viewport->m_presentationOptions.presentationSerial != serial ) return 0.0;" ) ) );
     ASSERT_TRUE( bound.contains( QStringLiteral( "( mlv_stage_timing_now() - submitStageTime ) * 1000.0" ) ) );
     // the window stamps the moment it takes the serial, at every place it does
     const QString window = efpoReadRepoFile( QStringLiteral( "platform/qt/GpuDisplayWindow.cpp" ) );
@@ -1043,6 +1073,17 @@ TEST(PlaybackPrepInFlightGate, EveryFrameOvertakenResultIsDroppedNeverPresentedB
     for( uint64_t displayed = 1; displayed <= 40; ++displayed )
         for( uint64_t serial = 1; serial <= 40; ++serial )
             ASSERT_EQ( serial < displayed, playbackPrepEveryFrameResultOvertaken( serial, displayed ) );
+    // fix iteration 2 (adversary A1 on 417d5b1d): the pass's literal input -- 110 computing (in flight), queue otherwise empty, 111
+    // accepted with a valid inline route: the queue owes a present, so 111 goes through the queue behind 110 (no overtake, no drop)
+    PlaybackPrepInFlightGate idle;
+    PlaybackPrepInFlightGate computing110;
+    computing110.beginLocked( 110, 10 );
+    ASSERT_TRUE( playbackPrepQueueOwesPresentLocked( false, 0, computing110, 0 ) );
+    ASSERT_FALSE( playbackPrepQueueOwesPresentLocked( false, 0, idle, 0 ) );
+    for( int bits = 0; bits < 16; ++bits )
+        ASSERT_EQ( bits != 0, playbackPrepQueueOwesPresentLocked( bits & 1, ( bits & 2 ) ? 1u : 0u, ( bits & 4 ) ? computing110 : idle,
+                                                                   ( bits & 8 ) ? 1u : 0u ) );
+    computing110.endLocked();
 }
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 1 (adversary A4 on d5ea984b): the present-paint escape counts a result only

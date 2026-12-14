@@ -12,6 +12,7 @@
 #include "PlaybackSourceAdvanceTracker.h"
 #include "PlaybackSwapInterval.h"
 #include "PreviewPaintTiming.h"
+#include "debug/StageTiming.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2283,6 +2284,16 @@ void GpuDisplayViewport::setPresentationOptions(const PresentationOptions &optio
         m_processingTexturesDirty = true;
     }
     m_presentationOptions = options;
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 2 (adversary A2 on 417d5b1d): every present stores its serial here; this
+    // is the moment the viewport took it (the presenter can return much later)
+    m_presentationSerialStageTime = mlv_stage_timing_now();
+}
+
+double GpuDisplayViewport::pendingSerialSubmitStageTime(const QGraphicsView *view, quint64 serial)
+{
+    const GpuDisplayViewport *viewport = from(view);
+    if ( !viewport || serial == 0 || viewport->m_presentationOptions.presentationSerial != serial ) return 0.0;
+    return viewport->m_presentationSerialStageTime;
 }
 
 void GpuDisplayViewport::updateProcessingTexturesIfNeeded(GpuPresentSetupTiming *setupTiming)

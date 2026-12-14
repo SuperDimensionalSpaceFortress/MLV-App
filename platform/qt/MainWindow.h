@@ -1694,6 +1694,7 @@ private:
     bool everyFramePrepAdvanceHeld();
     void postEveryFramePresentRetry();
     void postEveryFramePresentRetryIfQueued();
+    bool everyFramePrepQueueOwesPresent();
     bool renderThreadIdleNoWait( int activePlaybackTarget, uint64_t *epochOut );
     bool clearStaleStillDrawingIfIdle( int activePlaybackTarget, uint64_t epoch );
     bool waitForResizeStillDrawing( const QString &site );
@@ -2365,6 +2366,10 @@ private:
     uint64_t m_playbackEveryFramePresentPaintWaits = 0;
     uint64_t m_playbackEveryFramePresentPaintEscapes = 0;
     quint64 m_everyFramePresentPaintEscapedSerial = 0;
+    // r2 fix iteration 2 (adversary A3 on 417d5b1d): the result whose present-paint escape is counted when finishPresentedFrame
+    // records its serial (0 = none armed), and the displayed serial it superseded
+    quint64 m_everyFramePresentEscapeArmedSerial = 0;
+    quint64 m_everyFramePresentEscapeSupersededSerial = 0;
     uint64_t m_everyFramePresentPaintWaitSerial = 0;
     bool m_everyFramePresentRetryPosted = false;
     // r1 fix iteration 1 (adversary A3): the hand-off to the surface of the frame presentPlaybackPreparedFrame last presented
