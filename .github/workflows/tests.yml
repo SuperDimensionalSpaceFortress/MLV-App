@@ -1399,3 +1399,69 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qmake failed for MLVApp.pro (exit=$LASTEXITCODE)" }
           & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
+
+  glsl-offline-compile:
+    # GL-COMPUTE-GLSL-OFFLINE-STRICT-COMPILE-1. Rebuilds every GL compute kernel source the driver
+    # gets from platform/qt/GpuGlComputeAmaze.cpp (28) and GpuGlComputeRecon.cpp (19) and checks it
+    # with no GPU: a stdlib lint for layout-qualifier names used as identifiers (a strict driver
+    # rejected `packed`, which glslang accepts at #version 430), then glslang 16.7.0 in its default
+    # OpenGL mode (-S comp; never -V, -G or --target-env). Each check must also reject its own
+    # committed negative control, so a blind check fails the job. No needs, no if, no path filter.
+    name: GLSL Offline Compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: ".python-version"
+
+      - name: Run the GLSL tool unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tools/glsl -p "test_*.py" -t . -v
+
+      - name: Lint kernel identifiers (negative control must be rejected naming packed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m tools.glsl.gl_compute_glsl lint \
+            --negative-control tests/glsl/fixtures/amaze_k_tile_load_bayer16_ssbo_post_wb_pre_7f8741161.comp
+
+      - name: Install pinned glslang 16.7.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools_dir="${RUNNER_TEMP}/glslang"
+          mkdir -p "${tools_dir}"
+          curl --fail --location --retry 5 --retry-all-errors \
+            --output "${tools_dir}/glslang-16.7.0-linux-x86_64-release.tar.gz" \
+            "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-linux-x86_64-release.tar.gz"
+          cat > "${tools_dir}/SHA256SUMS" <<'EOF'
+          d0b5b4e5c49555481787cbe609dc1852e5b3c2c077d2ff2c1c1286f2d8697b9c  glslang-16.7.0-linux-x86_64-release.tar.gz
+          EOF
+          (
+            cd "${tools_dir}"
+            sha256sum -c SHA256SUMS
+            tar -xzf glslang-16.7.0-linux-x86_64-release.tar.gz bin/glslang
+          )
+          version_output="$("${tools_dir}/bin/glslang" --version)"
+          printf '%s\n' "${version_output}"
+          first_line="${version_output%%$'\n'*}"
+          test "${first_line}" = "Glslang Version: 11:16.7.0"
+          printf 'GLSLANG=%s\n' "${tools_dir}/bin/glslang" >> "${GITHUB_ENV}"
+
+      - name: Compile every kernel with glslang (negative control must fail naming union)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m tools.glsl.gl_compute_glsl check \
+            --glslang "${GLSLANG}" \
+            --negative-control tests/glsl/fixtures/amaze_k_tile_load_bayer16_ssbo_post_wb_union_mutant_9e08bee9a.comp \
+            --out-dir "${RUNNER_TEMP}/glsl"

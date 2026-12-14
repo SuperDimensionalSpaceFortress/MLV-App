@@ -1,15 +1,23 @@
-"""Offline strict compile of the GL compute kernels (GL-COMPUTE-GLSL-OFFLINE-STRICT-COMPILE-1).
+"""Offline checks of the GL compute kernels (GL-COMPUTE-GLSL-OFFLINE-STRICT-COMPILE-1).
 
 Each GL compute kernel lives in platform/qt as a C++ raw string R"GLSL( ... )GLSL". The driver
 compiles std::string(<common header>) + <body> for every entry of the static bodies[] table in
 shaderSpecs(), and GpuGlComputeContext::compileComputeProgram hands that string to glShaderSource
-unchanged. This tool rebuilds those exact sources from the .cpp files and compiles each one with
-glslangValidator in its default OpenGL GLSL mode (`-S comp`, never -V, -G or --target-env), so a
-reserved word or a syntax error fails CI without a GPU driver.
+unchanged. This tool rebuilds those exact sources from the .cpp files and runs two checks, each
+with its own negative control, so neither can pass by being blind:
+
+* `check` compiles every kernel with glslangValidator in its default OpenGL GLSL mode
+  (`-S comp`, never -V, -G or --target-env), so a reserved word or a syntax error fails CI
+  without a GPU driver. Its negative control must fail with a glslang error naming `union`.
+* `lint` (stdlib only) rejects a GLSL layout-qualifier name used as an identifier. Desktop
+  GLSL 4.30 does not reserve these names and glslang accepts them, but a strict driver
+  rejected `packed` (renamed to `packedPair` by 7f8741161). Its negative control must fail
+  naming `packed` and the .cpp line it came from.
 
 Any structural surprise fails closed: the tool refuses to guess what the driver would see.
 
     python -m tools.glsl.gl_compute_glsl extract --out-dir D
+    python -m tools.glsl.gl_compute_glsl lint --negative-control F
     python -m tools.glsl.gl_compute_glsl check --glslang EXE --negative-control F --out-dir D
 
 Exit codes: 0 green, 1 a kernel or the negative control failed, 2 a structural or usage error.
@@ -35,8 +43,21 @@ DEFAULT_RECON_CPP = REPO_ROOT / "platform" / "qt" / "GpuGlComputeRecon.cpp"
 LEADING = "\n#version 430\n"
 DELIMITER = "GLSL"
 CLOSER = ")" + DELIMITER + '"'
-NEGATIVE_CONTROL_WORD = "packed"
 GLSLANG_TIMEOUT_SEC = 120
+
+# The glslang negative control must fail with an error that quotes this token. glslang quotes
+# the offending token ("ERROR: 0:196: 'union' : Reserved word."), so a fixture path that happens
+# to contain the word cannot satisfy the check.
+COMPILE_CONTROL_WORD = "union"
+COMPILE_CONTROL_ERROR = re.compile(r"^ERROR: [^\n]*'" + COMPILE_CONTROL_WORD + r"'[^\n]*$", re.M)
+# The lint negative control must be rejected for this name.
+LINT_CONTROL_WORD = "packed"
+
+# Layout-qualifier names that desktop GLSL 4.30 does not reserve as keywords (glslang treats
+# `packed` as an identifier from #version 140 on). A strict driver may still refuse them as
+# names, so none may be used as an identifier. `shared` is also a storage qualifier in compute
+# shaders; that use is allowed (see lint_source).
+LINT_DENYLIST = ("packed", "std140", "std430", "row_major", "column_major", "shared")
 
 # Any raw-string opener, whatever its delimiter (a d-char sequence is at most 16 characters
 # and excludes space, parentheses, backslash and control characters).
@@ -47,7 +68,10 @@ TABLE_OPEN = "static const ShaderSpec bodies[] = {"
 TABLE_ENTRY = re.compile(r'\{\s*"([^"\\]*)"\s*,\s*([A-Za-z_]\w*)\s*\}')
 KERNEL_NAME = re.compile(r"k_[a-z0-9_]+")
 GLSLANG_LINE = re.compile(r"^(?:ERROR|WARNING): [^:\s]*:(\d+):", re.M)
-NEGATIVE_CONTROL_ERROR = re.compile(r"^ERROR:.*\b" + NEGATIVE_CONTROL_WORD + r"\b.*$", re.M)
+# A preprocessing number is consumed whole so the letters of `1.0e-5` or `0xffu` never read as
+# words; then identifiers; then any other single character.
+LINT_TOKEN = re.compile(r"(?P<num>\.?\d(?:[eE][+-]|[\w.])*)|(?P<word>[A-Za-z_]\w*)|(?P<punct>\S)")
+DIRECTIVE = re.compile(r"[ \t]*#[ \t]*([A-Za-z_]\w*)?")
 
 
 class ExtractError(Exception):
@@ -63,6 +87,7 @@ class Unit:
 
 AMAZE = Unit("amaze", "kGlslAmazeCommonHeader", 28)
 RECON = Unit("recon", "kGlslReconCommonHeader", 19)
+UNITS = {AMAZE.label: AMAZE, RECON.label: RECON}
 
 
 @dataclass(frozen=True)
@@ -87,6 +112,20 @@ class Kernel:
         if composed_line <= self.header_newlines:
             return self.header_line + composed_line - 1
         return self.body_line + composed_line - self.header_newlines - 1
+
+    def line_map(self) -> dict[str, int]:
+        return {
+            "header_cpp_line": self.header_line,
+            "header_newlines": self.header_newlines,
+            "body_cpp_line": self.body_line,
+        }
+
+
+@dataclass(frozen=True)
+class LintFinding:
+    line: int  # 1-based line of the composed source
+    word: str
+    text: str  # that source line, stripped
 
 
 def normalize_newlines(text: str) -> str:
@@ -252,7 +291,7 @@ def write_kernels(kernels: list[Kernel], out_dir: Path) -> list[Path]:
     return paths
 
 
-def extract_legacy_kernel(text: str, header_macro: str, body_ident: str) -> str:
+def extract_legacy_kernel(text: str, header_macro: str, body_ident: str) -> Kernel:
     """Compose one kernel of the pre-r2-A32 layout, where each body was declared as
     `const char *kSrcX = <HEADER_MACRO> R"GLSL(...)GLSL";` and the header was
     `#define <HEADER_MACRO> R"GLSL(...)GLSL"`. Adjacent literals concatenate, so the driver got
@@ -269,7 +308,173 @@ def extract_legacy_kernel(text: str, header_macro: str, body_ident: str) -> str:
     composed = headers[0].text + bodies[0].text
     if not composed.startswith(LEADING):
         raise ExtractError(f"{body_ident} does not start with {LEADING!r}")
-    return composed
+    return Kernel(
+        body_ident, "", body_ident, composed, headers[0].line, headers[0].text.count("\n"), bodies[0].line
+    )
+
+
+def rename_identifier(text: str, old: str, new: str) -> tuple[str, int]:
+    """Rename every whole-word `old` to `new`; refuse when `old` is absent or `new` is present."""
+    for word in (old, new):
+        if not re.fullmatch(r"[A-Za-z_]\w*", word):
+            raise ExtractError(f"{word!r} is not an identifier")
+    if re.search(rf"\b{re.escape(new)}\b", text):
+        raise ExtractError(f"{new!r} already occurs in the source")
+    renamed, count = re.subn(rf"\b{re.escape(old)}\b", new, text)
+    if count == 0:
+        raise ExtractError(f"{old!r} does not occur in the source")
+    return renamed, count
+
+
+def _splice_and_strip(text: str) -> tuple[str, list[int]]:
+    """Remove backslash-newline line continuations, then blank comments, keeping newlines.
+    Returns the result and, for each of its characters, its 1-based line in `text`."""
+    chars: list[str] = []
+    lines: list[int] = []
+    line = 1
+    i = 0
+    while i < len(text):
+        if text.startswith("\\\n", i):
+            line += 1
+            i += 2
+            continue
+        chars.append(text[i])
+        lines.append(line)
+        if text[i] == "\n":
+            line += 1
+        i += 1
+    spliced = "".join(chars)
+    out: list[str] = []
+    i = 0
+    while i < len(spliced):
+        if spliced.startswith("//", i):
+            end = spliced.find("\n", i)
+            end = len(spliced) if end < 0 else end
+            out.append(" " * (end - i))
+            i = end
+        elif spliced.startswith("/*", i):
+            end = spliced.find("*/", i + 2)
+            if end < 0:
+                raise ExtractError(f"line {lines[i]}: comment /* is never closed")
+            out.append(re.sub(r"[^\n]", " ", spliced[i : end + 2]))
+            i = end + 2
+        else:
+            out.append(spliced[i])
+            i += 1
+    return "".join(out), lines
+
+
+def _segments(code: str) -> list[tuple[int, int]]:
+    """Split comment-free code into spans that are tokenized on their own: each #define line is
+    one span (its tokens never pair with the code around it); every other directive (#version,
+    #if, #pragma, #error ...) is dropped, since it declares no GLSL identifier; the code between
+    directives forms the remaining spans."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    pos = 0
+    while pos <= len(code):
+        end = code.find("\n", pos)
+        end = len(code) if end < 0 else end
+        directive = DIRECTIVE.match(code, pos, end)
+        if directive is not None:
+            if start < pos:
+                spans.append((start, pos))
+            if directive.group(1) == "define":
+                spans.append((directive.end(), end))
+            start = end
+        pos = end + 1
+    if start < len(code):
+        spans.append((start, len(code)))
+    return spans
+
+
+def lint_source(text: str) -> list[LintFinding]:
+    """Every use of a LINT_DENYLIST name as an identifier: a variable, parameter, function,
+    struct, block, instance or member name, or a reference to one (a reference cannot exist
+    without a declaration). Two uses are allowed: anything inside `layout( ... )`, and `shared`
+    as a storage qualifier, i.e. directly followed by another word (a type or qualifier). A
+    name is never directly followed by a word in valid GLSL, and `x.shared` is a member name."""
+    text = normalize_newlines(text)
+    code, lines = _splice_and_strip(text)
+    source_lines = text.split("\n")
+    findings: list[LintFinding] = []
+    for start, end in _segments(code):
+        tokens = [m for m in LINT_TOKEN.finditer(code, start, end)]
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            word = token.group("word")
+            if word == "layout" and index + 1 < len(tokens) and tokens[index + 1].group() == "(":
+                depth = 0
+                index += 1
+                while index < len(tokens):
+                    depth += {"(": 1, ")": -1}.get(tokens[index].group(), 0)
+                    if depth == 0:
+                        break
+                    index += 1
+                if depth != 0:
+                    raise ExtractError(f"line {lines[token.start()]}: layout( is never closed")
+                index += 1
+                continue
+            if word in LINT_DENYLIST:
+                after = tokens[index + 1] if index + 1 < len(tokens) else None
+                before = tokens[index - 1].group() if index > 0 else ""
+                qualifier = word == "shared" and before != "." and after is not None and after.group("word")
+                if not qualifier:
+                    line = lines[token.start()]
+                    findings.append(LintFinding(line, word, source_lines[line - 1].strip()))
+            index += 1
+    return findings
+
+
+def load_line_map(fixture: Path) -> tuple[str, dict[str, int]]:
+    """The fixture's provenance (<stem>.provenance.json beside it) names the .cpp it came from
+    and how its lines map back to that file; a negative control without one fails closed."""
+    provenance = fixture.with_name(fixture.stem + ".provenance.json")
+    try:
+        data = json.loads(provenance.read_text(encoding="utf-8"))
+        mapping = data["line_map"]
+        values = {key: int(mapping[key]) for key in ("header_cpp_line", "header_newlines", "body_cpp_line")}
+        label = f"{data['source_path']}@{data['source_revision']}"
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ExtractError(f"negative control {fixture.as_posix()} has no usable line_map in {provenance.name}: {error}") from None
+    return label, values
+
+
+def _map(line_map: dict[str, int], composed_line: int) -> int:
+    return Kernel("", "", "", "", line_map["header_cpp_line"], line_map["header_newlines"], line_map["body_cpp_line"]).cpp_line(composed_line)
+
+
+def lint(args: argparse.Namespace) -> int:
+    kernels = extract_all(Path(args.amaze_cpp), Path(args.recon_cpp))
+    print(f"lint: layout-qualifier names used as identifiers ({', '.join(LINT_DENYLIST)})")
+    failures = 0
+    for kernel in kernels:
+        found = lint_source(kernel.text)
+        if not found:
+            print(f"OK   {kernel.name} ({kernel.source})")
+            continue
+        failures += 1
+        for finding in found:
+            print(
+                f"FAIL {kernel.name} line {finding.line} -> {kernel.source}:{kernel.cpp_line(finding.line)}: "
+                f"{finding.word!r} is a layout-qualifier name used as an identifier: {finding.text}"
+            )
+
+    negative = Path(args.negative_control)
+    label, line_map = load_line_map(negative)
+    found = [f for f in lint_source(_read(negative)) if f.word == LINT_CONTROL_WORD]
+    if not found:
+        print(f"FAIL negative control {negative.as_posix()} passed the lint: no {LINT_CONTROL_WORD!r} identifier found")
+        failures += 1
+    else:
+        first = found[0]
+        print(
+            f"NEGATIVE CONTROL OK: {negative.as_posix()} rejected: line {first.line} -> "
+            f"{label}:{_map(line_map, first.line)}: {first.word!r} used as an identifier: {first.text}"
+        )
+    print(f"{len(kernels)} kernels, {failures} failure(s)")
+    return 1 if failures else 0
 
 
 def run_glslang(glslang: str, path: Path) -> tuple[int, str]:
@@ -288,8 +493,23 @@ def run_glslang(glslang: str, path: Path) -> tuple[int, str]:
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
+def compile_control_verdict(code: int, log: str) -> tuple[bool, str]:
+    """The glslang negative control passes only when glslang ran, failed, and quoted `union`
+    in an ERROR line. A crash (negative exit) or an unrelated error is not proof of strictness."""
+    if code == 0:
+        return False, "negative control compiled: the compiler is not strict"
+    if code < 0:
+        return False, f"glslang did not run or crashed (exit {code}): {log}"
+    named = COMPILE_CONTROL_ERROR.search(log)
+    if named is None:
+        return False, f"failed (exit {code}) without an ERROR quoting {COMPILE_CONTROL_WORD!r}:\n{log}"
+    return True, named.group(0).strip()
+
+
 def check(args: argparse.Namespace) -> int:
     kernels = extract_all(Path(args.amaze_cpp), Path(args.recon_cpp))
+    negative = Path(args.negative_control)
+    label, line_map = load_line_map(negative)
     paths = write_kernels(kernels, Path(args.out_dir))
     try:
         version = subprocess.run(
@@ -313,40 +533,54 @@ def check(args: argparse.Namespace) -> int:
         for line in sorted({int(m.group(1)) for m in GLSLANG_LINE.finditer(log)}):
             print(f"  {kernel.name} line {line} -> {kernel.source}:{kernel.cpp_line(line)}")
 
-    negative = Path(args.negative_control)
     code, log = run_glslang(args.glslang, negative)
-    named = NEGATIVE_CONTROL_ERROR.search(log)
-    if code == 0:
-        print(f"FAIL negative control compiled: the compiler is not strict ({negative.as_posix()})")
-        failures += 1
-    elif named is None:
-        print(
-            f"FAIL negative control {negative.as_posix()} failed (exit {code}) without an error "
-            f"naming {NEGATIVE_CONTROL_WORD!r}:"
+    ok, detail = compile_control_verdict(code, log)
+    if ok:
+        mapped = ", ".join(
+            f"line {n} -> {label}:{_map(line_map, n)}"
+            for n in sorted({int(m.group(1)) for m in GLSLANG_LINE.finditer(detail)})
         )
-        print(log)
-        failures += 1
+        print(f"NEGATIVE CONTROL OK: {negative.as_posix()} rejected: {detail} ({mapped})")
     else:
-        print(f"NEGATIVE CONTROL OK: {negative.as_posix()} rejected: {named.group(0).strip()}")
+        print(f"FAIL negative control {negative.as_posix()}: {detail}")
+        failures += 1
 
     print(f"{len(kernels)} kernels, {failures} failure(s)")
     return 1 if failures else 0
+
+
+def _write_fixture(out: Path, kernel: Kernel, text: str) -> None:
+    data = text.encode("utf-8")
+    out.write_bytes(data)
+    print(f"wrote {out.as_posix()} sha256={hashlib.sha256(data).hexdigest()} bytes={len(data)}")
+    print(f"source kernel sha256={hashlib.sha256(kernel.text.encode('utf-8')).hexdigest()}")
+    print(f"line_map={json.dumps(kernel.line_map())}")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.glsl.gl_compute_glsl", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    def add_sources(p: argparse.ArgumentParser) -> None:
+    def add_sources(p: argparse.ArgumentParser, out_dir: bool = True) -> None:
         p.add_argument("--amaze-cpp", default=str(DEFAULT_AMAZE_CPP))
         p.add_argument("--recon-cpp", default=str(DEFAULT_RECON_CPP))
-        p.add_argument("--out-dir", required=True)
+        if out_dir:
+            p.add_argument("--out-dir", required=True)
 
     add_sources(sub.add_parser("extract", help="write <kernel>.comp and manifest.json"))
     check_parser = sub.add_parser("check", help="extract, compile every kernel, prove strictness")
     add_sources(check_parser)
     check_parser.add_argument("--glslang", required=True)
     check_parser.add_argument("--negative-control", required=True)
+    lint_parser = sub.add_parser("lint", help="reject layout-qualifier names used as identifiers")
+    add_sources(lint_parser, out_dir=False)
+    lint_parser.add_argument("--negative-control", required=True)
+    one = sub.add_parser("extract-kernel", help="write one kernel, optionally with one identifier renamed")
+    one.add_argument("--cpp", required=True)
+    one.add_argument("--unit", required=True, choices=sorted(UNITS))
+    one.add_argument("--kernel", required=True)
+    one.add_argument("--rename", metavar="OLD=NEW")
+    one.add_argument("--out", required=True)
     legacy = sub.add_parser("extract-legacy-kernel", help="compose one kernel of the old macro layout")
     legacy.add_argument("--cpp", required=True)
     legacy.add_argument("--header-macro", required=True)
@@ -360,12 +594,26 @@ def main(argv: list[str] | None = None) -> int:
             write_kernels(kernels, Path(args.out_dir))
             print(f"extracted {len(kernels)} kernels to {Path(args.out_dir).as_posix()}")
             return 0
-        if args.command == "extract-legacy-kernel":
-            composed = extract_legacy_kernel(_read(Path(args.cpp)), args.header_macro, args.body_ident)
-            data = composed.encode("utf-8")
-            Path(args.out).write_bytes(data)
-            print(f"wrote {args.out} sha256={hashlib.sha256(data).hexdigest()} bytes={len(data)}")
+        if args.command == "extract-kernel":
+            cpp = Path(args.cpp)
+            matches = [k for k in extract_unit(_read(cpp), UNITS[args.unit], cpp.as_posix()) if k.name == args.kernel]
+            if len(matches) != 1:
+                raise ExtractError(f"{cpp.as_posix()}: no kernel named {args.kernel!r}")
+            text = matches[0].text
+            if args.rename:
+                old, sep, new = args.rename.partition("=")
+                if not sep:
+                    raise ExtractError("--rename takes OLD=NEW")
+                text, count = rename_identifier(text, old, new)
+                print(f"renamed {old} -> {new} ({count} occurrence(s))")
+            _write_fixture(Path(args.out), matches[0], text)
             return 0
+        if args.command == "extract-legacy-kernel":
+            kernel = extract_legacy_kernel(_read(Path(args.cpp)), args.header_macro, args.body_ident)
+            _write_fixture(Path(args.out), kernel, kernel.text)
+            return 0
+        if args.command == "lint":
+            return lint(args)
         return check(args)
     except ExtractError as error:
         print(f"ERROR {error}", file=sys.stderr)
