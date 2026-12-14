@@ -7466,6 +7466,9 @@ def test_r11_f3_a_resolver_whose_job_assignment_ends_past_its_deadline_is_never_
     r = run_lane(cmd, env, timeout=140)
     q = json.loads(receipt.read_text(encoding="utf-8"))
     assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "timed out" in q["failure"], (q.get("failure"), r.stdout[-1500:])
+    # The typed reason names WHERE the deadline was caught: before the resume. (The r10 launcher resumed the child and only then found the
+    # wait budget spent, so its failure read 'resolver timed out after ...' and the resolver had already been released to run.)
+    assert "before the resolver was resumed" in q["failure"], q["failure"]
     time.sleep(2)
     assert not marker.exists(), "the resolver ran although its deadline had passed before it was resumed"
 
