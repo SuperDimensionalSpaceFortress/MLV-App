@@ -12673,7 +12673,9 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             if (parent / leaf).exists():
                 bad.append({"row": name, "spec": spec, "rc": out.returncode, "why": f"the drive form's {leaf} was made", "stderr": out.stderr.strip()[-300:]})
         self.assertEqual(bad, [], f"{len(bad)} rows refused or misplaced, first: {bad[:3]}")
-        # the helper keeps \\?\ for a segment the drive form would rewrite (a trailing dot), and returns the long form for an alias
+        # the helper keeps \\?\ for a segment the drive form would rewrite (a trailing dot), and returns the drive form for an alias.
+        # r10 (hosted CI run 49195096843): it returns that drive form AS SPELLED, alias kept: GetFullPath's expansion renamed every ancestor too (the runner's TEMP is
+        # C:\Users\RUNNER~1\...), so the run reported paths in a spelling the caller never gave.
         src = RUNNER.read_text(encoding="utf-8")
         fn_at = src.index("function Test-DvSameSpelling(")
         fns = src[fn_at:src.index("\n$dlWriteStarted = $false\n")]
@@ -12682,8 +12684,65 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe], capture_output=True, text=True, timeout=120)
         self.assertIn("R1=True", p.stdout, p.stdout + p.stderr)
         r2 = next((ln[3:] for ln in p.stdout.splitlines() if ln.startswith("R2=")), "")
-        self.assertEqual(os.path.normcase(r2), os.path.normcase(str(target)), p.stdout + p.stderr)   # (the leaf's on-disk case is whatever the last row made)
-        self.assertNotIn("~", r2, "the alias is expanded")
+        self.assertEqual(r2, f"{short}\\run", p.stdout + p.stderr)
+        self.assertIn("~", r2, "the alias is kept as the caller spelled it")
+
+    def test_deadline_utc_run_dir_canonicalisation_keeps_8_3_aliases_and_matches_get_full_path_name_on_generated_spellings(self) -> None:
+        # r10 (hosted CI run 49195096843: 17 tests red on bc528c62, every one passing on a host whose TEMP has no '~'): the runner's TEMP is the 8.3 alias
+        # C:\Users\RUNNER~1\..., and the setup's GetFullPath EXPANDED it (and every other existing alias), so the run dir and every path the run reports or compares with the
+        # caller's own spelling of its inputs (RECEIPT_PERSIST_FAILED file=, BATCH_WRITE_REFUSED file=, the output zone) changed spelling. DIFFERENTIAL test over generated
+        # -RunDir spellings rooted at an existing 8.3 alias (plain, FileSystem-qualified, and \\?\ for a tail the drive form keeps): the run dir the runner's own setup lines
+        # use must equal the exact oracle, GetFullPathNameW of the given text (Python's os.path.abspath, which never expands an alias), with no trailing separator; a \\?\
+        # row must equal its drive form as spelled. bc528c62 is RED (the rows come back in the long form).
+        import ctypes
+        import random
+        parent = self.case / "r10 short-name alias parent directory"
+        parent.mkdir()
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(parent), buf, 1024)
+        short = buf.value if n else ""
+        if "~" not in Path(short).name:
+            self.skipTest(f"this volume made no 8.3 alias for {parent} (got {short!r})")
+        rnd = random.Random(20261214)
+        tokens = ["run", "d~1", "x~y", "ALONGD~1", "k", "~"]
+        rows = []
+        for i in range(60):
+            form = ("plain", "fs", "ext")[i % 3]
+            parts, depth = [], 0
+            for _ in range(rnd.randint(1, 4)):
+                c = rnd.random()
+                if form != "ext" and c < 0.12 and depth > 0:
+                    parts.append("..")
+                    depth -= 1
+                elif form != "ext" and c < 0.22:
+                    parts.append(".")
+                elif form != "ext" and c < 0.30:
+                    parts.append("")   # a doubled separator
+                else:
+                    parts.append(f"{rnd.choice(tokens)}{i}")
+                    depth += 1
+            parts.append(f"leaf~{i}")
+            sep = "\\" if form == "ext" else rnd.choice(["\\", "/"])
+            given = short + sep + sep.join(parts)
+            spec = {"plain": given, "fs": f"FileSystem::{given}", "ext": f"FileSystem::\\\\?\\{given}"}[form]
+            rows.append((i, form, spec, os.path.abspath(given).rstrip("\\")))
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        script = ("function Stop-Usage([string]$Message) { throw \"BATCH_USAGE $Message\" }\n"
+                  "function Invoke-Setup([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\nreturn $RunDir }\n"
+                  f"Set-Location -LiteralPath '{psq(self.case)}'\n")
+        for i, _, spec, _ in rows:
+            script += f"try {{ [Console]::Out.WriteLine('ROW|{i}|' + (Invoke-Setup '{psq(spec)}')) }} catch {{ [Console]::Out.WriteLine('ERR|{i}|' + $_.Exception.Message) }}\n"
+        ps1 = self.case / "r10-alias-spellings.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {int(ln.split("|")[1]): ln.split("|", 2)[2] for ln in out.stdout.splitlines() if ln.startswith(("ROW|", "ERR|"))}
+        same = lambda a, b: a[:1].lower() == b[:1].lower() and a[1:] == b[1:]   # (a drive letter is case-insensitive; everything after it is compared exactly)
+        bad = [{"row": i, "form": form, "spec": spec, "got": got.get(i), "want": want} for i, form, spec, want in rows
+               if got.get(i) is None or not same(got[i].rstrip("\\"), want) or not Path(want, "batch-jobs").is_dir()]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} wrong, first: {bad[:4]}\n{out.stderr[-2000:]}")
+        self.assertTrue(all("~" in got[i] for i, _, _, _ in rows), "every run dir keeps the caller's alias")
 
     def test_deadline_utc_run_dir_drive_form_filter_matches_an_exact_ordinal_oracle_on_generated_segments(self) -> None:
         # r9 (adversary-a915a1f7.json A1 + A2, introduced): Get-DvDriveFormOf kept the \\?\ form (so the setup refused the run dir from Env: with

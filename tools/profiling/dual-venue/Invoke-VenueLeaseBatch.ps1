@@ -532,6 +532,20 @@ function Test-DvSameSpelling([string]$A, [string]$B) {
 # read 'run.' + U+00AD (a soft hyphen) as a trailing dot and '.' + U+00AD as a '.' segment, so the \\?\ form was kept and refused from Env:.
 # r9 iteration 1 (adversary-c45a9d7b.json A1): the extension rule ('NUL.txt' is NUL) is for those documented names only; CONIN$ and CONOUT$ are devices only when spelled
 # whole, so 'CONIN$.txt' and 'CONOUT$.log' are ordinary names and keep the drive form.
+# r10 (hosted CI run 49195096843, the runner's TEMP is C:\Users\RUNNER~1\...): GetFullPath also EXPANDS every existing 8.3 alias in the path (.NET calls GetLongPathName
+# whenever the normalised text holds '~'), so the run dir was renamed to its long form and every path the run reports (runDir, RECEIPT_PERSIST_FAILED file=, BATCH_WRITE_REFUSED
+# file=) and every output-zone comparison against the caller's own spelling of its inputs stopped matching, where the base kept the caller's spelling (Resolve-Path never
+# expands). Both canonicalisations here are now LEXICAL only (GetFullPathName: separators, '.', '..', doubled separators, trailing dots and spaces): each '~' is held as a
+# private-use character the text does not contain, which GetFullPathName treats as an ordinary character, and put back afterwards, so no alias is expanded. A \\?\ drive
+# path that passes the filter above is therefore used in its drive form exactly as spelled, 8.3 aliases included, as a plain run dir is. $null when the text already holds
+# every private-use character (no hold is free).
+function Get-DvFullPathAsSpelled([string]$Path) {
+    for ($h = 0xE000; $h -le 0xF8FF; $h++) {
+        $hold = [char]$h
+        if ($Path.IndexOf($hold) -lt 0) { return [IO.Path]::GetFullPath($Path.Replace('~', $hold)).Replace($hold, '~') }
+    }
+    return $null
+}
 function Get-DvDriveFormOf([string]$Inner) {
     if ($Inner.Contains('/')) { return $null }
     $segs = $Inner.Substring(3).Split('\')
@@ -541,8 +555,8 @@ function Get-DvDriveFormOf([string]$Inner) {
         if ([string]::Equals($s, '.', [StringComparison]::Ordinal) -or [string]::Equals($s, '..', [StringComparison]::Ordinal) -or $s.EndsWith('.', [StringComparison]::Ordinal) -or $s.EndsWith(' ', [StringComparison]::Ordinal)) { return $null }
         if ([regex]::IsMatch($s, '\A(?:(?:CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\..*)?|CONIN\$|CONOUT\$)\z', [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Singleline')) { return $null }
     }
-    $full = [IO.Path]::GetFullPath($Inner)
-    if ($full.Length -lt 3 -or -not (Test-DvSameSpelling $full.Substring(0, 3) $Inner.Substring(0, 3))) { return $null }
+    $full = Get-DvFullPathAsSpelled $Inner
+    if ($null -eq $full -or $full.Length -lt 3 -or -not (Test-DvSameSpelling $full.Substring(0, 3) $Inner.Substring(0, 3))) { return $null }
     return $full
 }
 $dlWriteStarted = $false
@@ -550,7 +564,9 @@ try {
     $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
     if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
-    $RunDir = [IO.Path]::GetFullPath($RunDir)
+    $rdFull = Get-DvFullPathAsSpelled $RunDir
+    if ($null -eq $rdFull) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' holds every private-use character, so it cannot be canonicalised without expanding its 8.3 aliases; nothing was written" }
+    $RunDir = $rdFull
     if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z') { $rdDriveForm = Get-DvDriveFormOf $Matches[1]; if ($null -ne $rdDriveForm) { $RunDir = $rdDriveForm } }
     $rdReadProvider = $null; $rdReadDrive = $null
     $rdRead = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive) } catch { $null })
