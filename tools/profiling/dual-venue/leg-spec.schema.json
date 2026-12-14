@@ -109,9 +109,10 @@
       "description": "Required when legType is 'export' (EXPORT-VENUE-LEG-1), refused on any other leg. An export leg runs one headless CPU batch export of the clip on the venue and publishes only its batch log, its stage profile or stage-timing log, an output manifest and summary.json; the exported frames never leave the venue. For an export leg playSeconds is the clip-length floor (the length gate the job applies to the clip, nothing is played) and maxFrames is the measured window."
     },
     "autoSession": {
-      "type": "object", "required": ["lookFlavor"], "additionalProperties": false,
+      "type": "object", "required": ["lookFlavor", "nativeFpsMilli"], "additionalProperties": false,
       "properties": {
-        "lookFlavor": { "enum": ["classic", "cinematic", "film", "vision50d", "alexa"], "description": "MLVAPP_AUTO_SESSION_SMOKE_FLAVOR: the Look Assist flavor the app's auto-session smoke grades the clip with (Look Assist is always on in that smoke)." }
+        "lookFlavor": { "enum": ["classic", "cinematic", "film", "vision50d", "alexa"], "description": "MLVAPP_AUTO_SESSION_SMOKE_FLAVOR: the Look Assist flavor the app's auto-session smoke grades the clip with (Look Assist is always on in that smoke)." },
+        "nativeFpsMilli": { "type": "integer", "minimum": 1000, "maximum": 1000000, "description": "The clip's native frame rate in thousandths of a frame per second (23976 for 23.976 fps). A PASS needs source_frames >= max(20, ceil(9/10 x playSeconds x nativeFpsMilli / 1000)); the committed spec, never the job's summary, supplies it (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r6, adversary-93f4d3e9 A2)." }
       },
       "description": "Required when legType is 'auto-session' (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1), refused on any other leg. An auto-session leg runs the app's own auto-session smoke (MainWindow::maybeStartAutoSessionSmokeFromEnv): no argument and no automation flag, so main.cpp's normal_gui is true and playback_backend::applyAtStartup resolves the persisted setting on a run-scoped settings store. The smoke forces Full preview, scale 1 and full screen; a one-clip session runs no mid-clip windowed toggle (MainWindow.cpp: the toggle runs only on rows 2 and 5). The evidence is the run log's playback_backend start record, one auto_session_smoke.clip_report and one summary, read fail closed."
     },

@@ -7100,7 +7100,9 @@ $script:AutoSessionMaxPlaySeconds = 120
 $script:AutoSessionMaxNativeFpsMilli = 1000000
 # r6 (adversary-ff5bdbac A1): the tokens that are ONLY persisted settings (never a route); one names an auto-session leg and nothing else
 $script:AutoSessionSettingOnlyTokens = @('auto')
-$script:AutoSessionFields = @('lookFlavor')
+$script:AutoSessionFields = @('lookFlavor', 'nativeFpsMilli')
+# r6 (adversary-93f4d3e9 A2): the committed spec names the clip's native fps (thousandths); at least 1 fps
+$script:AutoSessionMinNativeFpsMilli = 1000
 $script:AutoSessionExcludedKeys = @('look', 'export', 'displayMode', 'generatorArgs', 'visualCapture', 'visualCaptureOptOutReason', 'acceptedEffectiveScale', 'presentTearingExpectedReason')
 # The files an auto-session job publishes (besides thumbs\thumb_<nn>_<name>.png): its summary, the app's run log, and the settings store before and after the run
 $script:AutoSessionEvidenceFiles = @('summary.json', 'run.log', 'settings-seed.ini', 'settings-after.ini')
@@ -7149,6 +7151,9 @@ function Get-DvAutoSessionShapeRefusal {
     }
     $flavor = Get-DvProp $autoProp.Value 'lookFlavor'
     if (-not ($flavor -is [string] -and (Test-DvOrdinalIn $flavor $script:AutoSessionFlavors))) { return "autoSession.lookFlavor must be one of $($script:AutoSessionFlavors -join ', ') (it is $(ConvertTo-Json -InputObject $flavor -Compress -Depth 3))" }
+    # r6 (adversary-93f4d3e9 A2): the source-frame floor's native fps comes from the committed spec, so the spec must name it (a whole number of thousandths)
+    $fpsMilli = Get-DvProp $autoProp.Value 'nativeFpsMilli'
+    if (-not (($fpsMilli -is [int] -or $fpsMilli -is [long]) -and $fpsMilli -ge $script:AutoSessionMinNativeFpsMilli -and $fpsMilli -le $script:AutoSessionMaxNativeFpsMilli)) { return "autoSession.nativeFpsMilli must be the clip's native fps in thousandths, a whole number from $($script:AutoSessionMinNativeFpsMilli) to $($script:AutoSessionMaxNativeFpsMilli) (it is $(ConvertTo-Json -InputObject $fpsMilli -Compress -Depth 3))" }
     $null
 }
 
@@ -7239,6 +7244,23 @@ function Get-DvAutoSessionMessages {
         if ($msg.StartsWith($Marker + ' ', [StringComparison]::Ordinal) -or [string]::Equals($msg, $Marker, [StringComparison]::Ordinal)) { $out.Add($msg) }
     }
     foreach ($m in $out) { $m }
+}
+
+function Get-DvAutoSessionUnreadableRecordCount {
+    # r6 (adversary-93f4d3e9 A3): how many run-log lines name an auto-session or playback_backend record (their message, prefix stripped, starts with
+    # auto_session_smoke or playback_backend) while Get-DvLogRecordBody refuses their location (LOCATION_UNREADABLE). Every such line is a record the reader cannot read.
+    param([AllowNull()][AllowEmptyString()][string]$LogText)
+    if ([string]::IsNullOrEmpty($LogText)) { return 0 }
+    $n = 0
+    foreach ($rawLine in ($LogText -split "`r?`n")) {
+        $line = Get-DvLogRecordBody -Line $rawLine
+        if (-not $line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { continue }
+        $msg = $rawLine
+        $pm = [regex]::Match($rawLine, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
+        if ($pm.Success) { $msg = $pm.Groups['m'].Value }
+        if ($msg.StartsWith('auto_session_smoke', [StringComparison]::Ordinal) -or $msg.StartsWith('playback_backend', [StringComparison]::Ordinal)) { $n++ }
+    }
+    $n
 }
 
 function Get-DvAutoSessionRecordOrder {
@@ -7389,6 +7411,10 @@ function Get-DvAutoSessionEvidence {
     $orderMarkers = @(@('playback_backend setting=', 'the playback_backend start record'), @('auto_session_smoke.begin', 'auto_session_smoke.begin'),
                       @('auto_session_smoke.clip_report', 'auto_session_smoke.clip_report'), @('auto_session_smoke.summary', 'auto_session_smoke.summary'))
     $orderAt = Get-DvAutoSessionRecordOrder -LogText $LogText -Prefixes @($orderMarkers | ForEach-Object { $_[0] })
+    # r6 (adversary-93f4d3e9 A3): a line whose Qt location is unreadable supplies no record (Get-DvAutoSessionMessages skips it), so an error, timeout, backend
+    # change or second clip_report written that way vanished and the session read PASS. Such a line naming a session or backend record is refused instead.
+    $unreadable = Get-DvAutoSessionUnreadableRecordCount -LogText $LogText
+    if ($unreadable -gt 0) { $invalid.Add("RECORD_UNREADABLE: $unreadable auto_session_smoke / playback_backend record(s) carry an unreadable location suffix, so the session's records cannot all be read") }
     for ($j = 1; $j -lt $orderMarkers.Count; $j++) {
         for ($i = 0; $i -lt $j; $i++) {
             if ($orderAt[$i] -ge 0 -and $orderAt[$j] -ge 0 -and $orderAt[$i] -ge $orderAt[$j]) { $invalid.Add("SESSION_ORDER_UNBOUND: $($orderMarkers[$j][1]) (line $($orderAt[$j] + 1)) does not follow $($orderMarkers[$i][1]) (line $($orderAt[$i] + 1)); the records do not describe one session in the app's order") }
@@ -7400,9 +7426,20 @@ function Get-DvAutoSessionEvidence {
     $begins = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'auto_session_smoke.begin')
     if ($begins.Count -ne 1) { $invalid.Add("SESSION_UNBOUND: the run log carries $($begins.Count) auto_session_smoke.begin lines; exactly one session start binds the leg") }
     else {
-        $bg = ConvertFrom-DvAutoSessionFields $begins[0]
-        if (@($bg.repeated).Count -gt 0) { $invalid.Add("SESSION_UNBOUND: the begin line repeats $(@($bg.repeated) -join ', ')") }
-        if ($bg.malformed) { $invalid.Add('SESSION_UNBOUND: the begin line is not a sequence of key=value fields (or holds a hidden character), so it binds nothing') }
+        # r6 (adversary-93f4d3e9 A1): the app writes the begin record in ONE fixed shape, `auto_session_smoke.begin dir=%1 imported=%2 target_clips=%3 play_sec=%4
+        # flavor=%5` (MainWindow.cpp), with dir UNQUOTED (a run directory may hold spaces). So begin is read by that exact grammar, not the key=value scanner: dir
+        # takes everything up to the LAST ` imported=` that the four fixed fields follow to the end, because the app writes its own fields after the directory
+        # (a `imported=1` inside the dir text is never the session's).
+        $bgMatch = [regex]::Match($begins[0], '^auto_session_smoke\.begin dir=(?<dir>.*) imported=(?<imported>[^\s"]*) target_clips=(?<target_clips>[^\s"]*) play_sec=(?<play_sec>[^\s"]*) flavor=(?<flavor>[^\s"]*)(?![\s\S])')
+        if ($bgMatch.Success -and -not (Test-DvAutoSessionHasHiddenChar $begins[0])) {
+            $bgFields = [ordered]@{}
+            foreach ($k in 'dir', 'imported', 'target_clips', 'play_sec', 'flavor') { $bgFields[$k] = $bgMatch.Groups[$k].Value }
+            $bg = [pscustomobject]@{ fields = $bgFields; repeated = @(); malformed = $false }
+        }
+        else {
+            $bg = [pscustomobject]@{ fields = [ordered]@{}; repeated = @(); malformed = $true }
+            $invalid.Add('SESSION_UNBOUND: the begin line is not the app''s begin record (dir= imported= target_clips= play_sec= flavor=, in that order, no hidden character), so it binds nothing')
+        }
         $wantPlay = $(if ($PlaySeconds -is [int] -or $PlaySeconds -is [long]) { [long]$PlaySeconds } else { $null })
         foreach ($pair in @(@('imported', [long]1), @('target_clips', [long]1), @('play_sec', $wantPlay))) {
             $got = $(if ($bg.fields.Contains($pair[0])) { Get-DvAutoSessionInt ([string]$bg.fields[$pair[0]]) } else { $null })
@@ -7741,7 +7778,7 @@ function Test-DvAutoSessionReceiptValid {
         else {
             $ev = Get-DvAutoSessionEvidence -Backend $backend -LogText ([string]$texts['run.log']) -ClipFileName ([string](Get-DvProp $summary 'clipViewName')) -AppExitCode (Get-DvProp $summary 'appExitCode') -ThumbCount $thumbOk `
                 -PlaySeconds (Get-DvProp $contract 'playSeconds') -LookFlavor ([string](Get-DvProp (Get-DvProp $contract 'autoSession') 'lookFlavor')) `
-                -NativeFpsMilli (Get-DvProp $summary 'nativeFpsMilli')
+                -NativeFpsMilli (Get-DvProp (Get-DvProp $contract 'autoSession') 'nativeFpsMilli')   # r6 (adversary-93f4d3e9 A2): the committed spec's, never the summary's
             if (-not (Test-DvJsonEquivalent (Get-DvProp $Receipt 'metrics') (ConvertFrom-Json (ConvertTo-Json $ev.metrics -Depth 8 -Compress)))) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: the receipt metrics are not the auto-session metrics of the hashed run log') }
             if ([string](Get-DvProp $block 'backendLine') -cne [string]$ev.backendLine) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: autoSession.backendLine is not the hashed run log''s') }
             $role = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'role')

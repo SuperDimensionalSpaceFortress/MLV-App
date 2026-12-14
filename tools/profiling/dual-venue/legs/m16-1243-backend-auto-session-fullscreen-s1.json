@@ -8,7 +8,7 @@
   "backends": ["auto"],
   "scaleFactor": 1,
   "timeouts": { "queueWaitSec": 900, "extraClaimedWaitSec": 600 },
-  "autoSession": { "lookFlavor": "cinematic" },
+  "autoSession": { "lookFlavor": "cinematic", "nativeFpsMilli": 23976 },
   "criteria": {
     "acceptance": {
       "auto": [
