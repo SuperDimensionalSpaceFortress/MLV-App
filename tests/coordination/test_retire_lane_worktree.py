@@ -4432,6 +4432,14 @@ UNRESOLVED_EXECUTED_SITES = {
          "Invoke-Lane.ps1, never passes it, and the child guards it with `if ($q.prelude)`); only test_coordination_guardrails.py "
          "passes a literal, to make the child hang, exit non-zero, kill itself or print a chosen stdout. It runs inside the "
          "synchronous child, under the same deadline"),
+        ("& ([scriptblock]::Create($body)) $p $tree",
+         "PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1 r3 (r2 pass on 8753278e A2): inside the single-quoted .AddScript literal "
+         "of Start-LaneBoundedChildKill. $body is [string]$script:LANE_BOUNDED_CHILD_KILL_HOOK, the kill test seam: the file resets "
+         "it to $null at load and only test_coordination_guardrails.py sets it, to a { } literal that stands in for Process.Kill "
+         "(sleeps, throws or kills). It is re-created in the kill's own runspace so a seam that blocks is bounded like the real "
+         "kill; the production path (hook $null) runs a compiled Process.Kill delegate and builds no string. No production "
+         "caller (Invoke-Lane.ps1) sets the hook "
+         "(test_launcher_census_the_refusal_kill_seam_is_classified_per_site_and_a_third_executed_string_still_fails)"),
     ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
         ("& $command[0] -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '$ready'",
