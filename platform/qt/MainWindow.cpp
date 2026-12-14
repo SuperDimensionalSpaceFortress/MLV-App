@@ -34047,6 +34047,14 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
     waitForRenderThreadIdleBeforeCoreMutation( "dual-iso-playback-settings" );
     drainLookAssistWorkers( "dual_iso_playback_settings" );
 
+    // Read the previous HQ state only after the workers have drained. A
+    // manual RAW edit may have changed processing since the last reconstruction.
+    const auto *raw = m_pMlvObject->llrawproc;
+    const bool keepLevels = dual_iso_level_sync_policy::keepPlaybackLevels(
+        playbackPolicyActive(), llrpHQDualIso( m_pMlvObject ) != 0, settings.mode,
+        raw->dng_bit_depth, raw->dng_black_level, raw->dng_white_level,
+        raw->dng_bit_depth == 16 && !mlvProcessingDualIsoBlackWhiteLevelsOutOfSync( m_pMlvObject ) );
+
     llrpSetDualIsoPlaybackRuntimeState( m_pMlvObject,
                                         settings.mode,
                                         settings.interpolation,
@@ -34054,11 +34062,14 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
                                         settings.fullResBlending,
                                         mean23OverrideValue,
                                         disableAliasMapValue );
-    processingSetBlackAndWhiteLevel( m_pMlvObject->processing,
-                                     getMlvBlackLevel( m_pMlvObject ),
-                                     getMlvWhiteLevel( m_pMlvObject ),
-                                     getMlvBitdepth( m_pMlvObject ) );
-    llrpResetDngBWLevels( m_pMlvObject );
+    if( !keepLevels )
+    {
+        processingSetBlackAndWhiteLevel( m_pMlvObject->processing,
+                                         getMlvBlackLevel( m_pMlvObject ),
+                                         getMlvWhiteLevel( m_pMlvObject ),
+                                         getMlvBitdepth( m_pMlvObject ) );
+        llrpResetDngBWLevels( m_pMlvObject );
+    }
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
