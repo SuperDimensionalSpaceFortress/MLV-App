@@ -3869,6 +3869,123 @@ def test_nr1_r2_a4_a_key_in_another_spelling_or_twice_is_no_proof(tmp_path):
         assert _nr1_find(tmp_path, root, sid, nb) == want, label
 
 
+# ---- NARROWED-1 r2, adversary pass on c998a5d6 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r2-c998a5d6) ----
+def test_nr1_r2p2_a1_a_start_that_begins_after_the_deadline_launches_nothing(tmp_path):
+    # pass 2 A1 (blocker): the queued start called Process.Start unconditionally when its worker began, even past the
+    # deadline. The start re-reads the clock when it begins and launches nothing once the limit has passed.
+    pid_file = tmp_path / "p2a1.pid"
+    line = _nr1_pwsh(tmp_path, "p2-a1.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))\n"
+        f"foreach ($a in @('-NoProfile', '-Command', \"[IO.File]::WriteAllText('{pid_file}', 'x')\")) {{ $psi.ArgumentList.Add($a) }}\n"
+        "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$t = Start-LaneBoundedChildProcess -StartInfo $psi -Stopwatch $sw -UntilMs 0 -ErrorAction Stop\n"
+        "$null = $t.Wait(10000)\n"
+        "[Threading.Thread]::Sleep(3000)\n"
+        f"$late = 'NULL=' + [string]($null -eq $t.Result) + '|LAUNCHED=' + (Test-Path '{pid_file}')\n"
+        # control: the same start inside its limit launches
+        "$t = Start-LaneBoundedChildProcess -StartInfo $psi -Stopwatch $sw -UntilMs 1e9 -ErrorAction Stop\n"
+        "$null = $t.Wait(10000); $null = $t.Result.WaitForExit(10000)\n"
+        f"$late + '|CONTROL=' + (Test-Path '{pid_file}')\n"))
+    assert line == "NULL=True|LAUNCHED=False|CONTROL=True", line
+
+
+def test_nr1_r2p2_a1_a_late_start_is_recorded_with_its_real_pid(tmp_path):
+    # pass 2 A1: a start still running at the deadline was recorded as pid=0 with no handle. The entry now resolves the
+    # child's pid (and keeps its handle) once the start returns.
+    line = _nr1_pwsh(tmp_path, "p2-a1-pid.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait') { 1e9 } else { $realMs } }\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 3000 3>$null\n"
+        "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt 10000 -and $u.Count -eq 1 -and [int]$u[0].Pid -eq 0) { [Threading.Thread]::Sleep(100) }\n"
+        "$pidNow = if ($u.Count -eq 1) { [int]$u[0].Pid } else { -1 }\n"
+        "$owned = ($u.Count -eq 1) -and ($null -ne $u[0].Process)\n"
+        "'R=' + [string]($null -eq $r) + '|N=' + $u.Count + '|REASON=' + $(if ($u.Count) { $u[0].Reason }) + '|PID=' + [string]($pidNow -gt 0) + '|OWNED=' + $owned\n"))
+    assert line == "R=True|N=1|REASON=start-overran|PID=True|OWNED=True", line
+
+
+def test_nr1_r2p2_a2_cleanup_reads_the_callers_clock_on_entry(tmp_path):
+    # pass 2 A2: the caller computed a duration, then could be descheduled before Stop started its own fresh clock. Stop
+    # now reads the caller's clock itself: 2100 ms already spent of a 2400 ms bound leaves ~300 ms, not a fresh grace.
+    line = _nr1_pwsh(tmp_path, "p2-a2.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+        "[Threading.Thread]::Sleep(2100)\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' -Clock $clock -BoundMs 2400 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms\n"))
+    ok, ms = line.split("|")
+    assert ok == "OK=False" and int(ms[len("MS="):]) <= 300 + 250, line
+
+
+def test_nr1_r2p2_a3_a_clock_stepped_back_still_reads_notbefores_own_day(tmp_path):
+    # pass 2 A3: the last folder was the LIVE clock's date + 1; a clock stepped back about a day made it end before the
+    # day the run (NotBefore) started in, so the genuine rollout was never read. NotBefore three days ahead of the clock
+    # models that step.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    ahead = datetime.now(timezone.utc).timestamp() + 3 * 86400
+    nb_dt = datetime.fromtimestamp(ahead, timezone.utc)
+    start = datetime.fromtimestamp(ahead + 60, timezone.utc)
+    local = datetime.fromtimestamp(ahead + 60)
+    root = tmp_path / "ahead"
+    day = root / local.strftime("%Y") / local.strftime("%m") / local.strftime("%d")
+    day.mkdir(parents=True)
+    (day / f"rollout-x-{sid}.jsonl").write_text(_content_filter_rollout(sid=sid, started=start)[1], encoding="utf-8", newline="")
+    assert _nr1_find(tmp_path, root, sid, nb_dt.strftime("%Y-%m-%dT%H:%M:%SZ")) == "KIND=provider-content-filter"
+
+
+def test_nr1_r2p2_a4_a_terminal_event_without_last_agent_message_is_no_proof(tmp_path):
+    # pass 2 A4: a missing last_agent_message read as null (no StrictMode), so an incomplete event proved the kind
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    nb = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _, text = _content_filter_rollout(sid=sid)
+    rows = [json.loads(r) for r in text.splitlines()]
+    del rows[-1]["payload"]["last_agent_message"]
+    root = tmp_path / "no-lam"
+    _write_rollout(root, "".join(json.dumps(r) + "\n" for r in rows), sid=sid)
+    assert _nr1_find(tmp_path, root, sid, nb) == "KIND="
+    # control: the same rollout with the key present (null) proves it
+    root2 = tmp_path / "lam"
+    _write_rollout(root2, text, sid=sid)
+    assert _nr1_find(tmp_path, root2, sid, nb) == "KIND=provider-content-filter"
+
+
+def test_nr1_r2p2_a5_a_last_line_exactly_filling_the_window_is_complete(tmp_path):
+    # pass 2 A5: a last line (with its LF) exactly the window's size starts at the window's first byte; the LF before it
+    # lies just outside the window, so it was taken for a cut line. One byte shorter was accepted.
+    cap = 64
+    rows = []
+    for extra in (0, -1):
+        last = '{"k":"' + "x" * (cap - 9 + extra) + '"}'
+        assert len(last) + 1 == cap + extra
+        path = tmp_path / f"a5-{extra}.jsonl"
+        path.write_text('{"first":1}\n{"mid":2}\n' + last + "\n", encoding="utf-8", newline="")
+        rows.append(_nr1_pwsh(tmp_path, f"a5-{extra}.ps1", (
+            f". '{REFUSAL_HELPER}'\n$e = Read-LaneFileEndLines -Path '{path}' -Cap {cap}\n"
+            "'LAST=' + $(if ($null -eq $e) { '<null>' } else { $e.last.Length })\n")))
+    assert rows == [f"LAST={cap - 1}", f"LAST={cap - 2}"], rows
+    # a line that really is cut (one byte longer than the window) is still refused
+    path = tmp_path / "a5-cut.jsonl"
+    path.write_text('{"first":1}\n{"mid":2}\n{"k":"' + "x" * (cap - 8) + '"}\n', encoding="utf-8", newline="")
+    assert _nr1_pwsh(tmp_path, "a5-cut.ps1", (f". '{REFUSAL_HELPER}'\n$e = Read-LaneFileEndLines -Path '{path}' -Cap {cap}\n"
+                                              "'NULL=' + [string]($null -eq $e)\n")) == "NULL=True"
+
+
+def test_nr1_r2p2_a6_a_runner_failure_never_reads_the_provider_event():
+    # pass 2 A6: a runner failure already decided (an unverifiable image snapshot sets $failure before classification)
+    # was overwritten by a provider-event refusal (exit 125 beside a failed receipt). The rollout is read only while no
+    # runner failure is set. Source pin: the wiring line gates the lookup on $failure.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    line = [l for l in src.splitlines() if l.startswith("$providerEventKind = ")]
+    assert len(line) == 1 and "-not $timedOut -and -not $failure" in line[0], line
+
+
 def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):
     # adversary r5 pass 12 A2 (major, introduced), its EXACT input: tool output that prints "--------", an id line and a second
     # "--------" AFTER the prompt echo and an exec marker. The pair is closed, but it is not codex's own header, so the id
