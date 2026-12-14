@@ -2335,6 +2335,8 @@ $scratchDir = $null
 # A PROVIDER REFUSAL is a third outcome beside ran/threw: the child exited cleanly and
 # the provider did no work. Detected from raw output after harvest; see lane-provider-refusal.ps1.
 $providerRefusal = $null
+# NARROWED-1 r3: the provider-event kind that produced $providerRefusal, if any; the finally reads it on every path.
+$providerEventKind = $null
 # Set at the top of the try; initialised here so the finally's receipt never reads an unset variable.
 $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
@@ -3222,7 +3224,8 @@ $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $s
 # r2 pass 1 (adversary A2): an answered run, or a stderr naming no NO-ANSWER kind, never touches the sessions dir.
 # NARROWED-1 r2 (adversary pass on c998a5d6 A6): nor does a run whose runner failure is already decided ($failure, e.g. an
 # unverifiable image snapshot): a provider event would turn that failed receipt into refused/125.
-$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut -and -not $failure) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
+# NARROWED-1 r3 (r2 A3): nor does a run whose image hold release is uncertain (the finally types that as a failure).
+$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut -and -not $failure -and ($null -eq $imageHoldRelease -or [string]$imageHoldRelease -ceq 'released')) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
 $providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt -TimedOut:$timedOut -ProviderEventKind $providerEventKind
 # K4-ANSWER-END
 
@@ -3544,6 +3547,13 @@ if ([string]$codexDirectChildStop -like 'uncertain:*') {
     $stopProblem = "codex-direct-child-${codexDirectChildStop}: the codex child or a descendant may have outlived this lane"
     $failure = if ($failure) { "$failure | $stopProblem" } else { $stopProblem }
 }
+# NARROWED-1 r3 (r2 A3, pass on e1ec1c42 A1): the runner's own outcome can be decided AFTER the provider-event lookup (the
+# uncertain image release above, a throw in the answer fallback write, a TimeoutException in the catch). A refusal proven only
+# by the provider event then yields: the receipt is failed or timed out, and the exit follows it, never 125. Every $failure
+# and $timedOut assignment of this script precedes this statement.
+# NARROWED-1-OUTCOME-OUTRANKS-EVENT-BEGIN
+if ($null -ne $providerRefusal -and $null -ne $providerEventKind -and ($null -ne $failure -or $timedOut)) { $providerRefusal = $null }
+# NARROWED-1-OUTCOME-OUTRANKS-EVENT-END
 # Cleanup must precede all receipt construction and I/O, including exceptional
 # startup paths. Failure to write evidence cannot keep a provider running.
 if ($jobHandle -ne [IntPtr]::Zero) {

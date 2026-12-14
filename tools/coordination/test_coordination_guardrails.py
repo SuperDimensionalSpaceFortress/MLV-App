@@ -2488,11 +2488,6 @@ def _receipt_outcome_statements(body):
             + "$receiptState = " + st.group(1) + "\n" + pr.group(1) + "\n")
 
 
-def _optional_sentinel_block(body, name):
-    m = re.search(rf"# {name}-BEGIN\r?\n(.*?)# {name}-END", body, re.S)
-    return m.group(1) if m else ""
-
-
 def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False,
                                   timed_out=False, rollout=None, rollout_mtime_offset_s=None, pre_lookup="",
                                   post_lookup=""):
@@ -2516,7 +2511,7 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
     block_a, block_b = _sentinel_block(body, "K4-ANSWER"), _sentinel_block(body, "K4-EVIDENCE")
     block_c = _receipt_outcome_statements(body) if receipt else ""
     # NARROWED-1 r3: the finally's statement that voids a provider-event refusal once the runner's own outcome is decided
-    block_v = _optional_sentinel_block(body, "NARROWED-1-OUTCOME-OUTRANKS-EVENT") if receipt else ""
+    block_v = _sentinel_block(body, "NARROWED-1-OUTCOME-OUTRANKS-EVENT") if receipt else ""
     out_obj = ("[pscustomobject]@{ refusal = $providerRefusal; evidence = $workEvidence; eventKind = $providerEventKind"
                + ("; state = $receiptState; complete = $workCompleted; exit = $propagated" if receipt else "")
                + " } | ConvertTo-Json -Compress -Depth 6\n")
@@ -4002,7 +3997,7 @@ def test_nr1_r2p2_a6_a_runner_failure_never_reads_the_provider_event():
     # was overwritten by a provider-event refusal (exit 125 beside a failed receipt). The rollout is read only while no
     # runner failure is set. Source pin: the wiring line gates the lookup on $failure.
     src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
-    line = [l for l in src.splitlines() if l.startswith("$providerEventKind = ")]
+    line = [l for l in src.splitlines() if l.startswith("$providerEventKind = if ")]
     assert len(line) == 1 and "-not $timedOut -and -not $failure" in line[0], line
 
 
