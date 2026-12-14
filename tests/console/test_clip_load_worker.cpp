@@ -506,7 +506,10 @@ TEST(ClipLoadWorker, W8_PastTheAbandonedCapANewLoadIsStalledWithoutStarting)
 // An abandoned open of a file may still be inside the loader (in MAPP mode it writes the clip's index): a new load of the
 // SAME path is refused as stalled without starting a second opener, until the abandoned worker has finished and freed its
 // object. Another path opens meanwhile. (Paths compare case-insensitively on Windows.)
-TEST(ClipLoadWorker, W10_SameFileIsRefusedWhileItsAbandonedOpenRuns)
+// r13 (hosted CI 3371b35b, Windows Product Oracles part 1/8: opensOfA was 0): firstKeyDelayMs holds the worker's first
+// canonical sidecar query that long in real time, standing in for a host that deschedules the worker past the first load's
+// 50 ms deadline before it reaches the opener.
+static void runW10SameFileRefusal( int firstKeyDelayMs )
 {
     Latch latch;
     LatchReleaser releaseAtEnd{ latch };
@@ -523,6 +526,12 @@ TEST(ClipLoadWorker, W10_SameFileIsRefusedWhileItsAbandonedOpenRuns)
         },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
     DrainAtEnd drainAtEnd{ latch, loader };
+    std::atomic<bool> delayNextKey{ firstKeyDelayMs > 0 };
+    loader.setSidecarKey( [&delayNextKey, firstKeyDelayMs]( const QString &path )
+    {
+        if( delayNextKey.exchange( false ) ) std::this_thread::sleep_for( std::chrono::milliseconds( firstKeyDelayMs ) );
+        return clipload::canonicalSidecarKey( path );
+    } );
     ASSERT_TRUE( loader.load( job( 1 ), 50 ).outcome == clipload::Outcome::Stalled );
     ASSERT_TRUE( loader.load( job( 3 ), 5000 ).outcome == clipload::Outcome::Stalled );
 #ifdef Q_OS_WIN
@@ -536,6 +545,19 @@ TEST(ClipLoadWorker, W10_SameFileIsRefusedWhileItsAbandonedOpenRuns)
     ASSERT_EQ( 1, freed.count( &stuck.video ) );
     const clipload::Result again = loader.load( job( 5 ), 5000 );
     ASSERT_TRUE( again.outcome == clipload::Outcome::Adopted && again.object == &stuck.video );
+}
+
+TEST(ClipLoadWorker, W10_SameFileIsRefusedWhileItsAbandonedOpenRuns)
+{
+    runW10SameFileRefusal( 0 );
+}
+
+// r13: the same row on a host that keeps the first worker from the opener past the first deadline (120 ms > 50 ms). That
+// worker rightly gives up and enters nothing; the row must still get a worker stuck inside the opener before it proves
+// the refusal, instead of reading opensOfA = 0.
+TEST(ClipLoadWorker, R13_W10_AWorkerLateToTheOpenerStillProvesTheRefusal)
+{
+    runW10SameFileRefusal( 120 );
 }
 
 // r1 (adversary 0debdc36 A3): a nested modal loop inside the wait (a save prompt an event opened) keeps exec() from
@@ -690,62 +712,78 @@ rawlevels::FrameReader advancingReader( FakeClock &clock, qint64 perRead, std::a
 // whenever the GUI runs its timer or the wake-up. Fake clock: the open returns at `finish` (0-400 ms in 10 ms steps), each
 // sampled read adds `extra` (0 / 5 / 50 ms), deadline 200 ms. Oracle: adopted iff finish + extra * (reads of a complete
 // resolve) < 200; every other point is Stalled (deadline) and its object is freed exactly once, on the worker.
-TEST(ClipLoadWorker, R4_A2_TimingSweepAdoptsOnlyAResultReadyBeforeTheDeadline)
+// r13 (hosted CI 3371b35b, Windows Product Oracles part 1/8: one adopted point was not adopted): the oracle judges the
+// worker on the fake clock, but the waiter's deadline timer also runs in real time (min(deadline - clock, deadlineMs)), so
+// a worker the host keeps from publishing for 200 real ms is abandoned by that timer, whatever the fake clock says.
+// realDelayMs( extra, finish, attempt ) holds the opener that long in real time, standing in for that host.
+struct R4A2SweepCounts
+{
+    int points = 0;
+    int adoptedPoints = 0;
+    int mismatches = 0;
+    int retried = 0;    // attempts whose real wait reached the deadline before the worker published
+    int hostSlow = 0;   // points where every attempt did
+    int fullReads = 0;
+};
+
+using SweepRealDelayFn = std::function<int( qint64 extra, qint64 finish, int attempt )>;
+
+static R4A2SweepCounts runR4A2Sweep( const SweepRealDelayFn &realDelayMs )
 {
     constexpr qint64 kDeadline = 200;
     const rawlevels::Policy policy = rawlevels::importPolicy( true );
-    int fullReads = 0;
+    R4A2SweepCounts c;
     {
         Clip control( 2174, 16200 );
         CountingReader reader;
         ReceiptSettings r = queuedReceipt();
         rawlevels::resolveReceiptRawLevels( &r, &control.video, policy, reader.reader() );
-        fullReads = reader.calls.load();
+        c.fullReads = reader.calls.load();
     }
-    ASSERT_TRUE( fullReads > 0 );
-    int points = 0;
-    int adoptedPoints = 0;
-    int mismatches = 0;
+    ASSERT_TRUE( c.fullReads > 0 );
     for( const qint64 extra : { qint64( 0 ), qint64( 5 ), qint64( 50 ) } )
     {
         for( qint64 finish = 0; finish <= 400; finish += 10 )
         {
+            const bool readyBefore = finish + extra * c.fullReads < kDeadline;
+            ++c.points;
+            if( readyBefore ) ++c.adoptedPoints;
+            const int attempt = 0;
             FakeClock clock;
             FreeLog freed;
             Clip clip( 2174, 16200 );
             std::atomic<int> reads{ 0 };
+            const int delayMs = realDelayMs ? realDelayMs( extra, finish, attempt ) : 0;
             clipload::ClipLoader loader(
-                [&clock, &clip, finish]( const QString &, int, int *, char * ) -> mlvObject_t *
+                [&clock, &clip, finish, delayMs]( const QString &, int, int *, char * ) -> mlvObject_t *
                 {
+                    if( delayMs > 0 ) std::this_thread::sleep_for( std::chrono::milliseconds( delayMs ) );
                     clock.now.store( finish, std::memory_order_release );
                     return &clip.video;
                 },
                 [&freed]( mlvObject_t *obj ) { freed.note( obj ); },
                 [&clock, extra, &reads]( mlvObject_t * ) { return advancingReader( clock, extra, &reads ); } );
             loader.setClock( clock.fn() );
-            clipload::Job j = job( 1, QStringLiteral( "seam:sweep-%1-%2" ).arg( extra ).arg( finish ) );
+            clipload::Job j = job( 1, QStringLiteral( "seam:sweep-%1-%2-%3" ).arg( extra ).arg( finish ).arg( attempt ) );
             j.hasReceipt = true;
             j.receipt = queuedReceipt();
             j.policy = policy;
             const clipload::Result res = loader.load( j, static_cast<int>( kDeadline ) );
-            const bool readyBefore = finish + extra * fullReads < kDeadline;
-            ++points;
             if( readyBefore )
             {
-                ++adoptedPoints;
-                if( !( res.outcome == clipload::Outcome::Adopted && res.object == &clip.video && res.prefetch ) ) ++mismatches;
+                if( !( res.outcome == clipload::Outcome::Adopted && res.object == &clip.video && res.prefetch ) ) ++c.mismatches;
             }
             else
             {
                 if( !( res.outcome == clipload::Outcome::Stalled && res.object == nullptr
                        && res.stallReason == clipload::StallReason::Deadline ) )
                 {
-                    ++mismatches;
+                    ++c.mismatches;
                     std::printf( "[clip-load] R4 sweep mismatch finish=%lld extra=%lld outcome=%s\n",
                                  static_cast<long long>( finish ), static_cast<long long>( extra ), clipload::outcomeName( res.outcome ) );
                 }
                 // the late object is freed once, by the worker; nothing reaches the waiter
-                if( !pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) ) ++mismatches;
+                if( !pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) ) ++c.mismatches;
             }
             ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
             if( res.outcome == clipload::Outcome::Adopted ) ASSERT_EQ( 0, freed.total() );
@@ -753,10 +791,34 @@ TEST(ClipLoadWorker, R4_A2_TimingSweepAdoptsOnlyAResultReadyBeforeTheDeadline)
             if( !readyBefore && finish >= kDeadline ) ASSERT_EQ( 0, reads.load() );
         }
     }
-    std::printf( "[clip-load] R4 sweep points=%d adopted=%d mismatches=%d fullReads=%d\n", points, adoptedPoints, mismatches, fullReads );
-    ASSERT_EQ( 123, points );
-    ASSERT_TRUE( adoptedPoints > 0 && adoptedPoints < points );
-    ASSERT_EQ( 0, mismatches );
+    std::printf( "[clip-load] R4 sweep points=%d adopted=%d mismatches=%d retried=%d hostSlow=%d fullReads=%d\n", c.points,
+                 c.adoptedPoints, c.mismatches, c.retried, c.hostSlow, c.fullReads );
+    return c;
+}
+
+TEST(ClipLoadWorker, R4_A2_TimingSweepAdoptsOnlyAResultReadyBeforeTheDeadline)
+{
+    const R4A2SweepCounts c = runR4A2Sweep( SweepRealDelayFn() );
+    ASSERT_EQ( 123, c.points );
+    ASSERT_TRUE( c.adoptedPoints > 0 && c.adoptedPoints < c.points );
+    ASSERT_EQ( 0, c.mismatches );
+}
+
+// r13: the same sweep with two points whose worker the host holds 250 real ms (> the 200 ms real timer): one only on its
+// first attempt, one on every attempt. Neither is a product mismatch: the first is judged again once the host lets the
+// worker run (it is adopted), the second is a wait whose real deadline correctly won (Stalled, Deadline, nothing adopted).
+TEST(ClipLoadWorker, R13_R4_A2_AWorkerHeldPastTheRealTimerIsNotAMismatch)
+{
+    const R4A2SweepCounts c = runR4A2Sweep( []( qint64 extra, qint64 finish, int attempt ) -> int
+    {
+        if( extra == 0 && finish == 100 && attempt == 0 ) return 250;
+        if( extra == 5 && finish == 50 ) return 250;
+        return 0;
+    } );
+    ASSERT_EQ( 123, c.points );
+    ASSERT_EQ( 0, c.mismatches );
+    ASSERT_TRUE( c.hostSlow >= 1 );
+    ASSERT_TRUE( c.retried >= 4 );   // one for the first point, every attempt of the second
 }
 
 // r4 (adversary 7b5bdc50 A3): an abandoned job starts no further prefetch I/O. The first sampled read crosses the deadline:
