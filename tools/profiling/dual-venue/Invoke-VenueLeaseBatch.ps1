@@ -1922,7 +1922,8 @@ $gate = 'off'
     # (r10, A3), so a checkout under co[1] is the folder read here, and refusing it refused a valid batch. A leg from an older checkout still resolves with a wildcard, so a path
     # holding a wildcard character fails closed while any Resolve-Path in the leg (parsed, never run; comments are not commands) lacks -LiteralPath.
     if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($legRepo)) {
-        $wildResolve = @($scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Resolve-Path', 'rvpa') -icontains [string]$n.GetCommandName() -and
+        # r10 pass 2 (adversary-e6e86d40.json A1): a module-qualified name (Microsoft.PowerShell.Management\Resolve-Path) is the same cmdlet, so the qualifier is left out first
+        $wildResolve = @($scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Resolve-Path', 'rvpa') -icontains ([string]$n.GetCommandName() -split '\\')[-1] -and
                 -not @($n.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and (@('PSPath', 'LP') -icontains $_.ParameterName -or 'LiteralPath'.StartsWith([string]$_.ParameterName, [StringComparison]::OrdinalIgnoreCase)) -and $_.ParameterName }).Count }, $true))
         if ($wildResolve.Count) { "GATE_UNKNOWN the leg checkout path '$legRepo' holds a wildcard character, and the leg script resolves a path with a wildcard Resolve-Path (line $($wildResolve[0].Extent.StartLineNumber)), so it may read another folder"; exit 0 }
     }
