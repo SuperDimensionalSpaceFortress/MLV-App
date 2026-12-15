@@ -138,6 +138,15 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
 
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A2 on a08e84db): ValidateSet admits -Backend CPU but keeps the caller's spelling, which every leg child then wrote into its receipt
+# verbatim (subject.backend CPU), and the receipt validator compares backends ordinally (DualVenueRunner.psm1 LEG_SPEC_MISMATCH): a run that can never be valid evidence. The backend
+# is the set's own spelling from here on (the comparison the leg's -notin and the lease batch's Test-LegUnpacedCpu use), so CPU plans, runs and records exactly as cpu does.
+if ($Backend) {
+    $canonBackend = @('cuda', 'cpu') | Where-Object { $_ -eq $Backend } | Select-Object -First 1
+    if ($null -eq $canonBackend) { Stop-Usage "BAD_BACKEND -Backend '$Backend' is not one of cuda, cpu; no probe or claim is taken" }
+    $Backend = [string]$canonBackend
+}
+
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
 function Expand-PathList([string[]]$Items) {
@@ -375,15 +384,18 @@ if (-not $planDeadlineHit) {
         # r8 (adversary pass 12 A1): the backend was `[^-]+`, so a -Backend cpu run refused a spec linked from sheet-<legId>-<venue>-cuda-...png, a name its leg never writes. Each plan
         # entry's ids (the plan's and the spec's own legId) now pair with THAT entry's backend as the leg resolves it (Invoke-VenueLeg.ps1: a blank -Backend is the spec's first listed
         # backend). An entry whose backend cannot be read keeps `[^-]+` (fail closed: a refusal, never a missed output).
-        $venueAlt = (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A1 on a08e84db): ultra-magnus is a venue of an entry's names only when THAT entry can be offered there (the same
+        # Get-VenueSupplementarySpecSkip as $suppPossible); one eligible entry no longer lists ultra-magnus sheets and strips for every other entry, which never writes them.
         $legAlts = @($plan | ForEach-Object {
             $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
             $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
             $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
-            if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }) } }
+            $entrySupp = ($suppPossible -and -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)))
+            $venueAlt = (@($Venue) + $(if ($entrySupp) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
+            if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }); venues = $venueAlt } }
         })
-        $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $_.be }) -join '|'
+        $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $_.venues + ')-' + $_.be }) -join '|'
+        $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $_.venues + ')-' + $_.be }) -join '|'
         if ($legAlts.Count -gt 0) {
             $topDirs += $sheetFs
             $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })

@@ -2409,6 +2409,8 @@ FAKE_LEG_V = r"""
 param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$ExpectSpecSha256 = '')
 $leaf = Split-Path -Leaf $LegSpec
 Add-Content -LiteralPath $env:FAKE_LEG_LOG -Value ("START {0} {1} {2} {3}" -f [DateTime]::UtcNow.Ticks, $leaf, $Venue, $BuildManifestSha256.Substring(0, 8))
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1: FAKE_LEG_BACKEND_LOG records the -Backend each child was handed, as the leg would write it into its receipt
+if ($env:FAKE_LEG_BACKEND_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_BACKEND_LOG -Value ("{0} {1} [{2}]" -f $leaf, $Venue, $Backend) }
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: FAKE_LEG_SHA_LOG records the planned hash each child is bound to; FAKE_SWAP_SPEC_PATH/TEXT rewrite a spec after the Bachelor leg (bytes swapped after planning)
 if ($env:FAKE_LEG_SHA_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_SHA_LOG -Value ("{0} {1} {2}" -f $leaf, $Venue, $ExpectSpecSha256) }
 if ($Venue -eq 'bachelor' -and $env:FAKE_SWAP_SPEC_PATH) { [IO.File]::WriteAllText($env:FAKE_SWAP_SPEC_PATH, $env:FAKE_SWAP_SPEC_TEXT) }
@@ -2948,13 +2950,58 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def test_a_chain_asked_for_backend_CPU_still_offers_the_leg_on_ultra_magnus(self) -> None:
         """VENUE-CHAIN-SUPP-BACKEND-CASE-1: Invoke-VenueChain -Backend CPU passes its ValidateSet and the Bachelor leg runs, but the supplementary skip read it as
         BACKEND_NOT_IN_SPEC, so the offer was skipped and the census dropped ultra-magnus's claim file from its outputs. The leg is offered there as with -Backend cpu."""
-        rd = self.case / "lane-CPU-UPPER"
-        r = self.run_chain(rd, [self.specs[0]], "-Backend", "CPU")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor"), ("sp-a.json", "ultra-magnus")])
-        log = self.chain_log(rd)
-        self.assertEqual([l for l in log if "BACKEND_NOT_IN_SPEC" in l], [], log)
-        self.assertEqual(len([l for l in log if " SUPPLEMENTARY_RAN " in l]), 1, log)
+        # r1 (adversary A2 on a08e84db): and every child is handed the set's own spelling (cpu), never the caller's: the leg writes -Backend into its receipt verbatim and the
+        # receipt validator compares it ordinally with the committed spec's backends, so a CPU receipt could never be valid evidence. U+00AD passes ValidateSet too.
+        for i, spelling in enumerate(("CPU", "c­pu")):
+            with self.subTest(backend=spelling):
+                rd = self.case / f"lane-CPU-UPPER-{i}"
+                blog = self.case / f"backend-{i}.log"
+                r = self.run_chain(rd, [self.specs[0]], "-Backend", spelling, env=self.env(FAKE_LEG_BACKEND_LOG=str(blog)))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor"), ("sp-a.json", "ultra-magnus")])
+                log = self.chain_log(rd)
+                self.assertEqual([l for l in log if "BACKEND_NOT_IN_SPEC" in l], [], log)
+                self.assertEqual(len([l for l in log if " SUPPLEMENTARY_RAN " in l]), 1, log)
+                self.assertEqual(blog.read_text(encoding="utf-8").splitlines(), ["sp-a.json bachelor [cpu]", "sp-a.json ultra-magnus [cpu]"])
+                self.assertTrue(all(" backend=cpu" in l for l in log if " SUPPLEMENTARY_RUN " in l or " RUN verdict=" in l), log)
+                self.leg_log.unlink(missing_ok=True)
+
+    def test_r1_adv_a1_an_entry_that_cannot_be_offered_lists_no_ultra_magnus_strip_in_the_census(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A1 on a08e84db): one supplementary-eligible entry put ultra-magnus into the census's venue alternation for EVERY
+        entry, so a spec linked at strip-<ineligible leg>-ultra-magnus-...png (a name that leg never writes: it is never offered there) refused the whole plan. Ultra-magnus is a
+        venue of an entry's names only when that entry can be offered there; the eligible entry's own ultra-magnus strip is still an output (control)."""
+        for i, (backend, leaf_leg, want) in enumerate((("CPU", "nosupp", 0), ("cpu", "nosupp", 0), ("cpu", "sp-a", 2))):
+            with self.subTest(backend=backend, linked=leaf_leg):
+                d = self.case / f"a1-{i}"
+                d.mkdir()
+                nosupp = d / "nosupp.json"
+                nosupp.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "nosupp", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {}}}), encoding="utf-8")
+                spa = d / "sp-a.json"
+                spa.write_text(self.specs[0].read_text(encoding="utf-8"), encoding="utf-8")
+                sheets = d / "sheets"
+                sheets.mkdir()
+                os.link(nosupp if leaf_leg == "nosupp" else spa, sheets / f"strip-{leaf_leg}-ultra-magnus-cpu-a08e84db-20261215123456.png")
+                rd = d / "lane"
+                r = self.run_chain(rd, [spa, nosupp], "-Backend", backend, "-SheetCopyDir", str(sheets))
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                if want == 2:
+                    self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+                else:
+                    self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor"), ("sp-a.json", "ultra-magnus"), ("nosupp.json", "bachelor")])
+                self.leg_log.unlink(missing_ok=True)
+
+    def test_r1_adv_a3_a_supplementary_block_that_is_no_criteria_list_is_never_offered(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A3 on a08e84db): criteria.supplementary.cpu = null or [null] passed as a block, and Test-DvCriteria drops the nulls and
+        grades the leg informational, so a leg with no usable criteria list took an ultra-magnus claim and probe. Only a JSON list of criterion objects ([] included) is a block."""
+        crit = {"metric": "lookAssistForced", "op": "eq", "value": True}
+        for i, (block, want) in enumerate(((None, "NO_SUPPLEMENTARY_CRITERIA"), ([None], "NO_SUPPLEMENTARY_CRITERIA"), ([crit, None], "NO_SUPPLEMENTARY_CRITERIA"), ({}, "NO_SUPPLEMENTARY_CRITERIA"),
+                                           ("x", "NO_SUPPLEMENTARY_CRITERIA"), ([1], "NO_SUPPLEMENTARY_CRITERIA"), ([], "NONE"), ([crit], "NONE"), ([crit, crit], "NONE"))):
+            with self.subTest(block=block):
+                p = self.case / f"a3-{i}.json"
+                p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "a3", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": block}}}), encoding="utf-8")
+                for backend in ("cpu", "CPU"):
+                    got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend '{backend}'; if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
+                    self.assertEqual(got, want, backend)
 
     def test_bounded_process_kills_a_child_past_its_timeout(self) -> None:
         t0 = time.time()

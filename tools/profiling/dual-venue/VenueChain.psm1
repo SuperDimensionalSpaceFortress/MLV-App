@@ -917,6 +917,9 @@ function Get-VenueSupplementarySpecSkip {
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary -and $b) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     if ($null -eq $block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    # r1 (adversary A3 on a08e84db): the block is a JSON LIST of criterion objects ([] is the informational list). null, a scalar, an object or a list holding a non-object
+    # ([null]) is no criteria list: Test-DvCriteria drops the nulls and would grade such a leg informational, so it is never offered (and takes no claim or probe)
+    if ($block.Value -isnot [array] -or @($block.Value | Where-Object { $_ -isnot [System.Management.Automation.PSCustomObject] }).Count -gt 0) { return 'NO_SUPPLEMENTARY_CRITERIA' }
     $null
 }
 
