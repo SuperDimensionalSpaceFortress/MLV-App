@@ -1257,6 +1257,64 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
         self.assertEqual(len(unguarded_qt6_calls("auto p = e->position ();\n")), 1)
         self.assertEqual(len(unguarded_qt6_calls("auto p = e->QMouseEvent::position();\n")), 1)
 
+    def test_a_line_start_import_opens_a_header_name_only_in_an_import_declaration(self) -> None:
+        # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 8 A1: `import` is an ordinary variable here, so `<` is
+        # less-than; reading `< e->` as a header name hid the call (the base reports line 4).
+        fixture = "inline bool f(const QMouseEvent *e) {\n    int import = 0;\n    return\n    import < e->position().x();\n}\n"
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [4])
+        self.assertEqual([n for n, _ in unguarded_qt6_calls("int import = 0;\nbool b = import < e->position().x();\n")], [2])
+
+    def test_a_header_probe_opens_a_header_name_only_on_a_directive_line(self) -> None:
+        # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 8 A2: whether the file undefines the probe is read from the
+        # lexed directives, never the raw text: `#undef/**/__has_include` and a spliced `#un\<newline>def` are
+        # missed by a raw check, and a raw string holding `#undef __has_include` is not a directive.
+        body = (
+            "inline QPointF __has_include(std::initializer_list<QPointF> xs) { return *xs.begin(); }\n"
+            "inline QPointF f(const QMouseEvent *e) {\nreturn __has_include(<% e->position() %>);\n}\n"
+        )
+        for label, head in (("comment after the directive name", "#undef/**/__has_include\n"), ("spliced directive name", "#un\\\ndef __has_include\n")):
+            with self.subTest(label=label):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + body)], [head.count("\n") + 3])
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        fixture = 'const char *s = R"(\n#undef __has_include\n)";\n#if __has_include(<vendor/*types.h>)\n#endif\n' + live
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [6])
+
+    def test_a_splice_formed_comment_on_a_directive_line_is_a_comment(self) -> None:
+        # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 8 A4: `/\<newline>*` is a comment opener on a directive line
+        # too (GNU preprocessing gives `int n = 1;`), and a macro name behind a comment on #undef / #define is
+        # still redefined, so the final #else after an #elif is not trusted as a Qt 6 arm.
+        mark = "\n".join(["#define MARK 1 /\\", "* comment", " e->", " position();", "*/", "int n = MARK;"]) + "\n"
+        self.assertEqual(unguarded_qt6_calls(mark), [])
+        override = "\n".join(
+            [
+                '#pragma push_macro("QT_VERSION_CHECK")',
+                "#undef /\\",
+                "* x */ QT_VERSION_CHECK",
+                "#define /\\",
+                "* x */ QT_VERSION_CHECK(a,b,c) 0",
+            ]
+        ) + "\n"
+        tail = (
+            "#if QT_VERSION < QT_VERSION_CHECK(6,0,0)\nint oldOnly;\n#elif 0\nint alt;\n#else\n"
+            "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n#endif\n"
+            '#pragma pop_macro("QT_VERSION_CHECK")\n'
+        )
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(override + tail)], [11])
+        self.assertEqual([n for n, _ in unguarded_qt6_calls("#undef/**/QT_VERSION_CHECK\n" + tail)], [7])
+
+    def test_a_header_name_opens_no_literal_and_an_aliased_probe_takes_one(self) -> None:
+        # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 8 A10: a quoted header name has no escapes (`"unused\"` ends at
+        # its quote), and on an #if / #elif line `(<` or `,<` can only start a header name (a macro alias of the
+        # probe), so `/*` inside it opens no comment.
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        for head in (
+            '#if __has_include("unused\\")\n#endif\n',
+            "#define HAS_HEADER __has_include\n#if HAS_HEADER(<vendor/*types.h>)\n#endif\n",
+            "#define HAS_HEADER __has_include\n#if 0\n#elif HAS_HEADER(<vendor//types.h>)\n#endif\n",
+        ):
+            with self.subTest(head=head):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + live)], [head.count("\n") + 1])
+
 
 if __name__ == "__main__":
     unittest.main()
