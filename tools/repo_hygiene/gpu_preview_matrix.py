@@ -59,6 +59,8 @@ EVENT_KINDS = ("clip_open", "phase", "present", "seek", "pause", "end", "loop")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TOKEN = re.compile(r"[0-9a-f]{16}")
 SHA40 = re.compile(r"[0-9a-f]{40}")
+# Every console child of a tool is spawned hidden (tools/repo_hygiene/test_hidden_spawn_flags.py).
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 # platform/qt/StretchFactors.h and src/batch/RawAspectStretchPolicy.h, verbatim values.
 _H_RATIO = (1.0, 5.0 / 4.0, 4.0 / 3.0, 3.0 / 2.0, 5.0 / 3.0, 7.0 / 4.0, 9.0 / 5.0, 2.0)
@@ -159,7 +161,8 @@ def read_clip_header(path: Path, limit: int = 1 << 20) -> dict:
 
 def committed_consent(repo: Path) -> dict:
     """The consent registry exactly as committed at HEAD (the dual-venue runner's own rule): never the working copy."""
-    raw = subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + CONSENT_PATH], timeout=30)
+    raw = subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + CONSENT_PATH], timeout=30,
+                                  creationflags=_NO_WINDOW)
     work = (repo / CONSENT_PATH).read_bytes()
     refuse(raw.replace(b"\r\n", b"\n") == work.replace(b"\r\n", b"\n"), "CONSENT_NOT_COMMITTED",
            "working copy of the consent registry differs from HEAD")
