@@ -213,7 +213,7 @@ TEST(DualIsoPipeline, PreviewHistogramPairsEqualQuantilesAcrossUnequalRowCounts)
     for (int phase = 1; phase <= 4; ++phase)
     {
         const int width = height == 92 ? 767 : 768;
-        std::vector<uint16_t> frame(width * height), expected(frame.size());
+        std::vector<uint16_t> frame(static_cast<size_t>(width) * static_cast<size_t>(height)), expected(frame.size());
         for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)
         {
@@ -928,7 +928,7 @@ TEST(DualIsoPipeline, MatchedBlackOffsetPreservesFinePrecisionInGpuState)
     raw.white_level = 15000;
     raw.bits_per_pixel = 14;
     raw.cfa_pattern = 0x02010100;
-    std::vector<uint16_t> input(raw.width * raw.height);
+    std::vector<uint16_t> input(static_cast<size_t>(raw.width) * static_cast<size_t>(raw.height));
     for (int y = 0; y < raw.height; ++y)
     for (int x = 0; x < raw.width; ++x)
     {
@@ -1010,7 +1010,7 @@ TEST(DualIsoPipeline, BorderPlanesKeepTheOriginalSensorColumn)
         auto signal = [width](int x, int y) {
             return 125 + x + 3 * y + (x == width - 2 ? 900 : 0);
         };
-        std::vector<uint16_t> pixels(width * height);
+        std::vector<uint16_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height));
         for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)
             pixels[y * width + x] = 2048 + (high(y) ? 4 : 1) * signal(x, y);
@@ -1585,7 +1585,7 @@ TEST(DualIsoPipeline, BatchAnalysisTeamsPreserveRawSamplesAndThreadLimits)
         setMlvCpuCores(fixture.video(), 4);
         configure_gpu_export_dual_iso(fixture, {method, 1, 1, CS_2x2});
         ASSERT_EQ(1, llrpGetDualIsoMode(fixture.video()));
-        std::vector<uint16_t> reference(getMlvWidth(fixture.video()) * getMlvHeight(fixture.video()));
+        std::vector<uint16_t> reference(static_cast<size_t>(getMlvWidth(fixture.video())) * static_cast<size_t>(getMlvHeight(fixture.video())));
         std::vector<uint16_t> actual(reference.size());
         for (int frame : {0, 1}) {
             int shift = 0;
