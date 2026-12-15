@@ -3,7 +3,6 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
-import math
 import os
 import platform
 import re
@@ -32,11 +31,12 @@ def affected(paths):
         if not p.startswith(('src/', 'platform/qt/', 'tools/gpu/', 'tools/profiling/',
                              'tools/factory/', 'tests/pipeline/')):
             continue
-        if not p.endswith(('.c', '.cpp', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
+        if not p.endswith(('.c', '.cc', '.cpp', '.cxx', '.inc', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
                            '.vert', '.comp', '.cl', '.inl', '.ps1', '.py', '.psm1', '.pro', '.marxml')):
             continue
-        # Sensor unpackers are shared by display and export, including LJ92 and OpenJPH.
-        if p.startswith('src/mlv/'):
+        # Shared processing includes demosaicers, CA correction and SIMD
+        # includes. A filename alone cannot rule out a display or export change.
+        if p.startswith('src/'):
             cases.update(('mesh', 'export', 'preview'))
         if p.startswith('tools/factory/gpu-'):
             cases.add('export')
@@ -64,7 +64,7 @@ def profile_ok(p, gpu, sha, compressed):
                 'wrong backend frame ' + str(i))
     for k in ('frame_total_ms', 'llrawproc_dual_iso_ms', 'raw_read_decode_unpack_ms'):
         value = p['stages'][k]['avg_ms']
-        require(math.isfinite(value) and value > 0, 'empty timing ' + k)
+        require(type(value) in (int, float) and 0 < value <= sys.float_info.max, 'invalid timing ' + k)
 
 
 def fixture(folder, binding):

@@ -4,13 +4,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from tools.factory import gpu_evidence as gate
-from tools.factory.gpu_export_check import check_tags, saved_curve_check, verify_export
+from tools.factory.gpu_export_check import check_tags, read_tags, saved_curve_check, verify_export
 
 
 SHA = '5' * 40
@@ -134,6 +135,29 @@ class GpuEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.check_mesh(bad)
 
+    def test_short_dng_requires_writer_tag_types_even_for_positive_ratios(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'frame.dng'
+            layout = [(50718, 5, 2), (50728, 5, 3), (50730, 10, 1)]
+            data = bytearray(struct.pack('<4sIH', b'II*\x00', 8, len(layout)))
+            offset = len(data) + 12 * len(layout) + 4
+            for tag, kind, count in layout:
+                data.extend(struct.pack('<HHII', tag, kind, count, offset))
+                offset += 8 * count
+            data.extend(bytes(4) + struct.pack('<II', 1, 2) * 6)
+            path.write_bytes(data)
+            self.assertEqual(read_tags(path), {tag: (.5,) * count for tag, _, count in layout})
+            for i, (tag, kind, _) in enumerate(layout):
+                changed = data.copy()
+                struct.pack_into('<H', changed, 12 + 12 * i, 10 if kind == 5 else 5)
+                path.write_bytes(changed)
+                with self.subTest(tag=tag), self.assertRaises(ValueError):
+                    read_tags(path)
+            struct.pack_into('<I', data, len(data) - 4, 0)
+            path.write_bytes(data)
+            with self.assertRaises(ValueError):
+                read_tags(path)
+
     def test_compile_stamp_and_codec(self):
         frames = [dict(frame_index=i, success=True, gpu_export_rc=0, raw_output_state='compressed_raw',
                        gpu_export_attempted=True, gpu_export_replaced=True, gpu_export_trusted=True)
@@ -144,6 +168,10 @@ class GpuEvidenceTests(unittest.TestCase):
                  gpu_export_attempted_frames=16, gpu_export_replaced_frames=16,
                  gpu_export_trusted_frames=16, gpu_export_skipped_frames=0, stages=stages)
         gate.profile_ok(p, True, SHA, True)
+        for key in stages:
+            for invalid in (True, False, '1', None, 0, -1, float('inf'), float('nan'), 10**309):
+                with self.subTest(stage=key, value=invalid), self.assertRaises(ValueError):
+                    gate.profile_ok(dict(p, stages=stages | {key: {'avg_ms': invalid}}), True, SHA, True)
         with self.assertRaises(ValueError):
             gate.profile_ok(p, True, SHA, False)
         with self.assertRaises(ValueError):
@@ -258,7 +286,9 @@ function Get-Process {
             gate.check_oracles(log.replace('skipped=0', 'skipped=1'))
 
     def test_shared_sensor_decoders_need_all_cases(self):
-        for path in ('src/mlv/liblj92/lj92.c', 'src/mlv/mcraw/decoder.cpp',
+        for path in ('src/librtprocess/src/demosaic/amaze.cc', 'src/ca_correct/CA_correct_RT.c',
+                     'src/mlv/llrawproc/dualiso_avx2.inc', 'src/processing/raw_processing_8bit_kernel.inc',
+                     'src/mlv/liblj92/lj92.c', 'src/mlv/mcraw/decoder.cpp',
                      'src/mlv/OpenJPH/codestream.cpp', 'src/mlv/camid/camera_id.h'):
             self.assertEqual(gate.affected([path]), ['export', 'mesh', 'preview'], path)
         self.assertEqual(gate.affected(['src/mlv/liblj92/README.md']), [])

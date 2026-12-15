@@ -34,15 +34,18 @@ def read_tags(path):
     require(buf[:4] == b'II*\x00', 'DNG byte order or header')
     table, = struct.unpack_from('<I', buf, 4)
     count, = struct.unpack_from('<H', buf, table)
+    # Match dng.c's IFD types even when all the signed numerators are positive.
+    layout = {50730: (10, 1), 50728: (5, 3), 50718: (5, 2)}
     tags = {}
     for i in range(count):
         tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
-        if tag in (50730, 50728, 50718):
-            require(tag not in tags and kind in (5, 10) and
-                    n == {50730: 1, 50728: 3, 50718: 2}[tag], 'DNG tag layout')
+        if tag in layout:
+            require(tag not in tags and (kind, n) == layout[tag], 'DNG tag layout')
+            require(offset + 8 * n <= len(buf), 'truncated DNG rationals')
             fmt = '<ii' if kind == 10 else '<II'
-            tags[tag] = tuple(a / b for a, b in
-                              (struct.unpack_from(fmt, buf, offset + 8 * j) for j in range(n)))
+            pairs = [struct.unpack_from(fmt, buf, offset + 8 * j) for j in range(n)]
+            require(all(b != 0 for _, b in pairs), 'zero DNG denominator')
+            tags[tag] = tuple(a / b for a, b in pairs)
     require(len(tags) == 3, 'missing DNG exposure, white balance or geometry')
     return tags
 
