@@ -11506,8 +11506,17 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
     // (a screenshot, a capture or contact sheet directory) or an input at the same place would be overwritten by end()
     // or would overwrite it, so a shared destination is refused before anything is reserved.
     {
+        // r2 continuation (adversary e5edc7ad A7): compared by where the path really resolves, so a junction or symlink
+        // alias of the same directory is the same destination (an existing path or parent is resolved to its target)
         auto key = []( const QString &path ) {
-            const QString clean = QDir::cleanPath( QFileInfo( path ).absoluteFilePath() );
+            const QFileInfo info( path );
+            QString clean = QDir::cleanPath( info.absoluteFilePath() );
+            if( info.exists() && !info.canonicalFilePath().isEmpty() ) clean = info.canonicalFilePath();
+            else
+            {
+                const QString parent = QFileInfo( info.absolutePath() ).canonicalFilePath();
+                if( !parent.isEmpty() ) clean = QDir::cleanPath( parent + QLatin1Char( '/' ) + info.fileName() );
+            }
 #ifdef Q_OS_WIN
             return clean.toLower();
 #else
@@ -11515,8 +11524,10 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
 #endif
         };
         const QString evidenceKey = key( options.previewEvidencePath );
+        // the stage-timing log (--stage-log, carried as MLVAPP_STAGE_TIMING_FILE to the append stream) is an output too
         const QStringList sameFile = { options.screenshotOutputPath, options.windowScreenshotOutputPath,
-                                       options.inputPath, options.receiptPath, options.stressSwitchInputPath };
+                                       options.inputPath, options.receiptPath, options.stressSwitchInputPath,
+                                       qEnvironmentVariable( "MLVAPP_STAGE_TIMING_FILE" ) };
         for( const QString &other : sameFile )
         {
             if( !other.isEmpty() && key( other ) == evidenceKey )
@@ -11612,6 +11623,10 @@ bool MainWindow::finishPreviewEvidenceSession()
     if( !backendInfoStarted
      || answered.wait_for( std::chrono::milliseconds( backendInfoBoundMs ) ) != std::future_status::ready )
     {
+        // r2 continuation (adversary e5edc7ad A8): an unanswered read may still hold the backend mutex (a stuck release).
+        // The session is latched wedged, as a timed-out probe is (PlaybackBackend), so teardown's GL-window cleanup takes
+        // that mutex only if it is free and never waits on the stuck holder.
+        if( backendInfoStarted ) llrpGpuPlaybackReconSetWedged( 1 );
         writer.abandon( backendInfoStarted
             ? QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN bound_ms=%1 (no answer in time)" ).arg( backendInfoBoundMs )
             : QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_THREAD_FAILED" ) );
@@ -11632,9 +11647,10 @@ bool MainWindow::finishPreviewEvidenceSession()
         loadedDll.clear();
 #endif
     writer.setDllSha256( loadedDll.isEmpty() ? QString() : preview_evidence::fileSha256( loadedDll ) );
+    const bool ok = writer.end();
+    // r2 continuation (adversary e5edc7ad A22): counted after end(), which writes the still-pending presentations
     const int presents = writer.presentsWritten();
     const int unpainted = writer.unpaintedWritten();
-    const bool ok = writer.end();
     qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=%1 presents=%2 unpainted=%3 "
                                          "processing_readbacks=%4 capture_readbacks=%5 ignored_outside_phase=%6 "
                                          "digest_self_check=%7" )

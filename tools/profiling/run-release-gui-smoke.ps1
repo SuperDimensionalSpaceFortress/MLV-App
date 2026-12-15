@@ -1684,6 +1684,31 @@ elseif ($Zebras -eq "off") {
     $arguments += "--no-zebras"
 }
 if ($AdditionalArgs.Count -gt 0) {
+    # GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary e5edc7ad A7): the app's evidence file is its own
+    # destination. The runner writes its result to -Output after the app exits and forwards -StageLog and the screenshot
+    # to the app, so an evidence path that is one of those would be overwritten (or overwrite them): refused here.
+    $previewEvidencePaths = @()
+    for ($i = 0; $i -lt $AdditionalArgs.Count; $i++) {
+        $arg = [string]$AdditionalArgs[$i]
+        if ($arg -eq "--preview-evidence" -and $i + 1 -lt $AdditionalArgs.Count) {
+            $previewEvidencePaths += [string]$AdditionalArgs[$i + 1]
+        }
+        elseif ($arg.StartsWith("--preview-evidence=")) {
+            $previewEvidencePaths += $arg.Substring("--preview-evidence=".Length)
+        }
+    }
+    $runnerOwnedOutputs = @($outputPath)
+    if (-not [string]::IsNullOrWhiteSpace($StageLog)) { $runnerOwnedOutputs += $stageLogPath }
+    if ($CaptureScreenshot) { $runnerOwnedOutputs += $screenshotPath }
+    foreach ($evidencePath in $previewEvidencePaths) {
+        $evidenceFull = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($evidencePath))
+        foreach ($owned in $runnerOwnedOutputs) {
+            if ([string]::IsNullOrWhiteSpace([string]$owned)) { continue }
+            if ([string]::Equals($evidenceFull, [IO.Path]::GetFullPath([string]$owned), [StringComparison]::OrdinalIgnoreCase)) {
+                throw "PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED: --preview-evidence $evidencePath is the runner's own output $owned"
+            }
+        }
+    }
     $arguments += $AdditionalArgs
 }
 

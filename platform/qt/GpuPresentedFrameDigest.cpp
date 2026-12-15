@@ -237,20 +237,29 @@ bool GpuPresentedFrameDigest::drawToTarget(QOpenGLContext *ctx, int width, int h
         return false;
     }
     if ( !contextCanDigest(ctx, failure) ) return false;
+    QOpenGLExtraFunctions *gl = ctx->extraFunctions();
     if ( !m_target || m_width != width || m_height != height )
     {
+        // r2 continuation (adversary e5edc7ad A1): the FBO constructor allocates its texture on the ACTIVE unit and leaves
+        // texture 0 bound there, which unbinds the screen draw's video texture or LUT on that unit before the redraw
+        // below samples it. That unit's binding is restored, so the redraw samples exactly what the screen draw did.
+        GLint activeUnit = GL_TEXTURE0;
+        GLint boundTexture = 0;
+        gl->glGetIntegerv(GL_ACTIVE_TEXTURE, &activeUnit);
+        gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
         delete m_target;
         m_target = new QOpenGLFramebufferObject(width, height, QOpenGLFramebufferObject::NoAttachment,
                                                 GL_TEXTURE_2D, GL_RGBA8);
         m_width = width;
         m_height = height;
+        gl->glActiveTexture(static_cast<GLenum>(activeUnit));
+        gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(boundTexture));
     }
     if ( !m_target->isValid() )
     {
         if ( failure ) *failure = QStringLiteral("gpu_digest_target_invalid");
         return false;
     }
-    QOpenGLExtraFunctions *gl = ctx->extraFunctions();
     // an error left by an earlier call is not this pass's error (bounded: a lost context repeats one forever)
     for ( int i = 0; i < 8 && gl->glGetError() != GL_NO_ERROR; ++i ) {}
     const GLboolean dither = gl->glIsEnabled(GL_DITHER);

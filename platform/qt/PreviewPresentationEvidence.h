@@ -27,8 +27,10 @@
 #include <QString>
 
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <map>
+#include <utility>
 
 namespace preview_evidence
 {
@@ -197,6 +199,9 @@ public:
     /* Test seam only (tests/console/preview_evidence_fixture.cpp): end() hands the file system only the first `bytes`
      * of the session, as a disk that accepts a prefix and then fails. Negative (the default) writes everything. */
     void setWriteLimitForTest(qint64 bytes) { m_writeLimitForTest = bytes; }
+    /* Test seam only: runs inside end() after the reservation is closed and before the session is published, where
+     * another writer could replace the path (r2 continuation, adversary e5edc7ad A19). */
+    void setBeforePublishForTest(std::function<void()> hook) { m_beforePublishForTest = std::move(hook); }
 
     /* Presentation facts are taken only while a phase is open and intake has not been stopped: a presentation
      * outside every phase belongs to no row (open/settle frames before the first phase, frames after the window).
@@ -247,6 +252,8 @@ private:
     void markIfOutsideWindow(PaintDigest *paint);
 
     QFile m_file;
+    QByteArray m_reservationIdentity;   // r2 continuation (e5edc7ad A19): the reserved file's identity, taken at open
+    std::function<void()> m_beforePublishForTest;
     SessionHeader m_header;
     QByteArray m_records;   // every record after the session record, written by end()
     PaintDigest m_heldPaint;

@@ -10,6 +10,16 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <sys/stat.h>
+#endif
+
 namespace preview_evidence
 {
 
@@ -21,6 +31,25 @@ const char *const kDeclaredClamp = "DECLARED_CLAMP";
 namespace
 {
 Writer g_writer;
+
+// r2 continuation (adversary e5edc7ad A19): which file an open handle is (volume and file index; device and inode),
+// so publication can tell its own reservation from a file put at the same path since
+QByteArray fileIdentity(const QFile &file)
+{
+    if ( !file.isOpen() || file.handle() < 0 ) return QByteArray();
+#ifdef Q_OS_WIN
+    const intptr_t os = _get_osfhandle(file.handle());
+    BY_HANDLE_FILE_INFORMATION info;
+    if ( os == -1 || !GetFileInformationByHandle(reinterpret_cast<HANDLE>(os), &info) ) return QByteArray();
+    return QByteArray::number(static_cast<quint64>(info.dwVolumeSerialNumber)) + ':'
+         + QByteArray::number(static_cast<quint64>(info.nFileIndexHigh)) + ':'
+         + QByteArray::number(static_cast<quint64>(info.nFileIndexLow));
+#else
+    struct stat st;
+    if ( fstat(file.handle(), &st) != 0 ) return QByteArray();
+    return QByteArray::number(static_cast<qint64>(st.st_dev)) + ':' + QByteArray::number(static_cast<qint64>(st.st_ino));
+#endif
+}
 }
 
 Writer &global() { return g_writer; }
@@ -49,6 +78,7 @@ bool Writer::open(const QString &path, const SessionHeader &header, QString *err
     m_header = header;
     m_records.clear();
     m_seq = 0;
+    m_reservationIdentity = fileIdentity(m_file);
     return true;
 }
 
@@ -159,6 +189,7 @@ bool Writer::end()
     // only after every byte was written. Any failure discards the temporary file and leaves the reservation empty.
     const QString path = m_file.fileName();
     m_file.close();
+    if ( m_beforePublishForTest ) m_beforePublishForTest();
     QSaveFile save(path);
     bool written = save.open(QIODevice::WriteOnly);
     if ( written )
@@ -167,7 +198,21 @@ bool Writer::end()
         written = save.write(out) == all.size();   // a prefix is a failure, whatever the device reported
         if ( !written ) save.cancelWriting();
     }
-    if ( !save.commit() || !written ) m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
+    // r2 continuation (adversary e5edc7ad A19): the commit replaces only this process's own reservation. The path must
+    // still be that same file (identity taken at open) and still empty; anything else put there since is never
+    // overwritten. (Checked immediately before the rename; a replacement in the instant between them is not detected.)
+    bool reservationOwned = false;
+    if ( written )
+    {
+        QFile current(path);
+        reservationOwned = !m_reservationIdentity.isEmpty() && current.open(QIODevice::ReadOnly)
+                        && fileIdentity(current) == m_reservationIdentity && current.size() == 0;
+        current.close();
+        if ( !reservationOwned ) save.cancelWriting();
+    }
+    if ( !save.commit() || !written )
+        m_error = written && !reservationOwned ? QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED")
+                                               : QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
     return m_error.isEmpty();
 }
 

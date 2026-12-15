@@ -526,8 +526,8 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertLess(call, detach)
         self.assertLess(detach, wait)
         self.assertNotIn("llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo", finish)   # never on this thread
-        self.assertIn("PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN", finish[wait:wait + 600])
-        self.assertIn("writer.abandon(", finish[wait:wait + 600])
+        self.assertIn("PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN", finish[wait:wait + 1200])
+        self.assertIn("writer.abandon(", finish[wait:wait + 1200])
         self.assertLess(wait, finish.index("backendInfo = answer->info;"))
         self.assertLess(wait, finish.index("writer.end()"))
         self.assertIn("const int backendInfoMutexWaitMs = 400;", finish)
@@ -599,6 +599,40 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("mainWindowGpuTexturePresentDisplaySize(", smoke[size - 400:size])
         self.assertLess(size, smoke.index("preview_evidence::global().phase( options.previewEvidencePhase );"))
 
+    def test_c_a1_allocating_the_target_keeps_the_screen_draws_texture_bound(self):   # r2 continuation, e5edc7ad A1
+        body = _function_body(self.DIGEST, "bool GpuPresentedFrameDigest::drawToTarget(")
+        alloc = body.index("m_target = new QOpenGLFramebufferObject(")
+        self.assertLess(body.index("gl->glGetIntegerv(GL_ACTIVE_TEXTURE, &activeUnit);"), alloc)
+        self.assertLess(body.index("gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);"), alloc)
+        restore = body.index("gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(boundTexture));")
+        self.assertLess(alloc, body.index("gl->glActiveTexture(static_cast<GLenum>(activeUnit));"))
+        self.assertLess(alloc, restore)
+        self.assertLess(restore, body.index("draw();"))
+
+    def test_c_a8_an_unanswered_read_latches_the_wedge_before_teardown(self):   # e5edc7ad A8
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        wait = finish.index("answered.wait_for(")
+        wedge = finish.index("if( backendInfoStarted ) llrpGpuPlaybackReconSetWedged( 1 );")
+        self.assertLess(wait, wedge)
+        self.assertLess(wedge, finish.index("writer.abandon( backendInfoStarted"))
+
+    def test_c_a7_destinations_are_compared_where_they_resolve_and_the_runner_refuses_its_own(self):   # e5edc7ad A7
+        session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+        self.assertIn("info.canonicalFilePath()", session)
+        self.assertIn("QFileInfo( info.absolutePath() ).canonicalFilePath()", session)
+        self.assertIn('qEnvironmentVariable( "MLVAPP_STAGE_TIMING_FILE" )', session)
+        runner = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        check = runner.index("PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED")
+        self.assertLess(runner.index("$runnerOwnedOutputs = @($outputPath)"), check)
+        self.assertIn("$runnerOwnedOutputs += $stageLogPath", runner)
+        self.assertLess(check, runner.index("$arguments += $AdditionalArgs"))
+
+    def test_c_a22_session_end_counts_are_taken_after_end(self):   # e5edc7ad A22 (advisory, in scope)
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        end = finish.index("const bool ok = writer.end();")
+        self.assertLess(end, finish.index("const int presents = writer.presentsWritten();"))
+        self.assertLess(end, finish.index("const int unpainted = writer.unpaintedWritten();"))
+
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)
         if not exe or not Path(exe).is_file():
@@ -633,6 +667,11 @@ class PublishTests(unittest.TestCase):
         out, files = self.publish("short-write")
         self.assertEqual(out, "ok=0 error=PREVIEW_EVIDENCE_WRITE_FAILED")
         self.assertEqual(files, [("s.jsonl", 0)])   # no prefix under the final name, no temporary file left
+
+    def test_a_path_replaced_before_publication_is_never_overwritten(self):   # e5edc7ad A19
+        out, files = self.publish("replaced")
+        self.assertEqual(out, "ok=0 error=PREVIEW_EVIDENCE_RESERVATION_REPLACED")
+        self.assertEqual(files, [("s.jsonl", len(b"other-writer\n"))])   # the other writer's file, untouched
 
     def test_an_abandoned_session_leaves_the_empty_reservation_with_its_reason(self):
         out, files = self.publish("abandon")

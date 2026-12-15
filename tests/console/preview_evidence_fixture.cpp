@@ -356,7 +356,8 @@ int main(int argc, char **argv)
     if ( a.size() == 4 && a[1] == QLatin1String("--publish-check") )
     {
         const QString mode = a[3];
-        if ( mode != QLatin1String("whole") && mode != QLatin1String("short-write") && mode != QLatin1String("abandon") )
+        if ( mode != QLatin1String("whole") && mode != QLatin1String("short-write") && mode != QLatin1String("abandon")
+          && mode != QLatin1String("replaced") )
             return 2;
         Writer w;
         SessionHeader h;
@@ -383,6 +384,15 @@ int main(int argc, char **argv)
         else
         {
             if ( mode == QLatin1String("short-write") ) w.setWriteLimitForTest(40);
+            // r2 continuation (adversary e5edc7ad A19): another writer replaces the path between the reservation's close
+            // and the publication; its file must survive untouched
+            const QString path = QDir(a[2]).filePath(QStringLiteral("s.jsonl"));
+            if ( mode == QLatin1String("replaced") )
+                w.setBeforePublishForTest([path]() {
+                    QFile::remove(path);
+                    QFile other(path);
+                    if ( other.open(QIODevice::WriteOnly) ) other.write("other-writer\n");
+                });
             ok = w.end();
         }
         std::printf("ok=%d error=%s\n", ok ? 1 : 0, qPrintable(w.lastError()));
