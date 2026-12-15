@@ -6,6 +6,9 @@
  */
 
 #include "ReceiptSettings.h"
+#include "../src/processing/interpolation/spline.h"
+#include <cstdint>
+#include <vector>
 
 ReceiptSettings::ReceiptSettings()
 {
@@ -146,4 +149,140 @@ ReceiptSettings::ReceiptSettings()
     m_mark = 0;
     m_isExportSnapshot = false;
     m_lookAssistGradeLanded = false;
+}
+
+// Curves and HueVsDiagram read float pairs. An interior empty field is
+// zero, whereas the final separator just terminates the last value.
+static QStringList curveValues( const QString &line )
+{
+    auto values = line.split( ';' );
+    if( line.endsWith( ';' ) ) values.removeLast();
+    if( values.size() % 2 ) values.append( QString() );
+    return values;
+}
+
+static bool buildGradationLut( const QStringList &values, std::vector<uint16_t> *out )
+{
+    const int num = values.size() / 2;
+    if( num < 2 || !out ) return false;
+    try
+    {
+        std::vector<double> x( num ), y( num );
+        float last = values[0].toFloat();
+        x[0] = last;
+        y[0] = values[1].toFloat();
+        for( int i = 1; i < num; ++i )
+        {
+            float xi = values[2 * i].toFloat();
+            if( last >= xi ) xi = last + 0.000001f;
+            last = xi;
+            x[i] = xi;
+            y[i] = values[2 * i + 1].toFloat();
+        }
+        tk::spline s;
+        s.set_points( x, y );
+        out->resize( 65536 );
+        for( int i = 0; i < 65536; ++i )
+        {
+            float yo = static_cast<float>( s( i / 65536.0f ) );
+            if( yo > 1.0f ) yo = 1.0f;
+            else if( yo < 0.0001f ) yo = 0.0001f;
+            (*out)[i] = static_cast<uint16_t>( yo * 65535.0f );
+        }
+        return true;
+    }
+    catch( ... )
+    {
+        return false;
+    }
+}
+
+static bool sameGradation( const QString &a, const QString &b )
+{
+    // Curves::setConfiguration returns without applying an empty string.
+    // Only white, red, green and blue are consumed, including in old receipts.
+    if( a.isEmpty() || a == b ) return true;
+    const auto left = a.split( '?' );
+    const auto right = b.split( '?' );
+    // An incomplete channel list returns before Curves applies any points.
+    if( left.size() < right.size() ||
+        (left.size() == right.size() && left.last().isEmpty()) ) return true;
+    for( int i = 0; i < right.size(); ++i )
+    {
+        const auto x = curveValues( left[i] );
+        const auto y = curveValues( right[i] );
+        bool knotsMatch = (x.size() == y.size());
+        if( knotsMatch )
+        {
+            for( int j = 0; j < x.size(); ++j )
+            {
+                if( x[j].toFloat() != y[j].toFloat() )
+                {
+                    knotsMatch = false;
+                    break;
+                }
+            }
+        }
+        if( knotsMatch ) continue;
+        std::vector<uint16_t> lutA, lutB;
+        if( !buildGradationLut( x, &lutA ) || !buildGradationLut( y, &lutB ) || lutA != lutB )
+            return false;
+    }
+    return true;
+}
+
+// processingSetHueVsCurves disables lines with fewer than two points.
+// Any number of zero-height points also leaves its lookup table at zero.
+static bool hasHueAdjustment( const QString &curve )
+{
+    const auto values = curveValues( curve.section( '?', 0, 0 ) );
+    if( values.size() < 4 ) return false;
+    for( int j = 1; j < values.size(); j += 2 )
+        if( values[j].toFloat() != 0.0f ) return true;
+    return false;
+}
+
+// Compare the supplied color controls before setSliders resolves camera defaults.
+// RAW corrections, cut points and geometry alone do not constitute a grade.
+bool ReceiptSettings::hasFixedColorGrade( bool mcraw, bool lutLoaded,
+                                         bool appliedProfileColorIsDefault,
+                                         int asShotTemperature, int asShotTint,
+                                         bool appliedHueIsNeutral ) const
+{
+    const ReceiptSettings defaults;
+    // The light, filter, dark and lightening sliders clamp negative XML values to zero.
+    const int lightStrength = qMax( 0, m_ls );
+    const int darkStrength = qMax( 0, m_ds );
+    const int lightening = qMax( 0, m_lightening );
+    // The render gate is 0.01 after contrast scaling (0.65) and negative
+    // clarity scaling (0.5). Gradient exposure uses a strict > 0.01 gate.
+    const auto outsideOneStep = []( int value ) { return value < -1 || value > 1; };
+    return m_exposure != defaults.m_exposure || outsideOneStep( m_contrast ) ||
+           // With no temperature setSliders replaces both controls with as-shot WB.
+           (m_temperature != defaults.m_temperature &&
+            (m_temperature != asShotTemperature || m_tint != asShotTint)) ||
+           m_clarity < -1 || m_clarity > 0 || m_vibrance != defaults.m_vibrance ||
+           m_saturation != defaults.m_saturation || m_shadows != defaults.m_shadows ||
+           m_highlights != defaults.m_highlights || lightening != defaults.m_lightening ||
+           darkStrength != defaults.m_ds || lightStrength != defaults.m_ls ||
+           (darkStrength && m_dr != defaults.m_dr) || (lightStrength && m_lr != defaults.m_lr) ||
+           (m_useCamMatrix != -1 && m_useCamMatrix != (mcraw ? 0 : 1)) ||
+           m_creativeAdjustments != defaults.m_creativeAdjustments || m_exrMode != defaults.m_exrMode ||
+           !sameGradation( m_gradationCurve, defaults.m_gradationCurve ) ||
+           (!appliedHueIsNeutral &&
+            (hasHueAdjustment( m_hueVsHue ) || hasHueAdjustment( m_hueVsSat ) ||
+             hasHueAdjustment( m_hueVsLuma ) || hasHueAdjustment( m_lumaVsSat ))) ||
+           m_profile != defaults.m_profile ||
+           // Legacy gamma and tonemap rebuild the active transfer LUT. Neither
+           // grades by itself. The gradient matrix depends on tonemap only
+           // with nonzero exposure, which is checked separately.
+           (!appliedProfileColorIsDefault &&
+            (m_transferFunction != defaults.m_transferFunction || m_gamut != defaults.m_gamut)) ||
+           m_agx != defaults.m_agx ||
+           m_toningStrength ||
+           (m_vignetteStrength && (m_vignetteShape < 0 || m_vignetteRadius * (500 + m_vignetteShape) < 50000)) ||
+           (m_lutEnabled && m_lutStrength && lutLoaded) ||
+           (m_filterEnabled && m_filterStrength > 0) ||
+           (m_isGradientEnabled && (outsideOneStep( m_gradientExposure ) ||
+                                    outsideOneStep( m_gradientContrast )));
 }

@@ -27,7 +27,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -136,10 +135,9 @@ public:
             if (m_receiverAlive) m_receiverAlive->store(false, std::memory_order_release);
             m_cv.notify_all();
         }
-        for (std::thread &w : m_workers)
-        {
-            if (w.joinable()) w.join();
-        }
+        // Wait outside m_mutex so workers can observe stop and release their Qt
+        // resources before the receiver or the private clips are destroyed.
+        for (const auto &worker : m_workers) worker->wait();
         m_workers.clear();
     }
 
@@ -271,7 +269,11 @@ private:
         m_workers.reserve(kWorkerThreads);
         for (int i = 0; i < kWorkerThreads; ++i)
         {
-            m_workers.emplace_back([this]() { workerLoop(); });
+            // A thumbnail job uses Qt image and file APIs. On MinGW, letting Qt
+            // adopt a std::thread here can crash in Qt's thread-local cleanup
+            // on exit. Give Qt ownership of the native thread from the start.
+            m_workers.emplace_back(QThread::create([this]() { workerLoop(); }));
+            m_workers.back()->start();
         }
     }
 
@@ -675,7 +677,7 @@ private:
     QPointer<QObject> m_receiverGuard;
     std::shared_ptr<std::atomic<bool>> m_receiverAlive;
     CompletionCallback m_onComplete;
-    std::vector<std::thread> m_workers;
+    std::vector<std::unique_ptr<QThread>> m_workers;
 };
 
 #endif // SESSIONTHUMBNAILLOOKASSISTWORKER_H

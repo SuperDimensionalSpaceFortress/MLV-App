@@ -502,7 +502,7 @@ class PipelineGoldenProvenanceTests(unittest.TestCase):
     def test_phase3_landed_commit_must_be_actual_integration_merge(self) -> None:
         manifest = self._manifest()
         manifest["cross_golden"]["phase3"]["review"]["landed_commit"] = (
-            "6dc5aca7426ff6ee5a871efd1819c581d2521f1b"
+            "b619abf0cf0fae8b9030b7abc2958b4fd43b203d"
         )
         self._write_manifest(manifest)
         with self.assertRaisesRegex(ProvenanceValidationError, "must be the merge that integrated reviewed history"):

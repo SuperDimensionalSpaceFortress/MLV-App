@@ -1956,6 +1956,12 @@ if (-not $PreserveExperimentalEnvironment) {
     }
 }
 
+$applicationCursorError = $null
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    try { $applicationCursor = Get-GuiSmokeApplicationCursor }
+    catch { $applicationCursorError = $_.Exception.Message }
+}
+
 $preLaunchSystemCpuSettle = Wait-SystemCpuSettle `
     -ThresholdPercent $SystemSettleCpuPercent `
     -StableMs $SystemSettleCpuStableMs `
@@ -1985,6 +1991,10 @@ $fpsStatusCropCapture = $null
 $colorArtifactScan = $null
 $stdoutTask = $process.StandardOutput.ReadToEndAsync()
 $stderrTask = $process.StandardError.ReadToEndAsync()
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    try { $creationFileTime = $process.StartTime.ToFileTimeUtc() }
+    catch { $applicationCursorError = $_.Exception.Message }
+}
 # PLAYBACK-MEASURE-HOST-LOAD-GATE-1 round 3: before/after alone only BRACKET the leg -- a burst
 # confined to the interior reads quiet. $hostLoadDuringSamples collects zero or more interior
 # snapshots taken WHILE the leg runs.
@@ -2602,6 +2612,14 @@ if ($processBoundary.timedOut) {
 }
 if ($processExitCode -ne 0) {
     $validationFailures += "MLVApp exited with effective code $processExitCode."
+}
+elseif ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    try {
+        if ($null -ne $applicationCursorError) { throw "Application log unavailable: $applicationCursorError" }
+        Assert-GuiSmokeWindowsExit -ExePath $exe -ProcessId $process.Id -Cursor $applicationCursor -CreationFileTime $creationFileTime
+    } catch {
+        $validationFailures += "Windows GUI exit verification failed. $($_.Exception.Message)"
+    }
 }
 if ($RequireLookAssist -and -not $lookAssistApplied) {
     $validationFailures += "Look Assist did not settle/apply before playback."
@@ -3243,7 +3261,23 @@ if ($loopVerdict.invalid -and -not $LaunchOnlyProbe) {
     $result | Add-Member -NotePropertyName invalid -NotePropertyValue $true -Force
     $result | Add-Member -NotePropertyName invalid_reasons -NotePropertyValue @($loopVerdict.failures) -Force
 }
-$result | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $outputPath -Encoding UTF8
+$receiptJson = $result | ConvertTo-Json -Depth 20
+# WER may commit the fault after the child exits. Recheck a passing
+# receipt immediately before publishing, after a bounded logging grace
+# outside the measured interval. Later events remain outside this check.
+if ($result.validation.ok -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    try {
+        $sinceEndMs = 1000.0 * ([Diagnostics.Stopwatch]::GetTimestamp() - $endTimestamp) / [Diagnostics.Stopwatch]::Frequency
+        if ($sinceEndMs -lt 2000) { Start-Sleep -Milliseconds ([int][math]::Ceiling(2000 - $sinceEndMs)) }
+        Assert-GuiSmokeWindowsExit -ExePath $exe -ProcessId $process.Id -Cursor $applicationCursor -CreationFileTime $creationFileTime
+    } catch {
+        $validationFailures += "Final Windows GUI exit verification failed. $($_.Exception.Message)"
+        $result.validation.ok = $false
+        $result.validation.failures = $validationFailures
+        $receiptJson = $result | ConvertTo-Json -Depth 20
+    }
+}
+$receiptJson | Set-Content -LiteralPath $outputPath -Encoding UTF8
 $result | ConvertTo-Json -Depth 8
 $scriptExitCode = 0
 if ($processExitCode -ne 0) {

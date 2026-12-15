@@ -218,6 +218,7 @@ int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t * video, const process
  * only use more than one thread in threads argument for speedier preview, not for export
  * as it may have minor artifacts (though I haven't found them yet) */
 void getMlvProcessedFrame8(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
+int getMlvProcessedFrame8WithStatus(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12, TEST SEAM ONLY (tests/pipeline/test_dual_iso_applied_stage_log.cpp):
  * the hook runs on the writing thread after each write a llrawproc stage group makes to the stage-timing stream
@@ -269,6 +270,11 @@ void getMlvProcessedFrame8Scaled(mlvObject_t * video,
                                  uint8_t * outputFrame,
                                  int threads,
                                  int scaleFactor);
+int getMlvProcessedFrame8ScaledWithStatus(mlvObject_t * video,
+                                        uint64_t frameIndex,
+                                        uint8_t * outputFrame,
+                                        int threads,
+                                        int scaleFactor);
 /* Nonzero when playback preview of the CURRENT receipt at `scaleFactor` takes the
  * direct-8-bit CPU route (the one the CUDA display path replaces): the receipt
  * is direct8-eligible AND the direct8 input is cheap for the effective scale.
@@ -474,11 +480,11 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
                                                         int scaleFactor);
 uint64_t mlvReducedReconProcessedFrameSignature(uint64_t fullReconSignature, int reconScale);
 uint64_t mlvProcessedFrameSignatureWithScale(mlvObject_t * video, uint64_t frameIndex, int scaleFactor);
-void getMlvProcessedFrame16Scaled(mlvObject_t * video,
-                                  uint64_t frameIndex,
-                                  uint16_t * outputFrame,
-                                  int threads,
-                                  int scaleFactor);
+int getMlvProcessedFrame16Scaled(mlvObject_t * video,
+                                 uint64_t frameIndex,
+                                 uint16_t * outputFrame,
+                                 int threads,
+                                 int scaleFactor);
 
 /* Reports the (width,height) a Phase-4-aware caller should size the output
  * buffer for. In Phase 4A this always returns the full sensor dimensions
@@ -684,6 +690,7 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
                                   uint16_t * outputFrame,
                                   int * bit_shift);
 void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outputFrame);
+int getMlvRawFrameFloatWithStatus(mlvObject_t * video, uint64_t frameIndex, float * outputFrame);
 
 /* Gets a debayered 16 bit frame */
 void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame);

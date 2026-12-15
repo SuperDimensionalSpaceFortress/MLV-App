@@ -780,6 +780,82 @@ TEST(ReceiptIndexRange, LiteralGamut12IsRefused)
     ASSERT_TRUE(processingGetGamut(f.processing()) != 12);
 }
 
+TEST(ReceiptIndexRange, StrengthsClampBeforeNarrowingAndIncompleteGradationIsIgnored)
+{
+    ReceiptSettings receipt;
+    ASSERT_TRUE(loadLiteralReceipt("<receipt version=\"4\"><camMatrixUsed>1</camMatrixUsed><toningStrength>-1</toningStrength>"
+                                   "<lutStrength>-1</lutStrength></receipt>", &receipt));
+    ASSERT_EQ(0, int(receipt.toningStrength()));
+    ASSERT_EQ(0, int(receipt.lutStrength()));
+    receipt.setLutEnabled(true);
+    ASSERT_FALSE(receipt.hasFixedColorGrade(false, true));
+    receipt.setGradationCurve(QStringLiteral("0;1;1;0;"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade(false, true));
+    receipt.setToningStrength(256);
+    receipt.setLutStrength(256);
+    ASSERT_EQ(100, int(receipt.toningStrength()));
+    ASSERT_EQ(100, int(receipt.lutStrength()));
+}
+
+TEST(ReceiptIndexRange, SmokeLabelUsesAcceptedProfileColourOverrides)
+{
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGraded(&fixture));
+    processingObject_t *p = fixture.processing();
+    ReceiptSettings receipt;
+    processingSetImageProfile(p, PROFILE_TONEMAPPED);
+    ASSERT_FALSE(processingMatchesProfileColor(nullptr, PROFILE_TONEMAPPED));
+    ASSERT_FALSE(processingMatchesProfileColor(p, -1));
+    ASSERT_FALSE(processingMatchesProfileColor(p, processingGetImageProfileCount()));
+    const auto graded = [&]() {
+        return receipt.hasFixedColorGrade(false, false,
+            processingMatchesProfileColor(p, PROFILE_TONEMAPPED));
+    };
+    receipt.setGamut(GAMUT_Rec709);
+    processingSetGamut(p, GAMUT_Rec709);
+    ASSERT_FALSE(graded());
+    receipt.setGamut(1);
+    processingSetGamut(p, 1);
+    ASSERT_TRUE(graded());
+    receipt.setGamut(-1);
+    processingSetImageProfile(p, PROFILE_TONEMAPPED);
+    char rejected[] = "@";
+    receipt.setTransferFunction(QString::fromLatin1(rejected));
+    ASSERT_TRUE(processingSetTransferFunction(p, rejected) != 0);
+    ASSERT_FALSE(graded());
+    QByteArray spaced = QByteArray(processingGetTransferFunction(p)).replace("/", " / ");
+    receipt.setTransferFunction(QString::fromLatin1(spaced));
+    ASSERT_EQ(0, processingSetTransferFunction(p, spaced.data()));
+    ASSERT_FALSE(graded());
+    QByteArray grouped = QByteArray(processingGetTransferFunction(p)).replace("x", "(x)");
+    ASSERT_TRUE(grouped != spaced);
+    receipt.setTransferFunction(QString::fromLatin1(grouped));
+    ASSERT_EQ(0, processingSetTransferFunction(p, grouped.data()));
+    ASSERT_FALSE(graded());
+    char incomplete[] = "?";
+    ASSERT_TRUE(processingSetTransferFunction(p, incomplete) != 0);
+    ASSERT_FALSE(graded());
+    float x[] = {0.f, .99999f, 1.f}, y[] = {0.f, 0.f, .5f};
+    receipt.setHueVsSaturation(QStringLiteral("0;0;0.99999;0;1;0.5;"));
+    processingSetHueVsCurves(p, 3, x, y, 1);
+    ASSERT_FALSE(p->hue_vs_saturation_used);
+    ASSERT_FALSE(receipt.hasFixedColorGrade(false, false, true, -1, 0, !p->hue_vs_saturation_used));
+    x[1] = .5f;
+    processingSetHueVsCurves(p, 3, x, y, 1);
+    ASSERT_TRUE(p->hue_vs_saturation_used);
+    ASSERT_TRUE(receipt.hasFixedColorGrade(false, false, true, -1, 0, !p->hue_vs_saturation_used));
+    receipt.setHueVsSaturation(QStringLiteral("0;0;1;0;"));
+    char accepted[] = "x*x";
+    receipt.setTransferFunction(QString::fromLatin1(accepted));
+    ASSERT_EQ(0, processingSetTransferFunction(p, accepted));
+    ASSERT_TRUE(graded());
+    processingSetImageProfile(p, PROFILE_TONEMAPPED);
+    receipt.setTransferFunction(QString::fromLatin1(processingGetTransferFunction(p)));
+    ASSERT_FALSE(graded());
+    receipt.setExposure(100);
+    ASSERT_TRUE(graded());
+}
+
 /* The json's sibling input, verbatim: a version-2 receipt with profile 13, which the loader turns into receipt
  * profile 14, i.e. engine profile 13 (valid 0..12). */
 TEST(ReceiptIndexRange, LiteralLegacyProfile13IsRefused)

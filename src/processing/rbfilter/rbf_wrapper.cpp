@@ -10,6 +10,7 @@
 #include "RBFilterPlain.h"
 #include "../ThreadExitCache.h"
 #include <atomic>
+#include <new>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
@@ -132,7 +133,7 @@ int recursive_bf_last_filter_was_parallel(void)
     return rbfFilter().lastFilterParallel() ? 1 : 0;
 }
 
-void recursive_bf_wrap_with_curve_index_lut(uint16_t * img_in,
+int recursive_bf_wrap_with_curve_index_lut(uint16_t * img_in,
         uint16_t * img_out,
         float sigma_spatial, float sigma_range,
         int width, int height, int channel,
@@ -141,13 +142,13 @@ void recursive_bf_wrap_with_curve_index_lut(uint16_t * img_in,
         const int32_t * output_curve_g,
         const int32_t * output_curve_b);
 
-void recursive_bf_wrap_with_output_lut(uint16_t * img_in,
+int recursive_bf_wrap_with_output_lut(uint16_t * img_in,
         uint16_t * img_out,
         float sigma_spatial, float sigma_range,
         int width, int height, int channel,
         const uint16_t * output_lut)
 {
-    recursive_bf_wrap_with_curve_index_lut(
+    return recursive_bf_wrap_with_curve_index_lut(
         img_in,
         img_out,
         sigma_spatial,
@@ -161,7 +162,7 @@ void recursive_bf_wrap_with_output_lut(uint16_t * img_in,
         nullptr);
 }
 
-void recursive_bf_wrap_with_curve_index_lut(uint16_t * img_in,
+int recursive_bf_wrap_with_curve_index_lut(uint16_t * img_in,
         uint16_t * img_out,
         float sigma_spatial, float sigma_range,
         int width, int height, int channel,
@@ -170,21 +171,11 @@ void recursive_bf_wrap_with_curve_index_lut(uint16_t * img_in,
         const int32_t * output_curve_g,
         const int32_t * output_curve_b)
 {
-    if( 0 )
+    if (!img_in || !img_out) return 0;
+    try
     {
-        //Qingxiong Yang version
-        recursive_bf(
-            img_in,
-            img_out,
-            sigma_spatial*12.0f, sigma_range*4.0f/3.0f,
-            width, height, channel,
-            0);
-    }
-    else
-    {
-        //Ming version with better right boarder
         CRBFilterPlain & filter = rbfFilter();
-        filter.reserveMemory( width, height, channel );
+        if (!filter.reserveMemory( width, height, channel )) return 0;
         filter.setTimingEnabled( recursiveBfDetailTimingEnabled() );
         filter.setParallelVertical( recursiveBfParallelVerticalEnabled() );
         filter.setTwoThreadVerticalTeam( recursiveBfTwoThreadVerticalTeam() );
@@ -200,15 +191,21 @@ void recursive_bf_wrap_with_curve_index_lut(uint16_t * img_in,
                        output_curve_r,
                        output_curve_g,
                        output_curve_b );
+        return 1;
+    }
+    catch (const std::bad_alloc &)
+    {
+        // The per-thread cache itself can fail before reserveMemory runs.
+        return 0;
     }
 }
 
-void recursive_bf_wrap(uint16_t * img_in,
+int recursive_bf_wrap(uint16_t * img_in,
         uint16_t * img_out,
         float sigma_spatial, float sigma_range,
         int width, int height, int channel)
 {
-    recursive_bf_wrap_with_output_lut(
+    return recursive_bf_wrap_with_output_lut(
         img_in,
         img_out,
         sigma_spatial,

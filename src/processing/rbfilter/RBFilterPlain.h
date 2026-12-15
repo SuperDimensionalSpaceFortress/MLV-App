@@ -112,7 +112,7 @@ public:
 	~CRBFilterPlain();
 
 	// assumes 3/4 channel images, 1 byte per channel
-	void reserveMemory(int max_width, int max_height, int channels);
+	bool reserveMemory(int max_width, int max_height, int channels);
 	void releaseMemory();
 
 	// memory must be reserved before calling image filter

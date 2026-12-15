@@ -612,6 +612,36 @@
       "check": "prose-only: operator-only item (reading a screen when no agent can); whether an in-app readback or remote screenshot was tried first is a judgement no tracked check can make (owner rule 2026-11-29)",
       "bullet": "agents/never-hand-back.md:38 reading a screen when no agent can. Try an in-app readback or a remote screenshot taken by the app itself first.",
       "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "777a7c8d0247b437eae0ac74083c3ac8019a137c60a82f0ef4a56feb76450736": {
+      "check": "prose-only: section header for remote interactive GUI smoke & fullscreen execution operator procedures",
+      "bullet": "agents/release-and-regression.md:30 Remote interactive GUI smoke & fullscreen execution:",
+      "basis": "operator guidance for remote interactive smoke sessions; not enforced by a single tracked code assertion"
+    },
+    "1e93bf4f53715db17c6a6c4cdac0d4e4b806bfb7e97f3d84ee46da9e5429e57b": {
+      "check": "prose-only: operator procedure requiring interactive Session 1 for GUI playback smokes rather than Session 0",
+      "bullet": "agents/release-and-regression.md:31 Never run GUI playback smokes in Session 0 (`offscreen` or plain SSH)... ",
+      "basis": "operator guidance for remote interactive smoke sessions; not enforced by a single tracked code assertion"
+    },
+    "eaa4be3a9071d80423f3dae503e0391bb5122b23e61c836f527f6e59a4429442": {
+      "check": "prose-only: operator procedure for windowless schtasks /IT launch and cleanup on remote hosts",
+      "bullet": "agents/release-and-regression.md:32 When launching remote console-session (`schtasks /IT`) smokes...",
+      "basis": "operator guidance for remote interactive smoke sessions; not enforced by a single tracked code assertion"
+    },
+    "3e328b018e4f55148bab358002e7a83d0ea0c0e4a2a4eefc216fb9903ce01c3f": {
+      "check": "prose-only: operator host storage layout (Ultra-Magnus junction G:\\ to D:\\, Husbandry E:\\ vs 20 GiB C:\\ floor)",
+      "bullet": "agents/release-and-regression.md:33 On Ultra-Magnus, junction `G:\\MLVApp-builds\\<build>` to `D:\\MLVApp-builds\\<build>`...",
+      "basis": "host-specific operational storage guidance; not enforced by a single tracked code assertion"
+    },
+    "d4a5e0a50576bca3cc42435f1f80827f956c29e2b46a115e1baae920dd053b72": {
+      "check": "prose-only: operator display guidance for defect-free fullscreen playback vs --windowed smoke mode",
+      "bullet": "agents/release-and-regression.md:34 For defect-free fullscreen playback on Windows/NVIDIA...",
+      "basis": "operator guidance for remote interactive smoke sessions; not enforced by a single tracked code assertion"
+    },
+    "1aa12abba77cd56418bb0573ff56cc80d9713c5701f2ba211da15e46368d6ea0": {
+      "check": "prose-only: operator probe discipline (--batch --help, bounded Get-ChildItem -Depth 2, no stalling probes)",
+      "bullet": "agents/release-and-regression.md:35 Bounded probes & multi-drive checks...",
+      "basis": "operator guidance for probe timeouts and directory walks; not enforced by a single tracked code assertion"
     }
   }
 }

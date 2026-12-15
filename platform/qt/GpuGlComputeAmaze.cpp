@@ -54,7 +54,7 @@ constexpr int kUintWsCount = 9 * GpuGlComputeAmaze::kHalfTileSamples;
 /* r2 A32: the shared header is a plain raw string, never a macro. GCC 8 (the Qt 5.15.2 +
  * MinGW 8.1 release toolchain) rejects a multi-line raw string inside a #define. Each kSrc*
  * below is a shader BODY only; shaderSpecs() builds header + body once. */
-const char kGlslAmazeCommonHeader[] = R"GLSL(
+const char kGlslAmazeConstants[] = R"GLSL(
 #version 430
 #define TILE_SIZE 512
 #define TILE_HALF 256
@@ -110,10 +110,12 @@ const char kGlslAmazeCommonHeader[] = R"GLSL(
 #define FLOAT_WS0_STRIDE 3407872
 #define FLOAT_WS1_STRIDE 3407872
 #define UINT_WS_STRIDE   1179648
+)GLSL";
 
-layout(std430, binding = 0) coherent buffer WsFloat0 { float f0[]; };
-layout(std430, binding = 1) coherent buffer WsFloat1 { float f1[]; };
-layout(std430, binding = 2) coherent buffer WsUint   { uint  u0[]; };
+const char kGlslAmazeCommonHeader[] = R"GLSL(
+layout(std430, binding = 0) ROW_SHARED buffer WsFloat0 { float f0[]; };
+layout(std430, binding = 1) ROW_SHARED buffer WsFloat1 { float f1[]; };
+layout(std430, binding = 2) ROW_SHARED buffer WsUint   { uint  u0[]; };
 layout(std430, binding = 4) readonly buffer AmazeTileGrid
 {
     int uWidth;
@@ -125,6 +127,15 @@ layout(std430, binding = 4) readonly buffer AmazeTileGrid
 #define F0(idx) f0[int(gl_GlobalInvocationID.z) * FLOAT_WS0_STRIDE + (idx)]
 #define F1(idx) f1[int(gl_GlobalInvocationID.z) * FLOAT_WS1_STRIDE + (idx)]
 #define U0(idx) u0[int(gl_GlobalInvocationID.z) * UINT_WS_STRIDE + (idx)]
+
+// Keep both row-major producers and column-major prefix scans local
+// by laying out the two vertical variance buffers in 8 x 8 blocks.
+int verticalIndex(int idx)
+{
+    int x = idx % TILE_SIZE;
+    int y = idx / TILE_SIZE;
+    return (y / 8) * (8 * TILE_SIZE) + (x / 8) * 64 + (x % 8) * 8 + y % 8;
+}
 
 void getTileBounds(out int top, out int left, out int rr1, out int cc1)
 {
@@ -235,16 +246,19 @@ const char *kSrcClearTile = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main()
 {
-    uint i = gl_GlobalInvocationID.x;
-    if (i < uint(13 * TILE_SAMPLES))
+    // The output planes are fully written inside the store bounds. Variance
+    // candidates, maps and choices only read the same four-pixel inset they
+    // write. The Nyquist pass clears its own scratch before first use.
+    int i = int(gl_GlobalInvocationID.x);
+    if (i < 2 * TILE_SAMPLES)
     {
-        F0(int(i)) = 0.0;
-        F1(int(i)) = 0.0;
+        F0(OFF_CFA + i) = 0.0;
+        F1(OFF_DGINTH + i) = 0.0;
     }
-    if (i < uint(9 * HALF_TILE_SAMPLES))
-    {
-        U0(int(i)) = 0u;
-    }
+    if (i < 8 * TILE_SAMPLES)
+        F0(OFF_DIRWTS0 + i) = 0.0;
+    if (i < 5 * HALF_TILE_SAMPLES)
+        F1(OFF_DELP + i) = 0.0;
 }
 )GLSL";
 
@@ -263,7 +277,6 @@ void main()
         F1(OFF_RBM + int(i)) = 0.0;
         F1(OFF_RBP + int(i)) = 0.0;
         F1(OFF_PMWT + int(i)) = 0.0;
-        F1(OFF_PMWTALT + int(i)) = 0.0;
         F1(OFF_RBINT + int(i)) = 0.0;
     }
 }
@@ -642,7 +655,7 @@ void main()
     }
     uint vOut0 = variance_v_choice_map(up0, idx);
     uint vOut1 = variance_v_choice_map(up1, idx);
-    U0(OFF_VAR_V_MAP + idx) = vOut0 | (vOut1 << 1u);
+    U0(OFF_VAR_V_MAP + verticalIndex(idx)) = vOut0 | (vOut1 << 1u);
 }
 )GLSL";
 
@@ -745,7 +758,7 @@ void main()
         if (tid < count)
         {
             int idx = (rrStart + 2 * tid) * TILE_SIZE + cc;
-            maps[tid] = U0(OFF_VAR_V_MAP + idx);
+            maps[tid] = U0(OFF_VAR_V_MAP + verticalIndex(idx));
         }
         else
         {
@@ -777,7 +790,7 @@ void main()
     if (tid < count)
     {
         int idx = (rrStart + 2 * tid) * TILE_SIZE + cc;
-        U0(OFF_VAR_V_CHOICE + idx) = binary_map_apply(maps[tid], 0u);
+        U0(OFF_VAR_V_CHOICE + verticalIndex(idx)) = binary_map_apply(maps[tid], 0u);
     }
 }
 )GLSL";
@@ -793,7 +806,7 @@ void main()
     if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
     int idx = rr * TILE_SIZE + cc;
     float hVal = (U0(OFF_VAR_H_CHOICE + idx) != 0u) ? F1(OFF_VAR_H1 + idx) : F1(OFF_VAR_H0 + idx);
-    float vVal = (U0(OFF_VAR_V_CHOICE + idx) != 0u) ? F1(OFF_VAR_V1 + idx) : F1(OFF_VAR_V0 + idx);
+    float vVal = (U0(OFF_VAR_V_CHOICE + verticalIndex(idx)) != 0u) ? F1(OFF_VAR_V1 + idx) : F1(OFF_VAR_V0 + idx);
     F0(OFF_HCD + idx) = hVal;
     F0(OFF_VCD + idx) = vVal;
     if ((fc_rggb(rr, cc) & 1) == 0)
@@ -809,12 +822,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 6 || rr >= uRr1 - 6) return;
 
     int ccStart = 6 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 6 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 6) return;
 
     int v1 = TILE_SIZE;
     int v2 = 2 * TILE_SIZE;
@@ -877,12 +890,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 6 || rr >= uRr1 - 6) return;
 
     int ccStart = 6 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 6 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 6) return;
 
     int v1 = TILE_SIZE;
     int v2 = 2 * TILE_SIZE;
@@ -1039,12 +1052,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
 
     int ccStart = 8 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 8) return;
 
     int v1 = TILE_SIZE;
     float epssq = KEPS * KEPS;
@@ -1120,12 +1133,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
 
     int ccStart = 8 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 8) return;
 
     int v1 = TILE_SIZE;
     int idx = rr * TILE_SIZE + cc;
@@ -1155,12 +1168,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
 
     int ccStart = 8 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 8) return;
 
     int v2 = 2 * TILE_SIZE;
     int p1 = -TILE_SIZE + 1;
@@ -1200,12 +1213,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
 
     int ccStart = 8 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 8) return;
 
     int v1 = TILE_SIZE;
     int v2 = 2 * TILE_SIZE;
@@ -1311,7 +1324,6 @@ void main()
                 F1(OFF_PMWT + ((idx + p1) >> 1)) +
                 F1(OFF_PMWT + ((idx - p1) >> 1)) +
                 F1(OFF_PMWT + ((idx + m1) >> 1)), 2);
-            F1(OFF_PMWTALT + halfIdx) = alt;
             if (abs(0.5 - F1(OFF_PMWT + halfIdx)) < abs(0.5 - alt))
             {
                 F1(OFF_PMWT + halfIdx) = alt;
@@ -1329,12 +1341,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 10 || rr >= uRr1 - 10) return;
 
     int ccStart = 10 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 10 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 10) return;
 
     int idx = rr * TILE_SIZE + cc;
     int halfIdx = idx >> 1;
@@ -1350,12 +1362,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 12 || rr >= uRr1 - 12) return;
 
     int ccStart = 12 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 12 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 12) return;
 
     int v1 = TILE_SIZE;
     int idx = rr * TILE_SIZE + cc;
@@ -1455,12 +1467,12 @@ void main()
 {
     int uRr1, uCc1;
     getTileDims(uRr1, uCc1);
-    int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 14 || rr >= uRr1 - 14) return;
 
     int ccStart = 14 + (fc_rggb(rr, 2) & 1);
-    if (cc < ccStart || cc >= uCc1 - 14 || ((cc - ccStart) & 1) != 0) return;
+    int cc = 2 * int(gl_GlobalInvocationID.x) + (rr & 1);
+    if (cc < ccStart || cc >= uCc1 - 14) return;
 
     int v2 = 2 * TILE_SIZE;
     int p1 = -TILE_SIZE + 1;
@@ -1655,7 +1667,12 @@ const std::vector<GpuGlComputeAmaze::ShaderSpec> &GpuGlComputeAmaze::shaderSpecs
         std::vector<std::string> out;
         for (const ShaderSpec &body : bodies)
         {
-            out.push_back(std::string(kGlslAmazeCommonHeader) + body.source);
+            // Only these passes communicate between invocations via SSBOs
+            // within a dispatch. Other passes synchronize between dispatches.
+            const bool rowShared = body.source == kSrcNyquistRefineRowPrefix ||
+                body.source == kSrcGreenPlaneHvwtRefinement || body.source == kSrcPmwtRefinement;
+            const char *qualifier = rowShared ? "#define ROW_SHARED coherent\n" : "#define ROW_SHARED\n";
+            out.push_back(std::string(kGlslAmazeConstants) + qualifier + kGlslAmazeCommonHeader + body.source);
         }
         return out;
     }();
@@ -1712,10 +1729,9 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
                       .arg(QString::fromLatin1(specs[static_cast<size_t>(i)].name))
                 : log;
             // cleanup() resets the sticky state; keep the failure and its diagnostic (A12, Grok G3).
-            const QString failure = m_lastError;
             cleanup(ctx);
             m_shaderFailed = true;
-            m_lastError = failure;
+            m_lastError = preservedError;
             if (reason) *reason = m_lastError;
             return false;
         }
@@ -1905,7 +1921,7 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
 
     const GLuint tileGroupsX = static_cast<GLuint>(kTileSize / 16);
     const GLuint tileGroupsY = static_cast<GLuint>(kTileSize / 16);
-    const GLuint clearTileGroupsX = static_cast<GLuint>((kFloatWs0Count + 255) / 256);
+    const GLuint clearTileGroupsX = static_cast<GLuint>((8 * kTileSamples + 255) / 256);
     const GLuint clearNyquistGroupsX = static_cast<GLuint>((kHalfTileSamples + 255) / 256);
 
     for (int tileStart = 0; tileStart < totalTiles; tileStart += batchCapacity)
@@ -1936,6 +1952,15 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
             ctx.memoryBarrierSsbo();
         };
 
+        // These passes visit only red and blue sites. Assign one lane
+        // per site and keep the original per-pass halo and ragged edges.
+        auto dispatchRedBlue = [&](int k)
+        {
+            ctx.useProgram(m_programs[k]);
+            ctx.dispatchGroups(tileGroupsX / 2, tileGroupsY, zGroups);
+            ctx.memoryBarrierSsbo();
+        };
+
         dispatchTile2D(kGradients);
         dispatchTile2D(kDiagonalPrecursors);
         dispatchTile2D(kGreenInterpolation);
@@ -1951,36 +1976,36 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
         ctx.memoryBarrierSsbo();
 
         dispatchTile2D(kVarianceFinalizePrefix);
-        dispatchTile2D(kHvwtAdaptiveWeights);
+        dispatchRedBlue(kHvwtAdaptiveWeights);
 
         ctx.useProgram(m_programs[kClearNyquistScratch]);
         ctx.dispatchGroups(clearNyquistGroupsX, 1, zGroups);
         ctx.memoryBarrierSsbo();
 
-        dispatchTile2D(kNyquistTest);
+        dispatchRedBlue(kNyquistTest);
 
         ctx.useProgram(m_programs[kNyquistRefineRowPrefix]);
         ctx.dispatchGroups(1, 1, zGroups);
         ctx.memoryBarrierSsbo();
 
-        dispatchTile2D(kNyquistAreaInterpolation);
+        dispatchRedBlue(kNyquistAreaInterpolation);
 
         ctx.useProgram(m_programs[kGreenPlaneHvwtRefinement]);
         ctx.dispatchGroups(1, 1, zGroups);
         ctx.memoryBarrierSsbo();
 
-        dispatchTile2D(kGreenPlaneAssemblyGrid);
-        dispatchTile2D(kNyquistGreenRefinement);
-        dispatchTile2D(kDiagonalRbInterpolation);
+        dispatchRedBlue(kGreenPlaneAssemblyGrid);
+        dispatchRedBlue(kNyquistGreenRefinement);
+        dispatchRedBlue(kDiagonalRbInterpolation);
 
         ctx.useProgram(m_programs[kPmwtRefinement]);
         ctx.dispatchGroups(1, 1, zGroups);
         ctx.memoryBarrierSsbo();
 
-        dispatchTile2D(kRbintAssemblyGrid);
-        dispatchTile2D(kDiagonalGreenCorrection);
+        dispatchRedBlue(kRbintAssemblyGrid);
+        dispatchRedBlue(kDiagonalGreenCorrection);
         dispatchTile2D(kChrominanceCosetSplit);
-        dispatchTile2D(kFancyChrominanceInterpolation);
+        dispatchRedBlue(kFancyChrominanceInterpolation);
         dispatchTile2D(kFinalOutputPlanes);
 
         ctx.useProgram(m_programs[kStoreTileRgba16PostWbUndo]);

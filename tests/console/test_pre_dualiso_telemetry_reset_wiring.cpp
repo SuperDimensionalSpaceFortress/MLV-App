@@ -71,7 +71,7 @@ TEST(PreDualIsoTelemetryResetWiring, ResetPrecedesEveryRenderPathIncludingTheGpu
         QStringLiteral("if( skipCpuDebayerForGpuTextureNoReadback )"),
         // CPU render entries, all output modes.
         QStringLiteral("getMlvProcessedFrame16Scaled("),
-        QStringLiteral("getMlvRawFrameFloat("),
+        QStringLiteral("getMlvRawFrameFloatWithStatus("),
         // OutputDebayered16: CPU-DEBAYERED16-REUSE-PHASE3-RECON-1 r2 moved its
         // getMlvRawFrameDebayered call into this shared dispatch
         // (Debayered16ReconReusePolicy.h); any direct call left in drawFrame is
@@ -79,7 +79,7 @@ TEST(PreDualIsoTelemetryResetWiring, ResetPrecedesEveryRenderPathIncludingTheGpu
         QStringLiteral("renderDebayered16FromSlot("),
         QStringLiteral("getMlvProcessedFrame8ScaledFromReconnedRaw16("),
         QStringLiteral("getMlvProcessedFrame8ScaledFromRaw16("),
-        QStringLiteral("getMlvProcessedFrame8Scaled(") };
+        QStringLiteral("getMlvProcessedFrame8ScaledWithStatus(") };
     for (const QString & site : renderSites) {
         const int siteAt = body.indexOf(site);
         ASSERT_TRUE(siteAt >= 0);
@@ -104,7 +104,7 @@ TEST(PreDualIsoTelemetryResetWiring, TelemetryIsReadOnlyAfterEveryRenderCall)
         QStringLiteral("getMlvProcessedFrame16Scaled("),
         QStringLiteral("getMlvProcessedFrame8ScaledFromReconnedRaw16("),
         QStringLiteral("getMlvProcessedFrame8ScaledFromRaw16("),
-        QStringLiteral("getMlvProcessedFrame8Scaled(") };
+        QStringLiteral("getMlvProcessedFrame8ScaledWithStatus(") };
     for (const QString & call : renderCalls) {
         int from = 0;
         while (true) {

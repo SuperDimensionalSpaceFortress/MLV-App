@@ -5858,19 +5858,27 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
 /* Unpacks the bits of a frame to get a bayer B&W image (without black level correction)
  * Needs memory to return to, sized: sizeof(float) * getMlvHeight(urvid) * getMlvWidth(urvid)
  * Output image's pixels will be in range 0-65535 as if it is 16 bit integers */
-void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outputFrame)
+int getMlvRawFrameFloatWithStatus(mlvObject_t * video, uint64_t frameIndex, float * outputFrame)
 {
+    if (!video || !outputFrame)
+    {
+        return 0;
+    }
     const double total_start = mlv_stage_timing_now();
     mlv_reset_last_raw_stage_telemetry();
     g_mlv_last_llrawproc_ms = 0.0;
     g_mlv_last_raw_float_convert_ms = 0.0;
     int pixels_count = video->RAWI.xRes * video->RAWI.yRes;
+    if (pixels_count <= 0)
+    {
+        return 0;
+    }
     uint16_t * unpacked_frame = mlv_ensure_thread_u16_buffer((uint64_t)pixels_count);
     if (!unpacked_frame)
     {
         memset(outputFrame, 0, pixels_count * sizeof(float));
         mlv_stage_timing_note("raw_float_total", frameIndex, total_start);
-        return;
+        return 0;
     }
 
     int shift_val = 0;
@@ -5878,7 +5886,7 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
     {
         memset(outputFrame, 0, pixels_count * sizeof(float));
         mlv_stage_timing_note("raw_float_total", frameIndex, total_start);
-        return;
+        return 0;
     }
     mlv_stage_timing_note_elapsed("raw_float_locked",
                                   frameIndex,
@@ -5895,6 +5903,12 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
     mlv_stage_timing_note_elapsed("raw_float_convert", frameIndex, g_mlv_last_raw_float_convert_ms);
 
     mlv_stage_timing_note("raw_float_total", frameIndex, total_start);
+    return 1;
+}
+
+void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outputFrame)
+{
+    (void)getMlvRawFrameFloatWithStatus(video, frameIndex, outputFrame);
 }
 
 void setMlvProcessing(mlvObject_t * video, processingObject_t * processing)
@@ -8615,7 +8629,7 @@ int mlvPreviewPlaybackCpuRoute(mlvObject_t * video,
  * into TLS scratch and publish with one memcpy to match that window. The
  * prefetch worker already passes this thread's TLS u8 slot as outputFrame -
  * same pointer, so the publish copy self-elides there. */
-static void mlv_apply_processing_object8_published(processingObject_t * processing,
+static int mlv_apply_processing_object8_published(processingObject_t * processing,
                                                    int out_w,
                                                    int out_h,
                                                    uint16_t * unprocessed_frame,
@@ -8626,18 +8640,19 @@ static void mlv_apply_processing_object8_published(processingObject_t * processi
 {
     uint8_t * scratch = mlv_ensure_thread_u8_buffer(rgb_frame_size);
     uint8_t * target = scratch ? scratch : outputFrame;
-    applyProcessingObject8(processing,
+    if (!applyProcessingObject8(processing,
                            out_w,
                            out_h,
                            unprocessed_frame,
                            target,
                            threads,
                            1,
-                           frameIndex);
+                           frameIndex)) return 0;
     if (target != outputFrame)
     {
         memcpy(outputFrame, target, (size_t)rgb_frame_size);
     }
+    return 1;
 }
 
 static int mlv_render_processed_frame8_direct_with_processing(mlvObject_t * video,
@@ -8746,14 +8761,18 @@ static int mlv_render_processed_frame8_direct_with_processing(mlvObject_t * vide
     }
 
     const double processing_start = recordTelemetry ? mlv_stage_timing_now() : 0.0;
-    mlv_apply_processing_object8_published(processing,
+    if (!mlv_apply_processing_object8_published(processing,
                                            out_w,
                                            out_h,
                                            unprocessed_frame,
                                            outputFrame,
                                            rgb_frame_size,
                                            threads,
-                                           frameIndex);
+                                           frameIndex))
+    {
+        memset(outputFrame, 0, (size_t)rgb_frame_size);
+        return 0;
+    }
 
     /* SDBG_direct8_out capture: the direct8 8-bit output right after the
      * processing stage. Inert when MLVAPP_PIPELINE_CAPTURE_DIR is unset.
@@ -8858,14 +8877,14 @@ static int mlv_render_processed_frame8_indirect_with_processing(mlvObject_t * vi
         return 0;
     }
 
-    applyProcessingObject(processing,
+    if (!applyProcessingObject(processing,
                           out_w,
                           out_h,
                           unprocessed_frame,
                           processed_frame,
                           threads,
                           1,
-                          frameIndex);
+                          frameIndex)) return 0;
 
     const size_t row_words = (size_t)out_w * 3u;
     #pragma omp parallel for schedule(static)
@@ -8964,14 +8983,18 @@ static int mlv_render_processed_frame8_direct_with_processing_from_raw(mlvObject
     }
 
     const double processing_start = recordTelemetry ? mlv_stage_timing_now() : 0.0;
-    mlv_apply_processing_object8_published(processing,
+    if (!mlv_apply_processing_object8_published(processing,
                                            out_w,
                                            out_h,
                                            unprocessed_frame,
                                            outputFrame,
                                            rgb_frame_size,
                                            threads,
-                                           frameIndex);
+                                           frameIndex))
+    {
+        memset(outputFrame, 0, (size_t)rgb_frame_size);
+        return 0;
+    }
     if (recordTelemetry)
     {
         g_mlv_last_processing_ms = (mlv_stage_timing_now() - processing_start) * 1000.0;
@@ -9075,14 +9098,18 @@ static int mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(
     }
 
     const double processing_start = recordTelemetry ? mlv_stage_timing_now() : 0.0;
-    mlv_apply_processing_object8_published(processing,
+    if (!mlv_apply_processing_object8_published(processing,
                                            out_w,
                                            out_h,
                                            unprocessed_frame,
                                            outputFrame,
                                            rgb_frame_size,
                                            threads,
-                                           frameIndex);
+                                           frameIndex))
+    {
+        memset(outputFrame, 0, (size_t)rgb_frame_size);
+        return 0;
+    }
     if (recordTelemetry)
     {
         g_mlv_last_processing_ms = (mlv_stage_timing_now() - processing_start) * 1000.0;
@@ -9101,7 +9128,7 @@ static int mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(
 
 /* Get a processed frame in 16 bit, only use more than one thread for preview as
  * it may have minor artifacts (though I haven't found them yet) */
-static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
+static int getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                                                    uint64_t frameIndex,
                                                    uint16_t * outputFrame,
                                                    int threads,
@@ -9175,7 +9202,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
 
             g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
             mlv_stage_timing_note("processed16_total", frameIndex, total_start);
-            return;
+            return 1;
         }
 
         int cached_slot = mlv_find_processed_frame_16bit_cache_slot_with_scale(video,
@@ -9215,7 +9242,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
 
                 g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
                 mlv_stage_timing_note("processed16_total", frameIndex, total_start);
-                return;
+                return 1;
             }
 
             mlv_reset_processed_frame_16bit_cache(video);
@@ -9232,7 +9259,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
         video->current_processed_frame_active = 0;
         g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
         mlv_stage_timing_note("processed16_total", frameIndex, total_start);
-        return;
+        return 0;
     }
 
     /* Phase 4B: at scale > 1, route through the fused
@@ -9272,12 +9299,13 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                     const int previous_preview_scale_factor =
                         processingPlaybackPreviewScaleFactor();
                     processingSetPlaybackPreviewScaleFactor(4);
-                    applyProcessingObject( mlv_effective_processing(video),
+                    const int processed_ok = applyProcessingObject( mlv_effective_processing(video),
                                            q_w, q_h,
                                            unprocessed_frame,
                                            processed_q,
                                            threads, 1, frameIndex );
                     processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
+                    if (!processed_ok) goto processed16_failed;
                     mlv_rgb_u16_upscale_to_size(processed_q, q_w, q_h,
                                                 outputFrame, width, height, threads);
                     g_mlv_last_processing_ms = (mlv_stage_timing_now() - processing_start) * 1000.0;
@@ -9292,7 +9320,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
             video->current_processed_frame_active = 0;
             g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
             mlv_stage_timing_note("processed16_total", frameIndex, total_start);
-            return;
+            return 0;
         }
     }
     else
@@ -9348,12 +9376,13 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                 const int previous_preview_scale_factor =
                     processingPlaybackPreviewScaleFactor();
                 processingSetPlaybackPreviewScaleFactor(normalizedScale << usedHalvings);
-                applyProcessingObject( mlv_effective_processing(video),
+                const int processed_ok = applyProcessingObject( mlv_effective_processing(video),
                                        mid_w, mid_h,
                                        unprocessed_frame,
                                        processed_mid,
                                        threads, 1, frameIndex );
                 processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
+                if (!processed_ok) goto processed16_failed;
                 if (usedHalvings >= 2)
                 {
                     /* Two verified 2x passes for the quarter level; the
@@ -9406,7 +9435,10 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
         else
         {
             const double debayer_start = mlv_stage_timing_now();
-            getMlvRawFrameDebayered(video, frameIndex, unprocessed_frame);
+            if (!getMlvRawFrameDebayeredChecked(video, frameIndex, unprocessed_frame, NULL))
+            {
+                goto processed16_failed;
+            }
             g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
             mlv_stage_timing_note_elapsed("debayered_frame", frameIndex, g_mlv_last_debayered_frame_ms);
         }
@@ -9419,12 +9451,13 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
     const int previous_preview_scale_factor =
         processingPlaybackPreviewScaleFactor();
     processingSetPlaybackPreviewScaleFactor(normalizedScale);
-    applyProcessingObject( mlv_effective_processing(video),
+    const int processed_ok = applyProcessingObject( mlv_effective_processing(video),
                            width, height,
                            unprocessed_frame,
                            outputFrame,
                            threads, 1, frameIndex );
     processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
+    if (!processed_ok) goto processed16_failed;
     g_mlv_last_processing_ms = (mlv_stage_timing_now() - processing_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processing", frameIndex, g_mlv_last_processing_ms);
 
@@ -9480,9 +9513,19 @@ processed16_store:
 
     g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
     mlv_stage_timing_note("processed16_total", frameIndex, total_start);
+    return 1;
+
+processed16_failed:
+    /* Legacy callers receive black on failure. Never cache it or pack old TLS pixels. */
+    memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
+    video->current_processed_frame_active = 0;
+    video->current_processed_frame_signature = 0;
+    g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
+    mlv_stage_timing_note("processed16_total", frameIndex, total_start);
+    return 0;
 }
 
-static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
+static int getMlvProcessedFrame16_with_scale(mlvObject_t * video,
                                               uint64_t frameIndex,
                                               uint16_t * outputFrame,
                                               int threads,
@@ -9497,13 +9540,14 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
         prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
         precomputed_signature = 0;
     }
-    getMlvProcessedFrame16_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
+    const int ok = getMlvProcessedFrame16_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
                                            store_processed16_cache, precomputed_signature);
     if (dng_override)
     {
         mlvSetThreadLocalProcessingOverride(prev_override);
         processingFreeClone(dng_override);
     }
+    return ok;
 }
 
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */
@@ -9518,23 +9562,28 @@ void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t *
 
 /* Phase 4A: scale-aware variant. The pipeline still renders at full
  * resolution; scaleFactor only affects cache-key isolation. */
-void getMlvProcessedFrame16Scaled(mlvObject_t * video,
-                                  uint64_t frameIndex,
-                                  uint16_t * outputFrame,
-                                  int threads,
-                                  int scaleFactor)
+int getMlvProcessedFrame16Scaled(mlvObject_t * video,
+                                 uint64_t frameIndex,
+                                 uint16_t * outputFrame,
+                                 int threads,
+                                 int scaleFactor)
 {
-    getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, scaleFactor, 1, 0);
+    return getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, scaleFactor, 1, 0);
 }
 
-/* Get a processed frame in 8 bit */
-static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
-                                             uint64_t frameIndex,
-                                             uint8_t * outputFrame,
-                                             int threads,
-                                             int scaleFactor,
-                                             int playbackPreview)
+/* Get a processed frame in 8 bit; returns 1 on success, 0 on failure (clearing outputFrame). */
+static int getMlvProcessedFrame8_with_scale(mlvObject_t * video,
+                                            uint64_t frameIndex,
+                                            uint8_t * outputFrame,
+                                            int threads,
+                                            int scaleFactor,
+                                            int playbackPreview)
 {
+    if (!video || !outputFrame)
+    {
+        return 0;
+    }
+    int ok = 0;
     processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
     processingObject_t * prev_override = NULL;
     if (dng_override)
@@ -9697,6 +9746,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
         }
         g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
         mlv_stage_timing_note("processed8_total", frameIndex, total_start);
+        ok = 1;
         goto cleanup;
     }
 
@@ -9781,6 +9831,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
 
         g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
         mlv_stage_timing_note_elapsed("processed8_total", frameIndex, g_mlv_last_processed8_total_ms);
+        ok = 1;
         goto cleanup;
     }
 
@@ -9811,13 +9862,20 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
     }
 
     const double processed16_start = mlv_stage_timing_now();
-    getMlvProcessedFrame16_with_scale(video,
+    if (!getMlvProcessedFrame16_with_scale(video,
                                       frameIndex,
                                       processed_frame,
                                       threads,
                                       normalizedScale,
                                       skip_processed8_main_cache ? 0 : 1,
-                                      requested_signature);
+                                      requested_signature))
+    {
+        memset(outputFrame, 0, (size_t)rgb_frame_size);
+        pthread_mutex_lock(&video->processed8_prefetch_mutex);
+        mlv_reset_processed_frame_8bit_cache_locked(video);
+        pthread_mutex_unlock(&video->processed8_prefetch_mutex);
+        goto cleanup;
+    }
     g_mlv_last_processed16_for_8bit_ms = (mlv_stage_timing_now() - processed16_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed16_for_8bit", frameIndex, g_mlv_last_processed16_for_8bit_ms);
 
@@ -9892,6 +9950,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed8_total", frameIndex, g_mlv_last_processed8_total_ms);
+    ok = 1;
 cleanup:
     processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
     processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
@@ -9901,28 +9960,43 @@ cleanup:
         mlvSetThreadLocalProcessingOverride(prev_override);
         processingFreeClone(dng_override);
     }
+    return ok;
 }
 
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */
 /* Non-playback entry (exports, single-frame grabs): full quality, no preview
  * proxies, non-preview direct8 contract. */
+int getMlvProcessedFrame8WithStatus(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads)
+{
+    return getMlvProcessedFrame8_with_scale(video, frameIndex, outputFrame, threads, 1,
+                                            /*playbackPreview*/0);
+}
+
 void getMlvProcessedFrame8(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads)
 {
-    getMlvProcessedFrame8_with_scale(video, frameIndex, outputFrame, threads, 1,
-                                     /*playbackPreview*/0);
+    (void)getMlvProcessedFrame8WithStatus(video, frameIndex, outputFrame, threads);
 }
 
 /* Phase 4A: scale-aware variant. The pipeline still renders at full
  * resolution; scaleFactor only affects cache-key isolation. Playback entry:
  * preview semantics (proxies, preview direct8 gate) apply. */
+int getMlvProcessedFrame8ScaledWithStatus(mlvObject_t * video,
+                                        uint64_t frameIndex,
+                                        uint8_t * outputFrame,
+                                        int threads,
+                                        int scaleFactor)
+{
+    return getMlvProcessedFrame8_with_scale(video, frameIndex, outputFrame, threads, scaleFactor,
+                                            /*playbackPreview*/1);
+}
+
 void getMlvProcessedFrame8Scaled(mlvObject_t * video,
                                  uint64_t frameIndex,
                                  uint8_t * outputFrame,
                                  int threads,
                                  int scaleFactor)
 {
-    getMlvProcessedFrame8_with_scale(video, frameIndex, outputFrame, threads, scaleFactor,
-                                     /*playbackPreview*/1);
+    (void)getMlvProcessedFrame8ScaledWithStatus(video, frameIndex, outputFrame, threads, scaleFactor);
 }
 
 /* PRECONDITION (playback-preview envelope): unlike getMlvProcessedFrame8Scaled
@@ -10606,14 +10680,19 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
 
     mlv_sync_processing_black_white_levels(video);
     const double processing_start = mlv_stage_timing_now();
-    mlv_apply_processing_object8_published(effective_processing,
+    if (!mlv_apply_processing_object8_published(effective_processing,
                                            out_w,
                                            out_h,
                                            rgb,
                                            outputFrame,
                                            rgb_frame_size,
                                            threads,
-                                           frameIndex);
+                                           frameIndex))
+    {
+        processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
+        processingSetPlaybackPreviewMode(previous_preview_mode);
+        return 0;
+    }
     g_mlv_last_processing_ms = (mlv_stage_timing_now() - processing_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processing", frameIndex, g_mlv_last_processing_ms);
     g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;

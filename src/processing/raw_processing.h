@@ -166,6 +166,8 @@ void processingSetGammaGradient(processingObject_t * processing, double gammaVal
 
 /* Set one of default image profiles */
 void processingSetImageProfile(processingObject_t * processing, int imageProfile);
+/* Compare only the active gamut and transfer function with one built-in profile. */
+int processingMatchesProfileColor(const processingObject_t *processing, int imageProfile);
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 (sol r8b A4): the row counts of default_image_profiles and colour_gamuts, so the
  * valid arguments are 0..count-1. processingSetImageProfile and processingSetGamut index those tables without a
  * check; a caller holding an index from outside the program (a receipt) checks it against these first.
@@ -194,8 +196,9 @@ int processingGetGamutCount(void);
 
 
 /* Process a RAW frame with settings from a processing object
- * - image must be debayered and RGB plz + thx! */
-void applyProcessingObject( processingObject_t * processing, 
+ * Both processing entry points return zero when output must be discarded.
+ * Input must be debayered RGB. */
+int applyProcessingObject( processingObject_t * processing,
                             int imageX, int imageY, 
                             uint16_t * __restrict inputImage, 
                             uint16_t * __restrict outputImage,
@@ -229,7 +232,7 @@ int processingRgbU16DownsampleExact4xMatchesTwoStepForTesting(const uint16_t * s
                                                               int src_w,
                                                               int src_h,
                                                               int threads);
-void applyProcessingObject8( processingObject_t * processing,
+int applyProcessingObject8( processingObject_t * processing,
                              int imageX, int imageY,
                              uint16_t * __restrict inputImage,
                              uint8_t * __restrict outputImage,

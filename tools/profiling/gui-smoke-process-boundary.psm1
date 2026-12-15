@@ -776,4 +776,74 @@ function Wait-GuiSmokeProcessBounded {
     }
 }
 
-Export-ModuleMember -Function Wait-GuiSmokeProcessBounded, Get-GuiSmokeLegHardLimitMs, Get-GuiSmokeNoProgressWindowMs, Get-GuiSmokeNoProgressChunkMs, Get-GuiSmokeWatchdogLimitMs, Get-GuiSmokeSilenceExpiryMs, Get-GuiSmokeChunkWaitMs, Get-GuiSmokeLogProgressExpiryMs, Test-GuiSmokeWaitBudgetExhausted, Get-GuiSmokeExitBudgetVerdict, Get-GuiSmokeSinceLaunchMs, Get-GuiSmokeProcessLifetimeMs, New-GuiSmokeLogProgressWatch, Stop-GuiSmokeLogProgressWatch, Test-GuiSmokeLogProgressStalled
+# The wall clock can move in either direction and recover during a leg.
+# Hold one event in memory to detect log clear, rollover or record ID reuse.
+function Get-GuiSmokeApplicationCursor {
+    [CmdletBinding()]
+    param()
+    $record = Get-WinEvent -LogName Application -MaxEvents 1 -ErrorAction Stop
+    if ($record.RecordId -le 0) { throw 'Missing Windows Application log cursor.' }
+    [pscustomobject]@{ Id = [long]$record.RecordId; Xml = $record.ToXml() }
+}
+
+# Windows can record a native fault during teardown despite a zero exit.
+# Read the anchor and subsequent faults together, outside the measured leg.
+function Assert-GuiSmokeWindowsExit {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ExePath,
+        [Parameter(Mandatory)][int]$ProcessId,
+        [Parameter(Mandatory)]$Cursor,
+        [Parameter(Mandatory)][uint64]$CreationFileTime,
+        [scriptblock]$ReadFaults = {
+            param([long]$anchor)
+            $filter = "*[System[(EventRecordID = $anchor) or (EventID = 1000 and EventRecordID > $anchor)]]"
+            Get-WinEvent -LogName Application -FilterXPath $filter -ErrorAction Stop
+        }
+    )
+
+    $anchorId = [long]$Cursor.Id
+    if ($ProcessId -le 0 -or $CreationFileTime -eq 0 -or $anchorId -le 0 -or [string]::IsNullOrWhiteSpace($Cursor.Xml) -or
+        ![IO.Path]::IsPathRooted($ExePath)) {
+        throw 'Invalid GUI smoke process identity or Application log cursor.'
+    }
+    $leaf = [IO.Path]::GetFileName($ExePath)
+    $found = $false
+    foreach ($event in @(& $ReadFaults $anchorId)) {
+        if ($event.RecordId -eq $anchorId) {
+            if (![string]::Equals($event.ToXml(), $Cursor.Xml, [StringComparison]::Ordinal)) {
+                throw 'Windows Application log cursor changed during GUI smoke.'
+            }
+            $found = $true
+            continue
+        }
+        if ($event.RecordId -lt $anchorId -or $event.ProviderName -ne 'Application Error') { continue }
+        $fields = @($event.Properties | ForEach-Object { $_.Value })
+        if (!$fields.Count) { throw 'Empty Windows Application Error record.' }
+        if ($fields[0] -ne $leaf) { continue }
+        # Event 1000 uses a hexadecimal process ID, including on Windows 10
+        # where the value is an unprefixed string. A junction may change
+        # the directory in the recorded path, so match leaf and PID after the cursor.
+        if ($fields.Count -lt 9 -or [string]::IsNullOrWhiteSpace($fields[8])) {
+            throw 'Missing process ID in Windows Application Error record.'
+        }
+        $faultId = if ($fields[8] -is [string]) {
+            [Convert]::ToUInt32($fields[8], 16)
+        } else { [uint32]$fields[8] }
+        if ($faultId -ne $ProcessId) { continue }
+        # Event 1000's ProcessCreationTime is a FILETIME. The PID may
+        # belong to an earlier instance with the same executable name.
+        if ($fields.Count -lt 10 -or [string]::IsNullOrWhiteSpace($fields[9])) {
+            throw 'Missing process creation identity in Windows Application Error record.'
+        }
+        $created = if ($fields[9] -is [string]) {
+            [Convert]::ToUInt64($fields[9], 16)
+        } else { [uint64]$fields[9] }
+        if (!$created) { throw 'Invalid process creation identity in Windows Application Error record.' }
+        if ($created -ne $CreationFileTime) { continue }
+        throw "MLVApp crashed during GUI smoke (event $($event.RecordId), module $($fields[3]), exception $($fields[6]), offset $($fields[7]))."
+    }
+    if (!$found) { throw 'Windows Application log cursor lost during GUI smoke.' }
+}
+
+Export-ModuleMember -Function Get-GuiSmokeApplicationCursor, Wait-GuiSmokeProcessBounded, Get-GuiSmokeLegHardLimitMs, Get-GuiSmokeNoProgressWindowMs, Get-GuiSmokeNoProgressChunkMs, Get-GuiSmokeWatchdogLimitMs, Get-GuiSmokeSilenceExpiryMs, Get-GuiSmokeChunkWaitMs, Get-GuiSmokeLogProgressExpiryMs, Test-GuiSmokeWaitBudgetExhausted, Get-GuiSmokeExitBudgetVerdict, Get-GuiSmokeSinceLaunchMs, Get-GuiSmokeProcessLifetimeMs, New-GuiSmokeLogProgressWatch, Stop-GuiSmokeLogProgressWatch, Test-GuiSmokeLogProgressStalled, Assert-GuiSmokeWindowsExit

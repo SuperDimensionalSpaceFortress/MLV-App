@@ -198,11 +198,15 @@ static int render_downscaled_processed_thumbnail_from_rgb16(
     }
 
     apply_processed_thumbnail_settings(analysis_processing, settings);
-    applyProcessingObject(analysis_processing,
+    if (!applyProcessingObject(analysis_processing,
                           thumbW, thumbH,
                           downscaled_image,
                           downscaled_processed_image,
-                          cpu_cores, 1, frame_index);
+                          cpu_cores, 1, frame_index)) {
+        free(downscaled_processed_image);
+        free(downscaled_image);
+        return 0;
+    }
     trace_look_assist_thumbnail("processed-output16", frame_index, raw_w, raw_h, thumbW, thumbH,
                                 downscale_factor, downscaled_processed_image, (size_t)thumbW * (size_t)thumbH * 3u * sizeof(uint16_t));
 
@@ -380,14 +384,15 @@ int create_thumbnail(mlvObject_t * video, uint8_t * thumbnail_img, int downscale
         return 1;
     }
 
-    applyProcessingObject(video->processing,
+    const int processed_ok = applyProcessingObject(video->processing,
                           width, height,
                           debayered_frame,
                           processed_frame,
                           threads, 1, 0);
 
-    for (i = 0; i < pixel_count * 3; i++)
-        thumbnail_img[i] = (uint8_t)(processed_frame[i] >> 8);
+    if (processed_ok)
+        for (i = 0; i < pixel_count * 3; i++)
+            thumbnail_img[i] = (uint8_t)(processed_frame[i] >> 8);
 
     free(raw_frame);
     free(downscaled_frame);
@@ -395,7 +400,7 @@ int create_thumbnail(mlvObject_t * video, uint8_t * thumbnail_img, int downscale
     free(float_thumb);
     free(processed_frame);
 
-    return 0;
+    return processed_ok ? 0 : 1;
 }
 
 int get_area_average_downscale_thumnail_with_processing(
@@ -668,11 +673,15 @@ int render_area_average_downscale_thumnail_from_prepared_rgb16(
     memcpy(working_input, downscaled_rgb16, size * sizeof(uint16_t));
 
     apply_processed_thumbnail_settings(analysis_processing, settings);
-    applyProcessingObject(analysis_processing,
+    if (!applyProcessingObject(analysis_processing,
                           thumbW, thumbH,
                           working_input,
                           downscaled_processed_image,
-                          cpu_cores, 1, frame_index);
+                          cpu_cores, 1, frame_index)) {
+        free(downscaled_processed_image);
+        free(working_input);
+        return 0;
+    }
 
     for (size_t i = 0; i < size; i++) {
         out_buffer[i] = downscaled_processed_image[i] >> 8;

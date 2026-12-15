@@ -4,6 +4,7 @@
 #include "mlv_pipeline_fixture.h"
 
 #include "../../platform/qt/DualIsoPreviewMask.h"
+#include "../../platform/qt/AmazePreviewMask.h"
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/rbfilter/rbf_wrapper.h"
@@ -728,3 +729,266 @@ TEST(ShFrameStateProxy, DisplayShaderWithQuarterFrameStateMatchesFullResFrameSta
     ASSERT_TRUE(gpuPreviewProcessingApplyDisplayGpuOffscreen(bypassed, pair.frame.data(), bypassedOut.data(), w, h, &reason, &renderer));
     ASSERT_TRUE(bypassedOut == noSh);
 }
+
+#ifdef MLV_TEST_MASK_ALLOCATION
+extern "C" void processingFailMaskResizeForTesting(int ordinal);
+extern "C" void failNextRbfWorkspaceForTesting();
+
+TEST(ShFrameStateProxy, FailedCpuProcessingCannotCacheOrPackOldPixels)
+{
+    for (int depth : {16, 8})
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE(fixture.openTinyDualIso(&error));
+        ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"), &error));
+        ASSERT_TRUE(fixture.applyReceipt(&error));
+        auto *video = fixture.video();
+        auto *processing = fixture.processing();
+        processingAllowCreativeAdjustments(processing);
+        processingSetShadows(processing, 0.32);
+        // Grain forces the 8-bit caller through the 16-bit packdown.
+        if (depth == 8) processing->grainStrength = 2;
+        const size_t words = fixture.width() * fixture.height() * 3;
+        std::vector<uint16_t> full(words, 0xaaaa);
+        std::vector<uint8_t> packed(words, 0xaa);
+        processingFailMaskResizeForTesting(1);
+        if (depth == 16) getMlvProcessedFrame16(video, 0, full.data(), 1);
+        else getMlvProcessedFrame8(video, 0, packed.data(), 1);
+        processingFailMaskResizeForTesting(0);
+        ASSERT_FALSE(video->current_processed_frame_active);
+        ASSERT_FALSE(video->current_processed_frame_8bit_active);
+        if (depth == 16)
+        {
+            ASSERT_TRUE(std::all_of(full.begin(), full.end(), [](uint16_t v) { return v == 0; }));
+            getMlvProcessedFrame16(video, 0, full.data(), 1);
+            ASSERT_TRUE(std::any_of(full.begin(), full.end(), [](uint16_t v) { return v != 0; }));
+        }
+        else
+        {
+            ASSERT_TRUE(std::all_of(packed.begin(), packed.end(), [](uint8_t v) { return v == 0; }));
+            getMlvProcessedFrame8(video, 0, packed.data(), 1);
+            ASSERT_TRUE(std::any_of(packed.begin(), packed.end(), [](uint8_t v) { return v != 0; }));
+        }
+    }
+}
+
+TEST(ShFrameStateProxy, RefusedDirect8FrameClearsLegacyOutputAndCanRetry)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error));
+    auto *video = fixture.video();
+    auto *processing = fixture.processing();
+    processingAllowCreativeAdjustments(processing);
+    processing->use_cam_matrix = 1;
+    processingSetShadows(processing, 0.32);
+    ASSERT_TRUE(processingCanUseDirect8BitOutput(processing));
+
+    const size_t bytes = static_cast<size_t>(fixture.width()) * fixture.height() * 3u;
+    std::vector<uint8_t> output(bytes + 1u, 0xaa);
+    processingFailMaskResizeForTesting(1);
+    getMlvProcessedFrame8(video, 0, output.data(), 1);
+    processingFailMaskResizeForTesting(0);
+
+    ASSERT_FALSE(video->current_processed_frame_8bit_active);
+    ASSERT_TRUE(std::all_of(output.begin(), output.end() - 1, [](uint8_t value) { return value == 0; }));
+    ASSERT_EQ(0xaa, output.back());
+    getMlvProcessedFrame8(video, 0, output.data(), 1);
+    ASSERT_TRUE(std::any_of(output.begin(), output.end() - 1, [](uint8_t value) { return value != 0; }));
+    ASSERT_EQ(0xaa, output.back());
+
+    {
+        MlvPipelineFixture statusFixture;
+        QString statusError;
+        ASSERT_TRUE(statusFixture.openTinyDualIso(&statusError));
+        auto *statusVideo = statusFixture.video();
+        auto *statusProcessing = statusFixture.processing();
+        processingAllowCreativeAdjustments(statusProcessing);
+        statusProcessing->use_cam_matrix = 1;
+        processingSetShadows(statusProcessing, 0.32);
+        ASSERT_TRUE(processingCanUseDirect8BitOutput(statusProcessing));
+
+        std::fill(output.begin(), output.end(), 0xaa);
+        processingFailMaskResizeForTesting(1);
+        ASSERT_EQ(0, getMlvProcessedFrame8WithStatus(statusVideo, 0, output.data(), 1));
+        processingFailMaskResizeForTesting(0);
+        ASSERT_FALSE(statusVideo->current_processed_frame_8bit_active);
+        ASSERT_TRUE(std::all_of(output.begin(), output.end() - 1, [](uint8_t value) { return value == 0; }));
+        ASSERT_EQ(0xaa, output.back());
+        ASSERT_EQ(1, getMlvProcessedFrame8WithStatus(statusVideo, 0, output.data(), 1));
+        ASSERT_TRUE(std::any_of(output.begin(), output.end() - 1, [](uint8_t value) { return value != 0; }));
+        ASSERT_EQ(0xaa, output.back());
+    }
+}
+
+TEST(ShFrameStateProxy, RawFrameFloatWithStatusRejectsNullAndInvalidInput)
+{
+    std::array<float, 4> out{};
+    ASSERT_EQ(0, getMlvRawFrameFloatWithStatus(nullptr, 0, out.data()));
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error));
+    ASSERT_EQ(0, getMlvRawFrameFloatWithStatus(fixture.video(), 0, nullptr));
+    std::vector<float> valid(static_cast<size_t>(fixture.width()) * fixture.height(), 0.0f);
+    ASSERT_EQ(1, getMlvRawFrameFloatWithStatus(fixture.video(), 0, valid.data()));
+}
+
+TEST(ShFrameStateProxy, SmallMasksMatchColdAndWarmWorkers)
+{
+    // A 64x36 image uses a 16x9 mask. Warmed scratch used to hide a cold refusal.
+    const int w = 16, h = 9;
+    std::vector<uint16_t> input(w * (h+1) * 3, 4096), cold(w*h*3, 65535), warm(cold.size(), 0);
+    std::vector<uint16_t> bigger(input.size());
+    std::thread worker([&] {
+        recursive_bf_wrap(input.data(), cold.data(), .0025f, .16f, w, h, 3);
+        recursive_bf_wrap(input.data(), bigger.data(), .0025f, .16f, w, h+1, 3);
+        recursive_bf_wrap(input.data(), warm.data(), .0025f, .16f, w, h, 3);
+    });
+    worker.join();
+    ASSERT_TRUE(cold == warm);
+    ASSERT_TRUE(std::find(cold.begin(), cold.end(), 65535) == cold.end());
+    for (int width : {2, 3, 8, 9})
+    for (int height : {2, 3, 8, 9})
+    {
+        std::fill(cold.begin(), cold.end(), 65535);
+        ASSERT_TRUE(recursive_bf_wrap(input.data(), cold.data(), .0025f, .16f, width, height, 3));
+        const auto end = cold.begin() + width * height * 3;
+        ASSERT_TRUE(std::find(cold.begin(), end, 65535) == end);
+        ASSERT_TRUE(std::all_of(end, cold.end(), [](uint16_t v) { return v == 65535; }));
+    }
+    ASSERT_FALSE(recursive_bf_wrap(input.data(), cold.data(), .0025f, .16f, 1, 9, 3));
+    ASSERT_FALSE(recursive_bf_wrap(input.data(), cold.data(), .0025f, .16f, 16, 10000, 3));
+}
+
+TEST(ShFrameStateProxy, FullAmazeFilterWorkspaceFailureIsRecoverable)
+{
+    MlvPipelineFixture fixture;
+    open_fixture(fixture);
+    auto *processing = fixture.processing();
+    auto config = build_display_config(fixture);
+    ASSERT_TRUE(config.applyShadowsHighlights);
+    bool threw = false, accepted = false, published = false, recovered = false;
+    std::thread worker([&] {
+        PreviewState state(1, 0);
+        std::vector<uint16_t> scratch;
+        std::vector<float> bayer(128 * 96, 12000.0f);
+        failNextRbfWorkspaceForTesting();
+        try {
+            accepted = amaze_preview::refreshMask(processing, bayer, 128, 96, 1, scratch);
+        } catch (const std::bad_alloc &) {
+            threw = true;
+        }
+        published = processingGetShadowsHighlightsBlurData(processing, nullptr, nullptr, nullptr, nullptr);
+        recovered = amaze_preview::refreshMask(processing, bayer, 128, 96, 1, scratch);
+    });
+    worker.join();
+    ASSERT_FALSE(threw);
+    ASSERT_FALSE(accepted);
+    ASSERT_FALSE(published);
+    ASSERT_TRUE(recovered);
+}
+
+
+TEST(ShFrameStateProxy, FailedFullAmazeMaskResizeWithholdsTheFrameAndCanRetry)
+{
+    MlvPipelineFixture fixture;
+    open_fixture(fixture);
+    auto *processing = fixture.processing();
+    GpuPreviewProcessingConfig config = build_display_config(fixture);
+    ASSERT_TRUE(config.applyShadowsHighlights);
+    std::vector<uint16_t> scratch;
+    QString reason;
+    for (int scale : {1, 2})
+    {
+        PreviewState state(scale, 0);
+        const int allocations = scale == 1 ? 5 : 3;
+        for (int failAt = 1; failAt <= allocations; ++failAt)
+        {
+            // Change all scratch sizes on each iteration, including quarter to half.
+            const int w = 128 + 8 * failAt, h = 96 + 8 * failAt;
+            std::vector<float> bayer(w * h, 12000.0f);
+            ASSERT_TRUE(processingShadowsHighlightsQuarterFrameStateEligible(w, h) == (scale == 1));
+            processingFailMaskResizeForTesting(failAt);
+            const bool refreshed = amaze_preview::refreshMask(processing, bayer, w, h, 1, scratch);
+            processingFailMaskResizeForTesting(0);
+            ASSERT_FALSE(refreshed);
+            ASSERT_FALSE(processingGetShadowsHighlightsBlurData(processing, nullptr, nullptr, nullptr, nullptr));
+            ASSERT_FALSE(gpuPreviewProcessingAttachFrameState(&config, processing, w, h, &reason));
+            ASSERT_FALSE(config.shadowsHighlightsFrameStateReady);
+            ASSERT_TRUE(amaze_preview::refreshMask(processing, bayer, w, h, 1, scratch));
+            ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&config, processing, w, h, &reason));
+        }
+    }
+}
+#endif
+
+TEST(ShFrameStateProxy, FullAmazeRefreshAfterReducedPlaybackUsesCurrentPreWhiteBalanceBayer)
+{
+    MlvPipelineFixture fixture;
+    open_fixture(fixture);
+    auto *processing = fixture.processing();
+    GpuPreviewProcessingConfig config = build_display_config(fixture);
+    ASSERT_TRUE(config.applyShadowsHighlights);
+    const int w = 64, h = 48;
+    std::vector<uint16_t> reduced(w * h * 3 / 4, 9000);
+    std::vector<float> bayer(w * h, 12000.0f);
+    const auto original = bayer;
+    std::vector<uint16_t> scratch;
+    QString reason;
+    {
+        PreviewState half(2);
+        ASSERT_TRUE(processingRefreshShadowsHighlightsBlurFromRgb16(
+            processing, reduced.data(), w/2, h/2, 1, 0));
+    }
+    // A reduced mask cannot be attached to the next Full texture.
+    ASSERT_FALSE(gpuPreviewProcessingAttachFrameState(&config, processing, w, h, &reason));
+    ASSERT_FALSE(config.shadowsHighlightsFrameStateReady);
+    PreviewState full(1);
+    ASSERT_TRUE(amaze_preview::refreshMask(processing, bayer, w, h, 1, scratch));
+    ASSERT_TRUE(bayer == original);
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&config, processing, w, h, &reason));
+    ASSERT_TRUE(config.shadowsHighlightsFrameStateReady);
+    ASSERT_EQ(w, config.shadowsHighlightsFrameWidth);
+    ASSERT_EQ(h, config.shadowsHighlightsFrameHeight);
+    const auto first = config.shadowsHighlightsBlur;
+    ASSERT_FALSE(first.isEmpty());
+    // Same dimensions, different frame. The old mask must not survive.
+    std::fill(bayer.begin(), bayer.end(), 35000.0f);
+    ASSERT_TRUE(amaze_preview::refreshMask(processing, bayer, w, h, 1, scratch));
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&config, processing, w, h, &reason));
+    ASSERT_TRUE(config.shadowsHighlightsBlur != first);
+    bayer.pop_back();
+    ASSERT_FALSE(amaze_preview::refreshMask(processing, bayer, w, h, 1, scratch));
+    ASSERT_FALSE(amaze_preview::refreshMask(nullptr, bayer, w, h, 1, scratch));
+}
+
+#ifdef MLV_TEST_MASK_ALLOCATION
+TEST(ShFrameStateProxy, FailedDirect8MaskDoesNotPublishScratch)
+{
+    QString error;
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error));
+    ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml"), &error));
+    ASSERT_TRUE(fixture.applyReceipt(&error));
+    processingAllowCreativeAdjustments(fixture.processing());
+    fixture.processing()->use_cam_matrix = 1;
+    processingSetShadows(fixture.processing(), 0.32);
+    ASSERT_TRUE(processingCanUseDirect8BitOutput(fixture.processing()));
+    std::vector<uint16_t> raw(static_cast<size_t>(fixture.width()) * fixture.height());
+    ASSERT_EQ(0, getMlvRawFrameUint16(fixture.video(), 0, raw.data()));
+    int width = 0, height = 0;
+    mlvFrameOutputDimensions(fixture.video(), 2, &width, &height);
+    std::vector<uint8_t> output(static_cast<size_t>(width) * height * 3u, 0xab);
+    const auto prior = output;
+    processingFailMaskResizeForTesting(1);
+    int result = getMlvProcessedFrame8ScaledFromRaw16(fixture.video(), 0, raw.data(), output.data(), 1, 2);
+    processingFailMaskResizeForTesting(0);
+    ASSERT_EQ(0, result);
+    ASSERT_FALSE(fixture.video()->current_processed_frame_8bit_active);
+    ASSERT_TRUE(output != prior);
+    ASSERT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t v) { return v == 0; }));
+    ASSERT_EQ(1, getMlvProcessedFrame8ScaledFromRaw16(fixture.video(), 0, raw.data(), output.data(), 1, 2));
+    ASSERT_TRUE(output != prior);
+}
+#endif

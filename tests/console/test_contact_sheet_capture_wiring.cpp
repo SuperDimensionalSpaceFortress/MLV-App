@@ -77,6 +77,35 @@ TEST(ContactSheetCaptureWiring, CliDefaultsToOffAndRequiresBothFlagsTogether)
         QStringLiteral("if (contactSheetDirSet != (contactSheetFrames > 0))")));
 }
 
+TEST(ContactSheetCaptureWiring, RejectsUnboundedPlansBeforeConstructingTargets)
+{
+    const QString cli = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
+    ASSERT_TRUE(cli.contains(QStringLiteral("if (!ok || contactSheetFrames < 0 || contactSheetFrames > 60)")));
+}
+
+TEST(ContactSheetCaptureWiring, ClaimsBothOutputDirectoriesBeforeWritingEachSet)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int claim = source.indexOf(QStringLiteral("if( !sheetLock.tryLock( 0 ) )"));
+    ASSERT_TRUE(claim >= 0);
+    ASSERT_TRUE(claim < source.indexOf(QStringLiteral("writeFirstPresentIdentity( options.contactSheetDir,")));
+    ASSERT_TRUE(claim < source.indexOf(QStringLiteral("grab.image.save( pngPath,")));
+    const int seek = source.indexOf(QStringLiteral("if( !seekLock.tryLock( 0 ) )"));
+    ASSERT_TRUE(seek > source.indexOf(QStringLiteral("SEEK_DIR_NOT_SEPARATE_AT_CAPTURE")));
+    ASSERT_TRUE(seek < source.indexOf(QStringLiteral("const int targetFrame = contactSheetTargetFrames.at( i )")));
+}
+
+TEST(ContactSheetCaptureWiring, InPassCountRequiresCompleteFlushedMetadata)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString body = sliceBetween(source, QStringLiteral("grab.image.save( pngPath,"),
+                                       QStringLiteral("++contactSheetFramesWritten;"));
+    ASSERT_TRUE(body.contains(QStringLiteral("sidecarFile.write( sidecarBytes ) == sidecarBytes.size()")));
+    ASSERT_TRUE(body.contains(QStringLiteral("&& sidecarFile.flush();")));
+    ASSERT_TRUE(body.contains(QStringLiteral("sidecarFile.close();")));
+    ASSERT_TRUE(body.contains(QStringLiteral("if( sidecarWritten && sidecarFile.error() == QFileDevice::NoError )")));
+}
+
 TEST(ContactSheetCaptureWiring, CaptureBlockIsGatedOnBothDirAndFramesBeingSet)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
@@ -266,6 +295,30 @@ TEST(ContactSheetCaptureWiring, InPassHookOnlyReadsBackAndTimesTheGrabInsideTheM
     ASSERT_TRUE(hookBody.contains(QStringLiteral("m_contactSheetCaptureTargetMs")));
     ASSERT_TRUE(hookBody.contains(QStringLiteral("QElapsedTimer grabTimer;")));
     ASSERT_TRUE(hookBody.contains(QStringLiteral("QStringLiteral(\"grab_ms\")")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("lookLabelShownText( &labelSurface )")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("QStringLiteral(\"playback_label\")")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("QStringLiteral(\"advancing_fps_since_first\")")));
+    const QString paint = sliceBetween(source, QStringLiteral("void MainWindow::notePlaybackSmokePainted("),
+                                       QStringLiteral("QPixmap MainWindow::grabGraphicsViewportOffscreen("));
+    ASSERT_TRUE(paint.contains(QStringLiteral("m_contactSheetCaptureActive || m_contactSheetRate.pendingSerial")));
+    ASSERT_TRUE(paint.contains(QStringLiteral("m_contactSheetRate.confirm( serial,")));
+    ASSERT_TRUE(paint.contains(QStringLiteral("pending.serial == serial")));
+    ASSERT_TRUE(paint.contains(QStringLiteral("bindContactSheetPaint( pending.sidecar )")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("m_contactSheetRate.confirmedSerial == readyFrame.requestSerial")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("bindContactSheetPaint( frameJson )")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("QStringLiteral(\"paint_confirmed\")")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("paintedSerial == readyFrame.requestSerial")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("QStringLiteral(\"paint_matched_at_handoff\"), paintMatched")));
+    // A same-value seek never emits valueChanged. The common run boundary
+    // must reset the rate even when the slider stays on the current frame.
+    const QString seek = sliceBetween(source, QStringLiteral("case fullscreen_bar::Action::Seek:"),
+                                      QStringLiteral("case fullscreen_bar::Action::None:"));
+    ASSERT_TRUE(seek.contains(QStringLiteral("restartDropFrameRunCount(")));
+    const QString restart = sliceBetween(source, QStringLiteral("void MainWindow::restartDropFrameRunCount("),
+                                         QStringLiteral("\n}"));
+    ASSERT_TRUE(restart.contains(QStringLiteral("if( m_contactSheetOptionsPresent ) m_contactSheetRate = {};")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("QStringLiteral(\"advancing_frames\"), m_contactSheetRate.advances")));
+    ASSERT_TRUE(hookBody.indexOf(QStringLiteral("m_contactSheetRate.submit( readyFrame.requestSerial, displayFrame, grabElapsedMs, paintMatched )")) >= 0);
     ASSERT_TRUE(hookBody.contains(QStringLiteral("m_contactSheetPendingGrabs.append(")));
     ASSERT_FALSE(hookBody.contains(QStringLiteral(".save(")));
     ASSERT_FALSE(hookBody.contains(QStringLiteral("QFile")));
@@ -296,6 +349,9 @@ TEST(ContactSheetCaptureWiring, UnpacedInPassTargetsAreSourceFramesThroughTheSha
         QStringLiteral("void MainWindow::finishPlaybackSmokeTelemetry"));
     ASSERT_FALSE(hookBody.isEmpty());
     ASSERT_TRUE(hookBody.contains(QStringLiteral("playback_frame_range::contactSheetInPassTargetDue(")));
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("m_contactSheetRate.targetTimeMs( readyFrame.requestSerial, grabElapsedMs )")));
+    ASSERT_TRUE(smokeBody.contains(QStringLiteral("!writeFirstPresentIdentity( options.contactSheetDir,")));
+    ASSERT_TRUE(source.contains(QStringLiteral("writeAtomically( outDir.absoluteFilePath( QStringLiteral(\"identity.json\") )")));
     ASSERT_TRUE(hookBody.contains(QStringLiteral("m_sourceAdvance.consumed()")));
     ASSERT_FALSE(hookBody.contains(QStringLiteral("if( grabElapsedMs < m_contactSheetCaptureTargetMs")));
     ASSERT_TRUE(hookBody.contains(QStringLiteral("QStringLiteral(\"target_basis\")")));

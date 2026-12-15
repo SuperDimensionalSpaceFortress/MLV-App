@@ -5,7 +5,7 @@ QT += core gui opengl
 TEMPLATE = app
 TARGET = pipeline_tests
 
-DEFINES += STDOUT_SILENT
+DEFINES += STDOUT_SILENT MLV_TEST_MASK_ALLOCATION
 
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than

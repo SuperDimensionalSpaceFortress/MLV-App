@@ -2,18 +2,18 @@
   "schema_version": 1,
   "artifact": {
     "path": "tests/fixtures/golden/pipeline_hashes.json",
-    "sha256": "89ce4ad45e378f38db8bab1efe3660056dc14c16bd71d8e3ec6da08fbac01f4a",
+    "sha256": "446939711436f662d6dd53949bee2c8d4715c74a497cd162a837ccbacfb1d19b",
     "hash_mode": "lf_normalized_sha256",
     "key_count": 15,
     "content_state": "committed_historical_golden",
-    "introduced_by": "fc9c0a6d6d97cc885b92236333209504530f326b",
+    "introduced_by": "fe0a50dad46e557a3dcec9a98498ebe0097b4532",
     "external_observations": [
       {
         "kind": "hosted_golden_check_claim",
-        "run_id": 32273540367,
-        "head_sha": "08f38ea73887e9ae3b3e84673f03d82267473fab",
+        "run_id": 49596842808,
+        "head_sha": "fe0a50dad46e557a3dcec9a98498ebe0097b4532",
         "conclusion": "success",
-        "url": "https://github.com/layibabalola/MLV-App/actions/runs/32273540367",
+        "url": "https://github.com/SuperDimensionalSpaceFortress/MLV-App/actions/runs/49596842808",
         "verification": "externally_asserted_unvalidated",
         "local_git_correlation": {
           "head_commit_present": true,
@@ -46,10 +46,10 @@
         "tiny_dual_iso.preview16_vs_full_psnr.frame1"
       ]
     },
-    "reason": "The repository owner approved the exact 15-key before/after synchronization at 08f38ea73887e9ae3b3e84673f03d82267473fab after the deterministic hosted producer and frozen known-good output agreed.",
+    "reason": "The repository owner approved A10 and autonomous Dual ISO golden synchronization.",
     "approval_witness": {
       "path": "receipts/pipeline-golden-sync-human-approval-20260819.json",
-      "sha256": "77232c9e283e1d4b731b52de1de8b855d6874ff2c311144c6248e9d3b15cc538",
+      "sha256": "55f9461a284d68056727631186979690c7aa8a67b8e7d2a92f18d763b8313300",
       "hash_mode": "lf_normalized_sha256"
     }
   },
@@ -57,11 +57,11 @@
     "original_generation_run": null,
     "generator_executable_sha256": null,
     "runner_image_revision": null,
-    "whole_artifact_review_range": "e87b5133397240d5ebf3307625e8379be81e48f4..08f38ea73887e9ae3b3e84673f03d82267473fab"
+    "whole_artifact_review_range": "476807dfd4d8ee0498ab1dad5ce77473a5b385e3..fe0a50dad46e557a3dcec9a98498ebe0097b4532"
   },
   "generator": {
     "executable": "pipeline_tests.exe",
-    "source_state_commit": "def3d4b43f98c692e075737e152b7a853cef62fc",
+    "source_state_commit": "b619abf0cf0fae8b9030b7abc2958b4fd43b203d",
     "dependency_snapshot": {
       "complete": false,
       "scope": "listed_generator_sources_and_declared_fixture_receipt_inputs_only",
@@ -84,7 +84,7 @@
       "compiler": "MinGW 13.1",
       "evidence": {
         "path": ".github/workflows/tests.yml",
-        "sha256": "b633996a8944cf7577e2303f3d55b37429adba2d48b914a73a1c3352d98837dc",
+        "sha256": "3d99acb61b5ebc794b5b8a79a03cb27ed6f6281b94284d58b3c6668ae24d3a15",
         "hash_mode": "lf_normalized_sha256"
       }
     },
@@ -106,7 +106,7 @@
       },
       {
         "path": "tests/pipeline/test_dual_iso_pipeline.cpp",
-        "sha256": "e07079aee71ccf0158753fbf14e4fe39e8441ee3ffa8df87cbc0b1e16e694de7",
+        "sha256": "12339f3b2596f04cc123f971d1f5d447b37904b8a0bd9c35157bd8b418b2149b",
         "hash_mode": "lf_normalized_sha256"
       },
       {
@@ -142,7 +142,7 @@
   "cross_golden": {
     "phase3": {
       "path": "tests/fixtures/phase3_baselines/golden.json",
-      "sha256": "7535fd8e42825a5cce59be468b5782548d5cdc82b83a6454bb56d9f3644b996b",
+      "sha256": "315d5e5fc29d0c6ee3ec95bf9c6ab891dd81ece3855010e32f7db2d50396901a",
       "hash_mode": "lf_normalized_sha256",
       "review": {
         "status": "git_integrated_external_review_asserted",
@@ -150,12 +150,12 @@
           "tiny_dual_iso.full16.frame0",
           "tiny_dual_iso.full16.frame1"
         ],
-        "reviewed_range": "3e02eaea7a39b1a86b22f61e43017af3cd4f14f6..cbae456144e2dc9092d78c87853de37d1bbe937a",
-        "landed_commit": "e59d8f9f7db769e197f5d24205ef14c1f7b50b89",
+        "reviewed_range": "476807dfd4d8ee0498ab1dad5ce77473a5b385e3..fe0a50dad46e557a3dcec9a98498ebe0097b4532",
+        "landed_commit": "3bd69c5ee47a1e327d0c175d89b94f2c021df980",
         "external_review_witness": {
           "verification": "externally_asserted_unvalidated",
           "tracked_approval_witness": null,
-          "reason": "The reviewed range and integration merge are locally Git-verifiable; no tracked approval artifact was found, so review approval remains an external assertion."
+          "reason": "The reviewed range and Dual ISO golden sync commit are locally Git-verifiable; no tracked approval artifact was found, so review approval remains an external assertion."
         }
       }
     },

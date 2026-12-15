@@ -536,6 +536,7 @@ private:
         uint64_t requestSerial = 0;
         OutputMode outputMode = OutputProcessed8;
         bool ready = false;
+        bool renderFailed = false;
         bool presenting = false;
         std::atomic<SlotState> state{ SlotState::Idle };
         Phase3Mode phase3Mode = Phase3Mode::Disabled;
@@ -645,6 +646,7 @@ private:
             requestSerial = 0;
             outputMode = OutputProcessed8;
             ready = false;
+            renderFailed = false;
             presenting = false;
             phase3Mode = Phase3Mode::Disabled;
             renderedImageWidth = 0;

@@ -12,6 +12,7 @@
 #include "Debayered16ReconReusePolicy.h"
 #include "GpuDebayer.h"
 #include "DualIsoPreviewMask.h"
+#include "AmazePreviewMask.h"
 #include "GpuDisplayWindow.h"
 #include "Phase3Breadcrumbs.h"
 #include "PlaybackBackend.h"
@@ -3557,6 +3558,37 @@ void RenderFrameThread::publishRenderedSlot( int slotIndex,
     {
         return;
     }
+    if( m_frameSlots[slotIndex].renderFailed )
+    {
+        if( activePhase3Mode != Phase3Mode::Disabled )
+        {
+            const SlotState processingFrom =
+                activePhase3Mode == Phase3Mode::DecodeReconProcess
+                    ? SlotState::ProcessReady
+                    : SlotState::Decoded;
+            transitionSlotState( slotIndex,
+                                 processingFrom,
+                                 SlotState::Processing,
+                                 activePhase3Mode,
+                                 m_frameSlots[slotIndex].frameNumber,
+                                 m_frameSlots[slotIndex].requestSerial,
+                                 "phase3-render-failed-processing" );
+            transitionSlotState( slotIndex,
+                                 SlotState::Processing,
+                                 SlotState::Idle,
+                                 activePhase3Mode,
+                                 m_frameSlots[slotIndex].frameNumber,
+                                 m_frameSlots[slotIndex].requestSerial,
+                                 "phase3-render-failed-idle" );
+        }
+        m_frameSlots[slotIndex].ready = false;
+        m_frameSlots[slotIndex].presenting = false;
+        m_frameSlots[slotIndex].phase3Mode = Phase3Mode::Disabled;
+        m_renderingFrame = false;
+        m_renderingSlotIndex = -1;
+        m_waitCondition.wakeAll();
+        return;
+    }
     if( activePhase3Mode != Phase3Mode::Disabled )
     {
         const SlotState processingFrom =
@@ -3780,6 +3812,7 @@ void RenderFrameThread::runPhase3( void )
                                  "phase3-decoded" );
         }
         publishRenderedSlot( slotIndex, request, activePhase3Mode );
+        const bool slotPublishedReady = m_frameSlots[slotIndex].ready;
         // The exclusive recon start (playback_overlap::reconMayStart) waits for the render to finish.
         m_reconWaitCondition.wakeAll();
         m_mutex.unlock();
@@ -4105,6 +4138,7 @@ void RenderFrameThread::runSerial(void)
                 0 );
         }
         m_mutex.lock();
+        const bool slotFailed = m_frameSlots[slotIndex].renderFailed;
         if( phase3Active )
         {
             /* Phase 3A keeps execution serial: drawFrame() is still the
@@ -4127,16 +4161,24 @@ void RenderFrameThread::runSerial(void)
                                  "phase3-processing" );
             transitionSlotState( slotIndex,
                                  SlotState::Processing,
-                                 SlotState::Ready,
+                                 slotFailed ? SlotState::Idle : SlotState::Ready,
                                  activePhase3Mode,
                                  request.frameNumber,
                                  request.requestSerial,
-                                 "phase3-ready" );
+                                 slotFailed ? "phase3-render-failed-idle" : "phase3-ready" );
         }
         m_renderingFrame = false;
         m_renderingSlotIndex = -1;
-        m_frameSlots[slotIndex].ready = true;
-        m_frameReady = true;
+        m_frameSlots[slotIndex].ready = !slotFailed;
+        if( slotFailed )
+        {
+            m_frameSlots[slotIndex].presenting = false;
+            m_frameSlots[slotIndex].phase3Mode = Phase3Mode::Disabled;
+        }
+        else
+        {
+            m_frameReady = true;
+        }
         m_waitCondition.wakeAll();
         m_mutex.unlock();
         emit frameReady();
@@ -5156,6 +5198,7 @@ bad_frame_redraw:
     r16AmazeTextureAvailability.rendererDescription =
         m_activePresentationContext.gpuPlaybackReconAmazeTexturePresentRenderer;
     bool skipCpuDebayerForGpuTextureNoReadback = false;
+    bool amazePreviewMaskFailed = false;
     const bool gpuTexNrSkipOutputModeEligible =
         ( outputMode == OutputDebayered16 || outputMode == OutputProcessed8 );
     const bool gpuTexNrSkipRawAvailable = !slot.rawImage16.empty();
@@ -5578,11 +5621,14 @@ bad_frame_redraw:
             m_activeRenderRequest.dynamicLookOverride.active
                 ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
                 : nullptr );
-        getMlvProcessedFrame16Scaled( m_pMlvObject,
-                                      frameNumber,
-                                      slot.rawImage16.data(),
-                                      workerThreads,
-                                      playbackScaleFactor );
+        if ( !getMlvProcessedFrame16Scaled( m_pMlvObject,
+                                            frameNumber,
+                                            slot.rawImage16.data(),
+                                            workerThreads,
+                                            playbackScaleFactor ) )
+        {
+            slot.renderFailed = true;
+        }
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
@@ -5605,13 +5651,20 @@ bad_frame_redraw:
             const int height = getMlvHeight( m_pMlvObject );
             const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
             m_gpuAmazeDebayerRawFrame.resize( pixelCount );
-            getMlvRawFrameFloat( m_pMlvObject,
-                                 frameNumber,
-                                 m_gpuAmazeDebayerRawFrame.data() );
+            const bool rawFloatOk =
+                getMlvRawFrameFloatWithStatus( m_pMlvObject,
+                                               frameNumber,
+                                               m_gpuAmazeDebayerRawFrame.data() ) != 0;
 
             QString gpuReason;
             QString rendererDescription;
-            if ( m_pMlvObject->ca_red <= -0.1 || m_pMlvObject->ca_red >= 0.1
+            if ( !rawFloatOk )
+            {
+                amazePreviewMaskFailed = true;
+                gpuReason = QStringLiteral(
+                    "Raw float frame decode or allocation failed; skipping GPU AMaZE and mask refresh");
+            }
+            else if ( m_pMlvObject->ca_red <= -0.1 || m_pMlvObject->ca_red >= 0.1
               || m_pMlvObject->ca_blue <= -0.1 || m_pMlvObject->ca_blue >= 0.1 )
             {
                 gpuReason = QStringLiteral(
@@ -5619,6 +5672,16 @@ bad_frame_redraw:
             }
             else
             {
+                // GPU AMaZE skips CPU processing. Its Full preview needs
+                // the current frame's mask even when the preceding blur happens
+                // to have the same dimensions. wb_convert mutates the Bayer.
+                if( gpuTexNrSkipNeedsPreviewFrameState && !gpuTexNrDisplayLutOnlyShStateBypass )
+                {
+                    const PlaybackPreviewModeGuard preview( true, 1 );
+                    amazePreviewMaskFailed = !amaze_preview::refreshMask(
+                        m_pMlvObject->processing, m_gpuAmazeDebayerRawFrame,
+                        width, height, workerThreads, m_gpuPlaybackReconStateRgb16 );
+                }
                 wb_convert_info_t wbInfo;
                 wb_convert( &wbInfo,
                             m_gpuAmazeDebayerRawFrame.data(),
@@ -5742,20 +5805,25 @@ bad_frame_redraw:
             const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
             m_gpuBilinearDebayerRawFrame.resize( pixelCount );
             const double gpuBilinearFrameStart = mlv_stage_timing_now();
-            getMlvRawFrameFloat( m_pMlvObject,
-                                 frameNumber,
-                                 m_gpuBilinearDebayerRawFrame.data() );
+            const bool rawFloatOk =
+                getMlvRawFrameFloatWithStatus( m_pMlvObject,
+                                               frameNumber,
+                                               m_gpuBilinearDebayerRawFrame.data() ) != 0;
             const double gpuBilinearRawFloatMs = ( mlv_stage_timing_now() - gpuBilinearFrameStart ) * 1000.0;
 
             QString gpuReason;
             QString rendererDescription;
-            usedGpuBilinearDebayer =
+            usedGpuBilinearDebayer = rawFloatOk &&
                 gpuBilinearDebayerApplyGpuOffscreen( m_gpuBilinearDebayerRawFrame.data(),
                                                      slot.rawImage16.data(),
                                                      width,
                                                      height,
                                                      &gpuReason,
                                                      &rendererDescription );
+            if ( !rawFloatOk && gpuReason.isEmpty() )
+            {
+                gpuReason = QStringLiteral("Raw float frame decode or allocation failed");
+            }
             if ( usedGpuBilinearDebayer )
             {
                 renderedDebayeredFrame = true;
@@ -6152,13 +6220,19 @@ bad_frame_redraw:
                                                           playbackScaleFactor ) != 0;
             }
         }
+        bool renderedProcessed8 = renderedFromPhase3Raw;
         if( !renderedFromPhase3Raw )
         {
-            getMlvProcessedFrame8Scaled( m_pMlvObject,
-                                         frameNumber,
-                                         slot.rawImage8.data(),
-                                         workerThreads,
-                                         playbackScaleFactor );
+            renderedProcessed8 =
+                getMlvProcessedFrame8ScaledWithStatus( m_pMlvObject,
+                                                       frameNumber,
+                                                       slot.rawImage8.data(),
+                                                       workerThreads,
+                                                       playbackScaleFactor ) != 0;
+        }
+        if( !renderedProcessed8 )
+        {
+            slot.renderFailed = true;
         }
         slot.stageTimingTelemetry.insert(
             QStringLiteral("phase3_decoded_raw_consumed"),
@@ -6253,7 +6327,7 @@ bad_frame_redraw:
             const bool shadowsHighlightsFrameStateReady =
                 gpuPreviewProcessingAttachFrameState(
                     &previewConfig,
-                    m_pMlvObject ? m_pMlvObject->processing : nullptr,
+                    m_pMlvObject && !amazePreviewMaskFailed ? m_pMlvObject->processing : nullptr,
                     debayered16ReducedReconConsumed ? m_imageWidth : renderedImageWidth,
                     debayered16ReducedReconConsumed ? m_imageHeight : renderedImageHeight,
                     &shadowsHighlightsFrameStateReason);

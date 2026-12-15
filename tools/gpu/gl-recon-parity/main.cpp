@@ -157,9 +157,8 @@ bool checkCase(GpuGlComputeContext &ctx, GpuGlComputeRecon &recon,
 
 // Exercise more than one tile on both axes, with a partial final batch and
 // non-integral gains. A missing barrier or incorrect stride must be observable.
-static void checkAmaze(GpuGlComputeContext &ctx)
+static void checkAmaze(GpuGlComputeContext &ctx, int w, int h)
 {
-    constexpr int w = 1008, h = 538;
     const double gains[] = { 1.7140323114, 1.0, 2.3789184423 };
     std::vector<uint16_t> bayer(w * h), expected(w * h * 4), actual(w * h * 4);
     for (int y = 0; y < h; ++y)
@@ -174,7 +173,11 @@ static void checkAmaze(GpuGlComputeContext &ctx)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         ctx.gl()->glTexStorage2D(GL_TEXTURE_2D, 1, i ? GL_R16 : GL_RGBA16, w, h);
     }
+    GLint unpackAlignment = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlignment);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_SHORT, bayer.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment);
     GpuGlComputeAmaze amaze;
     QString reason;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
@@ -256,7 +259,10 @@ int main(int argc, char **argv)
         qFatal("Lost the resource owner across unbind or repeated initialization");
     store.destroy(ctx);
     if (store.id || ctx.gl()->glIsBuffer(originalBuffer)) qFatal("Buffer cleanup failed");
-    checkAmaze(ctx);
+    checkAmaze(ctx, 1008, 538);
+    // Both axes end inside an 8x8 vertical variance block. Reuse the
+    // workspace across full and ragged tiles with alternating CFA parity.
+    checkAmaze(ctx, 973, 517);
     GpuGlComputeRecon broken;
     broken.injectInvalidKernelForTest();
     if (broken.ensurePrograms(ctx, &why) || !broken.shaderFailed() || broken.isReady()

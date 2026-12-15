@@ -91,6 +91,23 @@ QString functionBody(const QString &source, const QString &signature)
 
 } // namespace
 
+TEST(PlaybackInfoLabel, StatusMessagesCannotObscureFpsOrOverlapTheQualityLabel)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_TRUE(source.contains(QStringLiteral("installPlaybackStatusStrip( statusBar(), m_pFpsStatus, m_pFrameNumber,")));
+    ASSERT_FALSE(source.contains(QStringLiteral("statusBar()->addWidget( m_pPlaybackQualityIndicator )")));
+    // Qt appends an index-zero permanent item after all the others if
+    // even a hidden normal item precedes it. FPS must stay at the left.
+    ASSERT_FALSE(source.contains(QStringLiteral("statusBar()->addWidget( m_pCachingStatus )")));
+    const QString strip = readRepoFile(QStringLiteral("platform/qt/PlaybackStatusStrip.h"));
+    ASSERT_TRUE(strip.contains(QStringLiteral("bar->insertPermanentWidget( 0, strip, 1 )")));
+    ASSERT_TRUE(strip.contains(QStringLiteral("row->addWidget( fps )")));
+    ASSERT_TRUE(strip.contains(QStringLiteral("fields->addWidget( quality )")));
+    ASSERT_TRUE(strip.contains(QStringLiteral("details->setVisible( text.isEmpty() )")));
+    ASSERT_TRUE(strip.contains(QStringLiteral("&QStatusBar::messageChanged")));
+    ASSERT_TRUE(source.contains(QStringLiteral("playback_smoke.drop_counter session=")));
+}
+
 TEST(PlaybackScaleLabel, FractionWord)
 {
     ASSERT_QSTR_EQ(QStringLiteral("Full"), PlaybackScaleLabel::fractionWord(1));
@@ -1174,7 +1191,7 @@ TEST(PlaybackInfoLabel, R13B1CachedDirect8FrameReplaysRouteZeroNotAnOlderProxy)
     const QString engine = readRepoFile(QStringLiteral("src/mlv/video_mlv.c"));
     const QString reset = QStringLiteral("g_mlv_phase4bv2_path_taken = 0;");
     // (1) the playback entry clears the tag at scale 1 before the cache lookup and before the direct-8 render and store
-    const QString entry = definitionBody(engine, QStringLiteral("static void getMlvProcessedFrame8_with_scale("));
+    const QString entry = definitionBody(engine, QStringLiteral("getMlvProcessedFrame8_with_scale("));
     const int guardAt = entry.indexOf(QStringLiteral("if (normalizedScale <= 1)\n    {\n        ") + reset);
     ASSERT_TRUE(guardAt >= 0);
     const int lookupAt = entry.indexOf(QStringLiteral("mlv_processed_frame_8bit_cache_try_copy("));
