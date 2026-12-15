@@ -44,7 +44,10 @@ def trial_log():
         for i in (0, 8):
             lines.append(f'HASH {t} {i} ' + ','.join(hashes[i:i+8]))
         for i, ev in [(0, 0.1), (8, 0.4), (15, 0.2)]:
-            for tag, v in [(256, 1808), (257, 2268), (50728, f'0.{i+1},1,0.5'),
+            wb = {0: '0.470737098979065,1,0.582903102268601',
+                  8: '0.44949133313286,1,0.617464997452957',
+                  15: '0.463118407798914,1,0.594798369300791'}
+            for tag, v in [(256, 1808), (257, 2268), (50728, wb[i]),
                            (50718, '3,1'), (50730, ev)]:
                 lines.append(f'TAG {t} {i} {tag} {v}')
     return '\n'.join(lines + ['VIEWS_CLOSED']), pins
@@ -69,6 +72,13 @@ class GpuEvidenceTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 verify_export(log, dict(pins, **{name: value}))
 
+    def test_both_routes_with_swapped_red_and_blue_fail(self):
+        log, pins = trial_log()
+        wrong = log.replace("0.44949133313286,1,0.617464997452957", "0.617464997452957,1,0.44949133313286")
+        self.assertEqual(wrong.count("0.617464997452957,1,0.44949133313286"), 6)
+        with self.assertRaisesRegex(ValueError, 'white balance'):
+            verify_export(wrong, pins)
+
     def test_identical_invalid_tags_fail(self):
         log, pins = trial_log()
         with self.assertRaises(ValueError):
@@ -83,7 +93,31 @@ class GpuEvidenceTests(unittest.TestCase):
         for resumed in ('abc', 'abx', 'axyz'):
             with self.assertRaises(ValueError):
                 saved_curve_check('abc', resumed, 'axy')
-        tags = [{50730: [(10+2*i)/100], 50728: [.2+i, 1, .3], 50718: [3, 1]} for i in range(16)]
+        # Pinned DNG denominators, independent of the verifier at test time.
+        saved = [
+            (2124328, 1715551), (2131206, 1708496), (2138249, 1701728), (2142834, 1697025),
+            (2149712, 1689969), (2156983, 1683593), (2163860, 1676538), (2170738, 1669483),
+            (2178194, 1663426), (2185071, 1656371), (2191948, 1649316), (2199446, 1643660),
+            (2205075, 1637732), (2212580, 1629827), (2219108, 1625453), (2224737, 1619525),
+        ]
+        edited = [
+            (2124328, 1715551), (2135957, 1704080), (2149712, 1689969), (2163860, 1676538),
+            (2175901, 1665778), (2189656, 1651668), (2203198, 1639708), (2215355, 1629405),
+            (2228489, 1615573), (2240792, 1605523), (2255112, 1593738), (2266369, 1581882),
+            (2280823, 1570329), (2295406, 1559001), (2308128, 1547110), (2320253, 1540423),
+        ]
+        for mode, pairs in [('saved', saved), ('fresh', edited), ('resume', edited)]:
+            step = 2 if mode == 'saved' else 4
+            tags = [{50730: [(10+step*i)/100], 50728: [1e6/r, 1, 1e6/b], 50718: [3, 1]}
+                    for i, (r, b) in enumerate(pairs)]
+            check_tags(tags, mode)
+            with self.assertRaisesRegex(ValueError, 'white balance'):
+                check_tags([dict(t) | {50728: t[50728][::-1]} for t in tags], mode)
+            tags[7][50728][0] += .000001
+            with self.assertRaisesRegex(ValueError, 'white balance'):
+                check_tags(tags, mode)
+        tags = [{50730: [(10+2*i)/100], 50728: [1e6/r, 1, 1e6/b], 50718: [3, 1]}
+                for i, (r, b) in enumerate(saved)]
         check_tags(tags, 'saved')
         tags[7][50730] = [.1]
         with self.assertRaises(ValueError):

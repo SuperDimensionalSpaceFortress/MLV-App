@@ -47,14 +47,37 @@ def read_tags(path):
     return tags
 
 
+def expected_neutral(kelvin, tint):
+    # Measured Canon WB knots bracketing both fixtures. Green is the unit channel.
+    knots = ((5011, 2081, 1760), (5517, 2197, 1641), (6018, 2291, 1542), (6509, 2365, 1476))
+    for low, high in zip(knots, knots[1:]):
+        if low[0] <= kelvin <= high[0]:
+            span = high[0] - low[0]
+            render = 10 * (tint / 100) ** 1.75
+
+            def channel(index, divisor):
+                milli = ((high[0] - kelvin) * low[index] + (kelvin - low[0]) * high[index]) / span
+                return 1000000 / int(1000 * milli + 1000000 * render / divisor + .5)
+
+            return channel(1, 19), 1., channel(2, 11)
+    raise ValueError('fixture temperature')
+
+
+def short_neutral(i, mode):
+    # Two keyframes reduce to linear interpolation in reciprocal temperature.
+    finish, tint = (5650, 5) if mode == 'saved' else (6150, 10)
+    kelvin = 15 * 5200 * finish / ((15 - i) * finish + i * 5200)
+    return expected_neutral(10 * int(kelvin / 10 + .5), int(i * tint / 15 + .5))
+
+
 def check_tags(tags, mode):
+    require(mode in ('saved', 'fresh', 'resume'), 'unknown sidecar curve')
     require(len(tags) == 16, 'tag count')
     for i, tag in enumerate(tags):
         step = 2 if mode == 'saved' else 4
         require(tuple(tag[50730]) == ((10 + step * i) / 100,), 'wrong exposure')
         require(tuple(tag[50718]) == (3., 1.), 'wrong RAWC geometry')
-        require(len(tag[50728]) == 3 and tag[50728][1] == 1 and
-                all(math.isfinite(n) and n > 0 for n in tag[50728]), 'white balance')
+        require(tuple(tag[50728]) == short_neutral(i, mode), f'wrong white balance at frame {i}')
     require(len({tuple(t[50728]) for t in tags}) == 16, 'constant WB')
 
 
@@ -128,12 +151,14 @@ def verify_export(text, pins):
         require(len(hashes) == n and all(re.fullmatch('[0-9A-Fa-f]{64}', h) for h in hashes),
                 'DNG set')
         tags = []
-        for i, ev in [(0, .1), (n//2, .4), (n-1, .2)]:
+        for i, ev, kelvin, tint in [(0, .1, 5200, 0), (n//2, .4, 5650, 5), (n-1, .2, 5350, 2)]:
             values = {j: tuple(map(float, single(block, f'TAG {t} {i} {j} ').split(',')))
                       for j in (256, 257, 50728, 50730, 50718)}
             require(values[50730] == (ev,), 'ignored exposure')
-            require(len(values[50728]) == 3 and all(math.isfinite(x) and x > 0
-                    for x in values[50728]), 'white balance')
+            # The long PowerShell log prints decimal ratios, not the original rational pairs.
+            neutral = expected_neutral(kelvin, tint)
+            require(len(values[50728]) == 3 and all(abs(x-y) <= 1e-12
+                    for x, y in zip(values[50728], neutral)), f'wrong white balance at frame {i}')
             require(values[256] == (pins['width'],) and values[257] == (pins['height'],)
                     and pins['width'] > 0 and pins['height'] > 0 and
                     values[50718] == tuple(pins['scale']) and len(values[50718]) == 2 and

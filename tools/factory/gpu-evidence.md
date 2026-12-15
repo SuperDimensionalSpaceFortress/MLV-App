@@ -83,6 +83,12 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    The CPU-only diagnostic cannot satisfy this gate. Keep generated frames private.
    Add long to the binding for a real-footage performance decision and provide
    long.log with the same three-pair format checked by gpu_export_check.verify_export.
+   The short fixture checks all 16 AsShotNeutral triplets against the saved
+   or edited white balance curve. The long fixture uses temperature and tint
+   of 5200/0, 5650/5 and 5350/2 at the first, middle and last frames. The
+   checker derives the expected channel ratios from measured Canon gains,
+   with a 1e-12 allowance only for decimal text in the long log. Matching
+   CPU and CUDA output alone cannot establish correct channel order.
    Pin saved.marxml (SHA-256), ordered part hashes in parts, frames, width,
    height and scale from RAWI and RAWC. Time outside the sequence includes
    opening, metering, safety renders and setup. Never attribute it all to analysis.
