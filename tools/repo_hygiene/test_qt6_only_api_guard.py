@@ -53,8 +53,17 @@ IDENT_RUN = re.compile(r"(?:" + IDENT_CHAR + r"|')+$")
 PLAIN_NUMBER = re.compile(r"0[xX][\da-fA-F']*|\d[\d']*")
 # A backslash, optional blanks (the compiler accepts them), and the newline: a line splice.
 SPLICE = re.compile(r"\\[ \t\v\f]*\r?\n")
-# After `#include`/`#import` (and inside `__has_include(`), `<...>` is a header name, not code.
-HEADER_NAME_OPEN = re.compile(r"(?:^\s*(?:#|%:)\s*(?:include|include_next|import)|\b__has_include(?:_next)?\s*\()\s*$")
+# `<...>` is a header name, not code, only where a header name is grammatical: after `#include`,
+# `#include_next`, `#import`, `#embed` and `#pragma GCC dependency` (pass 6 A2), and inside
+# `__has_include(`, `__has_include_next(` and `__has_embed(` (pass 6 A1). The operator names must be whole
+# identifiers (`pick$__has_include(` is an ordinary call): HEADER_OPERATOR_OPEN is checked with _opens_header_name.
+HEADER_DIRECTIVE_OPEN = re.compile(
+    r"^\s*(?:#|%:)\s*(?:include|include_next|import|embed|pragma\s+GCC\s+dependency)\s*$"
+)
+HEADER_OPERATOR_OPEN = re.compile(r"__has_(?:include|include_next|embed)\s*\(\s*$")
+# The live-prefix set of the dangling-access flow is capped. Past the cap the flow fails CLOSED, as it does for an
+# #include it cannot read: the line is reported, never dropped (pass 6 A4).
+MAX_LIVE_PREFIXES = 64
 RAW_STRING_PREFIXES = ("R", "LR", "uR", "UR", "u8R")
 RAW_STRING_OPEN = re.compile(r'([^()\\\s]{0,16})\(')  # a delimiter may hold a quote: R""(...)""
 # Only the plain condition counts as a Qt 6 branch: a negated or compound one (r3 adversary A1:
@@ -62,6 +71,15 @@ RAW_STRING_OPEN = re.compile(r'([^()\\\s]{0,16})\(')  # a delimiter may hold a q
 QT6_CHECK = re.compile(
     r"QT_VERSION\s*(>=|<)\s*QT_VERSION_CHECK\s*\(\s*6\s*,\s*\d+\s*,\s*\d+\s*\)"
 )
+
+
+def _opens_header_name(code: str) -> bool:
+    """True when `<` after `code` (the blanked code of the current logical line) starts a header name."""
+    if HEADER_DIRECTIVE_OPEN.search(code):
+        return True
+    opener = HEADER_OPERATOR_OPEN.search(code)
+    # a whole identifier: no identifier character (`$`, a letter, a universal character name) right before it
+    return bool(opener) and not re.search(IDENT_CHAR + r"$", code[: opener.start()])
 
 
 def _logical_lines(text: str) -> list[tuple[int, str]]:
@@ -100,7 +118,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             after = further.end()
         nxt = text[after] if after < n else ""
         if state == "code":
-            if ch == "<" and HEADER_NAME_OPEN.search("".join(current)):
+            if ch == "<" and _opens_header_name("".join(current)):
                 state = "header"  # a header name: `/*` inside it is not a comment opener
                 current.append(ch)
                 i += 1
@@ -180,39 +198,101 @@ def _dangling_prefix(tail: str) -> str | None:
     return match.group(0)
 
 
-def _completes(prefix: str, kinds: list[str], codes: list[str], words: list[str], guarded: list[bool], index: int) -> bool:
+Literal = tuple[str, bool]  # (condition text, value it holds in this arm)
+Origin = frozenset  # frozenset[Literal]: the conditions under which a live prefix exists
+# Names a conditional may read that can change between two tests of the same text, besides the file's own #define / #undef.
+UNSTABLE_NAMES = frozenset({"__COUNTER__", "__LINE__", "__INCLUDE_LEVEL__", "__TIME__", "__DATE__"})
+VERSION_MACROS = frozenset({"QT_VERSION", "QT_VERSION_CHECK"})
+DEFINE_NAME = re.compile(r"^\s*(?:#|%:)\s*(?:define|undef)\s+(" + IDENT_CHAR + r"+)")
+IDENT_TOKEN = re.compile(IDENT_CHAR + r"+")
+
+
+def _canonical_prefix(held: str) -> str:
+    """A live prefix reduced to the only things its future depends on: whether it already names an
+    accessor, and whether it ends on the bare operator, on a scope operator or on an identifier. Two
+    prefixes of one shape (`->A::`, `.B::C::`) behave identically against any text that follows, so the
+    live set holds one of them: it is bounded by the number of shapes, not by the paths that built it (A4)."""
+    matched = QT6_ONLY_CALL.match(held) is not None
+    held = held.rstrip()
+    if not matched and held in ("->", "."):
+        return "->"
+    name = "->position" if matched else "->Q"
+    return name + "::" if held.endswith("::") else name
+
+
+def _exclusive(first: Origin, second: Origin, volatile: frozenset[str]) -> bool:
+    """True when `first` and `second` hold the same stable condition with opposite values, so no build
+    reaches both (A3). A condition naming a macro the file defines or undefines, or a counter, may read
+    differently at two places, so it proves nothing: those joins stay (fail closed)."""
+    for text, value in first:
+        if (text, not value) in second and not (set(IDENT_TOKEN.findall(text)) & volatile):
+            return True
+    return False
+
+
+def _join(into: dict[str, Origin], key: str, origin: Origin) -> None:
+    """Add a live prefix; one reached by several paths keeps only the conditions they share."""
+    into[key] = into[key] & origin if key in into else origin
+
+
+def _union(*sets: dict[str, Origin]) -> dict[str, Origin]:
+    merged: dict[str, Origin] = {}
+    for live_set in sets:
+        for key, origin in live_set.items():
+            _join(merged, key, origin)
+    return merged
+
+
+def _completes(
+    prefix: str,
+    origin: Origin,
+    kinds: list[str],
+    codes: list[str],
+    words: list[str],
+    guarded: list[bool],
+    paths: list[Origin],
+    volatile: frozenset[str],
+    index: int,
+) -> bool:
     """True when the code after line `index` can finish `prefix` into a Qt 6-only accessor.
 
     The prefix is a set of live partial accesses carried forward through the conditionals that follow.
-    The code between two directives (a segment) is appended to each live prefix: if the result is an
-    accessor it completes (unless the segment sits in a Qt 6 arm, which guards it), if it is still only an
-    operator and a qualifier chain it stays live, otherwise that flow ended (the arm consumed the prefix
-    into a complete expression). An arm with no code passes the prefix on; a conditional without a final
-    #else also passes its entry set on; the live set after an #endif is the union over its arms. The other
-    arms of the prefix's own conditional (its #else / #elif...) are alternatives, never a continuation.
+    Each live prefix has the shape that decides its future (_canonical_prefix) and the conditions it
+    exists under (`origin`). The code between two directives (a segment) is appended to each live
+    prefix whose conditions can hold with the segment's own: if the result is an accessor it completes
+    (unless the segment sits in a Qt 6 arm, which guards it), if it is still only an operator and a
+    qualifier chain it stays live, otherwise that flow ended (the arm consumed the prefix into a complete
+    expression). A prefix and a segment from mutually exclusive arms (`#if X` ... `#if X` / `#else`) never
+    join. An arm with no code passes the prefix on; a conditional without a final #else also passes its
+    entry set on; the live set after an #endif is the union over its arms. The other arms of the prefix's
+    own conditional (its #else / #elif...) are alternatives, never a continuation.
     An #include outside a Qt 6 arm can supply anything, so it completes whatever is live (fail closed).
+    The live set is capped at MAX_LIVE_PREFIXES; past it the answer is True (fail closed), never a guess.
     `words[k]` is "if", "elif" (#elif / #elifdef / #elifndef), "else" or "endif" for a conditional line."""
-    live = {prefix}
-    frames: list[tuple[set[str], set[str], bool]] = []  # (live on entry, union of finished arms, saw #else)
-    parked: set[str] = set()  # the live set held while the prefix's own other arms are skipped
+    live: dict[str, Origin] = {_canonical_prefix(prefix): origin}
+    frames: list[tuple[dict[str, Origin], dict[str, Origin], bool]] = []  # (live on entry, union of finished arms, saw #else)
+    parked: dict[str, Origin] = {}  # the live set held while the prefix's own other arms are skipped
     skipping, skip_nest = False, 0
     segment: list[str] = []
     segment_guarded = False
+    segment_path: Origin = frozenset()
 
     def settle() -> bool:
         nonlocal live, segment
         if not segment:
             return False
         text, segment = " ".join(segment), []
-        extended: set[str] = set()
-        for held in live:
+        extended: dict[str, Origin] = {}
+        for held, held_origin in live.items():
+            if _exclusive(held_origin, segment_path, volatile):
+                continue  # this prefix exists only where this arm does not
             candidate = held + " " + text
             if not segment_guarded and QT6_ONLY_CALL.match(candidate):
                 return True
             if DANGLING_MEMBER_TAIL.fullmatch(candidate):
-                extended.add(candidate)
+                _join(extended, _canonical_prefix(candidate), held_origin | segment_path)
         live = extended
-        return False
+        return len(live) > MAX_LIVE_PREFIXES
 
     for k in range(index + 1, len(kinds)):
         kind = kinds[k]
@@ -231,30 +311,32 @@ def _completes(prefix: str, kinds: list[str], codes: list[str], words: list[str]
         if kind == "code":
             if codes[k].strip():
                 if not segment:
-                    segment_guarded = guarded[k]
+                    segment_guarded, segment_path = guarded[k], paths[k]
                 segment.append(codes[k].strip())
             continue
         if settle():
             return True
         if kind == "incl":
             if guarded[k]:
-                live = set()  # a Qt 6 arm's include is guarded and consumes whatever flows into it
-            elif live:
+                live = {}  # a Qt 6 arm's include is guarded and consumes whatever flows into it
+            elif any(not _exclusive(held_origin, paths[k], volatile) for held_origin in live.values()):
                 return True
             continue
         word = words[k]
         if word == "if":
-            frames.append((live, set(), False))
+            frames.append((live, {}, False))
         elif word in ("elif", "else"):
             if frames:
                 entry, finished, saw_else = frames.pop()
-                frames.append((entry, finished | live, saw_else or word == "else"))
+                frames.append((entry, _union(finished, live), saw_else or word == "else"))
                 live = entry
             else:
                 parked, skipping, skip_nest = live, True, 0
         elif frames:  # endif
             entry, finished, saw_else = frames.pop()
-            live = finished | live | (set() if saw_else else entry)
+            live = _union(finished, live, {} if saw_else else entry)
+        if len(live) > MAX_LIVE_PREFIXES:
+            return True
         if not live and not frames:
             return False
     return settle()
@@ -278,7 +360,13 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
     kinds: list[str] = []
     in_qt6_arm: list[bool] = []
     words: list[str] = []  # for a conditional line: "if", "elif", "else" or "endif"; otherwise ""
-    for number, line in _logical_lines(text):
+    paths: list[Origin] = []  # per line: the (condition, value) literals of every arm it sits in
+    groups: list[tuple[list[Literal], Origin]] = []  # per open #if group: its conditions so far, and the current arm
+    lexed = _logical_lines(text)
+    # Names the file defines or undefines: a condition reading one may differ between two tests (_exclusive),
+    # and a redefined QT_VERSION / QT_VERSION_CHECK says nothing about the Qt kit (pass 6 A5).
+    volatile = UNSTABLE_NAMES | {m.group(1) for _, source in lexed for m in [DEFINE_NAME.match(source)] if m}
+    for number, line in lexed:
         directive = DIRECTIVE.match(line)
         line_kind = "incl" if INCLUDE.match(line) else "pp" if PREPROCESSOR.match(line) else "code"
         word = ""
@@ -286,6 +374,21 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
             line_kind = "cond"
             keyword, rest = directive.group(1), directive.group(2)
             word = {"if": "if", "ifdef": "if", "ifndef": "if", "endif": "endif", "else": "else"}.get(keyword, "elif")
+            condition = " ".join(rest.split())
+            if keyword in ("ifdef", "elifdef", "ifndef", "elifndef"):
+                literal: Literal = (f"defined({condition})", keyword in ("ifdef", "elifdef"))
+            else:
+                literal = (condition, True)
+            if keyword in ("if", "ifdef", "ifndef"):
+                groups.append(([literal], frozenset({literal})))
+            elif keyword in ("elif", "elifdef", "elifndef") and groups:
+                earlier = groups.pop()[0]
+                groups.append((earlier + [literal], frozenset({(t, not v) for t, v in earlier} | {literal})))
+            elif keyword == "else" and groups:
+                earlier = groups.pop()[0]
+                groups.append((earlier, frozenset((t, not v) for t, v in earlier)))
+            elif keyword == "endif" and groups:
+                groups.pop()
             if keyword in ("if", "ifdef", "ifndef"):
                 check = QT6_CHECK.fullmatch(rest.strip()) if keyword == "if" else None
                 if check and check.group(1) == ">=":
@@ -295,13 +398,18 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
                 else:
                     stack.append(["other", "no"])
             elif keyword in ("elif", "elifdef", "elifndef") and stack:
-                # conservative: an #elif arm is never claimed as the Qt 6 arm. The frame kind stays, so
-                # the final #else after `#if QT_VERSION < ...(6)` (which runs only if that check failed)
-                # is still a Qt 6 arm however many alternatives intervene.
+                # conservative: an #elif arm is never claimed as the Qt 6 arm. After `#if QT_VERSION < ...(6)`
+                # the final #else runs only if that check failed, however many alternatives intervene, so it
+                # stays a Qt 6 arm (pass 5 A9), but only while the version macros are the compiler's own: the
+                # base never trusted an #else after an #elif, so a file that redefines QT_VERSION or
+                # QT_VERSION_CHECK gets no more trust than the base gave (pass 6 A5).
                 stack[-1][1] = "no"
+                if stack[-1][0] == "qt6lt":
+                    stack[-1][0] = "qt6lt_elif"
             elif keyword == "else" and stack:
                 kind = stack[-1][0]
-                stack[-1][1] = "qt6" if kind == "qt6lt" else "no"
+                trusted = kind == "qt6lt" or (kind == "qt6lt_elif" and not (VERSION_MACROS & volatile))
+                stack[-1][1] = "qt6" if trusted else "no"
             elif keyword == "endif" and stack:
                 stack.pop()
             line = ""
@@ -310,6 +418,7 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
         kinds.append(line_kind)
         words.append(word)
         in_qt6_arm.append(any(arm == "qt6" for _, arm in stack))
+        paths.append(frozenset().union(*(arm for _, arm in groups)))
     # The joined text: a "pp" line has no piece (its own text is scanned below) and a "cond" or
     # "incl" line is a `;` barrier, so a match never spans two arms of one #if or an #include.
     barriers = ("cond", "incl")
@@ -337,7 +446,7 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
             )
             if following in barriers:
                 prefix = _dangling_prefix(_code_tail(kinds, codes, index))
-                if prefix is not None and _completes(prefix, kinds, codes, words, in_qt6_arm, index):
+                if prefix is not None and _completes(prefix, paths[index], kinds, codes, words, in_qt6_arm, paths, volatile, index):
                     spans.append((index, index))
     found: list[tuple[int, str]] = []
     reported: set[int] = set()
