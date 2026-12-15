@@ -573,6 +573,88 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
         fixture = "#define X a \\\n  b\nint y;\nauto p = e->position();\n"
         self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [4])
 
+    def test_a_header_name_split_by_a_splice_does_not_hide_live_code(self) -> None:
+        # r2 / pass 3 A1: a `/` before a splice and a `*` after it is not a comment opener in the base
+        # lexer, so live code after a split header-name probe stays visible (the base reports line 4).
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        for head in (
+            "#if __has_include(<vendor/\\\n*types.h>)\n#endif\n",
+            "#include <vendor/\\\n*types.h>\n",
+            "#if __has_include(<vendor/\\\n*types.h>)\n#endif\n#include <a/\\\n*b.h>\n",
+        ):
+            with self.subTest(head=head):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + live)], [head.count("\n") + 1])
+
+    def test_a_qualified_access_dangling_across_many_blank_lines_fails_closed(self) -> None:
+        # r2 / pass 3 A2: blank lines between the operator and the qualifier are not code lines, so
+        # no number of them may drop the operator from the tail judged before a barrier.
+        for blanks in (0, 6, 7, 8, 30):
+            for barrier in ("#if FLAG\n#endif\n", '#include "Member.inc"\n'):
+                with self.subTest(blanks=blanks, barrier=barrier):
+                    fixture = (
+                        "inline QPointF f(const QMouseEvent *e) {\n"
+                        "return e->\n" + "\n" * blanks + "QMouseEvent::\n" + barrier + "position();\n}\n"
+                    )
+                    self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [3 + blanks])
+
+    def test_a_dangling_qualifier_may_start_with_any_identifier_character(self) -> None:
+        # r2 / pass 3 A3: the full-access regex takes `\w+` qualifiers, so the dangling tail must too.
+        for qualifier in ("Alias", "_Alias", "É", "Ωmega", "e1"):
+            for operator in ("->", "."):
+                with self.subTest(qualifier=qualifier, operator=operator):
+                    fixture = (
+                        f"inline QPointF f(const QMouseEvent *e) {{\nreturn e{operator}{qualifier}::\n"
+                        "#if FLAG\n#endif\nposition();\n}\n"
+                    )
+                    self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+
+    def test_a_trailing_return_type_is_not_a_dangling_member_prefix(self) -> None:
+        # r2 / pass 3 A4: `-> int` after a parameter list is a trailing return type; no accessor name
+        # occurs in these fixtures (the base returned []).
+        for declarator in (
+            "inline auto answer() -> int",
+            "inline auto answer() const noexcept -> int",
+            "inline auto answer(int a) & -> std::size_t",
+            "inline auto answer() const & -> QMouseEvent",
+            "auto answer = []() -> int",
+            "auto answer = [](int a) mutable -> const Mouse",
+        ):
+            for barrier in ("#if FLAG\n#endif\n", '#include "Body.inc"\n'):
+                with self.subTest(declarator=declarator, barrier=barrier):
+                    self.assertEqual(unguarded_qt6_calls(f"{declarator}\n{barrier}{{ return 1; }}\n"), [])
+        # an object-then-arrow is still a dangling member operator and stays flagged
+        for tail in ("return e->", "return e->QMouseEvent", "return e->QMouseEvent::", "return get()->", "return (*e)->QMouseEvent::"):
+            with self.subTest(tail=tail):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(f"auto p =\n{tail}\n#if FLAG\n#endif\n::position();\n")], [2])
+
+    def test_c23_alternative_arm_directives_never_join_or_inherit_a_qt6_arm(self) -> None:
+        # r2 / pass 3 A5 and A6: `#elifdef` / `#elifndef` are alternative arms like `#elif`.
+        for keyword in ("elifdef", "elifndef"):
+            with self.subTest(keyword=keyword, case="no join across the arm"):
+                fixture = (
+                    "struct E { int localPos() const { return 0; } };\n"
+                    "inline int position() { return 0; }\n"
+                    "inline int localPos() { return 0; }\n"
+                    "inline int f(const E *e) {\n"
+                    "return\n"
+                    "#if FLAG\n"
+                    " e->\n"
+                    f"#{keyword} ALT\n"
+                    " position() +\n"
+                    "#endif\n"
+                    " localPos();\n"
+                    "}\n"
+                )
+                self.assertEqual(unguarded_qt6_calls(fixture), [])
+            with self.subTest(keyword=keyword, case="the arm is not the Qt 6 arm"):
+                fixture = (
+                    "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n"
+                    f"#{keyword} FLAG\n"
+                    "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+                    "#endif\n"
+                )
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [3])
+
 
 if __name__ == "__main__":
     unittest.main()
