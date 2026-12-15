@@ -569,14 +569,100 @@ function Get-GuiSmokeRefusalReason {
     return "EXIT_$ExitCode"
 }
 
+# ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 (r19 adversary af002fce A1, the length-gate sibling left OPEN by #811): the record-body rule of
+# DualVenueRunner.psm1 (Test-DvConformStatusGroupAt, Get-DvLocationOpenIndex, Get-DvLogRecordBody), MIRRORED here because the gate is
+# dot-sourced by launchers and staged kits that cannot import that module (the same reason the conform proof is mirrored above). A parity
+# test executes both carriers on one table (test_playback_clip_length_gate.py LogRecordBodyParityTests); change them together.
+# What Get-GuiSmokeLogRecordBody puts in place of a location it cannot read: no `=` and no record marker, so it supplies no field.
+$script:GuiSmokeLocationUnreadable = ' (LOCATION_UNREADABLE)'
+$script:GuiSmokeConformStatusGroup = [regex]::new('\G \((?:[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?) -> (?:[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?)\)"', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+$script:GuiSmokeConformStatusKey = 'gui_fps_status_text="Playback: '
+$script:GuiSmokeConformStatusMeasured = [regex]::new('^[0-9]+(?:\.[0-9])? fps$', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Test-GuiSmokeConformStatusGroupAt {
+    # Mirror of Test-DvConformStatusGroupAt: is the ` (` at $Index the conform group the app writes inside its own
+    # gui_fps_status_text="Playback: <n> fps (<clip> -> <rate>)" value, not a Qt location? Bounded look-back (96 characters), so O(1).
+    param([Parameter(Mandatory = $true)][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
+    if (-not $script:GuiSmokeConformStatusGroup.Match($Line, $Index).Success) { return $false }
+    $from = [Math]::Max(0, $Index - 96)
+    $before = $Line.Substring($from, $Index - $from)
+    $k = $before.LastIndexOf($script:GuiSmokeConformStatusKey, [StringComparison]::Ordinal)
+    if ($k -lt 0) { return $false }
+    if ($from + $k -gt 0 -and ($k -eq 0 -or $before[$k - 1] -cne [char]' ')) { return $false }
+    $script:GuiSmokeConformStatusMeasured.IsMatch($before.Substring($k + $script:GuiSmokeConformStatusKey.Length))
+}
+
+function Get-GuiSmokeLocationOpenIndex {
+    # Mirror of Get-DvLocationOpenIndex: the index of the ` (` that starts the Qt location, or -1 when the line has none. A ` (` inside a
+    # `<key>="<text>"` value (key at the line start or after a space, closed by the first `"` that ends the line or precedes a space, and
+    # holding no `=`) is never the location; the conform status group is stepped over once, in its place. Linear: each IndexOf is reused.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
+    $n = $Line.Length
+    $i = 0
+    $p = -2
+    $q = -2
+    $conformSkipped = $false
+    while ($i -lt $n) {
+        if ($p -ne -1 -and $p -lt $i) { $p = $Line.IndexOf(' (', $i, [StringComparison]::Ordinal) }
+        if ($p -lt 0) { return -1 }
+        if ($q -ne -1 -and $q -lt $i) { $q = $Line.IndexOf('="', $i, [StringComparison]::Ordinal) }
+        if ($q -ge 0 -and $q -lt $p) {
+            $k = $q - 1
+            while ($k -ge 0 -and (($Line[$k] -ge [char]'A' -and $Line[$k] -le [char]'Z') -or ($Line[$k] -ge [char]'a' -and $Line[$k] -le [char]'z') -or ($Line[$k] -ge [char]'0' -and $Line[$k] -le [char]'9') -or $Line[$k] -ceq [char]'_')) { $k-- }
+            if ($k -lt $q - 1 -and ($k -lt 0 -or $Line[$k] -ceq [char]' ')) {
+                $c = $Line.IndexOf('"', $q + 2, [StringComparison]::Ordinal)
+                if ($c -ge 0 -and ($c -eq $n - 1 -or $Line[$c + 1] -ceq [char]' ') -and $Line.IndexOf('=', $q + 2, $c - $q - 2, [StringComparison]::Ordinal) -lt 0) { $i = $c + 1; continue }
+            }
+            $i = $q + 2
+            continue
+        }
+        if (-not $conformSkipped -and (Test-GuiSmokeConformStatusGroupAt -Line $Line -Index $p)) { $conformSkipped = $true; $i = $p + 2; continue }
+        return $p
+    }
+    -1
+}
+
+function Get-GuiSmokeLogRecordBody {
+    <#
+    .SYNOPSIS
+    Mirror of Get-DvLogRecordBody: one app log line without the Qt location suffix CrashForensics::writeLogLine appends (` (<file>:<line>)`).
+    The location starts at the first ` (` outside a quoted value (Get-GuiSmokeLocationOpenIndex). No such ` (`: the line, unchanged. A readable
+    tail -- ` (<non-empty path>:<digits>)` or the old writer's `:%2)` at the very end -- is cut and the body returned. Any other tail returns the
+    body plus ' (LOCATION_UNREADABLE)': the record is UNREADABLE (Convert-PlaybackLogLineToObject then reads no field from it). It may refuse;
+    it never forges. Linear: no regex over the tail.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return $Line }
+    $open = Get-GuiSmokeLocationOpenIndex -Line $Line
+    if ($open -lt 0) { return $Line }
+    $body = $Line.Substring(0, $open)
+    $end = $Line.Length - 1
+    $colon = -1
+    if ($Line[$end] -ceq [char]')') {
+        $i = $end - 1
+        while ($i -gt $open + 1 -and $Line[$i] -ge [char]'0' -and $Line[$i] -le [char]'9') { $i-- }
+        if ($i -lt $end - 1 -and $Line[$i] -ceq [char]':') { $colon = $i }
+        elseif ($Line.EndsWith(':%2)', [StringComparison]::Ordinal)) { $colon = $end - 3 }
+    }
+    if ($colon -gt $open + 2) { return $body }
+    $body + $script:GuiSmokeLocationUnreadable
+}
+
 function Convert-PlaybackLogLineToObject {
     # key=value / key="quoted value" tokens of one app log line, as a PSCustomObject. Integers and
     # doubles are converted; everything else stays a string. Shared so the loop verdict below is tested
     # against the SAME parser the runner uses on the app's real playback_smoke.summary line.
+    # ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 (r19 adversary af002fce A1): only the record BODY is tokenized (Get-GuiSmokeLogRecordBody), so a
+    # key=value inside the Qt location path never overrides the record's own field. An UNREADABLE line (a tail that is no readable location)
+    # yields an EMPTY object -- no field from the line -- so every oracle fails closed on RECEIPT_FIELD_ABSENT. Empty object, not $null: every
+    # caller already handles a line that carries no key (the oracles read through PSObject.Properties; run-release-gui-smoke.ps1 enumerates
+    # $cpuSummaryExt.PSObject.Properties), and a $null would read as "no line at all" to Read-GuiSmokePlaybackSummaryFromLogDir's callers.
     param([string]$Line)
 
     $result = [ordered]@{}
-    $matches = [regex]::Matches($Line, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
+    $body = Get-GuiSmokeLogRecordBody -Line $Line
+    if ($null -eq $body -or $body.EndsWith($script:GuiSmokeLocationUnreadable, [StringComparison]::Ordinal)) { return [pscustomobject]$result }
+    $matches = [regex]::Matches($body, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
     foreach ($match in $matches) {
         $key = $match.Groups["key"].Value
         $rawValue = $match.Groups["value"].Value.Trim('"')

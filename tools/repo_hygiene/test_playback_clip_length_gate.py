@@ -1646,6 +1646,142 @@ class SourceFramesOracleParityTests(unittest.TestCase):
         self.assertEqual(job.count("sourceFrames = $sourceFramesBlock"), 2)   # evidence manifest and summary.json
 
 
+@requires_pwsh
+class LogRecordBodyParityTests(unittest.TestCase):
+    """ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 (r19 adversary af002fce A1, the length-gate sibling #811 left open): the gate's
+    Convert-PlaybackLogLineToObject tokenizes only the record BODY (Get-GuiSmokeLogRecordBody, a mirror of DualVenueRunner.psm1
+    Get-DvLogRecordBody), so a key=value inside the Qt location path CrashForensics::writeLogLine appends never overrides the record's own
+    field, and an unreadable tail supplies no field at all. The two carriers are executed on one table and must agree."""
+
+    DV_MODULE = PROFILING / "dual-venue" / "DualVenueRunner.psm1"
+    A1_NONCE = "0123456789abcdef0123456789abcdef"
+    A1_LINE = ("playback_smoke.summary session=7 run_nonce=0123456789abcdef0123456789abcdef source_advanced=1 required_source_frames=600 "
+               "native_fps=60 pace_fps=60 fps_override=0 wrapped=0 wrap_count=0 (C:/build source_advanced=600 x/MainWindow.cpp:1)")
+    QUOTED_PAREN = ('playback_smoke.gpu_dualiso_recon_scale_summary session=3 session_reason="preview scale 1 (full resolution)" '
+                    'scale=1 recon_ms=4.5 (C:/b x/MainWindow.cpp:12)')
+    CONFORMED = ('playback_smoke.summary session=4 gui_fps_status_text="Playback: 50 fps (59.94 -> 50)" source_advanced=600 '
+                 'required_source_frames=600 (C:/b x/MainWindow.cpp:9)')
+    UNREADABLE = "playback_smoke.summary session=5 run_nonce=0123456789abcdef0123456789abcdef source_advanced=600 required_source_frames=600 (C:/x)"
+    NO_LOCATION = ('playback_smoke.summary session=6 run_nonce=n42 source_advanced=600 required_source_frames=600 native_fps=59.940 '
+                   'wrapped=0 gui_fps_status_text="Playback: 24 fps"')
+
+    def _run(self, script_body: str, lines: list[str], *, timeout: int = 120) -> list:
+        """Runs script_body with $lines bound to the table (handed over in a JSON file, so no quoting reaches the command line); returns @($out)."""
+        with tempfile.TemporaryDirectory(prefix="log-record-body-") as tmp:
+            table = Path(tmp) / "lines.json"
+            table.write_text(json.dumps(lines), encoding="utf-8")
+            proc = _pwsh(f"$ErrorActionPreference = 'Stop'; $lines = @(Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json)\n"
+                         f"{script_body}\nConvertTo-Json -Compress -Depth 4 -InputObject @($out)", timeout=timeout)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def _convert(self, *lines: str) -> list[dict]:
+        return self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ Convert-PlaybackLogLineToObject -Line ([string]$l) }})", list(lines))
+
+    def test_red1_a_location_path_never_supplies_source_advanced_to_the_source_frame_oracle(self) -> None:
+        proc = _pwsh(
+            f". {_q(GATE)}; $s = Convert-PlaybackLogLineToObject {_q(self.A1_LINE)}; "
+            f"$v = Get-GuiSmokeSourceFramesVerdict -Summary $s -ExpectedRunNonce {_q(self.A1_NONCE)}; "
+            "[pscustomobject]@{ invalid = [bool]$v.invalid; advanced = $s.source_advanced; failures = @($v.failures) } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertEqual(got["advanced"], 1, got)
+        self.assertTrue(got["invalid"], got)
+        self.assertTrue(any("source_advanced=1 " in f for f in got["failures"]), got)
+
+    def test_red2_the_log_dir_reader_reads_the_record_body(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="log-record-body-dir-") as tmp:
+            log = Path(tmp) / "mlvapp-red2.log"
+            log.write_text("[2026-12-15T12:00:00.000Z] [INFO] [0x1a2b] playback_smoke.start session=7\n"
+                           "[2026-12-15T12:00:20.000Z] [INFO] [0x1a2b] " + self.A1_LINE + "\n", encoding="utf-8")
+            proc = _pwsh(f". {_q(GATE)}; $s = Read-GuiSmokePlaybackSummaryFromLogDir -LogDir {_q(tmp)}; "
+                         "[pscustomobject]@{ advanced = $s.source_advanced; required = $s.required_source_frames } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"advanced": 1, "required": 600})
+
+    def test_guard_a_quoted_paren_value_keeps_every_body_field(self) -> None:
+        (got,) = self._convert(self.QUOTED_PAREN)
+        self.assertEqual(got, {"session": 3, "session_reason": "preview scale 1 (full resolution)", "scale": 1, "recon_ms": 4.5})
+
+    def test_guard_a_conformed_status_text_keeps_its_fields(self) -> None:
+        (got,) = self._convert(self.CONFORMED)
+        self.assertEqual(got, {"session": 4, "gui_fps_status_text": "Playback: 50 fps (59.94 -> 50)",
+                               "source_advanced": 600, "required_source_frames": 600})
+
+    def test_guard_an_unreadable_tail_supplies_no_field_and_fails_closed_without_throwing(self) -> None:
+        for line in (self.UNREADABLE, self.A1_LINE.replace("MainWindow.cpp:1)", "MainWindow.cpp:%3)"),
+                     self.A1_LINE + " trailing", self.A1_LINE.replace("(C:/build source_advanced=600 x/MainWindow.cpp:1)", "(settings_store=venue)")):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, {}, line)
+        # the fail-closed verdict, under Set-StrictMode -Version Latest (run-um-auto-smoke.ps1's mode), never throws
+        proc = _pwsh(
+            f"Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; . {_q(GATE)}; "
+            f"$s = Convert-PlaybackLogLineToObject {_q(self.UNREADABLE)}; "
+            f"$v = Get-GuiSmokeSourceFramesVerdict -Summary $s -ExpectedRunNonce {_q(self.A1_NONCE)}; "
+            "[pscustomobject]@{ isNull = ($null -eq $s); invalid = [bool]$v.invalid; failures = @($v.failures) } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertFalse(got["isNull"], got)
+        self.assertTrue(got["invalid"], got)
+        self.assertTrue(any("RECEIPT_FIELD_ABSENT" in f for f in got["failures"]), got)
+
+    def test_guard_a_line_with_no_location_parses_as_before(self) -> None:
+        (got,) = self._convert(self.NO_LOCATION)
+        self.assertEqual(got, {"session": 6, "run_nonce": "n42", "source_advanced": 600, "required_source_frames": 600,
+                               "native_fps": 59.94, "wrapped": 0, "gui_fps_status_text": "Playback: 24 fps"})
+
+    PARITY_LINES = [
+        "",
+        "playback_smoke.summary session=1 source_advanced=600",
+        A1_LINE,
+        QUOTED_PAREN,
+        CONFORMED,
+        UNREADABLE,
+        NO_LOCATION,
+        "playback_smoke.summary session=1 source_advanced=1 (C:/b %1 x/MainWindow.cpp:%2)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/b x/MainWindow.cpp:%3)",
+        "playback_smoke.summary session=1 source_advanced=1 (:1)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/build (x/M.cpp:7)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/build x)/M.cpp:7)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/b x/M.cpp:1) trailing",
+        "playback_smoke.summary session=1 source_advanced=1 (settings_store=venue)",
+        'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)" (C:/b x/M.cpp:3)',
+        'playback_smoke.summary session=1 note="unclosed ( value source_advanced=9 (C:/b x/M.cpp:3)',
+        'playback_smoke.summary session=1 note="x"y (z)" source_advanced=2 (C:/b x/M.cpp:3)',
+        'gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" (a:1)',
+        'playback_smoke.summary msg="x" (59.94 -> 24)" source_advanced=3 (C:/b x/M.cpp:3)',
+        'playback_smoke.summary xgui_fps_status_text="Playback: 24 fps (59.94 -> 24)" source_advanced=3 (C:/b x/M.cpp:3)',
+        'playback_smoke.summary gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" a=1 gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" b=2 (C:/b x/M.cpp:3)',
+        "gpu.reject reason=transform (upside down) enabled source_advanced=4 (C:/b x/M.cpp:3)",
+        '="lead ( paren" a=1 (C:/b x/M.cpp:3)',
+        "trailing paren only )",
+        "a=1 (",
+    ]
+
+    def test_parity_the_gate_and_the_dual_venue_runner_cut_every_line_the_same(self) -> None:
+        got = self._run(
+            f". {_q(GATE)}; Import-Module {_q(self.DV_MODULE)} -Force -DisableNameChecking; "
+            "$out = @(foreach ($l in $lines) { [ordered]@{ line = [string]$l; gate = (Get-GuiSmokeLogRecordBody -Line ([string]$l)); "
+            "dv = (Get-DvLogRecordBody -Line ([string]$l)) } })", self.PARITY_LINES)
+        self.assertEqual(len(got), len(self.PARITY_LINES))
+        classes = set()
+        for row in got:
+            with self.subTest(line=row["line"]):
+                self.assertEqual(row["gate"], row["dv"], row)
+            body = row["gate"]
+            classes.add("unreadable" if body.endswith(" (LOCATION_UNREADABLE)") else "unchanged" if body == row["line"] else "cut")
+        self.assertEqual(classes, {"unreadable", "unchanged", "cut"}, "the parity table no longer exercises every outcome")
+
+    def test_the_body_scan_is_linear_on_repeated_open_parens(self) -> None:
+        got = self._run(
+            f". {_q(GATE)}; $big = ' (' * 20000; "
+            "$out = @((Get-GuiSmokeLogRecordBody -Line ('playback_smoke.summary session=3 source_advanced=1' + $big + 'x:1)')), "
+            "(Convert-PlaybackLogLineToObject -Line ('playback_smoke.summary session=3 source_advanced=1' + $big)))", [], timeout=120)
+        self.assertEqual(got[0], "playback_smoke.summary session=3 source_advanced=1")
+        self.assertEqual(got[1], {})
+
+
 # ---------------------------------------------------------------------------------------------------
 # HFR-CONFORM-AWARE-RECEIPT-ORACLES-1. PLAYBACK-HFR-CONFORM-DEFAULT-1 plays a clip above 30 fps as slow motion at a conform rate (24 fps by
 # default), so the engine's pace_fps is that rate, not the clip's native fps, and the three receipt oracles' native-pace rule rejected every
