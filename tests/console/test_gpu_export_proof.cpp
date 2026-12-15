@@ -2992,4 +2992,91 @@ TEST(GpuExportProof, AJobWithClipsOnTheGpuAndOneOnTheCpuSaysItRanPartlyOnTheCpu)
     half.insert(QStringLiteral("gpuFrames"), 0.5);
     BatchJobStore::applyEvent(&frac, half);
     ASSERT_TRUE(frac.gpuFallbackReason.isEmpty());
+    /* ad126a4c A12 sibling (BatchManager::onJobEvent): a fractional gpuFrames is no evidence that a clip ran on the GPU
+     * either, so it never turns "Ran on CPU" into "partly". */
+    {
+        QTemporaryDir store;
+        QTemporaryDir outDir;
+        ASSERT_TRUE(store.isValid() && outDir.isValid());
+        BatchManager m(store.path());
+        m.setGpuIdentityForTest(identity());
+        m.setDevProofRecordedForTest(true);
+        QString error;
+        ASSERT_TRUE(m.loadQueue(&error));
+        ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("a12-frac"), outDir.path()), 2, &error, true));
+        QJsonObject fracB = gpuEvent(0, 1, QStringLiteral("B"));
+        fracB.insert(QStringLiteral("gpuFrames"), 1.5);
+        emit m.pool().jobEvent(QStringLiteral("a12-frac"), gpuEvent(0, 1, QStringLiteral("A")));
+        emit m.pool().jobEvent(QStringLiteral("a12-frac"), fracB);
+        emit m.pool().jobFinished(QStringLiteral("a12-frac"), 0, false);
+        const QueuedJob *q = findQueuedJob(m, QStringLiteral("a12-frac"));
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->message.startsWith(QStringLiteral("Ran on CPU")));
+    }
+}
+
+/* A file the test puts in the child export's working directory (the program's folder, BatchWorkerPool), removed after. */
+struct ScopedProgramDirFile
+{
+    QString path;
+    explicit ScopedProgramDirFile(const QString &name) : path(QDir(QCoreApplication::applicationDirPath()).filePath(name)) {}
+    ~ScopedProgramDirFile() { QFile::remove(path); }
+};
+
+TEST(GpuExportProof, ExportInputFingerprintCoversThePixelMapsInTheChildWorkingDirectory)
+{
+    /* ad126a4c A1 sibling (pixelproc.c load_pixel_map): the child opens "<camera id>_<w>x<h>.fpm" (focus) and ".bpm" (bad
+     * pixel) maps by a bare name, so from its working directory. A map edited, or one that appears, between the stages is
+     * an export input change. */
+    ScopedSettings settings;
+    {
+        ScopedProgramDirFile fpm(QStringLiteral("c0ffee01_16x16.fpm"));
+        writeFile(fpm.path, QByteArray("0 0\n1 1\n2 2\n3 3\n"));
+        const QString status = compareWithInputChange(QStringLiteral("a1fpm"), [](BatchJob *) {},
+                                                      [&]() { flipByteKeepingSizeAndTime(fpm.path); });
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+    {
+        ScopedProgramDirFile bpm(QStringLiteral("c0ffee02_16x16.bpm"));
+        QFile::remove(bpm.path);
+        const QString status = compareWithInputChange(QStringLiteral("a1bpm"), [](BatchJob *) {},
+                                                      [&]() { writeFile(bpm.path, QByteArray("5 5\n")); });
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+}
+
+TEST(GpuExportProof, APartialComparisonNeverPasses)
+{
+    /* adversary ad126a4c A10: a comparison cut short is not a pass, in passed() and in the json's "passed". */
+    GpuExportProof p = passingProof();
+    ASSERT_TRUE(p.passed());
+    p.partial = true;
+    p.partialReason = QStringLiteral("the compare was cancelled after 3 file(s) were compared");
+    QString why;
+    ASSERT_TRUE(!p.passed(&why));
+    ASSERT_TRUE(why.contains(QStringLiteral("cancelled after 3")));
+    ASSERT_TRUE(!p.toJson().value(QStringLiteral("passed")).toBool(true));
+}
+
+TEST(GpuExportProof, AReportWhoseTextIsReplacedBeforeTheJsonIsPublishedIsNotSaved)
+{
+    /* ad126a4c A8 class: the published .txt is replaced by other bytes of the same length before the .json is published;
+     * the pair is advertised only over the text this report wrote. */
+    QTemporaryDir store;
+    ASSERT_TRUE(store.isValid());
+    GpuExportProof p = passingProof();
+    p.mismatchedCount = 1;
+    p.mismatched << QStringLiteral("M16-1327/M16-1327_000001.dng");
+    QString error;
+    QString jsonPath;
+    const QString saved = BatchManager::saveCompareReport(store.path(), p, &error, QStringLiteral("20261215T010000000Z"), false,
+        [&](const QString &txt, const QString &json) {
+            jsonPath = json;
+            const QByteArray original = readAllBytes(txt);
+            QFile::remove(txt);
+            writeFile(txt, QByteArray(original.size(), 'x'));
+        });
+    ASSERT_TRUE(saved.isEmpty());
+    ASSERT_TRUE(!error.isEmpty());
+    ASSERT_TRUE(!QFileInfo::exists(jsonPath));
 }
