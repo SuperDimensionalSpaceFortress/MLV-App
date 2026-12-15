@@ -1507,7 +1507,9 @@ function Get-LegSpecId([string]$Path) {
 function Get-SpecReadBoundSec {
     # r19 (sol r18 B2 = pass20-A2): the longest a spec read may take now: what is left before -DeadlineUtc less the refusal's reserve, under the preflight child's own cap (120 s). A guard
     # worker (no -DeadlineUtc in its scope) has the cap: the worker is itself given up on at its guard budget, and its callers pass that budget's remainder instead.
-    $dl = Get-Variable -Name deadline -Scope Script -ValueOnly -ErrorAction Ignore   # (r2 adversary pass 3 A4 sibling: -Scope stated, as Get-BatchNotAfterUtc)
+    # r3 (adversary pass 4 A5): the script's own variable, never the variable-lookup cmdlet (a caller's $PSDefaultParameterValues default of its Exclude parameter hid it), as Get-SpecDigestKey;
+    # a guard worker has none in its scope (a strict-mode caller would make that read throw): no deadline, the cap
+    $dl = $(try { $script:deadline } catch { $null })
     $cap = 120.0
     if ($dl -isnot [datetime]) { return $cap }
     # adversary pass 22 A1 (on d8ad4c8d): no floor. A 1 s floor let a read that started with 0.25 s left end 0.75 s past the deadline; a room under the reserve is a bound of 0, and
@@ -1519,8 +1521,9 @@ function Get-SpecReadBoundSec {
 function Get-BatchNotAfterUtc {
     # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A3): -DeadlineUtc as the shared preflight's -NotAfterUtc (no read starts or is taken at or after it);
     # $null (no absolute end, the read bound alone) in a guard worker, which has no deadline in its scope and is itself given up on at its guard budget.
-    # r2 adversary pass 3 A4: read from the SCRIPT scope by name, with -Scope stated (a caller's $PSDefaultParameterValues['Get-Variable:Scope'] cannot hide it)
-    $dl = Get-Variable -Name deadline -Scope Script -ValueOnly -ErrorAction Ignore
+    # r2 adversary pass 3 A4 / r3 pass 4 A5: the SCRIPT scope's own variable, read directly (no $PSDefaultParameterValues default of the lookup cmdlet can hide it;
+    # a guard worker has none in its scope, and a strict-mode caller would make that read throw: $null then)
+    $dl = $(try { $script:deadline } catch { $null })
     $(if ($dl -is [datetime]) { $dl } else { $null })
 }
 
@@ -3214,10 +3217,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $lArgs += @('-ExpectSpecSha256', [string]$leg.specSha256)
                 # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): and the generator bytes the plan preflight judged (kept from that read: no file is read
                 # here); the leg refuses DVE_GENERATOR_CHANGED before it generates anything when the generator it would run has other bytes
-                foreach ($gk in @(@('playback', '-ExpectPlaybackGeneratorSha256'), @('export', '-ExpectExportGeneratorSha256'))) {
-                    $gSha = Get-VenueGeneratorContractSha256 -Kind $gk[0] -NotAfterUtc (Get-BatchNotAfterUtc) -ReadBoundSec ([Math]::Max(0.0, (Get-SpecReadBoundSec)))
-                    if ($gSha -cmatch '^[0-9a-f]{64}$') { $lArgs += @($gk[1], $gSha) }
-                }
+                # r3 (adversary pass 4 A3): the leg's PLANNED kind only (the type its budget preflight recorded under the one digest key; Get-VenueGeneratorShaArgs): asking for
+                # both cold-loaded the other kind's contract here, under the claim
+                $gTypeKey = Get-SpecDigestKey ([string]$leg.spec)
+                $gType = $(if ($script:SpecPlannedLegType.ContainsKey($gTypeKey)) { [string]$script:SpecPlannedLegType[$gTypeKey] } else { 'unknown' })
+                $lArgs += @(Get-VenueGeneratorShaArgs -PlannedLegType $gType -NotAfterUtc (Get-BatchNotAfterUtc) -ReadBoundSec ([Math]::Max(0.0, (Get-SpecReadBoundSec))))
                 if ($SheetCopyDir) { $lArgs += @('-SheetCopyDir', $SheetCopyDir) }
                 if ($ReceiptRoot) { $lArgs += @('-ReceiptRoot', $ReceiptRoot) }   # LEASE-BATCH-RECEIPT-ROOT-1: the one leg call site, so an in-lease retry forwards it too; empty adds no argument
                 L "LEG $($leg.name) RUN batch=$batchNo lease=$($b.leaseId) quietMean=$(Format-Mean $q.mean) roomSec=$room legBudgetSec=$legBudget spec=$($leg.spec) backend=$(if ($leg.backend) { $leg.backend } else { 'spec' })$(if ($legPlanMode) { " arm=$($leg.arm) sourceCommit=$($leg.sourceCommit) buildManifestSha256=$($leg.buildManifestSha256)" })"

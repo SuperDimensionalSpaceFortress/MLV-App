@@ -604,6 +604,7 @@ function Get-VenueConstantAstValue {
 # failed is not kept (the next call reads again, bounded again).
 $script:VenueGeneratorFiles = @{}       # file key -> its parsed contract, kept once read AND parsed inside a call's end
 $script:VenueGeneratorLifted = $null    # the lifted time budget and pace ceiling, once the module and the gate are kept
+$script:VenueLoadClock = $null          # r3 (adversary pass 4 A4): offline test seam only, a fake clock @{ elapsedSec = { <double> }; utcNow = { <datetime> } }; production: $null
 function Get-VenueGeneratorContractSet {
     # The files -Kind's generator is judged on: its own script, the time-budget module and the length gate (the two files EVERY generator loads: playback-attr-3-cuda-job.ps1
     # :772/:820, export-stage-job.ps1 :57/:58), and for playback the smoke runner too. r2 adversary pass 3 A7: only those (an export generator nobody runs never blocks a
@@ -611,29 +612,45 @@ function Get-VenueGeneratorContractSet {
     # declares [switch]$CpuPlayPaceInformational, the generator's own test; playback only); digest (Get-VenueGeneratorContractDigest of the three loaded files); error ('' | the
     # refusal); timeout ($true when the load got no answer in time); deadline ($true when the caller's -NotAfterUtc, not the read bound, set that time) }
     param([Parameter(Mandatory)][ValidateSet('playback', 'export')][string]$Kind, $NotAfterUtc = $null, [double]$ReadBoundSec = 30.0)
+    # r3 (adversary pass 4 A9): ValidateSet binds any case ('PLAYBACK'); every comparison below is ordinal, so the kind is normalised once here
+    $Kind = $Kind.ToLowerInvariant()
     $fail = { param($Why, $Timeout, $Deadline) @{ error = [string]$Why; timeout = [bool]$Timeout; deadline = [bool]$Deadline } }
+    # r3 (adversary pass 4 A8): an -NotAfterUtc that cannot be read is an end already passed (ConvertTo-VenueNotAfterTicks: 1 tick), and so is DateTime(1); both are judged by the
+    # room below (no read starts) and never reach a DateTime subtraction that could throw
     $dl = $null
     if ($null -ne $NotAfterUtc) { $t = ConvertTo-VenueNotAfterTicks $NotAfterUtc; if ($t -gt 0) { $dl = [datetime]::new($t, [DateTimeKind]::Utc) } }
-    # r2 adversary pass 3 A3: ONE end for the whole load, fixed at entry -- -ReadBoundSec from now, or the caller's deadline less the 2 s reserve when that is sooner. Every read
-    # starts and answers before it (the reader's absolute end), and a file whose parse finished past it is not kept: the load never outlives the caller's allowance.
-    $now = [DateTime]::UtcNow
-    $end = $now.AddSeconds($(if ([double]::IsNaN($ReadBoundSec)) { 0.0 } else { [Math]::Max(0.0, [Math]::Min(3600.0, $ReadBoundSec)) }))
-    $byDl = $false
-    if ($null -ne $dl -and $dl.AddSeconds(-2.0) -le $end) { $end = $dl.AddSeconds(-2.0); $byDl = $true }
+    # r3 (adversary pass 4 A4): the room is re-judged before every read and after every parse, never fixed at entry as one wall-clock instant. The cap (-ReadBoundSec) is a
+    # MONOTONIC allowance from this call (a Stopwatch: a wall-clock step in either direction moves none of it); the caller's -NotAfterUtc is a wall-clock end by contract and is
+    # read against the wall clock each time, less its 2 s reserve. deadline = that end, not the cap, is the nearer limit at the moment the load stops. A read is granted the room
+    # as its bound and the end less the reserve as its absolute end; a file whose parse left no room is not kept (refused, never judged late). $script:VenueLoadClock is the
+    # offline test seam (a fake clock: elapsedSec, utcNow); production leaves it $null.
+    $clk = $script:VenueLoadClock
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $m0 = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) } else { 0.0 })
+    $cap = $(if ([double]::IsNaN($ReadBoundSec)) { 0.0 } else { [Math]::Max(0.0, [Math]::Min(3600.0, $ReadBoundSec)) })
+    $room = {
+        $el = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
+        $wall = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow })
+        $capLeft = $cap - $el
+        $dlLeft = $(if ($null -ne $dl) { ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
+        @{ left = [Math]::Min($capLeft, $dlLeft); byDl = ($dlLeft -le $capLeft) }
+    }
+    $late = { param($Key, $ByDl) "GENERATOR_READ_TIMEOUT '$($paths[$Key])' did not answer a bounded read$(if ($ByDl) { ' before the caller''s deadline' } else { " within $ReadBoundSec s" })" }
     $paths = @{ playback = $script:VenuePlaybackGeneratorPath; export = $script:VenueExportGeneratorPath; timeBudgetModule = $script:VenueTimeBudgetModulePath
         lengthGate = $script:VenueLengthGatePath; smokeRunner = $script:VenueSmokeRunnerPath }
     $keys = @($Kind, 'timeBudgetModule', 'lengthGate') + @($(if ($Kind -ceq 'playback') { 'smokeRunner' }))
     foreach ($k in $keys) {
         if ($script:VenueGeneratorFiles.ContainsKey($k)) { continue }
-        $late = "GENERATOR_READ_TIMEOUT '$($paths[$k])' did not answer a bounded read$(if ($byDl) { ' before the caller''s deadline' } else { " within $ReadBoundSec s" })"
-        $left = ($end - [DateTime]::UtcNow).TotalSeconds
-        if ($left -le 0) { return (& $fail $late $true $byDl) }
+        $r = & $room
+        if ($r.left -le 0) { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
         $p = [string]$paths[$k] -replace '[\\/]', [string][IO.Path]::DirectorySeparatorChar
-        $rd = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $left -NotAfterUtc $end
-        if ($rd.state -ceq 'TIMEOUT') { return (& $fail $late $true $byDl) }
-        if ($rd.state -cne 'OK') { return (& $fail "GENERATOR_UNREADABLE '$($paths[$k])' cannot be read ($([string]$rd.error -replace '\s+', ' '))" $false $false) }
-        $c = ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$rd.bytes)
-        if ([DateTime]::UtcNow -ge $end) { return (& $fail $late $true $byDl) }
+        # (room left implies the caller's end is more than 2 s away, so the reserve's subtraction is in range)
+        $readOut = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $r.left -NotAfterUtc $(if ($null -ne $dl) { $dl.AddSeconds(-2.0) } else { $null })
+        if ($readOut.state -ceq 'TIMEOUT') { $r = & $room; return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
+        if ($readOut.state -cne 'OK') { return (& $fail "GENERATOR_UNREADABLE '$($paths[$k])' cannot be read ($([string]$readOut.error -replace '\s+', ' '))" $false $false) }
+        $c = ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$readOut.bytes)
+        $r = & $room
+        if ($r.left -le 0) { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
         if ($c.error) { return (& $fail $c.error $false $false) }
         $script:VenueGeneratorFiles[$k] = $c
     }
@@ -680,6 +697,18 @@ function Get-VenueGeneratorContractSha256 {
     $set = Get-VenueGeneratorContractSet -Kind $Kind -NotAfterUtc $NotAfterUtc -ReadBoundSec $ReadBoundSec
     if ($set.error) { return '' }
     [string]$set.digest
+}
+
+function Get-VenueGeneratorShaArgs {
+    # r3 (adversary pass 4 A3): the Invoke-VenueLeg arguments that bind ONE leg to the generator contract the preflight judged for it: its planned kind's digest only
+    # (-ExpectExportGeneratorSha256 for 'export', ordinal, as Get-VenueLegSpecRefusal decides the kind; -ExpectPlaybackGeneratorSha256 for every other type). The chain and the
+    # lease batch asked for BOTH kinds at every dispatch, so a playback leg cold-loaded the export contract under its claim (the playback preflight never reads it) and a stalled
+    # export-stage-job.ps1 held it there. The planned kind's own contract was kept by that leg's preflight, so this reads nothing in the planning process. @() when no digest.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$PlannedLegType, $NotAfterUtc = $null, [double]$ReadBoundSec = 30.0)
+    $isExport = [string]::Equals($PlannedLegType, 'export', [StringComparison]::Ordinal)
+    $s = Get-VenueGeneratorContractSha256 -Kind $(if ($isExport) { 'export' } else { 'playback' }) -NotAfterUtc $NotAfterUtc -ReadBoundSec $ReadBoundSec
+    if ($s -cnotmatch '^[0-9a-f]{64}$') { return @() }
+    @($(if ($isExport) { '-ExpectExportGeneratorSha256' } else { '-ExpectPlaybackGeneratorSha256' }), $s)
 }
 
 function Get-VenueGeneratorBindRefusal {
@@ -1005,4 +1034,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueGeneratorContractSha256,Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueGeneratorContractSha256, Get-VenueGeneratorShaArgs, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
