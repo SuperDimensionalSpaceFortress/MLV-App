@@ -2418,7 +2418,8 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         # A COPY of the module (never the shipped one; the TIMING-1 seam style of this file) carries two holds, one per process, met by files in sig\:
         #   * the waiter's Request-VenueClaim, right after its own ticket's flip to waiting and BEFORE the line is read, writes w<k>.at and waits for u<k>.mid;
         #   * the updater's Write-VenueTicketAtomic, with the older ticket's new body written and NOT yet published (before the rename), sees w<k>.at, writes u<k>.mid and waits for
-        #     w<k>.done, which the waiter writes only after Request-VenueClaim has RETURNED.
+        #     w<k>.done, which the waiter writes only after Request-VenueClaim has RETURNED; right after that attempt's OWN rename it writes u<k>.pub, and the waiter starts its next
+        #     round only once u<k>.pub exists (so the rewrite that was held is the one that landed, and no read of the waiter's overlaps that rename).
         # So in each of the N rounds the waiter's WHOLE head decision (the line read, the settle re-read, the claim attempt, the after-grant census) runs while one rewrite of the older
         # READY ticket is in flight, whatever the host load, and that rewrite lands afterwards (asserted OK per round). With the in-place writer of 678e5fad the same hold sits between
         # SetLength(0) and the Write: the older ticket reads busy for the whole decision and the younger waiter takes the claim (RED). Nothing is counted by a clock: a hold not met in
@@ -2428,6 +2429,8 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         sig, ready, done = self.case / "sig", self.case / "updater-ready.txt", self.case / "updater-done.txt"
         stop, updater_log = self.case / "waiter-stop.txt", self.case / "updater-out.txt"
         sig.mkdir()
+        # every wait below judges its 60 s on a clock read AFTER the file was looked for (adversary 218312f3 A1: a file first seen past 60 s is a hold NOT met)
+        wait = "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}"
         hold = (
             "function Wait-FifoRaceHold([string]$Side) {\n"
             f"    $sig = '{sig}'\n"
@@ -2435,32 +2438,32 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
             "        if ([string]$global:FifoRaceRole -cne 'waiter') { return }\n"
             "        $k = [int]$global:FifoRaceRound\n"
             "        [IO.File]::WriteAllText((Join-Path $sig \"w$k.at\"), '')\n"
-            "        $sw = [Diagnostics.Stopwatch]::StartNew()\n"
-            "        while (-not (Test-Path -LiteralPath (Join-Path $sig \"u$k.mid\"))) {\n"
-            "            if ($sw.Elapsed.TotalSeconds -ge 60) { throw \"FIFO_RACE_HOLD round ${k}: no rewrite of the older ticket was held in flight in 60 s (no u$k.mid)\" }\n"
-            "            Start-Sleep -Milliseconds 5\n"
-            "        }\n"
+            "        " + wait.format(path='(Join-Path $sig "u$k.mid")', late='throw "FIFO_RACE_HOLD round ${k}: no rewrite of the older ticket was held in flight within 60 s (u$k.mid)"') + "\n"
             "        $global:FifoRaceHeld = $k\n"
             "        return\n"
             "    }\n"
             "    if ([string]$global:FifoRaceRole -cne 'updater') { return }\n"
+            "    if ($Side -ceq 'published') {   # right after the rename: the publish of the HELD attempt itself, never a later retry (adversary 218312f3 A2)\n"
+            "        if ([int]$global:FifoRacePending -gt 0) { [IO.File]::WriteAllText((Join-Path $sig \"u$($global:FifoRacePending).pub\"), ''); $global:FifoRacePending = 0 }\n"
+            "        return\n"
+            "    }\n"
+            "    $global:FifoRacePending = 0   # every attempt that reaches its rename clears it: a held attempt whose rename then failed is never published by a retry\n"
             "    $k = [int]$global:FifoRaceNext\n"
             "    if (-not (Test-Path -LiteralPath (Join-Path $sig \"w$k.at\"))) { return }\n"
             "    $global:FifoRaceNext = $k + 1\n"
             "    $global:FifoRaceHeld.Add($k)\n"
             "    [IO.File]::WriteAllText((Join-Path $sig \"u$k.mid\"), '')\n"
-            "    $sw = [Diagnostics.Stopwatch]::StartNew()\n"
-            "    while (-not (Test-Path -LiteralPath (Join-Path $sig \"w$k.done\"))) {\n"
-            "        if ($sw.Elapsed.TotalSeconds -ge 60) { $global:FifoRaceError = \"round ${k}: the waiter's request never returned (no w$k.done in 60 s)\"; return }\n"
-            "        Start-Sleep -Milliseconds 5\n"
-            "    }\n"
+            "    " + wait.format(path='(Join-Path $sig "w$k.done")', late="$global:FifoRaceError = \"round ${k}: the waiter's request did not return within 60 s (w$k.done)\"; return") + "\n"
+            "    $global:FifoRacePending = $k\n"
             "}\n\n")
         text = MODULE.read_text(encoding="utf-8")
-        seams = (("function Write-VenueTicketAtomic {\n", hold), ("        [IO.File]::Move($tmp, $Path, $true)", "        Wait-FifoRaceHold 'updater'\n"),
-                 ("    $removed = [System.Collections.Generic.List[object]]::new()\n    Remove-VenueOrphanTicketTemps -Venue $Venue -ClaimDir $ClaimDir", "    Wait-FifoRaceHold 'waiter'\n"))
-        for anchor, seam in seams:
+        seams = (("function Write-VenueTicketAtomic {\n", hold, ""), ("        [IO.File]::Move($tmp, $Path, $true)", "        Wait-FifoRaceHold 'updater'\n", "        Wait-FifoRaceHold 'published'\n"),
+                 ("    $removed = [System.Collections.Generic.List[object]]::new()\n    Remove-VenueOrphanTicketTemps -Venue $Venue -ClaimDir $ClaimDir", "    Wait-FifoRaceHold 'waiter'\n", ""))
+        for anchor, before, after in seams:   # `after` goes after the anchor's whole line
             self.assertEqual(text.count(anchor), 1, f"seam anchor moved in {MODULE}: {anchor!r}")
-            text = text.replace(anchor, seam + anchor)
+            i = text.index(anchor)
+            j = text.index("\n", i + len(anchor) - 1) + 1
+            text = text[:i] + before + text[i:j] + after + text[j:]
         copy = copy_with_siblings(MODULE, self.case / "held" / "dv", text)
         updater = self.case / "updater.ps1"
         updater.write_text(   # the updater process OWNS the older ticket (a ticket whose owner pid is dead is reaped as stale), so it runs until the waiter's stop file (tearDown kills it otherwise)
@@ -2484,6 +2487,7 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         while not ready.exists() and p.poll() is None and time.monotonic() - t0 < 60:
             time.sleep(0.1)
         self.assertTrue(ready.exists(), f"the updater process never started:\n{updater_log.read_text(encoding='utf-8', errors='replace')}")
+        pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
         r = self.ps(f"""
 $global:FifoRaceRole = 'waiter'
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
@@ -2495,8 +2499,11 @@ for ($k = 1; $k -le {rounds}; $k++) {{
     $global:FifoRaceRound = $k; $global:FifoRaceHeld = 0
     $r = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
     $held = ($global:FifoRaceHeld -eq $k)
-    if ($held) {{ [IO.File]::WriteAllText('{sig}\\w' + $k + '.done', '') }}   # only now may the older ticket's held rewrite land: the whole request ran inside it
     if ($r.granted) {{ [void](Release-VenueClaim -Venue bachelor -Nonce $r.claim.nonce -ClaimDir $d) }}
+    if ($held) {{
+      [IO.File]::WriteAllText('{sig}\\w' + $k + '.done', '')   # only now may the older ticket's held rewrite land: the whole request ran inside it
+      {pub_wait}
+    }}
     $rows.Add([pscustomobject]@{{ k = $k; held = $held; state = [string]$r.state; granted = [bool]$r.granted; note = [string]$r.note }})
     if ($held) {{ break }}
   }}
