@@ -153,6 +153,21 @@
 # next line of a bare verb) voids C1. Accepted over-refusal: a launch clause with a verb of its own and a venue route ("..., then run the
 # smoke runner on Bachelor") is still no drive, as in r1-r3.
 #
+# Status adjective and negated complement (LOCAL-PLAYBACK-LINT-HERE-FP-1, HUB RULING 2026-12-15T12:53:20Z item 6; accept-only, both fail
+# closed, listed in the PR body). Two producer prompts that ask for NO playback were refused. H1 (rule 3b): "This card closes the gui-smoke
+# sibling that r19 left OPEN here." -- `open` is a LaunchVerbs member, but here it is the status of the sibling card. Rule 3b now needs a
+# launch verb that is not discounted by Test-HereClauseLaunches, whose ONE closed shape is a StatusLaunchWords token directly after a
+# StatusVerbs word, predicated of a StatusCardNouns head (optionally through a "that|which" relative of up to three words holding no launch
+# verb and no playback word), with only `here` and punctuation after it to the clause end. Every other launch-verb token, and every `open`
+# outside the shape ("Leave MLVApp open here.", "The MLVApp window is open here.", "... left open the gui-smoke here"), still refuses.
+# H2 (Get-LintClauses; rules 2, 3, 3b, 4): "..., never launch MLVApp on this host) and ..." -- the `, never` contrast cut consumed the
+# negation, so the complement read as an unnegated launch. A contrast cut that is itself a negation word (never / nor: strong; not: weak)
+# now negates a complement whose FIRST token is a launch verb, as "Never launch MLVApp on this host." is negated at the start of a sentence.
+# skip / bypass / without / instead of / rather than carry no negation ("do not skip running playback here" still refuses), and a
+# complement that opens with anything else (", never on this host": E2; ", never mind ...") keeps its reading. A verbless clause after
+# such a complement inherits the restored prohibition, exactly as after a leading "Never ...". Accepted over-refusals: the same status
+# shape with any other marker ("... left OPEN on this host / locally"), a status `open` of a non-listed noun, and "skip launching ...".
+#
 # ASCII only (PowerShell 5.1 reads a BOM-less file as the ANSI code page). No Set-StrictMode here: a dot-sourced file would leak it into the caller.
 
 function Get-HubHostConfig {
@@ -206,7 +221,12 @@ function Get-LintClauses {
     $cuts = New-Object System.Collections.Generic.List[object]
     foreach ($m in (Get-LintRegex $Separator).Matches($Sentence)) { $cuts.Add([pscustomobject]@{ Index = $m.Index; Length = $m.Length; Contrast = $false; Disjunct = ($m.Value.Trim() -ieq 'or'); Hard = ($m.Value -ceq ';') }) }
     if ($Contrast) {
-        foreach ($m in (Get-LintRegex $Contrast).Matches($Sentence)) { $cuts.Add([pscustomobject]@{ Index = $m.Index; Length = $m.Length; Contrast = $true; Disjunct = $false; Hard = $false }) }
+        # H2 (LOCAL-PLAYBACK-LINT-HERE-FP-1): a contrast cut that IS a negation word (", never", "nor", ", not", a bare "not") remembers it,
+        # so a complement that opens with a launch verb keeps the prohibition the cut consumed (see the clause loop below).
+        foreach ($m in (Get-LintRegex $Contrast).Matches($Sentence)) {
+            $negLead = if ($m.Value -match '(?i)(?<![\w\-])(never|nor)(?![\w\-])') { 'strong' } elseif ($m.Value -match '(?i)(?<![\w\-])not(?![\w\-])') { 'weak' } else { '' }
+            $cuts.Add([pscustomobject]@{ Index = $m.Index; Length = $m.Length; Contrast = $true; Disjunct = $false; Hard = $false; NegLead = $negLead })
+        }
     }
     $ordered = @($cuts | Sort-Object -Property @{ Expression = 'Index'; Descending = $false }, @{ Expression = 'Length'; Descending = $true })
     $spans = New-Object System.Collections.Generic.List[object]
@@ -214,23 +234,25 @@ function Get-LintClauses {
     $pendingContrast = $false
     $pendingDisjunct = $false
     $pendingHard = $false
+    $pendingNegLead = ''
     foreach ($cut in $ordered) {
         if ($cut.Index -lt $pos) { continue }
-        $spans.Add([pscustomobject]@{ Start = $pos; End = $cut.Index; Contrast = $pendingContrast; NoInherit = $false; Disjunct = $pendingDisjunct; Hard = $pendingHard })
+        $spans.Add([pscustomobject]@{ Start = $pos; End = $cut.Index; Contrast = $pendingContrast; NoInherit = $false; Disjunct = $pendingDisjunct; Hard = $pendingHard; NegLead = $pendingNegLead })
         $pos = $cut.Index + $cut.Length
         $pendingContrast = [bool]$cut.Contrast
         $pendingDisjunct = [bool]$cut.Disjunct
         $pendingHard = [bool]$cut.Hard
+        $pendingNegLead = if ($cut.Contrast) { [string]$cut.NegLead } else { '' }
     }
-    $spans.Add([pscustomobject]@{ Start = $pos; End = $Sentence.Length; Contrast = $pendingContrast; NoInherit = $false; Disjunct = $pendingDisjunct; Hard = $pendingHard })
+    $spans.Add([pscustomobject]@{ Start = $pos; End = $Sentence.Length; Contrast = $pendingContrast; NoInherit = $false; Disjunct = $pendingDisjunct; Hard = $pendingHard; NegLead = $pendingNegLead })
     # A contrast complement ends at its first comma; what follows is a fresh, non-inheriting clause.
     $flat = New-Object System.Collections.Generic.List[object]
     foreach ($sp in $spans) {
         if ($sp.Contrast -and $sp.End -gt $sp.Start) {
             $comma = $Sentence.IndexOf(',', $sp.Start, $sp.End - $sp.Start)
             if ($comma -ge 0) {
-                $flat.Add([pscustomobject]@{ Start = $sp.Start; End = $comma; Contrast = $true; NoInherit = $false; Disjunct = $sp.Disjunct; Hard = $sp.Hard })
-                $flat.Add([pscustomobject]@{ Start = $comma + 1; End = $sp.End; Contrast = $false; NoInherit = $true; Disjunct = $false; Hard = $false })
+                $flat.Add([pscustomobject]@{ Start = $sp.Start; End = $comma; Contrast = $true; NoInherit = $false; Disjunct = $sp.Disjunct; Hard = $sp.Hard; NegLead = $sp.NegLead })
+                $flat.Add([pscustomobject]@{ Start = $comma + 1; End = $sp.End; Contrast = $false; NoInherit = $true; Disjunct = $false; Hard = $false; NegLead = '' })
                 continue
             }
         }
@@ -253,6 +275,16 @@ function Get-LintClauses {
         $hasVerb = [bool]($text -match $LaunchVerb)
         $strong = [bool]($text -match $StrongNeg)
         $weak = [bool]($text -match $WeakNeg)
+        # H2: ", never launch MLVApp on this host" -- the contrast cut consumed the `never`, so the complement read as an unnegated launch.
+        # A complement whose FIRST token is a launch verb is that verb's prohibition (never / nor: strong; not: weak), exactly as
+        # "Never launch MLVApp on this host." is at the start of a sentence. A complement that opens with anything else (", never on this
+        # host", ", not locally": E2; ", never mind") keeps its reading; skip / bypass / without / instead of / rather than carry no NegLead.
+        if ($sp.Contrast -and $sp.NegLead) {
+            $lead = (Get-LintRegex $LaunchVerb).Match($text)
+            if ($lead.Success -and -not $text.Substring(0, $lead.Index).Trim()) {
+                if ($sp.NegLead -eq 'strong') { $strong = $true } else { $weak = $true }
+            }
+        }
         # A complement is judged on its own words: being the object of "without" negates nothing here (only the E2 shape exempts a marker).
         $from = if ($sp.NoInherit) { $head } else { $prev }
         if ((-not $hasVerb -or $sp.Disjunct) -and $from) { $strong = $strong -or $from.Strong; $weak = $weak -or $from.Weak }
@@ -462,6 +494,26 @@ function Test-ReadOnlyLauncherMention {
     return ($Sentence.IndexOf(')', $to) -ge 0)
 }
 
+# H1 (LOCAL-PLAYBACK-LINT-HERE-FP-1): rule 3b refuses a `here` clause only when a launch verb in it can govern the playback word. A lint
+# cannot prove governance, so it proves the opposite in ONE closed shape and keeps every other reading a launch: the launch-verb token is
+# a StatusLaunchWords member used as a status adjective ($StatusShape: a StatusCardNouns head, an optional "that|which" relative of up to
+# three words, a StatusVerbs word directly before it, then only an optional `here` and punctuation to the clause end), and the relative's
+# words hold no launch verb and no playback word. "This card closes the gui-smoke sibling that r19 left OPEN here." -> the only launch
+# token is the status of the sibling, so the clause launches nothing. Any OTHER launch-verb token of the clause still counts ("Run the
+# gui-smoke sibling that r19 left OPEN here." refuses), and so does an `open` the shape does not hold ("Leave MLVApp open here.", "The
+# MLVApp window is open here.", "the card that MLVApp left open here", "... left open the gui-smoke here").
+function Test-HereClauseLaunches {
+    param([string]$Text, [string]$LaunchVerb, [string]$PlaybackWord, [string]$StatusShape)
+    $discount = -1
+    $m = (Get-LintRegex $StatusShape).Match($Text)
+    if ($m.Success) {
+        $rel = $m.Groups['rel'].Value
+        if (-not ($rel -match $LaunchVerb) -and -not ($rel -match $PlaybackWord)) { $discount = $m.Groups['word'].Index }
+    }
+    foreach ($v in (Get-LintRegex $LaunchVerb).Matches($Text)) { if ($v.Index -ne $discount) { return $true } }
+    return $false
+}
+
 # The CLOSED word lists the exemptions depend on (r5). Every pattern in Get-LocalPlaybackPromptFindings is built from these lists, and
 # tools/repo_hygiene/test_hub_vm_no_local_playback.py (ListMemberDefeaterTests) reads them back and generates one defeater row PER MEMBER,
 # so a word added here is tested by construction. A word joins VenueFollowLocus only with a reason in LOCUS_FOLLOW_REASONS there.
@@ -527,6 +579,13 @@ function Get-LocalPlaybackLintWordLists {
         # parameter could be passed). InvokeWords only DEFEATS: a sentence that holds one calls the launcher, whatever its read-only verb.
         MentionParamWords          = @('ValidateSet', 'ValidateRange', 'ValidatePattern', 'ValidateScript')
         InvokeWords                = @('call', 'calls', 'calling', 'called', 'use', 'uses', 'using', 'used', 'trigger', 'triggers', 'triggering', 'spawn', 'spawns', 'spawning', 'fire', 'fires', 'firing', 'exec', 'dot-source', 'dot-sourcing')
+        # LOCAL-PLAYBACK-LINT-HERE-FP-1 (H1, rule 3b). Closed lists, they only ADMIT (Test-HereClauseLaunches):
+        #   StatusLaunchWords  a LaunchVerbs member that is also a status adjective ("left OPEN"); the only launch-verb tokens H1 may discount.
+        #   StatusVerbs        the copula / resultative verb that must stand directly before it ("r19 left OPEN", "the row is open").
+        #   StatusCardNouns    the head noun the status is predicated of: a work item, never an app, a window, a clip or a session.
+        StatusLaunchWords          = @('open')
+        StatusVerbs                = @('left', 'leaves', 'leave', 'kept', 'keeps', 'keep', 'stays', 'stay', 'stayed', 'remains', 'remain', 'remained', 'is', 'are', 'was', 'were', 'still')
+        StatusCardNouns            = @('sibling', 'siblings', 'card', 'cards', 'row', 'rows', 'item', 'items', 'ticket', 'tickets', 'issue', 'issues', 'finding', 'findings', 'ask', 'asks', 'blocker', 'blockers', 'question', 'questions')
     }
 }
 
@@ -687,6 +746,10 @@ function Get-LintPatternSet {
     # -- and the InvokeWords that void the mention anywhere in the sentence.
     $mentionPost = "(?i)^\s+(?:$(ConvertTo-LintAlternation -Words @($lists.MentionParamWords)))${e}[\x60\x27\x22]*\s*\)"
     $mentionInvoke = "(?i)${b}(?:$(ConvertTo-LintAlternation -Words @($lists.InvokeWords)))${e}"
+    # H1 (Test-HereClauseLaunches): a status adjective that spells a launch verb, at the END of the `here` clause, predicated of a work item:
+    # "<card noun> [that|which <up to three words>] <status verb> open [here]" then only punctuation. The relative's words are read
+    # separately (no launch verb, no playback word). Anchored at the clause end, so nothing may follow the status.
+    $statusShape = "(?i)${b}(?:$(ConvertTo-LintAlternation -Words @($lists.StatusCardNouns)))${e}(?<rel>\s+(?:that|which)(?:\s+[\w'\-]+){0,3}?)?\s+(?:$(ConvertTo-LintAlternation -Words @($lists.StatusVerbs)))\s+(?<word>$(ConvertTo-LintAlternation -Words @($lists.StatusLaunchWords)))(?:\s+here)?(?![\w\-'])[\s.!?;:,)]*\z"
     $tailGrammar = $null; $headGrammar = $null; $itemGrammar = $null
     if ($WithGrammars) {
     # r10: the closed allow-grammar of the strictly terminal E1 (Test-VenueTerminalTail), a whitelist tokenizer as ONE anchored regex.
@@ -813,7 +876,7 @@ function Get-LintPatternSet {
         Incident = $incident; LocalMarker = $localMarker; HostMarker = $hostMarker; HereMarker = $hereMarker
         HostDefeaters = $hostDefeaters; HostDefeatersLaunch = $hostDefeatersLaunch
         CompilePiece = $compilePiece; DriveTail = $driveTail; DriveBare = $driveBare; DriveNext = $driveNext; LaunchObject = $launchObject
-        MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost
+        MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost; StatusShape = $statusShape
         MentionDefeaters = @((New-LintRegex $mentionInvoke), (New-LintRegex $localMarker), (New-LintRegex $hostMarker), (New-LintRegex $hereMarker))
         Direct = $direct; ClipLaunch = $clipLaunch; ClipMention = $clipMention; AppBare = $appBare; AppEnd = $appEnd; ModeFlag = $modeFlag
         # the rule triggers, in the order they were always tried (the incident phrase, the three markers, the mode flag, then the launch patterns)
@@ -961,7 +1024,8 @@ function Get-LocalPlaybackPromptFindings {
             if (-not $hit) {
                 foreach ($m in (Get-LintRegex $hereMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
-                    if ($c.HasVerb -and ($c.Text -match $playbackWord) -and -not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-here'; break }
+                    # H1: the clause must hold a launch verb that is not the status adjective of a work item ("... sibling that r19 left OPEN here")
+                    if ($c.HasVerb -and ($c.Text -match $playbackWord) -and (Test-HereClauseLaunches -Text $c.Text -LaunchVerb $launchVerb -PlaybackWord $playbackWord -StatusShape $patterns.StatusShape) -and -not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-here'; break }
                 }
             }
             # (4) a direct command line: the app with a playback mode, or a tracked launcher called with a parameter.
