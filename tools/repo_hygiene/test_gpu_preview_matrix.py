@@ -71,12 +71,13 @@ def check_preview(rows, baseline):
 
 # ------------------------------------------------------------------ fixtures
 
-def header_bytes(width, height, bx, sx, by, sy, guid, rawi_size=180):
+def header_bytes(width, height, bx, sx, by, sy, guid, rawi_size=180, frames=100):
     mlvi = bytearray(52)
     mlvi[0:4] = b"MLVI"
     struct.pack_into("<I", mlvi, 4, 52)
     mlvi[8:16] = b"v2.0\0\0\0\0"
     struct.pack_into("<Q", mlvi, 16, guid)
+    struct.pack_into("<I", mlvi, 36, frames)
     rawi = bytearray(180)
     rawi[0:4] = b"RAWI"
     struct.pack_into("<I", rawi, 4, rawi_size)
@@ -162,9 +163,9 @@ class Session:
     def render(self, nonce=None):
         body = "".join(json.dumps(r) + "\n" for r in [self.head] + self.events[:-1]).encode()
         nonce = self.head["nonce"] if nonce is None else nonce
-        end = dict(self.events[-1], stream_sha256=hashlib.sha256(
-            gpm.STREAM_DOMAIN + nonce.encode() + b"\0" + body).hexdigest())
-        return body + (json.dumps(end) + "\n").encode()
+        prefix = json.dumps(self.events[-1], separators=(",", ":"))[:-1].encode()
+        digest = hashlib.sha256(gpm.STREAM_DOMAIN + nonce.encode() + b"\0" + body + prefix).hexdigest()
+        return body + prefix + b',"stream_sha256":"' + digest.encode() + b'"}\n'
 
     def parsed(self):
         return gpm.parse_session(self.name, self.render())
@@ -214,8 +215,8 @@ def nonces(world):
     return {s.name: nonce_for(s.name) for s in world}
 
 
-def assemble(world, binding=BINDING):
-    return gpm.assemble([s.parsed() for s in world], binding, "bachelor", CLIPS, nonces(world))
+def assemble(world, binding=BINDING, other_claims=()):
+    return gpm.assemble([s.parsed() for s in world], binding, "bachelor", CLIPS, nonces(world), other_claims)
 
 
 def pin_from(rows):
@@ -313,6 +314,7 @@ class GoodWorldTests(unittest.TestCase):
         world = good_world()
         for p in presents(find(world, "main-s2.jsonl"), "pause"):
             p["route"] = gpm.NO_READBACK_ROUTE
+            p["digest"]["basis"] = gpm.NO_READBACK_BASIS
         rows, refusals = assemble(world)
         self.assertEqual(refusals, [])
 
@@ -403,17 +405,84 @@ class NegativeControlTests(unittest.TestCase):
                 gpm.load_binding(req)
             self.assertEqual(ctx.exception.code, "UNBOUND_BINARY")
 
+    # ---- pass 2 (review-adversary-GPU-PREVIEW-MATRIX-PRODUCER-1-r1-a611328a)
+    def test_P2_A2_the_end_record_counters_are_covered_by_the_stream_digest(self):
+        for key in ("processing_readbacks", "capture_readbacks"):
+            world = good_world()
+            n = find(world, "noreadback-s1.jsonl")
+            n.events[-1][key] = 1
+            raw = n.render()
+            forged = raw.replace(f'"{key}":1'.encode(), f'"{key}":0'.encode())
+            self.assertNotEqual(raw, forged)
+            parsed = [s.parsed() for s in world if s is not n] + [gpm.parse_session(n.name, forged)]
+            rows, refusals = gpm.assemble(parsed, BINDING, "bachelor", CLIPS, nonces(world))
+            self.assertIn("STALE_EVIDENCE", {r["code"] for r in refusals})
+            self.assertNotIn((1, "no-readback"), {(r["scale"], r["mode"]) for r in rows})
+
+    def test_P2_A2_the_digest_must_close_the_end_record(self):
+        raw = find(good_world(), "main-s1.jsonl").render()
+        head, end = raw[:-1].rsplit(b"\n", 1)
+        reordered = json.loads(end)
+        moved = {"stream_sha256": reordered.pop("stream_sha256"), **reordered}
+        self.parse_refused(head + b"\n" + json.dumps(moved, separators=(",", ":")).encode() + b"\n")
+
+    def test_P2_A9_a_texture_route_frame_needs_an_on_device_digest(self):
+        world = good_world()
+        for p in presents(find(world, "main-s2.jsonl"), "pause"):
+            p["route"] = gpm.NO_READBACK_ROUTE                  # basis stays presented_video_pixels
+        self.refused(world, "SUBSTITUTE_IMAGE")
+        world = good_world()
+        presents(find(world, "main-s1.jsonl"), "cold")[0]["digest"]["basis"] = gpm.NO_READBACK_BASIS
+        self.refused(world, "SUBSTITUTE_IMAGE")                 # a host-presented frame is digested on the host
+
+    def test_P2_A10_frames_beyond_the_consented_clip_are_refused(self):
+        world = good_world()
+        b = presents(find(world, "main-s1.jsonl"), "aba")[1]
+        b["frame"], b["digest"]["sha256"] = 4294967295, pixels(B, 4294967295, 1)
+        self.refused(world, "BAD_EVIDENCE")
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        next(e for e in m.events if e["kind"] == "seek")["target_frame"] = CLIPS["A"]["frames"]
+        presents(m, "seek")[0]["frame"] = CLIPS["A"]["frames"]
+        self.refused(world, "BAD_EVIDENCE")
+
+    def test_P2_A11_a_phase_before_the_initial_clip_open(self):
+        world = good_world()
+        n = find(world, "noreadback-s1.jsonl")
+        opener = n.events.pop(0)
+        n.events.insert(0, {"kind": "phase", "phase": "aba", "processing_readbacks": 0, "capture_readbacks": 0})
+        n.events.insert(1, opener)
+        renumber(n)
+        rows, refusals = assemble(world)
+        self.assertNotIn((1, "no-readback"), {(r["scale"], r["mode"]) for r in rows})
+        self.assertIn("BAD_EVIDENCE", {r["code"] for r in refusals})
+
+    def test_P2_advisory_A15_a_clip_without_RAWC_and_a_long_first_frame(self):
+        data = bytearray(CLIP_A_BYTES[:52 + 180])
+        vidf = bytearray(32)
+        vidf[0:4] = b"VIDF"
+        struct.pack_into("<I", vidf, 4, 2097152)
+        info = gpm.parse_clip_header(bytes(data + vidf))
+        self.assertEqual((info["display_width"], info["display_height"]), (1920, 1080))
+
+    def test_P2_advisory_A16_nan_and_infinity_are_refused(self):
+        for constant in (b"NaN", b"Infinity", b"-Infinity"):
+            raw = find(good_world(), "main-s1.jsonl").render()
+            self.parse_refused(raw.replace(b'"seq": 3', b'"extra": ' + constant + b', "seq": 3', 1))
+
     # ---- A3 consent line
     def test_A3_owner_line_must_be_exactly_this_venue_and_clip(self):
         for line in ("CLIP ultramagnus: M16-12430", "CLIP ultramagnus: M16-1243", "CLIP bachelor: M16-12430",
                      "clip bachelor: M16-1243"):
-            forged = {"records": [{"venue": "bachelor", "clipId": "M16-1243", "ownerLine": line,
+            forged = {"schema": gpm.CONSENT_SCHEMA, "records": [{"venue": "bachelor", "clipId": "M16-1243",
+                                                                 "ownerLine": line,
                                    "ownerLineSha256": hashlib.sha256(line.encode()).hexdigest(),
                                    "recordedUtc": "2026-10-01T22:20:00Z", "recordedBy": "owner"}]}
             with self.assertRaises(gpm.Refusal, msg=line):
                 gpm.require_consent(forged, "bachelor", "M16-1243")
         line = "CLIP ultramagnus: M16-1243"
-        ok = {"records": [{"venue": "ultra-magnus", "clipId": "M16-1243", "ownerLine": line,
+        ok = {"schema": gpm.CONSENT_SCHEMA, "records": [{"venue": "ultra-magnus", "clipId": "M16-1243",
+                                                         "ownerLine": line,
                            "ownerLineSha256": hashlib.sha256(line.encode()).hexdigest(),
                            "recordedUtc": "2026-10-01T22:20:00Z", "recordedBy": "owner"}]}
         gpm.require_consent(ok, "ultra-magnus", "M16-1243")
@@ -852,18 +921,25 @@ class CommandLineTests(unittest.TestCase):
         ev = tmp / "evidence"
         ev.mkdir()
         world = good_world() if world is None else world
+        self.challenge(req, ev, world)
         for s in world:
             (ev / s.name).write_bytes(s.render())
-        binding_sha = hashlib.sha256((req / "binding.json").read_bytes()).hexdigest()
-        (ev / gpm.CHALLENGE_FILE).write_text(json.dumps({"schema": gpm.CHALLENGE_SCHEMA,
-                                                         "binding_sha256": binding_sha, "sessions": nonces(world)}))
         (tmp / "a.bin").write_bytes(CLIP_A_BYTES)
         (tmp / "b.bin").write_bytes(CLIP_B_BYTES)
         return req, ev
 
+    @staticmethod
+    def challenge(req, ev, world):
+        request_sha = hashlib.sha256((req / "request.json").read_bytes()).hexdigest()
+        binding_sha = hashlib.sha256((req / "binding.json").read_bytes()).hexdigest()
+        for s in world:
+            (ev / (s.name + gpm.CHALLENGE_SUFFIX)).write_text(json.dumps({
+                "schema": gpm.CHALLENGE_SCHEMA, "session": s.name, "nonce": nonce_for(s.name),
+                "request_sha256": request_sha, "binding_sha256": binding_sha}))
+
     def argv(self, tmp, req, ev, out, b_id="M16-1456"):
         return ["assemble", "--request", str(req), "--evidence", str(ev), "--clip", f"A=M16-1243={tmp / 'a.bin'}",
-                "--clip", f"B={b_id}={tmp / 'b.bin'}", "--out", str(out), "--repo", str(ROOT)]
+                "--clip", f"B={b_id}={tmp / 'b.bin'}", "--out", str(out)]
 
     def run_quiet(self, argv):
         err = io.StringIO()
@@ -893,11 +969,179 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(gpm.main(base), 0)
             nonce = out.getvalue().strip()
             self.assertRegex(nonce, r"^[0-9a-f]{32}$")
-            doc = json.loads((ev / gpm.CHALLENGE_FILE).read_text())
-            self.assertEqual(doc["sessions"]["main-s1.jsonl"], nonce)
+            doc = json.loads((ev / ("main-s1.jsonl" + gpm.CHALLENGE_SUFFIX)).read_text())
+            self.assertEqual(doc["nonce"], nonce)
             self.assertEqual(self.run_quiet(base)[0], 1)                        # never re-issued
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gpm.main(base[:-1] + ["main-s2.jsonl"]), 0)    # a second session, no lost update
+            self.assertTrue((ev / ("main-s1.jsonl" + gpm.CHALLENGE_SUFFIX)).exists())
             (req / "result.json").write_text("{}")
-            self.assertEqual(self.run_quiet(base[:-1] + ["main-s2.jsonl"])[0], 1)
+            self.assertEqual(self.run_quiet(base[:-1] + ["main-s4.jsonl"])[0], 1)
+
+    def test_P2_A3_a_result_that_appears_while_issuing_withdraws_the_challenge(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp, world=[])
+            real_open = os.open
+
+            def racing_open(path, flags, mode=0o777):
+                fd = real_open(path, flags, mode)
+                (req / "result.json").write_text("{}")
+                return fd
+
+            with mock.patch.object(gpm.os, "open", racing_open):
+                with self.assertRaises(gpm.Refusal) as ctx:
+                    gpm.issue_challenge(req, ev, "main-s1.jsonl")
+            self.assertEqual(ctx.exception.code, "LATE_CHALLENGE")
+            self.assertFalse((ev / ("main-s1.jsonl" + gpm.CHALLENGE_SUFFIX)).exists())
+
+    def test_P2_A1_streams_from_attempt_1_do_not_verify_for_attempt_2(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            out = tmp / "out.json"
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 0)
+            (req / "request.json").write_text(json.dumps({"source": SOURCE, "host": "bachelor", "attempt": 2,
+                                                          "cases": ["preview"]}))
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["preview"], [])
+            self.assertIn("UNCHALLENGED", {r["code"] for r in doc["refusals"]})
+
+    def test_P2_A5_malformed_claims_publish_a_typed_refusal(self):
+        for field in ("phase", "requested_scale"):
+            with tempfile.TemporaryDirectory() as t:
+                tmp = Path(t)
+                world = good_world()
+                m = find(world, "main-s1.jsonl")
+                if field == "phase":
+                    m.events[1]["phase"] = []
+                else:
+                    m.head["requested_scale"] = {}
+                req, ev = self.setup_request(tmp, world)
+                out = tmp / "out.json"
+                out.write_text('{"status": "measured"}')
+                self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+                doc = json.loads(out.read_text())
+                self.assertEqual(doc["status"], "partial")
+                self.assertNotIn((1, "cold"), {(r["scale"], r["mode"]) for r in doc["preview"]})
+
+    def test_P2_A6_a_truncated_duplicate_still_voids_its_cell(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            dup = Session(1, 555, "again-s1.jsonl")
+            dup.open(A)
+            dup.phase("cold")
+            dup.present(A, 10, 1)
+            dup.end()
+            req, ev = self.setup_request(tmp, good_world() + [dup])
+            raw = (ev / "again-s1.jsonl").read_bytes().split(b"\n")
+            (ev / "again-s1.jsonl").write_bytes(b"\n".join(raw[:-2]) + b"\n")   # drop the end line, keep the LF
+            out = tmp / "out.json"
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            doc = json.loads(out.read_text())
+            self.assertNotIn((1, "cold"), {(r["scale"], r["mode"]) for r in doc["preview"]})
+            self.assertIn("DUPLICATE", {r["code"] for r in doc["refusals"]})
+
+    def test_P2_A7_a_refused_rerun_replaces_the_measured_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            out = tmp / "private" / "matrix.json"
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 0)
+            appr = tmp / "approved" / "sessions"
+            appr.mkdir(parents=True)
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, appr, out))[0], 1)
+            self.assertEqual(json.loads(out.read_text())["status"], "refused")
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 0)
+            with mock.patch.object(gpm.os, "unlink", side_effect=PermissionError(13, "locked")):
+                code, err = self.run_quiet(self.argv(tmp, req, ev, out))
+            self.assertEqual(code, 1)
+            self.assertIn("OUTPUT_LOCKED", err)
+
+    def test_P2_A8_no_caller_chosen_repository_and_a_strict_registry(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    gpm.main(self.argv(tmp, req, ev, tmp / "o.json") + ["--repo", str(tmp)], FOOTAGE_TABLE)
+        registry = gpm.committed_consent(ROOT)
+        rec = next(r for r in registry["records"] if r["venue"] == "bachelor" and r["clipId"] == "M16-1243")
+        for forged in ({"schema": "unreviewed", "records": [rec]},
+                       {"schema": gpm.CONSENT_SCHEMA, "records": [dict(rec, recordedUtc=None)]}):
+            with self.assertRaises(gpm.Refusal):
+                gpm.require_consent(forged, "bachelor", "M16-1243")
+
+    def test_P2_A12_the_output_never_replaces_an_input(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            before = (req / "binding.json").read_bytes()
+            for out in (req / "binding.json", req / "request.json", ev / "main-s1.jsonl",
+                        ev / ("main-s1.jsonl" + gpm.CHALLENGE_SUFFIX), tmp / "a.bin", ev / "new.json"):
+                original = out.read_bytes() if out.exists() else None
+                self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+                self.assertEqual(out.read_bytes() if out.exists() else None, original)
+            self.assertEqual((req / "binding.json").read_bytes(), before)
+
+    def test_P2_A13_refusals_never_echo_names_or_free_text(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            world = good_world()
+            for name in ("again-s1.jsonl", "again2-s1.jsonl"):
+                s = Session(1, 600, name)
+                s.open(A)
+                s.phase("cold")
+                s.events[-1]["phase"] = "C:\\Private\\client-notes"
+                s.end()
+                world.append(s)
+            req, ev = self.setup_request(tmp, world)
+            (ev / "Private Client Name.jsonl").write_text("{}\n")
+            out = tmp / "out.json"
+            code, err = self.run_quiet(self.argv(tmp, req, ev, out))
+            self.assertEqual(code, 1)
+            text = out.read_text() + err
+            self.assertNotIn("Private", text)
+            self.assertNotIn("client-notes", text)
+
+    def test_P2_A14_request_and_binding_are_read_once(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, _ = self.setup_request(tmp, world=[])
+            reads = []
+            real = Path.read_bytes
+
+            def counting(self):
+                reads.append(self.name)
+                return real(self)
+
+            with mock.patch.object(Path, "read_bytes", counting):
+                _, _, request_sha, binding_sha = gpm.load_binding(req)
+            self.assertEqual(sorted(reads), ["binding.json", "request.json"])
+            self.assertEqual(binding_sha, hashlib.sha256((req / "binding.json").read_bytes()).hexdigest())
+            self.assertEqual(request_sha, hashlib.sha256((req / "request.json").read_bytes()).hexdigest())
+
+    def test_P2_A4_challenge_refuses_an_approved_request_and_linked_evidence_is_not_read(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            appr = tmp / "approved" / "request"
+            appr.mkdir(parents=True)
+            with self.assertRaises(gpm.Refusal) as ctx:
+                gpm.issue_challenge(appr, tmp / "ev", "main-s1.jsonl")
+            self.assertEqual(ctx.exception.code, "SELF_SIGNED")
+            req, ev = self.setup_request(tmp)
+            target = tmp / "approved" / "main-s1.jsonl"
+            target.write_bytes((ev / "main-s1.jsonl").read_bytes())
+            (ev / "main-s1.jsonl").unlink()
+            try:
+                (ev / "main-s1.jsonl").symlink_to(target)
+            except OSError:
+                self.skipTest("this host cannot create symbolic links")
+            out = tmp / "out.json"
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            doc = json.loads(out.read_text())
+            self.assertNotIn((1, "cold"), {(r["scale"], r["mode"]) for r in doc["preview"]})
 
     def test_A14_a_rerun_replaces_the_earlier_result(self):
         with tempfile.TemporaryDirectory() as t:
@@ -914,8 +1158,9 @@ class CommandLineTests(unittest.TestCase):
             (ev / "noreadback-s8.jsonl").mkdir()                                       # unreadable as a file
             self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
             doc = json.loads(out.read_text())
-            self.assertEqual(len(doc["preview"]), 23)
-            self.assertIn("UNREADABLE", {r["code"] for r in doc["refusals"]})
+            # a session that cannot be read may claim any cell, so every cell is void (P2-A6 strictness)
+            self.assertEqual((doc["status"], doc["preview"]), ("partial", []))
+            self.assertIn("noreadback-s8.jsonl", {r.get("session") for r in doc["refusals"]})
             (req / "binding.json").write_text("[]")
             self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
             doc = json.loads(out.read_text())
@@ -938,7 +1183,8 @@ class CommandLineTests(unittest.TestCase):
             appr = tmp / "stage" / "approved" / "bachelor"
             appr.mkdir(parents=True)
             self.assertEqual(self.run_quiet(self.argv(tmp, req, appr, tmp / "o.json"))[0], 1)
-            self.assertFalse((tmp / "o.json").exists())
+            refused = json.loads((tmp / "o.json").read_text())
+            self.assertEqual((refused["status"], refused["preview"]), ("refused", []))
             ref = appr / "preview-reference.json"
             ref.write_text("REFERENCE")
             scratch = tmp / "scratch"

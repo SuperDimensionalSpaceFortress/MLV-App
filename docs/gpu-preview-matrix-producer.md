@@ -44,12 +44,20 @@ The producer does three things before it reads a clip header:
 
 Only M16-1243 and M16-1456 are accepted. The blanket record is deliberately not used.
 
-**Freshness.** `challenge` issues a random nonce for one session, after `binding.json` exists and
-before that session is launched. It never re-issues a nonce and refuses once `result.json` exists.
-The session echoes the nonce. Its `end` record carries `stream_sha256`: sha256 over
-`mlvapp.preview-stream.v1\0`, the nonce, `\0`, and every byte of the file before the end line.
-A stream recorded for an earlier request or build does not verify. This is freshness and
-integrity, not a signature: the trust boundary is the booked venue.
+**Freshness.** `challenge` runs after `binding.json` exists and before the session is launched.
+It creates `<session>.challenge.json` once, with an exclusive create. The file holds a random
+nonce and the sha256 of the exact `request.json` and `binding.json` bytes it was issued for.
+`challenge` refuses once `result.json` exists. If a result appears while it is issuing, it
+withdraws the challenge.
+
+The session echoes the nonce. Its `end` line must close with `,"stream_sha256":"<64 hex>"}`.
+That value is sha256 over `mlvapp.preview-stream.v1\0`, the nonce, `\0`, and every byte of the
+file up to that closing, so the end line's own counters are covered. A stream recorded for
+another request, attempt or binding does not verify. This is freshness and integrity, not a
+signature: the trust boundary is the booked venue.
+
+**Frames.** Every frame, seek target and pause frame must be below the clip's frame count: the
+sum of `videoFrameCount` over the consented parts, read from the verified bytes.
 
 The row's `display_hash` is sha256 over the ordered `trace digest` pairs, so it binds every
 presented frame of the row. `trace` entries are `<clip token>:<frame>`. For aba, the row size is
@@ -68,7 +76,7 @@ record, with exactly these keys:
 
 `clips` must be exactly the A and B clips given on the command line. Each later line has a
 strictly increasing integer `seq` and one of these kinds. Integers are JSON integers, never
-booleans or floats. Frames are uint32.
+booleans or floats, and NaN and Infinity are refused.
 
 | kind | fields |
 |---|---|
@@ -91,12 +99,12 @@ The `reason` key is required. A CUDA reason is `""` or `DECLARED_CLAMP`. A `cpu-
 is an upper-case code such as `CUDA_UNAVAILABLE`. Every presentation is validated, including a
 pause's playing lead-in, which does not enter the row.
 
-Two digest bases are accepted:
+Two digest bases are accepted, each only on its own route:
 
-- `gpu_presented_digest`: the presentation output for that serial, digested on the GPU at display
-  size. Only the 32-byte digest leaves the device.
-- `presented_video_pixels`: the host image the presenter drew for that serial, at display size,
-  with no extra readback.
+- `gpu_presented_digest`, on the `texture_no_readback` route: the presentation output for that
+  serial, digested on the GPU at display size. Only the 32-byte digest leaves the device.
+- `presented_video_pixels`, on the `readback` and `cpu` routes: the host image the presenter
+  drew for that serial, at display size, with no extra readback.
 
 ## Mode rules (all refuse)
 
@@ -141,16 +149,27 @@ After the sessions:
 Exit codes:
 
 - 0: all 24 rows proven, and `status` is `measured`.
-- 1: partial or refused. The output lists every refusal by scale, mode and code. An unreadable
-  session is one refusal, not an abort. A refusal before assembly still writes the output, with
-  `status: refused` and no rows, so a stale earlier result never survives a rerun.
+- 1: partial or refused. The output lists every refusal by scale, mode and code. An earlier
+  output is removed before anything is read. A run that cannot remove it stops with
+  `OUTPUT_LOCKED`. A refusal before assembly writes `status: refused` with no rows. A session file
+  that cannot be parsed is one refusal, and its cells are still counted as claims. A file that
+  cannot be read, is a link, or has no readable scale claims every cell.
 - 2: usage error.
 
-The output never contains a path, and refusals never echo free text. The worker copies `preview`
-into `result.json` (step 4). It reports `partial` with `running: false` when any row is refused.
-The producer refuses an output, an evidence directory or a request directory under any `approved`
-directory, given or resolved, and an output named `preview-reference.json` or that is a link. It
-writes through a fresh, exclusively created staging file, then one replace.
+The consent registry is always read from the producer's own checkout. There is no repository
+option. The output never contains a path, and refusals never echo file names or free text. The
+worker copies `preview` into `result.json` (step 4). It reports `partial` with `running: false`
+when any row is refused.
+
+The producer refuses an evidence or request directory, or an output, under any `approved`
+directory, given or resolved. It also refuses an output that:
+
+- is named `preview-reference.json`;
+- is a link;
+- equals an input or sits inside the request or evidence directory.
+
+It writes through a fresh, exclusively created staging file in the resolved output directory,
+then one replace.
 
 ## Operator sequence
 
