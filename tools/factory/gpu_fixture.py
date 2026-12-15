@@ -39,9 +39,11 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source):
     run_env = dict(env, MLVAPP_EXPORT_STAGE_PROFILE_FILE=str(profile),
                    MLVAPP_CRASH_FORENSICS_LOG_DIR=str(root / 'logs' / name))
     if gpu:
+        dll_path = app.with_name('igpu_recon_cuda.dll')
         run_env.update(MLVAPP_GPU_EXPORT='1', MLVAPP_GPU_EXPORT_TRUSTED='1',
                        MLVAPP_GPU_EXPORT_BACKEND='cuda',
-                       MLVAPP_GPU_EXPORT_DLL=str(app.with_name('igpu_recon_cuda.dll')))
+                       MLVAPP_GPU_EXPORT_DLL=str(dll_path),
+                       MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256=digest(dll_path))
     start = time.perf_counter()
     with (root / (name + '.txt')).open('wb') as out:
         subprocess.run([str(app), '--batch', '--input', str(root / 'input.MLV'),

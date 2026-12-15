@@ -159,6 +159,36 @@ def check_preview(rows, baseline):
             require(a == c and a != b, 'clip reuse')
 
 
+def _reject_reparse_point(root, target):
+    """Ensure target and every existing component under root are real directories/files, not junctions or symlinks."""
+    resolved_root = root.resolve()
+    current = root
+    for part in target.relative_to(root).parts:
+        current = current / part
+        if current.exists() or current.is_symlink():
+            if current.is_symlink():
+                raise ValueError('reparse point under state: ' + str(current))
+            attrs = getattr(current.lstat(), 'st_file_attributes', 0)
+            if attrs & 0x400:
+                raise ValueError('reparse point under state: ' + str(current))
+    resolved_target = target.resolve()
+    if resolved_target != resolved_root and resolved_root not in resolved_target.parents:
+        raise ValueError('path escapes state root: ' + str(target))
+
+
+def vectors_digest(vectors):
+    root = Path(vectors).resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError('vectors must be a directory')
+    h = hashlib.sha256()
+    files = sorted(p for p in root.rglob('*') if p.is_file())
+    require(bool(files), 'empty vectors directory')
+    for p in files:
+        rel = p.relative_to(root).as_posix().encode('utf-8')
+        h.update(rel + b'\0' + p.read_bytes() + b'\0')
+    return h.hexdigest()
+
+
 def check_modules(folder, binding, plan, row):
     # Called only after check_preview has limited scale and mode to the known grid.
     prefix = folder / f"preview-{row['scale']}-{row['mode']}"
@@ -168,7 +198,22 @@ def check_modules(folder, binding, plan, row):
     app = gui['inputBindings']['executable']
     start, seen, end = (datetime.fromisoformat(s.replace('Z', '+00:00'))
                         for s in (process['startedAtUtc'], modules['observedUtc'], process['endedAtUtc']))
-    require(gui['validation']['ok'] is True and process['exitCode'] == 0 and not process['timedOut']
+    validation = gui['validation']
+    presented = validation.get('presentedFrames')
+    require(type(presented) is int and presented >= row['frames'], 'insufficient presented frames')
+    if 'creationTimeUtc' in process or 'processCreationTimeUtc' in modules:
+        require(process.get('creationTimeUtc') and process.get('creationTimeUtc') == modules.get('processCreationTimeUtc'),
+                'process creation identity mismatch')
+    if 'scale' in validation:
+        require(validation['scale'] == row['actual_scale'], 'preview receipt scale mismatch')
+    if 'displayWidth' in validation or 'displayHeight' in validation:
+        require(validation.get('displayWidth') == row['display_width']
+                and validation.get('displayHeight') == row['display_height'], 'preview receipt dimensions mismatch')
+    if 'displayHash' in validation:
+        require(validation['displayHash'] == row['display_hash'], 'preview receipt hash mismatch')
+    if 'trace' in validation:
+        require(validation['trace'] == row['trace'], 'preview receipt trace mismatch')
+    require(validation['ok'] is True and process['exitCode'] == 0 and not process['timedOut']
             and process['id'] == modules['pid'] > 0 and start <= seen <= end
             and modules['binding'] == digest(folder / 'binding.json')
             and modules['host'] == plan['host'] and modules['attempt'] == plan['attempt']
@@ -205,15 +250,19 @@ def build_identity(plan, folder, archive):
                 release_manifest=digest(app), cuda_manifest=digest(pair))
 
 
-def bind(folder, exe, dll, archive, harness=None, oracle=None):
+def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
     plan = json.loads((folder / 'request.json').read_text())
     binding = build_identity(plan, folder, archive.lower())
     require(digest(exe) == binding['exe'] and digest(dll) == binding['dll'], 'staged binary mismatch')
     require(digest(dll.with_name('igpu_amaze_debayer_cuda.dll')) == binding['debayer'], 'staged debayer mismatch')
+    stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
     if 'mesh' in plan['cases']:
         require(harness and oracle, 'mesh needs both harness and oracle')
+        require(stamp in harness.read_bytes(), 'missing clean harness stamp')
+        require(stamp in oracle.read_bytes(), 'missing clean oracle stamp')
         binding.update(harness=digest(harness), oracle=digest(oracle))
-    stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
+        if vectors is not None:
+            binding['vectors'] = vectors_digest(vectors)
     require(stamp in exe.read_bytes(), 'missing clean stamp')
     path = folder / 'binding.json'
     if path.exists():
@@ -224,9 +273,12 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None):
 
 
 def mesh_identity(folder, binding, plan):
-    return dict(source=plan['source'], host=plan['host'], attempt=plan['attempt'],
-                binding=digest(folder / 'binding.json'), dll=binding['dll'],
-                harness=binding['harness'], oracle=binding['oracle'])
+    identity = dict(source=plan['source'], host=plan['host'], attempt=plan['attempt'],
+                    binding=digest(folder / 'binding.json'), dll=binding['dll'],
+                    harness=binding['harness'], oracle=binding['oracle'])
+    if 'vectors' in binding:
+        identity['vectors'] = binding['vectors']
+    return identity
 
 
 def capture_mesh(folder, dll, harness, oracle, vectors):
@@ -238,7 +290,12 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     binding = json.loads((folder / 'binding.json').read_text())
     identity = build_identity(plan, folder, binding['archive'])
     require('mesh' in plan['cases'] and all(binding[k] == v for k, v in identity.items()), 'mesh binding')
+    vec_sha = vectors_digest(vectors)
+    if 'vectors' in binding:
+        require(binding['vectors'] == vec_sha, 'mesh vectors mismatch')
     record = mesh_identity(folder, binding, plan)
+    if 'vectors' in binding:
+        record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
     require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
     require(not any((folder / name).exists() for name in
@@ -280,7 +337,20 @@ def assess(plan, folder):
         require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
                 summary['sourceCommit'] == plan['source'] and
                 summary['venue'].lower() == plan['host'], 'wrong venue baseline')
-        if not isinstance(summary.get('chains'), list):
+        if summary.get('runDir') and Path(summary['runDir']).name != folder.name:
+            if result.get('runDir') and summary['runDir'] != result['runDir']:
+                return 'reconcile', 'venue baseline runDir mismatch'
+            if not result.get('runDir') and Path(summary['runDir']).resolve() != folder.resolve():
+                return 'reconcile', 'venue baseline runDir mismatch'
+        if summary.get('buildManifestSha256') and (folder / 'build-manifest.json').is_file():
+            require(summary['buildManifestSha256'].lower() == digest(folder / 'build-manifest.json'),
+                    'venue baseline build mismatch')
+        if summary.get('startedUtc') and result.get('startedAtUtc'):
+            s_start = datetime.fromisoformat(summary['startedUtc'].replace('Z', '+00:00'))
+            r_start = datetime.fromisoformat(result['startedAtUtc'].replace('Z', '+00:00'))
+            if s_start < r_start:
+                return 'reconcile', 'stale venue baseline timestamp'
+        if not isinstance(summary.get('chains'), list) or (summary.get('measuredRows', 0) > 0 and not summary['chains']):
             return 'reconcile', 'missing venue process history'
         for chain in summary['chains']:
             if not isinstance(chain, dict):
@@ -369,6 +439,7 @@ def scan(state, repo, before, head):
         plan = plan_for(head, paths, host)
         path = state / head / host / '1/request.json'
         if plan['cases']:
+            _reject_reparse_point(state, path.parent)
             if path.exists():
                 previous = json.loads(path.read_text())
                 require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
@@ -497,7 +568,7 @@ def main():
     if args.bind:
         if not (args.exe and args.dll and args.archive_sha256) or args.base or args.head:
             p.error('--bind requires --exe --dll --archive-sha256 and no scan options')
-        bind(args.bind, args.exe, args.dll, args.archive_sha256, args.harness, args.oracle)
+        bind(args.bind, args.exe, args.dll, args.archive_sha256, args.harness, args.oracle, args.vectors)
         return
     if args.capture_mesh:
         if not (args.dll and args.harness and args.oracle and args.vectors) or args.base or args.head:

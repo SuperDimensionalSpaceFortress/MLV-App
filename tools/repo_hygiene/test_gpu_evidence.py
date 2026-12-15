@@ -220,11 +220,12 @@ function Get-Process {
             binding = dict(exe=HEX, dll='a'*64, debayer='b'*64)
             gate.publish(root / 'binding.json', binding)
             plan = dict(source=SHA, host='bachelor', attempt=1)
-            row = dict(scale=2, mode='warm', cuda_frames=3)
+            row = dict(scale=2, mode='warm', frames=3, cuda_frames=3)
             process = dict(id=123, exitCode=0, timedOut=False, startedAtUtc='2026-11-19T07:00:00Z',
                            endedAtUtc='2026-11-19T07:00:10Z')
             executable = dict(sha256=HEX, embeddedCommit=SHA, dirty=0)
-            gui = dict(process=process, inputBindings=dict(executable=executable), validation=dict(ok=True))
+            gui = dict(process=process, inputBindings=dict(executable=executable),
+                       validation=dict(ok=True, presentedFrames=3))
             gate.publish(root / 'preview-2-warm.receipt.json', gui)
             path = root / 'preview-2-warm.modules.json'
             observed = dict(binding, host='bachelor', pid=123, attempt=1, scale=2, mode='warm',
@@ -354,8 +355,8 @@ function Get-Process {
             debayer = root / 'igpu_amaze_debayer_cuda.dll'
             debayer.write_bytes(b'debayer')
             harness, oracle = root / 'dll_test.exe', root / 'pipeline_tests.exe'
-            harness.write_bytes(b'harness')
-            oracle.write_bytes(b'oracle')
+            harness.write_bytes(b'harness|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            oracle.write_bytes(b'oracle|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
             build = dict(head=SHA, dirty=False, provenanceStampShaMatchesHead=True,
                          provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
                          sha256=gate.digest(exe).upper())
@@ -601,7 +602,7 @@ function Get-Process {
             gate.publish(root / 'venue-baseline.json', dict(baseline, chains=[], measuredRows=1, reason='OK'))
             gate.publish(root / 'recon-manifest.json', dict(reconBackendScript={
                 'parityHarnessRequired': False, 'parityHarnessPassed': True, 'exitCode': 0}))
-            self.assertEqual(gate.decision(plan, root)[0], 'repair')
+            self.assertEqual(gate.decision(plan, root)[0], 'reconcile')
 
     @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
     def test_watch_updates_cursor_only_after_rearm(self):
@@ -692,3 +693,80 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertFalse(list(req.parent.glob('*.sent')))
             self.assertEqual(len((hub / 'calls').read_text().splitlines()), 1)
             self.assertEqual(len(list((fake / '.claude-state/fleet-runs').glob('lane-*/producer-prompt.md'))), 1)
+
+    def test_parent_r5_hardening_a2_a4_a6_a11_a12(self):
+        from tools.factory import gpu_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # A2: stale runDir / buildManifestSha256 / startedUtc in venue-baseline.json -> reconcile
+            plan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'bachelor')
+            attempt_dir = root / SHA / 'bachelor/2'
+            attempt_dir.mkdir(parents=True)
+            gate.publish(attempt_dir / 'request.json', dict(plan, attempt=2))
+            gate.publish(attempt_dir / 'result.json', dict(plan, attempt=2, status='busy', running=False,
+                                                           startedAtUtc='2026-12-15T05:00:00Z'))
+            gate.publish(attempt_dir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA, venue='bachelor',
+                runDir=str(root / SHA / 'bachelor/1'), exitCode=0, measuredRows=0, reason='NO_MEASUREMENT',
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]))
+            self.assertEqual(gate.assess(dict(plan, attempt=2), attempt_dir)[0], 'reconcile')
+
+            # A4: unstamped harness/oracle rejected by bind(); vectors pinned when supplied
+            mroot = root / 'mesh'
+            mroot.mkdir()
+            mplan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'bachelor')
+            gate.publish(mroot / 'request.json', mplan)
+            exe = mroot / 'MLVApp.exe'
+            exe.write_bytes(b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            dll = mroot / 'igpu_recon_cuda.dll'
+            dll.write_bytes(b'recon')
+            debayer = mroot / 'igpu_amaze_debayer_cuda.dll'
+            debayer.write_bytes(b'debayer')
+            harness, oracle = mroot / 'dll_test.exe', mroot / 'pipeline_tests.exe'
+            harness.write_bytes(b'unstamped')
+            oracle.write_bytes(b'oracle|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            gate.publish(mroot / 'build-manifest.json', dict(
+                head=SHA, dirty=False, provenanceStampShaMatchesHead=True,
+                provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
+                sha256=gate.digest(exe)))
+            gate.publish(mroot / 'recon-manifest.json', dict(
+                schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
+                sourceArchiveSha256=HEX, files={dll.name: gate.digest(dll), debayer.name: gate.digest(debayer)},
+                reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True)))
+            with self.assertRaisesRegex(ValueError, 'harness stamp'):
+                gate.bind(mroot, exe, dll, HEX, harness, oracle)
+
+            # A6: reparse point under state rejected
+            jroot = root / 'state'
+            jroot.mkdir()
+            sub = jroot / SHA / 'bachelor'
+            sub.parent.mkdir(parents=True)
+            real_target = root / 'live-target'
+            real_target.mkdir()
+            if os.name == 'nt':
+                subprocess.run(['cmd', '/c', 'mklink', '/J', str(sub), str(real_target)],
+                               check=True, capture_output=True)
+                with self.assertRaisesRegex(ValueError, 'reparse'):
+                    gate._reject_reparse_point(jroot, sub / '1')
+
+            # A11: insufficient presentedFrames and creationTimeUtc mismatch rejected
+            proot = root / 'preview'
+            proot.mkdir()
+            binding = dict(exe=HEX, dll='a'*64, debayer='b'*64)
+            gate.publish(proot / 'binding.json', binding)
+            prow = dict(scale=2, mode='aba', frames=3, cuda_frames=3)
+            proc = dict(id=123, exitCode=0, timedOut=False, startedAtUtc='2026-11-19T07:00:00Z',
+                        endedAtUtc='2026-11-19T07:00:10Z', creationTimeUtc='2026-11-19T07:00:00Z')
+            gui = dict(process=proc, inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                       validation=dict(ok=True, presentedFrames=1))
+            gate.publish(proot / 'preview-2-aba.receipt.json', gui)
+            gate.publish(proot / 'preview-2-aba.modules.json', dict(
+                binding, host='bachelor', pid=123, attempt=1, scale=2, mode='aba',
+                binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z',
+                processCreationTimeUtc='2026-11-19T07:00:00Z'))
+            with self.assertRaisesRegex(ValueError, 'presented frames'):
+                gate.check_modules(proot, binding, dict(source=SHA, host='bachelor', attempt=1), prow)
+
+            # A12: gpu_fixture sets MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256
+            src_text = (ROOT / 'tools/factory/gpu_fixture.py').read_text(encoding='utf-8')
+            self.assertIn('MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256', src_text)
