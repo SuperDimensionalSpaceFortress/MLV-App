@@ -149,6 +149,69 @@ class GpuEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.profile_ok(dict(p, machineFingerprint={'build_sha': '0'*40}), True, SHA, True)
 
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell module sampler")
+    def test_module_observer_uses_loaded_files_and_refuses_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('MLVApp.exe', 'igpu_recon_cuda.dll', 'igpu_amaze_debayer_cuda.dll'):
+                (root / name).write_bytes(name.encode())
+            gate.publish(root / "binding.json", {})
+            script = ROOT / "tools/factory/Write-GpuPreviewModules.ps1"
+            command = """
+$ErrorActionPreference = 'Stop'
+@{host=[Environment]::MachineName.ToLowerInvariant(); cases=@('preview'); attempt=2} |
+    ConvertTo-Json | Set-Content (Join-Path $env:CASE_ROOT 'request.json')
+function Get-Process {
+    [CmdletBinding()]param([int]$Id)
+    $loaded = @(Get-ChildItem -LiteralPath $env:CASE_ROOT -Filter '*.dll' |
+        ForEach-Object { [pscustomobject]@{ ModuleName=$_.Name; FileName=$_.FullName } })
+    $app = [pscustomobject]@{Id=$Id; HasExited=$false; Modules=$loaded
+        MainModule=@{FileName=(Join-Path $env:CASE_ROOT 'MLVApp.exe')}}
+    $app | Add-Member ScriptMethod Dispose {}
+    $app
+}
+& $env:SAMPLER -RequestDir $env:CASE_ROOT -AppProcessId 12 -Scale 4 -Mode warm
+"""
+            def sample():
+                return subprocess.run(['pwsh', '-NoProfile', '-Command', command],
+                                      env=dict(os.environ, CASE_ROOT=tmp, SAMPLER=str(script)),
+                                      capture_output=True, timeout=20)
+            proc = sample()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            path = root / 'preview-4-warm.modules.json'
+            observed = json.loads(path.read_text())
+            self.assertEqual(observed['debayer'], gate.digest(root / 'igpu_amaze_debayer_cuda.dll'))
+            self.assertEqual(observed['dll'], gate.digest(root / 'igpu_recon_cuda.dll'))
+            self.assertEqual(observed['pid'], 12)
+            self.assertNotEqual(sample().returncode, 0)
+            self.assertEqual(json.loads(path.read_text()), observed)
+
+    def test_preview_requires_live_module_hashes_for_the_measured_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binding = dict(exe=HEX, dll='a'*64, debayer='b'*64)
+            gate.publish(root / 'binding.json', binding)
+            plan = dict(source=SHA, host='bachelor', attempt=1)
+            row = dict(scale=2, mode='warm', cuda_frames=3)
+            process = dict(id=123, exitCode=0, timedOut=False, startedAtUtc='2026-11-19T07:00:00Z',
+                           endedAtUtc='2026-11-19T07:00:10Z')
+            executable = dict(sha256=HEX, embeddedCommit=SHA, dirty=0)
+            gui = dict(process=process, inputBindings=dict(executable=executable), validation=dict(ok=True))
+            gate.publish(root / 'preview-2-warm.receipt.json', gui)
+            path = root / 'preview-2-warm.modules.json'
+            observed = dict(binding, host='bachelor', pid=123, attempt=1, scale=2, mode='warm',
+                            binding=gate.digest(root / 'binding.json'), observedUtc='2026-11-19T07:00:01Z')
+            gate.publish(path, observed)
+            gate.check_modules(root, binding, plan, row)
+            for change in (dict(debayer='e'*64), dict(dll=None), dict(exe='c'*64), dict(attempt=2),
+                           dict(host='ultra-magnus'), dict(pid=456), dict(scale=4), dict(mode='cold'),
+                           dict(observedUtc='2026-11-19T07:01:00Z'), dict(binding='0'*64)):
+                gate.publish(path, dict(observed, **change))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    gate.check_modules(root, binding, plan, row)
+            gate.publish(path, dict(observed, dll=None, debayer=None))
+            gate.check_modules(root, binding, plan, dict(row, cuda_frames=0))
+
     def test_preview_requires_independent_geometry_and_actual_scale(self):
         reference, rows = {}, []
         for scale in (1, 2, 4, 8):
@@ -258,36 +321,91 @@ class GpuEvidenceTests(unittest.TestCase):
             exe.write_bytes(b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
             dll = root / 'igpu_recon_cuda.dll'
             dll.write_bytes(b'recon')
+            debayer = root / 'igpu_amaze_debayer_cuda.dll'
+            debayer.write_bytes(b'debayer')
+            harness, oracle = root / 'dll_test.exe', root / 'pipeline_tests.exe'
+            harness.write_bytes(b'harness')
+            oracle.write_bytes(b'oracle')
             build = dict(head=SHA, dirty=False, provenanceStampShaMatchesHead=True,
                          provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
                          sha256=gate.digest(exe).upper())
             pair = dict(schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
-                        sourceArchiveSha256=HEX, files={dll.name: gate.digest(dll)},
+                        sourceArchiveSha256=HEX,
+                        files={dll.name: gate.digest(dll), debayer.name: gate.digest(debayer)},
                         reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True))
             gate.publish(root / 'build-manifest.json', build)
             for change in (dict(sourceCommit='0'*40), dict(sourceArchiveSha256='0'*64),
                            dict(reconBackendScript=dict(pair['reconBackendScript'], parityHarnessRequired=False))):
                 gate.publish(root / 'recon-manifest.json', dict(pair, **change))
                 with self.assertRaises(ValueError):
-                    gate.bind(root, exe, dll, HEX)
+                    gate.bind(root, exe, dll, HEX, harness, oracle)
             gate.publish(root / 'recon-manifest.json', pair)
             for change in (dict(dirty=True), dict(provenanceStampSha='0'*40), dict(sha256='0'*64)):
                 gate.publish(root / 'build-manifest.json', dict(build, **change))
                 with self.assertRaises(ValueError):
-                    gate.bind(root, exe, dll, HEX)
+                    gate.bind(root, exe, dll, HEX, harness, oracle)
             gate.publish(root / 'build-manifest.json', build)
             self.assertFalse((root / 'binding.json').exists())
-            gate.bind(root, exe, dll, HEX)
+            gate.bind(root, exe, dll, HEX, harness, oracle)
             binding = json.loads((root / 'binding.json').read_text())
             self.assertEqual(binding['exe'], gate.digest(exe))
             self.assertEqual(binding['dll'], gate.digest(dll))
             self.assertNotIn('reference', binding)
+            self.assertEqual(binding['debayer'], gate.digest(debayer))
+            debayer.write_bytes(b'stale')
+            with self.assertRaisesRegex(ValueError, 'debayer'):
+                gate.bind(root, exe, dll, HEX, harness, oracle)
+            debayer.write_bytes(b'debayer')
             dll.write_bytes(b'swapped')
             with self.assertRaises(ValueError):
-                gate.bind(root, exe, dll, HEX)
+                gate.bind(root, exe, dll, HEX, harness, oracle)
             run = dict(plan, status='measured', running=False, exe=binding['exe'], dll=binding['dll'])
             gate.publish(root / 'result.json', run)
             self.assertIn('mesh.log', gate.decision(plan, root)[1])
+            mesh_plan = dict(plan, cases=['mesh'])
+            mesh = '\n'.join([f'repeat 1920 x 512 hint={k} differs=0/20 peak=0 firstVsLast neq=0 hash={k%2:016x}'
+                              for k in range(3)] + ['[dll_test] factory mesh 20 byte-identical repeats PASS',
+                                                    '[dll_test] RESULT: PASS'])
+            oracle_text = '\n'.join('[PASS] DualIsoPipeline.' + s for s in gate.ORACLES)
+            oracle_text += '\n[SUMMARY] tests=2 assertions=9 skipped=0 failed=0'
+            gate.publish(root / 'result.json', dict(run, cases=['mesh']))
+            (root / 'mesh.log').write_text(mesh)
+            (root / 'oracles.log').write_text(oracle_text)
+            self.assertEqual(gate.decision(mesh_plan, root)[0], 'repair')
+            (root / 'mesh.log').unlink()
+            (root / 'oracles.log').unlink()
+            (root / 'result.json').unlink()
+            dll.write_bytes(b'recon')
+            from unittest.mock import patch
+            with patch.object(gate.platform, 'node', return_value='Ultra-Magnus'), patch.object(
+                    gate.subprocess, 'run') as child:
+                with self.assertRaisesRegex(ValueError, 'host'):
+                    gate.capture_mesh(root, dll, harness, oracle, root)
+                child.assert_not_called()
+            def execute(command, **kw):
+                text = mesh if '--factory-mesh' in command else oracle_text
+                self.assertEqual(kw['stdout'], subprocess.PIPE)
+                return subprocess.CompletedProcess(command, 0, stdout=text.replace('\n', '\r\n').encode())
+            with patch.object(gate.platform, 'node', return_value='BACHELOR'), patch.object(
+                    gate.subprocess, 'run', side_effect=execute) as child:
+                gate.capture_mesh(root, dll, harness, oracle, root)
+                self.assertEqual(child.call_count, 2)
+                with self.assertRaises(ValueError):
+                    gate.capture_mesh(root, dll, harness, oracle, root)
+                self.assertEqual(child.call_count, 2)
+            gate.publish(root / 'result.json', dict(run, cases=['mesh']))
+            self.assertEqual(gate.decision(mesh_plan, root)[0], 'verified')
+            record = json.loads((root / 'mesh-run.json').read_text())
+            for change in (dict(host='ultra-magnus'), dict(source='0'*40), dict(attempt=2),
+                           dict(dll='0'*64), dict(oracle='0'*64)):
+                gate.publish(root / 'mesh-run.json', dict(record, **change))
+                self.assertEqual(gate.decision(mesh_plan, root)[0], 'repair')
+            gate.publish(root / 'mesh-run.json', record)
+            for name in ('mesh.log', 'oracles.log'):
+                original = (root / name).read_bytes()
+                (root / name).write_bytes(original + b' ')
+                self.assertEqual(gate.decision(mesh_plan, root)[0], 'repair')
+                (root / name).write_bytes(original)
             export_plan = dict(plan, cases=['export'])
             gate.publish(root / 'result.json', dict(run, cases=['export']))
             names = ['amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')]

@@ -1,8 +1,11 @@
 """Plan exact-revision GPU bench cards, check evidence and route retry/repair work."""
 import argparse
+from datetime import datetime
+import hashlib
 import json
 import math
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -156,6 +159,27 @@ def check_preview(rows, baseline):
             require(a == c and a != b, 'clip reuse')
 
 
+def check_modules(folder, binding, plan, row):
+    # Called only after check_preview has limited scale and mode to the known grid.
+    prefix = folder / f"preview-{row['scale']}-{row['mode']}"
+    modules = json.loads(prefix.with_suffix('.modules.json').read_text(encoding='utf-8-sig'))
+    gui = json.loads(prefix.with_suffix('.receipt.json').read_text(encoding='utf-8-sig'))
+    process = gui['process']
+    app = gui['inputBindings']['executable']
+    start, seen, end = (datetime.fromisoformat(s.replace('Z', '+00:00'))
+                        for s in (process['startedAtUtc'], modules['observedUtc'], process['endedAtUtc']))
+    require(gui['validation']['ok'] is True and process['exitCode'] == 0 and not process['timedOut']
+            and process['id'] == modules['pid'] > 0 and start <= seen <= end
+            and modules['binding'] == digest(folder / 'binding.json')
+            and modules['host'] == plan['host'] and modules['attempt'] == plan['attempt']
+            and modules['scale'] == row['scale'] and modules['mode'] == row['mode']
+            and modules['exe'] == app['sha256'].lower() == binding['exe']
+            and app['embeddedCommit'] == plan['source'] and app['dirty'] == 0, 'preview process mismatch')
+    for key in ('dll', 'debayer'):
+        require(modules[key] == binding[key] or (not row['cuda_frames'] and modules[key] is None),
+                'wrong preview module ' + key)
+
+
 def build_identity(plan, folder, archive):
     """Read the compiler and CUDA builder receipts independently of the run."""
     app, pair = folder / 'build-manifest.json', folder / 'recon-manifest.json'
@@ -175,15 +199,20 @@ def build_identity(plan, folder, archive):
             parity['parityHarnessPassed'] is True, 'parity not required or failed')
     exe = build['sha256'].lower()
     dll = cuda['files']['igpu_recon_cuda.dll'].lower()
-    require(HEX.fullmatch(exe) and HEX.fullmatch(dll), 'bad artifact identity')
-    return dict(source=source, host=plan['host'], exe=exe, dll=dll, archive=archive,
+    debayer = cuda['files']['igpu_amaze_debayer_cuda.dll'].lower()
+    require(all(HEX.fullmatch(h) for h in (exe, dll, debayer)), 'bad artifact identity')
+    return dict(source=source, host=plan['host'], exe=exe, dll=dll, debayer=debayer, archive=archive,
                 release_manifest=digest(app), cuda_manifest=digest(pair))
 
 
-def bind(folder, exe, dll, archive):
+def bind(folder, exe, dll, archive, harness=None, oracle=None):
     plan = json.loads((folder / 'request.json').read_text())
     binding = build_identity(plan, folder, archive.lower())
     require(digest(exe) == binding['exe'] and digest(dll) == binding['dll'], 'staged binary mismatch')
+    require(digest(dll.with_name('igpu_amaze_debayer_cuda.dll')) == binding['debayer'], 'staged debayer mismatch')
+    if 'mesh' in plan['cases']:
+        require(harness and oracle, 'mesh needs both harness and oracle')
+        binding.update(harness=digest(harness), oracle=digest(oracle))
     stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
     require(stamp in exe.read_bytes(), 'missing clean stamp')
     path = folder / 'binding.json'
@@ -192,6 +221,43 @@ def bind(folder, exe, dll, archive):
         return
     require(not (folder / 'result.json').exists(), 'late binding')
     publish(path, binding)
+
+
+def mesh_identity(folder, binding, plan):
+    return dict(source=plan['source'], host=plan['host'], attempt=plan['attempt'],
+                binding=digest(folder / 'binding.json'), dll=binding['dll'],
+                harness=binding['harness'], oracle=binding['oracle'])
+
+
+def capture_mesh(folder, dll, harness, oracle, vectors):
+    """Venue only. A failed or interrupted attempt keeps its files for reconciliation."""
+    folder, dll, harness, oracle, vectors = (p.resolve(strict=True)
+                                             for p in (folder, dll, harness, oracle, vectors))
+    plan = json.loads((folder / 'request.json').read_text())
+    require(platform.node().lower() == plan['host'] in HOSTS, 'wrong mesh host')
+    binding = json.loads((folder / 'binding.json').read_text())
+    identity = build_identity(plan, folder, binding['archive'])
+    require('mesh' in plan['cases'] and all(binding[k] == v for k, v in identity.items()), 'mesh binding')
+    record = mesh_identity(folder, binding, plan)
+    files = dict(dll=dll, harness=harness, oracle=oracle)
+    require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
+    require(not any((folder / name).exists() for name in
+                    ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
+    cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
+    for name, command in [('mesh', [harness, '--factory-mesh', vectors, dll]),
+                          ('oracles', [oracle, '--gtest_filter=' + cases])]:
+        log = folder / (name + '.log')
+        with log.open('xb') as out, (folder / (name + '.stderr.txt')).open('xb') as err:
+            # Both commands have small, fixed outputs. Hash the child bytes directly,
+            # so a replacement log cannot supply its own digest after the process exits.
+            child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
+                                   stderr=err, timeout=600)
+            out.write(child.stdout)
+            child.check_returncode()
+            record[name] = hashlib.sha256(child.stdout).hexdigest()
+    require(all(digest(p) == record[k] for k, p in files.items()) and
+            record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
+    publish(folder / 'mesh-run.json', record)
 
 
 def assess(plan, folder):
@@ -241,8 +307,13 @@ def assess(plan, folder):
             all(binding[k] == result[k] for k in ('exe', 'dll')),
             'source or binary mismatch')
     if 'mesh' in plan['cases']:
-        check_mesh((folder / 'mesh.log').read_text(encoding='utf-8-sig'))
-        check_oracles((folder / 'oracles.log').read_text(encoding='utf-8-sig'))
+        expected = mesh_identity(folder, binding, plan)
+        for name, check in (('mesh', check_mesh), ('oracles', check_oracles)):
+            data = (folder / (name + '.log')).read_bytes()
+            expected[name] = hashlib.sha256(data).hexdigest()
+            check(data.decode('utf-8-sig').replace('\r\n', '\n'))
+        record = json.loads((folder / 'mesh-run.json').read_text())
+        require(record == expected, 'mesh provenance mismatch')
     if 'export' in plan['cases']:
         fixture(folder, binding)
         if 'long' in binding:
@@ -256,6 +327,8 @@ def assess(plan, folder):
                 case for case in plan['cases'] if case != 'preview')
         require(digest(ref) == plan['reference_sha256'], 'preview reference changed')
         check_preview(result['preview'], json.loads(ref.read_text(encoding='utf-8-sig')))
+        for row in result['preview']:
+            check_modules(folder, binding, plan, row)
     require(status == 'measured', 'incomplete measurement')
     return 'verified', 'all requested checks passed'
 
@@ -359,6 +432,10 @@ def main():
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument('--state', type=Path)
     action.add_argument('--bind', type=Path)
+    action.add_argument('--capture-mesh', type=Path)
+    p.add_argument('--harness', type=Path)
+    p.add_argument('--oracle', type=Path)
+    p.add_argument('--vectors', type=Path)
     p.add_argument('--exe', type=Path)
     p.add_argument('--dll', type=Path)
     p.add_argument('--archive-sha256')
@@ -369,7 +446,12 @@ def main():
     if args.bind:
         if not (args.exe and args.dll and args.archive_sha256) or args.base or args.head:
             p.error('--bind requires --exe --dll --archive-sha256 and no scan options')
-        bind(args.bind, args.exe, args.dll, args.archive_sha256)
+        bind(args.bind, args.exe, args.dll, args.archive_sha256, args.harness, args.oracle)
+        return
+    if args.capture_mesh:
+        if not (args.dll and args.harness and args.oracle and args.vectors) or args.base or args.head:
+            p.error('--capture-mesh requires --dll --harness --oracle --vectors and no scan options')
+        capture_mesh(args.capture_mesh, args.dll, args.harness, args.oracle, args.vectors)
         return
     if args.base or args.head:
         scan(args.state, args.repo, args.base, args.head)

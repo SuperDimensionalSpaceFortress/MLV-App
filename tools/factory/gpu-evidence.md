@@ -51,22 +51,30 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    Retain the original dll-pair-manifest.json as recon-manifest.json in each
    request directory. Use the pinned scanner tools and the staged files.
 
-       py -3 -B gpu_evidence.py --bind REQUEST_DIR --exe APP --dll RECON_DLL --archive-sha256 GENERATOR_DIGEST
+       py -3 -B gpu_evidence.py --bind REQUEST_DIR --exe APP --dll RECON_DLL --archive-sha256 GENERATOR_DIGEST --harness DLL_TEST_EXE --oracle PIPELINE_TESTS_EXE
 
-   This validates the clean embedded stamp, both binary hashes, source archive
-   identity and required parity before writing binding.json. Preserve all three
+   Stage igpu_amaze_debayer_cuda.dll alongside the reconstruction DLL. Build the
+   two test executables before binding a mesh request. Omit the last two options
+   for other requests. The binder verifies both DLLs, the clean stamped app,
+   archive and parity, and records the test binary hashes. Preserve all three
    receipts. A measurement may not author its own reference or revise these pins.
    A missing preview pin does not prevent the mesh and export checks below.
 2. For mesh, build the production scalar oracle with tools/gpu/oracle/build-oracle.ps1
    at 1920 by 512 and a private output directory. Require the normal CUDA DLL
    harness with -RequireParityHarness and explicit -ParityVectors. Save the
-   job manifest as recon-manifest.json. Run
-   dll_test.exe --factory-mesh VECTOR_DIRECTORY DLL_FILE using the harness from
-   this tools revision against the candidate DLL. Require zero exit and preserve
-   stdout as mesh.log. The textured pass tests hints 0, 1 and 2 twenty times
+   job manifest as recon-manifest.json. On the booked host use the pinned
+   harness and oracle with their matching runtime under the venue supervisor.
+
+       py -3 -B gpu_evidence.py --capture-mesh REQUEST_DIR --dll RECON_DLL --vectors VECTOR_DIRECTORY --harness DLL_TEST_EXE --oracle PIPELINE_TESTS_EXE
+
+   The wrapper runs dll_test.exe --factory-mesh VECTOR_DIRECTORY DLL_FILE,
+   captures both child outputs and writes mesh-run.json after both exit zero.
+   Retain that file, mesh.log, oracles.log and stderr files together. Reconcile
+   an interrupted run before scheduling another attempt. Standalone or copied
+   logs cannot complete the check. The textured pass tests hints 0, 1 and 2 twenty times
    each, then restores the clip for the independent oracle. The 1× full-resolution
    alias-off 2×2 case must differ from the bypass controls.
-   Run the following filter on pipeline_tests.exe and retain oracles.log.
+   The wrapper uses this pipeline_tests.exe filter for oracles.log.
 
        --gtest_filter=DualIsoPipeline.GreenBalanceReadsOneStabilizedPlaneAcrossThreads:DualIsoPipeline.PreviewHistogramKeepsBlackAndRecoversClippedRampFromLowRows
 
@@ -97,6 +105,16 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    and mode cold, warm, seek, pause, aba and no-readback. Each row records
    scale, mode, actual_scale, frames, cuda_frames, ordered frame/clip identities
    in trace, display_hash, display_width, display_height and readbacks.
+   Direct each smoke receipt to preview-SCALE-MODE.receipt.json in the request
+   folder. While that app is rendering, sample the actual child PID once using
+
+       & ./Write-GpuPreviewModules.ps1 -RequestDir REQUEST_DIR -AppProcessId CHILD_PID -Scale SCALE -Mode MODE
+
+   Retain preview-SCALE-MODE.modules.json. The checker pairs the observation
+   with the smoke process ID, lifetime, clean app hash, venue, attempt and
+   binding. Both loaded DLL hashes must match for CUDA. CPU controls may omit
+   unloaded modules. A missing observation needs repair. These local records
+   detect stale or mixed runs and assume a trusted venue worker.
    Before scanning, the independent reviewer supplies a reference for the
    selected host and fixture under approved/HOST/preview-reference.json in
    the scanner state. The scanner snapshots it and pins its SHA-256 before
