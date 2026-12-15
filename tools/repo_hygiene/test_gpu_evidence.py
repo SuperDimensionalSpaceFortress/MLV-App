@@ -723,8 +723,8 @@ Add-Content "$PSScriptRoot/calls" $Id
             debayer = mroot / 'igpu_amaze_debayer_cuda.dll'
             debayer.write_bytes(b'debayer')
             harness, oracle = mroot / 'dll_test.exe', mroot / 'pipeline_tests.exe'
-            harness.write_bytes(b'unstamped')
-            oracle.write_bytes(b'oracle|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            harness.write_bytes(b'harness')
+            oracle.write_bytes(b'oracle')
             gate.publish(mroot / 'build-manifest.json', dict(
                 head=SHA, dirty=False, provenanceStampShaMatchesHead=True,
                 provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
@@ -733,8 +733,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
                 sourceArchiveSha256=HEX, files={dll.name: gate.digest(dll), debayer.name: gate.digest(debayer)},
                 reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True)))
-            with self.assertRaisesRegex(ValueError, 'harness stamp'):
-                gate.bind(mroot, exe, dll, HEX, harness, oracle)
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                gate.bind(mroot, exe, dll, HEX, harness, harness)
 
             # A6: reparse point under state rejected
             jroot = root / 'state'

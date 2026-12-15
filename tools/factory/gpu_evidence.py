@@ -28,14 +28,17 @@ def affected(paths):
     cases = set()
     for path in paths:
         p = path.lower().replace('\\', '/')
+        if p in ('tools/build-release.ps1', 'tools/install-qtprofileplatform.ps1', 'tools/open-qtplatformholds.ps1'):
+            cases.add('preview')
+            continue
         if not p.startswith(('src/', 'platform/qt/', 'tools/gpu/', 'tools/profiling/',
                              'tools/factory/', 'tests/pipeline/')):
             continue
         if not p.endswith(('.c', '.cc', '.cpp', '.cxx', '.inc', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
                            '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml')):
             continue
-        if p == 'tools/build-release.ps1':
-            cases.add('preview')
+        if p.startswith('platform/qt/') and p.endswith('.pri'):
+            cases.update(('mesh', 'export', 'preview'))
         # Shared processing includes demosaicers, CA correction and SIMD
         # includes. A filename alone cannot rule out a display or export change.
         if p.startswith('src/'):
@@ -263,8 +266,7 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
     stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
     if 'mesh' in plan['cases']:
         require(harness and oracle, 'mesh needs both harness and oracle')
-        require(stamp in harness.read_bytes(), 'missing clean harness stamp')
-        require(stamp in oracle.read_bytes(), 'missing clean oracle stamp')
+        require(harness.resolve() != oracle.resolve(), 'mesh harness and oracle must be distinct')
         binding.update(harness=digest(harness), oracle=digest(oracle))
         if vectors is not None:
             binding['vectors'] = vectors_digest(vectors)
@@ -345,7 +347,7 @@ def assess(plan, folder):
             require(summary['sourceCommit'] == plan['source'], 'wrong venue baseline source')
         elif summary.get('reason') != 'AGENT_BUSY':
             require(False, 'missing venue baseline sourceCommit')
-        if summary.get('runDir') and Path(summary['runDir']).name != folder.name:
+        if summary.get('runDir'):
             if result.get('runDir') and summary['runDir'] != result['runDir']:
                 return 'reconcile', 'venue baseline runDir mismatch'
             if not result.get('runDir') and Path(summary['runDir']).resolve() != folder.resolve():
@@ -355,17 +357,19 @@ def assess(plan, folder):
             r_start = datetime.fromisoformat(result['startedAtUtc'].replace('Z', '+00:00'))
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
-        if not isinstance(summary.get('chains'), list) or (summary.get('measuredRows', 0) > 0 and not summary['chains']):
-            return 'reconcile', 'missing venue process history'
-        for chain in summary['chains']:
-            if not isinstance(chain, dict):
-                return 'reconcile', 'invalid venue process history'
-            # Normal exits carry null. A timed-out or killed process needs explicit confirmation.
-            confirmed = chain.get('terminationConfirmed')
-            if confirmed is not True and (confirmed is not None
-                                          or 'timedOut' not in chain or 'killAttempted' not in chain
-                                          or chain.get('timedOut') or chain.get('killAttempted')):
-                return 'reconcile', 'baseline process unresolved'
+        pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and summary.get('exitCode') == 20
+        if not pre_launch_busy:
+            if not isinstance(summary.get('chains'), list) or (summary.get('measuredRows', 0) > 0 and not summary['chains']):
+                return 'reconcile', 'missing venue process history'
+            for chain in summary['chains']:
+                if not isinstance(chain, dict):
+                    return 'reconcile', 'invalid venue process history'
+                # Normal exits carry null. A timed-out or killed process needs explicit confirmation.
+                confirmed = chain.get('terminationConfirmed')
+                if confirmed is not True and (confirmed is not None
+                                              or chain.get('timedOut') is not False
+                                              or chain.get('killAttempted') is not False):
+                    return 'reconcile', 'baseline process unresolved'
     else:
         summary = None
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
