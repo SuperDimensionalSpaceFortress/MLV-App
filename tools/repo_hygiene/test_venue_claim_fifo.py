@@ -2187,7 +2187,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         time.sleep(1.0)
         return p
 
-    def ps(self, script: str, module: Path | None = None, timeout: float = 120) -> dict:
+    def ps(self, script: str, module: Path | None = None, timeout: float | None = 120) -> dict:
         f = self.case / f"scenario-{len(list(self.case.glob('scenario-*.ps1')))}.ps1"
         f.write_text(f"$ErrorActionPreference = 'Stop'\nImport-Module '{module or MODULE}' -Force -DisableNameChecking\n$d = '{self.claims}'\n{script}\n", encoding="utf-8")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=timeout)
@@ -2423,20 +2423,23 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         # So in each of the N rounds the waiter's WHOLE head decision (the line read, the settle re-read, the claim attempt, the after-grant census) runs while one rewrite of the older
         # READY ticket is in flight, whatever the host load, and that rewrite lands afterwards (asserted OK per round). With the in-place writer of 678e5fad the same hold sits between
         # SetLength(0) and the Write: the older ticket reads busy for the whole decision and the younger waiter takes the claim (RED). Nothing is counted by a clock: a hold not met in
-        # 60 s FAILS the test, so a race that did not happen still fails. Then as many requests again with no hold, while the updater rewrites freely: the held rounds cannot stop
-        # INSIDE the rename (a non-atomic replace, such as [IO.File]::Replace, is only caught there), so those requests are extra exposure with the same "never granted" bar.
+        # 60 s FAILS the test, so a race that did not happen still fails. Each held decision must also have SEEN the older ticket ahead (queue run-A,run-B, position 2). Then requests
+        # with no hold until the updater has landed N more rewrites: the held rounds cannot stop INSIDE the rename (a non-atomic replace, such as [IO.File]::Replace, is only caught
+        # there), so those requests are extra exposure with the same "never granted" bar.
         rounds = 10
         sig, ready, done = self.case / "sig", self.case / "updater-ready.txt", self.case / "updater-done.txt"
         stop, updater_log = self.case / "waiter-stop.txt", self.case / "updater-out.txt"
         sig.mkdir()
-        # every wait below judges its 60 s on a clock read AFTER the file was looked for (adversary 218312f3 A1: a file first seen past 60 s is a hold NOT met)
-        wait = "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}"
+        # Every 60 s bound below is a HANG bound per step, never a count: its clock starts BEFORE the signal it waits on is written (adversary 50bcab4e A4) and is read AFTER the file
+        # was looked for (218312f3 A1); the scenario as a whole has no wall cap (7fb8af94 A1, 50bcab4e A3: a slow host is slow, not wrong).
+        wait = "while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}"
         hold = (
             "function Wait-FifoRaceHold([string]$Side) {\n"
             f"    $sig = '{sig}'\n"
             "    if ($Side -ceq 'waiter') {\n"
             "        if ([string]$global:FifoRaceRole -cne 'waiter') { return }\n"
             "        $k = [int]$global:FifoRaceRound\n"
+            "        $sw = [Diagnostics.Stopwatch]::StartNew()\n"
             "        [IO.File]::WriteAllText((Join-Path $sig \"w$k.at\"), '')\n"
             "        " + wait.format(path='(Join-Path $sig "u$k.mid")', late='throw "FIFO_RACE_HOLD round ${k}: no rewrite of the older ticket was held in flight within 60 s (u$k.mid)"') + "\n"
             "        $global:FifoRaceHeld = $k\n"
@@ -2448,10 +2451,12 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
             "        return\n"
             "    }\n"
             "    $global:FifoRacePending = 0   # every attempt that reaches its rename clears it: a held attempt whose rename then failed is never published by a retry\n"
+            "    if ($global:FifoRaceHeld.Count -gt 0) { $global:FifoRaceRetried = $true }   # adversary 50bcab4e A5: another attempt of the SAME update reached a rename after the held one\n"
             "    $k = [int]$global:FifoRaceNext\n"
             "    if (-not (Test-Path -LiteralPath (Join-Path $sig \"w$k.at\"))) { return }\n"
             "    $global:FifoRaceNext = $k + 1\n"
             "    $global:FifoRaceHeld.Add($k)\n"
+            "    $sw = [Diagnostics.Stopwatch]::StartNew()\n"
             "    [IO.File]::WriteAllText((Join-Path $sig \"u$k.mid\"), '')\n"
             "    " + wait.format(path='(Join-Path $sig "w$k.done")', late="$global:FifoRaceError = \"round ${k}: the waiter's request did not return within 60 s (w$k.done)\"; return") + "\n"
             "    $global:FifoRacePending = $k\n"
@@ -2472,14 +2477,16 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
             "$global:FifoRaceRole = 'updater'; $global:FifoRaceNext = 1; $global:FifoRaceError = ''; $global:FifoRaceHeld = [System.Collections.Generic.List[int]]::new()\n"
             f"$A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir '{self.claims}' -StaleAfterSec 600\n"
             f"[IO.File]::WriteAllText('{ready}', '1')\n"
-            "$held = [ordered]@{}; $other = 0\n"
+            "$held = [ordered]@{}; $other = 0; $freeOk = 0\n"
             f"while (-not (Test-Path -LiteralPath '{stop}') -and $global:FifoRaceError -ceq '') {{\n"
-            "  $global:FifoRaceHeld.Clear()\n"
+            "  $global:FifoRaceHeld.Clear(); $global:FifoRaceRetried = $false\n"
+            f"  $free = Test-Path -LiteralPath '{sig}\\free.start'\n"
             "  $res = [string](Update-VenueTicket -Ticket $A -Phase 'waiting')\n"
-            "  foreach ($k in $global:FifoRaceHeld) { $held[[string]$k] = $res }   # the rewrite that was held in flight across the waiter's round k, and how it ended\n"
+            "  foreach ($k in $global:FifoRaceHeld) { $held[[string]$k] = $(if ($global:FifoRaceRetried) { \"RETRIED-$res\" } else { $res }) }   # the rewrite held in flight across round k, and how THAT attempt ended\n"
             "  if ($global:FifoRaceHeld.Count -eq 0 -and $res -cne 'OK') { $other++ }\n"
+            f"  if ($free -and $global:FifoRaceHeld.Count -eq 0 -and $res -ceq 'OK') {{ $freeOk++; [IO.File]::WriteAllText('{sig}\\f' + $freeOk + '.ok', '') }}   # a rewrite that began after the free phase did\n"
             "}\n"
-            f"[IO.File]::WriteAllText('{done}', ([pscustomobject]@{{ held = $held; other = $other; error = $global:FifoRaceError }} | ConvertTo-Json -Compress))\n", encoding="utf-8")
+            f"[IO.File]::WriteAllText('{done}', ([pscustomobject]@{{ held = $held; other = $other; freeOk = $freeOk; error = $global:FifoRaceError }} | ConvertTo-Json -Compress))\n", encoding="utf-8")
         with open(updater_log, "w", encoding="utf-8") as out:   # adversary 8b242be4 A6: an updater that dies is reported with its own error, never as a bare missing file
             p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT)
         self._children.append(p)
@@ -2488,10 +2495,12 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
             time.sleep(0.1)
         self.assertTrue(ready.exists(), f"the updater process never started:\n{updater_log.read_text(encoding='utf-8', errors='replace')}")
         pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
-        r = self.ps(f"""
+        try:
+            r = self.ps(f"""
 $global:FifoRaceRole = 'waiter'
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
 $rows = [System.Collections.Generic.List[object]]::new(); $tries = 0
+function Get-Line($r) {{ @($r.queue | ForEach-Object {{ if ($null -ne $_.ticket) {{ [string]$_.ticket.runDir }} else {{ '?' + [string]$_.state }} }}) -join ',' }}
 for ($k = 1; $k -le {rounds}; $k++) {{
   while ($true) {{
     $tries++
@@ -2501,33 +2510,46 @@ for ($k = 1; $k -le {rounds}; $k++) {{
     $held = ($global:FifoRaceHeld -eq $k)
     if ($r.granted) {{ [void](Release-VenueClaim -Venue bachelor -Nonce $r.claim.nonce -ClaimDir $d) }}
     if ($held) {{
+      $sw = [Diagnostics.Stopwatch]::StartNew()
       [IO.File]::WriteAllText('{sig}\\w' + $k + '.done', '')   # only now may the older ticket's held rewrite land: the whole request ran inside it
       {pub_wait}
     }}
-    $rows.Add([pscustomobject]@{{ k = $k; held = $held; state = [string]$r.state; granted = [bool]$r.granted; note = [string]$r.note }})
+    $rows.Add([pscustomobject]@{{ k = $k; held = $held; state = [string]$r.state; granted = [bool]$r.granted; note = [string]$r.note; position = [int]$r.position; line = (Get-Line $r) }})
     if ($held) {{ break }}
   }}
 }}
-$global:FifoRaceRole = 'free'   # then {rounds} more requests with no hold while the updater rewrites freely: exposure to the rename instant itself (never a precondition)
-for ($f = 1; $f -le {rounds}; $f++) {{
-  $tries++
+# then requests with no hold until the updater has landed {rounds} rewrites that began after this point (and at least {rounds} requests): exposure to the rename instant itself,
+# which no hold can stop inside (a non-atomic replace such as [IO.File]::Replace is only caught there). Counted rewrites, never a window; 60 s with no new rewrite fails.
+$global:FifoRaceRole = 'free'
+$fn = 0; $fr = 0; $sw = [Diagnostics.Stopwatch]::StartNew()
+[IO.File]::WriteAllText('{sig}\\free.start', '')
+while ($true) {{
+  $tries++; $fr++
   $r = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
   if ($r.granted) {{ [void](Release-VenueClaim -Venue bachelor -Nonce $r.claim.nonce -ClaimDir $d) }}
-  $rows.Add([pscustomobject]@{{ k = 0; held = $false; state = [string]$r.state; granted = [bool]$r.granted; note = [string]$r.note }})
+  $rows.Add([pscustomobject]@{{ k = 0; held = $false; state = [string]$r.state; granted = [bool]$r.granted; note = [string]$r.note; position = [int]$r.position; line = (Get-Line $r) }})
+  while (Test-Path -LiteralPath ('{sig}\\f' + ($fn + 1) + '.ok')) {{ $fn++; $sw.Restart() }}
+  if ($fn -ge {rounds} -and $fr -ge {rounds}) {{ break }}
+  if ($sw.Elapsed.TotalSeconds -ge 60) {{ throw "FIFO_RACE_FREE no rewrite of the older ticket landed within 60 s during the free requests ($fn of {rounds})" }}
 }}
 [IO.File]::WriteAllText('{stop}', '1')
-[pscustomobject]@{{ rows = @($rows); tries = $tries }} | ConvertTo-Json -Compress -Depth 4
-""", module=copy, timeout=60 * (3 * rounds + 2))   # adversary 7fb8af94 A1: no whole-scenario wall cap below the sum of its per-step 60 s bounds (a slow host is slow, not wrong)
+[pscustomobject]@{{ rows = @($rows); tries = $tries; freeSeen = $fn }} | ConvertTo-Json -Compress -Depth 4
+""", module=copy, timeout=None)
+        except AssertionError as e:   # adversary 50bcab4e A8: a waiter that failed because the updater died is reported with the updater's own output
+            raise AssertionError(f"{e}\nupdater output:\n{updater_log.read_text(encoding='utf-8', errors='replace')}") from None
         p.wait(timeout=120)
         self.assertTrue(done.exists(), f"the updater ended without its result:\n{updater_log.read_text(encoding='utf-8', errors='replace')}")
         u = json.loads(done.read_text(encoding="utf-8"))
         self.assertEqual(u["error"], "", f"the race was not exercised: {u}")
         held = [row for row in r["rows"] if row["held"]]
         self.assertEqual([row["k"] for row in held], list(range(1, rounds + 1)), f"the race was not exercised: not every round's request ran inside a held rewrite ({r})")
-        self.assertEqual(u["held"], {str(k): "OK" for k in range(1, rounds + 1)}, f"each held rewrite of the older ticket must land after the waiter's round ({u})")
+        self.assertEqual(u["held"], {str(k): "OK" for k in range(1, rounds + 1)}, f"each held rewrite of the older ticket must itself land after the waiter's round ({u})")
+        self.assertGreaterEqual(min(r["freeSeen"], u["freeOk"]), rounds, f"the free requests ran beside fewer than {rounds} rewrites ({u})")
         wins = [row for row in r["rows"] if row["granted"]]
         self.assertEqual(wins, [], f"the younger waiter took the claim in {len(wins)} of {r['tries']} requests while the older READY ticket was being rewritten: {wins}")
-        self.assertEqual([(row["state"], row["note"]) for row in held], [("QUEUED", "")] * rounds, f"every held round reaches the head decision and is queued behind the older ticket ({r})")
+        # adversary 50bcab4e A1: each held decision SAW the older ticket ahead of it (the census, not just the answer): queued second, behind run-A
+        self.assertEqual([(row["state"], row["note"], row["position"], row["line"]) for row in held], [("QUEUED", "", 2, "run-A,run-B")] * rounds,
+                         f"every held round reaches the head decision and is queued behind the older ticket ({r})")
 
     FLIP_BUSY = """
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Phase @@PHASE@@ -StaleAfterSec 600
