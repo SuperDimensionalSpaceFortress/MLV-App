@@ -2232,7 +2232,8 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     def claim_taken_utc(self, p: subprocess.Popen) -> datetime:
         import re
         m = re.search(r"CLAIM_TAKEN batch=1 nonce=\S+ expiresUtc=(\S+)", self.batch_log(p))
-        self.assertIsNotNone(m, f"no CLAIM_TAKEN line:\n{self.batch_log(p)}\n{Path(p.out_path).read_text(encoding='utf-8', errors='replace')}")   # type: ignore[attr-defined]
+        if m is None:   # adversary a5b270cc A7 (sibling): the stdout file is read only on the failure path, and an unreadable one never replaces the failure
+            self.fail(f"no CLAIM_TAKEN line:\n{self.batch_log(p)}\n{self.read_log(Path(p.out_path))}")   # type: ignore[attr-defined]
         return datetime.fromisoformat(m.group(1).replace("Z", "+00:00")[:26] + "+00:00" if "+" not in m.group(1)[-6:] else m.group(1))
 
     def test_a_lease_batch_that_waited_longer_takes_the_claim_before_a_later_one_that_polls_faster(self) -> None:
@@ -2410,59 +2411,84 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         self.assertEqual((r["b1"], r["b1Granted"]), ("TAKEN", True), "an unreadable ticket's phase is unknown: it is not ready, so it cannot block")
 
     # The race test's 60 s HANG bound, in its two shapes: the PowerShell wait (every hold and the publish wait) and the python updater-ready wait. Each looks for its signal FIRST
-    # and reads the clock AFTER the look, so a signal first SEEN at or past the bound fails however long one look or one poll sleep takes (adversary d4e4e272 A1 and its sibling).
-    HANG_WAIT = "while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}"
+    # and reads the clock AFTER the look, so a signal first SEEN at or past the bound fails however long one look or one poll sleep takes (adversary d4e4e272 A1 and its sibling);
+    # and it reads the clock again after every poll sleep, so no look STARTS at or past the bound (adversary a5b270cc A1: a 3 s oversleep from 59.2 s started a look at 62.2 s).
+    HANG_WAIT = ("while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5; "
+                 "if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }} }}")
     HANG_BOUND = 60.0
     SWEEP_PROBE = (0.01, 0.68, 5.0)   # what one look costs (a loaded host or a slow share can stall one Test-Path / exists() for seconds)
     SWEEP_NAP = (0.1, 0.75, 3.0)      # what one poll sleep really takes (5 ms / 100 ms asked; a loaded host oversleeps)
     SWEEP_APPEAR = tuple(i * 2.5 for i in range(49)) + (59.0, 59.9, 59.99, 60.0, 60.01, 60.1)   # when the signal lands: 0..120 s in 2.5 s steps, plus the edge of the bound
+    # adversary a5b270cc A2: the grid's looks never end inside (60, 60.01), so a cutoff moved to 60.01 passed it. These rows put ONE look at an exact time (probe = that time, the
+    # first look ends there): (look ends at, signal lands at, passes). A look ending at 60.005 s that sees a signal from 60.002 s must fail at any cutoff above 60 s.
+    SWEEP_EDGE = ((59.999, 59.999, True), (59.9999, 59.0, True), (60.0, 60.0, False), (60.0, 59.5, False), (60.005, 60.002, False), (60.0001, 60.0001, False))
 
     @staticmethod
-    def hang_wait(seen, clock, sleep, alive=lambda: True, bound: float = 60.0) -> tuple[bool, bool]:
-        """(seen, late): look for the signal, THEN read the clock; stop on a sighting, at the bound, or when the process it waits on is gone."""
-        t0 = clock()
+    def read_log(path: Path) -> str:
+        """A diagnostic file's text for a failure message; an unreadable file (gone, or held without read sharing) is named, never raised over the failure it explains."""
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return f"<{path.name} unreadable: {exc}>"
+
+    @staticmethod
+    def hang_wait(seen, clock, sleep, alive=lambda: True, bound: float = 60.0, t0: float | None = None) -> tuple[bool, bool]:
+        """(seen, late): look for the signal, THEN read the clock; stop on a sighting, at the bound, or when the process it waits on is gone. The clock is read again after
+        every poll sleep, so no look starts at or past the bound. t0: when the clock started (read BEFORE the signal's writer was started; adversary a5b270cc A5)."""
+        t0 = clock() if t0 is None else t0
         while True:
             hit = seen()
             late = clock() - t0 >= bound
             if late or hit or not alive():
                 return hit, late
             sleep(0.1)
+            if clock() - t0 >= bound:
+                return False, True
 
     def check_hang_sweep(self, shape: str, results: list) -> None:
-        # results: (probe, nap, appear, passed, looks). Per point: a signal landing at or past the bound fails; one landing a look and a nap before it passes; the loop looks at
-        # most bound / (probe + nap) + 2 times (it ends at the bound, whatever the signal does).
-        self.assertEqual(len(results), len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(self.SWEEP_APPEAR), f"{shape}: the sweep did not run every point")
+        # results: (probe, nap, appear, passed, looks, late_start). Per point: a signal landing at or past the bound fails; one landing a look and a nap before it passes; no look
+        # starts at or past the bound; the loop looks at most bound / (probe + nap) + 2 times. The SWEEP_EDGE rows follow, each with its exact expected outcome.
+        grid = len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(self.SWEEP_APPEAR)
+        self.assertEqual(len(results), grid + len(self.SWEEP_EDGE), f"{shape}: the sweep did not run every point")
         bad = []
-        for probe, nap, appear, passed, looks in results:
+        for probe, nap, appear, passed, looks, late_start in results[:grid]:
             if appear >= self.HANG_BOUND and passed:
                 bad.append(("landed at/after the bound and passed", probe, nap, appear))
             if appear + probe + nap < self.HANG_BOUND - 1e-6 and not passed:
                 bad.append(("landed in time and failed", probe, nap, appear))
+            if late_start:
+                bad.append(("a look started at/after the bound", probe, nap, appear))
             if looks > self.HANG_BOUND / (probe + nap) + 2:
                 bad.append(("did not end at the bound", probe, nap, appear, looks))
+        for (look_at, appear, want), (probe, nap, got_appear, passed, looks, late_start) in zip(self.SWEEP_EDGE, results[grid:]):
+            if (probe, got_appear) != (look_at, appear) or passed != want or looks != 1 or late_start:
+                bad.append(("edge row", look_at, appear, "want", want, "got", passed, looks, late_start))
         self.assertEqual(bad, [], f"{shape}: the 60 s hang bound is wrong at {len(bad)} of {len(results)} points")
 
     def test_every_race_hang_bound_fails_a_signal_first_seen_at_or_past_60_s_whatever_the_probe_and_nap_cost(self) -> None:
-        # TIMING-BOUND-SWEEP (r4): both shapes, driven by a fake clock (no real sleep), over every (look cost, poll-sleep cost, landing time) point of the SWEEP_* grids.
+        # TIMING-BOUND-SWEEP (r4): both shapes, driven by a fake clock (no real sleep), over every (look cost, poll-sleep cost, landing time) point of the SWEEP_* grids, then
+        # the SWEEP_EDGE rows (one look ending at an exact time; the nap there is 3 s, so a second look would start past the bound and is itself a failure).
+        points = [(p, n, a) for p in self.SWEEP_PROBE for n in self.SWEEP_NAP for a in self.SWEEP_APPEAR] + [(look_at, 3.0, appear) for look_at, appear, _ in self.SWEEP_EDGE]
         results = []
-        for probe in self.SWEEP_PROBE:
-            for nap in self.SWEEP_NAP:
-                for appear in self.SWEEP_APPEAR:
-                    now, looks = [0.0], [0]
-                    def seen(probe=probe, appear=appear, now=now, looks=looks) -> bool:
-                        now[0] += probe
-                        looks[0] += 1
-                        return now[0] >= appear
-                    def oversleep(_sec: float, nap=nap, now=now) -> None:
-                        now[0] += nap
-                    hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep)
-                    results.append((probe, nap, appear, hit and not late, looks[0]))
+        for probe, nap, appear in points:
+            now, looks, late_start = [0.0], [0], [False]
+            def seen(probe=probe, appear=appear, now=now, looks=looks, late_start=late_start) -> bool:
+                late_start[0] = late_start[0] or now[0] >= self.HANG_BOUND
+                now[0] += probe
+                looks[0] += 1
+                return now[0] >= appear
+            def oversleep(_sec: float, nap=nap, now=now) -> None:
+                now[0] += nap
+            hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep)
+            results.append((probe, nap, appear, hit and not late, looks[0], late_start[0]))
         self.check_hang_sweep("python updater-ready wait", results)
+        # adversary a5b270cc A5: the updater is started at t=0 and writes ready at 61 s, and the parent resumes only at 62 s: with the clock taken before the start it is late
+        self.assertEqual(self.hang_wait(lambda: True, lambda: 62.0, lambda _s: None, t0=0.0), (True, True), "a ready written past the bound passes when the clock starts after it")
         # the PowerShell wait exactly as the holds use it, with Test-Path, Start-Sleep and the stopwatch faked in one process
         loop = self.HANG_WAIT.format(path="'sig'", late="return 'LATE'")
-        grid = lambda xs: ", ".join(repr(x) for x in xs)
+        rows = ", ".join(f"@({p!r}, {n!r}, {a!r})" for p, n, a in points)   # an array of arrays (the comma operator, never flattened)
         r = self.ps(f"""
-function Test-Path {{ param([string]$LiteralPath) $global:Now += $global:Probe; $global:Looks++; $global:Now -ge $global:Appear }}
+function Test-Path {{ param([string]$LiteralPath) if ($global:Now -ge 60) {{ $global:LateStart = $true }}; $global:Now += $global:Probe; $global:Looks++; $global:Now -ge $global:Appear }}
 function Start-Sleep {{ param([int]$Milliseconds) $global:Now += $global:Nap }}
 function Invoke-HangWait {{
     $sw = [pscustomobject]@{{ }}; Add-Member -InputObject $sw -MemberType ScriptProperty -Name Elapsed -Value {{ [pscustomobject]@{{ TotalSeconds = $global:Now }} }}
@@ -2470,14 +2496,14 @@ function Invoke-HangWait {{
     'SEEN'
 }}
 $out = [System.Collections.Generic.List[object]]::new()
-foreach ($probe in @({grid(self.SWEEP_PROBE)})) {{ foreach ($nap in @({grid(self.SWEEP_NAP)})) {{ foreach ($appear in @({grid(self.SWEEP_APPEAR)})) {{
-    $global:Now = 0.0; $global:Looks = 0; $global:Probe = [double]$probe; $global:Nap = [double]$nap; $global:Appear = [double]$appear
+foreach ($pt in @({rows})) {{
+    $global:Now = 0.0; $global:Looks = 0; $global:LateStart = $false; $global:Probe = [double]$pt[0]; $global:Nap = [double]$pt[1]; $global:Appear = [double]$pt[2]
     $res = @(Invoke-HangWait)
-    $out.Add([pscustomobject]@{{ probe = $probe; nap = $nap; appear = $appear; passed = ($res.Count -eq 1 -and $res[0] -ceq 'SEEN'); looks = $global:Looks }})
-}} }} }}
+    $out.Add([pscustomobject]@{{ probe = $pt[0]; nap = $pt[1]; appear = $pt[2]; passed = ($res.Count -eq 1 -and $res[0] -ceq 'SEEN'); looks = $global:Looks; lateStart = $global:LateStart }})
+}}
 [pscustomobject]@{{ rows = @($out) }} | ConvertTo-Json -Compress -Depth 4
 """)
-        self.check_hang_sweep("PowerShell hold wait", [(x["probe"], x["nap"], x["appear"], x["passed"], x["looks"]) for x in r["rows"]])
+        self.check_hang_sweep("PowerShell hold wait", [(x["probe"], x["nap"], x["appear"], x["passed"], x["looks"], x["lateStart"]) for x in r["rows"]])
 
     def test_an_older_ready_ticket_being_heartbeat_rewritten_is_never_overtaken_by_a_younger_waiter(self) -> None:
         # Grok CoS G4 (#878, 678e5fad): Update-VenueTicket rewrote the ticket IN PLACE (open ReadWrite + FileShare.Read, SetLength(0), Write), so a younger waiter that read the older
@@ -2514,6 +2540,17 @@ foreach ($probe in @({grid(self.SWEEP_PROBE)})) {{ foreach ($nap in @({grid(self
                          f"the writer touches the live ticket path other than by one rename-over of its temp: {on_path}")
         self.assertTrue(on_path[0].startswith("param("), f"the first use of $Path is not the param block: {on_path}")
         self.assertEqual(sum(ln.count("[IO.File]::Move(") for ln in writer), 1, "the writer publishes more than once")
+        # adversary a5b270cc A3: nor by ANOTHER spelling of the live path ($PSBoundParameters['Path'], a variable lookup, an expression string) or a write API other than the temp's
+        # own CreateNew open: every word 'path' that is not part of a cmdlet or parameter name (Test-Path, -LiteralPath) sits on the three lines above, there is no indirection,
+        # and the only open is of $tmp.
+        loose = [ln.strip() for ln in writer if re.search(r"(?<![-\w])path\b", ln, re.I)]
+        self.assertEqual(loose, on_path, f"the writer reaches the live path by another spelling: {loose}")
+        writer_text = "\n".join(writer).lower()
+        for bad in ("PSBoundParameters", "Get-Variable", "$args", "Invoke-Expression", "iex ", "ExecutionContext", "MyInvocation", "WriteAll", "AppendAll", "OpenWrite", "SetLength",
+                    "Set-Content", "Out-File", "Add-Content", "New-Item", "StreamWriter", "::Replace(", "::Copy(", "::Create(", "Copy-Item", "Move-Item"):
+            self.assertIsNone(re.search(rf"(?<![\w-]){re.escape(bad.lower())}", writer_text), f"the writer writes outside its temp ({bad})")   # whole token: Remove-Item is not Move-Item
+        opens = [ln.strip() for ln in writer if "::open(" in ln.lower()]
+        self.assertTrue(opens and all("[IO.File]::Open($tmp, [IO.FileMode]::CreateNew," in ln for ln in opens), f"the writer opens something other than its own new temp: {opens}")
         updater_fn = "\n".join(body("Update-VenueTicket"))
         self.assertEqual(updater_fn.count("Write-VenueTicketAtomic "), 1, "the heartbeat does not publish through the atomic writer exactly once")
         for bad in ("FileAccess]::Write", "FileAccess]::ReadWrite", "SetLength", "WriteAll", "Set-Content", "Out-File", "Add-Content", "::Replace(", "::Copy(", "::Move(", "Copy-Item", "Move-Item", "OpenOrCreate", "FileMode]::Create"):
@@ -2579,11 +2616,13 @@ foreach ($probe in @({grid(self.SWEEP_PROBE)})) {{ foreach ($nap in @({grid(self
             "  if ($global:FifoRaceHeld.Count -eq 0 -and $res -cne 'OK') { $other++ }\n"
             "}\n"
             f"[IO.File]::WriteAllText('{done}', ([pscustomobject]@{{ held = $held; other = $other; error = $global:FifoRaceError }} | ConvertTo-Json -Compress))\n", encoding="utf-8")
+        t0 = time.monotonic()   # adversary a5b270cc A5: the startup clock starts BEFORE the updater (the writer of the ready signal) is started, so a ready written at 61 s fails
         with open(updater_log, "w", encoding="utf-8") as out:   # adversary 8b242be4 A6: an updater that dies is reported with its own error, never as a bare missing file
             p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT)
         self._children.append(p)
-        seen, late = self.hang_wait(ready.exists, time.monotonic, time.sleep, lambda: p.poll() is None)   # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails
-        self.assertTrue(seen and not late, f"the updater process did not start within 60 s (seen={seen}):\n{updater_log.read_text(encoding='utf-8', errors='replace')}")
+        seen, late = self.hang_wait(ready.exists, time.monotonic, time.sleep, lambda: p.poll() is None, t0=t0)   # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails
+        if not (seen and not late):   # adversary a5b270cc A7: the log is read only on the failure path, and an unreadable log never replaces the failure
+            self.fail(f"the updater process did not start within 60 s (seen={seen}):\n{self.read_log(updater_log)}")
         pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
         try:
             r = self.ps(f"""
@@ -2612,9 +2651,10 @@ for ($k = 1; $k -le {rounds}; $k++) {{
 [pscustomobject]@{{ rows = @($rows); tries = $tries }} | ConvertTo-Json -Compress -Depth 4
 """, module=copy, timeout=None)
         except AssertionError as e:   # adversary 50bcab4e A8: a waiter that failed because the updater died is reported with the updater's own output
-            raise AssertionError(f"{e}\nupdater output:\n{updater_log.read_text(encoding='utf-8', errors='replace')}") from None
+            raise AssertionError(f"{e}\nupdater output:\n{self.read_log(updater_log)}") from None
         p.wait(timeout=120)
-        self.assertTrue(done.exists(), f"the updater ended without its result:\n{updater_log.read_text(encoding='utf-8', errors='replace')}")
+        if not done.exists():
+            self.fail(f"the updater ended without its result:\n{self.read_log(updater_log)}")
         u = json.loads(done.read_text(encoding="utf-8"))
         self.assertEqual(u["error"], "", f"the race was not exercised: {u}")
         held = [row for row in r["rows"] if row["held"]]
