@@ -2413,15 +2413,23 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         # Grok CoS G4 (#878, 678e5fad): Update-VenueTicket rewrote the ticket IN PLACE (open ReadWrite + FileShare.Read, SetLength(0), Write), so a younger waiter that read the older
         # READY ticket inside that window got BUSY or a truncated body, took it for not ready, made itself head and took the claim. The REAL writer runs in one process while
         # a younger waiter requests the claim in another, over and over: the younger one must never be granted while the older ready ticket stands in the line.
+        # CI-FLAKE-VENUE-CLAIM-FIFO-REQUEST-COUNT-1: the race being exercised is proved by COUNTED steps, not by how many requests fit in a 10 s window (a loaded hosted runner fit 5:
+        # merge_group run 49045715112, "5 not greater than 10"). The updater publishes its rewrite count after each rewrite and runs until the waiter says stop; the waiter counts a
+        # request as overlapped when a rewrite completed while that request ran, and keeps asking until 11 requests overlapped and 21 rewrites were seen (and for at least the old
+        # 10 s, so a fast host races as long as before). Only a 90 s safety bound ends it short, and then the precondition fails: a race that did not happen still fails the test.
         ready, done = self.case / "updater-ready.txt", self.case / "updater-done.txt"
+        progress, stop = self.case / "updater-progress.txt", self.case / "waiter-stop.txt"
         updater = self.case / "updater.ps1"
         updater.write_text(   # the updater process OWNS the older ticket (a ticket whose owner pid is dead is reaped as stale), so it must stay alive while the race runs
             "$ErrorActionPreference = 'Stop'\n"
             f"Import-Module '{MODULE}' -Force -DisableNameChecking\n"
             f"$A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir '{self.claims}' -StaleAfterSec 600\n"
             f"[IO.File]::WriteAllText('{ready}', '1')\n"
-            "$end = [DateTime]::UtcNow.AddSeconds(10); $ok = 0; $other = 0\n"
-            "while ([DateTime]::UtcNow -lt $end) { if ((Update-VenueTicket -Ticket $A -Phase 'waiting') -ceq 'OK') { $ok++ } else { $other++ } }\n"
+            "$end = [DateTime]::UtcNow.AddSeconds(100); $ok = 0; $other = 0\n"   # a safety bound only, past the waiter's 90 s: the waiter's stop file ends the loop
+            f"while (-not (Test-Path -LiteralPath '{stop}') -and [DateTime]::UtcNow -lt $end) {{\n"
+            "  if ((Update-VenueTicket -Ticket $A -Phase 'waiting') -ceq 'OK') { $ok++ } else { $other++ }\n"
+            f"  try {{ [IO.File]::WriteAllText('{progress}', [string]$ok) }} catch {{ $null = $_ }}\n"   # a waiter reading it refuses the write for a moment: the next rewrite publishes again
+            "}\n"
             f"[IO.File]::WriteAllText('{done}', ('{{0}} {{1}}' -f $ok, $other))\n", encoding="utf-8")
         p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._children.append(p)
@@ -2431,18 +2439,23 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         self.assertTrue(ready.exists(), "the updater process never started")
         r = self.ps(f"""
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-$n = 0; $wins = 0; $stop = [DateTime]::UtcNow.AddSeconds(40)
-while (-not (Test-Path -LiteralPath '{done}') -and [DateTime]::UtcNow -lt $stop) {{
+function Get-Seen([int]$last) {{ $v = 0; try {{ if ([int]::TryParse([IO.File]::ReadAllText('{progress}'), [ref]$v) -and $v -gt $last) {{ return $v }} }} catch {{ $null = $_ }}; return $last }}   # busy or half-written: the last count stands (an undercount, never an overcount)
+$n = 0; $wins = 0; $overlapped = 0; $seen = 0; $sw = [Diagnostics.Stopwatch]::StartNew()
+while (-not (Test-Path -LiteralPath '{done}') -and $sw.Elapsed.TotalSeconds -lt 90 -and ($overlapped -lt 11 -or $seen -lt 21 -or $sw.Elapsed.TotalSeconds -lt 10)) {{
+  $before = Get-Seen $seen
   $r = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
+  $seen = Get-Seen $before
+  if ($seen -gt $before) {{ $overlapped++ }}   # a rewrite of the older ticket completed while this request ran
   if ($r.granted) {{ if (-not (Test-Path -LiteralPath '{done}')) {{ $wins++ }}; [void](Release-VenueClaim -Venue bachelor -Nonce $r.claim.nonce -ClaimDir $d) }}   # adversary A11: a win counts only while the older owner still runs (it may end between this request and the check: it is then reaped as dead-pid, legitimately)
   $n++
 }}
-[pscustomobject]@{{ requests = $n; wins = $wins }} | ConvertTo-Json -Compress
+[IO.File]::WriteAllText('{stop}', '1')
+[pscustomobject]@{{ requests = $n; overlapped = $overlapped; seen = $seen; wins = $wins }} | ConvertTo-Json -Compress
 """)
         p.wait(timeout=60)
         ok = int(done.read_text(encoding="utf-8").split()[0])
-        self.assertGreater(ok, 20, "the older ticket was hardly rewritten: the race was not exercised")
-        self.assertGreater(r["requests"], 10, "the younger waiter hardly asked: the race was not exercised")
+        self.assertGreater(ok, 20, f"the older ticket was hardly rewritten: the race was not exercised ({r})")
+        self.assertGreater(r["overlapped"], 10, f"fewer than 11 of the younger waiter's requests had a rewrite of the older ticket complete while they ran: the race was not exercised ({r})")
         self.assertEqual(r["wins"], 0, f"the younger waiter took the claim {r['wins']} times in {r['requests']} requests while the older READY ticket was being rewritten")
 
     FLIP_BUSY = """
