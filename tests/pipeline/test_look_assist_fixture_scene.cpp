@@ -1068,16 +1068,16 @@ struct IdentityPin { const char *scene; const char *receipt; const char *picture
 const IdentityPin kIdentityPins[] = {
     // LOOK-ASSIST-DUALISO-VSTRIPES-1: was exp=154 temp=6540 tint=-35, 9a16525a...; stripes no longer run on dual-ISO frames.
     { "shade", "exp=173 contrast=15 pivot=55 temp=5840 tint=6 vibrance=5 shadows=12 highlights=-12 chromaSmooth=1",
-      "d8d3c390730d44afce36fcd1725f3b38f167883ec0bb2c697eb762331c8ea80d" },
+      "fed75b1e0aad3af0b8d189bb0125005a4c3706f492bddc27f85bc5ebd63951c8" },
     // LOOK-ASSIST-DUALISO-VSTRIPES-1: was exp=163 temp=6540 tint=-35, f36fb58c...; stripes no longer run on dual-ISO frames.
     { "shade", "exp=178 contrast=15 pivot=55 temp=5840 tint=6 vibrance=5 shadows=12 highlights=-12 chromaSmooth=1",
-      "40ad86fed3e446e4e0fc0b8c8e20742f3a70b1f83019a0a963a0d2c3e1a65904" },
+      "82ee8109d015c6051ae624be8810a69444e932c2b613766b0118d07b3ce9bc7c" },
     // LOOK-ASSIST-DUALISO-VSTRIPES-1: was exp=96 temp=6000 tint=0, 4e9d6211...; stripes no longer run on dual-ISO frames.
     { "night", "exp=114 contrast=14 pivot=46 temp=5840 tint=6 vibrance=3 shadows=32 highlights=-18 chromaSmooth=1",
-      "d8d3c390730d44afce36fcd1725f3b38f167883ec0bb2c697eb762331c8ea80d" },
+      "fed75b1e0aad3af0b8d189bb0125005a4c3706f492bddc27f85bc5ebd63951c8" },
     // LOOK-ASSIST-DUALISO-VSTRIPES-1: was exp=96 temp=6000 tint=0, 4e9d6211...; stripes no longer run on dual-ISO frames.
     { "night", "exp=114 contrast=14 pivot=46 temp=5840 tint=6 vibrance=3 shadows=32 highlights=-18 chromaSmooth=1",
-      "d8d3c390730d44afce36fcd1725f3b38f167883ec0bb2c697eb762331c8ea80d" },
+      "fed75b1e0aad3af0b8d189bb0125005a4c3706f492bddc27f85bc5ebd63951c8" },
 };
 
 } // namespace

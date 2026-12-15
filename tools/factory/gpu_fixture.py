@@ -13,6 +13,7 @@ if __package__:
 else:
     from gpu_export_check import CLIP_HASH as CLIP, check_tags, digest, read_tags, require, saved_curve_check
 HERE = Path(__file__).resolve().parent
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 
 
 def recipe_for(mode, mean):
@@ -52,7 +53,8 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha
                         '--output', str(output), '--receipt', str(sidecar), '--max-frames', '16',
                         '--cdng-codec', codec, '--log', str(log), '--verbose'] +
                        (['--resume'] if mode == 'resume' else []), cwd=app.parent, env=run_env,
-                       timeout=480, check=True, stdout=out, stderr=subprocess.STDOUT)
+                       timeout=480, check=True, stdout=out, stderr=subprocess.STDOUT,
+                       creationflags=_NO_WINDOW)
     elapsed = time.perf_counter() - start
     text = log.read_text(encoding='utf-8')
     require('DONE input exported=16 skipped=0' in text, 'partial export ' + name)

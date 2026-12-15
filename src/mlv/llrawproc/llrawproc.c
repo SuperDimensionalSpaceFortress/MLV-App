@@ -6334,15 +6334,16 @@ static int mask_sensor_white14(int black, int white, int bits, int lossless,
 {
     if (bits < 1 || bits > 14 || black < 0 || white <= black || white >= (1 << bits))
         return 0;
-    black <<= 14 - bits;
-    white <<= 14 - bits;
-    if (lossless && white < 15000)
+    const int promoted_white = white << (14 - bits);
+    if (lossless && promoted_white < 15000)
     {
         const int width = restricted_signal_bits((uint32_t)(white - black))
                         + (low_iso != high_iso && high_iso >= 6400);
-        white = MIN(16383, black + (1 << width) - 1);
+        const int max_native = (1 << bits) - 1;
+        const int native_cap = black + (1 << width) - 1;
+        white = MIN(max_native, native_cap);
     }
-    return white;
+    return MIN(16383, white << (14 - bits));
 }
 
 static uint16_t scale_restricted_sample(int sample, int black, double ratio)

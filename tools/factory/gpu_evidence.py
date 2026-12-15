@@ -22,6 +22,7 @@ HOSTS = ('ultra-magnus', 'bachelor')
 ORACLES = ('GreenBalanceReadsOneStabilizedPlaneAcrossThreads',
            'PreviewHistogramKeepsBlackAndRecoversClippedRampFromLowRows')
 HEX = re.compile('[0-9a-f]{64}')
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 
 
 def affected(paths):
@@ -35,9 +36,10 @@ def affected(paths):
                              'tools/factory/', 'tests/pipeline/')):
             continue
         if not p.endswith(('.c', '.cc', '.cpp', '.cxx', '.inc', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
-                           '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml')):
+                           '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml',
+                           '.map')):
             continue
-        if p.startswith('platform/qt/') and p.endswith('.pri'):
+        if p.startswith('platform/qt/') and p.endswith(('.pri', '.pro')):
             cases.update(('mesh', 'export', 'preview'))
         # Shared processing includes demosaicers, CA correction and SIMD
         # includes. A filename alone cannot rule out a display or export change.
@@ -151,11 +153,13 @@ def check_preview(rows, baseline):
         if r['mode'] == 'no-readback' and r['scale'] == 8:
             require(clamped, '8x texture route must be clamped')
         require(pin['backend'] in ('cuda', 'cpu-fallback') and
+                type(r['frames']) is int and type(r['cuda_frames']) is int and r['cuda_frames'] >= 0 and
                 (cuda or (r['mode'] != 'no-readback' and r['reason'] == pin['reason'] != '')) and
                 r['frames'] == len(r['trace']) >= (3 if r['mode'] == 'aba' else 1) and
-                isinstance(r['trace'], list) and
+                isinstance(r['trace'], list) and all(isinstance(x, str) and x for x in r['trace']) and
                 type(r['display_width']) is int and type(r['display_height']) is int and
-                type(r['readbacks']) is int and
+                type(r['readbacks']) is int and r['readbacks'] >= 0 and
+                type(r['actual_scale']) is int and r['actual_scale'] > 0 and
                 r['cuda_frames'] == r['frames'] * cuda and r['trace'] == pin['trace'] and
                 r['actual_scale'] == pin['actual_scale'] and
                 r['display_hash'] == pin['display_hash'] != '0'*64 and HEX.fullmatch(r['display_hash']) and
@@ -315,7 +319,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
             # Both commands have small, fixed outputs. Hash the child bytes directly,
             # so a replacement log cannot supply its own digest after the process exits.
             child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
-                                   stderr=err, timeout=600)
+                                   stderr=err, timeout=600, creationflags=_NO_WINDOW)
             out.write(child.stdout)
             child.check_returncode()
             record[name] = hashlib.sha256(child.stdout).hexdigest()
@@ -357,11 +361,16 @@ def assess(plan, folder):
             r_start = datetime.fromisoformat(result['startedAtUtc'].replace('Z', '+00:00'))
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
+        if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
+            if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
+                return 'reconcile', 'venue baseline build mismatch'
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and summary.get('exitCode') == 20
+        chains = summary.get('chains')
         if not pre_launch_busy:
-            if not isinstance(summary.get('chains'), list) or (summary.get('measuredRows', 0) > 0 and not summary['chains']):
+            if not isinstance(chains, list) or (summary.get('measuredRows', 0) > 0 and not chains):
                 return 'reconcile', 'missing venue process history'
-            for chain in summary['chains']:
+        if isinstance(chains, list):
+            for chain in chains:
                 if not isinstance(chain, dict):
                     return 'reconcile', 'invalid venue process history'
                 # Normal exits carry null. A timed-out or killed process needs explicit confirmation.
@@ -441,7 +450,8 @@ def scan(state, repo, before, head):
     env.update(GIT_TRACE2='0', GIT_TRACE2_EVENT='0', GIT_TRACE2_PERF='0')
 
     def git(*args):
-        return subprocess.check_output(['git', '-C', str(repo), *args], timeout=30, env=env)
+        return subprocess.check_output(['git', '-C', str(repo), *args], timeout=30, env=env,
+                                       creationflags=_NO_WINDOW)
     require(re.fullmatch('[0-9a-f]{40}', head) and re.fullmatch('[0-9a-f]{40}', before), 'exact refs')
     git('merge-base', '--is-ancestor', before, head)
     paths = git('diff', '--no-renames', '--name-only', '-z', before, head).decode('utf8').split('\0')
@@ -493,8 +503,10 @@ def check_bench_admission(request, expected_hash, card):
         require(decision(prior, current)[0] == expected, 'bench history requires reconciliation')
 
 
-def prepare_retry(folder, plan):
+def prepare_retry(folder, plan, state=None):
     successor = folder.parent / str(plan['attempt'] + 1)
+    if state is not None:
+        _reject_reparse_point(state, successor)
     request = successor / 'request.json'
     following = dict(plan, attempt=plan['attempt'] + 1)
     queued = request.exists()
@@ -523,39 +535,44 @@ def work(state):
     for path in sorted(state.glob('*/*/*/request.json')):
         folder = path.parent
         try:
+            _reject_reparse_point(state, folder)
             plan = json.loads(path.read_text())
-        except OSError:
-            continue
-        sha, host, attempt = plan['source'], plan['host'], plan['attempt']
-        require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3)
-                and folder == state / sha / host / str(attempt) and plan['cases']
-                and set(plan['cases']) <= {'mesh', 'export', 'preview'}, 'bad queue record')
-        # A queued retry can outlive the evidence that justified it. Reassess
-        # all earlier attempts on this scan before handing out any new lease.
-        if attempt > 1 and folder not in eligible_retries:
-            publish(folder / 'assessment.json', dict(status='held', reason='predecessor no longer retryable'))
-            continue
-        status, reason = decision(plan, folder)
-        publish(folder / 'assessment.json', dict(status=status, reason=reason))
-        if status == 'verified':
-            continue
-        if status == 'retry':
+            sha, host, attempt = plan['source'], plan['host'], plan['attempt']
+            require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3)
+                    and folder == state / sha / host / str(attempt) and plan['cases']
+                    and set(plan['cases']) <= {'mesh', 'export', 'preview'}, 'bad queue record')
+            # A queued retry can outlive the evidence that justified it. Reassess
+            # all earlier attempts on this scan before handing out any new lease.
+            if attempt > 1 and folder not in eligible_retries:
+                publish(folder / 'assessment.json', dict(status='held', reason='predecessor no longer retryable'))
+                continue
+            status, reason = decision(plan, folder)
+            publish(folder / 'assessment.json', dict(status=status, reason=reason))
+            if status == 'verified':
+                continue
+            if status == 'retry':
+                try:
+                    successor, following, queued = prepare_retry(folder, plan, state=state)
+                except (OSError, ValueError) as error:
+                    status = 'repair'
+                    publish(folder / 'assessment.json', dict(status=status, reason=str(error)[:200]))
+                else:
+                    eligible_retries.add(successor)
+                    if queued:
+                        continue
+                    folder, plan, status = successor, following, 'pending'
+            role = {'pending': 'BENCH', 'repair': 'REPAIR', 'escalate': 'REVIEW',
+                    'reconcile': 'RECONCILE'}[status]
+            card = f"GPU-{role}-{sha[:12].upper()}-{host.upper()}-{plan['attempt']}"
+            if not (folder / (card + '.sent')).exists():
+                cards.append(dict(card=card, kind='bench' if role == 'BENCH' else 'factory',
+                                  plan=plan, folder=str(folder), role=role))
+        except (OSError, ValueError, KeyError, TypeError) as error:
             try:
-                successor, following, queued = prepare_retry(folder, plan)
-            except (OSError, ValueError) as error:
-                status = 'repair'
-                publish(folder / 'assessment.json', dict(status=status, reason=str(error)[:200]))
-            else:
-                eligible_retries.add(successor)
-                if queued:
-                    continue
-                folder, plan, status = successor, following, 'pending'
-        role = {'pending': 'BENCH', 'repair': 'REPAIR', 'escalate': 'REVIEW',
-                'reconcile': 'RECONCILE'}[status]
-        card = f"GPU-{role}-{sha[:12].upper()}-{host.upper()}-{plan['attempt']}"
-        if not (folder / (card + '.sent')).exists():
-            cards.append(dict(card=card, kind='bench' if role == 'BENCH' else 'factory',
-                              plan=plan, folder=str(folder), role=role))
+                publish(folder / 'assessment.json', dict(status='reconcile', reason=str(error)[:200]))
+            except OSError:
+                pass
+            continue
     return cards
 
 

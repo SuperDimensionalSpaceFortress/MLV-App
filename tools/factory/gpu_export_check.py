@@ -113,7 +113,10 @@ def verify_export(text, pins):
                 single(lines, f'PART {i} ').lower() == h.lower(), 'input hash')
     starts = [i for i, line in enumerate(lines) if line.startswith('BEGIN ')]
     require(len(starts) == 6, 'missing trial')
-    require('VIEWS_CLOSED' in lines[starts[-1]:], 'views not closed after trials')
+    last_complete = next((i for i, line in enumerate(lines[starts[-1]:])
+                          if line.startswith('[BATCH] COMPLETE ')), None)
+    require(last_complete is not None and 'VIEWS_CLOSED' in lines[starts[-1] + last_complete + 1:],
+            'views not closed after trials')
     starts.append(len(lines))
     first = 'gpu' if host == 'bachelor' else 'cpu'
     second = 'cpu' if first == 'gpu' else 'gpu'
@@ -145,7 +148,7 @@ def verify_export(text, pins):
         counts = [n, n*gpu, n*gpu, n*gpu, n*(not gpu)]
         prefix = f"PROFILE {t} {pins['source'][:9]} lossless " + ' '.join(map(str, counts)) + ' '
         stages = list(map(float, single(block, prefix).split(',')))
-        require(len(stages) == 6 and all(math.isfinite(v) and v > 0 for v in stages), 'stage timing')
+        require(len(stages) == 6 and all(math.isfinite(v) and 0 < v <= elapsed * 1000 for v in stages), 'stage timing')
         hashes = []
         for i in range(0, n, 8):
             group = single(block, f'HASH {t} {i} ').split(',')
