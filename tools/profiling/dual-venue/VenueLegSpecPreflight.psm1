@@ -490,6 +490,11 @@ function Get-VenueCorePartitionRefusal {
 # generator's order with its messages (Get-VenuePlaybackGeneratorComboRefusal; each message is pinned to the generator's text).
 $script:VenuePlaybackGeneratorPath = Join-Path $PSScriptRoot '..\bachelor\playback-attr-3-cuda-job.ps1'
 $script:VenueExportGeneratorPath = Join-Path $PSScriptRoot '..\bachelor\export-stage-job.ps1'
+# r2 (adversary pass 2 A1): the time budget (Get-AttrCudaLegTimeBudget), the cpu pace ceiling the generator adds to it (Get-GuiSmokePlaySafetyMs, which it dot-sources from
+# the length gate) and the smoke runner whose -CpuPlayPaceInformational switch turns that ceiling on
+$script:VenueTimeBudgetModulePath = Join-Path $PSScriptRoot '..\bachelor\AttrCudaArtifacts.psm1'
+$script:VenueLengthGatePath = Join-Path $PSScriptRoot '..\gui-smoke-length-gate.ps1'
+$script:VenueSmokeRunnerPath = Join-Path $PSScriptRoot '..\run-release-gui-smoke.ps1'
 # member = (generator parameter, the leg's cast; 'switch' = passed as $true when the JSON boolean is true): Invoke-VenueLeg.ps1, every leg that is not an export
 $script:VenuePlaybackGeneratorForwarded = [ordered]@{
     telemetryArm = @('TelemetryArm', 'string'); cpuQuiescenceThresholdPercent = @('CpuQuiescenceThresholdPercent', 'double')
@@ -563,29 +568,98 @@ function Get-VenueGeneratorArguments {
     $a
 }
 
-function Read-VenueGeneratorContract {
-    # r1 (adversary pass 1 A2): read and parsed ONCE, when this module is imported, so no preflight call reads a file: the deadline-bound planning (Invoke-VenueChain.ps1, the
-    # lease batch) never waits on the generator's bytes. @{ params = name -> its attributes' text; ast; error } -- error set (fail closed) when it cannot be read or parsed.
-    param([Parameter(Mandatory)][string]$Path)
-    $p = $Path -replace '[\\/]', [string][IO.Path]::DirectorySeparatorChar
-    $text = $null
-    try { $text = [IO.File]::ReadAllText($p, [Text.UTF8Encoding]::new($false)) } catch { return @{ params = $null; ast = $null; error = "GENERATOR_UNREADABLE '$Path' cannot be read ($($_.Exception.Message -replace '\s+', ' '))" } }
+function ConvertTo-VenueGeneratorContract {
+    # One generator file's bytes (already read, bounded, by Get-VenueGeneratorContractSet) parsed: @{ params = name -> its attributes' text; ast; sha256 (of the RAW bytes judged);
+    # error } -- error set (fail closed) when it does not parse. Decoded BOM-detected, as File.ReadAllText and pwsh -File read a script.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    $sha = Get-VenueLegSpecSha256 -Bytes $Bytes
+    $text = try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes), [Text.UTF8Encoding]::new($false), $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { $null }
+    if ($null -eq $text) { return @{ params = $null; ast = $null; sha256 = $sha; error = "GENERATOR_UNREADABLE '$Path' cannot be decoded" } }
     $tok = $null; $perr = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$perr)
-    if (@($perr).Count -gt 0) { return @{ params = $null; ast = $null; error = "GENERATOR_UNREADABLE '$Path' does not parse" } }
+    if (@($perr).Count -gt 0) { return @{ params = $null; ast = $null; sha256 = $sha; error = "GENERATOR_UNREADABLE '$Path' does not parse" } }
     $params = @{}
     if ($null -ne $ast.ParamBlock) { foreach ($pa in $ast.ParamBlock.Parameters) { $params[$pa.Name.VariablePath.UserPath] = (@($pa.Attributes | ForEach-Object { $_.Extent.Text }) -join ' ') } }
-    @{ params = $params; ast = $ast; error = $null }
+    @{ params = $params; ast = $ast; sha256 = $sha; error = $null }
 }
-$script:VenuePlaybackGeneratorContract = Read-VenueGeneratorContract -Path $script:VenuePlaybackGeneratorPath
-$script:VenueExportGeneratorContract = Read-VenueGeneratorContract -Path $script:VenueExportGeneratorPath
-# r1 (adversary pass 1 A4): the generator's time budget (Get-AttrCudaLegTimeBudget, which the generator imports from AttrCudaArtifacts.psm1) refuses a play window whose
-# FIXED smoke time alone is over the runner's 3600 s ceiling, whatever the clip. That function itself is lifted from its AST at import and called with no input bytes.
-$script:VenueTimeBudgetContract = Read-VenueGeneratorContract -Path (Join-Path $PSScriptRoot '..\bachelor\AttrCudaArtifacts.psm1')
-$script:VenueLegTimeBudget = $null
-if ($null -eq $script:VenueTimeBudgetContract.error) {
-    $tbAst = $script:VenueTimeBudgetContract.ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Get-AttrCudaLegTimeBudget' }, $true)
-    if ($null -ne $tbAst) { $script:VenueLegTimeBudget = $tbAst.Body.GetScriptBlock() }
+
+function Get-VenueConstantAstValue {
+    # A numeric constant expression of the length gate's script constants ('0.5', '1.0 / 30.0', '15000'), evaluated from its AST (no text is run): a literal, a
+    # parenthesised one, or + - * / of two such. Anything else throws (the lift then fails closed).
+    param([Parameter(Mandatory)][System.Management.Automation.Language.Ast]$Ast)
+    if ($Ast -is [System.Management.Automation.Language.CommandExpressionAst]) { return (Get-VenueConstantAstValue -Ast $Ast.Expression) }
+    if ($Ast -is [System.Management.Automation.Language.ParenExpressionAst]) { return (Get-VenueConstantAstValue -Ast $Ast.Pipeline) }
+    if ($Ast -is [System.Management.Automation.Language.PipelineAst] -and @($Ast.PipelineElements).Count -eq 1) { return (Get-VenueConstantAstValue -Ast $Ast.PipelineElements[0]) }
+    if ($Ast -is [System.Management.Automation.Language.ConstantExpressionAst] -and ($Ast.Value -is [int] -or $Ast.Value -is [long] -or $Ast.Value -is [double])) { return [double]$Ast.Value }
+    if ($Ast -is [System.Management.Automation.Language.BinaryExpressionAst]) {
+        $l = Get-VenueConstantAstValue -Ast $Ast.Left; $r = Get-VenueConstantAstValue -Ast $Ast.Right
+        switch ([string]$Ast.Operator) { 'Plus' { return $l + $r } 'Minus' { return $l - $r } 'Multiply' { return $l * $r } 'Divide' { return $l / $r } }
+    }
+    throw "not a numeric constant expression: $($Ast.Extent.Text)"
+}
+
+# r2 (adversary pass 2 A3): NOTHING is read at import any more. The generator files are read on the FIRST preflight call, each through the bounded reader
+# (Read-VenueLegSpecBytesWithin) under the caller's -NotAfterUtc and read bound, so a file system that stopped answering cannot hold the chain's or the lease batch's
+# deadline-bound planning (or a status / rate-table run that never preflights) past its cutoff. A set that read and parsed is kept for the process; a read that timed out or
+# failed is not kept (the next call reads again, bounded again).
+$script:VenueGeneratorContractSet = $null
+function Get-VenueGeneratorContractSet {
+    # @{ playback; export; timeBudget (Get-AttrCudaLegTimeBudget's scriptblock); playSafetyMs (Get-GuiSmokePlaySafetyMs's); cpuPaceDeclared (the tracked smoke runner declares
+    # [switch]$CpuPlayPaceInformational, the generator's own test); error ('' | the refusal); timeout ($true when a read got no answer); deadline ($true when that was the
+    # caller's -NotAfterUtc, not the read cap) }
+    param($NotAfterUtc = $null, [double]$ReadBoundSec = 30.0)
+    if ($null -ne $script:VenueGeneratorContractSet) { return $script:VenueGeneratorContractSet }
+    $fail = { param($Why, $Timeout, $Deadline) @{ error = [string]$Why; timeout = [bool]$Timeout; deadline = [bool]$Deadline } }
+    $dl = $null
+    if ($null -ne $NotAfterUtc) { $t = ConvertTo-VenueNotAfterTicks $NotAfterUtc; if ($t -gt 0) { $dl = [datetime]::new($t, [DateTimeKind]::Utc) } }
+    $read = [ordered]@{}
+    foreach ($f in @(@('playback', $script:VenuePlaybackGeneratorPath), @('export', $script:VenueExportGeneratorPath), @('timeBudgetModule', $script:VenueTimeBudgetModulePath),
+            @('lengthGate', $script:VenueLengthGatePath), @('smokeRunner', $script:VenueSmokeRunnerPath))) {
+        $bound = [double]$ReadBoundSec
+        if ($null -ne $dl) { $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $dl -CapSec $ReadBoundSec }
+        $p = [string]$f[1] -replace '[\\/]', [string][IO.Path]::DirectorySeparatorChar
+        $rd = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $bound -NotAfterUtc $dl
+        if ($rd.state -ceq 'TIMEOUT') {
+            $byDeadline = ($bound -lt $ReadBoundSec) -or ($null -ne $dl -and ($dl - [DateTime]::UtcNow).TotalSeconds -le 2.0)
+            return (& $fail "GENERATOR_READ_TIMEOUT '$($f[1])' did not answer a bounded read$(if ($byDeadline) { ' before the caller''s deadline' } else { " within $ReadBoundSec s" })" $true $byDeadline)
+        }
+        if ($rd.state -cne 'OK') { return (& $fail "GENERATOR_UNREADABLE '$($f[1])' cannot be read ($([string]$rd.error -replace '\s+', ' '))" $false $false) }
+        $c = ConvertTo-VenueGeneratorContract -Path ([string]$f[1]) -Bytes ([byte[]]$rd.bytes)
+        if ($c.error) { return (& $fail $c.error $false $false) }
+        $read[$f[0]] = $c
+    }
+    $fn = { param($Contract, $Name) $Contract.ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $Name }.GetNewClosure(), $true) }
+    # r1 (adversary pass 1 A4): the generator's time budget, lifted from its AST and called with no input bytes
+    $tbAst = & $fn $read['timeBudgetModule'] 'Get-AttrCudaLegTimeBudget'
+    if ($null -eq $tbAst) { return (& $fail "GENERATOR_UNREADABLE the generator's time budget (Get-AttrCudaLegTimeBudget in AttrCudaArtifacts.psm1) is not there" $false $false) }
+    # r2 (adversary pass 2 A1): the cpu leg's pace ceiling, Get-GuiSmokePlaySafetyMs lifted the same way with the length gate's script constants it reads, each evaluated from
+    # its AST (Get-VenueConstantAstValue) and set in this module's script scope under the same name, where the lifted body reads it
+    $psAst = & $fn $read['lengthGate'] 'Get-GuiSmokePlaySafetyMs'
+    if ($null -eq $psAst) { return (& $fail "GENERATOR_UNREADABLE the cpu pace ceiling (Get-GuiSmokePlaySafetyMs in gui-smoke-length-gate.ps1) is not there" $false $false) }
+    foreach ($cn in @('GuiSmokeMinSustainedPaceFraction', 'GuiSmokeCpuInformationalMinPaceFraction', 'GuiSmokePlaySafetyMarginMs')) {
+        $asg = @($read['lengthGate'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                [string]$a.Left.VariablePath.UserPath -ceq "script:$cn" }.GetNewClosure(), $false))
+        if ($asg.Count -ne 1) { return (& $fail "GENERATOR_UNREADABLE gui-smoke-length-gate.ps1 assigns `$script:$cn $($asg.Count) times at its top level (one expected)" $false $false) }
+        $v = try { Get-VenueConstantAstValue -Ast $asg[0].Right } catch { $null }
+        if ($null -eq $v) { return (& $fail "GENERATOR_UNREADABLE gui-smoke-length-gate.ps1 `$script:$cn is not a numeric constant ($($asg[0].Right.Extent.Text))" $false $false) }
+        Set-Variable -Scope Script -Name $cn -Value $v
+    }
+    # the generator's own test of the runner (playback-attr-3-cuda-job.ps1: $smokeRunnerCommittedText -match '\[switch\]\$CpuPlayPaceInformational\b'), on the tracked runner
+    $runnerText = $read['smokeRunner'].ast.Extent.Text
+    $script:VenueGeneratorContractSet = @{ playback = $read['playback']; export = $read['export']; timeBudget = $tbAst.Body.GetScriptBlock(); playSafetyMs = $psAst.Body.GetScriptBlock()
+        cpuPaceDeclared = ($runnerText -match '\[switch\]\$CpuPlayPaceInformational\b'); error = ''; timeout = $false; deadline = $false }
+    $script:VenueGeneratorContractSet
+}
+
+function Get-VenueGeneratorContractSha256 {
+    # r2 (adversary pass 2 A4): the sha256 of the generator bytes the preflight judges (the set Get-VenueLegSpecRefusal reads, read here, bounded the same way, when no call has
+    # yet; '' when it cannot be read). The chain and the lease batch hand it to Invoke-VenueLeg (-ExpectPlaybackGeneratorSha256 / -ExpectExportGeneratorSha256), which refuses
+    # DVE_GENERATOR_CHANGED before it generates anything when the generator it would run has other bytes, so a generator replaced or deleted after the preflight never runs on
+    # that preflight's judgement.
+    param([Parameter(Mandatory)][ValidateSet('playback', 'export')][string]$Kind, $NotAfterUtc = $null, [double]$ReadBoundSec = 30.0)
+    $set = Get-VenueGeneratorContractSet -NotAfterUtc $NotAfterUtc -ReadBoundSec $ReadBoundSec
+    if ($set.error) { return '' }
+    [string]$set[$Kind].sha256
 }
 
 function Get-VenueGeneratorBindRefusal {
@@ -641,12 +715,18 @@ function Get-VenuePlaybackGeneratorComboRefusal {
 function Get-VenuePlaybackTimeBudgetRefusal {
     # r1 (adversary pass 1 A4): the generator's own Get-AttrCudaLegTimeBudget (lifted at import), on what the generator passes it for the SMALLEST admitted input (one
     # byte; r1 adversary pass 2 A2: zero bytes needs no read time, so a fixed 3600 s passed here and any real clip's minimum read of >= 1 s was refused): the play
-    # allowance max(40, playSeconds), ShareSmokeCeiling. A refusal here is one for EVERY clip (more input only adds read time). The cpu leg's longer pace ceiling is applied by the
-    # generator only when the runner COMMITTED at the build's SourceCommit declares -CpuPlayPaceInformational, which the preflight cannot read, so it is not assumed here
-    # (no clip-independent refusal is invented). '' when it fits; the function lifted at import missing is a refusal (fail closed).
-    param([Parameter(Mandatory)][int]$PlaySeconds)
-    if ($null -eq $script:VenueLegTimeBudget) { return "GENERATOR_UNREADABLE the generator's time budget (Get-AttrCudaLegTimeBudget in AttrCudaArtifacts.psm1) could not be lifted ($($script:VenueTimeBudgetContract.error))" }
-    try { $null = & $script:VenueLegTimeBudget -InputBytes 1 -ColdReadMBps 1 -FixedPreLaunchSeconds 0 -PostRunSeconds 0 -PlaySeconds ([int][Math]::Max(40, $PlaySeconds)) -ShareSmokeCeiling } catch { return ($_.Exception.Message -replace '\s+', ' ') }
+    # allowance max(40, playSeconds), ShareSmokeCeiling. A refusal here is one for EVERY clip (more input only adds read time).
+    # r2 (adversary pass 2 A1): on a cpu leg the generator raises that allowance to the cpu pace ceiling (ceil(Get-GuiSmokePlaySafetyMs -CpuPaceInformational / 1000)) when the
+    # smoke runner declares [switch]$CpuPlayPaceInformational; the generator asks the runner committed at -SourceCommit, the preflight asks the TRACKED runner (the chain and the
+    # batch run the leg from this checkout's verified head). Both functions are the generator's own, lifted (Get-VenueGeneratorContractSet). '' when it fits.
+    param([Parameter(Mandatory)][int]$PlaySeconds, [Parameter(Mandatory)][string]$Backend, [Parameter(Mandatory)][hashtable]$ContractSet)
+    $play = [int][Math]::Max(40, $PlaySeconds)
+    try {
+        if ($Backend -eq 'cpu' -and $ContractSet.cpuPaceDeclared) {
+            $play = [int][Math]::Max($play, [Math]::Ceiling((& $ContractSet.playSafetyMs -Seconds $PlaySeconds -CpuPaceInformational) / 1000.0))
+        }
+        $null = & $ContractSet.timeBudget -InputBytes 1 -ColdReadMBps 1 -FixedPreLaunchSeconds 0 -PostRunSeconds 0 -PlaySeconds $play -ShareSmokeCeiling
+    } catch { return ($_.Exception.Message -replace '\s+', ' ') }
     ''
 }
 
@@ -658,8 +738,12 @@ function Get-VenueLegSpecRefusal {
     Returns code ('' | LEG_SPEC_INVALID | BAD_BACKEND), message (the lease batch's wording, naming -Path), reason (the same without the path), judged (the bytes got past the
     object and strict-type checks, so sha256 is the hash of bytes a shape check judged) and sha256.
     #>
-    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes, [Parameter(Mandatory)][string]$Path, [string]$Backend = '', [Parameter(Mandatory)][string]$PlannedLegType)
-    $out = { param($Code, $Message, $Reason, $Judged, $Sha) [pscustomobject]@{ code = $Code; message = $Message; reason = $Reason; judged = $Judged; sha256 = $Sha } }
+    # r2 (adversary pass 2 A3): -NotAfterUtc (the caller's absolute end) and -GeneratorReadBoundSec bound the generator reads the FIRST call makes (Get-VenueGeneratorContractSet).
+    # A read with no answer is code GENERATOR_READ_TIMEOUT, with deadline = $true when the caller's -NotAfterUtc (not the bound) cut it short: the chain then falls through to its
+    # deadline guard, the lease batch answers SPEC_READ_TIMEOUT; neither is held past its cutoff.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes, [Parameter(Mandatory)][string]$Path, [string]$Backend = '', [Parameter(Mandatory)][string]$PlannedLegType,
+          $NotAfterUtc = $null, [double]$GeneratorReadBoundSec = 30.0)
+    $out = { param($Code, $Message, $Reason, $Judged, $Sha, $Deadline = $false) [pscustomobject]@{ code = $Code; message = $Message; reason = $Reason; judged = $Judged; sha256 = $Sha; deadline = [bool]$Deadline } }
     $spec = try { [Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json -NoEnumerate } catch { $null }
     if ($null -eq $spec -or $spec -isnot [System.Management.Automation.PSCustomObject]) { return (& $out 'LEG_SPEC_INVALID' "'$Path' is not a JSON object" 'the leg spec is not a JSON object' $false '') }
     if ([string]::Equals($PlannedLegType, 'unknown', [StringComparison]::Ordinal)) {
@@ -692,16 +776,19 @@ function Get-VenueLegSpecRefusal {
         if ($be -notin @('cuda', 'cpu')) { throw "BAD_BACKEND backend '$be' is not one Invoke-VenueLeg runs (cuda, cpu)" }
         # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: what the leg would pass the job generator, dry-bound against the generator's own param block FIRST (r1 adversary pass 1
         # A7: the generator's binder refuses before any rule of its body runs), then its body's rules below
+        $contracts = Get-VenueGeneratorContractSet -NotAfterUtc $NotAfterUtc -ReadBoundSec $GeneratorReadBoundSec
+        if ($contracts.timeout) { $why = [string]$contracts.error; return (& $out 'GENERATOR_READ_TIMEOUT' "'$Path' cannot be judged: $why" $why $true $sha $contracts.deadline) }
+        if ($contracts.error) { throw "GENERATOR_ARGS_REFUSED $($contracts.error) (the job generator cannot be judged, so neither can what the leg would pass it)" }
         $genKind = $(if ($isExport) { 'export' } else { 'playback' })
         $genArgs = Get-VenueGeneratorArguments -Spec $spec -Backend $be -PlaySeconds $ps -AcceptedScale ([int]$scaleEv.acceptedEffectiveScale) -VisualCapture ([bool]$visualReq.requested) -IsExport $isExport
-        $bindWhy = Get-VenueGeneratorBindRefusal -Contract $(if ($isExport) { $script:VenueExportGeneratorContract } else { $script:VenuePlaybackGeneratorContract }) -Arguments $genArgs
+        $bindWhy = Get-VenueGeneratorBindRefusal -Contract $(if ($isExport) { $contracts.export } else { $contracts.playback }) -Arguments $genArgs
         if ($bindWhy) { throw "GENERATOR_ARGS_REFUSED $bindWhy (the $genKind job generator refuses what the leg would pass it)" }
         if (-not $isExport) {
             # the generator's canonical-flavor rule, then its time budget, then its argument-combination rules (playback-attr-3-cuda-job.ps1 :810, Get-AttrCudaLegTimeBudget,
             # Assert-CorePartitionArgs, the rest; r1 adversary pass 2 A5)
             $lfWhy = Get-VenuePlaybackGeneratorComboRefusal -Arguments $genArgs -Backend $be -FlavorOnly
             if ($lfWhy) { throw "GENERATOR_ARGS_REFUSED $lfWhy (the playback job generator refuses this flavor)" }
-            $tbWhy = Get-VenuePlaybackTimeBudgetRefusal -PlaySeconds $ps
+            $tbWhy = Get-VenuePlaybackTimeBudgetRefusal -PlaySeconds $ps -Backend $be -ContractSet $contracts
             if ($tbWhy) { throw "GENERATOR_ARGS_REFUSED $tbWhy (the playback job generator refuses this play window for every clip)" }
         }
         if (-not $isExport) {
@@ -898,4 +985,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueGeneratorContractSha256,Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir

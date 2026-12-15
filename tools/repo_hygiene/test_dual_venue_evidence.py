@@ -1980,6 +1980,25 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(len(submitted), 1, f"only the health probe may be submitted, got {submitted}")
         self.assertTrue(submitted[0].endswith("-health"))
 
+    def test_vpgvp1_r2_p2_a4_a_generator_changed_since_the_preflight_is_refused_before_it_runs(self) -> None:
+        """VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): the caller's preflight judged the generator's bytes; the leg is handed their sha256
+        (-ExpectPlaybackGeneratorSha256) and refuses DVE_GENERATOR_CHANGED before the generator runs when the one it would run has other bytes (replaced, or deleted: no
+        hash at all). Nothing is generated or submitted. Controls: the generator's own sha256 runs as before, and the export digest is not the one a playback leg checks."""
+        own = hashlib.sha256(Path(self.gen).read_bytes()).hexdigest()
+        for label, extra, refused in (("other-bytes", ["-ExpectPlaybackGeneratorSha256", "0" * 64], True),
+                                      ("own-bytes", ["-ExpectPlaybackGeneratorSha256", own], False),
+                                      ("export-digest-only", ["-ExpectExportGeneratorSha256", "0" * 64], False)):
+            with self.subTest(label):
+                proc, receipt, submitted = self.run_leg("bachelor", self.write_spec(), extra=extra)
+                self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+                if refused:
+                    self.assertEqual(receipt.get("refusal"), "DVE_GENERATOR_CHANGED", receipt)
+                    self.assertEqual(self.generator_calls(), [])
+                    self.assertEqual(submitted, [])
+                else:
+                    self.assertNotEqual(receipt.get("refusal"), "DVE_GENERATOR_CHANGED", receipt)
+                    self.assertNotEqual(self.generator_calls(), [])
+
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")
         self.assertEqual(receipt["outcome"], "VENUE_UNHEALTHY")

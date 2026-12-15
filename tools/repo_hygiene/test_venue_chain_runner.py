@@ -18,7 +18,9 @@ Windows-only (PowerShell tools).
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -106,6 +108,8 @@ FAKE_LEG = r"""
 param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '')
 $leaf = Split-Path -Leaf $LegSpec
 if ($env:FAKE_LEG_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_LOG -Value ("START {0} {1} {2}" -f [DateTime]::UtcNow.Ticks, $leaf, $PID) }
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2: the arguments this script declares no parameter for (-ExpectSpecSha256, the generator digests), as passed
+if ($env:FAKE_LEG_ARGS_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_ARGS_LOG -Value ($args -join ' ') }
 if ($env:FAKE_LEG_SLEEP) { Start-Sleep -Milliseconds ([int]([double]$env:FAKE_LEG_SLEEP * 1000)) }
 # r1 (VENUE-CHAIN-UNHEALTHY-STREAK-STOP-1): FAKE_LEG_OUTCOMES = comma list of OUTCOME or OUTCOME:DETAIL, one per call (the last repeats), counted in FAKE_LEG_ROOT;
 # the leg prints DVE_OUTCOME / DVE_DETAIL / DVE_RECEIPT_PATH (<root>\receipts\CARD-1\<leg>\<venue>\rcpt-<n>.json) as Invoke-VenueLeg does. FAKE_LEG_DELETE_PATH is
@@ -1582,19 +1586,107 @@ class VenueChainRunnerTests(unittest.TestCase):
                 else:
                     self.assertEqual(res["code"], "", res)
 
-    def test_vpgvp1_r1_adversary_pass1_a2_the_generator_is_read_at_import_not_per_call(self) -> None:
-        """r1 adversary pass 1 A2: a preflight call read the generator's bytes inside the caller's deadline-bound planning, with no bound. The generators are now read and
-        parsed once at import: no call made after the import reads them, so deleting them afterwards changes no verdict."""
-        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        body = mod[mod.index("function Get-VenueLegSpecRefusal"):mod.index("function Get-VenueChainOutputRefusal")]
-        for fn in ("Get-VenueGeneratorBindRefusal", "Get-VenuePlaybackGeneratorComboRefusal", "Get-VenuePlaybackTimeBudgetRefusal", "Get-VenueGeneratorArguments"):
-            fb = mod[mod.index("function " + fn):]
-            fb = fb[:fb.index("\n}\n")]
-            body += fb
-        body = re.sub(r"#[^\n]*", "", body)   # the code, not its comments
-        for io in ("ReadAllBytes", "ReadAllText", "Read-VenueGeneratorContract", "ParseFile", "ParseInput", "Get-Content"):
-            with self.subTest(io):
-                self.assertNotIn(io, body)
+    def test_vpgvp1_r2_p2_a3_the_module_reads_nothing_at_import(self) -> None:
+        """r1 adversary pass 2 A3 (r1 pass 1 A2 moved the read to import): the generators were read at module IMPORT with an unbounded ReadAllText, before either runner parsed
+        -DeadlineUtc, and a chain status or rate-table run waited on them too. No top-level statement of the module (outside every function) reads or parses a file now: the
+        read is the first preflight call's, bounded (Get-VenueGeneratorContractSet). Pinned on the module's own AST."""
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        top = self.preflight(
+            f"$a = [Management.Automation.Language.Parser]::ParseFile('{mod}', [ref]$null, [ref]$null); "
+            "$hits = $a.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -or $n -is [Management.Automation.Language.InvokeMemberExpressionAst] }, $true) | "
+            "Where-Object { $p = $_.Parent; $in = $false; while ($p) { if ($p -is [Management.Automation.Language.FunctionDefinitionAst]) { $in = $true; break }; $p = $p.Parent }; -not $in }; "
+            "ConvertTo-Json -Compress -InputObject @($hits | ForEach-Object { if ($_ -is [Management.Automation.Language.CommandAst]) { [string]$_.GetCommandName() } else { [string]$_.Member.Extent.Text } })")
+        self.assertIn("Export-ModuleMember", top)   # the census sees the top level (each name is the COMMAND or METHOD called, never an argument)
+        for io in ("ReadAllBytes", "ReadAllText", "Read-VenueGeneratorContract", "Read-VenueLegSpecBytesWithin", "Get-VenueGeneratorContractSet", "ConvertTo-VenueGeneratorContract",
+                   "ParseFile", "ParseInput", "Get-Content", "OpenRead", "ReadAllLines"):
+            with self.subTest(io=io):
+                self.assertNotIn(io, top)
+
+    def test_vpgvp1_r2_p2_a3_generator_reads_obey_the_callers_deadline_sweep(self) -> None:
+        """r1 adversary pass 2 A3: the generator reads now go through the bounded reader under the caller's -NotAfterUtc (less the 2 s reserve) and -GeneratorReadBoundSec.
+        Swept across the deadline (room -60 .. 300 s, no deadline) and the read bound (-1, 0, 30 s), each in a fresh module instance, with no sleep: a deadline that leaves no
+        room is GENERATOR_READ_TIMEOUT with deadline=true (the chain's fall-through, never a wait), a bound that leaves none is the same code with deadline=false (the cap's),
+        and room under both is a normal verdict. A timed-out read is not kept: the next call with room reads again and judges."""
+        spec = self.case / "a3-sweep.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(room, 30.0, "GENERATOR_READ_TIMEOUT", True) for room in (-60.0, -1.0, 0.0, 1.0, 1.5, 1.9, 2.0)]
+        rows += [(None, 0.0, "GENERATOR_READ_TIMEOUT", False), (None, -1.0, "GENERATOR_READ_TIMEOUT", False), (120.0, 0.0, "GENERATOR_READ_TIMEOUT", False)]
+        rows += [(300.0, 30.0, "", False), (None, 30.0, "", False)]
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        calls = []
+        for room, cap, _code, _dl in rows:
+            na = "$null" if room is None else f"[datetime]::UtcNow.AddSeconds({room})"
+            calls.append(f"Import-Module '{mod}' -DisableNameChecking -Force; $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' "
+                         f"-NotAfterUtc ({na}) -GeneratorReadBoundSec {cap} | Select-Object code, deadline))")
+        # the retry row: one module instance, a deadline already past, then room
+        calls.append(f"Import-Module '{mod}' -DisableNameChecking -Force; $null = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' "
+                     "-NotAfterUtc ([datetime]::UtcNow.AddSeconds(-5)); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' | Select-Object code, deadline))")
+        rows.append(("retry", 30.0, "", False))
+        got = self.preflight(f"$b = [IO.File]::ReadAllBytes('{spec}'); $out = [Collections.Generic.List[object]]::new(); " + "; ".join(calls) + "; ConvertTo-Json -Compress -InputObject @($out)")
+        self.assertEqual(len(got), len(rows))
+        for (room, cap, code, dl), res in zip(rows, got):
+            with self.subTest(room=room, cap=cap):
+                self.assertEqual((res["code"], res["deadline"]), (code, dl), res)
+
+    def test_vpgvp1_r2_p2_a1_the_cpu_pace_ceiling_sweep_against_an_exact_oracle(self) -> None:
+        """r1 adversary pass 2 A1: on a cpu leg the generator raises the time budget's play allowance to the cpu pace ceiling (ceil(Get-GuiSmokePlaySafetyMs -Seconds playSeconds
+        -CpuPaceInformational / 1000)) when the smoke runner declares -CpuPlayPaceInformational, so playSeconds 117 on cpu (3525 s of play, 3618 s fixed) is refused for every
+        clip; the preflight passed it. Swept: cpu playSeconds 20..130 and cuda 3490..3520 against an oracle written from the two functions' formulas (IEEE doubles, as .NET
+        evaluates them): refused iff the fixed smoke time 60 + play + 3 + 30 leaves the 1-byte input no read second under 3600 s (play >= 3507), which also covers the time
+        budget's [ValidateRange(0, 3600)] PlaySeconds."""
+        runner = (DV.parent / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        self.assertRegex(runner, r"\[switch\]\$CpuPlayPaceInformational\b")   # the oracle's premise: the tracked runner declares it
+        gate = (DV.parent / "gui-smoke-length-gate.ps1").read_text(encoding="utf-8")
+        self.assertIn("$script:GuiSmokeCpuInformationalMinPaceFraction = 1.0 / 30.0", gate)
+        self.assertIn("$script:GuiSmokePlaySafetyMarginMs = 15000", gate)
+
+        def refused(ps: int, backend: str) -> bool:
+            play = max(40, ps)
+            if backend == "cpu":
+                play = max(play, math.ceil((math.ceil(max(0.0, float(ps)) * 1000.0 / (1.0 / 30.0)) + 15000) / 1000.0))
+            return 60 + play + 3 + 30 >= 3600
+
+        rows = [(ps, "cpu") for ps in range(20, 131)] + [(ps, "cuda") for ps in range(3490, 3521)]
+        manifest = []
+        for i, (ps, backend) in enumerate(rows):
+            p = self.case / f"a1-{i}.json"
+            p.write_text(json.dumps({**VALID_SPEC, "playSeconds": ps}), encoding="utf-8")
+            manifest.append({"path": str(p), "backend": backend})
+        mf = self.case / "a1-rows.json"
+        mf.write_text(json.dumps(manifest), encoding="utf-8")   # (one row list on disk: the command line stays short)
+        got = self.preflight(f"$out = [Collections.Generic.List[object]]::new(); foreach ($r in @(Get-Content -Raw -LiteralPath '{mf}' | ConvertFrom-Json)) {{ "
+                             "$b = [IO.File]::ReadAllBytes($r.path); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path $r.path -Backend $r.backend -PlannedLegType 'playback').code) }; "
+                             "ConvertTo-Json -Compress -InputObject @($out)")
+        self.assertEqual(len(got), len(rows))
+        flips = 0
+        for (ps, backend), code in zip(rows, got):
+            with self.subTest(playSeconds=ps, backend=backend):
+                self.assertEqual(code, "LEG_SPEC_INVALID" if refused(ps, backend) else "", (ps, backend, code))
+            flips += refused(ps, backend)
+        self.assertTrue(0 < flips < len(rows))   # both sides of the bound on the sweep
+        self.assertFalse(refused(116, "cpu"))
+        self.assertTrue(refused(117, "cpu"))
+        # the finding's own input: the shipped cpu spec with only playSeconds changed
+        shipped = json.loads((DV / "legs" / "m16-1243-cpu-reduced-fullscreen-s4.json").read_text(encoding="utf-8"))
+        res = self.spec_refusal({**shipped, "playSeconds": 117}, backend="cpu")
+        self.assertEqual(res["code"], "LEG_SPEC_INVALID", res)
+        self.assertIn("ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING", res["reason"])
+        self.assertEqual(self.spec_refusal({**shipped, "playSeconds": 116}, backend="cpu")["code"], "")
+
+    def test_vpgvp1_r2_p2_a4_every_leg_child_is_bound_to_the_judged_generator_bytes(self) -> None:
+        """r1 adversary pass 2 A4: the generator could be replaced or deleted after the preflight judged it, and the leg then ran (or refused at bind after the claim) a contract
+        nobody judged. The chain now hands each leg child the sha256 of the generator bytes the plan preflight read (-ExpectPlaybackGeneratorSha256 /
+        -ExpectExportGeneratorSha256), and Invoke-VenueLeg refuses DVE_GENERATOR_CHANGED before it generates anything (test_dual_venue_evidence.py pins that refusal)."""
+        args_log = self.case / "leg-args.log"
+        rd = self.case / "lane-a4"
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary", env=self.env(FAKE_LEG_ARGS_LOG=str(args_log)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        line = args_log.read_text(encoding="utf-8").splitlines()[0].split()
+        bachelor = DV.parent / "bachelor"
+        for flag, gen in (("-ExpectPlaybackGeneratorSha256", "playback-attr-3-cuda-job.ps1"), ("-ExpectExportGeneratorSha256", "export-stage-job.ps1")):
+            with self.subTest(flag):
+                self.assertIn(flag, line)
+                self.assertEqual(line[line.index(flag) + 1], hashlib.sha256((bachelor / gen).read_bytes()).hexdigest())
 
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""

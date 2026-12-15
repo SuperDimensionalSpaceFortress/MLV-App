@@ -19,6 +19,9 @@ _SIBLING_IMPORT = re.compile(r"^\s*Import-Module\s+\(Join-Path\s+\$(?:PSScriptRo
 # a module of a NEIGHBOURING folder, by a relative path that climbs one level: '..\<folder>\<name>.psm1' (imported or read as text)
 # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: or a job generator script ('..\bachelor\playback-attr-3-cuda-job.ps1': VenueLegSpecPreflight.psm1 dry-binds its param block)
 _CROSS_TREE_MODULE = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'(\.\.\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+\.psm?1)'")
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A1): and a script ONE level up that VenueLegSpecPreflight.psm1 reads for the generator's contract
+# ('..\gui-smoke-length-gate.ps1', '..\run-release-gui-smoke.ps1'), declared as $script:Venue<...>Path only (no other '..\X.ps1' a runner names is copied)
+_CROSS_TREE_SCRIPT = re.compile(r"\$script:Venue[A-Za-z]+Path\s*=\s*Join-Path\s+\$PSScriptRoot\s+'(\.\.\\[A-Za-z0-9_.-]+\.ps1)'")
 # a JSON data file a module reads from its OWN folder ('venues.json': DualVenueRunner.psm1 Test-DvLocalReceiptRoot). VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r13 (adversary
 # r12 A2): the runners now refuse when the leg's default strip folder cannot be derived, and a scratch copy with no venue table beside it cannot derive it.
 _SIBLING_DATA = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'([A-Za-z0-9_.-]+\.json)'")
@@ -42,7 +45,8 @@ def cross_tree_modules(source: Path) -> list[str]:
     """The '..\\<folder>\\<name>.psm1' paths `source` and its siblings import or read, relative to `source`'s folder, in first-seen order."""
     found: list[str] = []
     for current in [source, *sibling_modules(source)]:
-        for rel in _CROSS_TREE_MODULE.findall(current.read_text(encoding="utf-8")):
+        text = current.read_text(encoding="utf-8")
+        for rel in [*_CROSS_TREE_MODULE.findall(text), *_CROSS_TREE_SCRIPT.findall(text)]:
             if rel not in found:
                 found.append(rel)
     return found

@@ -74,6 +74,10 @@ param(
     # EXPORT-VENUE-LEG-1 r19 (sol r18 B1): the sha256 of the RAW spec bytes the lease batch's export-budget preflight judged. When given, the bytes this leg reads must be those bytes,
     # or the leg refuses DVE_LEG_SPEC_CHANGED before anything is generated or submitted: a lease is never spent on a spec the budget did not judge. Empty (every other caller): no check.
     [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectSpecSha256 = '',
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): the sha256 of the job generator bytes the caller's preflight judged (VenueLegSpecPreflight.psm1
+    # Get-VenueGeneratorContractSha256). The generator this leg would run must have those bytes, or the leg refuses DVE_GENERATOR_CHANGED before it generates anything.
+    [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectPlaybackGeneratorSha256 = '',
+    [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectExportGeneratorSha256 = '',
     [string]$Actor = '',
     # Where receipts go. Default: <main checkout>\.claude-state\dual-venue\receipts (gitignored). Must sit under a
     # `.claude-state` directory in production (a receipt and its evidence name an owner clip's run).
@@ -701,6 +705,13 @@ try {
         if ($OfflineTestMode -and -not [string]::IsNullOrWhiteSpace($VenueTablePath)) { $gen['VenueTablePath'] = $VenueTablePath }
         $exportGenArgs = Get-DvProp $spec 'generatorArgs'
         if ($null -ne (Get-DvProp $exportGenArgs 'cpuQuiescenceThresholdPercent')) { $gen['CpuQuiescenceThresholdPercent'] = [double]$exportGenArgs.cpuQuiescenceThresholdPercent }
+    }
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): the generator about to run is the one the caller's preflight judged (its bytes' sha256), checked as
+    # the LAST step before it runs; a generator replaced or deleted since that preflight is a typed refusal, never a run on another contract's verdict
+    $expectGeneratorSha = $(if ($isExport) { $ExpectExportGeneratorSha256 } else { $ExpectPlaybackGeneratorSha256 })
+    if ($expectGeneratorSha) {
+        $generatorSha = try { Get-DvSha256OfFile ([IO.Path]::GetFullPath($GeneratorScript)) } catch { '' }
+        if ($generatorSha -cne $expectGeneratorSha) { Stop-Refused 'DVE_GENERATOR_CHANGED' }
     }
     try {
         $genOut = @(& $GeneratorScript @gen)

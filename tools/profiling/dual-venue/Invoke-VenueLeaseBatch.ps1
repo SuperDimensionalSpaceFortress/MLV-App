@@ -1072,7 +1072,8 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
-    'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
+    'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256',   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
+    'Get-BatchNotAfterUtc')   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A3): the generator reads' absolute end
 $script:GuardWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
@@ -1515,6 +1516,13 @@ function Get-SpecReadBoundSec {
     [Math]::Min([double]$cap, ($dl - [DateTime]::UtcNow).TotalSeconds - 2.0)
 }
 
+function Get-BatchNotAfterUtc {
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A3): -DeadlineUtc as the shared preflight's -NotAfterUtc (no read starts or is taken at or after it);
+    # $null (no absolute end, the read bound alone) in a guard worker, which has no deadline in its scope and is itself given up on at its guard budget
+    $dl = Get-Variable -Name deadline -ValueOnly -ErrorAction Ignore
+    $(if ($dl -is [datetime]) { $dl } else { $null })
+}
+
 function Get-SpecDigestKey([string]$Path) {
     # DV-PLANNED-SPEC-HASH-BIND-R9-R2-RESIDUE-1 (adversary pass 2 A3): the key SpecBudgetSha256 / SpecShapeSha256 are read and written under. The maps are ORDINAL (r3 A2: A.json and a.json
     # are two files in a case-sensitive directory), so the key must be the file's own canonical name: the path the file system opens (GetFinalPathNameByHandle: the on-disk case, links
@@ -1607,6 +1615,7 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # r19 (sol r18 B2 sibling :1340): the read is bounded (Read-SpecBytesWithin), by what is left before -DeadlineUtc or by the caller's guard budget; no answer in it is the typed
     # SPEC_READ_TIMEOUT, never a read that holds the batch past its deadline. A read that threw stays what it was (not a JSON object).
     # r20: the read's result is $specRead, never $rd (rd is the rmdir alias the owner-footage route census refuses as a delete primitive, test_dual_venue_owner_footage_gate.py)
+    $readClock = [Diagnostics.Stopwatch]::StartNew()
     $specRead = Read-SpecBytesWithin $Path $(if ($BoundSec -ge 0) { $BoundSec } else { Get-SpecReadBoundSec })
     if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
     if ($specRead.state -cne 'OK') { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }   # a read that threw stays what it was (not a JSON object)
@@ -1615,7 +1624,12 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # and the export budget read these bytes last-wins, the host-load classification takes the strict reader's answer); CPU-DUALISO r6 the shape predicate (-NoEnumerate, as the leg reads
     # it); the schema; the backend; sol r3 second pass A1 / r5 key3 F2 the fields the leg casts before its terminal try. Same codes and the same wording as before.
     if (-not (Get-Command Get-VenueLegSpecRefusal -ErrorAction Ignore)) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone
-    $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $Backend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF)))
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A3): the job generator files the predicate reads on its first call in this runspace are read under
+    # -DeadlineUtc and what is left of THIS call's bound (the guard's budget, or the room before the deadline); no answer is the same typed SPEC_READ_TIMEOUT
+    $genBound = $(if ($BoundSec -ge 0) { $BoundSec - $readClock.Elapsed.TotalSeconds } else { Get-SpecReadBoundSec })
+    $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $Backend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))) `
+        -NotAfterUtc (Get-BatchNotAfterUtc) -GeneratorReadBoundSec $genBound
+    if ($rf.code -ceq 'GENERATOR_READ_TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: $($rf.reason) (the time left before -DeadlineUtc, or the guard's budget); no claim or lease is taken on it" }
     # r19 (sol r18 B1 sibling): the bytes this shape check judged, so the budget preflight can prove it judged the same ones (Get-ExportBudgetRefusal)
     # r20: and the third element of a '' answer, so the content guard compares THESE bytes with the judged ones (one read, after master's own typed refusals)
     if ($rf.judged -and $script:SpecShapeSha256 -is [hashtable]) { $script:SpecShapeSha256[(Get-SpecDigestKey $Path)] = [string]$rf.sha256 }   # (R9-R2 A3: keyed by the file's canonical name)
@@ -1732,7 +1746,10 @@ function Get-ScalarLegShapeRefusal([string]$Path, [string]$LegBackend = $Backend
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8, batch sibling): the rest of what the leg refuses before it generates anything -- the schema, the backend (-Backend, or the
     # entry's; blank = the spec's first, as the leg does), the visual-capture pair, scale, display, card, legId -- by the ONE predicate the -LegPlan route and the chain call, on
     # the same bytes. Before this the scalar and set routes opened a lease on such a spec and the leg ended LEG_FAILED.
-    $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $LegBackend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF)))
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A3): the generator reads bounded as in Get-LegSpecRefusal; no answer is the typed SPEC_READ_TIMEOUT
+    $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $LegBackend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))) `
+        -NotAfterUtc (Get-BatchNotAfterUtc) -GeneratorReadBoundSec (Get-SpecReadBoundSec)
+    if ($rf.code -ceq 'GENERATOR_READ_TIMEOUT') { return "SPEC_READ_TIMEOUT '$Path' cannot be run: $($rf.reason) (the time left before -DeadlineUtc); no claim or lease is taken on it" }
     $(if ($rf.code) { [string]$rf.reason } else { '' })
 }
 
@@ -3194,6 +3211,12 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r3 (adversary pass 2 A2 class): THIS entry's own judged sha256 (every form carries it, and the plan check above proved it is the one its path was bound to)
                 # R10 (key r10 B1): unconditional. Get-UnjudgedSpecRefusal refused an entry with no digest before any claim; a leg is never launched without the bound hash (an empty one fails the leg's own 64-hex pattern)
                 $lArgs += @('-ExpectSpecSha256', [string]$leg.specSha256)
+                # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): and the generator bytes the plan preflight judged (kept from that read: no file is read
+                # here); the leg refuses DVE_GENERATOR_CHANGED before it generates anything when the generator it would run has other bytes
+                foreach ($gk in @(@('playback', '-ExpectPlaybackGeneratorSha256'), @('export', '-ExpectExportGeneratorSha256'))) {
+                    $gSha = Get-VenueGeneratorContractSha256 -Kind $gk[0] -NotAfterUtc (Get-BatchNotAfterUtc) -ReadBoundSec ([Math]::Max(0.0, (Get-SpecReadBoundSec)))
+                    if ($gSha -cmatch '^[0-9a-f]{64}$') { $lArgs += @($gk[1], $gSha) }
+                }
                 if ($SheetCopyDir) { $lArgs += @('-SheetCopyDir', $SheetCopyDir) }
                 if ($ReceiptRoot) { $lArgs += @('-ReceiptRoot', $ReceiptRoot) }   # LEASE-BATCH-RECEIPT-ROOT-1: the one leg call site, so an in-lease retry forwards it too; empty adds no argument
                 L "LEG $($leg.name) RUN batch=$batchNo lease=$($b.leaseId) quietMean=$(Format-Mean $q.mean) roomSec=$room legBudgetSec=$legBudget spec=$($leg.spec) backend=$(if ($leg.backend) { $leg.backend } else { 'spec' })$(if ($legPlanMode) { " arm=$($leg.arm) sourceCommit=$($leg.sourceCommit) buildManifestSha256=$($leg.buildManifestSha256)" })"
