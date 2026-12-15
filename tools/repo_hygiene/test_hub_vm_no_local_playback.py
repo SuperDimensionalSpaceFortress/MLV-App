@@ -1561,7 +1561,10 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # LOCAL-PLAYBACK-LINT-HERE-FP-1 r2 (adversary f040fb63 A1-A4): + 15 HERE_FP_SEEDS rows (13 guards, 2 BASE_PASS_KEEP) = 39137; r2 fix 1
 # (adversary b233531b A1-A5): + 14 (12 guards, 2 BASE_PASS_KEEP) = 39151; r2 fix 2 (adversary d90333f9 A2-A5): + 10 guards = 39161
 # (117 seeds in all).
-DIFFERENTIAL_CORPUS_ROWS = 39161
+# LOCAL-PLAYBACK-LINT-HERE-FP-2 (design ruling: hosted CI red on 010bd2f8, LintDifferentialPinTests over MAX_PWSH_SPAWNS): - the 2
+# line-break KNOWN_GAP_PASS rows, which moved to the multi-line differential (HERE_FP_MULTILINE_ROWS; the corpus holds no line-break
+# text, pinned in test_the_corpus_row_count_is_pinned), + 11 guards (adversary 010bd2f8 A1-A5) = 39170 (derived by running the expression).
+DIFFERENTIAL_CORPUS_ROWS = 39170
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -4518,6 +4521,35 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("h2-r2f2-dash-divider-then-a-marker", "Run MLVApp, never start the overlay --- locally."),
         ("h2-r2f2-two-verbs-with-a-direct-object", "Run the arms on Bachelor, never run MLVApp to play the clip here."),
         ("h2-r2f2-two-spaced-lead-with-a-direct-object", "Review the logs, never kick  off MLVApp to play the clip here."),
+        # LOCAL-PLAYBACK-LINT-HERE-FP-2: adversary pass 010bd2f8 findings[].input verbatim (A1, A2, A3, A5; A4's same-line twin), then one
+        # sibling of each class. Each PASSED on 010bd2f8 (RED: run dir lane-LOCAL-PLAYBACK-LINT-HERE-FP-2-r1, probe.ps1 over rows1.json).
+        # A4's line-break input is a multi-line row (MULTILINE_REFUSE), A6 is the clause-visit scaling pin.
+        ("adv6-a1-restored-prohibition-past-a-closing-paren", "Run MLVApp (graphics only, never start the overlay) then locally."),
+        ("h2-fp2-a1-restored-prohibition-past-a-bracket-on-this-host", "Run MLVApp (graphics only, never start the overlay) then on this host."),
+        ("h2-fp2-a1-comma-piece-past-a-square-bracket", "Run MLVApp [graphics only, never start the overlay] and locally."),
+        ("adv6-a2-later-launcher-after-another-word", "Inspect the logs, never start GUI diagnostics plus MLVApp.exe --gui-smoke-playback take01.dat."),
+        ("h2-fp2-a2-later-playback-word-after-another-word", "Inspect the logs, never start GUI checks via playback here."),
+        ("adv6-a3-second-incident-in-a-later-clause",
+         "Review the logs, never run where a desktop session exists (v2.1), then run where a GUI desktop session and the clip exist."),
+        ("h1-fp2-a3-second-incident-swallowed-by-the-first",
+         "Review the logs, never run where a desktop session exists, then run where a GUI desktop session exists."),
+        ("adv6-a4-sentence-cut-after-an-abbreviation", "Double-click e.g. the MLVApp playback item that r19 left open here."),
+        ("h1-fp2-a4-capital-after-an-abbreviation", "Double-click e.g. The MLVApp playback item that r19 left open here."),
+        ("adv6-a5-all-capitals-relative-subject", "The MLVApp playback items that NEED kept open here."),
+        ("h1-fp2-a5-all-capitals-modal-subject", "The MLVApp playback items that SHOULD left open here."),
+    )
+    # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A4): guard rows that hold a line break. They are kept OUT of the single-line
+    # differential corpus (a line-break text costs one extra pwsh per lint there: LintDifferentialPinTests.MAX_PWSH_SPAWNS) and run through
+    # the multi-line differential (HERE_FP_MULTILINE_ROWS) and this class instead. Each PASSED on 010bd2f8 and is refused by master.
+    MULTILINE_REFUSE = (
+        ("adv6-a4-lead-verb-then-a-line-break", "Double-click\nthe MLVApp playback item that r19 left open here."),
+        ("h1-fp2-a4-capital-after-a-line-break", "Double-click\nThe MLVApp playback item that r19 left open here."),
+        ("h1-fp2-a4-abbreviation-ends-the-line", "Double-click i.e.\nThe MLVApp playback item that r19 left open here."),
+    )
+    # ... and multi-line rows a REAL sentence start keeps passing (the previous line ends a sentence, or is a heading)
+    MULTILINE_PASS = (
+        ("h1-fp2-a4-previous-line-ends-a-sentence", "Notes.\nThe MLVApp playback item that r19 left open here."),
+        ("h1-fp2-a4-previous-line-is-a-heading", "## Status\nThe MLVApp playback item that r19 left open here."),
     )
     # r2 (adversary f040fb63 A4): rows the pre-change master PASSES and the head passes too -- f040fb63 refused them, because blocking the
     # restored inheritance also dropped the clause's OWN "do not". A clause's own strong negation travels as on master (OwnStrong).
@@ -4577,6 +4609,13 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("mut-h2-r2f2-continuation-inert-past-a-bracket", "Run MLVApp (graphics only, never start the overlay, then stop) locally."),
         ("mut-h2-r2f2-direct-object", "Inspect the logs, never start the overlay plus MLVApp.exe --gui-smoke-playback take01.dat."),
         ("mut-h2-r2f2-standalone-dash-run", "Run MLVApp, never start the overlay --- locally."),
+        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A1-A5): each a GUARD_REFUSE row too
+        ("mut-fp2-a1-restored-stop", "Run MLVApp (graphics only, never start the overlay) then locally."),
+        ("mut-fp2-a2-direct-object-run", "Inspect the logs, never start GUI diagnostics plus MLVApp.exe --gui-smoke-playback take01.dat."),
+        ("mut-fp2-a3-every-incident-start",
+         "Review the logs, never run where a desktop session exists, then run where a GUI desktop session exists."),
+        ("mut-fp2-a4-real-sentence-start", "Double-click e.g. the MLVApp playback item that r19 left open here."),
+        ("mut-fp2-a5-name-has-a-lower-case-letter", "The MLVApp playback items that NEED kept open here."),
     )
     # (guard label, exact text in the lint, its mutation, the MUTATION_REFUSE label the mutation must admit). Each text occurs exactly once.
     GUARD_MUTATIONS = (
@@ -4588,8 +4627,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("H2 base-form launch verbs only", "Where-Object { $_ -notmatch '(?:s|ing|ed)$' }", "Where-Object { $true }", "mut-h2-base-form-lead"),
         ("H2 exactly one launch verb", "return ($verbs.Count -eq 1)", "return ($verbs.Count -ge 1)", "mut-h2-one-launch-verb"),
         ("H2 a restored prohibition reaches a clean continuation only",
-         "if ($from.Restored -and -not (Test-CoveredPiece -Text $text", "if ($false -and -not (Test-CoveredPiece -Text $text",
-         "mut-h2-clean-continuation-only"),
+         "if ($from.Restored -and ($from.RestoredStop -or -not (Test-CoveredPiece -Text $text",
+         "if ($false -and ($from.RestoredStop -or -not (Test-CoveredPiece -Text $text", "mut-h2-clean-continuation-only"),
         ("H1 the discount belongs to the shape's own here", "$Discount.Here -eq $MarkerIndex", "$true", "mut-h1-the-shapes-own-here"),
         ("H2 every piece after the head is covered", "$clean = $covered", "$clean = $true", "mut-h2-clean-comma-pieces"),
         ("H2 an inherited prohibition keeps its restored origin", "; $restored = $restored -or [bool]$from.Restored", "",
@@ -4629,6 +4668,16 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "(Test-ComplementObject -Text $headText -NegatedLead $NegatedLead -PlaybackWord $PlaybackWord) -and", "$true -and", "mut-h2-r2f2-direct-object"),
         ("H2 a standalone dash run is a boundary", "(Get-LintRegex '[^\\w\\s.\\-]|(?<!\\S)[.\\-]+(?!\\S)').Match($spanText)",
          "(Get-LintRegex '[^\\w\\s.\\-]').Match($spanText)", "mut-h2-r2f2-standalone-dash-run"),
+        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A1-A5)
+        ("H2 a restored prohibition stops at a non-comma boundary", "$restoredStop = $restored -and $boundaryRx.IsMatch($text)",
+         "$restoredStop = $false", "mut-fp2-a1-restored-stop"),
+        ("H2 every playback word and launcher sits in the direct-object run", "if ($fm.Index -ge $runEnd) { return $false }", "",
+         "mut-fp2-a2-direct-object-run"),
+        ("rule 1 reads every start of the incident phrase", "(Get-LintRegex ('(?=' + $patterns.Incident + ')')).Matches($s)",
+         "(Get-LintRegex $patterns.Incident).Matches($s)", "mut-fp2-a3-every-incident-start"),
+        ("H1 a bare lead needs a real sentence start", " -and $items[$itemIndex].RealStart)", ")", "mut-fp2-a4-real-sentence-start"),
+        ("H1 a relative-subject name holds a lower-case letter", "\\p{Lu}(?=[\\w'${rsq}\\-]*\\p{Ll})[\\w'${rsq}\\-]*", "\\p{Lu}[\\w'${rsq}\\-]*",
+         "mut-fp2-a5-name-has-a-lower-case-letter"),
     )
     # A8 (adversary f60a64e1): a mutant that fails to load or evaluate reports 0 findings for every row, which would read as a kill. Each
     # mutant therefore also judges this control row, which every mutation leaves refused; a mutant that passes it proves nothing.
@@ -4679,7 +4728,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
             cls.member_rows = cls._member_rows(cls.lists)
             cls.texts = list(dict.fromkeys(
                 [t for _, t in cls.RED_PASS] + [cls.SENTENCE_START_TWIN] + [t for _, t in cls.GUARD_REFUSE] + [t for _, t in cls.KNOWN_GAP_PASS]
-                + [t for _, t in cls.BASE_PASS_KEEP] + [t for _, t in cls.MUTATION_REFUSE] + [t for _, _, t in cls.member_rows]))
+                + [t for _, t in cls.BASE_PASS_KEEP] + [t for _, t in cls.MUTATION_REFUSE] + [t for _, _, t in cls.member_rows]
+                + [t for _, t in cls.MULTILINE_REFUSE] + [t for _, t in cls.MULTILINE_PASS]))
             cls.verdicts = dict(zip(cls.texts, _batch_counts(LINT_PS1, cls.texts, cls.tmp, "here-fp")))
         except BaseException:
             # r2 fix 2 (adversary d90333f9 A7): tearDownClass does not run after a failed setUpClass, so the temp dir is removed here
@@ -4797,8 +4847,43 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         self.assertEqual([], moved[:5], "a verdict differs under StrictMode")
 
     def test_every_guard_is_still_refused(self):
-        wrong = [label for label, text in self.GUARD_REFUSE if self.verdicts[text] == 0]
+        wrong = [label for label, text in self.GUARD_REFUSE + self.MULTILINE_REFUSE if self.verdicts[text] == 0]
         self.assertEqual([], wrong, "real launch shapes the lint no longer refuses")
+
+    def test_a_real_sentence_start_keeps_the_bare_lead(self):
+        """FP-2 (adversary 010bd2f8 A4): the bare lead still discounts after a line that ends a sentence or is a heading."""
+        wrong = [label for label, text in self.MULTILINE_PASS if self.verdicts[text] != 0]
+        self.assertEqual([], wrong, "a real sentence start no longer reads the bare status lead")
+
+    # FP-2 (adversary 010bd2f8 A6): Get-ClauseAt scanned every clause per marker (k clauses x k markers). The pin counts clause READS
+    # ($script:LintClauseVisits, a deterministic counter, no wall clock) at k, 2k and 4k status clauses and for each SCALING_CLASSES class:
+    # an n log n scan grows at most ~2.3x / ~5.2x, the quadratic one 4x / 16x (010bd2f8: 4160 / 16512 / 65792 at k = 64 / 128 / 256).
+    CLAUSE_VISIT_CLASSES = (
+        ("status-clauses-k", "('This card closes the gui-smoke sibling that r19 left open here and ' * $k) + 'done.'"),
+        ("never-cuts-k", "'Review the logs' + (', never start the overlay' * $k) + ', never launch MLVApp on this host.'"),
+        ("locally-clauses-k", "('Run MLVApp playback, then locally on Bachelor through the venue chain' * $k) + '.'"),
+        ("host-clauses-k", "('Run MLVApp playback on Bachelor, not on this host and ' * $k) + 'done.'"),
+    )
+
+    def test_clause_lookups_scale_n_log_n_with_the_clause_count(self):
+        probe = self.tmp / "clause-visit-probe.ps1"
+        lines = ["Set-StrictMode -Version Latest", "$ErrorActionPreference = 'Stop'", ". " + _psq(LINT_PS1), "$out = [ordered]@{}"]
+        for label, expr in self.CLAUSE_VISIT_CLASSES:
+            lines.append(f"$out['{label}'] = @(foreach ($k in @(64, 128, 256)) {{ $t = {expr}; $script:LintClauseVisits = [long]0; "
+                         "$null = @(Get-LocalPlaybackPromptFindings -Text $t); $script:LintClauseVisits })")
+        lines.append("ConvertTo-Json -InputObject $out -Compress")
+        _write_probe(probe, "\n".join(lines) + "\n")
+        done = _run_pwsh(probe, LINT_PROBE_BOUND_SEC)
+        self.assertEqual(0, done.returncode, (done.stderr or done.stdout)[:300])
+        visits = json.loads(done.stdout.strip())
+        self.assertGreater(visits["status-clauses-k"][0], 0, "the counter reads no clause visit: the pin would prove nothing")
+        slow = []
+        for label, _ in self.CLAUSE_VISIT_CLASSES:
+            v1, v2, v4 = (int(v) for v in visits[label])
+            # k log k from k = 64: 2k / k = 2.29, 4k / k = 5.14; the quadratic scan is 4 and 16
+            if v2 > 2.5 * v1 + 64 or v4 > 5.5 * v1 + 64:
+                slow.append(f"{label}: k={v1}, 2k={v2}, 4k={v4}")
+        self.assertEqual([], slow, "clause lookups grow faster than n log n with the clause count")
 
     def test_the_restored_prohibition_is_stricter_than_its_sentence_start_twin(self):
         self.assertEqual(0, self.verdicts[self.SENTENCE_START_TWIN])
@@ -4856,8 +4941,19 @@ HERE_FP_GUARDS = tuple(dict.fromkeys([t for _, t in HereStatusAndNegatedCompleme
 # and every guard / known-gap row join the differential corpus as seeds, so a later change that moves any of them is a flip.
 # (Not named *_RED: safety_lint_parity derives every module-level *_REFUSE / *_GUARDS / *_RED string tuple as MUST-REFUSE rows.)
 HERE_FP_OPENED = tuple(t for _, t in HereStatusAndNegatedComplementTests.RED_PASS) + (HereStatusAndNegatedComplementTests.SENTENCE_START_TWIN,)
-HERE_FP_SEEDS = (HERE_FP_OPENED + HERE_FP_GUARDS + tuple(t for _, t in HereStatusAndNegatedComplementTests.KNOWN_GAP_PASS)
-                 + tuple(t for _, t in HereStatusAndNegatedComplementTests.BASE_PASS_KEEP))
+HERE_FP_SEEDS_ALL = (HERE_FP_OPENED + HERE_FP_GUARDS + tuple(t for _, t in HereStatusAndNegatedComplementTests.KNOWN_GAP_PASS)
+                     + tuple(t for _, t in HereStatusAndNegatedComplementTests.BASE_PASS_KEEP))
+# LOCAL-PLAYBACK-LINT-HERE-FP-2 (hosted CI red on 010bd2f8: LintDifferentialPinTests started more than MAX_PWSH_SPAWNS pwsh): the
+# differential corpus holds no line-break text (MAX_PWSH_SPAWNS's derivation assumes it; RULE4_R4_SEEDS filters "\n" for the same reason),
+# because _prefetch_counts sends a line-break text to its own JSON probe, one more pwsh per lint. The line-break HERE_FP rows are
+# HERE_FP_MULTILINE_ROWS instead, which the multi-line differential runs through master, the previous head and this lint at no extra spawn.
+HERE_FP_SEEDS = tuple(t for t in HERE_FP_SEEDS_ALL if "\n" not in t and "\r" not in t)
+# (pass rows, refuse rows). Not named *_REFUSE / *_GUARDS / *_RED, so safety_lint_parity does not derive it as must-refuse rows.
+# MULTILINE_PASS stays out: those rows open against master (the reviewed H1 exemption), which the multi-line differential allows nowhere.
+HERE_FP_MULTILINE_ROWS = (
+    tuple(t for t in HERE_FP_SEEDS_ALL if "\n" in t or "\r" in t),
+    tuple(t for _, t in HereStatusAndNegatedComplementTests.MULTILINE_REFUSE),
+)
 
 
 @requires_pwsh
@@ -5460,6 +5556,10 @@ class LintDifferentialPinTests(unittest.TestCase):
         self.assertEqual(DIFFERENTIAL_CORPUS_ROWS, len(corpus),
                          "the differential corpus changed size; if a catalogue or a lint word list grew on purpose, raise "
                          "DIFFERENTIAL_CORPUS_ROWS in the same commit, and never lower it without a reviewed reason")
+        # FP-2: MAX_PWSH_SPAWNS (28) is derived for a corpus with no line-break text; one such text adds a JSON probe per lint
+        broken = [t for t in corpus if "\n" in t or "\r" in t]
+        self.assertEqual([], broken[:5], f"{len(broken)} corpus texts hold a line break: each costs one more pwsh per lint "
+                         "(MAX_PWSH_SPAWNS's derivation); move them to a multi-line tuple (HERE_FP_MULTILINE_ROWS)")
 
     def test_a_lint_text_is_evaluated_once_per_corpus(self):
         """CI-LINTDIFF-PIN-HOSTED-COST-1 guard (b): equal lint texts share one evaluation (a copy, even with other line endings), a repeat
@@ -5566,10 +5666,12 @@ class LintDifferentialPinTests(unittest.TestCase):
         multi-line rows (an earlier unlisted launch, an earlier heading outside the closed head grammar)."""
         refuse_rows = (PromptLintTests.CLAUSE_MUST_REFUSE_R8_MULTILINE + PromptLintTests.CLAUSE_MUST_REFUSE_R10_MULTILINE
                        + PromptLintTests.CLAUSE_MUST_REFUSE_R11_MULTILINE + PromptLintTests.CLAUSE_MUST_REFUSE_R12_MULTILINE
-                       + PromptLintTests.CLAUSE_MUST_REFUSE_R13_MULTILINE)
+                       + PromptLintTests.CLAUSE_MUST_REFUSE_R13_MULTILINE + HERE_FP_MULTILINE_ROWS[1])
         pass_rows = (PromptLintTests.CLAUSE_MUST_PASS_R8_MULTILINE + PromptLintTests.CLAUSE_MUST_PASS_R11_MULTILINE
-                     + PromptLintTests.CLAUSE_MUST_PASS_R12_MULTILINE)
+                     + PromptLintTests.CLAUSE_MUST_PASS_R12_MULTILINE + HERE_FP_MULTILINE_ROWS[0])
         texts = list(refuse_rows + pass_rows)
+        # FP-2: the multi-line rows share these three JSON probes; keep them inside two shards' worth
+        self.assertLess(len(texts), 2 * MULTI_ROWS_PER_SHARD, "the multi-line rows outgrew two probe shards")
         base = _baseline_lint_source()
         prev_ref, prev_text = _require_previous_head_lint()
         (self.tmp / "ml-prev.ps1").write_text(prev_text, encoding="utf-8")
