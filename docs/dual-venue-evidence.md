@@ -627,12 +627,16 @@ the generator's `-DisplayMode windowed`; `fullscreen` passes nothing, so a full-
 * **A fullscreen leg must prove its window was the OS foreground** (VENUE-LEG-FOREGROUND-VERIFIED-GATE-1, after e0ae29e4 logged `gui_smoke.foreground_request requested=1 verified=0` twice
   and its `PRESENTMON_UNAVAILABLE` was counted as a product `FAIL`). The `foreground` block, next to `display` (`Get-DvForegroundEvidence`), reads the app's own records: the **last**
   `gui_smoke.foreground_request` (the app logs it before and after the placement) and the measured session's `playback_smoke.foreground`. It **applies** only when fullscreen was requested AND
-  observed. It then ends `INVALID` with `FOREGROUND_NOT_VERIFIED` in `outcomeDetail`, never `PASS` or `FAIL`, when: the last request says `verified=0`; the session record has `telemetry_enabled=1`
-  and `foreground_at_begin` or `foreground_at_gate` is not 1 or `foreground_lost_count` is not 0 (an absent, duplicated or unreadable value counts the same); or **no request record is present**
-  (fail closed: the build that logs a fullscreen placement logs that line too). A malformed request record is also unreadable (verdict `UNKNOWN`). An absent session record does not block by itself.
+  observed (and, fail closed, when the observed mode is `UNKNOWN` but the record bodies hold a placement record). It then ends `INVALID` with `FOREGROUND_NOT_VERIFIED` in `outcomeDetail`,
+  never `PASS` or `FAIL`, when: **no request record follows the placement** (fail closed: since 5ed0a3542 the app logs the request before and after the placement, and the placement line came a
+  day later in 458da65bf), or a request record is malformed (verdict `UNKNOWN`); the last request, or any request after the placement, says `verified=0`; or a measured-session record
+  does not say exactly `telemetry_enabled=1 foreground_at_begin=1 foreground_at_gate=1 foreground_lost_count=0` (the app writes that record only with telemetry on). Every such record must pass,
+  and a missing key, a repeated key, a non-canonical session id, or anything outside the app's grammar (lower-case keys, decimal or `WxH` values, single spaces, no `=` in a cut location) counts the
+  same (`NOT_VERIFIED`). Values compare ordinally. An absent session record does not block by itself.
   A **windowed** leg is recorded, not gated (`NOT_APPLICABLE`; follow-up card VENUE-LEG-FOREGROUND-WINDOWED-1). An **export** leg has no display block and does not apply. Venue outcomes such as
   `VENUE_UNHEALTHY` keep their outcome, and the block is still recorded. `Test-DvReceiptValid` re-derives the verdict from the hashed log, whether or not the receipt has the block
-  (`FOREGROUND_NOT_VERIFIED`, and `FOREGROUND_NOT_FROM_EVIDENCE` when a stored `verdict` or `requestVerified` disagrees with the log).
+  (`FOREGROUND_NOT_VERIFIED`; `FOREGROUND_NOT_FROM_EVIDENCE` when any member of a stored block, or an extra member, disagrees with the log; `FOREGROUND_DUPLICATE_MEMBER` when the receipt
+  text names `foreground`, or a member inside it, twice).
 * **The standard leg set** is `legsets/display-matrix.json`: the owner clip M16-1243, Look Assist Cinematic, `{fullscreen, windowed}` x `{scale 1 = full, 2 = half, 4 = quarter}` x `{cuda, cpu}` = **12 cells**.
   Each cell is an ordinary committed leg spec (`legs/m16-1243-display-<mode>-s<scale>.json`, six specs, each listing both backends); the set only names them. Why a set file and not one matrix spec the
   runner expands: a receipt is bound to a committed spec by its sha256 (`Find-DvCommittedLegSpec`), so a cell that is not a committed spec could never validate. The CUDA texture route honours scales 2 and 4
@@ -897,7 +901,7 @@ block stays a recorded, unbound claim: never a verdict input.
 | `MEASUREMENT_CAPTURED` (exit 0, valid oracle verdict, the job's own `sourceFrames` block) | `PASS` or `FAIL` from the role/backend criteria |
 | `MEASUREMENT_CAPTURED` whose rendered playback scale is not the leg's accepted one, or cannot be read from the run log (checked before everything below) | `SCALE_NOT_HONOURED` (no signal; both numbers in `outcomeDetail`) |
 | a `PASS`/`FAIL` whose leg ran in a display mode other than the one it names (a requested-windowed leg that ran full screen), or names a mode the run log cannot confirm (`DISPLAY_MODE_NOT_HONOURED`; see *Display matrix*) | `INVALID` (no signal; both modes in `outcomeDetail`) |
-| a `PASS`/`FAIL` of a fullscreen leg (requested and observed) whose run log does not prove the app window was the OS foreground: the last `gui_smoke.foreground_request` says `verified=0` or is absent or unreadable, or the measured session's `playback_smoke.foreground` is not at begin=1, gate=1, lost=0 (`FOREGROUND_NOT_VERIFIED`; windowed is recorded, not gated; export does not apply; see *Display matrix*) | `INVALID` (no signal; the field and value in `outcomeDetail`) |
+| a `PASS`/`FAIL` of a fullscreen leg (requested and observed) whose run log does not prove the app window was the OS foreground: no readable `gui_smoke.foreground_request` follows the placement, or one after it says `verified=0`, or a measured-session `playback_smoke.foreground` record is not telemetry=1, begin=1, gate=1, lost=0 (`FOREGROUND_NOT_VERIFIED`; windowed is recorded, not gated; export does not apply; see *Display matrix*) | `INVALID` (no signal; the field and value in `outcomeDetail`) |
 | `MEASUREMENT_CAPTURED` for a LOOK leg whose venue could not compose the contact sheet (`CONTACT_SHEET_COMPOSE_UNAVAILABLE`: no Python + Pillow) | `VENUE_TOOLING` (raw frames kept locally; a venue condition) |
 | `MEASUREMENT_CAPTURED` with a non-zero exit, `FIXTURE_REHEARSAL_CAPTURED`, `SOURCE_FRAMES_INVALID`, or a smoke refusal of the length class (`PLAY_WINDOW_TOO_SHORT`, `CLIP_TOO_SHORT`, `INVALID_LOOPED`, ...); or a PASS/FAIL whose receipt lacks a valid oracle verdict | `INVALID` |
 | `VENUE_NOT_QUIESCENT` | `VENUE_NOT_QUIESCENT` |
