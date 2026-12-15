@@ -17,7 +17,7 @@ $g = $A.Gate
 [Threading.Monitor]::Enter($g['lock'])
 try {
     if (-not $g['expired']) {
-        $endSeen = ($g['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $g['endTicks']); $capSeen = ($g['sw'].ElapsedMilliseconds -ge $g['capMs'])
+        $endSeen = ($g['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $g['endTicks']); $capSeen = ($g['sw'].Elapsed.TotalMilliseconds -ge $g['capMs'])
         if ($endSeen -and $capSeen) { $g['reason'] = $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }); $g['expired'] = $true }
         elseif ($endSeen) { $g['reason'] = 'DEADLINE'; $g['expired'] = $true }
         elseif ($capSeen) { $g['reason'] = 'TIMEOUT'; $g['expired'] = $true }
@@ -25,8 +25,9 @@ try {
     $closed = [bool]$g['expired']
 } finally { [Threading.Monitor]::Exit($g['lock']) }
 if ($closed) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_' + $(if ($g['reason'] -ceq 'TIMEOUT') { 'TIMEOUT' } else { 'DEADLINE' }) + ' the leg-set planner module was not loaded: the gate had closed' } }
-# ('dv-legset-plan-worker': DualVenueRunner.psm1 then loads no host module of its own in here)
-try { $m = Import-Module -Name $ModulePath -ArgumentList 'dv-legset-plan-worker' -PassThru -Force -DisableNameChecking }
+# (this runspace's own global: DualVenueRunner.psm1 then loads no host module in here. r2 fix 2, adversary 111b87c7 A9: never -ArgumentList, which a default value could bind)
+$global:DvLegSetPlanWorkerRunspace = $true
+try { $m = Import-Module -Name $ModulePath -PassThru -Force -DisableNameChecking }
 catch { return [pscustomobject]@{ plan = $null; error = "DVE_LEGSET_UNREADABLE the leg-set planner module '$ModulePath' could not be loaded ($($_.Exception.Message -replace '\s+', ' '))" } }
 # r2 (adversary dc761279 A8): a module that loads but lacks the entry (a file replaced under its path) is a typed answer too, never a raw error across the runspace boundary
 try { & $m { param($a) Invoke-DvLegSetPlanWorker @a } $A }

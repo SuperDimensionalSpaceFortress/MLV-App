@@ -122,7 +122,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Set') {
     if ($HealthOnly) { throw 'DVE_LEGSET_HEALTH_ONLY_REFUSED -HealthOnly probes one venue for one leg; run it with -LegSpec' }
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was
     # abandoned at its cap ends this process at once (no VenueChain is loaded here yet, so Complete-VenueProcess cannot): the host would otherwise wait for the stuck read at exit
-    try { $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -ReadDelayMs 0 -TestSeam $null }
+    try { $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -NotAfterUtc $null -ReadCapSec 120.0 -ReadDelayMs 0 -TestSeam $null }   # (r2 fix 2, adversary 111b87c7 A9: the bound explicit too)
     catch {
         if ((Get-DvLegSetPlanAbandonedCount) -gt 0) { [Console]::Error.WriteLine([string]$_.Exception.Message); [Console]::Out.Flush(); [Console]::Error.Flush(); [Environment]::Exit(1) }
         throw

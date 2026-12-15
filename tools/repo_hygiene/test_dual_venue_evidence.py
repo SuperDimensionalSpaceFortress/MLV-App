@@ -7584,6 +7584,88 @@ exit 0
                 self.assertIn("-TestSeam $null", line, f"{name}: {line.strip()}")
                 self.assertIn("-ReadDelayMs ", line, f"{name}: {line.strip()}")
 
+    # r2 fix 2 (adversary pass 5, 111b87c7): each row below is RED on 111b87c7.
+    def test_legset_planner_r2b_a1_every_fixture_closure_copies_the_planner_host(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A1: the host import sat inside an if on one line, so sibling_modules missed it and every copied batch/chain/leg fixture
+        failed its import before the behaviour under test)."""
+        from tools.repo_hygiene.venue_fixture_modules import sibling_modules
+        for name in ("Invoke-VenueLeaseBatch.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeg.ps1", "DualVenueRunner.psm1"):
+            with self.subTest(name):
+                self.assertIn(DV / "DvLegSetPlanHost.psm1", sibling_modules(DV / name))
+
+    def test_legset_planner_r2b_a3_a_caller_held_past_the_end_creates_no_worker(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A3: after a hold past the gate's end the caller still created and opened the worker runspace before it asked the gate again)."""
+        dv = self.mutated_runner([])
+        script = (f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"try {{ $null = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(4)) -TestSeam @{{ holdBeforeStartMs = 3000 }}; $m = 'planned' }} catch {{ $m = $_.Exception.Message }}\n"
+                  "[ordered]@{ msg = $m; abandoned = (Get-DvLegSetPlanAbandonedCount) } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+        self.assertTrue(str(got.get("msg", "")).startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertEqual(int(got.get("abandoned", -1)), 0, "a worker was created after the gate's end")
+
+    def test_legset_planner_r2b_a4_a_worker_holding_the_gate_lock_never_holds_the_waiter(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A4: the waiter's Monitor.Enter blocked for as long as a paused worker held the gate lock, across both ends)."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "  $holder = [powershell]::Create(); [void]$holder.AddScript('param($l) [Threading.Monitor]::Enter($l); [Threading.Thread]::Sleep(30000)').AddArgument($g['lock']); $h = $holder.BeginInvoke()\n"
+                  "  [Threading.Thread]::Sleep(1000); $g['endTicks'] = [DateTime]::UtcNow.AddSeconds(-1).Ticks; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "  $why = Test-DvLegSetPlanGate -Gate $g; Close-DvLegSetPlanGate -Gate $g -Reason $why\n"
+                  "  [ordered]@{ why = $why; ms = $sw.ElapsedMilliseconds; expired = [bool]$g['expired'] } | ConvertTo-Json -Compress }\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("{") else {}
+        self.assertEqual(got.get("why"), "DEADLINE", proc.stdout + proc.stderr)
+        self.assertLess(int(got.get("ms", 99999)), 5000, "the waiter waited on the worker's lock")
+        self.assertTrue(got.get("expired"), got)
+
+    def test_legset_planner_r2b_a5_the_room_left_keeps_its_fraction_of_a_millisecond(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A5: ElapsedMilliseconds truncated 999.75 ms to 999, so 1 ms was granted with 0.25 ms left)."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { $g = New-DvLegSetPlanGate -NotAfterUtc $null -CapSec 1 -LegSetPath 'x' -Seam @{}\n"
+                  "  $g['sw'] = [pscustomobject]@{ ElapsedMilliseconds = [long]999; Elapsed = [TimeSpan]::FromTicks(9997500) }\n"
+                  "  $left = Get-DvLegSetPlanGateLeftMs -Gate $g; '{0}|{1}' -f $left.ToString([Globalization.CultureInfo]::InvariantCulture), (Get-DvLegSetPlanWaitSliceMs -LeftMs $left) }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        self.assertEqual(proc.stdout.strip(), "0.25|0", proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2b_a8_a_worker_answer_of_any_other_shape_is_typed_unreadable(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A8: a worker entry answering 42 made the strict-mode .error read throw raw)."""
+        for body in ("function Invoke-DvLegSetPlanWorker { 42 }", "function Invoke-DvLegSetPlanWorker { [pscustomobject]@{ plan = $null; error = $null } }"):
+            with self.subTest(body):
+                self.make_harness()
+                dv = self.mutated_runner([])
+                mod = str(dv / "DualVenueRunner.psm1").replace("'", "''")
+                script = (f"Import-Module '{mod}' -Force\n[IO.File]::WriteAllText('{mod}', '{body.replace(chr(39), chr(39) * 2)}')\n"
+                          f"try {{ $null = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60; 'planned' }} catch {{ $_.Exception.Message }}")
+                proc = run_pwsh(["-Command", script], timeout=180)
+                self.assertTrue(proc.stdout.strip().startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2b_a9_no_default_parameter_value_reaches_the_single_leg_bound_or_the_host_load(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A9: Invoke-VenueLeg left -NotAfterUtc and -ReadCapSec to defaults, and a default Import-Module:ArgumentList skipped the host)."""
+        leg = [l for l in (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8").splitlines() if "Get-DvLegSetPlan " in l and not l.lstrip().startswith("#")]
+        self.assertTrue(leg and all("-NotAfterUtc $null" in l and "-ReadCapSec " in l for l in leg), leg)
+        dv = self.mutated_runner([])
+        _, msg, _ = self.planner_outcome(dv, "", prelude="$PSDefaultParameterValues['Import-Module:ArgumentList'] = 'dv-legset-plan-worker'\n")
+        self.assertTrue(msg.startswith("planned 6 "), msg)
+
+    def test_legset_planner_r2b_a11_a_mutation_seam_touches_only_a_file_of_the_set_tree(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A11: linkStep deleted an unrelated file before an empty link target failed the flip)."""
+        dv = self.mutated_runner([])
+        notes = self.tmp / "unrelated-notes.txt"
+        notes.write_text("keep me", encoding="utf-8")
+        target = str(notes).replace("'", "''")
+        for seam in (f"@{{ linkStep = 'set-exists'; linkPath = '{target}'; linkTo = '' }}", f"@{{ vanishStep = 'set-exists'; vanishPath = '{target}' }}"):
+            with self.subTest(seam):
+                proc, msg, _ = self.planner_outcome(dv, f"-ReadCapSec 30 -TestSeam {seam}")
+                self.assertTrue(notes.exists(), "the seam moved or deleted a file outside the set's tree")
+                self.assertTrue(msg.startswith("DVE_LEGSET_USAGE "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2b_a12_the_public_delay_range_is_the_seam_range(self) -> None:
+        """RED on 111b87c7 (adversary 111b87c7 A12: -ReadDelayMs took up to 3600000 at its binder, then the seam range refused it)."""
+        dv = self.mutated_runner([])
+        proc, msg, _ = self.planner_outcome(dv, "-ReadCapSec 10 -ReadDelayMs 600001")
+        self.assertIn("ReadDelayMs", msg, proc.stdout + proc.stderr)
+        self.assertFalse(msg.startswith("DVE_LEGSET_USAGE the offline seam"), msg)
+
     def test_legset_planner_r2_a12_a_seam_value_out_of_range_is_refused_before_any_step(self) -> None:
         """RED on 139ffb0f8 (adversary 034e4899 A12: an unchecked [int] cast of 2147483648 threw raw after the worker completed, past the disposal)."""
         dv = self.mutated_runner([])

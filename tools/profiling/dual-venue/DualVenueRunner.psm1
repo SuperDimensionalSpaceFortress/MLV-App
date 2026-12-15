@@ -3030,7 +3030,8 @@ function New-DvLegSetPlanGate {
 function Get-DvLegSetPlanGateLeftMs {
     # what is left before the gate's nearer end (the cap on the monotonic clock, the absolute end on the wall clock), in ms, never below 0
     param([Parameter(Mandatory)][hashtable]$Gate)
-    $left = [double]$Gate['capMs'] - $Gate['sw'].ElapsedMilliseconds
+    # (r2 fix 2, adversary 111b87c7 A5: the elapsed time keeps its fraction; ElapsedMilliseconds truncated 999.75 ms to 999 and granted 1 ms with 0.25 ms left)
+    $left = [double]$Gate['capMs'] - $Gate['sw'].Elapsed.TotalMilliseconds
     if ($Gate['endTicks'] -gt 0) { $left = [Math]::Min($left, ($Gate['endTicks'] - [DateTime]::UtcNow.Ticks) / [TimeSpan]::TicksPerMillisecond) }
     [Math]::Max(0.0, $left)
 }
@@ -3042,26 +3043,40 @@ function Test-DvLegSetPlanGate {
     the reason is the one observed when the gate closed, so a wall clock stepped back afterwards can neither reopen it nor turn a deadline into a cap timeout.
     #>
     param([Parameter(Mandatory)][hashtable]$Gate)
-    [Threading.Monitor]::Enter($Gate['lock'])
+    # r2 fix 2 (adversary 111b87c7 A4): the lock is TAKEN WITH A BOUND. A worker paused while it holds the lock never holds the waiter: once either end is seen passed and the lock
+    # is still not free, the reason is judged here from the clocks and latched without it (each hashtable write is atomic; reason is written before expired)
+    $taken = $false
     try {
+        while (-not ($taken = [Threading.Monitor]::TryEnter($Gate['lock'], 10))) {
+            if ($Gate['expired']) { return [string]$Gate['reason'] }
+            $why = Get-DvLegSetPlanGateClosedReason -Gate $Gate
+            if ($why) { $Gate['reason'] = $why; $Gate['expired'] = $true; return $why }
+        }
         if ($Gate['expired']) { return [string]$Gate['reason'] }
-        $why = ''
-        $endSeen = ($Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $Gate['endTicks'])
-        $capSeen = ($Gate['sw'].ElapsedMilliseconds -ge $Gate['capMs'])
-        # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
-        if ($endSeen -and $capSeen) { $why = $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
-        elseif ($endSeen) { $why = 'DEADLINE' }
-        elseif ($capSeen) { $why = 'TIMEOUT' }
+        $why = Get-DvLegSetPlanGateClosedReason -Gate $Gate
         if ($why) { $Gate['reason'] = $why; $Gate['expired'] = $true }
         $why
-    } finally { [Threading.Monitor]::Exit($Gate['lock']) }
+    } finally { if ($taken) { [Threading.Monitor]::Exit($Gate['lock']) } }
+}
+
+function Get-DvLegSetPlanGateClosedReason {
+    # '' while both ends are ahead, else the one that ran out: DEADLINE (the absolute end seen reached) or TIMEOUT (the monotonic cap). Judges only; latches nothing.
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $endSeen = ($Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $Gate['endTicks'])
+    $capSeen = ($Gate['sw'].Elapsed.TotalMilliseconds -ge $Gate['capMs'])
+    # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
+    if ($endSeen -and $capSeen) { return $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
+    if ($endSeen) { return 'DEADLINE' }
+    if ($capSeen) { return 'TIMEOUT' }
+    ''
 }
 
 function Close-DvLegSetPlanGate {
-    # the waiter gave up (or the plan ended): close the gate with the reason it saw, so the worker starts no further step
+    # the waiter gave up (or the plan ended): close the gate with the reason it saw, so the worker starts no further step. r2 fix 2 (adversary 111b87c7 A4): a lock held by a
+    # paused worker is waited for at most 10 ms; the close is then written without it (reason before expired), so the waiter never waits on the worker
     param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Reason)
-    [Threading.Monitor]::Enter($Gate['lock'])
-    try { if (-not $Gate['expired']) { $Gate['reason'] = $Reason; $Gate['expired'] = $true } } finally { [Threading.Monitor]::Exit($Gate['lock']) }
+    $taken = [Threading.Monitor]::TryEnter($Gate['lock'], 10)
+    try { if (-not $Gate['expired']) { $Gate['reason'] = $Reason; $Gate['expired'] = $true } } finally { if ($taken) { [Threading.Monitor]::Exit($Gate['lock']) } }
 }
 
 function Get-DvLegSetPlanGateRefusal {
@@ -3088,6 +3103,17 @@ function Assert-DvLegSetPlanGate {
     if ($delay -gt 0) {
         Start-Sleep -Milliseconds $delay
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    }
+    # r2 fix 2 (adversary 111b87c7 A11): a mutation seam acts only on a file of the planned set's own tree (the folder above legsets/), and a link flip needs a target, checked
+    # BEFORE anything is moved or deleted
+    foreach ($pair in @(@('vanishStep', 'vanishPath'), @('linkStep', 'linkPath'))) {
+        if (-not ($seam[$pair[0]] -and [string]$seam[$pair[0]] -ceq $StepId)) { continue }
+        $tree = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$Gate['legSet']))).TrimEnd('\') + '\'
+        $target = [string]$seam[$pair[1]]
+        if ([string]::IsNullOrWhiteSpace($target) -or -not [IO.Path]::GetFullPath($target).StartsWith($tree, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "DVE_LEGSET_USAGE the offline seam $($pair[1]) is not a file of the planned set's tree '$tree'"
+        }
+        if ($pair[0] -ceq 'linkStep' -and [string]::IsNullOrWhiteSpace([string]$seam['linkTo'])) { throw 'DVE_LEGSET_USAGE the offline seam linkTo names no link target' }
     }
     if ($seam['vanishStep'] -and [string]$seam['vanishStep'] -ceq $StepId -and (Test-Path -LiteralPath ([string]$seam['vanishPath']))) {
         Move-Item -LiteralPath ([string]$seam['vanishPath']) -Destination ([string]$seam['vanishPath'] + '.vanished') -Force
@@ -3137,7 +3163,12 @@ function Invoke-DvLegSetPlanWorker {
 $script:LegSetPlanModuleFile = [string]$PSCommandPath
 # r2: the worker's runspace HOST (its script, the runspace, the abandonment count) is DvLegSetPlanHost.psm1, kept out of this splice source (attr3_publish_write_scan.ps1 cannot
 # prove a spliced body's binding in a file that names an engine type or a session root). Loaded here at module load, except in the worker itself, which needs none of it.
-if (-not ($args -ccontains 'dv-legset-plan-worker')) { Import-Module (Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1') -DisableNameChecking }
+# r2 fix 2 (adversary 111b87c7 A1, A9): the import is a statement of its own line (tools/repo_hygiene/venue_fixture_modules.py derives every fixture's module closure from such
+# lines), and the worker runspace is told apart by a GLOBAL variable of its own runspace, set by the worker script before it loads this module, never by -ArgumentList, which
+# a $PSDefaultParameterValues['Import-Module:ArgumentList'] entry could bind in an ordinary session and so skip the host
+if (-not (Test-Path -LiteralPath 'variable:global:DvLegSetPlanWorkerRunspace')) {
+    Import-Module (Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1') -DisableNameChecking
+}
 
 # r2 (adversary 034e4899 A12): every offline seam that holds or delays is a whole number of ms in [0, 600000], checked before any step (an unchecked [int] cast threw raw)
 $script:LegSetPlanSeamMsKeys = @('holdBeforeStartMs', 'holdAnswerMs', 'readDelayMs', 'metadataDelayMs')
@@ -3196,7 +3227,7 @@ function Get-DvLegSetPlan {
     apart by that first token. -ReadDelayMs and -TestSeam are offline test seams (0 and none in production).
     #>
     param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '',
-        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 120.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 3600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null)
+        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 120.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null)
     $seam = @{}
     if ($null -ne $TestSeam) { foreach ($k in $TestSeam.Keys) { $seam[[string]$k] = $TestSeam[$k] } }
     if ($ReadDelayMs -gt 0) { $seam['readDelayMs'] = $ReadDelayMs }
@@ -3217,6 +3248,8 @@ function Get-DvLegSetPlan {
     $gate = New-DvLegSetPlanGate -NotAfterUtc $NotAfterUtc -CapSec $ReadCapSec -LegSetPath $setPathFs -Seam $seam
     if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }   # no room: no worker, no step
     if ([int]$seam['holdBeforeStartMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdBeforeStartMs']) }   # offline seam: this caller suspended between the gate and the worker
+    # r2 fix 2 (adversary 111b87c7 A3): asked again right before the worker is created, so a caller held past the end creates and opens no runspace
+    if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }
     # r2 (adversary dc761279 A3): the worker runspace OPENS asynchronously, and this caller waits for the open under the gate, as for the plan itself
     $worker = New-DvLegSetPlanHostWorker -ModulePath $script:LegSetPlanModuleFile -Arguments @{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate }
     $why = ''
@@ -3240,6 +3273,10 @@ function Get-DvLegSetPlan {
     $answer = $null
     if (-not $why) { $answer = Complete-DvLegSetPlanHostWorker -Worker $worker }
     $res = $(if ($null -ne $answer -and @($answer.out).Count -gt 0) { @($answer.out)[0] } else { $null })
+    # r2 fix 2 (adversary 111b87c7 A8): only the worker's own envelope is an answer: ONE object carrying plan and error, exactly one of them set. Anything else (a bare 42 from a
+    # module replaced under its path, an envelope with neither) is the typed unreadable below, never a strict-mode member error
+    $shapeOk = ($null -ne $res -and @($answer.out).Count -eq 1 -and $null -ne $res.PSObject.Properties['plan'] -and $null -ne $res.PSObject.Properties['error'] -and
+        (($null -eq $res.plan) -xor [string]::IsNullOrEmpty([string]$res.error)))
     # adversary dde0f984 A4 / dfb7ac4f A4: the gate is asked once more AFTER the answer was collected and the worker disposed, as the LAST step before the answer (or its error) is
     # given back, so an answer collected after the end is never used. (A caller suspended between this check and its own next statement is past any check a function can make.)
     if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }
@@ -3251,6 +3288,7 @@ function Get-DvLegSetPlan {
     }
     if ($answer.error) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: $($answer.error)" }
     if ($null -eq $res) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered nothing" }
+    if (-not $shapeOk) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered something that is not its plan-or-error envelope" }
     if ($res.error) { throw [string]$res.error }
     $res.plan
 }
