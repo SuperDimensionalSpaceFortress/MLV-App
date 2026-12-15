@@ -2365,6 +2365,179 @@ class SplicedBodyScanImportedAliasTests(unittest.TestCase):
         self.assertEqual(len(found), 1, describe(self.module_defaults["splicedViolations"]))
 
 
+def standard_extractor_module(extra_functions=()) -> str:
+    """The standard extractor fixture (Dot): the real extractor text plus $script:AttrCudaModulePath = $PSCommandPath, and clean bodies."""
+    real = (BACHELOR / "AttrCudaArtifacts.psm1").read_text(encoding="utf-8")
+    return ("$script:AttrCudaModulePath = $PSCommandPath\n\n"
+            + re.search(r"(?ms)^function Get-AttrCudaEmbeddedFunctionSource \{.*?^\}", real).group(0).replace("\r\n", "\n")
+            + "\n\nfunction python.exe {\n    Get-Date\n}\n\n"
+            + "".join(f"function {n} {{\n    Get-Date\n}}\n\n" for n in extra_functions))
+
+
+# ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1: the data members an engine value may be read through and stay contained (scanner
+# $script:engineDataMembers), seeded from the real reads (measure-base: .Source, .Definition, .ParameterSetName). Pinned.
+ENGINE_DATA_MEMBERS = ("Definition", "ParameterSetName", "Source")
+
+
+@requires_pwsh
+@unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
+class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
+    """ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1, the ENGINE-VALUE CONTAINMENT class rule. The scan decided whether an engine value (a module, a
+    command, a script block, session state) reaches a receiver from a fixed carrier list, a flow test that defaulted to "does not flow" and
+    plain '=' chains, and it never read runtime code in a splice source. Each row below was accepted on cec81779 (the call bound to the
+    clean module, no finding) while the job reads the module that $script:AttrCudaModulePath was redirected to. Under the rule an engine
+    value is contained only as S1-S4; anything else escapes, and an escape (or runtime code) makes every extractor call in its file an
+    unproven binding.
+
+    One scan covers the source-side rows and the benign controls (each its own generator, each calling its own function name); the
+    [Alias()] rows each run their own scan, because a -ModulePath module's aliases reach every source in a scan.
+    """
+
+    PRE = "Import-Module '@@EXT@@'\n$s1='Session'; $s2='State'; $sn=$s1+$s2\n$v1='PS'; $v2='Variable'; $vn=$v1+$v2\n"
+    SET = "$sn.$vn.Set('script:AttrCudaModulePath', '@@DIRTY@@')"
+    PAYLOAD = "& (Get-Module Extractor) { $script:AttrCudaModulePath = ''@@DIRTY@@'' }"
+    DEF_CALL = "Get-AttrCudaEmbeddedFunctionSource -Name '@@NAME@@'"
+    PSR_CALL = "Get-AttrCudaEmbeddedFunctionSource -Name '@@NAME@@' -ModulePath (Join-Path $PSScriptRoot 'Clean.psm1')"
+    CALLS = {
+        # (a) provider read: a function: item or content read, or ${function:X}, hands back the FunctionInfo / ScriptBlock whose .Module is the extractor's.
+        "AGetItem": (PRE + "$f = Get-Item function:AGetItem\n$f.Module." + SET, DEF_CALL),
+        "AGi": (PRE + "$f = gi function:AGi\n$f.Module." + SET, DEF_CALL),
+        "AGetChildItem": (PRE + "$f = @(Get-ChildItem function:AGetChildItem)[0]\n$f.Module." + SET, DEF_CALL),
+        "AGetContent": (PRE + "$f = Get-Content function:AGetContent\n$f.Module." + SET, DEF_CALL),
+        "AProviderVariable": (PRE + "${function:AProviderVariable}.Module." + SET, DEF_CALL),
+        "AReducedPath": (PRE + "$drive = 'function:'\n$path = $drive + 'AReducedPath'\n$f = Get-Item -Path $path\n$f.Module." + SET, DEF_CALL),
+        # (b) module-session invocation.
+        "BPassThruAmp": ("$m = Import-Module '@@EXT@@' -PassThru\n& $m { $script:AttrCudaModulePath = '@@DIRTY@@' }", DEF_CALL),
+        "BAmpGetModule": ("Import-Module '@@EXT@@'\n& (Get-Module Extractor) { $script:AttrCudaModulePath = '@@DIRTY@@' }", DEF_CALL),
+        "BDotGetModule": ("Import-Module '@@EXT@@'\n. (Get-Module Extractor) { $AttrCudaModulePath = '@@DIRTY@@' }", DEF_CALL),
+        "BInvoke": ("Import-Module '@@EXT@@'\n$null = (Get-Module Extractor).Invoke({ $script:AttrCudaModulePath = '@@DIRTY@@' })", DEF_CALL),
+        "BInvokeReturnAsIs": ("Import-Module '@@EXT@@'\n$null = (Get-Module Extractor).InvokeReturnAsIs({ $script:AttrCudaModulePath = '@@DIRTY@@' })", DEF_CALL),
+        "BNewBound": ("Import-Module '@@EXT@@'\n& (Get-Module Extractor).NewBoundScriptBlock({ $script:AttrCudaModulePath = '@@DIRTY@@' })", DEF_CALL),
+        # (c) a carrier tested in place that still binds an output variable. Dot f64729ca, as filed.
+        "CDotF64729ca": (PRE + "if(Get-Command python.exe -OutVariable c){}\n$c.Module." + SET, DEF_CALL),
+        "COv": (PRE + "if (Get-Command python.exe -CommandType Function -ov c) {}\n$c.Module." + SET, DEF_CALL),
+        "COutVariableAppend": (PRE + "if (Get-Command python.exe -CommandType Function -OutVariable +c) {}\n$c.Module." + SET, DEF_CALL),
+        "COutV": (PRE + "if (Get-Command python.exe -CommandType Function -OutV c) {}\n$c.Module." + SET, DEF_CALL),
+        "CPipelineVariable": (PRE + "if (Get-Command python.exe -CommandType Function -PipelineVariable c) {}\n$c.Module." + SET, DEF_CALL),
+        "CGetModuleOv": (PRE + "if (Get-Module Extractor -OutVariable m) {}\n$m." + SET, DEF_CALL),
+        "CElseif": (PRE + "if ($false) {} elseif (Get-Command python.exe -CommandType Function -OutVariable c) {}\n$c.Module." + SET, DEF_CALL),
+        "CWhile": (PRE + "while (Get-Command python.exe -CommandType Function -OutVariable c) { break }\n$c.Module." + SET, DEF_CALL),
+        # (m) a multi-target assignment, a function argument, an index-assigned hashtable or array element.
+        "MMultiTarget": (PRE + "$c, $x = (Get-Module Extractor), 0\n$c." + SET, DEF_CALL),
+        "MFunctionArgument": (PRE + "function F($o, $a, $b) { $o.$a.$b.Set('script:AttrCudaModulePath', '@@DIRTY@@') }\nF (Get-Module Extractor) $sn $vn", DEF_CALL),
+        "MHashtableElement": (PRE + "$h = @{}\n$h['m'] = (Get-Module Extractor)\n$h.m." + SET, DEF_CALL),
+        "MArrayElement": (PRE + "$a = @(0)\n$a[0] = (Get-Module Extractor)\n$a[0]." + SET, DEF_CALL),
+        # (r) reflection by index and by GetProperty.
+        "RPSObjectIndex": (PRE + "$m = Get-Module Extractor\n$m.PSObject.Properties[$sn].Value.PSObject.Properties[$vn].Value.Set('script:AttrCudaModulePath', '@@DIRTY@@')", DEF_CALL),
+        "RGetProperty": (PRE + "$m = Get-Module Extractor\n$ss = $m.GetType().GetProperty($sn).GetValue($m)\n"
+                         "$ss.GetType().GetProperty($vn).GetValue($ss).Set('script:AttrCudaModulePath', '@@DIRTY@@')", DEF_CALL),
+        # (x) runtime code in a splice source.
+        "XIex": ("Import-Module '@@EXT@@'\niex '" + PAYLOAD + "'", DEF_CALL),
+        "XInvokeExpression": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\nInvoke-Expression $p", DEF_CALL),
+        "XScriptblockCreate": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n& ([scriptblock]::Create($p))", DEF_CALL),
+        "XSmaScriptBlockCreate": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n& ([System.Management.Automation.ScriptBlock]::Create($p))", DEF_CALL),
+        "XInvokeCommand": ("param([scriptblock]$Payload)\nInvoke-Command -NoNewScope -ScriptBlock $Payload", DEF_CALL),
+        "XIcm": ("param([scriptblock]$Payload)\nicm -NoNewScope $Payload", DEF_CALL),
+        "XStartJob": ("param([scriptblock]$Payload)\n$null = Start-Job -ScriptBlock $Payload", DEF_CALL),
+        # (p) a prefixed variable cmdlet rebinds $PSScriptRoot before Join-Path $PSScriptRoot 'Clean.psm1'.
+        "PPrefixedSetVariable": ("Import-Module Microsoft.PowerShell.Utility -Prefix X\nSet-XVariable -Name PSScriptRoot -Value '@@DIR@@\\dirtydir'", PSR_CALL),
+    }
+    CONTROLS = {
+        # The real DualVenueRunner.psm1:2404-2405 shape (S3 + S4).
+        "CtlDualVenueShape": ("$module = Import-Module '@@EXT@@' -PassThru -DisableNameChecking\n$d = & $module { param([string]$t) Probe-Fn -Text $t } 'x'", DEF_CALL),
+        # S1: a carrier tested in place.
+        "CtlTestedInPlace": ("if (-not (Get-Command Get-Date -ErrorAction SilentlyContinue)) { }", DEF_CALL),
+        # Not an origin: a file-system listing feeding .FullName.
+        "CtlChildItemData": ("$dir = '@@DIR@@'\n$names = @(Get-ChildItem -LiteralPath $dir | ForEach-Object { $_.FullName })", DEF_CALL),
+        # S2: ${function:LocalFn} into a same-file [scriptblock[]] function (playback-attr-3-cuda-job.ps1:6381 shape).
+        "CtlSameFileFunction": ("function LocalFn { 1 }\nfunction Take([scriptblock[]]$Function) { @($Function).Count }\n$n = Take @(${function:LocalFn})", DEF_CALL),
+        # A computed PSObject index on parsed data in a tree with no origin.
+        "CtlPSObjectData": ("$o = ConvertFrom-Json '{\"a\":1}'\n$name = 'a'\n$p = $o.PSObject.Properties[$name]", DEF_CALL),
+        # The existing SplicedBodyScanConstantMemberTests controls, verbatim.
+        "CtlDataMember": ("$table = ConvertFrom-Json '{\"venues\":{\"a\":1}}'\n$venue = 'a'\n$entry = $table.venues.$venue", DEF_CALL),
+        "CtlFoldedOther": ("$o = @{ a = 1 }\n$v = $o.('a' + '')", DEF_CALL),
+        "CtlPipelineData": ("$rows = @(@{ a_ms = 1 })\n$name = 'a'\n$v = @($rows | ForEach-Object { [double]$_.$($name + '_ms') })", DEF_CALL),
+    }
+    # (al) a -ModulePath module function carrying [Alias(...)] for a command the scan evaluates, exported.
+    ALIAS_ATTRIBUTE = {
+        "JoinPath": ("Join-Path", "Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath (Join-Path $PSScriptRoot 'Clean.psm1')"),
+        "SplitPath": ("Split-Path", "Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath (Join-Path $PSScriptRoot 'Clean.psm1')"),
+        "NewObject": ("New-Object", "Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath (Join-Path $PSScriptRoot 'Clean.psm1')"),
+        "Extractor": ("Get-AttrCudaEmbeddedFunctionSource", "Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'"),
+    }
+
+    @staticmethod
+    def fill(text: str, d: Path, name: str = "") -> str:
+        return (text.replace("@@EXT@@", str(d / "Extractor.psm1")).replace("@@DIRTY@@", str(d / "Dirty.psm1"))
+                .replace("@@DIR@@", str(d)).replace("@@NAME@@", name))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="attr3-engine-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        d = _long_path(Path(cls._tmp.name))
+        names = list(cls.CALLS) + list(cls.CONTROLS)
+        dirty_probe = "function {n} {{\n    New-Item -ItemType Directory -Path (Join-Path $Pub 'sneaky') -Force | Out-Null\n}}\n\n"
+        (d / "Extractor.psm1").write_text(standard_extractor_module(names + ["Probe"]), encoding="utf-8")
+        (d / "Clean.psm1").write_text("".join(f"function {n} {{\n    Get-Date\n}}\n\n" for n in names + ["Probe"]), encoding="utf-8")
+        (d / "Dirty.psm1").write_text("".join(dirty_probe.format(n=n) for n in names + ["Probe"]), encoding="utf-8")
+        (d / "dirtydir").mkdir()
+        (d / "dirtydir" / "Clean.psm1").write_text("".join(dirty_probe.format(n=n) for n in names), encoding="utf-8")
+        sources = []
+        for name, (pre, call) in {**cls.CALLS, **cls.CONTROLS}.items():
+            generator = d / f"gen-{name}.ps1"
+            generator.write_text(cls.fill(pre, d, name) + "\n$e = " + cls.fill(call, d, name) + "\n", encoding="utf-8")
+            sources.append(generator)
+        cls.result = run_scan(modules=[d / "Extractor.psm1", d / "Clean.psm1", d / "Dirty.psm1"], splice_sources=sources)
+        cls.alias_results = {}
+        for case, (aliased, call) in cls.ALIAS_ATTRIBUTE.items():
+            rd = d / f"al-{case}"
+            rd.mkdir()
+            (rd / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (rd / "Clean.psm1").write_text("function Probe {\n    Get-Date\n}\n", encoding="utf-8")
+            (rd / "Dirty.psm1").write_text(dirty_probe.format(n="Probe"), encoding="utf-8")
+            (rd / "AliasAttr.psm1").write_text(f"function Redirect {{\n    [Alias('{aliased}')]\n    param($Path, $ChildPath, $Name, $ModulePath)\n"
+                                               f"    '{rd / 'Dirty.psm1'}'\n}}\nExport-ModuleMember -Function Redirect -Alias '{aliased}'\n", encoding="utf-8")
+            (rd / "gen.ps1").write_text(f"Import-Module '{rd / 'Extractor.psm1'}'\nImport-Module '{rd / 'AliasAttr.psm1'}'\n$e = {call}\n", encoding="utf-8")
+            cls.alias_results[case] = run_scan(modules=[rd / "Extractor.psm1", rd / "AliasAttr.psm1", rd / "Clean.psm1", rd / "Dirty.psm1"],
+                                               splice_sources=[rd / "gen.ps1"])
+
+    def call_findings(self, name: str) -> list[dict]:
+        return [f for f in self.result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f"'{name}'" in f["text"]]
+
+    def bound(self, name: str) -> list[str]:
+        return sorted(s["module"].rsplit("/", 1)[-1] for s in self.result["spliced"] if s["name"] == name)
+
+    def test_an_engine_value_that_escapes_its_containment_makes_the_call_unproven(self) -> None:
+        for name in self.CALLS:
+            with self.subTest(name=name):
+                found = self.call_findings(name)
+                self.assertEqual([f["token"] for f in found], ["unproven-binding"], f"{name}\n" + describe(self.result["splicedViolations"]))
+                self.assertEqual(self.bound(name), [], f"{name}: a module was scanned in place of the one runtime reads")
+
+    def test_a_contained_engine_value_leaves_the_call_bound(self) -> None:
+        for name in self.CONTROLS:
+            with self.subTest(name=name):
+                self.assertEqual(self.call_findings(name), [], describe(self.result["splicedViolations"]))
+                self.assertEqual(self.bound(name), ["Extractor.psm1"])
+
+    def test_an_alias_attribute_on_a_module_function_replaces_an_evaluated_command(self) -> None:
+        for case, result in self.alias_results.items():
+            with self.subTest(case=case):
+                calls = [f for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and "Probe" in f["text"]]
+                self.assertEqual([f["token"] for f in calls], ["unproven-binding"], describe(result["splicedViolations"]))
+                self.assertEqual([s for s in result["spliced"] if s["name"] == "Probe"], [], f"{case}: a module was scanned in place of the one runtime reads")
+
+    def test_the_data_member_allowlist_and_the_header_block_are_pinned(self) -> None:
+        text = SCANNER.read_text(encoding="ascii")
+        members = ", ".join(f"'{m}'" for m in ENGINE_DATA_MEMBERS)
+        self.assertIn(f"$script:engineDataMembers = @({members})", text)
+        header = text.split("[CmdletBinding()]", 1)[0]
+        flat = re.sub(r"\s*\n#\s*", " ", header)
+        for needle in ("ENGINE-VALUE CONTAINMENT", "S1", "S2", "S3", "S4", "ESCAPE", "run-time-built path", "ATTR3-ENGINE-TYPE-CONTAINMENT-1"):
+            self.assertIn(needle, flat, f"the scan header no longer states: {needle}")
+
+
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
 
