@@ -2168,8 +2168,11 @@ function Get-LeaseAgentEnd([string]$Token, [string]$LeaseId) {
     if ($ar.state -cne 'FOUND' -or $ar.record.endReason -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$ar.record.endReason)) { return $null }
     if ([string]::Equals([string]$ar.record.endReason, 'idle', [StringComparison]::Ordinal)) { return $ar.record }   # idle: read as before this card
     # r2 (adversary-410115c1.json A2): any other end is the agent's own receipt only, the schema its Write-LeaseBatchReceipt writes (ultra-magnus-agent.ps1), an exact scalar
-    if ($ar.record.schema -is [string] -and [string]::Equals([string]$ar.record.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal)) { return $ar.record }
-    $null
+    if (-not ($ar.record.schema -is [string] -and [string]::Equals([string]$ar.record.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
+    # r3 (adversary-96f443ea.json A5): the agent writes other-job only for a job whose batch token is NOT this one (Sync-LeaseBatchForJob: Get-LeaseBatchToken -cne, why "job=<id>",
+    # the token the id's "-lb<12 hex>" ending). An other-job line naming a job of THIS batch is a contradiction the writer cannot produce: no evidence, nothing ends
+    if ([string]::Equals([string]$ar.record.endReason, 'other-job', [StringComparison]::Ordinal) -and $ar.record.why -is [string] -and $ar.record.why -cmatch ('-lb' + [regex]::Escape($Token) + '$')) { return $null }
+    $ar.record
 }
 
 function Get-LeaseAgentEndClass($Ae) {
@@ -2282,7 +2285,9 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # r2 (adversary-410115c1.json A5): the agent writes endedUtc as an ISO 8601 round-trip stamp ((Get-Date).ToUniversalTime().ToString("o")), which ConvertFrom-Json hands back
     # as a DateTime. Only that, or a string with a date, a time and a zone, is an instant: a bare date ("12/15/2026") parses as midnight, so it is no instant (nothing is moved,
     # and the text shows what the agent published).
-    $aeAt = $(if ($Ae.endedUtc -is [DateTime] -or $Ae.endedUtc -is [DateTimeOffset] -or ($Ae.endedUtc -is [string] -and $Ae.endedUtc -cmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})\z')) { ConvertTo-AgentUtc $Ae.endedUtc } else { $null })
+    # r3 (adversary-96f443ea.json A3): a DateTime counts only with a zone (Kind Utc from a "Z" stamp, Local from an offset): a zone-less "2026-12-15T07:06:00" comes back
+    # Unspecified and is no instant either
+    $aeAt = $(if (($Ae.endedUtc -is [DateTime] -and $Ae.endedUtc.Kind -ne [DateTimeKind]::Unspecified) -or $Ae.endedUtc -is [DateTimeOffset] -or ($Ae.endedUtc -is [string] -and $Ae.endedUtc -cmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})\z')) { ConvertTo-AgentUtc $Ae.endedUtc } else { $null })
     $cls = Get-LeaseAgentEndClass $Ae
     # r2 (adversary-410115c1.json A3): every agent-written field this helper prints is one physical line (a control character, a newline among them, becomes '?'), so each log
     # event stays one line with its UTC prefix, in the detail too
@@ -3342,7 +3347,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5, adversary-3bfddea5.json A2, adversary-48823ce9.json A2): the detail states what is KNOWN of the
                 # leg's job, never more: its agent result's state and label and um-run's outcome, and that the agent's end was found at the leg's off-lease check. It names no order
                 # of the end and the leg's admission (an unreadable result, UNKNOWN, proves neither). The leg goes the base off-lease way (RAN uncounted, as LEASE_LOST does).
-                $aeLegTail = "found at leg $($leg.name)'s off-lease check (result=$($jr.state)$(if ($ja) { " label=$($ja.label)" }) outcome=$outcome$(if ($withdraw) { " withdraw=$withdraw" })): the leg is uncounted"
+                $aeLegTail = "found at leg $($leg.name)'s off-lease check (result=$($jr.state)$(if ($ja) { " label=$($ja.label)" }) outcome=$outcome$(if ($withdraw) { " withdraw=$withdraw" })): the leg is uncounted" -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'   # r3 (adversary-96f443ea.json A4): one line, as Set-BatchLeaseAgentEnded's fields
                 # r3 (fable r2): a leg whose job took a fresh lease under this token carries that request's exit-75 refusals; the batch receipt counts them too.
                 $legRef = $(if ($null -ne $ja) { @(@($ja.leaseRefusals) | Where-Object { $null -ne $_ -and [string]$_.rc -eq '75' }).Count } else { 0 })
                 if ($legRef -gt 0) { $b.legExit75Refusals += $legRef; $b.exit75Refusals += $legRef; $b.exit75Class = 'WAIT_RETRY' }

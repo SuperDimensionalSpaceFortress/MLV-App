@@ -533,7 +533,7 @@ if ($legJobSec -gt 0) { Start-Sleep -Seconds $legJobSec; $now = [DateTimeOffset]
 $legStarted = $(if ($env:FAKE_LEG_STARTED -eq 'null') { $null } else { $now.AddSeconds([int](Pick $env:FAKE_LEG_ENDED_AHEAD_SEC $k '0') - $legJobSec).ToString('o') })
 # r8 (adversary-cc9275e3.json A2): FAKE_LEG_STARTED=array publishes startedUtc inside a one-element array (no usable instant)
 if ($env:FAKE_LEG_STARTED -eq 'array') { $legStarted = @($legStarted) }
-$res = [ordered]@{ jobId = $jobId; exitCode = 0; startedUtc = $legStarted; endedUtc = $legEnded; admission = [ordered]@{ mode = 'lease'; label = 'clear'; leaseBatch = [ordered]@{ token = $LeaseBatch; leaseId = $lid; seq = $k + 2; reused = $true; untilEpoch = $now.ToUnixTimeSeconds() + $remain } } }
+$res = [ordered]@{ jobId = $jobId; exitCode = 0; startedUtc = $legStarted; endedUtc = $legEnded; admission = [ordered]@{ mode = 'lease'; label = $(if ($env:FAKE_LEG_LABEL) { [string]$env:FAKE_LEG_LABEL } else { 'clear' }); leaseBatch = [ordered]@{ token = $LeaseBatch; leaseId = $lid; seq = $k + 2; reused = $true; untilEpoch = $now.ToUnixTimeSeconds() + $remain } } }
 # the agent's renew record at the leg's end: okMaxGapSec from FAKE_LEG_GAPS (default 3 s; 'none' = no record)
 $gap = Pick $env:FAKE_LEG_GAPS $k '3'
 if ($gap -ne 'none') { $res.admission['leaseRenew'] = [ordered]@{ intervalSec = 60; ok = 5; okMaxGapSec = [double]$gap; staleSec = 120 } }
@@ -1995,6 +1995,106 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                     self.assertIn("endedUtc=12/15/2026 ", hit[0])
                     detected = datetime.fromisoformat(hit[0].split(" ", 1)[0].replace("Z", "+00:00"))
                     self.assertGreater(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), detected + timedelta(seconds=30), "the end was moved to a bare date")
+
+    def test_foreign_job_admit_r3_adv6_a4_the_off_lease_leg_detail_stays_one_line(self) -> None:
+        # adversary-96f443ea.json A4: the leg's agent result label (JSON "clear\nsecond line") reached the off-lease detail raw, so BATCH_END's detail= split into a line with
+        # no UTC prefix. Every batch.log event stays one line; the control character becomes '?'
+        r = self.run_batch(self.specs[:2], FAKE_LEG_LOSE="1", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=mix42-ba-picture106-02a08be",
+                           FAKE_LEG_LABEL="clear\nsecond line")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1 = self.batches()[0]
+        self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 1, 0), b1)
+        lines = self._log_lines()
+        self.assertEqual([l for l in lines if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", l) and not l.startswith("LEASE_BATCH_RESULT=")], [],
+                         "every event is one line with its UTC prefix")
+        self.assertNotIn("\n", b1["endDetail"])
+        self.assertIn("label=clear?second line", b1["endDetail"])
+
+    def test_foreign_job_admit_r3_adv6_a5_an_other_job_end_naming_this_batchs_own_job_is_no_evidence(self) -> None:
+        # adversary-96f443ea.json A5 (blocker): the agent writes other-job only for a gated job whose batch token is not the parked batch's (ultra-magnus-agent.ps1
+        # Sync-LeaseBatchForJob: Get-LeaseBatchToken -cne, why "job=<id>"). A line whose why names a job of THIS batch ("-lb<token>" ending) is a contradiction: no evidence,
+        # nothing ends (the leg is not skipped, the lease is not closed). Another token's job, another reason, and idle read as before.
+        tok = "0123456789ab"
+        cases = {
+            "own": ("other-job", f"job=dve-leg-a-lb{tok}", None),
+            "own_open": ("other-job", f"job=lease-batch-open-20261215T071214Z-lb{tok}", None),
+            "own_nl": ("other-job", f"job=dve-leg-a-lb{tok}\n", None),
+            "foreign": ("other-job", "job=mix42-ba-picture106-02a08be", "FOREIGN_JOB_IN_LEASE"),
+            "other_token": ("other-job", "job=dve-leg-a-lbffffffffffff", "FOREIGN_JOB_IN_LEASE"),
+            "own_inside": ("other-job", f"job=dve-lb{tok}-x", "FOREIGN_JOB_IN_LEASE"),
+            "demoted_own": ("demoted", f"job=dve-leg-a-lb{tok}", "LEASE_AGENT_ENDED"),
+            "idle": ("idle", "no job for 301s > 300s", "LEASE_IDLE_ENDED"),
+        }
+        recs = {k: {"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": v[0], "why": v[1], "endedUtc": "2026-12-15T07:06:00.0000000Z",
+                    "wrapperRc": "0", "releaseRc": "0"} for k, v in cases.items()}
+        script = (
+            f"{ps_parse_source(RUNNER)}\n"
+            "foreach ($n in 'Get-LeaseAgentEnd', 'Get-LeaseAgentEndClass') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            f"$recs = '{json.dumps(recs)}' | ConvertFrom-Json\n"
+            "$AgentShare = 'X:\\none'; $out = [ordered]@{}\n"
+            "foreach ($p in $recs.PSObject.Properties) { $script:rec = $p.Value\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId) [pscustomobject]@{ state = 'FOUND'; record = $script:rec; error = $null } }\n"
+            f"  $ae = Get-LeaseAgentEnd '{tok}' 'L1'\n"
+            "  $out[$p.Name] = $(if ($null -eq $ae) { $null } else { Get-LeaseAgentEndClass $ae }) }\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), {k: v[2] for k, v in cases.items()})
+
+    def test_foreign_job_admit_r3_adv6_a3_only_a_zoned_instant_moves_the_end_differential(self) -> None:
+        # adversary-96f443ea.json A3: ConvertFrom-Json hands a zone-less "2026-12-15T07:06:00" back as an Unspecified DateTime, which passed the [DateTime] branch and moved the
+        # end. Generated endedUtc stamps (zone none / Z / +hh:mm / -hh:mm, 0..7 fraction digits, bare dates) go through ConvertFrom-Json and Set-BatchLeaseAgentEnded, checked
+        # against an exact integer-tick oracle: a zoned date-time inside [start, read] moves the end to exactly that instant; anything else leaves the end where it was.
+        import random
+        rnd = random.Random(96)
+        epoch = datetime(1, 1, 1)
+        t0 = datetime(2026, 12, 15, 7, 0, 0)
+        stamps: list[str] = []
+        want: list[int | None] = []
+        end_ticks = ((t0 + timedelta(minutes=45)) - epoch) // timedelta(seconds=1) * 10_000_000
+        for _ in range(240):
+            sec = rnd.randrange(1, 600)
+            ndig = rnd.randrange(0, 8)
+            frac = "".join(rnd.choice("0123456789") for _ in range(ndig))
+            zone = rnd.choice(["", "Z", "+", "-", "bare"])
+            utc = t0 + timedelta(seconds=sec)
+            ticks = (utc - epoch) // timedelta(seconds=1) * 10_000_000 + (int(frac.ljust(7, "0")) if ndig else 0)
+            if zone == "bare":
+                stamps.append(rnd.choice([utc.strftime("%m/%d/%Y"), utc.strftime("%Y-%m-%d")]))
+                want.append(None)
+                continue
+            off = 0 if zone in ("", "Z") else rnd.randrange(1, 14 * 60) * (1 if zone == "+" else -1)
+            local = utc + timedelta(minutes=off)
+            text = local.strftime("%Y-%m-%dT%H:%M:%S") + (f".{frac}" if ndig else "")
+            if zone == "Z":
+                text += "Z"
+            elif zone in ("+", "-"):
+                text += f"{'+' if off >= 0 else '-'}{abs(off) // 60:02d}:{abs(off) % 60:02d}"
+            stamps.append(text)
+            want.append(ticks if zone else None)
+        script = (
+            f"{ps_parse_source(RUNNER)}\n"
+            "foreach ($n in 'ConvertTo-AgentUtc', 'Get-LeaseAgentEndClass', 'Set-BatchLeaseAgentEnded') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            "function LogBest([string]$m) { }\n"
+            f"$stamps = '{'|'.join(stamps)}' -split '\\|'\n"
+            "$t0 = [DateTime]::SpecifyKind([DateTime]'2026-12-15T07:00:00', [DateTimeKind]::Utc); $res = [Collections.Generic.List[object]]::new()\n"
+            "foreach ($s in $stamps) {\n"
+            "  $script:leaseStartUtc = $t0; $script:leaseEnd = $t0.AddMinutes(45); $script:agentEndReadUtc = $t0.AddMinutes(10)\n"
+            "  $B = [pscustomobject]@{ batch = 1; leaseId = 'L1'; leaseEndUtc = $null; endReason = $null; endDetail = $null; legsAttempted = 0 }\n"
+            "  $Ae = ('{\"endReason\":\"other-job\",\"why\":\"job=x\",\"heldSec\":8,\"wrapperRc\":\"0\",\"releaseRc\":\"0\",\"endedUtc\":' + (ConvertTo-Json -InputObject ([string]$s)) + '}') | ConvertFrom-Json\n"
+            "  Set-BatchLeaseAgentEnded $B $Ae 'leg' 'tail' 'why'\n"
+            "  $res.Add([string]$script:leaseEnd.Ticks) }\n"
+            "ConvertTo-Json -InputObject $res.ToArray() -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = [int(x) for x in json.loads(out.stdout)]
+        self.assertEqual(len(got), len(stamps))
+        bad = [(s, g, w if w is not None else end_ticks) for s, g, w in zip(stamps, got, want) if g != (w if w is not None else end_ticks)]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(stamps)} disagree with the oracle")
+        self.assertGreater(sum(1 for w in want if w is None), 40)
+        self.assertGreater(sum(1 for w in want if w is not None), 100)
 
     def test_foreign_job_admit_adv4_a_fresh_lease_with_no_room_for_a_leg_still_stops_whoever_ended_it(self) -> None:
         # adversary-48823ce9.json A4: a fresh lease that cannot hold one leg (30 s of room for a 60 s leg budget: no probe, no leg) stops LEG_BUDGET_EXCEEDS_LEASE, exit 2, with one
