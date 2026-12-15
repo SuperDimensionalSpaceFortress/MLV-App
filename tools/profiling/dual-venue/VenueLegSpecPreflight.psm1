@@ -118,22 +118,16 @@ public static class VenueLegSpecNative {
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1]; hold = (SafeFileHandle)t.Result[2];
         return 0;
     }
-    // VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: while the caller holds a judged spec (HoldWithin), a WRITE open of a name that became a link to it fails with a sharing violation
-    // (ERROR_SHARING_VIOLATION, 32) before the identity check below could refuse it. Such a failure is judged by the name's own identity (an open with access 0 takes no part in
-    // share checks): a judged spec is REFUSED, exactly as the identity check refuses it; anything else stays the caller's FAILED.
+    // VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: while the caller holds its judged specs (HoldWithin), a WRITE open of a name that became a link to one fails with a sharing violation
+    // (ERROR_SHARING_VIOLATION, 32) before the identity check below could refuse it. r1 (adversary f3d63252 A2, A3): that open returned no handle, so a second lookup BY NAME
+    // could see another file (the name renamed meanwhile) or stall on a share with no bound. So, when the caller has judged specs (specKeys), ANY sharing violation on the
+    // write open is REFUSED at once (fail closed: nothing is written, the caller stops writing that output and goes on), never a FAILED write the chain throws on, and no
+    // second filesystem call is made. Any other failure stays FAILED.
     static bool HeldSpec(Exception e, string path, string[] specKeys, out string why) {
         why = null;
         if (!(e is IOException) || (e.HResult & 0xFFFF) != 32 || specKeys == null || specKeys.Length == 0) { return false; }
-        try {
-            using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-                if (h.IsInvalid) { return false; }
-                ByHandleFileInformation info;
-                if (!GetFileInformationByHandle(h, out info)) { return false; }
-                string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-                foreach (string s in specKeys) { if (string.Equals(s, key, StringComparison.Ordinal)) { why = "'" + path + "' is a judged leg spec (file identity " + key + "; the chain holds it, so the write open was refused by its share mode)"; return true; } }
-            }
-        } catch (Exception) { }
-        return false;
+        why = "'" + path + "' could not be opened for writing (a sharing violation: a judged leg spec the chain holds, or a file another process holds open without write sharing); nothing was written";
+        return true;
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)

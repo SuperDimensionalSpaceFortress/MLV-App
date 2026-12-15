@@ -1370,18 +1370,33 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
         self.assertEqual(self.quiet_calls(), [])
 
+    def test_child_write_identity_r1_a4_an_in_process_chain_releases_its_holds_on_exit(self) -> None:
+        """adversary f3d63252 A4: the holds were left to finalization, so a host that called the chain in-process (`& Invoke-VenueChain.ps1`) could not edit the spec after it
+        returned. Both exits release them: the usage refusal (-ChainLog is the spec) and the normal end (a leg that ran)."""
+        for route in ("usage", "ran"):
+            with self.subTest(route=route):
+                spec = self.case / f"spec-cwi-a4-{route}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": f"fx-cwi-a4-{route}"}), encoding="utf-8")
+                argv = self.chain_args(self.case / f"lane-cwi-a4-{route}", [spec], "-NoSupplementary", *(["-ChainLog", str(spec)] if route == "usage" else []))
+                script = " ".join("'" + a.replace("'", "''") + "'" if not a.startswith("-") else a for a in argv[argv.index("-File") + 1:])
+                cmd = f"& {script}; $code = $LASTEXITCODE; $w = [IO.File]::Open('{spec}', 'Open', 'ReadWrite', 'None'); $w.Dispose(); \"OPENED_AFTER exit=$code\""
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env())
+                self.assertIn("OPENED_AFTER exit=" + ("2" if route == "usage" else "0"), r.stdout, r.stdout + r.stderr)
+
     def test_child_write_identity_a_write_open_that_meets_the_hold_is_refused_by_identity_not_failed(self) -> None:
         """VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: Write-VenueChainOutput / Open-VenueChainOutput on a hard link to a HELD judged spec meet a sharing violation before their
-        identity check; it is REFUSED (the spec's identity), never FAILED (which the chain throws on). A held file that is NOT a judged spec stays FAILED."""
+        identity check; it is REFUSED, never FAILED (which the chain throws on). r1 (adversary f3d63252 A2/A3): with judged specs, ANY sharing violation on the write open is
+        REFUSED at once, with no second lookup by name (which could see a renamed name or stall); a failure that is no sharing violation stays FAILED."""
         spec = self.case / "spec-cwi-open.json"
         spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-open"}), encoding="utf-8")
         link = self.case / "cwi-open-link.log"
         link.unlink(missing_ok=True)
         os.link(spec, link)
+        missing = self.case / "no-such-folder" / "x.log"
         body = (f"$h = Read-VenueLegSpecBytesHeld -Path '{spec}' -BoundSec 10; "
                 f"$w = Write-VenueChainOutput -Path '{link}' -Text 'x' -Append -SpecKeys @($h.identity); "
                 f"$o = Open-VenueChainOutput -Path '{link}' -SpecKeys @($h.identity); "
-                f"$f = Write-VenueChainOutput -Path '{link}' -Text 'x' -Append -SpecKeys @('00000000:0000000000000000'); "
+                f"$f = Write-VenueChainOutput -Path '{missing}' -Text 'x' -Append -SpecKeys @($h.identity); "
                 "$h.hold.Dispose(); "
                 "ConvertTo-Json -Compress -InputObject @([string]$h.state, [string]$w.state, [string]$o.state, [string]$f.state)")
         self.assertEqual(self.preflight(body), ["OK", "REFUSED", "REFUSED", "FAILED"])
