@@ -633,8 +633,9 @@ function Get-VenueGeneratorContractSet {
         $wall = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow })
         $capLeft = $cap - $el
         $dlLeft = $(if ($null -ne $dl) { ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
-        @{ left = [Math]::Min($capLeft, $dlLeft); byDl = ($dlLeft -le $capLeft) }
+        @{ left = [Math]::Min($capLeft, $dlLeft); byDl = ($dlLeft -le $capLeft); wall = $wall }
     }
+    $loaded = $false
     $late = { param($Key, $ByDl) "GENERATOR_READ_TIMEOUT '$($paths[$Key])' did not answer a bounded read$(if ($ByDl) { ' before the caller''s deadline' } else { " within $ReadBoundSec s" })" }
     $paths = @{ playback = $script:VenuePlaybackGeneratorPath; export = $script:VenueExportGeneratorPath; timeBudgetModule = $script:VenueTimeBudgetModulePath
         lengthGate = $script:VenueLengthGatePath; smokeRunner = $script:VenueSmokeRunnerPath }
@@ -644,8 +645,10 @@ function Get-VenueGeneratorContractSet {
         $r = & $room
         if ($r.left -le 0) { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
         $p = [string]$paths[$k] -replace '[\\/]', [string][IO.Path]::DirectorySeparatorChar
-        # (room left implies the caller's end is more than 2 s away, so the reserve's subtraction is in range)
-        $readOut = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $r.left -NotAfterUtc $(if ($null -ne $dl) { $dl.AddSeconds(-2.0) } else { $null })
+        # r3 pass 5 A3: the read gets the room as its bound AND the wall-clock instant that room ends as its absolute end, so a read the scheduler opens after the room ran
+        # out (the reader's own bound starts only at the open) is refused at the open. With a caller's end that instant is never past it less the reserve (room <= its room).
+        $loaded = $true
+        $readOut = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $r.left -NotAfterUtc $r.wall.AddSeconds($r.left)
         if ($readOut.state -ceq 'TIMEOUT') { $r = & $room; return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
         if ($readOut.state -cne 'OK') { return (& $fail "GENERATOR_UNREADABLE '$($paths[$k])' cannot be read ($([string]$readOut.error -replace '\s+', ' '))" $false $false) }
         $c = ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$readOut.bytes)
@@ -673,7 +676,11 @@ function Get-VenueGeneratorContractSet {
             Set-Variable -Scope Script -Name $cn -Value $v
         }
         $script:VenueGeneratorLifted = @{ timeBudget = $tbAst.Body.GetScriptBlock(); playSafetyMs = $psAst.Body.GetScriptBlock() }
+        $loaded = $true
     }
+    # r3 pass 5 A3: a call that read, parsed or lifted anything answers only with room left after it (the lift follows the last parse's check); one that found everything
+    # kept does no I/O and answers at once
+    if ($loaded) { $r = & $room; if ($r.left -le 0) { return (& $fail (& $late $Kind $r.byDl) $true $r.byDl) } }
     # the generator's own test of the runner (playback-attr-3-cuda-job.ps1: $smokeRunnerCommittedText -match '\[switch\]\$CpuPlayPaceInformational\b'), on the tracked runner
     $cpuPace = ($Kind -ceq 'playback') -and ($files['smokeRunner'].ast.Extent.Text -match '\[switch\]\$CpuPlayPaceInformational\b')
     @{ generator = $files[$Kind]; timeBudget = $script:VenueGeneratorLifted.timeBudget; playSafetyMs = $script:VenueGeneratorLifted.playSafetyMs; cpuPaceDeclared = $cpuPace

@@ -1713,7 +1713,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(body.count("Read-VenueLegSpecBytesWithin"), 1)
         # r3 (adversary pass 4 A4): the end is no longer one wall-clock instant; the room is re-judged on a monotonic clock before every read and after every parse. The
         # behaviour is swept on a fake clock in test_vpgvp1_r3_a4_a8_the_load_room_sweep_on_a_fake_clock; here only that every read and every kept parse asks the room first.
-        self.assertEqual(body.count("$r = & $room"), 3, body)
+        self.assertEqual(body.count("$r = & $room"), 4, body)   # before each read, after a timeout, after each parse, after the lift (r3 pass 5 A3)
         self.assertLess(body.index("$room = {"), body.index("foreach ($k in $keys)"))
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         for fn in ("function Get-BatchNotAfterUtc", "function Get-SpecReadBoundSec"):
@@ -1758,11 +1758,21 @@ $global:ParseMemo = @{}
         $global:ParseMemo[$Path]
     }
     $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }
+    # r3 pass 5 A3: the lift after the last parse (each of the length gate's three constants, timed once at its top-level evaluation) costs the row's tail time
+    $script:SweepOrigConst = ${function:Get-VenueConstantAstValue}
+    Set-Item function:script:Get-VenueConstantAstValue {
+        param($Ast)
+        $fc = $global:FC; $top = ([int]$fc.depth -eq 0); $fc.depth = [int]$fc.depth + 1
+        try { $v = & $script:SweepOrigConst -Ast $Ast } finally { $fc.depth = [int]$fc.depth - 1 }
+        if ($top) { $t = [double]$fc.tail; $fc.m += $t; $fc.w = $fc.w.AddSeconds($t) }
+        $v
+    }
 }
 $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
 $res = [Collections.Generic.List[object]]::new()
 foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
-    $global:FC = @{ i = 0; cur = 0; m = 0.0; w0 = $w0; w = $w0; read = @($row.read); parse = @($row.parse); step = [double]$row.step; log = [Collections.Generic.List[object]]::new() }
+    $global:FC = @{ i = 0; cur = 0; m = 0.0; w0 = $w0; w = $w0; read = @($row.read); parse = @($row.parse); step = [double]$row.step; log = [Collections.Generic.List[object]]::new()
+        depth = 0; tail = $(if ($null -ne $row.PSObject.Properties['tail']) { [double]$row.tail } else { 0.0 }) }
     $naV = $null
     if ($row.naKind -ceq 'sec') { $naV = $w0.AddSeconds([double]$row.na) } elseif ($row.naKind -ceq 'bogus') { $naV = 'bogus' } elseif ($row.naKind -ceq 'mintick') { $naV = [datetime]::new(1, [DateTimeKind]::Utc) }
     $o = & $m { param($na, $cap, $kind)
@@ -1775,11 +1785,12 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
 """
 
     @staticmethod
-    def a4_oracle(cap: float, na_kind: str, na: float, read: list, parse: list, step: float) -> tuple:
+    def a4_oracle(cap: float, na_kind: str, na: float, read: list, parse: list, step: float, tail: float = 0.0) -> tuple:
         """The load's room, exactly: a monotonic allowance of `cap` s from the call (a wall-clock step moves none of it) and, with a caller's end, the wall-clock time to
-        that end less the 2 s reserve. A read starts only with room, is granted the room as its bound and the end less the reserve as its absolute end; a file is kept only
-        when room is left after its parse. deadline = the caller's end, not the cap, is the nearer limit at the moment the load stops. An end that cannot be read is one
-        already passed (no read)."""
+        that end less the 2 s reserve. A read starts only with room, is granted the room as its bound AND (r3 pass 5 A3) the wall-clock instant that room ends as its
+        absolute end (so a read the scheduler opens late is refused at the open; with a caller's end this is never past that end less the reserve); a file is kept only
+        when room is left after its parse, and the load answers only when room is left after the lift that follows the last parse (three constants, `tail` s each).
+        deadline = the caller's end, not the cap, is the nearer limit at the moment the load stops. An end that cannot be read is one already passed (no read)."""
         if na_kind in ("bogus", "mintick"):
             return ("timeout", True, [])
         cap = max(0.0, min(3600.0, cap))
@@ -1796,8 +1807,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             left, by_dl = room()
             if left <= 0:
                 return ("timeout", by_dl, reads)
-            reads.append((left, None if dl is None else dl - 2.0))
-            lim = left if dl is None else min(left, (dl - 2.0) - w)
+            reads.append((left, w + left))
+            lim = left
             if read[i] >= lim:
                 adv = max(0.0, lim)
                 m += adv
@@ -1810,6 +1821,11 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             left, by_dl = room()
             if left <= 0:
                 return ("timeout", by_dl, reads)
+        m += 3 * tail
+        w += 3 * tail
+        left, by_dl = room()
+        if left <= 0:
+            return ("timeout", by_dl, reads)
         return ("ok", False, reads)
 
     def run_a4_sweep(self, rows: list) -> list:
@@ -1836,20 +1852,24 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             "5-then-26": ([4.5, 26.0, 0.5, 0.5], [0.5, 0.1, 0.1, 0.1]),
             "stall-first": ([1.0e6, 0.5, 0.5, 0.5], [0.1, 0.1, 0.1, 0.1]),
             "parse-overrun": ([0.5, 0.5, 0.5, 0.05], [0.1, 0.1, 0.1, 3.0]),
+            # r3 pass 5 A3: the lift after the last parse overruns a 10 s cap (3 x 3 s after 2.4 s of loading) and fits a 30 s one
+            "tail-overrun": ([0.5, 0.5, 0.5, 0.5], [0.1, 0.1, 0.1, 0.1], 3.0),
         }
         rows = []
-        for name, (read, parse) in schedules.items():
+        for name, sched in schedules.items():
+            read, parse = sched[0], sched[1]
+            tail = sched[2] if len(sched) > 2 else 0.0
             for step in (-60.0, 0.0, 60.0):
                 for cap in (30.0, 10.0):
                     for na_kind, na in (("none", 0.0), ("sec", 300.0), ("sec", 40.0), ("sec", 4.0), ("sec", 1.0), ("sec", -5.0)):
-                        rows.append({"name": name, "read": read, "parse": parse, "step": step, "cap": cap, "naKind": na_kind, "na": na, "kind": "playback"})
+                        rows.append({"name": name, "read": read, "parse": parse, "step": step, "cap": cap, "naKind": na_kind, "na": na, "kind": "playback", "tail": tail})
         for na_kind in ("bogus", "mintick"):
             rows.append({"name": "a8", "read": [0.5] * 4, "parse": [0.1] * 4, "step": 0.0, "cap": 30.0, "naKind": na_kind, "na": 0.0, "kind": "playback"})
         rows.append({"name": "cap0", "read": [0.5] * 4, "parse": [0.1] * 4, "step": 0.0, "cap": 0.0, "naKind": "none", "na": 0.0, "kind": "playback"})
         got = self.run_a4_sweep(rows)
         outcomes = set()
         for row, res in zip(rows, got):
-            status, by_dl, reads = self.a4_oracle(row["cap"], row["naKind"], row["na"], row["read"], row["parse"], row["step"])
+            status, by_dl, reads = self.a4_oracle(row["cap"], row["naKind"], row["na"], row["read"], row["parse"], row["step"], row.get("tail", 0.0))
             outcomes.add((status, by_dl))
             with self.subTest(name=row["name"], step=row["step"], cap=row["cap"], na=(row["naKind"], row["na"])):
                 self.assertFalse(res["err"].startswith("THROW"), res)
@@ -1869,6 +1889,24 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                         self.assertAlmostEqual(entry["na"], na, delta=1e-6)
         # both outcomes and both limits occur on the sweep
         self.assertTrue({("ok", False), ("timeout", True), ("timeout", False)} <= outcomes, outcomes)
+
+    def test_vpgvp1_r3_p5_a4_the_lifted_constants_survive_set_variable_defaults(self) -> None:
+        """r3 adversary pass 5 A4 (DISTINGUISHED, this test is the evidence): the finding said an in-process caller's $PSDefaultParameterValues ('Set-Variable:Exclude' =
+        'GuiSmoke*', or 'Set-Variable:WhatIf') skips the Set-Variable that sets the length gate's three lifted constants, so a legal 25 s cpu spec (the shipped
+        m16-1243-cpu-reduced-fullscreen-s2.json) is refused. A caller's defaults do not reach a cmdlet called from inside a module's session state (VenueLegSpecPreflight.psm1
+        is a module; the lease batch, where A5 was real, is a script). Pinned as a control: under each default the shipped cpu spec is judged '' and the ceiling still
+        refuses playSeconds 117 on cpu (it passed on 4c2f7edb, before and after r3's second iteration)."""
+        shipped = DV / "legs" / "m16-1243-cpu-reduced-fullscreen-s2.json"
+        over = self.case / "p5-a4-117.json"
+        over.write_text(json.dumps({**json.loads(shipped.read_text(encoding="utf-8")), "playSeconds": 117}), encoding="utf-8")
+        for label, default in (("exclude", "@{ 'Set-Variable:Exclude' = 'GuiSmoke*' }"), ("whatif", "@{ 'Set-Variable:WhatIf' = $true }"), ("none", "@{}")):
+            got = self.preflight(f"$global:PSDefaultParameterValues = {default}; "
+                                 f"$a = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes('{shipped}')) -Path 's2' -Backend 'cpu' -PlannedLegType 'playback'; "
+                                 f"$o = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes('{over}')) -Path 'o' -Backend 'cpu' -PlannedLegType 'playback'; "
+                                 "[pscustomobject]@{ shipped = $a.code; shippedWhy = $a.reason; over = $o.code } | ConvertTo-Json -Compress")
+            with self.subTest(label):
+                self.assertEqual(got["shipped"], "", got)
+                self.assertEqual(got["over"], "LEG_SPEC_INVALID", got)
 
     def test_vpgvp1_r3_a9_a_kind_in_any_case_loads_the_same_contract(self) -> None:
         """r2 adversary pass 4 A9: -Kind binds case-insensitively ('PLAYBACK'), but the loader compared it ordinally, so 'PLAYBACK' loaded no smoke runner and judged no cpu
