@@ -3114,6 +3114,8 @@ function Assert-DvLegSetPlanGate {
             throw "DVE_LEGSET_USAGE the offline seam $($pair[1]) is not a file of the planned set's tree '$tree'"
         }
         if ($pair[0] -ceq 'linkStep' -and [string]::IsNullOrWhiteSpace([string]$seam['linkTo'])) { throw 'DVE_LEGSET_USAGE the offline seam linkTo names no link target' }
+        # (r2 fix 3, adversary 57dd17e4 A11: the link target must be a path at all, a NUL say is none, checked before the spec is deleted)
+        if ($pair[0] -ceq 'linkStep') { try { $null = [IO.Path]::GetFullPath([string]$seam['linkTo']) } catch { throw 'DVE_LEGSET_USAGE the offline seam linkTo is not a path' } }
     }
     if ($seam['vanishStep'] -and [string]$seam['vanishStep'] -ceq $StepId -and (Test-Path -LiteralPath ([string]$seam['vanishPath']))) {
         Move-Item -LiteralPath ([string]$seam['vanishPath']) -Destination ([string]$seam['vanishPath'] + '.vanished') -Force
@@ -3166,8 +3168,10 @@ $script:LegSetPlanModuleFile = [string]$PSCommandPath
 # r2 fix 2 (adversary 111b87c7 A1, A9): the import is a statement of its own line (tools/repo_hygiene/venue_fixture_modules.py derives every fixture's module closure from such
 # lines), and the worker runspace is told apart by a GLOBAL variable of its own runspace, set by the worker script before it loads this module, never by -ArgumentList, which
 # a $PSDefaultParameterValues['Import-Module:ArgumentList'] entry could bind in an ordinary session and so skip the host
-if (-not (Test-Path -LiteralPath 'variable:global:DvLegSetPlanWorkerRunspace')) {
-    Import-Module (Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1') -DisableNameChecking
+# (r2 fix 3, adversary 57dd17e4 A7: only the worker's own [bool] $true skips the host, and the path is joined by the cmdlet's module-qualified name, so neither a false-valued
+# global nor a caller's Join-Path function changes which host loads)
+if (-not ((Test-Path -LiteralPath 'variable:global:DvLegSetPlanWorkerRunspace') -and $global:DvLegSetPlanWorkerRunspace -is [bool] -and $global:DvLegSetPlanWorkerRunspace)) {
+    Import-Module (Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1') -DisableNameChecking
 }
 
 # r2 (adversary 034e4899 A12): every offline seam that holds or delays is a whole number of ms in [0, 600000], checked before any step (an unchecked [int] cast threw raw)
@@ -3275,8 +3279,10 @@ function Get-DvLegSetPlan {
     $res = $(if ($null -ne $answer -and @($answer.out).Count -gt 0) { @($answer.out)[0] } else { $null })
     # r2 fix 2 (adversary 111b87c7 A8): only the worker's own envelope is an answer: ONE object carrying plan and error, exactly one of them set. Anything else (a bare 42 from a
     # module replaced under its path, an envelope with neither) is the typed unreadable below, never a strict-mode member error
+    # (r2 fix 3, adversary 57dd17e4 A8: and its members are what the worker answers: a plan is the planner's object (its plan and cells members), an error is one non-empty string)
     $shapeOk = ($null -ne $res -and @($answer.out).Count -eq 1 -and $null -ne $res.PSObject.Properties['plan'] -and $null -ne $res.PSObject.Properties['error'] -and
-        (($null -eq $res.plan) -xor [string]::IsNullOrEmpty([string]$res.error)))
+        (($null -ne $res.plan -and $null -ne $res.plan.PSObject.Properties['plan'] -and $null -ne $res.plan.PSObject.Properties['cells'] -and $null -eq $res.error) -or
+         ($null -eq $res.plan -and $res.error -is [string] -and $res.error.Length -gt 0)))
     # adversary dde0f984 A4 / dfb7ac4f A4: the gate is asked once more AFTER the answer was collected and the worker disposed, as the LAST step before the answer (or its error) is
     # given back, so an answer collected after the end is never used. (A caller suspended between this check and its own next statement is past any check a function can make.)
     if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }

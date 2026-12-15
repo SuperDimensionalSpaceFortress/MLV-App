@@ -713,7 +713,10 @@ if ($PreferQuietWindows -and -not $planDeadlineHit) {
     $rateTable = $rt.table
     L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
 }
-L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
+# (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 fix 3, adversary 57dd17e4 A5: the claim path on this DIAGNOSTIC line never throws, so a deadline-ended plan with a claim directory on a
+# missing drive still reaches its terminal, CHAIN_RESULT exit 3; the claim itself is resolved where it is taken)
+$claimForStart = try { Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir } catch { "<unresolvable: $($_.Exception.Message -replace '\s+', ' ')>" }
+L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$claimForStart deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
 if ($legSetUnplanned) {
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the deadline ended the -LegSet planner before it produced an entry, so the leg loop below has no leg to stop: the plan ends here, as an

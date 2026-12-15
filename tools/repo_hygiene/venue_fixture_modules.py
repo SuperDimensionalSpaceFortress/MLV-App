@@ -15,7 +15,8 @@ import re
 import shutil
 from pathlib import Path
 
-_SIBLING_IMPORT = re.compile(r"^\s*Import-Module\s+\(Join-Path\s+\$(?:PSScriptRoot|here)\s+'([^']+\.psm1)'\)", re.MULTILINE)
+# (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2: the cmdlet may be named module-qualified, Microsoft.PowerShell.Management\Join-Path, so no caller function can redirect the import)
+_SIBLING_IMPORT = re.compile(r"^\s*Import-Module\s+\((?:Microsoft\.PowerShell\.Management\\)?Join-Path\s+\$(?:PSScriptRoot|here)\s+'([^']+\.psm1)'\)", re.MULTILINE)
 # a module of a NEIGHBOURING folder, by a relative path that climbs one level: '..\<folder>\<name>.psm1' (imported or read as text)
 _CROSS_TREE_MODULE = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'(\.\.\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+\.psm1)'")
 # a JSON data file a module reads from its OWN folder ('venues.json': DualVenueRunner.psm1 Test-DvLocalReceiptRoot). VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r13 (adversary

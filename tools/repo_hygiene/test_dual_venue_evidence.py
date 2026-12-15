@@ -7666,6 +7666,46 @@ exit 0
         self.assertIn("ReadDelayMs", msg, proc.stdout + proc.stderr)
         self.assertFalse(msg.startswith("DVE_LEGSET_USAGE the offline seam"), msg)
 
+    # r2 fix 3 (adversary pass 6, 57dd17e4): each row below is RED on 57dd17e4.
+    def test_legset_planner_r2c_a5_an_expired_chain_with_an_unresolvable_claim_dir_still_ends_with_chain_result(self) -> None:
+        """RED on 57dd17e4 (adversary 57dd17e4 A5: the CHAIN_START line resolved the unused claim path, which threw for a missing drive before the deadline terminal)."""
+        dv = self.mutated_runner([])
+        fx = self.chain_fixture(dv, None, None)
+        proc = run_pwsh(["-File", str(dv / "Invoke-VenueChain.ps1"), "-Venue", "bachelor", "-LegSet", "display-matrix", "-Backend", "cpu", "-NoSupplementary",
+                         "-RunDir", str(self.tmp / "chain-run-c5"), "-SourceCommit", self.sha, "-BuildManifestSha256", self.build_sha, "-ClaimDir", "NoSuchFixtureDrive:\\claims",
+                         "-QuietScript", str(fx["quiet"]), "-LegScript", str(fx["leg"]), "-CooldownSec", "0", "-ClaimPollSec", "1", "-DeadlineUtc", "2000-01-01T00:00:00Z"],
+                        env_extra=fx["env"], timeout=420)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertTrue(any(l.startswith("CHAIN_RESULT=") for l in proc.stdout.splitlines()), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2c_a7_a_false_or_foreign_worker_marker_never_skips_the_host(self) -> None:
+        """RED on 57dd17e4 (adversary 57dd17e4 A7: a false-valued $global:DvLegSetPlanWorkerRunspace made a normal session skip the host, and a valid set read INVALID)."""
+        dv = self.mutated_runner([])
+        _, msg, _ = self.planner_outcome(dv, "", prelude="$global:DvLegSetPlanWorkerRunspace = $false\n")
+        self.assertTrue(msg.startswith("planned 6 "), msg)
+
+    def test_legset_planner_r2c_a8_an_envelope_whose_members_are_not_a_plan_or_an_error_line_is_unreadable(self) -> None:
+        """RED on 57dd17e4 (adversary 57dd17e4 A8: plan = 42 passed the envelope check and came back as the plan; error = 42 threw the untyped text 42)."""
+        for body in ("function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) [pscustomobject]@{ plan = 42; error = $null } }",
+                     "function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) [pscustomobject]@{ plan = $null; error = 42 } }"):
+            with self.subTest(body):
+                self.make_harness()
+                dv = self.mutated_runner([])
+                mod = str(dv / "DualVenueRunner.psm1").replace("'", "''")
+                script = (f"Import-Module '{mod}' -Force\n[IO.File]::WriteAllText('{mod}', '{body.replace(chr(39), chr(39) * 2)}')\n"
+                          f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60; 'planned ' + [string]$p }} catch {{ $_.Exception.Message }}")
+                proc = run_pwsh(["-Command", script], timeout=180)
+                self.assertTrue(proc.stdout.strip().startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2c_a11_a_link_target_that_is_no_path_deletes_nothing(self) -> None:
+        """RED on 57dd17e4 (adversary 57dd17e4 A11: a link target with a NUL passed the non-blank check, and the spec was deleted before CreateSymbolicLink refused it)."""
+        dv = self.mutated_runner([])
+        spec = dv / "legs" / self.LEGSET_FIRST_SPEC
+        target = str(spec).replace("'", "''")
+        proc, msg, _ = self.planner_outcome(dv, f"-ReadCapSec 30 -TestSeam @{{ linkStep = 'set-exists'; linkPath = '{target}'; linkTo = ('C:\\fixture\\bad' + [char]0 + '.json') }}")
+        self.assertTrue(spec.exists(), "the seam deleted the spec before its link target was refused")
+        self.assertTrue(msg.startswith("DVE_LEGSET_USAGE "), proc.stdout + proc.stderr)
+
     def test_legset_planner_r2_a12_a_seam_value_out_of_range_is_refused_before_any_step(self) -> None:
         """RED on 139ffb0f8 (adversary 034e4899 A12: an unchecked [int] cast of 2147483648 threw raw after the worker completed, past the disposal)."""
         dv = self.mutated_runner([])
