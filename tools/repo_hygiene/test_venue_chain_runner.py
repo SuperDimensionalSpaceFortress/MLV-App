@@ -1557,7 +1557,12 @@ class VenueChainRunnerTests(unittest.TestCase):
             ("a5-clip-lf", {"clipId": "M16-1243\n"}, "cpu", "playback", "ClipId"),
             ("a5-clip-lf-export", {**export, "clipId": "M16-1243\n"}, "cpu", "export", "ClipId"),
             ("a7-binder-first", {"generatorArgs": {"playbackConform": "ON", "partitionLoadThreads": 4}}, "cpu", "playback", "PlaybackConform"),
-            ("a4-3507-cuda", {"playSeconds": 3507}, "cuda", "playback", ""),
+            # r1 adversary pass 2 A2: 3507 s is a fixed 3600 s, which leaves no read time for any non-empty clip; A5: the flavor rule comes before the time budget and
+            # the core-partition rule, as in the generator (a soft hyphen binds the culture-aware ValidateSet, then fails the ordinal canonical check)
+            ("p2-a2-3507-cuda", {"playSeconds": 3507}, "cuda", "playback", "ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING"),
+            ("p2-a5-flavor-before-partition", {"legType": "look", "look": {"contactSheetFrames": 3, "lookFlavor": "cl­assic"}, "generatorArgs": {"partitionLoadThreads": 4}}, "cuda", "playback", "LOOK_FLAVOR_NOT_CANONICAL"),
+            ("p2-a5-flavor-before-budget", {"legType": "look", "playSeconds": 3508, "look": {"contactSheetFrames": 3, "lookFlavor": "cl­assic"}}, "cuda", "playback", "LOOK_FLAVOR_NOT_CANONICAL"),
+            ("a4-3506-cuda", {"playSeconds": 3506}, "cuda", "playback", ""),
             ("a5-clip-clean", {"clipId": "M16-1243"}, "cpu", "playback", ""),
             ("a5-clip-clean-export", {**export, "clipId": "M16-1243"}, "cpu", "export", ""),
         ]

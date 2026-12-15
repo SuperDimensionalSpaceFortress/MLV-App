@@ -612,12 +612,17 @@ function Get-VenueGeneratorBindRefusal {
 # (Get-VenueCorePartitionRefusal), the paired-seek list, the team-partition pair and the windowed-only toggles (Get-DvLegSpecShapeRefusal). Never reached from a spec:
 # -DisablePaintPerSubmit (the leg never passes it) and -LookReceiptPath (the leg's own LOOK_RECEIPT_UNBOUND comes first). Returns the refusal text, or ''.
 function Get-VenuePlaybackGeneratorComboRefusal {
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Arguments, [Parameter(Mandatory)][string]$Backend)
+    # -FlavorOnly: only the canonical-flavor rule, which the generator judges right after the owner-id decision (before its time budget and every argument rule);
+    # without it, every rule AFTER the core-partition check (r1 adversary pass 2 A5: each in the generator's place)
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Arguments, [Parameter(Mandatory)][string]$Backend, [switch]$FlavorOnly)
     $on = { param($n) $Arguments.Contains($n) -and [bool]$Arguments[$n] }
-    if ($Arguments.Contains('LookFlavor')) {
-        $names = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
-        $lf = [string]$Arguments['LookFlavor']
-        if (@($names | Where-Object { [string]::Equals([string]$_, $lf, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return "LOOK_FLAVOR_NOT_CANONICAL -LookFlavor '$lf' is not one of $($names -join ', ') (ordinal, ignoring case only)" }
+    if ($FlavorOnly) {
+        if ($Arguments.Contains('LookFlavor')) {
+            $names = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
+            $lf = [string]$Arguments['LookFlavor']
+            if (@($names | Where-Object { [string]::Equals([string]$_, $lf, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return "LOOK_FLAVOR_NOT_CANONICAL -LookFlavor '$lf' is not one of $($names -join ', ') (ordinal, ignoring case only)" }
+        }
+        return ''
     }
     $lookahead = $(if ($Arguments.Contains('PlaybackRenderLookaheadFrames')) { [int]$Arguments['PlaybackRenderLookaheadFrames'] } else { -1 })
     if ($lookahead -ge 0 -and -not (& $on 'LookPaceLeg')) { return 'DUAL_VENUE_LOOKAHEAD_NEEDS_LOOK_PACE_LEG -PlaybackRenderLookaheadFrames is only for a -LookPaceLeg run (the lookahead A/B)' }
@@ -634,13 +639,14 @@ function Get-VenuePlaybackGeneratorComboRefusal {
 }
 
 function Get-VenuePlaybackTimeBudgetRefusal {
-    # r1 (adversary pass 1 A4): the generator's own Get-AttrCudaLegTimeBudget (lifted at import), on what the generator passes it with NO input bytes: the play allowance
-    # max(40, playSeconds), ShareSmokeCeiling. A refusal here is one for EVERY clip (more input only adds read time). The cpu leg's longer pace ceiling is applied by the
+    # r1 (adversary pass 1 A4): the generator's own Get-AttrCudaLegTimeBudget (lifted at import), on what the generator passes it for the SMALLEST admitted input (one
+    # byte; r1 adversary pass 2 A2: zero bytes needs no read time, so a fixed 3600 s passed here and any real clip's minimum read of >= 1 s was refused): the play
+    # allowance max(40, playSeconds), ShareSmokeCeiling. A refusal here is one for EVERY clip (more input only adds read time). The cpu leg's longer pace ceiling is applied by the
     # generator only when the runner COMMITTED at the build's SourceCommit declares -CpuPlayPaceInformational, which the preflight cannot read, so it is not assumed here
     # (no clip-independent refusal is invented). '' when it fits; the function lifted at import missing is a refusal (fail closed).
     param([Parameter(Mandatory)][int]$PlaySeconds)
     if ($null -eq $script:VenueLegTimeBudget) { return "GENERATOR_UNREADABLE the generator's time budget (Get-AttrCudaLegTimeBudget in AttrCudaArtifacts.psm1) could not be lifted ($($script:VenueTimeBudgetContract.error))" }
-    try { $null = & $script:VenueLegTimeBudget -InputBytes 0 -ColdReadMBps 1 -FixedPreLaunchSeconds 0 -PostRunSeconds 0 -PlaySeconds ([int][Math]::Max(40, $PlaySeconds)) -ShareSmokeCeiling } catch { return ($_.Exception.Message -replace '\s+', ' ') }
+    try { $null = & $script:VenueLegTimeBudget -InputBytes 1 -ColdReadMBps 1 -FixedPreLaunchSeconds 0 -PostRunSeconds 0 -PlaySeconds ([int][Math]::Max(40, $PlaySeconds)) -ShareSmokeCeiling } catch { return ($_.Exception.Message -replace '\s+', ' ') }
     ''
 }
 
@@ -691,7 +697,10 @@ function Get-VenueLegSpecRefusal {
         $bindWhy = Get-VenueGeneratorBindRefusal -Contract $(if ($isExport) { $script:VenueExportGeneratorContract } else { $script:VenuePlaybackGeneratorContract }) -Arguments $genArgs
         if ($bindWhy) { throw "GENERATOR_ARGS_REFUSED $bindWhy (the $genKind job generator refuses what the leg would pass it)" }
         if (-not $isExport) {
-            # the generator's time budget comes before its argument-combination rules (playback-attr-3-cuda-job.ps1 Get-AttrCudaLegTimeBudget, then Assert-CorePartitionArgs)
+            # the generator's canonical-flavor rule, then its time budget, then its argument-combination rules (playback-attr-3-cuda-job.ps1 :810, Get-AttrCudaLegTimeBudget,
+            # Assert-CorePartitionArgs, the rest; r1 adversary pass 2 A5)
+            $lfWhy = Get-VenuePlaybackGeneratorComboRefusal -Arguments $genArgs -Backend $be -FlavorOnly
+            if ($lfWhy) { throw "GENERATOR_ARGS_REFUSED $lfWhy (the playback job generator refuses this flavor)" }
             $tbWhy = Get-VenuePlaybackTimeBudgetRefusal -PlaySeconds $ps
             if ($tbWhy) { throw "GENERATOR_ARGS_REFUSED $tbWhy (the playback job generator refuses this play window for every clip)" }
         }
