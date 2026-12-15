@@ -26,8 +26,11 @@ SCOPED_HEADERS = (
 # `.position`, and the global/scene variants, with or without grouping parentheses before the call
 # (r3 adversary A3: `(e->position)()`). `QMouseEvent::position()` does not match.
 # A qualified member name (`e->QMouseEvent::position()`, pass 2 A2) names the same accessor.
+# An identifier character: a word character, a combining mark, `$` (GCC/Clang accept it), or a universal
+# character name (`Ω`, `\U000003A9`), so `positionΩ` and `positionq<U+0301>` are other names.
+IDENT_CHAR = r"(?:[\ẁ-ͯ᪰-᫿᷀-᷿⃐-⃿︠-︯$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})"
 QT6_ONLY_CALL = re.compile(
-    r"(?:->|\.)\s*(?:::\s*)?(?:\w+\s*::\s*)*(?:position|globalPosition|scenePosition)\b"
+    r"(?:->|\.)\s*(?:::\s*)?(?:" + IDENT_CHAR + r"+\s*::\s*)*(?:position|globalPosition|scenePosition)(?!" + IDENT_CHAR + ")"
 )
 # `%:` is the digraph spelling of `#` (pass 2 A3).
 DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b(.*)$")
@@ -36,13 +39,14 @@ PREPROCESSOR = re.compile(r"^\s*(?:#|%:)")
 INCLUDE = re.compile(r"^\s*(?:#|%:)\s*(?:include|include_next|import)\b")
 # The tail of the code before a barrier: a member operator, then the qualifier chain written so far
 # (`e->`, `e.`, `e->QMouseEvent`, `e->QMouseEvent::`), which a later arm can complete with the name.
-# Any identifier initial counts (`(?!\d)\w`, as QT6_ONLY_CALL's `\w+` does), not only an ASCII one.
+# Any identifier initial counts (`(?!\d)`, as QT6_ONLY_CALL's identifier characters do), not only an ASCII one.
 DANGLING_MEMBER_TAIL = re.compile(
-    r"(?:->|(?<!\.)\.)\s*(?:::\s*)?(?:(?!\d)\w+\s*::\s*)*(?:(?!\d)\w+\s*)?$"
+    r"(?:->|(?<!\.)\.)\s*(?:::\s*)?(?:(?!\d)" + IDENT_CHAR + r"+\s*::\s*)*(?:(?!\d)" + IDENT_CHAR + r"+\s*)?$"
 )
-# What may stand before the `->` of a trailing return type: the `)` of a parameter list, a ref-qualifier
-# or one of the keywords a declarator can end on. A member operator never follows these.
-TRAILING_RETURN_CONTEXT = re.compile(r"(?:\)|&|(?<![\w.>])(?:const|volatile|noexcept|override|final|mutable))\s*$")
+# `1.` / `0x1.` / `1'000.` end in a floating-point dot; `1_event.` (a user-defined literal) does not.
+FLOAT_BEFORE_DOT = re.compile(r"(?<![\w.])(?:0[xX][\da-fA-F']*|\d[\d']*)$")
+# After `#include`/`#import` (and inside `__has_include(`), `<...>` is a header name, not code.
+HEADER_NAME_OPEN = re.compile(r"(?:^\s*(?:#|%:)\s*(?:include|include_next|import)|\b__has_include(?:_next)?\s*\()\s*$")
 RAW_STRING_PREFIXES = ("R", "LR", "uR", "UR", "u8R")
 RAW_STRING_OPEN = re.compile(r'([^()\\\s"]{0,16})\(')
 # Only the plain condition counts as a Qt 6 branch: a negated or compound one (r3 adversary A1:
@@ -58,7 +62,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     current: list[str] = []
     start = line = 1
-    state = "code"  # code | line_comment | block_comment | string | char
+    state = "code"  # code | line_comment | block_comment | string | char | header
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
@@ -67,7 +71,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             i += 2
             continue
         if ch == "\n":
-            if state == "line_comment":
+            if state in ("line_comment", "header"):
                 state = "code"
             line += 1
             if state == "block_comment":
@@ -77,16 +81,29 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             current, start = [], line
             i += 1
             continue
-        nxt = text[i + 1] if i + 1 < n else ""
+        # The next character after any backslash-newline splices: `/\<newline>*` opens a block comment,
+        # `/\<newline>/` a line comment and `*\<newline>/` closes one (the compiler removes splices
+        # before it lexes comments). Only the exact backslash-newline is a splice here, as above.
+        after = i + 1
+        while text.startswith("\\\n", after):
+            after += 2
+        nxt = text[after] if after < n else ""
         if state == "code":
+            if ch == "<" and HEADER_NAME_OPEN.search("".join(current)):
+                state = "header"  # a header name: `/*` inside it is not a comment opener
+                current.append(ch)
+                i += 1
+                continue
             if ch == "/" and nxt == "/":
                 state = "line_comment"
-                i += 2
+                line += text.count("\n", i, after)
+                i = after + 1
                 continue
             if ch == "/" and nxt == "*":
                 state = "block_comment"
                 current.append(" ")
-                i += 2
+                line += text.count("\n", i, after)
+                i = after + 1
                 continue
             token = re.search(r"[\w'.]*$", "".join(current)).group(0)
             if ch == "'" and token[:1].isdigit():
@@ -108,8 +125,13 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
         elif state == "block_comment":
             if ch == "*" and nxt == "/":
                 state = "code"
-                i += 2
+                line += text.count("\n", i, after)
+                i = after + 1
                 continue
+        elif state == "header":
+            if ch == ">":
+                state = "code"
+                current.append(ch)
         elif state in ("string", "char"):
             if ch == "\\" and i + 1 < n:
                 i += 2
@@ -133,21 +155,57 @@ def _code_tail(kinds: list[str], codes: list[str], index: int) -> str:
     return "\n".join(reversed(parts))
 
 
-def _dangles(tail: str) -> bool:
-    """True when `tail` ends on a member operator and the qualifier written so far, so the name that
-    completes it is still to come. A `.` that follows a number (`1.`) is a floating-point token."""
+def _dangling_prefix(tail: str) -> str | None:
+    """The member operator and the qualifier written so far when `tail` ends on them (`->`, `.`,
+    `->QMouseEvent::`), so the name that completes the access is still to come; else None. A `.` that
+    follows a number (`1.`) is a floating-point token."""
     match = DANGLING_MEMBER_TAIL.search(tail)
     if not match:
-        return False
-    if tail[match.start()] == "." and re.search(r"[\w']*$", tail[: match.start()]).group(0)[:1].isdigit():
-        return False
-    # `auto f() -> int`, `[]() mutable -> T`: after a declarator, `-> <type>` is a trailing return type,
-    # not a member prefix. A bare `)->` (a call result) or `)->Type::` stays a dangling member operator.
-    name = match.group(0)[2:].strip()
-    if tail.startswith("->", match.start()) and name and not name.endswith("::"):
-        if TRAILING_RETURN_CONTEXT.search(tail[: match.start()]):
-            return False
-    return True
+        return None
+    if tail[match.start()] == "." and FLOAT_BEFORE_DOT.search(tail[: match.start()]):
+        return None
+    return match.group(0)
+
+
+def _completes(prefix: str, kinds: list[str], codes: list[str], words: list[str], guarded: list[bool], index: int) -> bool:
+    """True when the code after the barrier that follows line `index` can finish `prefix` into a Qt 6-only
+    accessor. The first code line after each conditional directive is tried: every arm of a conditional
+    opened after the prefix, then the code after the #endif that closes the prefix's own conditional. The
+    other arms of that own conditional (its #else / #elif...) are alternatives to the prefix, never a
+    continuation of it, so they are skipped. An #include can supply anything, so it always completes
+    (fail closed). A completion inside a Qt 6 arm is guarded, so it does not count.
+    `words[k]` is "if", "else" (#else / #elif / #elifdef / #elifndef) or "endif" for a conditional line."""
+    depth, pending = 0, False
+    skip: int | None = None  # nesting depth inside an unreachable arm of the prefix's own conditional
+    for k in range(index + 1, len(kinds)):
+        if skip is not None:
+            if kinds[k] == "cond":
+                if words[k] == "if":
+                    skip += 1
+                elif words[k] == "endif":
+                    if skip == 0:
+                        skip, depth, pending = None, -1, True
+                    else:
+                        skip -= 1
+            continue
+        if kinds[k] == "incl":
+            return True
+        if kinds[k] == "cond":
+            if words[k] == "if":
+                depth, pending = depth + 1, True
+            elif words[k] == "endif":
+                depth, pending = depth - 1, True
+            elif depth > 0:
+                pending = True  # another arm of a conditional opened after the prefix
+            else:
+                skip = 0
+        elif kinds[k] == "code" and codes[k].strip() and pending:
+            pending = False
+            if not guarded[k] and QT6_ONLY_CALL.match(prefix + " " + codes[k].lstrip()):
+                return True
+            if depth <= 0:  # past the conditional that held the prefix: nothing later can join it
+                return False
+    return False
 
 
 def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
@@ -167,12 +225,15 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
     codes: list[str] = []
     kinds: list[str] = []
     in_qt6_arm: list[bool] = []
+    words: list[str] = []  # for a conditional line: "if", "else" or "endif"; otherwise ""
     for number, line in _logical_lines(text):
         directive = DIRECTIVE.match(line)
         line_kind = "incl" if INCLUDE.match(line) else "pp" if PREPROCESSOR.match(line) else "code"
+        word = ""
         if directive:
             line_kind = "cond"
             keyword, rest = directive.group(1), directive.group(2)
+            word = "if" if keyword in ("if", "ifdef", "ifndef") else "endif" if keyword == "endif" else "else"
             if keyword in ("if", "ifdef", "ifndef"):
                 check = QT6_CHECK.fullmatch(rest.strip()) if keyword == "if" else None
                 if check and check.group(1) == ">=":
@@ -192,6 +253,7 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
         numbers.append(number)
         codes.append(line)
         kinds.append(line_kind)
+        words.append(word)
         in_qt6_arm.append(any(arm == "qt6" for _, arm in stack))
     # The joined text: a "pp" line has no piece (its own text is scanned below) and a "cond" or
     # "incl" line is a `;` barrier, so a match never spans two arms of one #if or an #include.
@@ -212,13 +274,16 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
             spans.append((index, index))
         elif kind == "code" and codes[index].strip():
             # `e->` (or `e->QMouseEvent`) then a barrier: each arm, or the included file, may complete
-            # it differently, so it is judged as unresolved (fail closed) unless it sits in a Qt 6 arm.
+            # it differently, so it is reported when any of them can (fail closed) unless it sits in a
+            # Qt 6 arm. What the arms supply decides it, not a guess about the tokens before it.
             following = next(
                 (kinds[k] for k in range(index + 1, len(kinds)) if kinds[k] in barriers or (kinds[k] == "code" and codes[k].strip())),
                 "",
             )
-            if following in barriers and _dangles(_code_tail(kinds, codes, index)):
-                spans.append((index, index))
+            if following in barriers:
+                prefix = _dangling_prefix(_code_tail(kinds, codes, index))
+                if prefix is not None and _completes(prefix, kinds, codes, words, in_qt6_arm, index):
+                    spans.append((index, index))
     found: list[tuple[int, str]] = []
     reported: set[int] = set()
     for first, last in sorted(spans, key=lambda span: (span[1], span[0])):
@@ -589,13 +654,15 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
             "auto answer = []() -> int",
             "auto answer = [](int a) mutable -> const Mouse",
         ):
-            for barrier in ("#if FLAG\n#endif\n", '#include "Body.inc"\n'):
-                with self.subTest(declarator=declarator, barrier=barrier):
-                    self.assertEqual(unguarded_qt6_calls(f"{declarator}\n{barrier}{{ return 1; }}\n"), [])
+            # (an #include after a dangling operator can supply anything, so it stays fail closed:
+            # DISTINGUISH, a lexical scan cannot read the included file)
+            with self.subTest(declarator=declarator):
+                self.assertEqual(unguarded_qt6_calls(f"{declarator}\n#if FLAG\n#endif\n{{ return 1; }}\n"), [])
         # an object-then-arrow is still a dangling member operator and stays flagged
         for tail in ("return e->", "return e->QMouseEvent", "return e->QMouseEvent::", "return get()->", "return (*e)->QMouseEvent::"):
             with self.subTest(tail=tail):
-                self.assertEqual([n for n, _ in unguarded_qt6_calls(f"auto p =\n{tail}\n#if FLAG\n#endif\n::position();\n")], [2])
+                rest = "position();" if tail.endswith(("->", "::")) else "::position();"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(f"auto p =\n{tail}\n#if FLAG\n#endif\n{rest}\n")], [2])
 
     def test_a_dangling_operator_is_judged_by_what_the_arms_after_the_barrier_supply(self) -> None:
         # r2 pass 4 A1/A2: no `)`/keyword guess about a trailing return type; the scan asks whether the
@@ -676,13 +743,11 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
                 "}\n"
             )
 
-        # the first arm's `e->` is a dangling member operator before a conditional (reported, fail
-        # closed, exactly as with `#elif`), but it is never joined to the free call in the second arm
-        self.assertEqual([n for n, _ in unguarded_qt6_calls(arms("elif"))], [7])
-        for keyword in ("elifdef", "elifndef"):
+        # the first arm's `e->` is completed by `localPos()` after the #endif, never by the free call in
+        # the second arm, so no spelling of the alternative arm reports anything
+        for keyword in ("elif", "elifdef", "elifndef", "else"):
             with self.subTest(keyword=keyword, case="no join across the arm"):
-                self.assertEqual(unguarded_qt6_calls(arms(keyword)), unguarded_qt6_calls(arms("elif")))
-                self.assertEqual([src for _, src in unguarded_qt6_calls(arms(keyword))], ["e->"])
+                self.assertEqual(unguarded_qt6_calls(arms(keyword)), [])
             with self.subTest(keyword=keyword, case="the arm is not the Qt 6 arm"):
                 fixture = (
                     "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n"
