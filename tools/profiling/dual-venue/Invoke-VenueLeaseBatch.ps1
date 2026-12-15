@@ -3330,9 +3330,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $leaseClass = $(if ($agentStop) { switch ($agentStop) { 'lease-end' { 'LEASE_EXPIRED' } 'demoted' { 'LEASE_DEMOTED' } default { 'LEASE_LOST' } } }
                     elseif (-not $onLease) { $(if ($null -ne $legIe) { Get-LeaseAgentEndClass $legIe } else { 'LEASE_LOST' }) } elseif ($null -eq $gap) { 'LEASE_RENEW_UNKNOWN' } elseif ($gap -gt $RenewGapMaxSec) { 'LEASE_DEMOTED' } else { $null })
                 $leaseWhy = "jobId=$legJobId result=$($jr.state)$(if ($withdraw) { " withdraw=$withdraw" }) jobLease=$jobLease slotContinuity=$(if ($ja) { $ja.slotContinuity }) renewOkMaxGapSec=$(if ($null -ne $gap) { $gap } else { 'UNKNOWN' })$(if ($agentStop) { " leaseStop=$agentStop" })$(if ($jr.error) { " error=$($jr.error)" })"
-                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5, adversary-3bfddea5.json A2): the detail states what is KNOWN of the leg's job, never more (its
-                # agent result's state and label, um-run's outcome); the leg itself goes the base off-lease way (RAN uncounted, as LEASE_LOST and LEASE_IDLE_ENDED do)
-                $aeLegTail = "before leg $($leg.name)'s job was admitted on it (result=$($jr.state)$(if ($ja) { " label=$($ja.label)" }) outcome=$outcome$(if ($withdraw) { " withdraw=$withdraw" })): the leg is not on the batch lease, uncounted"
+                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5, adversary-3bfddea5.json A2, adversary-48823ce9.json A2): the detail states what is KNOWN of the
+                # leg's job, never more: its agent result's state and label and um-run's outcome, and that the agent's end was found at the leg's off-lease check. It names no order
+                # of the end and the leg's admission (an unreadable result, UNKNOWN, proves neither). The leg goes the base off-lease way (RAN uncounted, as LEASE_LOST does).
+                $aeLegTail = "found at leg $($leg.name)'s off-lease check (result=$($jr.state)$(if ($ja) { " label=$($ja.label)" }) outcome=$outcome$(if ($withdraw) { " withdraw=$withdraw" })): the leg is uncounted"
                 # r3 (fable r2): a leg whose job took a fresh lease under this token carries that request's exit-75 refusals; the batch receipt counts them too.
                 $legRef = $(if ($null -ne $ja) { @(@($ja.leaseRefusals) | Where-Object { $null -ne $_ -and [string]$_.rc -eq '75' }).Count } else { 0 })
                 if ($legRef -gt 0) { $b.legExit75Refusals += $legRef; $b.exit75Refusals += $legRef; $b.exit75Class = 'WAIT_RETRY' }
@@ -3396,7 +3397,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' })"
                 if ($hlRefusal -and $receipt) { LogBest $hlRefusal }   # r1 (adversary-b0c05520.json A5): whatever the class (a high or unknown pre-load too)
                 if ($leaseClass -ceq 'LEASE_IDLE_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseIdleEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease: uncounted' -AppendDetail; break }
-                if ($leaseClass -cin 'FOREIGN_JOB_IN_LEASE', 'LEASE_AGENT_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseAgentEnded $b $legIe $leg.name $aeLegTail 'the leg is not on the batch lease: uncounted' -AppendDetail; break }
+                if ($leaseClass -cin 'FOREIGN_JOB_IN_LEASE', 'LEASE_AGENT_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseAgentEnded $b $legIe $leg.name $aeLegTail 'found at the off-lease check: uncounted' -AppendDetail; break }
                 if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                 if ($pending.Count -gt 0 -and $CooldownSec -gt 0) {
                     # r5 pass 2 (adversary r5 A2 sibling): the cooldown sleeps inside the lease with no agent job, so it never runs past what is left of the agent's idle allowance (the
@@ -3415,7 +3416,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $ieS = Get-LeaseAgentEnd $token ([string]$b.leaseId)
                 # r4 (Grok G9): typed through the one helper, so this end clamps leaseEndUtc and logs LEASE_IDLE_ENDED exactly as the in-loop end does
                 if ($null -ne $ieS -and (Get-LeaseAgentEndClass $ieS) -ceq 'LEASE_IDLE_ENDED') { Set-BatchLeaseIdleEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the idle release' 'found at the batch end: the room-short end came after the idle release' -AppendDetail }
-                elseif ($null -ne $ieS) { Set-BatchLeaseAgentEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the agent''s' 'found at the batch end: the room-short end came after the agent ended the lease' -AppendDetail }
+                # r2 (adversary-48823ce9.json A4): a FRESH lease with no room for even one leg (the stop just below) stays that stop whoever ended it: a non-idle agent end does not
+                # replace it, or the run would open and charge lease after lease that cannot hold the leg
+                elseif ($null -ne $ieS -and -not ($b.legsAttempted -eq 0 -and $b.probeRetries -eq 0 -and $b.thermalWaits -eq 0 -and $b.thermalSkips -eq 0 -and -not $launchShort)) { Set-BatchLeaseAgentEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the agent''s' 'found at the batch end: the room-short end came after the agent ended the lease' -AppendDetail }
             }
             # A FRESH lease with no room for even one leg can never run it: stop rather than open lease after lease.
             # adversary r1 A1: a batch that ran out of room WAITING FOR HEAT (or skipping hot legs) had room for a leg: not a leg budget no lease can hold

@@ -1742,6 +1742,29 @@ function Read-VenueJsonObjectLine([string]$Line) {
     $null
 }
 
+function Test-VenueJsonMemberNamedTwice([string]$Text) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r2 (adversary-48823ce9.json A1): ConvertFrom-Json keeps the LAST of two members of one name ("wrapperRc":"still-running",
+    # "wrapperRc":"0" reads "0"; "endReason":"closed","endReason":"other-job" reads other-job), and VenueRawJson checks only the identity names. $true when any object in the
+    # text names a member twice (compared ignoring case, as PowerShell's member access is), or when System.Text.Json cannot read the text (with VenueRawJson's options): such a
+    # line is no evidence. No recursion: an explicit stack, so a deep line cannot overflow the call stack.
+    $doc = $null
+    try {
+        $opt = [System.Text.Json.JsonDocumentOptions]::new()
+        $opt.MaxDepth = 1024; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip
+        $doc = [System.Text.Json.JsonDocument]::Parse($Text, $opt)
+        $stack = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $stack.Push($doc.RootElement)
+        while ($stack.Count -gt 0) {
+            $e = $stack.Pop()
+            if ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($p in $e.EnumerateObject()) { if (-not $seen.Add($p.Name)) { return $true }; $stack.Push($p.Value) }
+            } elseif ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($x in $e.EnumerateArray()) { $stack.Push($x) } }
+        }
+        $false
+    } catch { $true } finally { if ($null -ne $doc) { $doc.Dispose() } }
+}
+
 function Read-VenueLeaseBatchReceipt {
     <#
     .SYNOPSIS
@@ -1760,8 +1783,10 @@ function Read-VenueLeaseBatchReceipt {
         $rec = Read-VenueJsonObjectLine $line
         # r12 (adversary r11 A2): ordinal on the exact lease id (-ceq is culture-aware); an empty or whitespace-only -LeaseId names no lease, so it matches no line
         # r2 (sol key r1 BLOCKER, PR 817): the line must also be THIS token's, a scalar string compared ordinally, so a foreign or token-less line neither answers nor hides the agent's own
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r2 (adversary-48823ce9.json A1): a line that names a member twice is no record (Test-VenueJsonMemberNamedTwice): skipped, so a
+        # later well-formed line for this lease still answers
         if ($null -ne $rec -and -not [string]::IsNullOrWhiteSpace($LeaseId) -and $rec.token -is [string] -and [string]::Equals($rec.token, $Token, [StringComparison]::Ordinal) -and
-            $rec.leaseId -is [string] -and [string]::Equals($rec.leaseId, $LeaseId, [StringComparison]::Ordinal)) { return [pscustomobject]@{ state = 'FOUND'; record = $rec; error = $null } }
+            $rec.leaseId -is [string] -and [string]::Equals($rec.leaseId, $LeaseId, [StringComparison]::Ordinal) -and -not (Test-VenueJsonMemberNamedTwice $line)) { return [pscustomobject]@{ state = 'FOUND'; record = $rec; error = $null } }
     }
     [pscustomobject]@{ state = 'ABSENT'; record = $null; error = "no line for lease $LeaseId among $($lines.Count)" }
 }

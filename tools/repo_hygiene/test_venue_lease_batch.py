@@ -332,6 +332,8 @@ function Add-FakeAgentEnd([string]$Token, [string]$LeaseId) {
     if ($env:FAKE_AE_SHAPE -eq 'nonobj') { $line = "[$line]" }
     # adversary-3e8ec199.json A2: the member named twice, an array first and the scalar last (ConvertFrom-Json keeps the last)
     if ($env:FAKE_AE_SHAPE -eq 'dupkey') { $line = '{"endReason":["' + $reason + '"],' + $line.Substring(1) }
+    # adversary-48823ce9.json A1: two SCALARS of one name, the last wins in ConvertFrom-Json (endReason closed then the reason, wrapperRc still-running then the exit code)
+    if ($env:FAKE_AE_SHAPE -eq 'dupscalar') { $line = '{"endReason":"closed","wrapperRc":"still-running",' + $line.Substring(1) }
     Add-Content -LiteralPath (Join-Path $lg "lease-batch-$Token.jsonl") -Value $line
 }
 """
@@ -1834,6 +1836,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 1, 0), b1)
                 self.assertEqual([(l["status"], l["class"], l["counted"]) for l in b1["legs"]], [("RAN", "FOREIGN_JOB_IN_LEASE", False)], b1["legs"])
                 self.assertNotIn("ran off the lease", b1["endDetail"])
+                # adversary-48823ce9.json A2: an unreadable or absent result proves no order of the agent's end and the leg's admission: the detail names none
+                self.assertNotIn("was admitted", b1["endDetail"])
+                self.assertIn("found at leg ", b1["endDetail"])
                 self.assertIn(f"outcome={outcome}", b1["endDetail"])
                 self.assertIn(f"CLOSE:{b1['token']}", self.kinds())
                 self.assertNotIn("RETRY_IN_LEASE", "\n".join(self._log_lines()), "no RETRY row for an agent end")
@@ -1911,7 +1916,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # and a foreign LIGHT job that ran under the lease without ending it (no line: G3). The batch behaves as today: the busy probe retries in the lease, the next one is QUIET and
         # the leg runs on the lease, counted.
         # adversary-3e8ec199.json A2: dupkey, the endReason member named twice (["other-job"] then "other-job"): ConvertFrom-Json keeps the last, so it read as one scalar
-        for shape in ("array", "dupkey", "token", "lease", "nonobj", "unknown", "none"):
+        # adversary-48823ce9.json A1: dupscalar, endReason and wrapperRc each named twice with two scalars (closed / other-job, still-running / 0): a line that names a member
+        # twice is no record (Read-VenueLeaseBatchReceipt, Test-VenueJsonMemberNamedTwice)
+        for shape in ("array", "dupkey", "dupscalar", "token", "lease", "nonobj", "unknown", "none"):
             with self.subTest(shape=shape):
                 self.setUp()
                 env = {**self.FJ_R1, "FAKE_AE_BUSY_PROBES": "1", "FAKE_AE_SHAPE": shape}
@@ -1958,6 +1965,22 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertIn("after a busy probe (GATE_BUSY) roomSec=", b1["endDetail"], "the room-short detail is kept, the agent's end appended to it")
         self.assertIn("endReason=other-job", b1["endDetail"])
         self.assertEqual((b2["endReason"], b2["legsRan"]), ("ALL_LEGS_DONE", 1), b2)
+
+    def test_foreign_job_admit_adv4_a_fresh_lease_with_no_room_for_a_leg_still_stops_whoever_ended_it(self) -> None:
+        # adversary-48823ce9.json A4: a fresh lease that cannot hold one leg (30 s of room for a 60 s leg budget: no probe, no leg) stops LEG_BUDGET_EXCEEDS_LEASE, exit 2, with one
+        # lease opened, as on base, even when the agent's other-job (or demoted) receipt for it is there at the room-short end: the run never opens lease after lease that cannot
+        # hold the leg. idle is the control: base types that end LEASE_IDLE_ENDED (LEASE-BATCH-IDLE-END-UNSEEN-1), so the next lease is opened and stops LEG_BUDGET_EXCEEDS_LEASE.
+        for reason, opens in (("other-job", 1), ("demoted", 1), ("idle", 2)):
+            with self.subTest(reason=reason):
+                self.setUp()
+                r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="30", FAKE_AE_AT="open", FAKE_AE_REASON=reason)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                bs = self.batches()
+                self.assertEqual((bs[-1]["endReason"], bs[-1]["legsAttempted"]), ("LEG_BUDGET_EXCEEDS_LEASE", 0), bs)
+                self.assertEqual(len([x for x in self.kinds() if x.startswith("OPEN:")]), opens, self.kinds())
+                log = "\n".join(self._log_lines())
+                self.assertNotIn("FOREIGN_JOB_IN_LEASE batch=", log)
+                self.assertNotIn("LEASE_AGENT_ENDED batch=", log)
 
     def test_foreign_job_admit_the_agent_ends_are_typed_in_one_helper(self) -> None:
         # Grok G9's rule for the new ends: the reason is assigned once, inside Set-BatchLeaseAgentEnded, and every site that finds an agent end that is not idle calls it (the probe's
@@ -12118,6 +12141,93 @@ class LeaseEndUtcTimezoneTests(unittest.TestCase):
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         assert out.returncode == 0, out.stdout + out.stderr
         return json.loads(out.stdout)
+
+    def test_foreign_job_admit_r2_member_named_twice_differential_against_a_python_oracle(self) -> None:
+        # adversary-48823ce9.json A1 (FIX-ROUND-CLASS-SWEEP-1 item 4: a parser defect gets a differential test). Test-VenueJsonMemberNamedTwice (VenueChain.psm1, module-private) on
+        # 600 generated JSON lines, against an exact oracle: Python's json with an object_pairs_hook that flags any object naming a member twice, names compared ignoring case
+        # (PowerShell's member access does; every generated name is ASCII). Nested objects and arrays, case variants and exact repeats; plus text neither parser accepts.
+        import random
+        rnd = random.Random(20261215)
+        names = ["endReason", "EndReason", "wrapperRc", "WRAPPERRC", "token", "leaseId", "a", "b"]
+
+        def scalar() -> str:
+            return rnd.choice(['"other-job"', '"0"', '"still-running"', "1", "null", "true", '"x"'])
+
+        def value(depth: int) -> str:
+            k = rnd.random()
+            if depth < 3 and k < 0.25:
+                return obj(depth + 1)
+            if depth < 3 and k < 0.4:
+                return "[" + ",".join(value(depth + 1) for _ in range(rnd.randint(0, 3))) + "]"
+            return scalar()
+
+        def obj(depth: int) -> str:
+            n = rnd.randint(0, 5)
+            pool = rnd.sample(names, k=min(n, len(names))) if rnd.random() < 0.5 else [rnd.choice(names) for _ in range(n)]
+            return "{" + ",".join(f'"{m}":{value(depth)}' for m in pool) + "}"
+
+        def oracle(text: str) -> bool:
+            dup = False
+
+            def hook(pairs):
+                nonlocal dup
+                seen = set()
+                for k, _ in pairs:
+                    if k.lower() in seen:
+                        dup = True
+                    seen.add(k.lower())
+                return dict(pairs)
+            try:
+                json.loads(text, object_pairs_hook=hook)
+            except ValueError:
+                return True
+            return dup
+
+        lines = [obj(0) for _ in range(590)] + ['{"a":', "not json", '{"a":1}}', "", '{"endReason":"closed","endReason":"other-job"}', '{"x":{"y":1,"Y":2}}',
+                                                 '[{"a":1},{"a":2}]', '{"a":[{"b":1,"b":2}]}', '{"wrapperRc":"still-running","wrapperRc":"0"}', '{"a":1,"b":2}']
+        self.assertTrue(any(oracle(t) for t in lines[:590]) and not all(oracle(t) for t in lines[:590]), "the generator makes both classes")
+        tmp = Path(tempfile.mkdtemp(prefix="fja1-dup-"))
+        try:
+            src = tmp / "lines.txt"
+            src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            script = (
+                f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+                f"$lines = [IO.File]::ReadAllLines('{psq(src)}')\n"
+                "$out = foreach ($l in $lines) { if (& $m { param($t) Test-VenueJsonMemberNamedTwice $t } $l) { '1' } else { '0' } }\n"
+                "-join $out\n"
+            )
+            out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            got = out.stdout.strip()
+            self.assertEqual(len(got), len(lines), out.stdout + out.stderr)
+            bad = [(t, g) for t, g in zip(lines, got) if (g == "1") != oracle(t)]
+            self.assertEqual(bad, [], f"{len(bad)} of {len(lines)} disagree with the oracle")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_foreign_job_admit_r2_a_receipt_line_that_names_a_member_twice_is_no_record(self) -> None:
+        # adversary-48823ce9.json A1, the reader: a matching line with endReason closed/other-job and wrapperRc still-running/0 (or a case variant) is skipped (ABSENT), and a later
+        # well-formed line for the same token and lease still answers (FOUND, its own values)
+        tmp = Path(tempfile.mkdtemp(prefix="fja1-rcpt-"))
+        try:
+            logs = tmp / "logs"
+            logs.mkdir()
+            f = logs / "lease-batch-0123456789ab.jsonl"
+            ident = '"token":"0123456789ab","leaseId":"L1"'
+            f.write_text("{" + ident + ',"endReason":"closed","endReason":"other-job","wrapperRc":"still-running","wrapperRc":"0"}\n'
+                         + "{" + ident + ',"endReason":"closed","EndReason":"other-job"}\n', encoding="utf-8")
+            script = (
+                f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
+                f"$a = Read-VenueLeaseBatchReceipt -AgentShare '{psq(tmp)}' -Token 0123456789ab -LeaseId L1\n"
+                f"Add-Content -LiteralPath '{psq(f)}' -Value ('{{' + '{ident}' + ',\"endReason\":\"demoted\",\"wrapperRc\":\"0\"}}')\n"
+                f"$b = Read-VenueLeaseBatchReceipt -AgentShare '{psq(tmp)}' -Token 0123456789ab -LeaseId L1\n"
+                "[ordered]@{ a = $a.state; b = $b.state; reason = [string]$b.record.endReason } | ConvertTo-Json -Compress\n"
+            )
+            out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(json.loads(out.stdout), {"a": "ABSENT", "b": "FOUND", "reason": "demoted"}, out.stdout + out.stderr)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_a_json_utc_timestamp_is_the_same_instant_on_any_host_zone(self) -> None:
         got = self.lease_end_deltas()
