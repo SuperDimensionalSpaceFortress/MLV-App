@@ -7290,10 +7290,10 @@ exit 0
         finally:
             _winapi.CloseHandle(handle)
 
-    def planner_outcome(self, dv: Path, args: str) -> tuple[subprocess.CompletedProcess, str, float]:
-        """Get-DvLegSetPlan on the COPY's display-matrix set: ('planned <n> <sha256s>' | the thrown message, seconds taken)."""
+    def planner_outcome(self, dv: Path, args: str, prelude: str = "") -> tuple[subprocess.CompletedProcess, str, float]:
+        """Get-DvLegSetPlan on the COPY's display-matrix set: ('planned <n> <sha256s>' | the thrown message, seconds taken). `prelude` runs first, in the caller's session."""
         import time
-        script = (f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+        script = (prelude + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
                   f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu {args}; "
                   "[ordered]@{ msg = ('planned ' + @($p.plan).Count + ' ' + (@($p.plan | ForEach-Object { $_.specSha256 }) -join ',')) } | ConvertTo-Json -Compress }\n"
                   "catch { [ordered]@{ msg = [string]$_.Exception.Message } | ConvertTo-Json -Compress }")
@@ -7347,13 +7347,88 @@ exit 0
         self.assertTrue(plain.startswith("planned 6 "), plain)
         self.assertEqual(bounded, plain)
 
-    def test_legset_planner_bounded_read_the_planner_has_no_direct_file_read(self) -> None:
-        """RED on 2cf34419. The class guard: no synchronous File read API is left in the set planner's body (every read goes through Read-DvLegSetPlanFile)."""
+    def test_legset_planner_bounded_read_every_file_system_step_is_behind_the_gate(self) -> None:
+        """RED on 2cf34419. The class guard (r1 fix 1, adversary dde0f984 A2): the caller-side planner (Get-DvLegSetPlan) touches no file itself, and in the worker's
+        Get-DvLegSetPlanCore every file system step (a path check, a resolve, a read, a module load, the link walk) is gated: the gate call sits on the line before it, on the
+        same line, or (the link walk) the gate is handed in."""
         text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
-        body = text[text.index("function Get-DvLegSetPlan {"):]
-        body = body[:body.index("\nfunction ")]
-        self.assertIsNone(re.search(r"\[(?:System\.)?IO\.File\]::(?:Read|Open)|Get-Content|\[IO\.StreamReader\]::new\(\s*\$", body), "a direct read is back in Get-DvLegSetPlan")
-        self.assertEqual(body.count("Read-DvLegSetPlanFile "), 2, "the set read and the spec read both go through the bounded reader")
+        def body_of(name: str) -> str:
+            b = text[text.index(f"function {name} {{"):]
+            return b[:b.index("\nfunction ")]
+        waiter = "\n".join(l for l in body_of("Get-DvLegSetPlan").splitlines() if not l.lstrip().startswith("#"))
+        self.assertIsNone(re.search(r"Test-Path|Resolve-Path|\[(?:System\.)?IO\.File\]::|Get-Content|Test-DvPathHasLinkBelow", waiter), "the caller-side planner touches a file outside the gated worker")
+        self.assertIn("BeginInvoke()", waiter)
+        core = [l for l in body_of("Get-DvLegSetPlanCore").splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        fs = re.compile(r"Test-Path|Resolve-Path|\[(?:System\.)?IO\.File\]::|Import-Module|Test-DvPathHasLinkBelow")
+        steps = [i for i, l in enumerate(core) if fs.search(l)]
+        self.assertGreaterEqual(len(steps), 6, core)
+        for i in steps:
+            gated = "Assert-DvLegSetPlanGate" in core[i] or "Assert-DvLegSetPlanGate" in core[i - 1] or ("Test-DvPathHasLinkBelow" in core[i] and "-Gate $Gate" in core[i])
+            self.assertTrue(gated, f"an ungated file system step in Get-DvLegSetPlanCore: {core[i].strip()}")
+
+    def test_legset_planner_r1_fix1_a2_a_stalled_path_check_ends_at_the_callers_deadline(self) -> None:
+        """RED on dde0f984 (adversary A2: the set's Test-Path ran synchronously on the caller, outside any bound). The set's existence check stalls 60 s (seam) with the
+        deadline 6 s out: DVE_LEGSET_READ_DEADLINE well inside the stall."""
+        dv = self.mutated_runner([])
+        proc, msg, took = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -TestSeam @{ metadataDelayMs = 60000; metadataDelayStep = 'set-exists' }")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertIn("the leg set check of", msg)
+        self.assertLess(took, 40.0, f"the stalled path check held the caller {took:.1f} s")
+        with self.subTest("the link walk"):
+            proc, msg, took = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -TestSeam @{ metadataDelayMs = 60000; metadataDelayStep = 'spec-linkwalk' }")
+            self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE ") and "the link walk at" in msg, proc.stdout + proc.stderr)
+            self.assertLess(took, 40.0)
+
+    def test_legset_planner_r1_fix1_a3_a_caller_suspended_before_the_worker_starts_no_step(self) -> None:
+        """RED on dde0f984 (adversary A3: a relative bound computed before a suspension was handed on stale, with the unreserved deadline). The gate's end is ABSOLUTE (deadline
+        less 2 s), so a caller suspended 3 s past it starts no step: the set, held with no sharing, is never opened (DEADLINE, never the sharing violation)."""
+        dv = self.mutated_runner([])
+        with self.held_without_sharing(dv / "legsets" / "display-matrix.json"):
+            proc, msg, _ = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(4)) -TestSeam @{ holdBeforeStartMs = 3000 }")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertNotIn("another process", msg)
+
+    def test_legset_planner_r1_fix1_a4_an_answer_collected_after_the_end_is_never_taken(self) -> None:
+        """RED on dde0f984 (adversary A4: an OK collected after the deadline was used). The worker answers at once; the caller is held 4 s after it answered, past the gate's
+        end (deadline 5 s out, less 2 s): the plan is refused DEADLINE, never returned."""
+        dv = self.mutated_runner([])
+        proc, msg, _ = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(5)) -TestSeam @{ holdAnswerMs = 4000 }")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r1_fix1_a5_a_file_gone_mid_plan_is_typed_unreadable(self) -> None:
+        """RED on dde0f984 (adversary A5: GetAttributes and Resolve-Path threw raw, outside the typed read). A spec moved away just before the link walk, and the set moved away
+        just before its resolve: one DVE_LEGSET_UNREADABLE naming the step."""
+        for step, leaf, words in (("spec-linkwalk", "legs/" + self.LEGSET_FIRST_SPEC, "the link walk at"), ("set-resolve", "legsets/display-matrix.json", "the resolve of")):
+            with self.subTest(step):
+                self.make_harness()
+                dv = self.mutated_runner([])
+                target = str(dv / leaf).replace("'", "''")
+                proc, msg, _ = self.planner_outcome(dv, f"-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(120)) -TestSeam @{{ vanishStep = '{step}'; vanishPath = '{target}' }}")
+                self.assertTrue(msg.startswith("DVE_LEGSET_UNREADABLE ") and words in msg, proc.stdout + proc.stderr)
+
+    def test_legset_planner_r1_fix1_a6_a_caller_function_never_stands_in_for_a_planner_command(self) -> None:
+        """RED on dde0f984 (adversary A6: a global Read-VenueLegSpecBytesWithin in the caller's session answered the planner's reads). Foreign stand-ins for the reader and for
+        the strict leg-type reader change nothing: the plan is the clean session's, byte for byte."""
+        dv = self.mutated_runner([])
+        _, clean, _ = self.planner_outcome(dv, "")
+        prelude = ("function global:Read-VenueLegSpecBytesWithin { param($Path, $BoundSec, $DelayMs, $NotAfterUtc) [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = 'foreign reader'; identity = '' } }\n"
+                   "function global:Get-VenuePlannedLegType { param($SpecText) 'export' }\n")
+        proc, foreign, _ = self.planner_outcome(dv, "", prelude=prelude)
+        self.assertTrue(clean.startswith("planned 6 "), clean)
+        self.assertEqual(foreign, clean, proc.stdout + proc.stderr)
+
+    def test_legset_planner_r1_fix1_a7_a_deadline_seen_stays_the_deadline_after_a_clock_step_back(self) -> None:
+        """RED on dde0f984 (adversary A7: the no-answer was re-classified from a room sampled after a wall-clock step back, so a deadline read as a cap timeout). The gate keeps
+        the reason it saw: once the absolute end was observed, a clock that steps back neither reopens it nor turns it into TIMEOUT."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(180)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "  $g['endTicks'] = [DateTime]::UtcNow.AddSeconds(-1).Ticks; $a = Test-DvLegSetPlanGate -Gate $g\n"
+                  "  $g['endTicks'] = [DateTime]::UtcNow.AddSeconds(178).Ticks; $b = Test-DvLegSetPlanGate -Gate $g\n"
+                  "  [ordered]@{ first = $a; after = $b; line = (Get-DvLegSetPlanGateRefusal -Gate $g) } | ConvertTo-Json -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {}
+        self.assertEqual((got.get("first"), got.get("after")), ("DEADLINE", "DEADLINE"), proc.stdout + proc.stderr)
+        self.assertTrue(str(got.get("line", "")).startswith("DVE_LEGSET_READ_DEADLINE "), got)
 
     def test_legset_planner_bounded_read_chain_expired_deadline_with_a_held_spec_is_exit_3_with_chain_result(self) -> None:
         """RED on 2cf34419 (CHAIN_USAGE exit 2 with the sharing violation and no CHAIN_RESULT). The finding's literal: -LegSet display-matrix -Backend cpu -DeadlineUtc

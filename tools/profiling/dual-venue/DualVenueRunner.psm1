@@ -2977,10 +2977,12 @@ function Test-DvPathHasLinkBelow {
     point: a symlink or a junction)? A link's own leaf says nothing about the file it reads, so a twin-named target behind a neutral link name would pass a leaf check. Committed leg specs
     and legs/ are plain files and a plain directory.
     #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root, [hashtable]$Gate = $null)
     $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
     $p = [IO.Path]::GetFullPath($Path)
     while ($p -and $p.Length -ge $rootFull.Length) {
+        # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (adversary dde0f984 A2): under the leg-set planner's gate, no attribute read of the walk starts once the gate closed
+        if ($null -ne $Gate) { Assert-DvLegSetPlanGate -Gate $Gate -Step "the link walk at '$p'" -StepId 'spec-linkwalk' }
         if (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
         $p = [IO.Path]::GetDirectoryName($p)
     }
@@ -3000,17 +3002,73 @@ function ConvertTo-DvLegSetPlanDeadline {
     [DateTime]::SpecifyKind($t, [DateTimeKind]::Utc)
 }
 
-function Assert-DvLegSetPlanRoom {
+function New-DvLegSetPlanGate {
     <#
     .SYNOPSIS
-    VENUE-LEGSET-PLANNER-BOUNDED-READ-1: throw DVE_LEGSET_READ_DEADLINE when the caller's deadline is within the read reserve, so no planner step (a path check, a link walk, a read)
-    starts once the deadline has left no room. No deadline: never throws.
+    VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r1 fix 1 (adversary dde0f984 A2, A3, A4, A7): the ONE gate every filesystem step of one leg-set plan passes. Fixed at entry: the
+    ABSOLUTE end is the caller's deadline less the 2 s reserve (a wall-clock instant, so no stale relative bound is ever handed on), and the cap is counted on a monotonic
+    stopwatch started here. Shared by reference between the caller (the waiter) and the planner's worker runspace.
     #>
-    param([AllowNull()][Nullable[datetime]]$NotAfterUtc, [string]$What, [string]$Path)
+    param([AllowNull()][Nullable[datetime]]$NotAfterUtc, [double]$CapSec, [string]$LegSetPath, [hashtable]$Seam)
     $na = ConvertTo-DvLegSetPlanDeadline $NotAfterUtc
-    if ($null -eq $na) { return }
-    if (($na - [DateTime]::UtcNow).TotalSeconds -le $script:LegSetPlanReadReserveSec) {
-        throw "DVE_LEGSET_READ_DEADLINE $What '$Path' was not read: the deadline $($na.ToString('o')) left no room (less $($script:LegSetPlanReadReserveSec) s) before it"
+    [hashtable]::Synchronized(@{
+        lock = [object]::new(); expired = $false; reason = ''; step = 'the plan'; legSet = $LegSetPath; deadline = $na
+        endTicks = $(if ($null -ne $na) { [long][Math]::Max(1L, $na.AddSeconds(-$script:LegSetPlanReadReserveSec).Ticks) } else { [long]0 })
+        capSec = $CapSec; capMs = [long][Math]::Ceiling($CapSec * 1000.0); sw = [Diagnostics.Stopwatch]::StartNew()
+        seam = $(if ($null -ne $Seam) { $Seam } else { @{} })
+    })
+}
+
+function Test-DvLegSetPlanGate {
+    <#
+    .SYNOPSIS
+    '' while the gate is open, else why it closed: DEADLINE (the absolute end was seen reached) or TIMEOUT (the monotonic cap ran out first). STICKY (adversary dde0f984 A7):
+    the reason is the one observed when the gate closed, so a wall clock stepped back afterwards can neither reopen it nor turn a deadline into a cap timeout.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    [Threading.Monitor]::Enter($Gate['lock'])
+    try {
+        if ($Gate['expired']) { return [string]$Gate['reason'] }
+        $why = ''
+        if ($Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $Gate['endTicks']) { $why = 'DEADLINE' }
+        elseif ($Gate['sw'].ElapsedMilliseconds -ge $Gate['capMs']) { $why = 'TIMEOUT' }
+        if ($why) { $Gate['reason'] = $why; $Gate['expired'] = $true }
+        $why
+    } finally { [Threading.Monitor]::Exit($Gate['lock']) }
+}
+
+function Close-DvLegSetPlanGate {
+    # the waiter gave up (or the plan ended): close the gate with the reason it saw, so the worker starts no further step
+    param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Reason)
+    [Threading.Monitor]::Enter($Gate['lock'])
+    try { if (-not $Gate['expired']) { $Gate['reason'] = $Reason; $Gate['expired'] = $true } } finally { [Threading.Monitor]::Exit($Gate['lock']) }
+}
+
+function Get-DvLegSetPlanGateRefusal {
+    # the ONE typed line of a closed gate: DVE_LEGSET_READ_DEADLINE (the caller's deadline path) or DVE_LEGSET_READ_TIMEOUT (the cap, with the deadline still further off)
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    if ([string]$Gate['reason'] -ceq 'TIMEOUT') { return "DVE_LEGSET_READ_TIMEOUT the leg set '$($Gate['legSet'])' could not be planned within $($Gate['capSec']) s ($($Gate['step']) did not answer in time)" }
+    "DVE_LEGSET_READ_DEADLINE the leg set '$($Gate['legSet'])' was not planned before its deadline $(([datetime]$Gate['deadline']).ToString('o')) less $($script:LegSetPlanReadReserveSec) s ($($Gate['step']) was not started or not answered in time)"
+}
+
+function Assert-DvLegSetPlanGate {
+    <#
+    .SYNOPSIS
+    Called by the worker BEFORE every filesystem step of a leg-set plan (a path check, a resolve, a link-walk attribute read, a read, a module load): throws the gate's typed line
+    when it is closed, so no step starts after the end. Records the step, so an error names it. -StepId keys the offline seams (TestSeam): <kind>DelayMs makes the step take
+    that much longer (a stalled share), after which the gate is asked again; vanishStep/vanishPath moves a file aside just before the named step (a file gone mid-plan).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Step, [Parameter(Mandatory)][string]$StepId)
+    if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    $Gate['step'] = $Step
+    $seam = $Gate['seam']
+    $delay = [int]$(if ($StepId -like '*-read') { $seam['readDelayMs'] } elseif (-not $seam['metadataDelayStep'] -or [string]$seam['metadataDelayStep'] -ceq $StepId) { $seam['metadataDelayMs'] } else { 0 })
+    if ($delay -gt 0) {
+        Start-Sleep -Milliseconds $delay
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    }
+    if ($seam['vanishStep'] -and [string]$seam['vanishStep'] -ceq $StepId -and (Test-Path -LiteralPath ([string]$seam['vanishPath']))) {
+        Move-Item -LiteralPath ([string]$seam['vanishPath']) -Destination ([string]$seam['vanishPath'] + '.vanished') -Force
     }
 }
 
@@ -3021,32 +3079,41 @@ function ConvertFrom-DvLegSetPlanBytes {
     try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
 }
 
-function Read-DvLegSetPlanFile {
+function ConvertTo-DvLegSetPlanError {
     <#
     .SYNOPSIS
-    VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the bytes of one file the leg-set planner reads (the set, a spec), through the shared BOUNDED read (VenueLegSpecPreflight.psm1
-    Read-VenueLegSpecBytesWithin: a pool-thread read given up on at its bound; no read starts, and no answer is taken, at or after -NotAfterUtc). The bound is what is left
-    before -NotAfterUtc less the 2 s reserve, under -CapSec. Returns the byte[] or throws ONE typed line:
-      DVE_LEGSET_UNREADABLE     the read failed (a sharing violation, a directory, a file gone)
-      DVE_LEGSET_READ_TIMEOUT   no answer within the whole cap while the deadline was still further off than the reserve
-      DVE_LEGSET_READ_DEADLINE  any other no-answer: the deadline was the bound, or no room was left (the caller's deadline path, never a usage refusal of its own)
-    The classification is the chain's Read-PlanSpec rule (Invoke-VenueChain.ps1), so the two routes agree on which no-answer is the deadline's.
+    adversary dde0f984 A5: the ONE typed line for an error inside the planner worker. A DVE_LEGSET_* line is kept; a file system failure anywhere (a read, a path check, a resolve, a
+    link-walk attribute read: a sharing violation, a file renamed away mid-plan, a denied folder) is DVE_LEGSET_UNREADABLE naming the step; anything else (a JSON parse) is kept.
     #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$What, [AllowNull()][Nullable[datetime]]$NotAfterUtc, [double]$CapSec = 120.0, [int]$DelayMs = 0)
-    # (imported on first use, as Get-VenuePlannedLegType is below: VenueLegSpecPreflight.psm1 imports this module, so it cannot be imported at this module's load)
-    if (-not (Get-Command -Name Read-VenueLegSpecBytesWithin -ErrorAction SilentlyContinue)) {
-        Import-Module (Join-Path $PSScriptRoot 'VenueLegSpecPreflight.psm1') -Function Read-VenueLegSpecBytesWithin -DisableNameChecking
+    param([Parameter(Mandatory)]$ErrorRecord, [Parameter(Mandatory)][hashtable]$Gate)
+    $msg = [string]$ErrorRecord.Exception.Message
+    if ($msg -cmatch '^DVE_LEGSET_') { return $msg }
+    $io = $false
+    for ($e = $ErrorRecord.Exception; $null -ne $e; $e = $e.InnerException) {
+        if ($e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e -is [Management.Automation.ItemNotFoundException]) { $io = $true; break }
     }
-    $na = ConvertTo-DvLegSetPlanDeadline $NotAfterUtc
-    $reserve = $script:LegSetPlanReadReserveSec
-    $bound = $(if ($null -ne $na) { [Math]::Min($CapSec, ($na - [DateTime]::UtcNow).TotalSeconds - $reserve) } else { $CapSec })
-    $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs $DelayMs -NotAfterUtc $na
-    if ($read.state -ceq 'OK') { return , ([byte[]]$read.bytes) }
-    if ($read.state -ceq 'FAILED') { throw "DVE_LEGSET_UNREADABLE $What '$Path' could not be read ($(([string]$read.error) -replace '\s+', ' '))" }
-    $roomNow = $(if ($null -ne $na) { ($na - [DateTime]::UtcNow).TotalSeconds } else { [double]::PositiveInfinity })
-    if ($bound -ge $CapSec -and $roomNow -gt $reserve) { throw "DVE_LEGSET_READ_TIMEOUT $What '$Path' could not be read within $([Math]::Round($bound, 1)) s" }
-    throw "DVE_LEGSET_READ_DEADLINE $What '$Path' was not read before the deadline $($na.ToString('o')) (bound $([Math]::Round([Math]::Max(0.0, $bound), 1)) s, less $reserve s reserve)"
+    if (-not $io -and $ErrorRecord.CategoryInfo -and [string]$ErrorRecord.CategoryInfo.Category -in @('ObjectNotFound', 'ReadError', 'PermissionDenied', 'ResourceUnavailable')) { $io = $true }
+    if ($io) { return "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: $($Gate['step']) failed ($($msg -replace '\s+', ' '))" }
+    $msg
 }
+
+function Invoke-DvLegSetPlanWorker {
+    # the worker runspace's entry: the plan, or its one typed error line (never a raw exception across the runspace boundary)
+    param([string]$LegSetPath, [int]$Repeats, [string]$Backend, [hashtable]$Gate)
+    try { [pscustomobject]@{ plan = (Get-DvLegSetPlanCore -LegSetPath $LegSetPath -Repeats $Repeats -Backend $Backend -Gate $Gate); error = $null } }
+    catch { [pscustomobject]@{ plan = $null; error = (ConvertTo-DvLegSetPlanError -ErrorRecord $_ -Gate $Gate) } }
+}
+
+# The worker: a FRESH runspace (no profile, no caller function can stand in for a planner command: adversary dde0f984 A6) imports this module by its own path and plans there.
+$script:LegSetPlanWorkerScript = @'
+param([string]$ModulePath, [hashtable]$A)
+$ErrorActionPreference = 'Stop'
+# (the module load is a file system step too: none starts once the gate's absolute end passed or the waiter closed it)
+if ($A.Gate['expired'] -or ($A.Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.Gate['endTicks'])) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_DEADLINE the leg-set planner module was not loaded: the gate had closed' } }
+try { $m = Import-Module -Name $ModulePath -PassThru -Force -DisableNameChecking }
+catch { return [pscustomobject]@{ plan = $null; error = "DVE_LEGSET_UNREADABLE the leg-set planner module '$ModulePath' could not be loaded ($($_.Exception.Message -replace '\s+', ' '))" } }
+& $m { param($a) Invoke-DvLegSetPlanWorker @a } $A
+'@
 
 function Get-DvLegSetPlan {
     <#
@@ -3058,22 +3125,65 @@ function Get-DvLegSetPlan {
     neighbour's job) lands on both ends of every comparison instead of on one arm. Every spec of a set must name the set's clip and card (fail closed: a set that mixed clips would
     not be one matrix), and the cell ids must be unique.
     Returns [pscustomobject]@{ legSet; card; clipId; repeats; cells (the forward list); plan (the walk, in run order) }.
-    VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2 and its repeats): the set file and every spec are read through the shared BOUNDED read
-    (Read-DvLegSetPlanFile: VenueLegSpecPreflight.psm1 Read-VenueLegSpecBytesWithin, the read the chain and the lease batch plan a -LegSpec with), never a synchronous
-    ReadAllText/ReadAllBytes a stalled share could hold past the caller's deadline. -NotAfterUtc is the caller's deadline (no filesystem step of the planner starts within
-    2 s of it); -ReadCapSec caps each read (120 s, also with no deadline); -ReadDelayMs is an offline test seam (0 in production). A read that cannot answer is one typed
-    throw: DVE_LEGSET_READ_DEADLINE (the deadline left no room, or cut the read short), DVE_LEGSET_READ_TIMEOUT (the cap ran out with room left) or DVE_LEGSET_UNREADABLE
-    (the read failed: a sharing violation, a directory, ...). A caller tells them apart by that first token.
+    VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2 and its repeats; r1 fix 1, adversary dde0f984 A2-A7): EVERY file system step of the plan (the path checks,
+    the resolve, the link walk, the reads, the module loads) runs in a worker runspace behind ONE gate (New-DvLegSetPlanGate), and this caller waits for it under that gate:
+    no step starts, and no answer is taken, once the gate closed. -NotAfterUtc is the caller's deadline (the gate closes 2 s before it); -ReadCapSec caps the whole plan
+    (120 s, also with no deadline), on a monotonic clock. A plan that cannot answer is one typed throw: DVE_LEGSET_READ_DEADLINE (the deadline's: the caller's deadline path),
+    DVE_LEGSET_READ_TIMEOUT (the cap ran out first) or DVE_LEGSET_UNREADABLE (a file system step failed: a sharing violation, a file gone, a denied folder). A caller tells them
+    apart by that first token. -ReadDelayMs and -TestSeam are offline test seams (0 and none in production).
     #>
     param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '',
-        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 3600.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 3600000)][int]$ReadDelayMs = 0)
-    $readArgs = @{ NotAfterUtc = $NotAfterUtc; CapSec = $ReadCapSec; DelayMs = $ReadDelayMs }
-    Assert-DvLegSetPlanRoom -NotAfterUtc $NotAfterUtc -What 'the leg set' -Path $LegSetPath
+        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 3600.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 3600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null)
+    $seam = @{}
+    if ($null -ne $TestSeam) { foreach ($k in $TestSeam.Keys) { $seam[[string]$k] = $TestSeam[$k] } }
+    if ($ReadDelayMs -gt 0) { $seam['readDelayMs'] = $ReadDelayMs }
+    # the set path as a file system path, without touching the file system (adversary dde0f984 A10: a FileSystem:: spelling is the native path; a relative one is the PowerShell location's)
+    $setPathFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LegSetPath) } catch { throw "DVE_LEGSET_INVALID no leg set at the given path ($($_.Exception.Message -replace '\s+', ' '))" }
+    $gate = New-DvLegSetPlanGate -NotAfterUtc $NotAfterUtc -CapSec $ReadCapSec -LegSetPath $setPathFs -Seam $seam
+    if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }   # no room: no worker, no step
+    if ([int]$seam['holdBeforeStartMs'] -gt 0) { Start-Sleep -Milliseconds ([int]$seam['holdBeforeStartMs']) }   # offline seam: this caller suspended between the gate and the worker
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($script:LegSetPlanWorkerScript).AddArgument((Join-Path $PSScriptRoot 'DualVenueRunner.psm1')).AddArgument(@{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate })
+    $handle = $ps.BeginInvoke()
+    $why = ''
+    while ($true) {
+        $why = Test-DvLegSetPlanGate -Gate $gate
+        if ($why -or $handle.IsCompleted) { break }
+        [void]$handle.AsyncWaitHandle.WaitOne(50)
+    }
+    if (-not $why -and [int]$seam['holdAnswerMs'] -gt 0) { Start-Sleep -Milliseconds ([int]$seam['holdAnswerMs']) }   # offline seam: this caller suspended after the worker answered
+    $out = $null
+    if (-not $why) { $out = @($ps.EndInvoke($handle)) }
+    # adversary dde0f984 A4: the gate is asked once more AFTER the answer was collected and right before it is taken, so an answer that arrived, or was collected, after the end is never used
+    if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }
+    if ($why) {
+        Close-DvLegSetPlanGate -Gate $gate -Reason $why
+        if (-not $handle.IsCompleted) { try { [void]$ps.BeginStop($null, $null) } catch { } }   # an abandoned worker (a stalled step) is stopped, never joined; its thread is a background one
+        else { $ps.Dispose(); $rs.Dispose() }
+        throw (Get-DvLegSetPlanGateRefusal -Gate $gate)
+    }
+    Close-DvLegSetPlanGate -Gate $gate -Reason 'DONE'
+    $ps.Dispose(); $rs.Dispose()
+    $res = $(if ($out.Count -gt 0) { $out[0] } else { $null })
+    if ($null -eq $res) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered nothing" }
+    if ($res.error) { throw [string]$res.error }
+    $res.plan
+}
+
+function Get-DvLegSetPlanCore {
+    # the plan itself, run ONLY in the worker runspace of Get-DvLegSetPlan: every file system step first passes the gate (Assert-DvLegSetPlanGate)
+    param([Parameter(Mandatory)][string]$LegSetPath, [int]$Repeats = 1, [string]$Backend = '', [Parameter(Mandatory)][hashtable]$Gate)
+    Assert-DvLegSetPlanGate -Gate $Gate -Step "the leg set check of '$LegSetPath'" -StepId 'set-exists'
     if (-not (Test-Path -LiteralPath $LegSetPath -PathType Leaf)) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
-    $setFull = (Resolve-Path -LiteralPath $LegSetPath).Path   # (the file Test-Path judged, resolved against the PowerShell location: the read below opens THIS path)
+    Assert-DvLegSetPlanGate -Gate $Gate -Step "the resolve of '$LegSetPath'" -StepId 'set-resolve'
+    $setFull = (Resolve-Path -LiteralPath $LegSetPath -ErrorAction Stop).ProviderPath   # (the file Test-Path judged: the read below opens THIS path)
     $setDir = Split-Path -Parent $setFull
     $dvDir = Split-Path -Parent $setDir
-    $set = ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFile -Path $setFull -What 'the leg set' @readArgs) | ConvertFrom-Json
+    Assert-DvLegSetPlanGate -Gate $Gate -Step "the read of '$setFull'" -StepId 'set-read'
+    $set = ConvertFrom-DvLegSetPlanBytes ([IO.File]::ReadAllBytes($setFull)) | ConvertFrom-Json
     if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
     $setName = [string](Get-DvProp $set 'legSet')
     if ($setName -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$') { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }
@@ -3084,24 +3194,26 @@ function Get-DvLegSetPlan {
     $legsDir = [IO.Path]::GetFullPath((Join-Path $dvDir 'legs')).TrimEnd('\') + '\'
     $specs = [System.Collections.Generic.List[object]]::new()
     foreach ($ref in $legRefs) {
-        Assert-DvLegSetPlanRoom -NotAfterUtc $NotAfterUtc -What 'the leg spec' -Path ([string]$ref)   # (no spec's path checks or read start once the deadline left no room)
         $full = [IO.Path]::GetFullPath((Join-Path $dvDir ([string]$ref)))
         # a leg named by a set is always one of the committed specs under legs/ (production finds the spec a receipt names ONLY there)
         # (r11, adversary r11 A1: the suffix test is ORDINAL; the culture-aware EndsWith ignored a soft hyphen, so `x.jso<U+00AD>n` passed it as `.json`)
-        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the existence check is a file system step, so it passes the gate; the two lexical tests before it touch nothing)
+        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or
+            -not $(Assert-DvLegSetPlanGate -Gate $Gate -Step "the leg spec check of '$full'" -StepId 'spec-exists'; Test-Path -LiteralPath $full -PathType Leaf)) {
             throw "DVE_LEGSET_INVALID '$ref' is not a leg spec under legs/"
         }
         # r10 (adversary r10 A2): a link that is already in place (the spec, or a directory on its way under legs/, legs/ itself included) is refused early, with its own message.
         # r11: this walk is an early refusal only, NOT the identity judgment: a link swapped in after it, or a hard link (no reparse bit), passes it. The judgment is made below,
         # from the bytes that were read.
-        if (Test-DvPathHasLinkBelow -Path $full -Root $legsDir) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
+        if (Test-DvPathHasLinkBelow -Path $full -Root $legsDir -Gate $Gate) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
         # r7 (sol r6 INV-3): ONE read of the file's bytes serves both the judgment below and the plan entry's specSha256 (RAW sha256, no line-ending normalisation: the hash
         # Invoke-VenueLeg's -ExpectSpecSha256 takes), so the child that runs this entry is bound to the exact bytes the planner approved
         # (decoded exactly as File.ReadAllText does, BOM-detected, so a spec the base planner could read is still readable: adversary r7 A5)
         # r11 (adversary r10 pass 3 A1, A2; hub ruling 20261123T2147Z): every identity judged here (legId, twin, the name the set reached, planned hash) comes from THESE bytes.
         # r10's second link walk after this read is gone: a path probe cannot say what was read, and a link flipped in and out between two probes passed both.
-        # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: that one read is the shared BOUNDED read (Read-DvLegSetPlanFile), never a synchronous ReadAllBytes
-        $specBytes = Read-DvLegSetPlanFile -Path $full -What 'the leg spec' @readArgs
+        # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: that one read passes the gate first, and runs in the gated worker (Get-DvLegSetPlan), so a stalled read never holds the caller
+        Assert-DvLegSetPlanGate -Gate $Gate -Step "the read of '$full'" -StepId 'spec-read'
+        $specBytes = [IO.File]::ReadAllBytes($full)
         $specSha256 = Get-DvSha256OfBytes $specBytes
         $specText = ConvertFrom-DvLegSetPlanBytes $specBytes
         $spec = $specText | ConvertFrom-Json
@@ -3128,7 +3240,10 @@ function Get-DvLegSetPlan {
         # strict reader the chain, the baseline, the leg job and the batch judge by (Get-VenuePlannedLegType: one JSON walk, a repeated member anywhere in any spelling is 'unknown') said
         # unknown. The planned type is now that ONE function's answer for these bytes; every consumer of plannedLegType (Invoke-VenueChain, Invoke-VenueLeg, Invoke-VenueBaseline's
         # chain rows) takes it from this plan, so none can disagree with the strict reader.
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1, adversary dde0f984 A6 sibling: this runs only in the planner's FRESH worker runspace, where no caller function can stand in for the
+        # strict reader; the module load is a file system step, so it passes the gate)
         if (-not (Get-Command -Name Get-VenuePlannedLegType -ErrorAction SilentlyContinue)) {
+            Assert-DvLegSetPlanGate -Gate $Gate -Step "the load of the strict spec reader" -StepId 'legtype-import'
             Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking
         }
         $specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText
