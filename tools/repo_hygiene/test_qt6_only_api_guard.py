@@ -28,7 +28,9 @@ SCOPED_HEADERS = (
 # A qualified member name (`e->QMouseEvent::position()`, pass 2 A2) names the same accessor.
 # An identifier character: a word character, a combining mark, `$` (GCC/Clang accept it), or a universal
 # character name (`Ω`, `\U000003A9`), so `positionΩ` and `positionq<U+0301>` are other names.
-IDENT_CHAR = r"(?:[\ẁ-ͯ᪰-᫿᷀-᷿⃐-⃿︠-︯$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})"
+# Every non-ASCII character counts: identifiers take letters, marks (Mn and Mc) and digits from many scripts,
+# and a lexical scan over-approximates by never ending a name at a non-ASCII character.
+IDENT_CHAR = r"(?:[A-Za-z0-9_$\u0080-\U0010ffff]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})"
 QT6_ONLY_CALL = re.compile(
     r"(?:->|\.)\s*(?:::\s*)?(?:" + IDENT_CHAR + r"+\s*::\s*)*(?:position|globalPosition|scenePosition)(?!" + IDENT_CHAR + ")"
 )
@@ -43,12 +45,16 @@ INCLUDE = re.compile(r"^\s*(?:#|%:)\s*(?:include|include_next|import)\b")
 DANGLING_MEMBER_TAIL = re.compile(
     r"(?:->|(?<!\.)\.)\s*(?:::\s*)?(?:(?!\d)" + IDENT_CHAR + r"+\s*::\s*)*(?:(?!\d)" + IDENT_CHAR + r"+\s*)?$"
 )
-# `1.` / `0x1.` / `1'000.` end in a floating-point dot; `1_event.` (a user-defined literal) does not.
-FLOAT_BEFORE_DOT = re.compile(r"(?<![\w.])(?:0[xX][\da-fA-F']*|\d[\d']*)$")
+# `1.` / `0x1.` / `1'000.` end in a floating-point dot; `1_event.` / `1_event$2.` (user-defined literals) do not:
+# the whole identifier-and-digit run before the dot must be a plain number.
+IDENT_RUN = re.compile(r"(?:" + IDENT_CHAR + r"|')+$")
+PLAIN_NUMBER = re.compile(r"0[xX][\da-fA-F']*|\d[\d']*")
+# A backslash, optional blanks (the compiler accepts them), and the newline: a line splice.
+SPLICE = re.compile(r"\\[ \t\v\f]*\r?\n")
 # After `#include`/`#import` (and inside `__has_include(`), `<...>` is a header name, not code.
 HEADER_NAME_OPEN = re.compile(r"(?:^\s*(?:#|%:)\s*(?:include|include_next|import)|\b__has_include(?:_next)?\s*\()\s*$")
 RAW_STRING_PREFIXES = ("R", "LR", "uR", "UR", "u8R")
-RAW_STRING_OPEN = re.compile(r'([^()\\\s"]{0,16})\(')
+RAW_STRING_OPEN = re.compile(r'([^()\\\s]{0,16})\(')  # a delimiter may hold a quote: R""(...)""
 # Only the plain condition counts as a Qt 6 branch: a negated or compound one (r3 adversary A1:
 # `!(...)`, `... || 1`, `... && 0`) is "other", so a call under it reads unguarded (fail closed).
 QT6_CHECK = re.compile(
@@ -63,12 +69,15 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     current: list[str] = []
     start = line = 1
     state = "code"  # code | line_comment | block_comment | string | char | header
+    if text.startswith("﻿"):
+        text = text[1:]  # the compiler drops a leading byte order mark before it lexes the first line
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
-        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":  # splice: same logical line
+        splice = SPLICE.match(text, i) if ch == "\\" else None
+        if splice:  # splice: same logical line
             line += 1
-            i += 2
+            i = splice.end()
             continue
         if ch == "\n":
             if state in ("line_comment", "header"):
@@ -83,10 +92,10 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             continue
         # The next character after any backslash-newline splices: `/\<newline>*` opens a block comment,
         # `/\<newline>/` a line comment and `*\<newline>/` closes one (the compiler removes splices
-        # before it lexes comments). Only the exact backslash-newline is a splice here, as above.
+        # before it lexes comments).
         after = i + 1
-        while text.startswith("\\\n", after):
-            after += 2
+        while (further := SPLICE.match(text, after)) is not None:
+            after = further.end()
         nxt = text[after] if after < n else ""
         if state == "code":
             if ch == "<" and HEADER_NAME_OPEN.search("".join(current)):
@@ -162,50 +171,91 @@ def _dangling_prefix(tail: str) -> str | None:
     match = DANGLING_MEMBER_TAIL.search(tail)
     if not match:
         return None
-    if tail[match.start()] == "." and FLOAT_BEFORE_DOT.search(tail[: match.start()]):
-        return None
+    if tail[match.start()] == ".":
+        run = IDENT_RUN.search(tail[: match.start()])
+        if run and PLAIN_NUMBER.fullmatch(run.group(0)):
+            return None
     return match.group(0)
 
 
 def _completes(prefix: str, kinds: list[str], codes: list[str], words: list[str], guarded: list[bool], index: int) -> bool:
-    """True when the code after the barrier that follows line `index` can finish `prefix` into a Qt 6-only
-    accessor. The first code line after each conditional directive is tried: every arm of a conditional
-    opened after the prefix, then the code after the #endif that closes the prefix's own conditional. The
-    other arms of that own conditional (its #else / #elif...) are alternatives to the prefix, never a
-    continuation of it, so they are skipped. An #include can supply anything, so it always completes
-    (fail closed). A completion inside a Qt 6 arm is guarded, so it does not count.
-    `words[k]` is "if", "else" (#else / #elif / #elifdef / #elifndef) or "endif" for a conditional line."""
-    depth, pending = 0, False
-    skip: int | None = None  # nesting depth inside an unreachable arm of the prefix's own conditional
-    for k in range(index + 1, len(kinds)):
-        if skip is not None:
-            if kinds[k] == "cond":
-                if words[k] == "if":
-                    skip += 1
-                elif words[k] == "endif":
-                    if skip == 0:
-                        skip, depth, pending = None, -1, True
-                    else:
-                        skip -= 1
-            continue
-        if kinds[k] == "incl":
-            return True
-        if kinds[k] == "cond":
-            if words[k] == "if":
-                depth, pending = depth + 1, True
-            elif words[k] == "endif":
-                depth, pending = depth - 1, True
-            elif depth > 0:
-                pending = True  # another arm of a conditional opened after the prefix
-            else:
-                skip = 0
-        elif kinds[k] == "code" and codes[k].strip() and pending:
-            pending = False
-            if not guarded[k] and QT6_ONLY_CALL.match(prefix + " " + codes[k].lstrip()):
+    """True when the code after line `index` can finish `prefix` into a Qt 6-only accessor.
+
+    The prefix is a set of live partial accesses carried forward through the conditionals that follow.
+    The code between two directives (a segment) is appended to each live prefix: if the result is an
+    accessor it completes (unless the segment sits in a Qt 6 arm, which guards it), if it is still only an
+    operator and a qualifier chain it stays live, otherwise that flow ended (the arm consumed the prefix
+    into a complete expression). An arm with no code passes the prefix on; a conditional without a final
+    #else also passes its entry set on; the live set after an #endif is the union over its arms. The other
+    arms of the prefix's own conditional (its #else / #elif...) are alternatives, never a continuation.
+    An #include outside a Qt 6 arm can supply anything, so it completes whatever is live (fail closed).
+    `words[k]` is "if", "elif" (#elif / #elifdef / #elifndef), "else" or "endif" for a conditional line."""
+    live = {prefix}
+    frames: list[tuple[set[str], set[str], bool]] = []  # (live on entry, union of finished arms, saw #else)
+    parked: set[str] = set()  # the live set held while the prefix's own other arms are skipped
+    skipping, skip_nest = False, 0
+    segment: list[str] = []
+    segment_guarded = False
+
+    def settle() -> bool:
+        nonlocal live, segment
+        if not segment:
+            return False
+        text, segment = " ".join(segment), []
+        extended: set[str] = set()
+        for held in live:
+            candidate = held + " " + text
+            if not segment_guarded and QT6_ONLY_CALL.match(candidate):
                 return True
-            if depth <= 0:  # past the conditional that held the prefix: nothing later can join it
-                return False
-    return False
+            if DANGLING_MEMBER_TAIL.fullmatch(candidate):
+                extended.add(candidate)
+        live = extended
+        return False
+
+    for k in range(index + 1, len(kinds)):
+        kind = kinds[k]
+        if skipping:
+            if kind == "cond":
+                if words[k] == "if":
+                    skip_nest += 1
+                elif words[k] == "endif":
+                    if skip_nest == 0:
+                        skipping, live = False, parked
+                    else:
+                        skip_nest -= 1
+            continue
+        if kind == "pp":
+            continue
+        if kind == "code":
+            if codes[k].strip():
+                if not segment:
+                    segment_guarded = guarded[k]
+                segment.append(codes[k].strip())
+            continue
+        if settle():
+            return True
+        if kind == "incl":
+            if guarded[k]:
+                live = set()  # a Qt 6 arm's include is guarded and consumes whatever flows into it
+            elif live:
+                return True
+            continue
+        word = words[k]
+        if word == "if":
+            frames.append((live, set(), False))
+        elif word in ("elif", "else"):
+            if frames:
+                entry, finished, saw_else = frames.pop()
+                frames.append((entry, finished | live, saw_else or word == "else"))
+                live = entry
+            else:
+                parked, skipping, skip_nest = live, True, 0
+        elif frames:  # endif
+            entry, finished, saw_else = frames.pop()
+            live = finished | live | (set() if saw_else else entry)
+        if not live and not frames:
+            return False
+    return settle()
 
 
 def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
@@ -225,7 +275,7 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
     codes: list[str] = []
     kinds: list[str] = []
     in_qt6_arm: list[bool] = []
-    words: list[str] = []  # for a conditional line: "if", "else" or "endif"; otherwise ""
+    words: list[str] = []  # for a conditional line: "if", "elif", "else" or "endif"; otherwise ""
     for number, line in _logical_lines(text):
         directive = DIRECTIVE.match(line)
         line_kind = "incl" if INCLUDE.match(line) else "pp" if PREPROCESSOR.match(line) else "code"
@@ -233,7 +283,7 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
         if directive:
             line_kind = "cond"
             keyword, rest = directive.group(1), directive.group(2)
-            word = "if" if keyword in ("if", "ifdef", "ifndef") else "endif" if keyword == "endif" else "else"
+            word = {"if": "if", "ifdef": "if", "ifndef": "if", "endif": "endif", "else": "else"}.get(keyword, "elif")
             if keyword in ("if", "ifdef", "ifndef"):
                 check = QT6_CHECK.fullmatch(rest.strip()) if keyword == "if" else None
                 if check and check.group(1) == ">=":
@@ -243,7 +293,10 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
                 else:
                     stack.append(["other", "no"])
             elif keyword in ("elif", "elifdef", "elifndef") and stack:
-                stack[-1] = ["other", "no"]  # conservative: an #elif arm is never the Qt 6 arm
+                # conservative: an #elif arm is never claimed as the Qt 6 arm. The frame kind stays, so
+                # the final #else after `#if QT_VERSION < ...(6)` (which runs only if that check failed)
+                # is still a Qt 6 arm however many alternatives intervene.
+                stack[-1][1] = "no"
             elif keyword == "else" and stack:
                 kind = stack[-1][0]
                 stack[-1][1] = "qt6" if kind == "qt6lt" else "no"
