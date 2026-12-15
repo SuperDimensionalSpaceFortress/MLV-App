@@ -225,10 +225,8 @@ RouteKind classifiedRoute(const Presentation &p)
     return RouteKind::Cpu;
 }
 
-void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p,
-                          bool hostValidationReadback)
+void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p)
 {
-    if ( hostValidationReadback && route == RouteKind::TextureNoReadback ) route = RouteKind::Readback;
     p->reason.clear();
     if ( route == RouteKind::Cpu )
     {

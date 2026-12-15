@@ -8,8 +8,9 @@ change: nothing below runs unless a GUI smoke run passes `--preview-evidence`.
 ## What the app writes
 
 Each process writes one JSONL file in schema `mlvapp.preview-presentation-evidence.v1`
-(`platform/qt/PreviewPresentationEvidence.{h,cpp}`). The file is reserved when the session opens and written whole at
-its end. A session that never ends leaves an empty file, which the producer refuses.
+(`platform/qt/PreviewPresentationEvidence.{h,cpp}`). The file is reserved when the session opens. It is written whole only on
+the run's success exit, after every verdict has passed. Any failing exit leaves the file empty, and the producer
+refuses it. The clip is held from its open (share-read-only), as a visual-capture run holds it.
 
 - **Session record.** Every value is derived inside the process. None comes from an argument.
   - `source` comes from the clean `MLVAPP_BUILDSTAMP_v1` stamp. A dirty or unknown stamp is written as it
@@ -18,7 +19,8 @@ its end. A session that never ends leaves an empty file, which the producer refu
   - `dll_sha256` hashes the module the recon backend actually loaded (its resolved path, read at the end).
     No loaded backend leaves it empty.
   - `host` comes from the machine name (`bachelor` or `ultra-magnus`, otherwise the name itself).
-  - `requested_scale` is `playbackScaleFactorPolicyDecision()`. `loop` is false.
+  - `requested_scale` is `playbackScaleFactorPolicyDecision()`, taken when the phase starts, after the clip
+    opens. `loop` is false.
   - `clips.A` is the token of the opened clip's own in-memory MLVI. It is computed the way the producer
     computes it, and it must equal the token read from the path before the open. Otherwise the run ends with
     `CLIP_CHANGED_DURING_OPEN`.
@@ -51,9 +53,12 @@ Backend, route and reason:
 
 Readback scope:
 
-- `processing_readbacks` counts presented frames on the readback route.
-- `capture_readbacks` counts each GL-window framebuffer read and each PrintWindow capture while the session
-  is open.
+- `processing_readbacks` counts presented frames on the readback route. It also counts every frame download at
+  the site that makes it: output validation, reuse verification, the reuse-miss dump and the validation's recon
+  replay.
+- `capture_readbacks` counts each GL-window framebuffer read and each PrintWindow capture.
+- Both counters run only while the phase's intake is open. Nothing after the measured window is counted, and no
+  paint is waited for at the end.
 - The 32-byte digest transfer is neither. No downloaded frame is ever counted as no-readback.
 
 ## The digest (`gpu_presented_digest`, definition `mlvapp.presented-digest.v1`)
@@ -106,8 +111,7 @@ The app refuses a session (exit 2, before anything is presented) in these cases:
 - the run loops, runs the clip lifecycle stress, or is launch-only;
 - zebras are not explicitly off. A host-rendered frame bakes them in.
 - the phase is `no-readback` while the output validation (`MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT`) is on.
-  That validation downloads texture-route frames, so in a `cold` session those frames are classified and
-  counted on the readback route.
+  That validation downloads texture-route frames. In a `cold` session each download is counted where it happens.
 - the clip has no MLVI block;
 - the evidence file already exists.
 

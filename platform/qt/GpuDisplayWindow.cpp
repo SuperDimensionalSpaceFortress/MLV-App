@@ -2741,9 +2741,11 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
     std::vector<uint16_t> again(words, 0);
     gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
     m_texture->bind(0);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // r3 A1: a frame download
     glGetTexImageProc(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_SHORT, kept.data());
     m_texture->release();
     scratch->bind(0);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // r3 A1: a frame download
     glGetTexImageProc(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_SHORT, again.data());
     scratch->release();
     const GLenum error = gl->glGetError();
@@ -2838,6 +2840,7 @@ bool GpuDisplayWindow::readGpuReconSourceBayer16Texture(QByteArray *textureBytes
     textureBytes->resize(static_cast<int>(byteCount));
     m_gpuReconSourceTexture->bind(0);
     gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // r3 A1: a frame download
     glGetTexImageProc(GL_TEXTURE_2D,
                       0,
                       GL_RED,
@@ -2875,6 +2878,11 @@ void GpuDisplayWindow::dumpWarmOutputReuseMiss(const uint16_t *deviceBayer16,
     QString warmWhy = QStringLiteral("no_dims");
     QString playWhy = QStringLiteral("no_dims");
     // the warm's capture (by its id) and Play's own device input, copied to the host on the backend's capture stream
+    if ( words != 0 && preview_evidence::enabled() )   // r3 A1: two frame downloads (warm and play Bayer)
+    {
+        preview_evidence::global().noteProcessingReadback();
+        preview_evidence::global().noteProcessingReadback();
+    }
     const bool warmOk = words != 0
         && gpuAmazeDebayerDownloadBayer16ForDiagnostics(nullptr, warmKey.captureId, warm.data(), width, height, &warmWhy);
     const bool playOk = words != 0

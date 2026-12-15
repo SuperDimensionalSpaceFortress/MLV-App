@@ -203,8 +203,12 @@ public:
     QString digestSelfCheck() const { return m_selfCheck.isEmpty() ? QStringLiteral("not_run") : m_selfCheck; }
     int pendingCount() const { return m_join.pendingCount(); }
     int ignoredOutsidePhase() const { return m_ignoredOutsidePhase; }
-    void noteProcessingReadback() { ++m_processingReadbacks; }
-    void noteCaptureReadback() { ++m_captureReadbacks; }
+    /* r3 (adversary 15359056 A1/A18/A20): scoped to the open phase -- a frame download (processing) or a framebuffer
+     * capture is counted only while intake is open, at the site that performs it */
+    void noteProcessingReadback() { if ( intakeOpen() ) ++m_processingReadbacks; }
+    void noteCaptureReadback() { if ( intakeOpen() ) ++m_captureReadbacks; }
+    /* r3 (adversary 15359056 A17): the session's requested scale is the policy decision when the phase starts */
+    void setRequestedScale(int scale) { m_header.requestedScale = scale; }
 
     quint64 processingReadbacks() const { return m_processingReadbacks; }
     quint64 captureReadbacks() const { return m_captureReadbacks; }
@@ -245,11 +249,7 @@ enum class RouteKind { TextureNoReadback, Readback, Cpu };
 /* backend / route / reason for one presentation, shared by the app and the fixture. A CUDA frame at another scale
  * than requested is the declared clamp only on the texture route; a CPU frame keeps its own fallback reason (empty
  * stays empty, so the producer refuses a silent fallback); GL compute is named as itself, never as cuda. */
-/* r2 (adversary A1 on 58c1e858): hostValidationReadback -- the no-readback output validation
- * (playbackGpuNoReadbackOutputValidationEnabled) downloads texture-route frames for its parity check, so such a frame is
- * classified on the readback route, never as no-readback. */
-void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p,
-                          bool hostValidationReadback = false);
+void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p);
 /* The route a frame is counted on after classifyPresentation (Readback counts a processing readback). */
 RouteKind classifiedRoute(const Presentation &p);
 

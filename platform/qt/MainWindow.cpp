@@ -7828,6 +7828,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 gpuCpuReplayBytes.resize(
                     static_cast<int>(
                         expectedPlaybackReconTextureBayerPixels * sizeof( uint16_t ) ) );
+                // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 (adversary 15359056 A1): the validation's recon replay returns a
+                // frame to the host; counted where it happens, scoped to the open evidence phase
+                if( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();
                 gpuCpuReplayOk =
                     llrpGpuPlaybackReconRunCpu16Probe(
                         &gpuReconState,
@@ -11515,11 +11518,8 @@ bool MainWindow::finishPreviewEvidenceSession()
 {
     preview_evidence::Writer &writer = preview_evidence::global();
     writer.stopIntake();
-    // the presentations already taken get the paints they are owed; one that never paints is written unpainted
-    QElapsedTimer drain;
-    drain.start();
-    while( writer.pendingCount() > 0 && drain.elapsed() < 3000 )
-        qApp->processEvents( QEventLoop::AllEvents, 20 );
+    // r3 (adversary 15359056 A2): no drain and no event dispatch here. Every paint that already happened has been
+    // joined; a presentation still waiting for its paint is written unpainted (refused), never waited for.
     if( m_playbackSmokeWrapped ) writer.loop();   // never expected (Loop is forced off); the producer refuses it
     // r2 (adversary A3 on 58c1e858): the DLL identity is the module the recon backend actually LOADED (its resolved
     // path), never a path from the environment; no loaded backend leaves it empty, which the producer refuses
@@ -11527,8 +11527,16 @@ bool MainWindow::finishPreviewEvidenceSession()
     memset( &backendInfo, 0, sizeof( backendInfo ) );
     const bool backendKnown = llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo, 500 ) != 0
                            && backendInfo.available && backendInfo.resolved_path[0] != '\0';
-    writer.setDllSha256( backendKnown
-        ? preview_evidence::fileSha256( QString::fromLocal8Bit( backendInfo.resolved_path ) ) : QString() );
+    // r3 (adversary 15359056 A6): the loader falls back to the requested (possibly relative) name when it cannot
+    // resolve the module, so only an absolute path that names a module this process has loaded is hashed
+    QString loadedDll = backendKnown ? QString::fromLocal8Bit( backendInfo.resolved_path ) : QString();
+    if( !loadedDll.isEmpty() && !QFileInfo( loadedDll ).isAbsolute() ) loadedDll.clear();
+#ifdef Q_OS_WIN
+    if( !loadedDll.isEmpty()
+     && !GetModuleHandleW( reinterpret_cast<const wchar_t *>( QDir::toNativeSeparators( loadedDll ).utf16() ) ) )
+        loadedDll.clear();
+#endif
+    writer.setDllSha256( loadedDll.isEmpty() ? QString() : preview_evidence::fileSha256( loadedDll ) );
     const int presents = writer.presentsWritten();
     const int unpainted = writer.unpaintedWritten();
     const bool ok = writer.end();
@@ -11549,7 +11557,9 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     QTextStream err(stderr);
     m_lookAssistAutoWarmupDeferralCount = 0;
     // PLAYBACK-SOURCE-FRAME-IDENTITY-1 r8 pass 1 A1: a visual-capture run holds every clip it opens from the open (see recordClipOpenSourceStamp)
-    m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty();
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 (adversary 15359056 A4): an evidence run holds its clip from the open too, so
+    // no writer can change the bytes the frames are decoded from while the session runs
+    m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty() || !options.previewEvidencePath.isEmpty();
     // PLAYBACK-CLIP-LENGTH-ENFORCE-2: Loop is forced OFF at every automation entry, before anything else.
     forceLoopOffForAutomation( "gui-smoke-entry" );
     isolateAutomationPacing( "gui-smoke-entry" );
@@ -12453,7 +12463,12 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the measured Play is this process's first evidence phase; presentations
     // before it (open and settle) belong to no phase and are not recorded.
     if( preview_evidence::enabled() )
+    {
+        // r3 (adversary 15359056 A17): the session's requested scale is the policy decision for the requests it
+        // measures, taken now that the clip is open (an Auto policy can change with the loaded clip)
+        preview_evidence::global().setRequestedScale( playbackScaleFactorPolicyDecision() );
         preview_evidence::global().phase( options.previewEvidencePhase );
+    }
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old
     // code requested the LARGER of the two and let a short timeout hide behind a long target).
@@ -13055,13 +13070,6 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // once, so the span becomes cutIn..cutOut: the same two settings values on every host,
     // never a presented-frame artifact that can differ run to run.
     const qint64 contactSheetMeasuredElapsedMs = playbackClock.elapsed();
-    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 (adversary A20 on 58c1e858): the presentations already taken get the paints
-    // they are owed, then the session ends -- after every sample of the measured interval, so the drain is never in it
-    if( preview_evidence::enabled() && !finishPreviewEvidenceSession() )
-    {
-        err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << preview_evidence::global().lastError() << "\n";
-        return 2;
-    }
     const bool contactSheetSpanWrapped = m_playbackSmokeWrapped;
     int contactSheetStartFrame = options.startFrame;
     int contactSheetEndFrame = m_playbackSmokeLastPresentedFrame >= 0
@@ -14193,6 +14201,14 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         out << " contact_sheet_frames_written=" << contactSheetFramesWritten;
     out << "\n";
 
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 (adversary 15359056 A18/A20): the evidence is written only by a run that
+    // passed every verdict above; any failing exit leaves the reserved file empty, which the producer refuses. Intake
+    // stopped at the measured window's end, so nothing after it (captures, the stop) is in the phase.
+    if( preview_evidence::enabled() && !finishPreviewEvidenceSession() )
+    {
+        err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << preview_evidence::global().lastError() << "\n";
+        return 2;
+    }
     return 0;
 }
 
@@ -42880,14 +42896,11 @@ void MainWindow::notePreviewEvidencePresentation( uint64_t displayFrame,
     // clamp included); a host-presented frame carries the scale the renderer actually applied.
     if( route != preview_evidence::RouteKind::TextureNoReadback && readyFrame.playbackScaleFactorActive > 0 )
         p.actualScale = readyFrame.playbackScaleFactorActive;
-    // r2 (adversary A1 on 58c1e858): the no-readback output validation downloads texture-route frames for its parity
-    // check, so with it on those frames are classified (and counted) on the readback route
-    preview_evidence::classifyPresentation( route, playback_backend::openGlComputeRequested(), fallbackReason, &p,
-                                            playbackGpuNoReadbackOutputValidationEnabled() );
-    // a frame read back for the host presenter is a processing readback of the open phase; frames after the
-    // measured window (taken by no phase) are not counted into it
-    if( preview_evidence::classifiedRoute( p ) == preview_evidence::RouteKind::Readback && writer.intakeOpen() )
-        writer.noteProcessingReadback();
+    preview_evidence::classifyPresentation( route, playback_backend::openGlComputeRequested(), fallbackReason, &p );
+    // a frame read back for the host presenter is a processing readback of the open phase (the writer counts only
+    // while intake is open). r3 (adversary 15359056 A1/A20): a download made for validation or reuse verification is
+    // counted where it happens (GpuDisplayWindow / GpuDisplayViewport), per frame, never inferred from a session flag.
+    if( preview_evidence::classifiedRoute( p ) == preview_evidence::RouteKind::Readback ) writer.noteProcessingReadback();
     writer.notePresentation( p );
 }
 

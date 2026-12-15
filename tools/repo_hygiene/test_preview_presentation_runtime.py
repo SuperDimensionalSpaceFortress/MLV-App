@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -245,11 +246,12 @@ class FailureScenarioTests(unittest.TestCase):
         self.assertTrue(all(d["basis"] == "unavailable" and d["failure"] == "gpu_digest_self_check_mismatch"
                             for d in digests))
 
-    def test_output_validation_download_is_never_no_readback(self):   # r2 A1
+    def test_output_validation_download_is_never_no_readback(self):   # r2 A1, r3 15359056 A1/A20
+        # the download is counted at its own site, per frame; the presentation's route stays what it was
         self.assert_costs("validation-readback")
         s = gpm.load_session(GOLDEN / "validation-readback" / "noreadback-s2.jsonl")
         routes = [e["route"] for e in s["events"] if e["kind"] == "present"]
-        self.assertEqual(routes, ["texture_no_readback", "readback", "texture_no_readback"])
+        self.assertEqual(routes, ["texture_no_readback"] * 3)
         self.assertEqual(s["events"][-1]["processing_readbacks"], 1)
 
     def test_a_failed_capture_paint_never_discharges_its_presentation(self):   # r2 A2
@@ -359,12 +361,39 @@ class AppWiringContractTests(unittest.TestCase):
     WINDOW = (ROOT / "platform" / "qt" / "GpuDisplayWindow.cpp").read_text(encoding="utf-8")
     DIGEST = (ROOT / "platform" / "qt" / "GpuPresentedFrameDigest.cpp").read_text(encoding="utf-8")
 
-    def test_a1_output_validation_is_a_readback(self):
+    VIEWPORT = (ROOT / "platform" / "qt" / "GpuDisplayViewport.cpp").read_text(encoding="utf-8")
+
+    def test_a1_every_frame_download_is_counted_where_it_happens(self):
+        # r3 (15359056 A1/A20): each glGetTexImage of a presentation texture in the GL window and the viewport, the
+        # reuse-miss dump's two Bayer downloads and the validation's recon replay count one processing readback
+        for name, text in (("GpuDisplayWindow.cpp", self.WINDOW), ("GpuDisplayViewport.cpp", self.VIEWPORT)):
+            for m in re.finditer(r"glGetTexImageProc\(GL_TEXTURE_2D", text):
+                before = text[max(0, m.start() - 400):m.start()]
+                self.assertIn("preview_evidence::global().noteProcessingReadback()", before, f"{name}@{m.start()}")
+        dump = _function_body(self.WINDOW, "void GpuDisplayWindow::dumpWarmOutputReuseMiss(")
+        self.assertEqual(dump.count("noteProcessingReadback()"), 2)
+        replay = self.MAIN.index("llrpGpuPlaybackReconRunCpu16Probe(\n                        &gpuReconState,")
+        self.assertIn("noteProcessingReadback()", self.MAIN[replay - 500:replay])
         note = _function_body(self.MAIN, "void MainWindow::notePreviewEvidencePresentation(")
-        self.assertIn("playbackGpuNoReadbackOutputValidationEnabled()", note)
-        self.assertIn("classifiedRoute( p ) == preview_evidence::RouteKind::Readback", note)
+        self.assertNotIn("playbackGpuNoReadbackOutputValidationEnabled", note)   # never a session-wide inference
         session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
         self.assertIn("OUTPUT_VALIDATION_READS_BACK", session)
+
+    def test_counters_are_scoped_to_the_open_phase(self):
+        header = (ROOT / "platform" / "qt" / "PreviewPresentationEvidence.h").read_text(encoding="utf-8")
+        self.assertIn("void noteProcessingReadback() { if ( intakeOpen() ) ++m_processingReadbacks; }", header)
+        self.assertIn("void noteCaptureReadback() { if ( intakeOpen() ) ++m_captureReadbacks; }", header)
+
+    def test_a17_requested_scale_is_taken_when_the_phase_starts(self):
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        scale = smoke.index("setRequestedScale( playbackScaleFactorPolicyDecision() )")
+        self.assertLess(smoke.index("openMlvSet( QStringList() << inputInfo.absoluteFilePath() );"), scale)
+        self.assertLess(scale, smoke.index("preview_evidence::global().phase( options.previewEvidencePhase );"))
+
+    def test_a4_an_evidence_run_holds_its_clip_from_the_open(self):
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        self.assertIn("m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty() || !options.previewEvidencePath.isEmpty();",
+                      smoke)
 
     def test_a2_only_a_composed_paint_discharges_a_presentation(self):
         paint = _function_body(self.WINDOW, "void GpuDisplayWindow::paintGL(")
@@ -383,6 +412,9 @@ class AppWiringContractTests(unittest.TestCase):
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         self.assertIn("backendInfo.resolved_path", finish)
         self.assertLess(finish.index("setDllSha256"), finish.index("writer.end()"))
+        # r3 (15359056 A6): a relative fallback name or a module this process has not loaded is never hashed
+        self.assertIn("!QFileInfo( loadedDll ).isAbsolute()", finish)
+        self.assertIn("GetModuleHandleW(", finish)
 
     def test_a5_token_is_the_opened_clips_mlvi_and_must_match_the_path(self):
         smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
@@ -398,13 +430,20 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("unmapped = gl->glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE;", body)
         self.assertIn("if ( !unmapped ) hex.clear();", body)
 
-    def test_a20_the_drain_is_after_every_measured_interval_sample(self):
+    def test_a20_a18_the_session_ends_only_on_the_success_exit_and_never_waits(self):
         smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        self.assertEqual(smoke.count("finishPreviewEvidenceSession()"), 1)
         finish = smoke.index("finishPreviewEvidenceSession()")
-        self.assertLess(smoke.index("const qint64 playedMs = playbackClock.elapsed();"), finish)
-        self.assertLess(smoke.index("const qint64 contactSheetMeasuredElapsedMs = playbackClock.elapsed();"), finish)
+        # r3 (15359056 A18): after the last verdict and the DONE line, immediately before the success return
+        self.assertLess(smoke.index('out << "[GUI-SMOKE] DONE clip="'), finish)
+        self.assertEqual(smoke[finish:].count("return 0;"), 1)
+        self.assertNotIn("return 0;", smoke[smoke.index('out << "[GUI-SMOKE] DONE clip="'):finish])
         self.assertLess(smoke.index("preview_evidence::global().stopIntake();"),
                         smoke.index("const qint64 playedMs = playbackClock.elapsed();"))
+        # r3 (15359056 A2): the end dispatches no events and waits for nothing
+        body = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        self.assertNotIn("processEvents", body)
+        self.assertNotIn("elapsed()", body)
 
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)

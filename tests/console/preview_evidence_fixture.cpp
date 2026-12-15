@@ -113,8 +113,10 @@ public:
         p.frame = frame;
         p.requestedScale = m_scale;
         p.actualScale = actual;
-        classifyPresentation(route, glCompute, fallback, &p, validationReadback);
-        if ( classifiedRoute(p) == RouteKind::Readback && m_writer.intakeOpen() ) m_writer.noteProcessingReadback();
+        classifyPresentation(route, glCompute, fallback, &p);
+        if ( classifiedRoute(p) == RouteKind::Readback ) m_writer.noteProcessingReadback();
+        // the output validation (or reuse verification) downloads the frame at its own site: one processing readback
+        if ( validationReadback ) m_writer.noteProcessingReadback();
         const Clip &c = clip(p.clipToken);
         PaintDigest d;
         d.serial = p.serial;
