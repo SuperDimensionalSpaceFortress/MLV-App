@@ -273,6 +273,21 @@ switch ($mode) {
         foreach ($row in $rows) { Add-Content -LiteralPath $rf -Value ($row | ConvertTo-Json -Compress) }
         "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=301"; exit 0
     }
+    'AGENTEND' {
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: a GATED job of another batch reached the agent's inbox under the parked batch lease (2026-12-15 CPU-GOAL-WATCH-BENCH batch 1,
+        # mix42-ba-picture106-02a08be). Its running\ marker (phase admission-wait, no child yet) makes the probe read GATE_BUSY, and the agent ended the lease at once with its
+        # receipt line (ultra-magnus-agent.ps1 Sync-LeaseBatchForJob -> Close-LeaseBatch -Reason other-job; fake-agent-end.ps1). Busy for the first FAKE_AE_BUSY_PROBES probes when
+        # set, else while the run's FIRST lease is held; QUIET after (the foreign job is done, its marker gone). FAKE_AE_AT=open: the open wrote the receipt (fake um-run), not the probe.
+        $stq = Get-Content -LiteralPath (Join-Path $env:FAKE_SHARE 'fake-agent-state.json') -Raw | ConvertFrom-Json
+        $busy = $(if ($env:FAKE_AE_BUSY_PROBES) { $n -lt [int]$env:FAKE_AE_BUSY_PROBES } else { [int]$stq.opens -le 1 })
+        $fj = $(if ($env:FAKE_AE_FOREIGN_JOB) { $env:FAKE_AE_FOREIGN_JOB } else { 'mix42-ba-control112-keyframed-8c2656f' })
+        $mk = Join-Path $env:FAKE_SHARE "running\$fj.started.json"
+        if (-not $busy) { Remove-Item -LiteralPath $mk -Force -ErrorAction SilentlyContinue; "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mk) | Out-Null
+        if (-not (Test-Path -LiteralPath $mk)) { Set-Content -LiteralPath $mk -Value (([ordered]@{ jobId = $fj; phase = 'admission-wait'; childPid = $null; startedUtc = [DateTimeOffset]::UtcNow.ToString('o') }) | ConvertTo-Json -Compress) }
+        if ($env:FAKE_AE_AT -ne 'open') { . (Join-Path $PSScriptRoot 'fake-agent-end.ps1'); Add-FakeAgentEnd ([string]$stq.token) ([string]$stq.leaseId) }
+        'GATE_BUSY quiet-probe waitedSec=1'; exit 3
+    }
     'UNKNOWN' { "VENUE_QUIET_UNKNOWN mean=UNKNOWN threshold=$ThresholdPercent% waitedSec=1 reason=probe-failed"; exit 6 }
     'STEAL' {
         # r5b (Grok G1): another owner's claim replaces the run's mid-batch (another nonce; its owner pid is dead, so the next batch may break it). The probe
@@ -283,6 +298,31 @@ switch ($mode) {
         Start-Sleep -Seconds 3
         "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0
     }
+}
+"""
+
+# BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the agent's receipt line for a batch lease it ended (ultra-magnus-agent.ps1 Close-LeaseBatch writes logs\lease-batch-<token>.jsonl at
+# once), dot-sourced by the AGENTEND probe and by the fake um-run's open (FAKE_AE_AT=open). FAKE_AE_REASON (other-job) / FAKE_AE_ENDED (now) / FAKE_AE_HELD (130) / FAKE_AE_WHY: its
+# fields. FAKE_AE_SHAPE: array (endReason ["<reason>"]) | token (another token's line) | lease (another lease id) | nonobj (the record inside a JSON array, a line that does not
+# open with '{') | none (no line: a foreign LIGHT job runs under the lease without ending it).
+FAKE_AGENT_END = r"""
+function Add-FakeAgentEnd([string]$Token, [string]$LeaseId) {
+    if ($env:FAKE_AE_SHAPE -eq 'none') { return }
+    $lg = Join-Path $env:FAKE_SHARE 'logs'
+    New-Item -ItemType Directory -Force -Path $lg | Out-Null
+    $reason = $(if ($env:FAKE_AE_REASON) { [string]$env:FAKE_AE_REASON } else { 'other-job' })
+    $rec = [ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $Token; leaseId = $LeaseId
+        endedUtc = $(if ($env:FAKE_AE_ENDED) { [string]$env:FAKE_AE_ENDED } else { [DateTimeOffset]::UtcNow.ToString('o') })
+        heldSec = $(if ($env:FAKE_AE_HELD) { [int]$env:FAKE_AE_HELD } else { 130 }); endReason = $reason
+        why = $(if ($env:FAKE_AE_WHY) { [string]$env:FAKE_AE_WHY } else { 'job=mix42-ba-picture106-02a08be' }); jobsRun = 0 }
+    switch ([string]$env:FAKE_AE_SHAPE) {
+        'array' { $rec['endReason'] = @($reason) }
+        'token' { $rec['token'] = 'ffffffffffff' }
+        'lease' { $rec['leaseId'] = "$LeaseId-other" }
+    }
+    $line = $rec | ConvertTo-Json -Compress
+    if ($env:FAKE_AE_SHAPE -eq 'nonobj') { $line = "[$line]" }
+    Add-Content -LiteralPath (Join-Path $lg "lease-batch-$Token.jsonl") -Value $line
 }
 """
 
@@ -319,6 +359,8 @@ if ($JobId -like 'lease-batch-open-*') {
     $lid = "lease-$($n + 1)"
     # r13 (adversary r12 A1): FAKE_OPEN_LEASE_ID answers with that exact lease id (a timestamp-shaped one, which ConvertFrom-Json turns into a DateTime)
     if ($env:FAKE_OPEN_LEASE_ID) { $lid = $env:FAKE_OPEN_LEASE_ID }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: FAKE_OPEN_LEASE_IDS per open (comma list, the last repeats): the evidence's lease id for the first open, its own for the next
+    if ($env:FAKE_OPEN_LEASE_IDS) { $lid = Pick $env:FAKE_OPEN_LEASE_IDS $n $lid }
     # r5 pass 2 (adversary r5 A1): FAKE_OPEN_LEASE_ID_NUM answers with a JSON NUMBER lease id (VenueRawJson then clears every identity in the reading)
     if ($env:FAKE_OPEN_LEASE_ID_NUM) { $lid = [int]$env:FAKE_OPEN_LEASE_ID_NUM }
     $adm = [ordered]@{ gate = 'fake'; mode = 'lease'; label = 'clear'; heavySlotHeld = "1:$(1001 + $n)"; slot = 'C:\t\.heavy-slots\1'; leaseMinutes = 45; waitedSec = 7; leaseRequests = 2
@@ -341,6 +383,9 @@ if ($JobId -like 'lease-batch-open-*') {
     if ($env:FAKE_OPEN_LB_EMPTY -eq '1') { $adm['leaseBatch'] = [ordered]@{} }
     if ($env:FAKE_OPEN_LABEL) { $adm['label'] = [string]$env:FAKE_OPEN_LABEL }
     [pscustomobject]@{ opens = $n + 1; leaseId = $lid; token = $token } | ConvertTo-Json | Set-Content -LiteralPath $stateFile
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: FAKE_AE_AT=open: the agent ended the FIRST lease right after it was granted (batch 2 of 2026-12-15: 2 s after BATCH_OPEN), so its
+    # receipt line is there before the first in-lease probe
+    if ($env:FAKE_AE_AT -eq 'open' -and $n -eq 0) { . (Join-Path $PSScriptRoot 'fake-agent-end.ps1'); Add-FakeAgentEnd $token ([string]$lid) }
     # r5: FAKE_OPEN_SLEEP per open: um-run blocks this long first, as it does while the agent re-asks a refused (exit 75) request for the open
     $sleep = [int](Pick $env:FAKE_OPEN_SLEEP $n '0')
     # r5b: FAKE_OPEN_CLAIM_READONLY per open (1 = the claim file is read-only for that wait, so every renewal comes back BUSY; writable again after it)
@@ -450,6 +495,8 @@ if ($env:FAKE_LEG_IDLE_END -in 'foreign-then-idle', 'foreign') {
     New-Item -ItemType Directory -Force -Path (Join-Path $share 'logs') | Out-Null
     Add-Content -LiteralPath (Join-Path $share "logs\lease-batch-$($st.token).jsonl") -Value (([ordered]@{ token = 'ffffffffffff'; leaseId = $st.leaseId; endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); endReason = $(if ($env:FAKE_LEG_IDLE_END -eq 'foreign') { 'idle' } else { 'closed' }) }) | ConvertTo-Json -Compress)
 }
+# BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: FAKE_LEG_AGENT_END=1 is the agent's end of the batch lease (fake-agent-end.ps1, FAKE_AE_*) landing after the pre-launch read: pair it with FAKE_LEG_LOSE
+if ($env:FAKE_LEG_AGENT_END -eq '1') { . (Join-Path $PSScriptRoot 'fake-agent-end.ps1'); Add-FakeAgentEnd ([string]$st.token) ([string]$st.leaseId) }
 if ($env:FAKE_LEG_IDLE_END -in '1', 'foreign-then-idle') {
     New-Item -ItemType Directory -Force -Path (Join-Path $share 'logs') | Out-Null
     Add-Content -LiteralPath (Join-Path $share "logs\lease-batch-$($st.token).jsonl") -Value (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $st.token; leaseId = $st.leaseId; endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); heldSec = 301; endReason = 'idle'; why = 'no job for 301s > 300s'; jobsRun = 1 }) | ConvertTo-Json -Compress)
@@ -914,7 +961,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp(prefix="venue-lease-batch-"))
-        for name, text in (("fake-quiet.ps1", FAKE_QUIET), ("fake-umrun.ps1", FAKE_UMRUN), ("fake-leg.ps1", FAKE_LEG)):
+        for name, text in (("fake-quiet.ps1", FAKE_QUIET), ("fake-umrun.ps1", FAKE_UMRUN), ("fake-leg.ps1", FAKE_LEG), ("fake-agent-end.ps1", FAKE_AGENT_END)):
             (cls.tmp / name).write_text(text, encoding="utf-8")
         cls.specs = []
         for name in ("fx-a", "fx-b", "fx-c"):
@@ -1672,6 +1719,163 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         [b1] = self.batches()
         self.assertEqual((b1["endReason"], b1["legsRan"]), ("ALL_LEGS_DONE", 2), b1)
         self.assertEqual((b1["agent"]["token"], b1["agent"]["endReason"]), (b1["token"], "closed"), b1["agent"])
+
+    # ---------------------------------------------------------------- BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the agent ended the parked lease for a foreign job (or another reason)
+    # Evidence: lane-CPU-GOAL-WATCH-BENCH-20261215-1-r1-20261215T0715Z. Batch 1 (lease FJ_R1_LEASE, token edad8da5daad): mix42-ba-picture106-02a08be reached Bachelor's inbox, the agent
+    # wrote endReason other-job (endedUtc 07:21:07.078Z, heldSec 130) and released the lease; the runner's probes read GATE_BUSY (the foreign running\ marker), the receipt read
+    # matched idle only, and the batch re-probed 410 times until LEASE_REMAINING_SHORT, charged 2391 s. Batch 2 (FJ_R2_LEASE, token c996c51141ed): the same 2 s after BATCH_OPEN
+    # (heldSec 33, mix42-ba-cool112-quick-9212779). The token is the run's own (a fresh GUID slice the runner draws); the lease id and the receipt fields are the evidence's.
+    FJ_R1_LEASE = "lease-batch-open-20261215T071214Z-lbedad8da5daad.c88b04eb2426"
+    FJ_R2_LEASE = "lease-batch-open-20261215T075848Z-lbc996c51141ed.a8081058ff30"
+    FJ_R1 = {"FAKE_OPEN_LEASE_IDS": f"{FJ_R1_LEASE},lease-2", "FAKE_AE_REASON": "other-job", "FAKE_AE_ENDED": "2026-12-15T07:21:07.078Z", "FAKE_AE_HELD": "130",
+             "FAKE_AE_WHY": "job=mix42-ba-picture106-02a08be", "FAKE_LEASE_REMAIN": "75,2700", "FAKE_QUIET_MODES": "AGENTEND"}
+
+    def _log_lines(self) -> list[str]:
+        return (self.run_dir / "batch.log").read_text(encoding="utf-8").splitlines()
+
+    def _batch_kinds(self, token: str) -> list[str]:
+        k = self.kinds()
+        return k[k.index(f"OPEN:{token}") + 1:k.index(f"CLOSE:{token}")]
+
+    def _assert_agent_end_then_leg_in_next_batch(self, r: subprocess.CompletedProcess, end: str, lease: str) -> tuple[dict, dict]:
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1, b2 = self.batches()
+        self.assertEqual((b1["endReason"], b1["legsAttempted"], b1["legsRan"], b1["legsCounted"]), (end, 0, 0, 0), b1)
+        self.assertEqual(b1["leaseId"], lease, b1)
+        self.assertLessEqual(b1["probeRetries"], 1, b1)
+        self.assertEqual(self._batch_kinds(b1["token"]), ["QUIET:AGENTEND"], f"{end} is seen after ONE in-lease probe: {self.kinds()}")
+        self.assertFalse([l for l in self._log_lines() if " batch=1 " in l and "LEASE_REMAINING_SHORT" in l], self._log_lines())
+        self.assertEqual((b2["endReason"], b2["legsRan"], b2["legsCounted"]), ("ALL_LEGS_DONE", 1, 1), "the pending leg goes to the next batch and counts there")
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["ran"], res["counted"], res["notRun"]), (0, 1, 1, 0), res)
+        return b1, b2
+
+    def test_foreign_job_admit_r1_an_other_job_end_under_a_gate_busy_probe_ends_the_batch_after_one_probe(self) -> None:
+        r = self.run_batch(self.specs[:1], **self.FJ_R1)
+        b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
+        lines = self._log_lines()
+        hit = [l for l in lines if " FOREIGN_JOB_IN_LEASE batch=1 " in l]
+        self.assertEqual(len(hit), 1, lines)
+        for needle in (f"lease={self.FJ_R1_LEASE} ", "endedUtc=2026-12-15T07:21:07.0780000Z ", "heldSec=130 ", "foreignJob=job=mix42-ba-picture106-02a08be "):
+            self.assertIn(needle, hit[0])
+        self.assertRegex(hit[0], r" leg=\S*fx-a\S* ", "the line names the leg that goes to the next batch")
+        self.assertIn("endReason=other-job", b1["endDetail"])
+        self.assertIn("job=mix42-ba-picture106-02a08be", b1["endDetail"])
+        # the lease's end is clamped to the agent's endedUtc, and the agent's own receipt (the close-time read) is attached unchanged
+        self.assertEqual(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), datetime(2026, 12, 15, 7, 21, 7, 78000, tzinfo=timezone.utc), b1["leaseEndUtc"])
+        self.assertEqual((b1["agent"]["endReason"], b1["agent"]["heldSec"]), ("other-job", 130), b1["agent"])
+        # the ledger charges open-to-close (unchanged math): the close now comes right after the detection, never at a room-short end
+        detected = datetime.fromisoformat(hit[0].split(" ", 1)[0].replace("Z", "+00:00"))
+        charged_end = datetime.fromisoformat(b1["ledger"]["endUtc"].replace("Z", "+00:00"))
+        self.assertLessEqual(charged_end, detected + timedelta(seconds=10), (b1["ledger"], hit[0]))
+        self.assertEqual(b1["ledger"]["basis"], "open-to-close")
+        # the stub's foreign job had its running\ marker (phase admission-wait, no child) while the lease was held
+        self.assertTrue((self.share / "running").is_dir())
+
+    def test_foreign_job_admit_r2_a_receipt_already_there_at_the_first_in_lease_probe(self) -> None:
+        r = self.run_batch(self.specs[:1], FAKE_OPEN_LEASE_IDS=f"{self.FJ_R2_LEASE},lease-2", FAKE_AE_AT="open", FAKE_AE_REASON="other-job", FAKE_AE_HELD="33",
+                           FAKE_AE_WHY="job=mix42-ba-cool112-quick-9212779", FAKE_AE_FOREIGN_JOB="mix42-ba-cool112-quick-9212779", FAKE_LEASE_REMAIN="75,2700",
+                           FAKE_QUIET_MODES="AGENTEND")
+        b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R2_LEASE)
+        self.assertEqual(b1["probeRetries"], 0, b1)
+        hit = [l for l in self._log_lines() if " FOREIGN_JOB_IN_LEASE batch=1 " in l]
+        self.assertEqual(len(hit), 1, self._log_lines())
+        self.assertIn("heldSec=33 ", hit[0])
+        self.assertIn("foreignJob=job=mix42-ba-cool112-quick-9212779 ", hit[0])
+
+    def test_foreign_job_admit_r3_another_agent_reason_is_lease_agent_ended(self) -> None:
+        r = self.run_batch(self.specs[:1], **{**self.FJ_R1, "FAKE_AE_REASON": "demoted"})
+        b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "LEASE_AGENT_ENDED", self.FJ_R1_LEASE)
+        hit = [l for l in self._log_lines() if " LEASE_AGENT_ENDED batch=1 " in l]
+        self.assertEqual(len(hit), 1, self._log_lines())
+        self.assertIn("agentReason=demoted ", hit[0])
+        self.assertNotIn("FOREIGN_JOB_IN_LEASE", "\n".join(self._log_lines()))
+
+    def test_foreign_job_admit_g1_an_idle_end_is_unchanged_and_still_counts_as_churn(self) -> None:
+        # control: endReason idle through the same reader is LEASE_IDLE_ENDED exactly as before, and -IdleEndedZeroLegMax 1 stops the run on it (LEASE_IDLE_CHURN, exit 14)
+        r = self.run_batch(self.specs[:1], "-IdleEndedZeroLegMax", "1", **{**self.FJ_R1, "FAKE_AE_REASON": "idle"})
+        self.assertEqual(r.returncode, 14, r.stdout + r.stderr)
+        [b1] = self.batches()
+        self.assertEqual((b1["endReason"], b1["legsAttempted"]), ("LEASE_IDLE_ENDED", 0), b1)
+        self.assertIn("as idle", b1["endDetail"])
+        log = "\n".join(self._log_lines())
+        self.assertIn(" LEASE_IDLE_ENDED batch=1 ", log)
+        self.assertIn("LEASE_IDLE_CHURN batch=1 ", log)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "LEASE_IDLE_CHURN")
+
+    def test_foreign_job_admit_g1_a_foreign_or_agent_end_never_counts_as_idle_churn(self) -> None:
+        # -IdleEndedZeroLegMax 1: one zero-leg LEASE_IDLE_ENDED stops the run; a zero-leg FOREIGN_JOB_IN_LEASE or LEASE_AGENT_ENDED does not (the count is reset), and the run goes on
+        for reason, end in (("other-job", "FOREIGN_JOB_IN_LEASE"), ("superseded", "LEASE_AGENT_ENDED")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], "-IdleEndedZeroLegMax", "1", **{**self.FJ_R1, "FAKE_AE_REASON": reason})
+                self._assert_agent_end_then_leg_in_next_batch(r, end, self.FJ_R1_LEASE)
+                self.assertNotIn("LEASE_IDLE_CHURN", "\n".join(self._log_lines()))
+
+    def test_foreign_job_admit_g2_g3_a_receipt_that_is_no_evidence_ends_nothing(self) -> None:
+        # the reader's guards are kept: an endReason that is not one string, a line for another token or lease id, a line that is not one JSON object, an unreadable share (UNKNOWN),
+        # and a foreign LIGHT job that ran under the lease without ending it (no line: G3). The batch behaves as today: the busy probe retries in the lease, the next one is QUIET and
+        # the leg runs on the lease, counted.
+        for shape in ("array", "token", "lease", "nonobj", "unknown", "none"):
+            with self.subTest(shape=shape):
+                self.setUp()
+                env = {**self.FJ_R1, "FAKE_AE_BUSY_PROBES": "1", "FAKE_AE_SHAPE": shape}
+                if shape == "unknown":
+                    env["FAKE_AE_SHAPE"] = ""
+                    self._tree_with_agent_idle(b"300")
+                    chain = self.runner.parent / "VenueChain.psm1"
+                    text = chain.read_text(encoding="utf-8")
+                    anchor = "    $path = $AgentShare.TrimEnd('\\') + '\\logs\\lease-batch-' + $Token + '.jsonl'\n"
+                    self.assertEqual(text.count(anchor), 1, "Read-VenueLeaseBatchReceipt moved: update this fixture")
+                    chain.write_text(text.replace(anchor, anchor + "    if (Test-Path -LiteralPath ($AgentShare.TrimEnd('\\') + '\\fake-receipt-unknown.flag')) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; error = 'fake: the share did not answer' } }\n"), encoding="utf-8")
+                    (self.share / "fake-receipt-unknown.flag").write_text("1", encoding="utf-8")
+                r = self.run_batch(self.specs[:1], **env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                [b1] = self.batches()
+                self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"], b1["probeRetries"]), ("ALL_LEGS_DONE", 1, 1, 1), b1)
+                self.assertEqual(self._batch_kinds(b1["token"]), ["QUIET:AGENTEND", "QUIET:AGENTEND", f"LEG:fx-a:{b1['token']}"], self.kinds())
+                log = "\n".join(self._log_lines())
+                self.assertNotIn("FOREIGN_JOB_IN_LEASE", log)
+                self.assertNotIn("LEASE_AGENT_ENDED", log)
+                if shape == "unknown":
+                    self.assertEqual(b1["agent"]["state"], "UNKNOWN", b1["agent"])
+
+    def test_foreign_job_admit_a_leg_that_ran_after_the_agent_ended_the_lease_for_a_foreign_job(self) -> None:
+        # the leg's off-lease read (the :3272 site): the other-job end landed after the pre-launch read and the leg's job took a fresh lease. It is typed FOREIGN_JOB_IN_LEASE (uncounted),
+        # never LEASE_LOST, through the same helper (the clamp and the log line)
+        r = self.run_batch(self.specs[:2], FAKE_LEG_LOSE="1", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=mix42-ba-picture106-02a08be")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1 = self.batches()[0]
+        self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 1, 0), b1)
+        self.assertEqual((b1["legs"][0]["class"], b1["legs"][0]["counted"], b1["legs"][0]["onLease"]), ("FOREIGN_JOB_IN_LEASE", False, False), b1["legs"][0])
+        self.assertIn(" FOREIGN_JOB_IN_LEASE batch=1 ", "\n".join(self._log_lines()))
+
+    def test_foreign_job_admit_a_room_short_end_after_an_other_job_end_is_typed_by_the_agents_reason(self) -> None:
+        # the room-short batch end's read (the :3352 site): the post-probe read missed the line (simulated: the first read finds nothing) and the busy probe left under one recheck
+        # of room, so the batch ended LEASE_REMAINING_SHORT; the end's read finds the agent's other-job line and types the batch by it
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner("    if ([string]::IsNullOrWhiteSpace($LeaseId)) { return $null }\n    $ar = Read-VenueLeaseBatchReceipt",
+                                "    if ([string]::IsNullOrWhiteSpace($LeaseId)) { return $null }\n    $script:ieReads++; if ($script:ieReads -eq 1) { return $null }\n    $ar = Read-VenueLeaseBatchReceipt")
+        r = self.run_batch(self.specs[:1], "-ClaimPollSec", "20", "-RecheckSec", "30", **self.FJ_R1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1, b2 = self.batches()
+        self.assertEqual((b1["endReason"], b1["legsAttempted"]), ("FOREIGN_JOB_IN_LEASE", 0), b1)
+        self.assertIn("after a busy probe (GATE_BUSY) roomSec=", b1["endDetail"], "the room-short detail is kept, the agent's end appended to it")
+        self.assertIn("endReason=other-job", b1["endDetail"])
+        self.assertEqual((b2["endReason"], b2["legsRan"]), ("ALL_LEGS_DONE", 1), b2)
+
+    def test_foreign_job_admit_the_agent_ends_are_typed_in_one_helper(self) -> None:
+        # Grok G9's rule for the new ends: the reason is assigned once, inside Set-BatchLeaseAgentEnded, and every site that finds an agent end that is not idle calls it (the probe's
+        # read, the room-short end, the RETRY and RAN off-lease ends); idle keeps its own helper and its four calls
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count("Set-BatchLeaseAgentEnded $b "), 4)
+        self.assertEqual(text.count("Set-BatchLeaseIdleEnded $b "), 4)
+        self.assertEqual(text.count("Get-LeaseIdleEnd"), 0, "every read site takes any agent end (Get-LeaseAgentEnd)")
+        start = text.index("function Set-BatchLeaseAgentEnded")
+        body = text[start:text.index("\n}\n", start)]
+        for needle in ("$aeAt = ConvertTo-AgentUtc $Ae.endedUtc", "$B.endReason = $cls", 'LogBest "$cls batch='):
+            self.assertIn(needle, body)
+        self.assertNotIn("Set-Stop", body)
 
     # ---------------------------------------------------------------- r3 (Grok CoS G1 on #817): the probe's wait vs the agent's idle bound, and the churn it caused
     def _in_lease_waits(self) -> list[int]:
@@ -11849,7 +12053,8 @@ class LeaseEndUtcTimezoneTests(unittest.TestCase):
     # ---- r3 (Grok G4 on #817): the idle clamp's guards that a UTC CI host can fail (the behavioural A2 case goes red only off UTC)
     def test_lease_batch_idle_end_r3_grok_g4_the_idle_clamp_reads_endedutc_through_the_helper_never_string(self) -> None:
         text = RUNNER.read_text(encoding="utf-8")
-        at = text.index("$ie = Get-LeaseIdleEnd $token")
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the probe's read takes any agent end (Get-LeaseAgentEnd); an idle one still goes through Set-BatchLeaseIdleEnded
+        at = text.index("$ie = Get-LeaseAgentEnd $token")
         self.assertIn("Set-BatchLeaseIdleEnded $b $ie ", text[at:text.index("break", at)], "r4 (Grok G9): the probe's idle end is typed through the one helper")
         # r4 (Grok G9): the clamp lives in Set-BatchLeaseIdleEnded, shared by every site that types LEASE_IDLE_ENDED
         at = text.index("function Set-BatchLeaseIdleEnded")

@@ -32,7 +32,10 @@
 #      a busy probe with less room left after the leg's budget than one -RecheckSec), the lease was lost (LEASE_LOST), demoted (LEASE_DEMOTED / LEASE_RENEW_UNKNOWN, 6e)
 #      or ended under a leg (LEASE_EXPIRED, 7b), the agent released it as idle while a probe waited with no job (LEASE_IDLE_ENDED: read from the agent's receipt after each probe;
 #      no leg launches on that reading, the leg goes to the next batch; r3: -IdleEndedZeroLegMax consecutive such batches with no leg launched stop the run LEASE_IDLE_CHURN, exit 14,
-#      and an in-lease probe's wait is cut below the agent's idle bound, AGENT_IDLE_BOUND_UNKNOWN exit 10 when the agent script gives none), the deadline passed (DEADLINE), or a probe
+#      and an in-lease probe's wait is cut below the agent's idle bound, AGENT_IDLE_BOUND_UNKNOWN exit 10 when the agent script gives none), the agent ended the parked lease for
+#      another reason (BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1, read from the same receipt at the same three sites: a gated job of another batch reached its inbox, endReason
+#      other-job -> FOREIGN_JOB_IN_LEASE; any other agent reason -> LEASE_AGENT_ENDED. No leg launches on it, the leg goes to the next batch uncounted, the run goes on: no exit
+#      code, and neither counts toward -IdleEndedZeroLegMax), the deadline passed (DEADLINE), or a probe
 #      could not measure (PROBE_<verdict>: the run stops). An open still
 #      unanswered is cancelled and reconciled first (7a). The light job
 #      lease-batch-close-<stamp>-lb<token> then releases the lease at once (the agent's idle bound would, later). The agent's own batch receipt is read by
@@ -2147,15 +2150,30 @@ function Get-IdleAllowanceSec {
     [int][Math]::Floor($probeIdleCap - ([Diagnostics.Stopwatch]::GetTimestamp() - $idleAnchorTs) / [double][Diagnostics.Stopwatch]::Frequency)
 }
 
-function Get-LeaseIdleEnd([string]$Token, [string]$LeaseId) {
+function Get-LeaseAgentEnd([string]$Token, [string]$LeaseId) {
     # LEASE-BATCH-IDLE-END-UNSEEN-1: the agent releases a parked batch lease after LeaseBatchIdleSec (300 s) with no job (ultra-magnus-agent.ps1 Update-LeaseBatchHold) and writes its
     # receipt line (endReason=idle) at once. A quiet probe that waits in Wait-VenueQuiet's queue gate submits no job for that long, so the lease can end under the wait while the runner
-    # keeps counting its room. Read BY NAME (logs\lease-batch-<token>.jsonl). Returns the agent's record when this lease ended idle, else $null (absent, unreadable, ended another way:
-    # an unreadable share is no evidence, and the leg's own admission still types a lost lease after it runs).
+    # keeps counting its room. Read BY NAME (logs\lease-batch-<token>.jsonl).
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the agent ends a parked lease for other reasons too, and writes the same line at once (Close-LeaseBatch): a GATED job of another batch
+    # reached its inbox (endReason other-job, Sync-LeaseBatchForJob), or demoted, lease-ended, remaining-short, superseded, close-queued, mode-*, job-not-completed, agent-exit.
+    # Only idle was read, so an other-job end went unseen: the foreign job's running\ marker read GATE_BUSY, the idle allowance was spent, and the batch re-probed every ~2 s until
+    # LEASE_REMAINING_SHORT (batch 1 of CPU-GOAL-WATCH-BENCH 2026-12-15: 410 retries, charged 2391 s for a 130 s agent hold). Returns the agent's record for THIS token and leaseId
+    # when it is FOUND and its endReason is a non-empty scalar string, else $null (absent, unreadable, or an endReason that is not one string: an unreadable share is no evidence,
+    # so nothing ends, and the leg's own admission still types a lost lease after it runs). Get-LeaseAgentEndClass names the end.
     if ([string]::IsNullOrWhiteSpace($LeaseId)) { return $null }
     $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $Token -LeaseId $LeaseId
-    if ($ar.state -ceq 'FOUND' -and $ar.record.endReason -is [string] -and [string]::Equals([string]$ar.record.endReason, 'idle', [StringComparison]::Ordinal)) { return $ar.record }   # exact scalar only (adversary A2: a one-element array casts to 'idle')
+    # exact scalar only (adversary A2: a one-element array casts to 'idle'); the line is one JSON object for this token and lease id, both ordinal (Read-VenueLeaseBatchReceipt)
+    if ($ar.state -ceq 'FOUND' -and $ar.record.endReason -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$ar.record.endReason)) { return $ar.record }
     $null
+}
+
+function Get-LeaseAgentEndClass($Ae) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the batch's end for an agent record from Get-LeaseAgentEnd, compared ordinally: idle -> LEASE_IDLE_ENDED (Set-BatchLeaseIdleEnded,
+    # unchanged), other-job -> FOREIGN_JOB_IN_LEASE, any other agent reason -> LEASE_AGENT_ENDED (both through Set-BatchLeaseAgentEnded).
+    $r = [string]$Ae.endReason
+    if ([string]::Equals($r, 'idle', [StringComparison]::Ordinal)) { return 'LEASE_IDLE_ENDED' }
+    if ([string]::Equals($r, 'other-job', [StringComparison]::Ordinal)) { return 'FOREIGN_JOB_IN_LEASE' }
+    'LEASE_AGENT_ENDED'
 }
 
 function Test-JsonObject($Value) {
@@ -2243,6 +2261,22 @@ function Set-BatchLeaseIdleEnded($B, $Ie, [string]$LegName, [string]$DetailTail,
     $B.endReason = 'LEASE_IDLE_ENDED'
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what })
     LogBest "LEASE_IDLE_ENDED batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$($Ie.endedUtc) heldSec=$($Ie.heldSec) ($LogWhy)"
+}
+
+function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail, [string]$LogWhy, [switch]$AppendDetail) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the ONE place a batch is typed FOREIGN_JOB_IN_LEASE or LEASE_AGENT_ENDED (an agent end that is not idle), shaped like
+    # Set-BatchLeaseIdleEnded: the lease's end clamped to the agent's endedUtc (ConvertTo-AgentUtc, never [string]), the reason and detail (the agent's endReason, endedUtc, heldSec
+    # and why: for other-job the foreign job), and one best-effort log line. No exit code and no stop: the run goes on to the next batch, as a room-short end does.
+    $aeAt = ConvertTo-AgentUtc $Ae.endedUtc
+    if ($null -ne $aeAt -and $null -ne $script:leaseEnd -and $aeAt -lt $script:leaseEnd) { $script:leaseEnd = $aeAt; $B.leaseEndUtc = $aeAt.ToString('o') }
+    $cls = Get-LeaseAgentEndClass $Ae
+    # the agent's instant as ISO UTC (ConvertFrom-Json hands a DateTime back, which interpolates in a culture format with no zone and no fraction); as published when unreadable
+    $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { "$($Ae.endedUtc)" })
+    $what = "the agent ended lease $($B.leaseId) (endReason=$($Ae.endReason) endedUtc=$aeText heldSec=$($Ae.heldSec) why=$($Ae.why)) $DetailTail"
+    $B.endReason = $cls
+    $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what })
+    $tag = $(if ($cls -ceq 'FOREIGN_JOB_IN_LEASE') { "foreignJob=$($Ae.why)" } else { "agentReason=$($Ae.endReason)" })
+    LogBest "$cls batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$aeText heldSec=$($Ae.heldSec) $tag ($LogWhy)"
 }
 
 # r4 (Grok G6 on #817): the run's own in-lease waits are checked against the agent's idle bound BEFORE any lease is asked for (the agent script's default here: the running
@@ -2973,11 +3007,14 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 if ($q.verdict -ceq 'VENUE_QUIET_UNKNOWN') { $b.endReason = 'PROBE_VENUE_QUIET_UNKNOWN'; $b.endDetail = $q.reason; Set-Stop 'VENUE_QUIET_UNKNOWN' 6; break }
                 # LEASE-BATCH-IDLE-END-UNSEEN-1: the probe may have waited past the agent's idle bound with no job submitted: if the agent released this lease as idle, the reading
                 # above was taken on a lease that is gone. No leg is launched on it and no more room is counted: the batch ends typed (never LEASE_LOST) and the leg goes to the next batch.
-                $ie = Get-LeaseIdleEnd $token ([string]$b.leaseId)
+                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: any agent end of this lease, not idle only. A gated job of another batch ends it (other-job) and its running\ marker reads
+                # GATE_BUSY here, which never moves the idle anchor: unseen, the batch re-probed every ~2 s until LEASE_REMAINING_SHORT on a lease the agent no longer held.
+                $ie = Get-LeaseAgentEnd $token ([string]$b.leaseId)
                 if ($null -ne $ie) {
                     # r2 (adversary r2 A2, opus r1 H1): the agent's instant by what ConvertFrom-Json handed back, never through [string] (that drops a DateTime's zone); r2 (adversary r2 A1):
                     # the log line is best effort. r4 (Grok G9): both live in Set-BatchLeaseIdleEnded, shared with every other site that types this end
-                    Set-BatchLeaseIdleEnded $b $ie $leg.name "while the probe for leg $($leg.name) waited: no leg launched, it goes to the next batch" "the probe's reading is void: no leg launched, no more room counted"
+                    if ((Get-LeaseAgentEndClass $ie) -ceq 'LEASE_IDLE_ENDED') { Set-BatchLeaseIdleEnded $b $ie $leg.name "while the probe for leg $($leg.name) waited: no leg launched, it goes to the next batch" "the probe's reading is void: no leg launched, no more room counted"; break }
+                    Set-BatchLeaseAgentEnded $b $ie $leg.name "while the probe for leg $($leg.name) waited: no leg launched, it goes to the next batch uncounted" "the probe's reading is void: no leg launched, no more room counted"
                     break
                 }
                 # adversary r2b A3: the leg's thermal state is made here, so the first KNOWN heat reading counts even from a busy (COOLDOWN_UNMET) probe: heatAtProbe is
@@ -3269,9 +3306,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r3: the agent's own bound (lease-batch r3) stopped the job at its lease's end, on a demoted lease or a lost one: typed as such, never counted.
                 $agentStop = $(if ($null -ne $ja -and $null -ne $ja.leaseStop) { [string]$ja.leaseStop.reason } else { $null })
                 # r4 (adversary r4 A2 sibling): the idle record is kept, so the batch end below types it through Set-BatchLeaseIdleEnded (the clamp and the log line too)
-                $legIe = $(if (-not $agentStop -and -not $onLease) { Get-LeaseIdleEnd $token ([string]$b.leaseId) } else { $null })
+                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: any agent end of the batch lease (Get-LeaseAgentEndClass): idle, other-job (FOREIGN_JOB_IN_LEASE) or another (LEASE_AGENT_ENDED)
+                $legIe = $(if (-not $agentStop -and -not $onLease) { Get-LeaseAgentEnd $token ([string]$b.leaseId) } else { $null })
                 $leaseClass = $(if ($agentStop) { switch ($agentStop) { 'lease-end' { 'LEASE_EXPIRED' } 'demoted' { 'LEASE_DEMOTED' } default { 'LEASE_LOST' } } }
-                    elseif (-not $onLease) { $(if ($null -ne $legIe) { 'LEASE_IDLE_ENDED' } else { 'LEASE_LOST' }) } elseif ($null -eq $gap) { 'LEASE_RENEW_UNKNOWN' } elseif ($gap -gt $RenewGapMaxSec) { 'LEASE_DEMOTED' } else { $null })
+                    elseif (-not $onLease) { $(if ($null -ne $legIe) { Get-LeaseAgentEndClass $legIe } else { 'LEASE_LOST' }) } elseif ($null -eq $gap) { 'LEASE_RENEW_UNKNOWN' } elseif ($gap -gt $RenewGapMaxSec) { 'LEASE_DEMOTED' } else { $null })
                 $leaseWhy = "jobId=$legJobId result=$($jr.state)$(if ($withdraw) { " withdraw=$withdraw" }) jobLease=$jobLease slotContinuity=$(if ($ja) { $ja.slotContinuity }) renewOkMaxGapSec=$(if ($null -ne $gap) { $gap } else { 'UNKNOWN' })$(if ($agentStop) { " leaseStop=$agentStop" })$(if ($jr.error) { " error=$($jr.error)" })"
                 # r3 (fable r2): a leg whose job took a fresh lease under this token carries that request's exit-75 refusals; the batch receipt counts them too.
                 $legRef = $(if ($null -ne $ja) { @(@($ja.leaseRefusals) | Where-Object { $null -ne $_ -and [string]$_.rc -eq '75' }).Count } else { 0 })
@@ -3283,6 +3321,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
                     LogBest "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=LEG_NOT_QUIESCENT receipt=$receipt onLease=$onLease $leaseWhy"
                     if ($leaseClass -ceq 'LEASE_IDLE_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseIdleEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease: uncounted' -AppendDetail; break }
+                    if ($leaseClass -cin 'FOREIGN_JOB_IN_LEASE', 'LEASE_AGENT_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseAgentEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease the agent had ended: uncounted' -AppendDetail; break }
                     if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                     continue
                 }
@@ -3335,6 +3374,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' })"
                 if ($hlRefusal -and $receipt) { LogBest $hlRefusal }   # r1 (adversary-b0c05520.json A5): whatever the class (a high or unknown pre-load too)
                 if ($leaseClass -ceq 'LEASE_IDLE_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseIdleEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease: uncounted' -AppendDetail; break }
+                if ($leaseClass -cin 'FOREIGN_JOB_IN_LEASE', 'LEASE_AGENT_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseAgentEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease the agent had ended: uncounted' -AppendDetail; break }
                 if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                 if ($pending.Count -gt 0 -and $CooldownSec -gt 0) {
                     # r5 pass 2 (adversary r5 A2 sibling): the cooldown sleeps inside the lease with no agent job, so it never runs past what is left of the agent's idle allowance (the
@@ -3349,9 +3389,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             # r3 adversary pass 2 A2: a room-short end can come before the next probe's receipt read (a busy sleep that woke past the idle release). If the agent released this
             # lease as idle, that is the end (LEASE_IDLE_ENDED, and it counts toward -IdleEndedZeroLegMax), never a room-short one that hides it.
             if ($b.endReason -ceq 'LEASE_REMAINING_SHORT') {
-                $ieS = Get-LeaseIdleEnd $token ([string]$b.leaseId)
+                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: any agent end, not idle only (an other-job end is FOREIGN_JOB_IN_LEASE, another LEASE_AGENT_ENDED: neither counts as churn)
+                $ieS = Get-LeaseAgentEnd $token ([string]$b.leaseId)
                 # r4 (Grok G9): typed through the one helper, so this end clamps leaseEndUtc and logs LEASE_IDLE_ENDED exactly as the in-loop end does
-                if ($null -ne $ieS) { Set-BatchLeaseIdleEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the idle release' 'found at the batch end: the room-short end came after the idle release' -AppendDetail }
+                if ($null -ne $ieS -and (Get-LeaseAgentEndClass $ieS) -ceq 'LEASE_IDLE_ENDED') { Set-BatchLeaseIdleEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the idle release' 'found at the batch end: the room-short end came after the idle release' -AppendDetail }
+                elseif ($null -ne $ieS) { Set-BatchLeaseAgentEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the agent''s' 'found at the batch end: the room-short end came after the agent ended the lease' -AppendDetail }
             }
             # A FRESH lease with no room for even one leg can never run it: stop rather than open lease after lease.
             # adversary r1 A1: a batch that ran out of room WAITING FOR HEAT (or skipping hot legs) had room for a leg: not a leg budget no lease can hold
