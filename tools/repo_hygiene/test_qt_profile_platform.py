@@ -11,6 +11,46 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell 7")
 class ProfilePlatform(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows publication handles")
+    def test_manifest_refuses_late_plugin_removal_or_rewrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp)
+            target = package / "platforms"
+            target.mkdir()
+            script = package / "publish.ps1"
+            build = (ROOT / "tools/build-release.ps1").read_text()
+            start = build.index("$ffmpegHold = Open-PinnedFileHold")
+            end = build.index('Write-Host "OK -> $destExe"', start)
+            script.write_text(r"""
+$ErrorActionPreference = 'Stop'
+$SourceRoot = $env:REPO
+Import-Module (Join-Path $SourceRoot 'tools/release-runtime-admission.psm1') -Force
+$dest = $PSScriptRoot
+$ffmpegExePath = Join-Path $dest 'ffmpeg.exe'
+$deploy = @{ ffmpegExe = @{sha256=(Get-FileHash $ffmpegExePath).Hash; bytes=3}; qtPlatforms=@{} }
+foreach ($name in 'windows','offscreen') {
+    $file = Join-Path $dest "platforms/q$name.dll"
+    $deploy.qtPlatforms[$name] = (Get-FileHash $file).Hash
+    if ($env:REMOVE_PLUGIN -eq $name) { [IO.File]::Delete($file) }
+    if ($env:REPLACE_PLUGIN -eq $name) { [IO.File]::WriteAllText($file, 'bad') }
+}
+$manifest = @{ deploy = $deploy }
+""" + build[start:end])
+            (package / "ffmpeg.exe").write_bytes(b"ffx")
+            manifest = package / "build-manifest.json"
+            for remove, replace in (("offscreen", ""), ("windows", ""), ("", "windows"),
+                                    ("", "offscreen"), ("", "")):
+                with self.subTest(remove=remove, replace=replace):
+                    for name in ("windows", "offscreen"):
+                        (target / f"q{name}.dll").write_bytes(b"kit")
+                    manifest.unlink(missing_ok=True)
+                    proc = subprocess.run(["pwsh", "-NoProfile", "-File", str(script)], capture_output=True,
+                                          timeout=25, env=dict(os.environ, REPO=str(ROOT),
+                                          REMOVE_PLUGIN=remove, REPLACE_PLUGIN=replace))
+                    expected = not (remove or replace)
+                    self.assertEqual(manifest.is_file(), expected, proc.stderr)
+                    self.assertEqual(proc.returncode == 0, expected, proc.stderr)
+
     def test_only_matched_plugins_can_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             kit = Path(tmp) / "a kit"

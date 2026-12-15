@@ -325,7 +325,13 @@ if (-not $ffmpegHold.ok) {
     exit 9
 }
 try {
-    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dest "build-manifest.json") -Encoding UTF8
+    $qtStreams = [Collections.Generic.List[IO.Stream]]::new()
+    try {
+        & (Join-Path $SourceRoot 'tools/Open-QtPlatformHolds.ps1') -Package $dest -Hashes $deploy.qtPlatforms -Streams $qtStreams
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dest "build-manifest.json") -Encoding UTF8
+    } finally {
+        foreach ($stream in $qtStreams) { $stream.Dispose() }
+    }
 } finally {
     $ffmpegHold.stream.Dispose()
 }
