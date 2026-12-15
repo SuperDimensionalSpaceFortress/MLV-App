@@ -277,6 +277,8 @@ def publish(path, value):
 def scan(state, repo, before, head):
     # An inherited Git trace target can write even during a read-only comparison.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+    # Explicit zeroes also override destinations in system/global configuration.
+    env.update(GIT_TRACE2='0', GIT_TRACE2_EVENT='0', GIT_TRACE2_PERF='0')
 
     def git(*args):
         return subprocess.check_output(['git', '-C', str(repo), *args], timeout=30, env=env)
@@ -307,6 +309,7 @@ def scan(state, repo, before, head):
 
 def work(state):
     cards = []
+    eligible_retries = set()
     for path in sorted(state.glob('*/*/*/request.json')):
         folder = path.parent
         plan = json.loads(path.read_text())
@@ -314,6 +317,11 @@ def work(state):
         require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3)
                 and folder == state / sha / host / str(attempt) and plan['cases']
                 and set(plan['cases']) <= {'mesh', 'export', 'preview'}, 'bad queue record')
+        # A queued retry can outlive the evidence that justified it. Reassess
+        # all earlier attempts on this scan before handing out any new lease.
+        if attempt > 1 and folder not in eligible_retries:
+            publish(folder / 'assessment.json', dict(status='held', reason='predecessor no longer retryable'))
+            continue
         status, reason = decision(plan, folder)
         publish(folder / 'assessment.json', dict(status=status, reason=reason))
         if status == 'verified':
@@ -322,6 +330,7 @@ def work(state):
             previous = folder
             plan = dict(plan, attempt=attempt+1)
             folder = folder.parent / str(attempt+1)
+            eligible_retries.add(folder)
             if (folder / 'request.json').exists():
                 continue
             if plan.get('reference_sha256'):

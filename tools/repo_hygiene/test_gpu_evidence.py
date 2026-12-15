@@ -254,10 +254,12 @@ class GpuEvidenceTests(unittest.TestCase):
             git('commit', '-qm', 'case')
             head = git('rev-parse', 'HEAD')
             trace = root / 'unexpected-scan-trace.log'
+            (root / '.gitconfig').write_text(f'[trace2]\n eventTarget = "{trace.as_posix()}"\n')
             gate.scan(state, root, base, head)
             subprocess.run([sys.executable, '-B', str(ROOT / 'tools/factory/gpu_evidence.py'),
                             '--repo', str(root), '--state', str(state), '--base', head, '--head', head],
-                           env=dict(os.environ, GIT_TRACE=str(trace)), check=True, capture_output=True, timeout=15)
+                           env=dict(os.environ, HOME=str(root), GIT_TRACE2_EVENT='0', GIT_TRACE=str(trace)),
+                           check=True, capture_output=True, timeout=15)
             self.assertFalse(trace.exists())
             one = state / head / 'bachelor/1'
             plan = json.loads((one / 'request.json').read_text())
@@ -288,6 +290,9 @@ class GpuEvidenceTests(unittest.TestCase):
             jobs = gate.work(state)
             self.assertEqual([j['role'] for j in jobs], ['RECONCILE'])
             self.assertFalse((folder.parent / '2').exists())
+            # The retry was queued before the prior worker's raw evidence returned.
+            gate.publish(folder.parent / '2/request.json', dict(plan, attempt=2))
+            self.assertEqual([j['role'] for j in gate.work(state)], ['RECONCILE'])
             gate.publish(folder / 'result.json', dict(plan, status='busy', running=False))
             for stopped in (dict(chain, terminationConfirmed=True),
                             dict(timedOut=False, killAttempted=False, terminationConfirmed=None)):
@@ -336,8 +341,9 @@ if (!$NotBeforeUtc -or $Id -notlike 'gpu-proof-*') { exit 3 }
 [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64))
 """)
             trace = repo / 'unexpected-watch-trace.log'
+            (repo / '.gitconfig').write_text(f'[trace2]\n perfTarget = "{trace.as_posix()}"\n')
             good = subprocess.run(command, capture_output=True, timeout=30,
-                                  env=dict(os.environ, GIT_TRACE2_EVENT=str(trace)))
+                                  env=dict(os.environ, HOME=str(repo), GIT_TRACE2_PERF='0', GIT_TRACE2_EVENT=str(trace)))
             self.assertEqual(good.returncode, 0, good.stderr)
             self.assertFalse(trace.exists())
             self.assertIn(b'-Dispatch', good.stdout)

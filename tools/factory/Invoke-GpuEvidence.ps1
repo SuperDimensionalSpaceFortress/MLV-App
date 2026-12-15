@@ -80,6 +80,9 @@ try {
         foreach ($name in @($info.Environment.Keys)) {
             if ($name -like 'GIT_*') { [void]$info.Environment.Remove($name) }
         }
+        foreach ($name in 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF') {
+            $info.Environment[$name] = '0'
+        }
         foreach ($arg in @('-C', $Repo, 'rev-parse', '--verify', 'refs/remotes/fork/master')) {
             $info.ArgumentList.Add($arg)
         }
