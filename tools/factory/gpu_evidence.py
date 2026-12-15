@@ -385,6 +385,31 @@ def scan(state, repo, before, head):
     return affected(paths)
 
 
+def check_bench_admission(request, expected_hash, card):
+    """A slot may open long after a retry was queued. Re-read raw history at launch."""
+    data = request.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == expected_hash, 'bench request changed')
+    plan = json.loads(data)
+    sha, host, attempt = plan['source'], plan['host'], plan['attempt']
+    folder = request.parent
+    require(request.name == 'request.json' and re.fullmatch('[0-9a-f]{40}', sha)
+            and host in HOSTS and type(attempt) is int and attempt in (1, 2, 3)
+            and folder.parts[-3:] == (sha, host, str(attempt))
+            and card == f'GPU-BENCH-{sha[:12].upper()}-{host.upper()}-{attempt}', 'wrong bench request')
+    for ordinal in range(1, attempt + 1):
+        current = folder.parent / str(ordinal)
+        prior = dict(plan, attempt=ordinal)
+        require(json.loads((current / 'request.json').read_text()) == prior, 'bench plan changed')
+        if plan.get('reference_sha256'):
+            require(digest(current / 'preview-reference.json') == plan['reference_sha256'],
+                    'bench reference changed')
+        expected = 'retry' if ordinal < attempt else 'pending'
+        assessment = current / 'assessment.json'
+        if assessment.exists():
+            require(json.loads(assessment.read_text())['status'] == expected, 'bench assessment changed')
+        require(decision(prior, current)[0] == expected, 'bench history requires reconciliation')
+
+
 def prepare_retry(folder, plan):
     successor = folder.parent / str(plan['attempt'] + 1)
     request = successor / 'request.json'
@@ -452,6 +477,7 @@ def main():
     p = argparse.ArgumentParser()
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument('--state', type=Path)
+    action.add_argument('--admit-bench', nargs=3, metavar=('REQUEST', 'SHA256', 'CARD'))
     action.add_argument('--bind', type=Path)
     action.add_argument('--capture-mesh', type=Path)
     p.add_argument('--harness', type=Path)
@@ -464,6 +490,10 @@ def main():
     p.add_argument('--base')
     p.add_argument('--head')
     args = p.parse_args()
+    if args.admit_bench:
+        request, expected_hash, card = args.admit_bench
+        check_bench_admission(Path(request), expected_hash, card)
+        return
     if args.bind:
         if not (args.exe and args.dll and args.archive_sha256) or args.base or args.head:
             p.error('--bind requires --exe --dll --archive-sha256 and no scan options')

@@ -20,7 +20,12 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
 
 - One job per affected host and source revision. The hub records a P1 card
   through Update-CardQueue. Dispatch uses Test-DispatchPreflight and a
-  when-slot-free dispatch-perf-lane action. The acknowledgment follows readback
+  when-slot-free action. Invoke-GpuBenchDispatch checks the pinned request,
+  all prior attempts and their raw venue history before calling dispatch-perf-lane.
+  Immediately before venue admission, repeat the same check with the installed
+  scanner and the arguments recorded by the scheduler. Use
+  `py -3 -B gpu_evidence.py --admit-bench REQUEST SHA256 CARD`.
+  A nonzero exit requires reconciliation before booking. The acknowledgment follows readback
   of both the card and the exact action. A replay reconciles the same identities.
   Without -Dispatch the card stays eligible and no sent marker is written.
   A scheduler usage hold can delay both scans and worker launches. Inspect

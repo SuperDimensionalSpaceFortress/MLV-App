@@ -489,6 +489,49 @@ function Get-Process {
             gate.work(state)
             self.assertEqual(gate.digest(one.parent / '2' / ref.name), plan['reference_sha256'])
 
+    @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
+    def test_slot_rechecks_raw_predecessor_before_bench_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hub = root / '.claude-state/hub-autopilot'
+            hub.mkdir(parents=True)
+            state = root / 'scanner'
+            first = state / SHA / 'bachelor/1'
+            second = first.parent / '2'
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'bachelor')
+            gate.publish(first / 'request.json', plan)
+            gate.publish(first / 'result.json', dict(plan, status='busy', running=False))
+            card = gate.work(state)[0]['card']
+            marker = hub / 'launched'
+            (hub / 'dispatch-perf-lane.ps1').write_text(
+                'param($Card,$RunDir,$Profile,$TimeoutSec)\n'
+                'Set-Content -LiteralPath "$PSScriptRoot/launched" -Value "$Card $Profile $TimeoutSec"')
+            request = second / 'request.json'
+            wrapper = ROOT / 'tools/factory/Invoke-GpuBenchDispatch.ps1'
+            command = ['pwsh', '-NoProfile', '-File', str(wrapper), '-Repo', tmp, '-Request', str(request),
+                       '-RequestSha256', gate.digest(request), '-Card', card, '-RunDir', str(root / 'worker'),
+                       '-TimeoutSec', '12600', '-Profile', 'measured-objective']
+
+            def dispatch():
+                return subprocess.run(command, capture_output=True, timeout=25)
+
+            valid = dispatch()
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertEqual(marker.read_text().strip(), card + ' measured-objective 12600')
+            marker.unlink()
+            # Late history must stop the already queued worker even before a new scan.
+            gate.publish(first / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA, venue='bachelor',
+                chains=[dict(timedOut=True, killAttempted=True, terminationConfirmed=False)]))
+            self.assertNotEqual(dispatch().returncode, 0)
+            gate.work(state)
+            self.assertNotEqual(dispatch().returncode, 0)
+            self.assertFalse(marker.exists())
+            (first / 'venue-baseline.json').unlink()
+            gate.publish(second / 'result.json', dict(plan, attempt=2, status='busy', running=False))
+            self.assertNotEqual(dispatch().returncode, 0)
+            self.assertFalse(marker.exists())
+
     def test_retry_reference_failure_is_local_and_holds_existing_successors(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -639,6 +682,8 @@ Add-Content "$PSScriptRoot/calls" $Id
             next(req.parent.glob('*.sent')).unlink()
             pending = hub / 'pending-actions.json'
             rows = json.loads(pending.read_text(encoding='utf-8-sig'))
+            self.assertEqual(Path(rows[0]['run']).name, 'Invoke-GpuBenchDispatch.ps1')
+            self.assertIn(gate.digest(req), rows[0]['runArgs'])
             rows[0].pop('whenSlotFree')
             rows[0]['notBeforeUtc'] = '2099-01-01T00:00:00Z'
             gate.publish(pending, rows)

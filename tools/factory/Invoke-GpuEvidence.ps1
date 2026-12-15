@@ -32,6 +32,11 @@ function Register-ProofWorker($Item, $Request) {
     $work = Join-Path $runs "lane-$($Item.card)-r1-$stamp"
     $prompt = Join-Path $work 'producer-prompt.md'
     $argsText = '-Card {0} -RunDir "{1}" -TimeoutSec 12600 -Profile measured-objective' -f $Item.card, $work
+    if ($Item.role -ceq 'BENCH') {
+        $dispatcher = Join-Path $PSScriptRoot 'Invoke-GpuBenchDispatch.ps1'
+        $hash = (Get-FileHash -LiteralPath $Request -Algorithm SHA256).Hash.ToLowerInvariant()
+        $argsText += ' -Repo "{0}" -Request "{1}" -RequestSha256 {2}' -f $Repo, $Request, $hash
+    }
     $existing = @(([IO.File]::ReadAllText($pending) | ConvertFrom-Json) | Where-Object { $_.id -eq $id })
     if ($existing.Count -eq 0) {
         $body = @"
@@ -39,6 +44,8 @@ Hardware evidence assignment for $($Item.card). Scope is limited to the requeste
 Read the operating instructions in $PSScriptRoot\gpu-evidence.md and the exact request at $Request.
 Role $($Item.role). Work from $($Item.plan.source) on $($Item.plan.host). Acquire standard venue
 admission. Preserve owner media, use verified private clip views, and respect simultaneous claims.
+For BENCH immediately before booking, repeat the --admit-bench check in gpu-evidence.md.
+If the check fails stop and report the changed history. Never start the hardware job in that case.
 Build the exact requested commit in a separate private checkout if the dispatch worktree differs.
 Do not merge into the measurement tree. Verify the source stamp before any hardware measurement.
 Use the --bind command in gpu-evidence.md with independent compiler and DLL-pair receipts.
