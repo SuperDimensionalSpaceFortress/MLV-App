@@ -748,6 +748,7 @@ static void llrawproc_gpu_playback_public_state_from_dualiso(
     out->height = state->height;
     out->black_level = state->black_level;
     out->white_level = state->white_level;
+    out->mask_white_level = state->mask_white_level;
     out->white_darkened = state->white_darkened;
     out->black_delta = state->black_delta;
     out->ev_correction = state->ev_correction;
@@ -784,6 +785,7 @@ static int llrawproc_gpu_playback_dualiso_state_from_public(
     out->height = state->height;
     out->black_level = state->black_level;
     out->white_level = state->white_level;
+    out->mask_white_level = state->mask_white_level;
     out->white_darkened = state->white_darkened;
     out->black_delta = state->black_delta;
     out->ev_correction = state->ev_correction;
@@ -6317,11 +6319,44 @@ static void undo_14bit(uint16_t * raw_image_buff, size_t raw_image_size, uint32_
 }
 
 /* rescale restricted to imaginary 10-12bit levels of lossless raw data to about real 14bit range */
+static int restricted_signal_bits(uint32_t span)
+{
+    int bits = 0;
+    for (; span; span >>= 1) ++bits;
+    return bits;
+}
+
+// Use the unedited sensor levels. For restricted lossless recordings the
+// decoder's endpoint includes any extra digital gain bit. This is the
+// clipping code before the editable range transform is applied.
+static int mask_sensor_white14(int black, int white, int bits, int lossless,
+                               int low_iso, int high_iso)
+{
+    if (bits < 1 || bits > 14 || black < 0 || white <= black || white >= (1 << bits))
+        return 0;
+    black <<= 14 - bits;
+    white <<= 14 - bits;
+    if (lossless && white < 15000)
+    {
+        const int width = restricted_signal_bits((uint32_t)(white - black))
+                        + (low_iso != high_iso && high_iso >= 6400);
+        white = MIN(16383, black + (1 << width) - 1);
+    }
+    return white;
+}
+
+static uint16_t scale_restricted_sample(int sample, int black, double ratio)
+{
+    const double scaled = (double)(sample - black) * ratio + black;
+    return scaled <= 0.0 ? 0 : scaled >= 16383.0 ? 16383 : (uint16_t)(scaled + 0.5);
+}
+
 static int scale_restricted_range(struct raw_info * raw_info,
                                   uint16_t * image_data,
                                   size_t pixel_count,
                                   int low_iso,
-                                  int high_iso)
+                                  int high_iso,
+                                  int * mask_white14)
 {
     if (!raw_info || !image_data || pixel_count == 0
         || raw_info->width <= 0 || raw_info->height <= 0)
@@ -6343,9 +6378,7 @@ static int scale_restricted_range(struct raw_info * raw_info,
     /* The maximum signal is inclusive: a span of 4096 needs codes 0..4096
      * and therefore 13 bits. Counting only 12 scales white to 16384,
      * causing the valid frame to be rejected by the 14-bit guard below. */
-    int32_t bd = 0;
-    for (uint32_t code = (uint32_t)signal_span; code != 0; code >>= 1)
-        ++bd;
+    const int32_t bd = restricted_signal_bits((uint32_t)signal_span);
 
     // Digital gain? Add 1 bit…
     int32_t add_bit = 0;
@@ -6387,20 +6420,30 @@ static int scale_restricted_range(struct raw_info * raw_info,
     #pragma omp parallel for
     for (size_t i = 0; i < pixel_count; ++i)
     {
-        const double scaled =
-            (double)(image_data[i] - raw_info->black_level) * scale_ratio
-            + raw_info->black_level;
-        image_data[i] = scaled <= 0.0
-                      ? 0
-                      : scaled >= 16383.0
-                      ? 16383
-                      : (uint16_t)(scaled + 0.5);
+        image_data[i] = scale_restricted_sample(image_data[i], raw_info->black_level, scale_ratio);
     }
+    if (mask_white14 && *mask_white14 > 0)
+        *mask_white14 = scale_restricted_sample(*mask_white14, raw_info->black_level, scale_ratio);
     raw_info->white_level = scaled_white_level;
     return 1;
 }
 
 /* Production-linked fail-closed seam for hostile arithmetic tests. */
+int llrawprocMaskWhiteForTesting(struct raw_info * input, int black, int white,
+                                 int lossless, int low_iso, int high_iso);
+int llrawprocMaskWhiteForTesting(struct raw_info * input, int black, int white,
+                                 int lossless, int low_iso, int high_iso)
+{
+    struct raw_info raw = *input;
+    raw.width = raw.height = 1;
+    uint16_t sample = 0;
+    int clip = mask_sensor_white14(black, white, raw.bits_per_pixel, lossless, low_iso, high_iso);
+    if (raw.bits_per_pixel < 14 && !make_14bit(&sample, sizeof(sample), &raw)) return 0;
+    if (lossless && raw.white_level < 15000 &&
+        !scale_restricted_range(&raw, &sample, 1, low_iso, high_iso, &clip)) return 0;
+    return clip * 64;
+}
+
 int llrawprocScaleRestrictedRangeForTesting(struct raw_info * raw_info,
                                             uint16_t * image_data,
                                             size_t pixel_count,
@@ -6416,7 +6459,8 @@ int llrawprocScaleRestrictedRangeForTesting(struct raw_info * raw_info,
                                   image_data,
                                   pixel_count,
                                   low_iso,
-                                  high_iso);
+                                  high_iso,
+                                  NULL);
 }
 
 /* initialise low level raw processing struct */
@@ -7024,7 +7068,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         raw_info.active_area.y2 = raw_info.height;
 
         uint16_t * dual_iso_failure_backup = NULL;
-        int restricted_lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && raw_info.white_level < 15000;
+        const int lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) != 0;
+        int mask_white14 = mask_sensor_white14(video->original_black_level, video->original_white_level,
+                                               original_bits_per_pixel, lossless,
+                                               MIN(diso1, diso2), MAX(diso1, diso2));
+        int restricted_lossless = lossless && raw_info.white_level < 15000;
         size_t restricted_pixel_count = 0;
 
         if (restricted_lossless)
@@ -7076,7 +7124,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                         raw_image_buff,
                                         restricted_pixel_count,
                                         low_iso,
-                                        high_iso))
+                                        high_iso, &mask_white14))
             {
                 if (original_bits_per_pixel < 14)
                 {
@@ -7259,6 +7307,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                                  &worker->diso_full20bit_scratch,
                                                  &gpu_playback_state))
                 {
+                    gpu_playback_state.mask_white_level = mask_white14 * 64;
                     g_llrawproc_gpu_playback_last_state_valid =
                         gpu_playback_state.valid ? 1 : 0;
                     g_llrawproc_gpu_playback_last_prepared_state =
@@ -8056,6 +8105,7 @@ int applyLLRawProcObjectWorker_with_dims(mlvObject_t * video,
  * clip in set_clip, which the C seam refuses while retained outputs of other
  * dimensions are outstanding. Returns 1 only with a valid retained output. */
 static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
+                                                    int mask_white14,
                                                     struct raw_info raw_info,
                                                     uint16_t * raw_image_buff,
                                                     size_t raw_image_size,
@@ -8130,6 +8180,7 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     {
         return 0;
     }
+    gpu_playback_state.mask_white_level = mask_white14 * 64;
     gpu_playback_state.reduced_iso_notch = 1;
 
     if (g_open_gl_recon_route)
@@ -8475,7 +8526,11 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     {
         /* Attempted: every early return below reports NOT_APPLIED. */
         g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
-        int restricted_lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && raw_info.white_level < 15000;
+        const int lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) != 0;
+        int mask_white14 = mask_sensor_white14(video->original_black_level, video->original_white_level,
+                                               original_bits_per_pixel, lossless,
+                                               MIN(diso1, diso2), MAX(diso1, diso2));
+        int restricted_lossless = lossless && raw_info.white_level < 15000;
         uint16_t * dual_iso_failure_backup = NULL;
         if (restricted_lossless)
         {
@@ -8505,7 +8560,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                                         raw_image_buff,
                                         override_pixel_count,
                                         low_iso,
-                                        high_iso))
+                                        high_iso, &mask_white14))
             {
                 if (original_bits_per_pixel < 14)
                 {
@@ -8548,6 +8603,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
             (flags & LLRP_WITH_DIMS_GPU_PLAYBACK_TEXTURE)
             ? (!isolated_analysis
                && llrawproc_with_dims_gpu_playback_texture(video,
+                                                           mask_white14,
                                                            raw_info,
                                                            raw_image_buff,
                                                            raw_image_size,

@@ -147,6 +147,9 @@ typedef struct
      * stamp all match; a writer that rewrites a table in place MUST give the state a new stamp. 0 = the builder
      * keeps no stamp (its tables are immutable while referenced), so only the pointers distinguish them. */
     uint64_t lut_generation;
+    /* Physical clipping code of the prepared Bayer in 20-bit units.
+     * Zero means unknown. Not the editable reconstruction white. */
+    int mask_white_level;
 } llrpGpuPlaybackReconState_t;
 
 typedef struct

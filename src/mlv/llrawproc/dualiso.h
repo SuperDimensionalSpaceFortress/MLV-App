@@ -378,6 +378,9 @@ typedef struct
     int amaze_plane_rows;
     const uint8_t * amaze_fullres_mask;
     uint64_t amaze_fullres_mask_generation;
+    /* Physical clipping code of the prepared Bayer in 20-bit units.
+     * Zero means unknown. Not the editable reconstruction white. */
+    int mask_white_level;
 } dualiso_gpu_recon_state_t;
 
 #ifdef __cplusplus

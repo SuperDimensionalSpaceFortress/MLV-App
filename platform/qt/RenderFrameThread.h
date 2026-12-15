@@ -140,6 +140,7 @@ public:
         int height = 0;
         int blackLevel = 0;
         int whiteLevel = 0;
+        int maskWhiteLevel = 0;
         int whiteDarkened = 0;
         int blackDelta = 0;
         double evCorrection = 0.0;

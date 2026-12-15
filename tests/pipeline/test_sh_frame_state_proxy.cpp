@@ -322,6 +322,55 @@ TEST(ShFrameStateProxy, ClippedHighRowsUseUnclippedSameColourSignal)
     }
 }
 
+extern "C" int llrawprocMaskWhiteForTesting(struct raw_info *, int, int, int, int, int);
+
+TEST(ShFrameStateProxy, MaskWhiteFollowsThePreparedSampleDomain)
+{
+    for (int bits : {10, 12, 14})
+    {
+        struct raw_info info = {};
+        info.bits_per_pixel = bits;
+        info.black_level = 2048 >> (14 - bits);
+        info.white_level = 6144 >> (14 - bits);
+        ASSERT_EQ(15040 * 64, llrawprocMaskWhiteForTesting(&info, info.black_level,
+                                                           15040 >> (14 - bits), 0, 100, 400));
+        ASSERT_EQ(0, llrawprocMaskWhiteForTesting(&info, info.black_level, 0, 0, 100, 400));
+    }
+    struct raw_info info = {};
+    info.bits_per_pixel = 14;
+    info.black_level = 2048;
+    info.white_level = 5500;
+    // A restricted original and an edited level within the same code width
+    // both map the compression endpoint to the promoted playback white.
+    for (int iso : {400, 6400})
+        ASSERT_EQ(13808 * 64, llrawprocMaskWhiteForTesting(&info, 2048, 5500, 1, 100, iso));
+    // Increasing white across the 12/13-bit boundary changes the live affine
+    // transform. Apply it to the original 12-bit endpoint, not the slider.
+    info.white_level = 7048;
+    ASSERT_EQ(6024 * 64, llrawprocMaskWhiteForTesting(&info, 2048, 5500, 1, 100, 400));
+}
+
+TEST(ShFrameStateProxy, SensorClippingDoesNotFollowTheEditableWhiteSlider)
+{
+    const std::array<int, 4> bright{{1, 1, 0, 0}};
+    const uint16_t src[] = {8000, 15000, 5000, 6500, 8000, 15000, 5000, 6500};
+    uint16_t dst[8]{};
+    for (int sliderWhite : {6000, 15000, 16383})
+    for (bool reduced : {false, true})
+    {
+        struct raw_info info = {};
+        info.bits_per_pixel = 14;
+        info.black_level = 2048;
+        info.white_level = sliderWhite;
+        const int sensorWhite20 = llrawprocMaskWhiteForTesting(&info, 2048, 15000, 0, 100, 400);
+        ASSERT_EQ(15000 * 64, sensorWhite20);
+        dual_iso_preview::matchMaskRows(src, dst, 1, 8, bright, 2048 * 64, sensorWhite20,
+                                        0, 2.0, reduced, 1);
+        ASSERT_EQ(reduced ? 17072 : 14144, dst[4]);
+        ASSERT_EQ(26000, dst[5]);
+    }
+}
+
 TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
 {
     const std::array<int, 4> bright{{1, 1, 0, 0}};

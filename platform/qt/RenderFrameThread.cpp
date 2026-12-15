@@ -1035,6 +1035,7 @@ bool assignGpuPlaybackReconTextureState(
     destination.height = source.height;
     destination.blackLevel = source.black_level;
     destination.whiteLevel = source.white_level;
+    destination.maskWhiteLevel = source.mask_white_level;
     destination.whiteDarkened = source.white_darkened;
     destination.blackDelta = source.black_delta;
     destination.evCorrection = source.ev_correction;
@@ -5248,7 +5249,7 @@ bad_frame_redraw:
             dual_iso_preview::matchMaskRows(
                 maskSource.data(), m_gpuMatchedShSourceBayer.data(),
                 gpuReconTextureWidth, gpuReconTextureHeight,
-                state.isBright, state.blackLevel, state.whiteLevel, state.blackDelta, state.evCorrection,
+                state.isBright, state.blackLevel, state.maskWhiteLevel, state.blackDelta, state.evCorrection,
                 gpuReducedReconSlot, workerThreads );
         }
         catch( const std::bad_alloc & )
