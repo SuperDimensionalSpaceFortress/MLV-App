@@ -385,6 +385,30 @@ def scan(state, repo, before, head):
     return affected(paths)
 
 
+def prepare_retry(folder, plan):
+    successor = folder.parent / str(plan['attempt'] + 1)
+    request = successor / 'request.json'
+    following = dict(plan, attempt=plan['attempt'] + 1)
+    queued = request.exists()
+    if queued:
+        require(json.loads(request.read_text()) == following, 'different queued retry')
+    if plan.get('reference_sha256'):
+        ref = folder / 'preview-reference.json'
+        # Hash the exact bytes transferred. Do not reopen a mutable source.
+        data = ref.read_bytes()
+        require(hashlib.sha256(data).hexdigest() == plan['reference_sha256'], 'changed retry reference')
+        target = successor / ref.name
+        if queued or target.exists():
+            require(target.read_bytes() == data, 'changed queued reference')
+        else:
+            successor.mkdir(parents=True, exist_ok=True)
+            with target.open('xb') as stream:
+                stream.write(data)
+    if not queued:
+        publish(request, following)
+    return successor, following, queued
+
+
 def work(state):
     cards = []
     eligible_retries = set()
@@ -405,19 +429,16 @@ def work(state):
         if status == 'verified':
             continue
         if status == 'retry':
-            previous = folder
-            plan = dict(plan, attempt=attempt+1)
-            folder = folder.parent / str(attempt+1)
-            eligible_retries.add(folder)
-            if (folder / 'request.json').exists():
-                continue
-            if plan.get('reference_sha256'):
-                ref = previous / 'preview-reference.json'
-                require(digest(ref) == plan['reference_sha256'], 'changed retry reference')
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / ref.name).write_bytes(ref.read_bytes())
-            publish(folder / 'request.json', plan)
-            status = 'pending'
+            try:
+                successor, following, queued = prepare_retry(folder, plan)
+            except (OSError, ValueError) as error:
+                status = 'repair'
+                publish(folder / 'assessment.json', dict(status=status, reason=str(error)[:200]))
+            else:
+                eligible_retries.add(successor)
+                if queued:
+                    continue
+                folder, plan, status = successor, following, 'pending'
         role = {'pending': 'BENCH', 'repair': 'REPAIR', 'escalate': 'REVIEW',
                 'reconcile': 'RECONCILE'}[status]
         card = f"GPU-{role}-{sha[:12].upper()}-{host.upper()}-{plan['attempt']}"

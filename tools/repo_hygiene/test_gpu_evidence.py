@@ -489,6 +489,29 @@ function Get-Process {
             gate.work(state)
             self.assertEqual(gate.digest(one.parent / '2' / ref.name), plan['reference_sha256'])
 
+    def test_retry_reference_failure_is_local_and_holds_existing_successors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            folder = state / SHA / 'bachelor/1'
+            ref = folder / 'preview-reference.json'
+            gate.publish(ref, {'value': 'approved'})
+            plan = dict(gate.plan_for(SHA, ['src/dualiso.c'], 'bachelor'), reference_sha256=gate.digest(ref))
+            gate.publish(folder / 'request.json', plan)
+            gate.publish(folder / 'result.json', dict(plan, status='busy', running=False))
+            other = state / SHA / 'ultra-magnus/1'
+            gate.publish(other / 'request.json', dict(plan, host='ultra-magnus', reference_sha256=None))
+            retry = folder.parent / '2'
+            ref.unlink()
+            self.assertEqual([c['role'] for c in gate.work(state)], ['REPAIR', 'BENCH'])
+            self.assertFalse((retry / 'request.json').exists())
+            gate.publish(ref, {'value': 'approved'})
+            self.assertEqual([c['role'] for c in gate.work(state)], ['BENCH', 'BENCH'])
+            for target in (ref, retry / ref.name):
+                gate.publish(target, {'value': 'changed'})
+                self.assertEqual([c['role'] for c in gate.work(state)], ['REPAIR', 'BENCH'])
+                self.assertEqual(json.loads((retry / 'assessment.json').read_text())['status'], 'held')
+                gate.publish(target, {'value': 'approved'})
+
     def test_unresolved_venue_chain_preempts_retries_and_completed_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -592,7 +615,7 @@ if (!$NotBeforeUtc -or $Id -notlike 'gpu-proof-*') { exit 3 }
             (hub / 'pending-actions.json').write_text("[]")
             (hub / 'Add-PendingAction.ps1').write_text("""param($Id,$Run,$RunArgsB64,[switch]$WhenSlotFree,$Trigger)
 if (!$WhenSlotFree) { exit 3 }
-$row=@{id=$Id;run=$Run;runArgs=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64));status='pending'}
+$row=@{id=$Id;run=$Run;runArgs=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64));status='pending';whenSlotFree=$WhenSlotFree.IsPresent}
 ConvertTo-Json -InputObject @($row) | Set-Content "$PSScriptRoot/pending-actions.json"
 Add-Content "$PSScriptRoot/calls" $Id
 """)
@@ -612,5 +635,15 @@ Add-Content "$PSScriptRoot/calls" $Id
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout.count(b'QUEUED GPU-'), count)
                 self.assertEqual(len(list(req.parent.glob('*.sent'))), 1)
+            # Reconciliation with an existing date-only action cannot prove a slot reservation.
+            next(req.parent.glob('*.sent')).unlink()
+            pending = hub / 'pending-actions.json'
+            rows = json.loads(pending.read_text(encoding='utf-8-sig'))
+            rows[0].pop('whenSlotFree')
+            rows[0]['notBeforeUtc'] = '2099-01-01T00:00:00Z'
+            gate.publish(pending, rows)
+            refused = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertFalse(list(req.parent.glob('*.sent')))
             self.assertEqual(len((hub / 'calls').read_text().splitlines()), 1)
             self.assertEqual(len(list((fake / '.claude-state/fleet-runs').glob('lane-*/producer-prompt.md'))), 1)

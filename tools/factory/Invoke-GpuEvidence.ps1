@@ -63,6 +63,9 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         $existing = @(([IO.File]::ReadAllText($pending) | ConvertFrom-Json) | Where-Object { $_.id -eq $id })
     }
     if ($existing.Count -ne 1 -or $existing[0].run -ne $dispatcher -or
+        $existing[0].whenSlotFree -isnot [bool] -or !$existing[0].whenSlotFree -or
+        $existing[0].notBeforeUtc -or $existing[0].whenPrMerged -or
+        $existing[0].whenLaneDone -or $existing[0].whenFileMatch -or
         $existing[0].runArgs -cne $argsText -or $existing[0].status -notin 'pending','fired','running','done') {
         throw "Cannot reconcile worker $id"
     }
