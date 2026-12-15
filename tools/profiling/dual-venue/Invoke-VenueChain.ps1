@@ -78,6 +78,9 @@
 # deadline guard (exit 3, `LEG <n> NOT_RUN DEADLINE reason=deadline-before-leg`, CHAIN_RESULT), as an expired deadline always did. Each plan entry keeps the sha256 and text of the
 # bytes judged for it; a supplementary offer judges eligibility from that text after a bounded re-read proves the path still holds those bytes (else one typed final
 # `SUPPLEMENTARY_SKIPPED ... reason=SPEC_CHANGED_AFTER_PLAN`), and never writes the entry's digest.
+# SPEC HOLD (VENUE-CHAIN-CHILD-WRITE-IDENTITY-1): the planning read keeps its handle open (read access, FileShare.Read) until the chain exits, so no child it starts (the probe's
+# gate log, work dir and job outputs, the leg's sheet and strip copies, claim and ticket files, all written BY NAME after the census) can write, delete, rename or replace a judged
+# spec through any name or link; the chain's own identity-checked writes read the sharing violation such an open meets as the identity refusal (LEG_SPEC_IS_CHAIN_OUTPUT).
 [CmdletBinding(DefaultParameterSetName = 'Chain')]
 param(
     [ValidateSet('bachelor', 'ultra-magnus')][string]$Venue = 'bachelor',
@@ -219,6 +222,7 @@ function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text
 # plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
 $specReadCapSec = 120.0
 $planDeadlineHit = $false
+$specHolds = [System.Collections.Generic.List[object]]::new()   # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: every judged spec's held handle (Read-PlanSpec)
 function Read-PlanSpec([string]$Path) {
     # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
     # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
@@ -229,7 +233,12 @@ function Read-PlanSpec([string]$Path) {
     if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; bytes = $null; error = $null; bound = 0.0; identity = '' } }
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
     $capBound = ($bound -ge $specReadCapSec)
-    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the planning read KEEPS the handle it read through (FileShare.Read, held for the chain's life: $script:specHolds; the process exit
+    # releases it). Every child the chain starts writes by name (the probe's gate log, work dir and job outputs, the leg's sheet and strip copies, claim and ticket files), and
+    # a name that became a link to a judged spec after the census would have written into it: while it is held, any open for writing, deleting or renaming the judged file,
+    # through any name or link, fails with a sharing violation, so the judged bytes are the ones at the path until the chain ends.
+    $planRead = Read-VenueLegSpecBytesHeld -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
+    if ($null -ne $planRead.hold) { $script:specHolds.Add($planRead.hold) }
     if ($planRead.state -ceq 'TIMEOUT') {
         $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
         return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
@@ -598,6 +607,8 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     if ($built.artifactProblem) { $ap = $built.artifactProblem -split ' ', 2; Write-SuppSkip $Leg $Trigger $ap[0] "$($ap[1])" $true; return }
     # r2 adversary A5: the bounded re-read and its digest compare are the LAST step before the claim (after the idle, share, remote-job and staged-build reads), so bytes swapped
     # while those ran are still one typed SPEC_CHANGED_AFTER_PLAN skip before ultra-magnus is claimed or probed
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the planning read still HOLDS this file (FileShare.Read), so the supplementary probe under the claim (a child writing by name) can no
+    # longer change it between this re-read and the child's read: a claim and a probe are never spent on bytes that change after this check.
     $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)

@@ -7071,12 +7071,25 @@ class DisplayMatrixRunTests(EvidenceFactory, unittest.TestCase):
 
     # Wait-VenueQuiet stand-in: QUIET at once. It runs before every leg, i.e. strictly AFTER the chain planned, so it is where the fixture changes the planned spec: once,
     # on the first probe for DVT_SWAP_VENUE (any venue when unset): `copy` puts DVT_SWAP_FROM's bytes at DVT_SWAP_TO, `touch` moves only DVT_SWAP_TO's mtime.
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: a probe is a CHILD of the chain, and the chain now holds every judged spec (FileShare.Read) for its life, so `copy`, `delete`, `link`
+    # (a hard link to DVT_SWAP_TO made in the probe's work dir, a by-name output, and DVT_SWAP_FROM's bytes written through it) and `chainlog` (<RunDir>\chain.log replaced by a
+    # hard link to DVT_SWAP_TO, then the twin's bytes written through it) are refused by the share mode. The outcome is recorded in DVT_SWAP_DONE: `<venue> ok` or `<venue> refused <why>`.
     CHAIN_FAKE_QUIET = r"""
 param([string]$Venue, [string]$WorkDir, [string]$GateLog, [double]$ThresholdPercent = 20, [int]$MaxWaitSec = 1800, [int]$RecheckSec = 90, [int]$MaxAdmissionWaitSec = 0)
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 if ($env:DVT_SWAP_TO -and -not (Test-Path -LiteralPath $env:DVT_SWAP_DONE) -and (-not $env:DVT_SWAP_VENUE -or $env:DVT_SWAP_VENUE -eq $Venue)) {
-    if ($env:DVT_SWAP_MODE -eq 'touch') { [IO.File]::SetLastWriteTimeUtc($env:DVT_SWAP_TO, [DateTime]::UtcNow.AddMinutes(7)) } elseif ($env:DVT_SWAP_MODE -eq 'delete') { [IO.File]::Delete($env:DVT_SWAP_TO) } else { [IO.File]::Copy($env:DVT_SWAP_FROM, $env:DVT_SWAP_TO, $true) }
-    Set-Content -LiteralPath $env:DVT_SWAP_DONE -Value $Venue
+    $swapOutcome = 'ok'
+    try {
+        if ($env:DVT_SWAP_MODE -eq 'touch') { [IO.File]::SetLastWriteTimeUtc($env:DVT_SWAP_TO, [DateTime]::UtcNow.AddMinutes(7)) } elseif ($env:DVT_SWAP_MODE -eq 'delete') { [IO.File]::Delete($env:DVT_SWAP_TO) }
+        elseif ($env:DVT_SWAP_MODE -eq 'link' -or $env:DVT_SWAP_MODE -eq 'chainlog') {
+            $ln = $(if ($env:DVT_SWAP_MODE -eq 'link') { Join-Path $WorkDir 'job-raw.bin' } else { Join-Path (Split-Path -Parent $WorkDir) 'chain.log' })
+            if (Test-Path -LiteralPath $ln) { [IO.File]::Delete($ln) }
+            $null = New-Item -ItemType HardLink -Path $ln -Target $env:DVT_SWAP_TO -ErrorAction Stop
+            [IO.File]::WriteAllBytes($ln, [IO.File]::ReadAllBytes($env:DVT_SWAP_FROM))
+        }
+        else { [IO.File]::Copy($env:DVT_SWAP_FROM, $env:DVT_SWAP_TO, $true) }
+    } catch { $swapOutcome = 'refused ' + ($_.Exception.Message -replace '\s+', ' ') }
+    Set-Content -LiteralPath $env:DVT_SWAP_DONE -Value "$Venue $swapOutcome"
 }
 "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0
 """
@@ -7084,19 +7097,24 @@ if ($env:DVT_SWAP_TO -and -not (Test-Path -LiteralPath $env:DVT_SWAP_DONE) -and 
     # Invoke-VenueLeg stand-in with the real leg's -ExpectSpecSha256 contract (Invoke-VenueLeg.ps1: the RAW bytes' sha256; on a mismatch the anchored STDOUT record
     # `DVE_LEG_SPEC_REFUSED planned_sha256=<p> read_sha256=<r>`, then the DVE_LEG_SPEC_CHANGED throw, before anything is generated; pinned against the real leg's text below).
     # Logs what it READ (the legId inside the bytes) and the hash it was handed; a leg that runs writes a receipt naming the legId it read.
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the chain's hold means a child can no longer change a judged spec, so the rows that exercise the chain's handling of a leg that READ
+    # other bytes (its typed refusal records) give the stand-in a VIEW instead: for the spec at DVT_LEG_VIEW_FOR it reads DVT_LEG_VIEW_FROM (a missing path: unreadable), as a
+    # leg whose path reaches other bytes would (a folder on the way re-pointed; the leg's own -ExpectSpecSha256 is still the bind for that).
     CHAIN_FAKE_LEG = r"""
 param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$ExpectSpecSha256 = '')
 $bytes = $null
+$legLeaf = Split-Path -Leaf $LegSpec
+if ($env:DVT_LEG_VIEW_FOR -and (-not $env:DVT_LEG_VIEW_VENUE -or $env:DVT_LEG_VIEW_VENUE -eq $Venue) -and [IO.Path]::GetFullPath($LegSpec) -eq [IO.Path]::GetFullPath($env:DVT_LEG_VIEW_FOR)) { $LegSpec = $env:DVT_LEG_VIEW_FROM }
 try { $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $LegSpec).Path) }
 catch {
     if (-not $ExpectSpecSha256) { throw }
-    Add-Content -LiteralPath $env:DVT_LEG_LOG -Value ("LEG venue={0} leaf={1} read=UNREADABLE expect={2} legId=none" -f $Venue, (Split-Path -Leaf $LegSpec), $ExpectSpecSha256)
+    Add-Content -LiteralPath $env:DVT_LEG_LOG -Value ("LEG venue={0} leaf={1} read=UNREADABLE expect={2} legId=none" -f $Venue, $legLeaf, $ExpectSpecSha256)
     Write-Output "DVE_LEG_SPEC_UNREADABLE planned_sha256=$ExpectSpecSha256"
     throw "DVE_LEG_SPEC_UNREADABLE the leg spec '$LegSpec' could not be read after planning ($($_.Exception.Message)); nothing is generated or submitted"
 }
 $readSpecSha = ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($bytes)) -replace '-', '').ToLowerInvariant()
 $legId = try { [string](([Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json).legId) } catch { 'unparsed' }
-Add-Content -LiteralPath $env:DVT_LEG_LOG -Value ("LEG venue={0} leaf={1} read={2} expect={3} legId={4}" -f $Venue, (Split-Path -Leaf $LegSpec), $readSpecSha, $(if ($ExpectSpecSha256) { $ExpectSpecSha256 } else { 'none' }), $legId)
+Add-Content -LiteralPath $env:DVT_LEG_LOG -Value ("LEG venue={0} leaf={1} read={2} expect={3} legId={4}" -f $Venue, $legLeaf, $readSpecSha, $(if ($ExpectSpecSha256) { $ExpectSpecSha256 } else { 'none' }), $legId)
 if ($ExpectSpecSha256) {
     if ($readSpecSha -cne $ExpectSpecSha256) { Write-Output "DVE_LEG_SPEC_REFUSED planned_sha256=$ExpectSpecSha256 read_sha256=$readSpecSha" }
     if ($readSpecSha -cne $ExpectSpecSha256 -and $env:DVT_HANG_AFTER_REFUSAL -and $Venue -eq $env:DVT_HANG_AFTER_REFUSAL) { Start-Sleep -Seconds 90 }   # outlives the supplementary cap: a TIMEOUT that printed its refusal
@@ -7110,7 +7128,9 @@ Set-Content -LiteralPath $rp -Value ('{"legId":"' + $legId + '","venue":{"role":
 exit 0
 """
 
-    def chain_fixture(self, dv: Path, target: Path | None, source: Path | None, mode: str = "copy", venue: str = "") -> dict:
+    def chain_fixture(self, dv: Path, target: Path | None, source: Path | None, mode: str = "copy", venue: str = "", leg_view: bool = True) -> dict:
+        """`leg_view` (VENUE-CHAIN-CHILD-WRITE-IDENTITY-1): for `copy` and `delete` the leg stand-in also READS the swapped bytes (or finds the spec unreadable) through its
+        view, so the rows about the chain's handling of a leg that read other bytes keep their meaning now that the probe's real swap is refused by the chain's hold."""
         quiet = self.tmp / "chain-fake-quiet.ps1"
         quiet.write_text(self.CHAIN_FAKE_QUIET, encoding="utf-8")
         leg = self.tmp / "chain-fake-leg.ps1"
@@ -7119,7 +7139,17 @@ exit 0
         env = {"DVT_LEG_LOG": str(self.leg_log), "DVT_LEG_ROOT": str(self.tmp / "chain-legs"), "DVT_SWAP_DONE": str(self.tmp / "swap.done")}
         if target is not None:
             env.update({"DVT_SWAP_TO": str(target), "DVT_SWAP_FROM": str(source or target), "DVT_SWAP_MODE": mode, "DVT_SWAP_VENUE": venue})
+            if leg_view and mode in ("copy", "delete"):
+                env.update({"DVT_LEG_VIEW_FOR": str(target), "DVT_LEG_VIEW_VENUE": venue,
+                            "DVT_LEG_VIEW_FROM": str(source) if mode == "copy" and source is not None else str(self.tmp / "no-such-spec.json")})
         return {"quiet": quiet, "leg": leg, "env": env}
+
+    def assert_swap_refused_by_the_hold(self, target: Path, planned: str) -> None:
+        """VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the probe child's write into the judged spec was refused (the chain holds it), and the spec still holds the planned bytes."""
+        done = (self.tmp / "swap.done").read_text(encoding="utf-8").strip()
+        self.assertIn(" refused ", done + " ", f"a child's write into a judged spec landed: {done}")
+        self.assertTrue(target.exists(), "a child deleted a judged spec")
+        self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), planned, "a child changed a judged spec's bytes")
 
     def run_fixture_chain(self, dv: Path, fx: dict, legs: list[str], *extra: str, sha: str | None = None) -> subprocess.CompletedProcess:
         from datetime import datetime, timedelta, timezone
@@ -7135,18 +7165,45 @@ exit 0
             rows.append(dict(kv.split("=", 1) for kv in l.split()[1:]))
         return rows
 
-    def chain_set_run(self, mode: str | None):
-        """A -LegSet chain over hfr-native-m16-1457 (two ordinary speed legs) in a COPY of the runner tree. `mode`: None (nothing changes), 'copy' (plan entry 2's path gets
-        the committed visual twin's bytes after planning) or 'touch' (only its mtime moves). Returns (proc, target, planned sha256 of the target, twin's sha256)."""
+    def chain_set_run(self, mode: str | None, leg_view: bool = True):
+        """A -LegSet chain over hfr-native-m16-1457 (two ordinary speed legs) in a COPY of the runner tree. `mode`: None (nothing changes), 'copy' (a probe child tries to put
+        the committed visual twin's bytes at plan entry 2's path after planning; the chain's hold refuses it, and with `leg_view` the leg stand-in reads the twin's bytes
+        there anyway), 'link' / 'chainlog' (the same write through a hard link) or 'touch' (only its mtime moves). Returns (proc, target, planned sha256 of the target, twin's sha256)."""
         dv = self.mutated_runner([])
         target = dv / "legs" / self.SWAP_TARGET
         source = dv / "legs" / self.SWAP_SOURCE
         planned = hashlib.sha256(target.read_bytes()).hexdigest()
-        fx = self.chain_fixture(dv, None if mode is None else target, source, mode or "copy")
+        fx = self.chain_fixture(dv, None if mode is None else target, source, mode or "copy", leg_view=leg_view)
         proc = self.run_fixture_chain(dv, fx, ["-LegSet", self.SWAP_LEGSET, "-Backend", "cuda", "-NoSupplementary"])
-        if mode == "copy":
-            self.assertEqual(target.read_bytes(), source.read_bytes(), "the fixture really swapped the planned spec's bytes")
+        if mode in ("copy", "link", "chainlog"):
+            self.assert_swap_refused_by_the_hold(target, planned)
         return proc, target, planned, hashlib.sha256(source.read_bytes()).hexdigest()
+
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 (PR #1000 pass-6 A3/A6 = pass-7 A5/A7, r2 pass-2 A3): every child the chain starts writes BY NAME after the census (the probe's gate log,
+    # work dir and job outputs, the leg's sheet and strip copies, claim and ticket files), so a judged spec could still be changed by a child after the census. The chain now
+    # HOLDS every judged spec (FileShare.Read) from its planning read to its exit: no child can write, delete or replace it, by its own name or through a link.
+    def test_child_write_identity_a_probe_childs_write_into_a_judged_spec_by_name_is_refused_and_the_leg_runs_the_planned_bytes(self) -> None:
+        proc, target, planned, twin = self.chain_set_run("copy", leg_view=False)   # (old: the twin's bytes landed at the planned path and the leg refused them, exit 7)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        legs = self.fixture_legs()
+        self.assertEqual([l["read"] == l["expect"] for l in legs], [True, True], legs)
+        self.assertFalse([l for l in proc.stdout.splitlines() if "DVE_CHAIN_SPEC_" in l], proc.stdout)
+
+    def test_child_write_identity_a_probe_childs_write_through_a_hard_link_in_its_work_dir_is_refused(self) -> None:
+        proc, target, planned, twin = self.chain_set_run("link", leg_view=False)   # (old: the write through the link changed the judged spec)
+        self.assertIn('"WriteAllBytes"', (self.tmp / "swap.done").read_text(encoding="utf-8"), "the link was made and the write through it was what the hold refused")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([l["read"] == l["expect"] for l in self.fixture_legs()], [True, True])
+
+    def test_child_write_identity_a_chain_log_a_child_turned_into_a_link_to_a_judged_spec_is_refused_not_fatal(self) -> None:
+        """The chain's own appends meet the hold too: the write open of a -ChainLog that a child replaced by a hard link to a judged spec fails with a sharing violation, which
+        is read by the name's identity as the REFUSED the identity check gives (the log stops, stdout goes on), never a FAILED write that throws and ends the chain."""
+        proc, target, planned, twin = self.chain_set_run("chainlog", leg_view=False)
+        self.assertIn('"WriteAllBytes"', (self.tmp / "swap.done").read_text(encoding="utf-8"), "the link was made and the write through it was what the hold refused")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(any(l.startswith("CHAIN_RESULT=") for l in proc.stdout.splitlines()), proc.stdout)
+        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog", proc.stderr)
+        self.assertEqual([l["read"] == l["expect"] for l in self.fixture_legs()], [True, True])
 
     def test_planned_hash_bind_chain_a_legset_leg_whose_bytes_become_a_visual_twin_after_planning_is_refused(self) -> None:
         proc, target, planned, twin = self.chain_set_run("copy")
@@ -7563,7 +7620,8 @@ exit 0
         planned = hashlib.sha256(target.read_bytes()).hexdigest()
         fx = self.chain_fixture(dv, target, None, mode="delete")
         proc = self.run_fixture_chain(dv, fx, ["-LegSpec", str(target), "-Backend", "cuda", "-NoSupplementary"])
-        self.assertFalse(target.exists(), "the fixture really deleted the planned spec")
+        # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the probe child's delete is refused by the chain's hold; the leg stand-in's view finds the spec unreadable instead
+        self.assert_swap_refused_by_the_hold(target, planned)
         self.assertEqual(proc.returncode, 7, proc.stdout + proc.stderr)
         result = json.loads([l for l in proc.stdout.splitlines() if l.startswith("CHAIN_RESULT=")][-1][len("CHAIN_RESULT="):])
         self.assertEqual([(r["status"], r.get("specRefusal")) for r in result["legs"]], [("LEG_FAILED", "DVE_CHAIN_SPEC_UNREADABLE")], proc.stdout + proc.stderr)

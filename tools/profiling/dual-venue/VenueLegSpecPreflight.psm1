@@ -5,6 +5,9 @@
 #                                  deadline (state OK | FAILED | TIMEOUT). -NotAfterUtc is the caller's absolute end: no read starts at or after it, and an answer that
 #                                  arrives after it is TIMEOUT (r1 adversary A8: a relative bound computed before the caller was suspended is never the only clock).
 #                                  Moved here from Invoke-VenueLeaseBatch.ps1 (Read-SpecBytesWithin, r19 sol r18 B2), whose body now reads through this native reader.
+#   Read-VenueLegSpecBytesHeld     the same bounded read, but the handle stays OPEN (read access, FileShare.Read) and goes back to the caller (VENUE-CHAIN-CHILD-WRITE-IDENTITY-1):
+#                                  while the venue chain holds it no child can write, delete, rename or replace the judged spec through any name or link, and the
+#                                  chain's own identity-checked writers read the sharing violation such a write open meets as the REFUSED the identity check gives.
 #   Get-VenueLegSpecReadBoundSec   the bound a read may take now: what is left before the deadline less a reserve, under a cap. No room is a bound of 0 (no read starts).
 #   Get-VenueLegSpecSha256         the RAW bytes' sha256 (no line-ending normalisation): the hash Invoke-VenueLeg -ExpectSpecSha256 compares.
 #   Get-VenueLegSpecRefusal        the refusals Invoke-VenueLeg throws (DVE_LEG_SPEC_INVALID) BEFORE it generates or submits anything, judged on bytes the caller already
@@ -79,6 +82,58 @@ public static class VenueLegSpecNative {
         if (b.Over()) { return 2; }
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
         return 0;
+    }
+    // VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: ReadWithin, but the handle the bytes were read through is KEPT and handed back (hold): read access with FileShare.Read only, so while
+    // the caller holds it no process can open the file for writing, delete it, rename it or replace it, by this name or by any other (a hard link, symlink, junction or 8.3
+    // spelling reaches the same file object, and share modes are checked per file). The caller disposes the hold. A hold the caller gave up waiting for is disposed when its
+    // worker ends (never left open). Same codes as ReadWithin: 0 OK (bytes, identity, hold), 1 FAILED (error), 2 TIMEOUT.
+    public static int HoldWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity, out SafeFileHandle hold) {
+        bytes = null; error = null; identity = null; hold = null;
+        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        Bound b = new Bound(timeoutMs, notAfterTicks);
+        System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
+            if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
+            b.Check("the bound passed before the read started");
+            SafeFileHandle h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            try {
+                b.Check("the open answered after the bound");
+                string key = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? HandleKey(h, path) : "";
+                MemoryStream ms = new MemoryStream();
+                byte[] buf = new byte[81920];
+                long off = 0;
+                while (true) {
+                    b.Check("the read reached its bound");
+                    int n = RandomAccess.Read(h, buf, off);   // position-independent: the held handle keeps no file pointer state
+                    if (n <= 0) { break; }
+                    ms.Write(buf, 0, n); off += n;
+                }
+                b.Check("the read answered after its bound");
+                return new object[] { ms.ToArray(), key, h };
+            } catch { h.Dispose(); throw; }
+        });
+        System.Action drop = () => t.ContinueWith(x => { if (x.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) { ((SafeFileHandle)x.Result[2]).Dispose(); } });
+        try { if (!b.WaitFor(t)) { drop(); return 2; } }
+        catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (b.Over()) { drop(); return 2; }
+        bytes = (byte[])t.Result[0]; identity = (string)t.Result[1]; hold = (SafeFileHandle)t.Result[2];
+        return 0;
+    }
+    // VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: while the caller holds a judged spec (HoldWithin), a WRITE open of a name that became a link to it fails with a sharing violation
+    // (ERROR_SHARING_VIOLATION, 32) before the identity check below could refuse it. Such a failure is judged by the name's own identity (an open with access 0 takes no part in
+    // share checks): a judged spec is REFUSED, exactly as the identity check refuses it; anything else stays the caller's FAILED.
+    static bool HeldSpec(Exception e, string path, string[] specKeys, out string why) {
+        why = null;
+        if (!(e is IOException) || (e.HResult & 0xFFFF) != 32 || specKeys == null || specKeys.Length == 0) { return false; }
+        try {
+            using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+                if (h.IsInvalid) { return false; }
+                ByHandleFileInformation info;
+                if (!GetFileInformationByHandle(h, out info)) { return false; }
+                string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+                foreach (string s in specKeys) { if (string.Equals(s, key, StringComparison.Ordinal)) { why = "'" + path + "' is a judged leg spec (file identity " + key + "; the chain holds it, so the write open was refused by its share mode)"; return true; } }
+            }
+        } catch (Exception) { }
+        return false;
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
@@ -177,7 +232,7 @@ public static class VenueLegSpecNative {
                 fs.Write(b, 0, b.Length);
             }
             return 0;
-        } catch (Exception e) { error = e.Message; return 3; }
+        } catch (Exception e) { string why; if (HeldSpec(e, path, specKeys, out why)) { error = why; return 1; } error = e.Message; return 3; }
     }
     // r6 (adversary pass 8 A1): the base's `*> $out` opened the probe transcript before the child and HELD that write handle across it, so a reader that opened the file meanwhile
     // could not make the write fail. OpenChecked opens and identity-checks the file and truncates it (0 open, 1 refused, 3 FAILED), and the caller keeps the stream across the child
@@ -194,7 +249,7 @@ public static class VenueLegSpecNative {
             fs.SetLength(0);
             stream = fs;
             return 0;
-        } catch (Exception e) { if (fs != null) { fs.Dispose(); } error = e.Message; return 3; }
+        } catch (Exception e) { if (fs != null) { fs.Dispose(); } string why; if (HeldSpec(e, path, specKeys, out why)) { error = why; return 1; } error = e.Message; return 3; }
     }
     // r10 (adversary pass 13 A2): a by-name output a CHILD writes (the probe's -GateLog: Wait-VenueQuiet.ps1 Write-Gate appends to it by name) cannot be written through an
     // identity-checked handle of ours, so its NAME is pinned instead. The file is opened, created when absent (OPEN_ALWAYS), with READ access (FILE_READ_DATA: an open with
@@ -415,6 +470,19 @@ function Read-VenueLegSpecBytesWithin {
     $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+}
+
+function Read-VenueLegSpecBytesHeld {
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: Read-VenueLegSpecBytesWithin, but the handle the bytes were read through stays OPEN (hold: read access, FileShare.Read) so nothing can
+    # write, delete, rename or replace the judged file while the caller holds it, whichever name or link a child writes through. The caller keeps hold for its life (a process
+    # exit releases it). state OK (bytes, identity, hold) | FAILED (error) | TIMEOUT.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
+    Initialize-VenueLegSpecNative
+    $ms = ConvertTo-VenueBoundMs $BoundSec
+    $b = $null; $e = $null; $id = $null; $h = $null
+    $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' '); identity = ''; hold = $null } }
+    $rc = [VenueLegSpecNative]::HoldWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id, [ref]$h)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; hold = $h }
 }
 
 function Get-VenueLegSpecSha256 {
@@ -708,4 +776,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Read-VenueLegSpecBytesHeld, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
