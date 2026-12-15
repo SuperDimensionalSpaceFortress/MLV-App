@@ -1464,7 +1464,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
         self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ expired = true; return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
-        self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
+        # (VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the held read, HoldWithin, is a third native pass)
+        self.assertEqual(native.count(".WaitFor(t)"), 3, "every native pass (the read, the held read and the census) waits through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
         """r2 adversary pass 2 A6: Present/DirPresent and the listing ran past the bound, and the match was a specs x outputs scan after the pass."""
@@ -2605,23 +2606,42 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         no_block = {**SUPP_SPEC_BASE, "criteria": {"acceptance": {"cpu": []}}}
         with_block = {**SUPP_SPEC_BASE, "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}
         # (planned bytes, swapped-in bytes, the typed skip): planned without a block -> the planned bytes say no offer; planned with one and swapped -> the bytes moved
+        # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the swap is a CHILD's write (the Bachelor leg stand-in), which the chain's hold now refuses, so the swapped case runs on a runner
+        # whose planning read releases its hold (a host with no share-mode hold): the re-read's SPEC_CHANGED_AFTER_PLAN skip is still proved on its own. The held case is below.
+        no_hold = ("if ($null -ne $planRead.hold) { $script:specHolds.Add($planRead.hold) }",
+                   "if ($null -ne $planRead.hold) { $planRead.hold.Dispose() }   # TEST SEAM: no hold")
         cases = {
-            "planned-without-a-block": (no_block, with_block, "NO_SUPPLEMENTARY_CRITERIA"),
-            "planned-with-a-block-then-swapped": (with_block, {**with_block, "playSeconds": 21}, "SPEC_CHANGED_AFTER_PLAN"),
+            "planned-without-a-block": (no_block, with_block, "NO_SUPPLEMENTARY_CRITERIA", False),
+            "planned-with-a-block-then-swapped": (with_block, {**with_block, "playSeconds": 21}, "SPEC_CHANGED_AFTER_PLAN", True),
         }
-        for label, (first, second, reason) in cases.items():
+        for label, (first, second, reason, release) in cases.items():
             with self.subTest(label):
                 self.setUp()
                 planned = self.case / "swap.json"
                 planned.write_text(json.dumps({**first, "legId": "swap"}), encoding="utf-8")
                 rd = self.case / "lane-A5"
-                r = self.run_chain(rd, [planned], env=self.env(FAKE_SWAP_SPEC_PATH=str(planned), FAKE_SWAP_SPEC_TEXT=json.dumps({**second, "legId": "swap"})))
+                runner = self.mutated_runner(no_hold[0], no_hold[1], 1) if release else RUNNER
+                r = self.run_chain(rd, [planned], env=self.env(FAKE_SWAP_SPEC_PATH=str(planned), FAKE_SWAP_SPEC_TEXT=json.dumps({**second, "legId": "swap"})), runner=runner)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual([(l, v) for l, v, _ in self.starts()], [("swap.json", "bachelor")], "a supplementary leg ran on bytes nobody planned")
                 self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed for bytes nobody planned")
                 sup = chain_result(r.stdout)["supplementary"]
                 self.assertEqual([(s["status"], s["reason"]) for s in sup], [("SKIPPED", reason)], sup)
                 self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+
+    def test_child_write_identity_a_leg_childs_swap_after_the_bachelor_leg_is_refused_and_the_planned_bytes_run_supplementary(self) -> None:
+        """VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the Bachelor leg child's write into the planned spec (the efvls r3 A5 swap) is refused by the chain's hold, so the spec keeps the
+        planned bytes, the re-read passes, and ultra-magnus runs THOSE bytes (on fork/master the swap landed and the offer was a SPEC_CHANGED_AFTER_PLAN skip)."""
+        with_block = {**SUPP_SPEC_BASE, "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}
+        planned = self.case / "swap-held.json"
+        planned.write_text(json.dumps({**with_block, "legId": "swap"}), encoding="utf-8")
+        before = planned.read_bytes()
+        r = self.run_chain(self.case / "lane-cwi-A5", [planned], env=self.env(FAKE_SWAP_SPEC_PATH=str(planned), FAKE_SWAP_SPEC_TEXT=json.dumps({**with_block, "playSeconds": 21, "legId": "swap"})))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(planned.read_bytes(), before, "a leg child changed the judged spec\n" + r.stdout + r.stderr)
+        self.assertEqual([(l, v) for l, v, _ in self.starts()], [("swap-held.json", "bachelor"), ("swap-held.json", "ultra-magnus")], r.stdout + r.stderr)
+        sup = chain_result(r.stdout)["supplementary"]
+        self.assertEqual([s["status"] for s in sup], ["RAN"], sup)
 
     def test_efvls_r3_a4_the_supplementary_path_never_changes_the_planned_digest(self) -> None:
         """EFVLS r3 A4 (NOT-ON-MASTER; a guard): every child of a planned entry, Bachelor repeats and ultra-magnus offers alike, is bound to the sha256 of the planned bytes."""
