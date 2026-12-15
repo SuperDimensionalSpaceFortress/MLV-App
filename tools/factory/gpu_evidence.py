@@ -5,6 +5,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -31,6 +32,9 @@ def affected(paths):
         if not p.endswith(('.c', '.cpp', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
                            '.vert', '.comp', '.cl', '.inl', '.ps1', '.py', '.psm1', '.pro', '.marxml')):
             continue
+        # Sensor unpackers are shared by display and export, including LJ92 and OpenJPH.
+        if p.startswith('src/mlv/'):
+            cases.update(('mesh', 'export', 'preview'))
         if p.startswith('tools/factory/gpu-'):
             cases.add('export')
         if re.search('dual_?iso|recon|llraw|video_mlv|gpu_|gpu/|shframestate|demosaic|debayer|'
@@ -70,7 +74,8 @@ def fixture(folder, binding):
     require(len(rows) == len(data['rows']) and set(rows) ==
             {k + '-' + a for k in expected for a in ('cpu', 'cuda')}, 'incomplete matrix')
     for name, row in rows.items():
-        require(math.isfinite(row['seconds']) and row['seconds'] > 0, 'invalid duration')
+        duration = row['seconds']
+        require(type(duration) in (int, float) and 0 < duration <= sys.float_info.max, 'invalid duration')
         profile = folder / (name + '.json')
         log = folder / (name + '.log')
         receipt = folder / (name + '.marxml')
@@ -258,7 +263,7 @@ def assess(plan, folder):
 def decision(plan, folder):
     try:
         return assess(plan, folder)
-    except (ValueError, KeyError, IndexError, TypeError, OSError, AttributeError) as error:
+    except (ValueError, KeyError, IndexError, TypeError, OSError, AttributeError, OverflowError) as error:
         return 'repair', str(error)[:200]
 
 

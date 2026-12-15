@@ -12,7 +12,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Repo = (Resolve-Path -LiteralPath $Repo).Path
-if (!$StateDir) { $StateDir = Join-Path $Repo '.claude-state\gpu-evidence' }
+$live = Join-Path $Repo '.claude-state\gpu-evidence'
+if ($Preview) {
+    if ([string]::IsNullOrWhiteSpace($StateDir)) { throw 'Preview needs a private StateDir' }
+    # Resolve junctions and existing parent aliases before creating anything.
+    $StateDir = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($StateDir)
+    $check = 'import pathlib,sys; a,b=(pathlib.Path(p).resolve() for p in sys.argv[1:]); sys.exit(int(a == b or a in b.parents or b in a.parents))'
+    & py -3 -I -B -c $check $StateDir $live
+    if ($LASTEXITCODE) { throw 'Preview needs a private StateDir separate from live evidence' }
+}
+if (!$StateDir) { $StateDir = $live }
 $hub = Join-Path $Repo '.claude-state\hub-autopilot'
 function Register-ProofWorker($Item, $Request) {
     $id = $Item.card.ToLowerInvariant()
@@ -59,7 +68,6 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
     }
 }
 if ($Watch -and ($Head -or $Base)) { throw 'Watch follows the integrated ref only' }
-if ($Preview -and !$PSBoundParameters.ContainsKey('StateDir')) { throw 'Preview needs a private StateDir' }
 [void][IO.Directory]::CreateDirectory($StateDir)
 $StateDir = (Resolve-Path -LiteralPath $StateDir).Path
 if ($Repo -match '[%"&|<>^]' -or $StateDir -match '[%"&|<>^]') { throw 'Unsupported scheduler path' }

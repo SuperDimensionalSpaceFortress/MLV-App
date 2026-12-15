@@ -160,6 +160,32 @@ class GpuEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.check_oracles(log.replace('skipped=0', 'skipped=1'))
 
+    def test_shared_sensor_decoders_need_all_cases(self):
+        for path in ('src/mlv/liblj92/lj92.c', 'src/mlv/mcraw/decoder.cpp',
+                     'src/mlv/OpenJPH/codestream.cpp', 'src/mlv/camid/camera_id.h'):
+            self.assertEqual(gate.affected([path]), ['export', 'mesh', 'preview'], path)
+        self.assertEqual(gate.affected(['src/mlv/liblj92/README.md']), [])
+
+    @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
+    def test_preview_refuses_live_state_before_lock_or_defaulting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            live = Path(temp) / '.claude-state/gpu-evidence'
+            live.mkdir(parents=True)
+            (live / 'paused').touch()
+            command = ['pwsh', '-NoProfile', '-File', str(ROOT / 'tools/factory/Invoke-GpuEvidence.ps1'),
+                       '-Repo', temp, '-Preview', '-StateDir']
+            for directory in ('', '  ', str(live), str(live / '..' / live.name), str(live / 'nested')):
+                with self.subTest(directory=directory):
+                    p = subprocess.run(command + [directory], cwd=temp, capture_output=True, timeout=20)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn(b'private StateDir', p.stderr)
+            self.assertEqual(list(live.iterdir()), [live / 'paused'])
+            private = Path(temp) / 'sandbox'
+            private.mkdir()
+            (private / 'paused').touch()
+            self.assertIn(b'paused', subprocess.run(command + [str(private)], cwd=temp,
+                          capture_output=True, timeout=20, check=True).stdout)
+
     def test_change_selection_including_deletions(self):
         self.assertEqual(gate.affected(['docs/how-to.md']), [])
         for path in ('src/batch/BatchRunner.cpp', 'tools/factory/gpu-look.marxml'):
@@ -228,6 +254,16 @@ class GpuEvidenceTests(unittest.TestCase):
             run = dict(plan, status='measured', running=False, exe=binding['exe'], dll=binding['dll'])
             gate.publish(root / 'result.json', run)
             self.assertIn('mesh.log', gate.decision(plan, root)[1])
+            export_plan = dict(plan, cases=['export'])
+            gate.publish(root / 'result.json', dict(run, cases=['export']))
+            names = ['amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')]
+            names.extend(('amaze-uncompressed-saved', 'mean-lossless-saved', 'mean-uncompressed-saved'))
+            rows = [dict(name=k + '-' + arm, seconds=10**309) for k in names for arm in ('cpu', 'cuda')]
+            gate.publish(root / 'matrix.json', dict(rows=rows, identity=dict(
+                source=SHA, exe=binding['exe'], dll=binding['dll'], clip=gate.CLIP_HASH, host='BACHELOR')))
+            status, reason = gate.decision(export_plan, root)
+            self.assertEqual(status, 'repair')
+            self.assertIn('duration', reason)
             preview_plan = dict(plan, cases=['preview'])
             gate.publish(root / 'result.json', dict(run, cases=['preview'], status='partial'))
             self.assertIn('missing approved preview', gate.decision(preview_plan, root)[1])
