@@ -1315,7 +1315,9 @@ class VenueChainRunnerTests(unittest.TestCase):
     def test_r3_adv_a1_the_judged_identity_is_protected_after_the_spec_is_replaced_before_the_census(self) -> None:
         """r3 adversary (adversary-95105816.json A1, major): Read-PlanSpec dropped the identity of the handle the planning read went through, so every plan entry kept an empty
         specIdentity and only the census identity was protected. -ChainLog a hard link of the spec; after the planning read the spec is replaced (renamed aside, identical bytes
-        written as a new file) before the census: the census sees two different files, and CHAIN_START appended into the original judged file through -ChainLog."""
+        written as a new file) before the census: the census sees two different files, and CHAIN_START appended into the original judged file through -ChainLog.
+        VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the planning read now HOLDS the spec (FileShare.Read), so that replacement is refused while the chain runs; the seam releases the
+        holds first (a host where no share-mode hold exists), so the judged-identity comparison in the census is still proved on its own. The held route is the row below."""
         for route in ("legspec", "legspec-repeats"):
             with self.subTest(route=route):
                 spec = self.case / f"spec-r3a1-{route}.json"
@@ -1327,6 +1329,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 chainlog.unlink(missing_ok=True)
                 os.link(spec, chainlog)
                 seam = ("$chainLogSafe = $false\n"
+                        "foreach ($sh in $specHolds) { $sh.Dispose() }   # TEST SEAM: no hold (the judged-identity census check alone)\n"
                         f"[IO.File]::Move('{spec}', '{aside}'); [IO.File]::WriteAllBytes('{spec}', [IO.File]::ReadAllBytes('{aside}'))   # TEST SEAM: replaced after the planning read\n"
                         "if (-not $planDeadlineHit) {")
                 runner = self.mutated_runner("$chainLogSafe = $false\nif (-not $planDeadlineHit) {", seam, count=1)
@@ -1340,6 +1343,49 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertIn("whose bytes were judged", r.stderr)
                 self.assertNotIn("CHAIN_START", chainlog.read_text(encoding="utf-8", errors="replace") + aside.read_text(encoding="utf-8", errors="replace"))
                 self.assertEqual(self.quiet_calls(), [])
+
+    def test_child_write_identity_the_planning_read_holds_the_spec_so_it_cannot_be_replaced_or_written_before_the_census(self) -> None:
+        """VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the planning read keeps its handle (FileShare.Read) for the chain's life. The same replacement as the row above (renamed aside,
+        a new file written at the name) and a write through the -ChainLog hard link are both refused by the share mode; the spec keeps its bytes and the census still refuses
+        -ChainLog as the spec (exit 2, no probe). On fork/master the rename and the write both landed."""
+        spec = self.case / "spec-cwi-held.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-held"}), encoding="utf-8")
+        before = spec.read_bytes()
+        aside = self.case / "spec-cwi-held.judged.json"
+        aside.unlink(missing_ok=True)
+        chainlog = self.case / "cwi-held-chain.log"
+        chainlog.unlink(missing_ok=True)
+        os.link(spec, chainlog)
+        seam = ("$chainLogSafe = $false\n"
+                f"try {{ [IO.File]::WriteAllText('{chainlog}', 'TAMPERED') }} catch {{ [Console]::Error.WriteLine('TEST SEAM WRITE REFUSED') }}\n"
+                f"try {{ [IO.File]::Move('{spec}', '{aside}') }} catch {{ [Console]::Error.WriteLine('TEST SEAM MOVE REFUSED') }}\n"
+                "if (-not $planDeadlineHit) {")
+        runner = self.mutated_runner("$chainLogSafe = $false\nif (-not $planDeadlineHit) {", seam, count=1)
+        r = self.run_chain(self.case / "lane-cwi-held", [spec], "-NoSupplementary", "-ChainLog", str(chainlog), runner=runner)
+        self.assertIn("TEST SEAM WRITE REFUSED", r.stderr, r.stdout + r.stderr)
+        self.assertIn("TEST SEAM MOVE REFUSED", r.stderr, r.stdout + r.stderr)
+        self.assertFalse(aside.exists(), r.stdout + r.stderr)
+        self.assertEqual(spec.read_bytes(), before, "the judged spec was changed while the chain held it\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
+        self.assertEqual(self.quiet_calls(), [])
+
+    def test_child_write_identity_a_write_open_that_meets_the_hold_is_refused_by_identity_not_failed(self) -> None:
+        """VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: Write-VenueChainOutput / Open-VenueChainOutput on a hard link to a HELD judged spec meet a sharing violation before their
+        identity check; it is REFUSED (the spec's identity), never FAILED (which the chain throws on). A held file that is NOT a judged spec stays FAILED."""
+        spec = self.case / "spec-cwi-open.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-open"}), encoding="utf-8")
+        link = self.case / "cwi-open-link.log"
+        link.unlink(missing_ok=True)
+        os.link(spec, link)
+        body = (f"$h = Read-VenueLegSpecBytesHeld -Path '{spec}' -BoundSec 10; "
+                f"$w = Write-VenueChainOutput -Path '{link}' -Text 'x' -Append -SpecKeys @($h.identity); "
+                f"$o = Open-VenueChainOutput -Path '{link}' -SpecKeys @($h.identity); "
+                f"$f = Write-VenueChainOutput -Path '{link}' -Text 'x' -Append -SpecKeys @('00000000:0000000000000000'); "
+                "$h.hold.Dispose(); "
+                "ConvertTo-Json -Compress -InputObject @([string]$h.state, [string]$w.state, [string]$o.state, [string]$f.state)")
+        self.assertEqual(self.preflight(body), ["OK", "REFUSED", "REFUSED", "FAILED"])
+        self.assertEqual(spec.read_text(encoding="utf-8"), json.dumps({**VALID_SPEC, "legId": "fx-cwi-open"}))
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
