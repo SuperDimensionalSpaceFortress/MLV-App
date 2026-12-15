@@ -14,11 +14,14 @@ class ProfilePlatform(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows publication handles")
     def test_manifest_refuses_late_plugin_removal_or_rewrite(self):
         with tempfile.TemporaryDirectory() as tmp:
-            package = Path(tmp)
+            package = Path(tmp) / "test-tag"
+            package.mkdir()
             target = package / "platforms"
             target.mkdir()
             script = package / "publish.ps1"
             build = (ROOT / "tools/build-release.ps1").read_text()
+            begin = build.index("$dest = (Resolve-Path -LiteralPath $dest).Path")
+            mutate = build.index("$destExe = Join-Path", begin)
             start = build.index("$ffmpegHold = Open-PinnedFileHold")
             end = build.index('Write-Host "OK -> $destExe"', start)
             script.write_text(r"""
@@ -26,6 +29,9 @@ $ErrorActionPreference = 'Stop'
 $SourceRoot = $env:REPO
 Import-Module (Join-Path $SourceRoot 'tools/release-runtime-admission.psm1') -Force
 $dest = $PSScriptRoot
+$OutRoot = Split-Path $dest
+$tag = 'test-tag'
+""" + build[begin:mutate] + r"""
 $ffmpegExePath = Join-Path $dest 'ffmpeg.exe'
 $deploy = @{ ffmpegExe = @{sha256=(Get-FileHash $ffmpegExePath).Hash; bytes=3}; qtPlatforms=@{} }
 foreach ($name in 'windows','offscreen') {
@@ -34,22 +40,25 @@ foreach ($name in 'windows','offscreen') {
     if ($env:REMOVE_PLUGIN -eq $name) { [IO.File]::Delete($file) }
     if ($env:REPLACE_PLUGIN -eq $name) { [IO.File]::WriteAllText($file, 'bad') }
 }
+if ($env:REMOVE_PLUGIN -eq 'ffmpeg') { [IO.File]::Delete($ffmpegExePath) }
 $manifest = @{ deploy = $deploy }
 """ + build[start:end])
-            (package / "ffmpeg.exe").write_bytes(b"ffx")
             manifest = package / "build-manifest.json"
             for remove, replace in (("offscreen", ""), ("windows", ""), ("", "windows"),
-                                    ("", "offscreen"), ("", "")):
+                                    ("", "offscreen"), ("ffmpeg", ""), ("", "")):
                 with self.subTest(remove=remove, replace=replace):
                     for name in ("windows", "offscreen"):
                         (target / f"q{name}.dll").write_bytes(b"kit")
-                    manifest.unlink(missing_ok=True)
+                    (package / "ffmpeg.exe").write_bytes(b"ffx")
+                    manifest.write_text('{"selfContained":true}')
                     proc = subprocess.run(["pwsh", "-NoProfile", "-File", str(script)], capture_output=True,
                                           timeout=25, env=dict(os.environ, REPO=str(ROOT),
                                           REMOVE_PLUGIN=remove, REPLACE_PLUGIN=replace))
                     expected = not (remove or replace)
                     self.assertEqual(manifest.is_file(), expected, proc.stderr)
                     self.assertEqual(proc.returncode == 0, expected, proc.stderr)
+                    if expected:
+                        self.assertIn('qtPlatforms', manifest.read_text(encoding='utf-8-sig'))
 
     def test_only_matched_plugins_can_pass(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -113,6 +113,14 @@ elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != H
 $dest = Join-Path $OutRoot $tag
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $dest = (Resolve-Path -LiteralPath $dest).Path
+# This tag may already have a successful release. Retire its receipt before
+# the first payload change so a failed rebuild cannot advertise the old kit.
+$priorManifest = Join-Path $dest 'build-manifest.json'
+if (Test-Path -LiteralPath $priorManifest) {
+    $history = Join-Path $OutRoot '.manifest-history'
+    [void][IO.Directory]::CreateDirectory($history)
+    [IO.File]::Move($priorManifest, (Join-Path $history "$tag-$([guid]::NewGuid()).json"))
+}
 $destExe = Join-Path $dest ("MLVApp-" + $tag + ".exe")
 Copy-Item -LiteralPath $builtExe -Destination $destExe -Force
 
