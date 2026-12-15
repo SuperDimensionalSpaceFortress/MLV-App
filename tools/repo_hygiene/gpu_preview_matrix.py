@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Assemble the GPU preview matrix (gpu-evidence step 4) from per-presentation evidence -- GPU-PREVIEW-MATRIX-PRODUCER-1.
+
+The pinned scanner's ``check_preview`` (tools/factory/gpu_evidence.py, deployed version a808d558) wants one row per
+requested scale 1/2/4/8 and mode cold/warm/seek/pause/aba/no-readback: 24 rows per venue. This module is the producer
+side of that contract. It never measures anything itself: it reads the JSONL evidence an opt-in production playback
+session writes (schema ``mlvapp.preview-presentation-evidence.v1``, docs/gpu-preview-matrix-producer.md), proves each
+row from the presentation records, and writes the rows. Every rule below refuses; nothing is inferred or defaulted.
+
+What a row binds, per presentation: the presented serial (painted on screen, never a superseded or offscreen one), the
+original frame number, the pseudonymous clip token (sha256 of the clip's MLVI header block, recomputed here from the
+clip on the venue), the actual presented scale, the backend and its fallback/clamp reason, the scoped processing and
+capture readback counters, and a digest of the displayed video pixels at the display size that RAWI x getMlvAspectRatio
+implies (recomputed here from the clip's own RAWI/RAWC blocks, independently of the app).
+
+Refused on sight: a digest basis other than the displayed video pixels (window/PrintWindow/framebuffer grabs, synthetic
+images, raw or recon textures); the same digest on two different frame identities (an unchanged tail image); a stale or
+cross-clip presentation after a seek or a clip switch; a presentation not painted under its own serial; display dims that
+do not follow the aspect rule; a scale other than the requested one unless it is the declared CUDA clamp; a silent
+backend mix; any readback in the no-readback arm; a looping session; evidence whose binaries are not the request's
+independently bound ones; a clip that is not one of the two owner-consented ids. It never writes a reference, never
+writes under an ``approved`` directory, and never reads one: a measurement cannot sign its own golden.
+
+Exit codes: 0 all 24 rows proven; 1 refused or partial (the output still lists every refusal); 2 usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA = "mlvapp.preview-presentation-evidence.v1"
+OUTPUT_SCHEMA = "mlvapp.preview-matrix.v1"
+SCALES = (1, 2, 4, 8)
+MODES = ("cold", "warm", "seek", "pause", "aba", "no-readback")
+HOSTS = ("bachelor", "ultra-magnus")
+CONSENTED_CLIPS = ("M16-1243", "M16-1456")
+CONSENT_PATH = "tools/profiling/dual-venue/venue-clip-consent.json"
+DECLARED_CLAMP = "DECLARED_CLAMP"
+# Only the displayed video pixels may be digested. "gpu_presented_digest": the presentation shader's output for the
+# presented serial, digested on the GPU at display size; only the 32-byte digest leaves the device.
+# "presented_video_pixels": the host buffer the presenter drew for that serial, at display size, with no extra readback.
+ALLOWED_BASES = ("gpu_presented_digest", "presented_video_pixels")
+NO_READBACK_BASIS = "gpu_presented_digest"
+NO_READBACK_ROUTE = "texture_no_readback"
+BACKENDS = ("cuda", "cpu-fallback")
+# A CUDA presentation came from the recon texture (no readback) or from CUDA recon read back for the host presenter;
+# a cpu-fallback presentation came from the CPU pipeline. Any other pairing is a backend claim the route contradicts.
+ROUTES = {"cuda": (NO_READBACK_ROUTE, "readback"), "cpu-fallback": ("cpu",)}
+EVENT_KINDS = ("clip_open", "phase", "present", "seek", "pause", "end", "loop")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+TOKEN = re.compile(r"[0-9a-f]{16}")
+SHA40 = re.compile(r"[0-9a-f]{40}")
+
+# platform/qt/StretchFactors.h and src/batch/RawAspectStretchPolicy.h, verbatim values.
+_H_RATIO = (1.0, 5.0 / 4.0, 4.0 / 3.0, 3.0 / 2.0, 5.0 / 3.0, 7.0 / 4.0, 9.0 / 5.0, 2.0)
+_V_RATIO = (1.0, 5.0 / 3.0, 3.0, 1.0 / 3.0)
+_H_FACTOR = (1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0)
+_V_FACTOR = (1.0, 1.6667, 3.0, 0.3333)
+
+
+class Refusal(ValueError):
+    """A typed refusal: ``code`` is stable, the message says what was seen."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
+def refuse(ok: bool, code: str, message: str) -> None:
+    if not ok:
+        raise Refusal(code, message)
+
+
+# --------------------------------------------------------------------------------------------- display dimensions
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def mlv_aspect_ratio(rawc: dict | None) -> float:
+    """getMlvAspectRatio (src/mlv/video_mlv.c): (binning_y+skipping_y)/(binning_x+skipping_x) as float, 0 without RAWC."""
+    if not rawc:
+        return 0.0
+    sx = rawc["binning_x"] + rawc["skipping_x"]
+    sy = rawc["binning_y"] + rawc["skipping_y"]
+    if sx == 0:
+        return 0.0
+    return _f32(_f32(float(sy)) / _f32(float(sx)))
+
+
+def stretch_for_aspect(aspect: float) -> tuple[float, float]:
+    """rawAspectStretchSelectionForRatio; no RAWC (0) is an unstretched clip. An unrepresentable ratio refuses."""
+    if aspect == 0.0:
+        return 1.0, 1.0
+    refuse(math.isfinite(aspect) and aspect > 0.0, "BAD_ASPECT", f"aspect {aspect!r}")
+    best, pick = math.inf, None
+    for h in range(8):
+        for v in range(4):
+            err = abs(math.log((_V_RATIO[v] / _H_RATIO[h]) / aspect))
+            if err < best:
+                best, pick = err, (_H_FACTOR[h], _V_FACTOR[v])
+    refuse(best <= 0.0002, "BAD_ASPECT", f"aspect {aspect!r} has no stretch selection")
+    return pick
+
+
+def _lround(x: float) -> int:
+    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+
+
+def display_dims(rawi_width: int, rawi_height: int, aspect: float) -> tuple[int, int]:
+    """mainWindowGpuTexturePresentDisplaySize(getMlvWidth, getMlvHeight, stretch from getMlvAspectRatio)."""
+    refuse(rawi_width > 1 and rawi_height > 1, "BAD_ASPECT", f"RAWI {rawi_width}x{rawi_height}")
+    h, v = stretch_for_aspect(aspect)
+    return max(1, _lround(rawi_width * h)), max(1, _lround(rawi_height * v))
+
+
+# --------------------------------------------------------------------------------------------- clip header (venue)
+
+def read_clip_header(path: Path, limit: int = 1 << 20) -> dict:
+    """Read MLVI, RAWI and RAWC from the first blocks of an .MLV. Returns the pseudonymous token and dims, never a path."""
+    with open(path, "rb") as fh:
+        data = fh.read(limit)
+    refuse(len(data) >= 16 and data[:4] == b"MLVI", "BAD_CLIP", "not an MLV file")
+    mlvi_size = struct.unpack_from("<I", data, 4)[0]
+    refuse(16 <= mlvi_size <= len(data), "BAD_CLIP", "MLVI block size")
+    token = hashlib.sha256(b"mlvapp.preview-clip.v1\0" + data[:mlvi_size]).hexdigest()[:16]
+    rawi = rawc = None
+    off = mlvi_size
+    while off + 16 <= len(data) and (rawi is None or rawc is None):
+        kind = data[off:off + 4]
+        size = struct.unpack_from("<I", data, off + 4)[0]
+        refuse(size >= 16, "BAD_CLIP", "block size")
+        if kind == b"RAWI" and off + 20 <= len(data):
+            w, h = struct.unpack_from("<HH", data, off + 16)
+            rawi = {"width": w, "height": h}
+        elif kind == b"RAWC" and off + 32 <= len(data):
+            bx, sx, by, sy = struct.unpack_from("<BBBB", data, off + 24)
+            rawc = {"binning_x": bx, "skipping_x": sx, "binning_y": by, "skipping_y": sy}
+        elif kind == b"VIDF":
+            break
+        off += size
+    refuse(rawi is not None, "BAD_CLIP", "no RAWI before the first frame")
+    aspect = mlv_aspect_ratio(rawc)
+    width, height = display_dims(rawi["width"], rawi["height"], aspect)
+    return {"token": token, "rawi_width": rawi["width"], "rawi_height": rawi["height"], "aspect": aspect,
+            "display_width": width, "display_height": height}
+
+
+# --------------------------------------------------------------------------------------------- consent
+
+def committed_consent(repo: Path) -> dict:
+    """The consent registry exactly as committed at HEAD (the dual-venue runner's own rule): never the working copy."""
+    raw = subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + CONSENT_PATH], timeout=30)
+    work = (repo / CONSENT_PATH).read_bytes()
+    refuse(raw.replace(b"\r\n", b"\n") == work.replace(b"\r\n", b"\n"), "CONSENT_NOT_COMMITTED",
+           "working copy of the consent registry differs from HEAD")
+    return json.loads(raw)
+
+
+def verify_footage(clip_id: str, parts: list[Path], table=None) -> None:
+    """The protected content check (tools/gates/verify_consented_footage.py) BEFORE the clip is opened: every part's
+    length and sha256 against the hook's frozen OWNER_CONSENTED_FOOTAGE table. ``table`` exists for fixture tests."""
+    gates = Path(__file__).resolve().parents[1] / "gates"
+    if str(gates) not in sys.path:
+        sys.path.insert(0, str(gates))
+    from verify_consented_footage import verify  # noqa: E402  (protected tooling, imported by path like its peers)
+    result = verify(clip_id, [str(p) for p in parts], table=table)
+    refuse(result.ok, "FOOTAGE_NOT_VERIFIED", f"{clip_id} content check {result.status}")
+
+
+def require_consent(registry: dict, host: str, clip_id: str) -> None:
+    refuse(clip_id in CONSENTED_CLIPS, "CLIP_NOT_APPROVED", f"{clip_id} is not one of {CONSENTED_CLIPS}")
+    for rec in registry.get("records", []):
+        if rec.get("venue") == host and rec.get("clipId") == clip_id and rec.get("recordedBy") == "owner":
+            line = rec.get("ownerLine", "")
+            if hashlib.sha256(line.encode("utf-8")).hexdigest() == rec.get("ownerLineSha256") and clip_id in line:
+                return
+    raise Refusal("CLIP_NOT_APPROVED", f"no committed per-clip owner record for {host}/{clip_id}")
+
+
+# --------------------------------------------------------------------------------------------- evidence parsing
+
+def load_session(path: Path) -> dict:
+    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    refuse(lines, "BAD_EVIDENCE", f"{path.name} is empty")
+    events = []
+    for n, ln in enumerate(lines):
+        try:
+            events.append(json.loads(ln))
+        except json.JSONDecodeError as exc:
+            raise Refusal("BAD_EVIDENCE", f"{path.name}:{n + 1} {exc.msg}") from None
+    head = events[0]
+    refuse(head.get("schema") == SCHEMA and head.get("kind") == "session", "BAD_EVIDENCE",
+           f"{path.name} does not start with a {SCHEMA} session record")
+    refuse(events[-1].get("kind") == "end", "BAD_EVIDENCE", f"{path.name} has no end record (truncated session)")
+    return {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "head": head,
+            "events": events[1:]}
+
+
+def _int(value, code: str, what: str) -> int:
+    refuse(isinstance(value, int) and not isinstance(value, bool), code, f"{what} is not an integer: {value!r}")
+    return value
+
+
+def check_session_identity(session: dict, binding: dict, host: str, clips: dict) -> None:
+    head = session["head"]
+    name = session["name"]
+    refuse(head.get("source") == binding["source"] and SHA40.fullmatch(head.get("source", "")), "UNBOUND_BINARY",
+           f"{name} source {head.get('source')!r} is not the bound request source")
+    refuse(head.get("exe_sha256") == binding["exe"] and head.get("dll_sha256") == binding["dll"], "UNBOUND_BINARY",
+           f"{name} binaries are not the independently bound exe/dll")
+    refuse(head.get("host") == host, "WRONG_HOST", f"{name} host {head.get('host')!r} != {host}")
+    refuse(head.get("loop") is False, "LOOPING", f"{name} did not declare loop=false")
+    refuse(_int(head.get("requested_scale"), "BAD_EVIDENCE", "requested_scale") in SCALES, "BAD_SCALE",
+           f"{name} requested_scale {head.get('requested_scale')!r}")
+    _int(head.get("pid"), "BAD_EVIDENCE", "pid")
+    refuse(isinstance(head.get("clips"), dict) and head["clips"], "BAD_EVIDENCE", f"{name} declares no clips")
+    tokens = {c["token"] for c in clips.values()}
+    for slot, token in head["clips"].items():
+        refuse(token in tokens, "CROSS_CLIP", f"{name} clip slot {slot} token {token!r} is not a consented clip")
+
+
+def _phases(session: dict) -> list[dict]:
+    """Split a session into its phases; validate ordering, serials and paint per presentation."""
+    phases: list[dict] = []
+    last_seq, last_serial = -1, 0
+    current = None
+    loaded: str | None = None
+    for ev in session["events"]:
+        kind = ev.get("kind")
+        refuse(kind in EVENT_KINDS, "BAD_EVIDENCE", f"{session['name']} unknown record kind {kind!r}")
+        seq = _int(ev.get("seq"), "BAD_EVIDENCE", f"{session['name']} seq")
+        refuse(seq > last_seq, "BAD_EVIDENCE", f"{session['name']} seq {seq} not increasing")
+        last_seq = seq
+        if kind == "loop":
+            raise Refusal("LOOPING", f"{session['name']} looped at seq {seq}")
+        if kind == "phase":
+            refuse(ev.get("phase") in MODES, "BAD_EVIDENCE", f"unknown phase {ev.get('phase')!r}")
+            if current is not None:
+                current["end"] = ev
+            current = {"mode": ev["phase"], "start": ev, "events": [], "end": None, "clip_at_start": loaded}
+            phases.append(current)
+            continue
+        if kind == "clip_open":
+            loaded = ev.get("token")
+            refuse(loaded in session["head"]["clips"].values(), "CROSS_CLIP",
+                   f"{session['name']} opened undeclared clip {loaded!r} at seq {seq}")
+        if kind == "end":
+            if current is not None:
+                current["end"] = ev
+            current = None
+            continue
+        if kind == "present":
+            serial = _int(ev.get("serial"), "BAD_EVIDENCE", "serial")
+            refuse(serial > last_serial, "STALE_PRESENT", f"{session['name']} serial {serial} not after {last_serial}")
+            refuse(ev.get("painted_serial") == serial, "MISSED_PRESENT",
+                   f"{session['name']} serial {serial} painted as {ev.get('painted_serial')!r}")
+            refuse(ev.get("clip") == loaded, "CROSS_CLIP",
+                   f"{session['name']} serial {serial} shows clip {ev.get('clip')!r} while {loaded!r} is loaded")
+            last_serial = serial
+        refuse(current is not None or kind in ("clip_open",), "BAD_EVIDENCE",
+               f"{session['name']} {kind} at seq {seq} outside any phase")
+        if current is not None:
+            current["events"].append(ev)
+    for ph in phases:
+        refuse(ph["end"] is not None, "BAD_EVIDENCE", f"{session['name']} phase {ph['mode']} never closed")
+    return phases
+
+
+def _counter(ev: dict, key: str) -> int:
+    value = _int(ev.get(key), "BAD_EVIDENCE", key)
+    refuse(value >= 0, "BAD_EVIDENCE", f"{key} negative")
+    return value
+
+
+def _presents(phase: dict) -> list[dict]:
+    return [e for e in phase["events"] if e.get("kind") == "present"]
+
+
+def _identity(p: dict) -> str:
+    return f"{p['clip']}:{_int(p.get('frame'), 'BAD_EVIDENCE', 'frame')}"
+
+
+def _check_digest(p: dict, clip: dict) -> dict:
+    d = p.get("digest") or {}
+    basis = d.get("basis")
+    refuse(basis in ALLOWED_BASES, "SUBSTITUTE_IMAGE", f"serial {p['serial']} digest basis {basis!r}")
+    sha = d.get("sha256", "")
+    refuse(isinstance(sha, str) and HEX64.fullmatch(sha) is not None and sha != "0" * 64, "BAD_DIGEST",
+           f"serial {p['serial']} digest {sha!r}")
+    refuse(d.get("width") == clip["display_width"] and d.get("height") == clip["display_height"], "BAD_ASPECT",
+           f"serial {p['serial']} digest is {d.get('width')}x{d.get('height')}, the aspect rule gives "
+           f"{clip['display_width']}x{clip['display_height']}")
+    return d
+
+
+def _row_presents(mode: str, phase: dict) -> list[dict]:
+    """The presentations a row is made of. A pause row is what was shown while paused; the playing lead-in that
+    reaches the pause frame is checked by the pause rule but is not part of the paused row."""
+    if mode == "pause":
+        idx = [i for i, e in enumerate(phase["events"]) if e.get("kind") == "pause"]
+        refuse(len(idx) == 1, "BAD_EVIDENCE", "a pause phase needs exactly one pause")
+        return [e for e in phase["events"][idx[0]:] if e.get("kind") == "present"]
+    return _presents(phase)
+
+
+def build_row(scale: int, mode: str, phase: dict, clips_by_token: dict) -> dict:
+    presents = _row_presents(mode, phase)
+    refuse(presents, "MISSED_PRESENT", f"{mode} s{scale} has no presentation")
+    backend = {p.get("backend") for p in presents}
+    refuse(len(backend) == 1 and backend <= set(BACKENDS), "SILENT_FALLBACK",
+           f"{mode} s{scale} backends {sorted(map(str, backend))}")
+    backend = backend.pop()
+    routes = {p.get("route") for p in presents}
+    refuse(routes <= set(ROUTES[backend]), "SILENT_FALLBACK",
+           f"{mode} s{scale} {backend} rows on routes {sorted(map(str, routes))}")
+    actual = {p.get("actual_scale") for p in presents}
+    refuse(len(actual) == 1, "BAD_SCALE", f"{mode} s{scale} mixes actual scales {sorted(map(str, actual))}")
+    actual = actual.pop()
+    refuse(actual in SCALES and all(p.get("requested_scale") == scale for p in presents), "BAD_SCALE",
+           f"{mode} s{scale} actual {actual!r}")
+    reasons = {p.get("reason", "") for p in presents}
+    refuse(len(reasons) == 1, "BAD_REASON", f"{mode} s{scale} mixes reasons")
+    reason = reasons.pop()
+    cuda = backend == "cuda"
+    if actual != scale:
+        refuse(cuda and actual == 1 and (scale == 8 or mode in ("seek", "pause")) and reason == DECLARED_CLAMP,
+               "BAD_SCALE", f"{mode} s{scale} presented at {actual} without the declared CUDA clamp")
+    elif cuda:
+        refuse(reason == "", "BAD_REASON", f"{mode} s{scale} CUDA row carries reason {reason!r}")
+    if not cuda:
+        refuse(isinstance(reason, str) and reason not in ("", DECLARED_CLAMP), "SILENT_FALLBACK",
+               f"{mode} s{scale} cpu-fallback without its own reason")
+    if mode == "no-readback":
+        refuse(cuda, "SILENT_FALLBACK", f"no-readback s{scale} fell back to {backend}")
+        refuse(all(p.get("route") == NO_READBACK_ROUTE for p in presents), "READBACK",
+               f"no-readback s{scale} left the texture no-readback route")
+        refuse(all((p.get("digest") or {}).get("basis") == NO_READBACK_BASIS for p in presents), "READBACK",
+               f"no-readback s{scale} digest was not computed on the GPU")
+        if scale == 8:
+            refuse(actual == 1, "BAD_SCALE", "no-readback s8 must present the declared 8x->1x clamp")
+    digests, trace = [], []
+    for p in presents:
+        clip = clips_by_token.get(p.get("clip"))
+        refuse(clip is not None, "CROSS_CLIP", f"serial {p.get('serial')} clip {p.get('clip')!r} is not consented")
+        digests.append(_check_digest(p, clip)["sha256"])
+        trace.append(_identity(p))
+    # Every presentation was checked against its own clip's display size above. The row's single size is the size
+    # of trace[0]'s clip (clip A for aba), which is what the scanner pins as rawc_width x rawc_height.
+    first = clips_by_token[presents[0]["clip"]]
+    width, height = first["display_width"], first["display_height"]
+    start, end = phase["start"], phase["end"]
+    processing = _counter(end, "processing_readbacks") - _counter(start, "processing_readbacks")
+    capture = _counter(end, "capture_readbacks") - _counter(start, "capture_readbacks")
+    refuse(processing >= 0 and capture >= 0, "BAD_EVIDENCE", f"{mode} s{scale} readback counters went backwards")
+    if mode == "no-readback":
+        refuse(processing == 0 and capture == 0, "READBACK",
+               f"no-readback s{scale} processing={processing} capture={capture}")
+    chain = hashlib.sha256(("mlvapp.preview-row.v1\n" + "\n".join(
+        f"{t} {d}" for t, d in zip(trace, digests))).encode("ascii")).hexdigest()
+    return {"scale": scale, "mode": mode, "actual_scale": actual, "frames": len(presents),
+            "cuda_frames": len(presents) if cuda else 0, "trace": trace, "display_hash": chain,
+            "display_width": width, "display_height": height, "readbacks": processing, "reason": reason,
+            "backend": backend, "capture_readbacks": capture, "serials": [p["serial"] for p in presents],
+            "frame_digests": digests}
+
+
+def _mode_rules(mode: str, phase: dict, scale: int) -> None:
+    events = phase["events"]
+    if mode == "seek":
+        seeks = [e for e in events if e.get("kind") == "seek"]
+        refuse(seeks, "MISSED_PRESENT", f"seek s{scale} has no seek request")
+        pending = None
+        for e in events:
+            if e.get("kind") == "seek":
+                refuse(pending is None, "MISSED_PRESENT", f"seek s{scale} target {pending and pending['target_frame']} "
+                       "was never presented before the next seek")
+                pending = e
+            elif e.get("kind") == "present":
+                refuse(pending is not None, "STALE_PRESENT", f"seek s{scale} serial {e['serial']} not requested by a seek")
+                refuse(e["serial"] > _int(pending.get("request_serial"), "BAD_EVIDENCE", "request_serial")
+                       and e.get("frame") == pending.get("target_frame"), "STALE_PRESENT",
+                       f"seek s{scale} serial {e['serial']} frame {e.get('frame')} for target {pending.get('target_frame')}")
+                pending = None
+        refuse(pending is None, "MISSED_PRESENT", f"seek s{scale} target {pending and pending.get('target_frame')} "
+               "was never presented")
+    elif mode == "pause":
+        idx = [i for i, e in enumerate(events) if e.get("kind") == "pause"]
+        refuse(len(idx) == 1, "BAD_EVIDENCE", f"pause s{scale} needs exactly one pause")
+        before = [e for e in events[:idx[0]] if e.get("kind") == "present"]
+        after = [e for e in events[idx[0]:] if e.get("kind") == "present"]
+        refuse(before and after, "MISSED_PRESENT", f"pause s{scale} needs presents while playing and while paused")
+        frame = events[idx[0]].get("frame")
+        refuse(before[-1].get("frame") == frame and all(p.get("frame") == frame for p in after), "STALE_PRESENT",
+               f"pause s{scale} paused on {frame} but showed {[p.get('frame') for p in after]}")
+    elif mode == "aba":
+        switches = [e for e in events if e.get("kind") == "clip_open"]
+        refuse(len(switches) == 2, "BAD_EVIDENCE", f"aba s{scale} needs exactly two clip switches")
+        a, b = phase["clip_at_start"], switches[0].get("token")
+        refuse(a is not None and b != a and switches[1].get("token") == a, "CLIP_REUSE",
+               f"aba s{scale} switched {a}->{b}->{switches[1].get('token')}")
+        segments, seg = [[]], 0
+        for e in events:
+            if e.get("kind") == "clip_open":
+                seg += 1
+                segments.append([])
+            elif e.get("kind") == "present":
+                segments[seg].append(e)
+        refuse([len(s) for s in segments] == [1, 1, 1], "MISSED_PRESENT",
+               f"aba s{scale} needs one presentation per clip segment, saw {[len(s) for s in segments]}")
+        pa, pb, pc = (s[0] for s in segments)
+        refuse(pa["clip"] == pc["clip"] == a and pb["clip"] == b and pa.get("frame") == pc.get("frame"), "CLIP_REUSE",
+               "aba did not return to the same frame of clip A")
+        refuse(pa["digest"]["sha256"] == pc["digest"]["sha256"], "STALE_PRESENT",
+               "aba return to clip A did not re-present clip A's pixels")
+    elif mode == "cold":
+        refuse(phase.get("index") == 0, "NOT_COLD", f"cold s{scale} is not the first phase of a fresh process")
+        refuse(all(e.get("kind") not in ("seek", "clip_open") for e in events), "NOT_COLD",
+               f"cold s{scale} contains a seek or a clip switch")
+
+
+def _unchanged_tail(session: dict) -> None:
+    seen: dict[str, str] = {}
+    for ev in session["events"]:
+        if ev.get("kind") != "present":
+            continue
+        sha = (ev.get("digest") or {}).get("sha256")
+        ident = f"{ev.get('clip')}:{ev.get('frame')}"
+        other = seen.setdefault(sha, ident)
+        refuse(other == ident, "UNCHANGED_IMAGE", f"{session['name']} frames {other} and {ident} share one image")
+
+
+def assemble(sessions: list[dict], binding: dict, host: str, clips: dict) -> tuple[list[dict], list[dict]]:
+    """Return (rows, refusals). A refusal names the (scale, mode) it costs; rows hold only proven cells."""
+    clips_by_token = {c["token"]: c for c in clips.values()}
+    cells: dict[tuple[int, str], tuple[dict, dict] | None] = {}
+    refusals: list[dict] = []
+    for session in sessions:
+        try:
+            check_session_identity(session, binding, host, clips)
+            _unchanged_tail(session)
+            phases = _phases(session)
+        except Refusal as r:
+            refusals.append({"session": session["name"], "code": r.code, "detail": str(r)})
+            continue
+        scale = session["head"]["requested_scale"]
+        for i, ph in enumerate(phases):
+            ph["index"] = i
+            key = (scale, ph["mode"])
+            if key in cells:
+                refusals.append({"scale": scale, "mode": ph["mode"], "code": "DUPLICATE",
+                                 "detail": f"DUPLICATE: {session['name']} repeats {ph['mode']} s{scale}"})
+                cells[key] = None
+                continue
+            cells[key] = (session, ph)
+    rows = []
+    cold_by_scale: dict[int, tuple[str, dict, dict]] = {}
+    for (scale, mode), cell in sorted(cells.items(), key=lambda kv: (kv[0][0], MODES.index(kv[0][1]))):
+        if cell is None:
+            continue
+        session, ph = cell
+        try:
+            row = build_row(scale, mode, ph, clips_by_token)
+            _mode_rules(mode, ph, scale)
+            if mode == "cold":
+                cold_by_scale[scale] = (session["name"], ph, row)
+            if mode == "warm":
+                cold = cold_by_scale.get(scale)
+                refuse(cold is not None and cold[0] == session["name"] and ph["index"] > cold[1]["index"], "NOT_WARM",
+                       f"warm s{scale} does not follow a proven cold phase in the same process")
+                refuse(row["trace"] == cold[2]["trace"] and row["frame_digests"] == cold[2]["frame_digests"],
+                       "NOT_WARM", f"warm s{scale} did not re-present cold's frames with cold's pixels")
+            row["evidence_sha256"] = session["sha256"]
+            row["pid"] = session["head"]["pid"]
+            rows.append(row)
+        except Refusal as r:
+            refusals.append({"scale": scale, "mode": mode, "code": r.code, "detail": str(r)})
+    have = {(r["scale"], r["mode"]) for r in rows}
+    for scale in SCALES:
+        for mode in MODES:
+            if (scale, mode) not in have and not any(f.get("scale") == scale and f.get("mode") == mode
+                                                     for f in refusals):
+                refusals.append({"scale": scale, "mode": mode, "code": "MISSING",
+                                 "detail": f"MISSING: no evidence for {mode} s{scale}"})
+    return rows, refusals
+
+
+# --------------------------------------------------------------------------------------------- CLI
+
+def _no_approved(path: Path) -> None:
+    parts = {p.lower() for p in path.resolve().parts}
+    refuse("approved" not in parts, "SELF_SIGNED", "the producer never writes under an approved directory")
+    refuse(path.name.lower() != "preview-reference.json", "SELF_SIGNED", "the producer never writes a reference")
+
+
+def _parse_clip(spec: str) -> tuple[str, str, list[Path]]:
+    m = re.fullmatch(r"([AB])=([A-Z0-9-]+)=(.+)", spec)
+    if not m:
+        raise argparse.ArgumentTypeError("--clip takes SLOT=CLIPID=PART[|PART...], e.g. A=M16-1243=<venue parts>")
+    return m.group(1), m.group(2), [Path(p) for p in m.group(3).split("|")]
+
+
+def run(args, footage_table=None) -> int:
+    request = args.request
+    binding_path = request / "binding.json"
+    refuse(binding_path.is_file(), "UNBOUND_BINARY", "request has no binding.json (run gpu_evidence.py --bind first)")
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    plan = json.loads((request / "request.json").read_text(encoding="utf-8"))
+    host = plan["host"]
+    refuse(host in HOSTS and binding.get("host") == host and binding.get("source") == plan["source"], "WRONG_HOST",
+           "binding and request disagree")
+    registry = committed_consent(args.repo)
+    clips = {}
+    for slot, clip_id, parts in args.clip:
+        require_consent(registry, host, clip_id)
+        refuse(slot not in clips, "BAD_EVIDENCE", f"slot {slot} given twice")
+        verify_footage(clip_id, parts, footage_table)
+        clips[slot] = dict(read_clip_header(parts[0]), clip_id=clip_id, slot=slot)
+    refuse("A" in clips and "B" in clips and clips["A"]["clip_id"] != clips["B"]["clip_id"], "CLIP_REUSE",
+           "the matrix needs two different consented clips (A and B)")
+    out = args.out
+    _no_approved(out)
+    sessions = [load_session(p) for p in sorted(args.evidence.glob("*.jsonl"))]
+    rows, refusals = assemble(sessions, binding, host, clips)
+    complete = not refusals and len(rows) == len(SCALES) * len(MODES)
+    doc = {"schema": OUTPUT_SCHEMA, "status": "measured" if complete else "partial", "running": False,
+           "source": plan["source"], "host": host, "exe": binding["exe"], "dll": binding["dll"],
+           "clips": {s: {"clip_id": c["clip_id"], "token": c["token"], "display_width": c["display_width"],
+                         "display_height": c["display_height"]} for s, c in sorted(clips.items())},
+           "evidence": [{"file": s["name"], "sha256": s["sha256"]} for s in sessions],
+           "preview": rows, "refusals": refusals}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(out)
+    for r in refusals:
+        print("REFUSED " + r["detail"], file=sys.stderr)
+    print(f"preview matrix: {len(rows)}/24 rows proven, status={doc['status']}")
+    return 0 if complete else 1
+
+
+def main(argv=None, footage_table=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--request", type=Path, required=True, help="request directory with request.json and binding.json")
+    p.add_argument("--evidence", type=Path, required=True, help="directory of per-session *.jsonl evidence")
+    p.add_argument("--clip", type=_parse_clip, action="append", required=True,
+                   help="SLOT=CLIPID=PART[|PART...] (venue-local parts, in order; content-verified before opening)")
+    p.add_argument("--out", type=Path, required=True, help="output preview-matrix.json (never under approved/)")
+    p.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    args = p.parse_args(argv)
+    try:
+        return run(args, footage_table)
+    except Refusal as r:
+        print("REFUSED " + str(r), file=sys.stderr)
+        return 1
+    except OSError as exc:
+        # never echo the message: it would carry a venue-local footage path
+        print(f"REFUSED INPUT: {type(exc).__name__} errno={exc.errno}", file=sys.stderr)
+        return 1
+    except (KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+        print(f"REFUSED INPUT: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
