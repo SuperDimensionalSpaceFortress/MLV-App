@@ -7121,9 +7121,9 @@ exit 0
             env.update({"DVT_SWAP_TO": str(target), "DVT_SWAP_FROM": str(source or target), "DVT_SWAP_MODE": mode, "DVT_SWAP_VENUE": venue})
         return {"quiet": quiet, "leg": leg, "env": env}
 
-    def run_fixture_chain(self, dv: Path, fx: dict, legs: list[str], *extra: str, sha: str | None = None) -> subprocess.CompletedProcess:
+    def run_fixture_chain(self, dv: Path, fx: dict, legs: list[str], *extra: str, sha: str | None = None, deadline: str | None = None) -> subprocess.CompletedProcess:
         from datetime import datetime, timedelta, timezone
-        deadline = (datetime.now(timezone.utc) + timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        deadline = deadline or (datetime.now(timezone.utc) + timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.chain_run = self.tmp / "chain-run"
         return run_pwsh(["-File", str(dv / "Invoke-VenueChain.ps1"), "-Venue", "bachelor", *legs, "-RunDir", str(self.chain_run), "-SourceCommit", sha or self.sha,
                          "-BuildManifestSha256", self.build_sha, "-ClaimDir", str(self.tmp / "claims"), "-QuietScript", str(fx["quiet"]), "-LegScript", str(fx["leg"]),
@@ -7228,7 +7228,8 @@ exit 0
 
     # The lease batch, -LegSet: a COPY of the batch whose planner call is followed by the fixture's swap (the race the preflight must survive), and whose plan stage ends
     # the run by printing the hash each leg child would be bound to (the leg's -ExpectSpecSha256: SpecBudgetSha256), so no claim, lease or venue is involved.
-    BATCH_PLAN_ANCHOR = '    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { \'\' }) } catch { Stop-Usage $_.Exception.Message }\n'
+    # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the planner call's LAST line, its typed catch, so the swap still lands right after the planner read the bytes)
+    BATCH_PLAN_ANCHOR = '''    catch { $planMsg = [string]$_.Exception.Message; if ($planMsg -cmatch '^DVE_LEGSET_READ_(DEADLINE|TIMEOUT) ') { Stop-Usage "SPEC_READ_TIMEOUT $planMsg; no claim or lease is taken" } else { Stop-Usage $planMsg } }\n'''
     BATCH_SWAP = ("    if ($env:DVT_SWAP_TO) { if ($env:DVT_SWAP_MODE -eq 'touch') { [IO.File]::SetLastWriteTimeUtc($env:DVT_SWAP_TO, [DateTime]::UtcNow.AddMinutes(7)) } "
                   "else { [IO.File]::Copy($env:DVT_SWAP_FROM, $env:DVT_SWAP_TO, $true) } }   # TEST FIXTURE: the bytes change after the planner read them\n")
     BATCH_STOP_ANCHOR = "# r11 (sol r10 blocker 2): every generated output name is checked HERE"
@@ -7271,6 +7272,142 @@ exit 0
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 bound = [l for l in proc.stdout.splitlines() if l.startswith("DVT_PLANNED ") and self.SWAP_TARGET in l]
                 self.assertEqual(bound, [f"DVT_PLANNED spec={self.SWAP_TARGET} bound={planned}"], proc.stdout + proc.stderr)
+
+    # ------------------------------------------------------------------------------------------------------------------------------------------
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2, repeated as 277301d7 A6, a5eb9774 A2, 95105816 A3, 2d0811a0 A13, 002ac875 A8, 364ee87c A6,
+    # 1219c14b A10): Get-DvLegSetPlan read the set (ReadAllText) and every spec (ReadAllBytes) synchronously, before the chain's and the batch's bounded re-read. With
+    # -DeadlineUtc already past and the first display-matrix spec held open with no sharing, the chain's read still STARTED and its sharing violation became CHAIN_USAGE exit 2
+    # with no CHAIN_RESULT; a stalled read held the caller past its deadline. The planner now reads through the shared bounded read under the caller's deadline and cap.
+    LEGSET_FIRST_SPEC = "m16-1243-display-fullscreen-s1.json"   # legs[0] of legsets/display-matrix.json
+
+    @contextlib.contextmanager
+    def held_without_sharing(self, path: Path):
+        """`path` open with NO sharing (FileShare.None) for the block: every other open of it is a sharing violation."""
+        import _winapi
+        handle = _winapi.CreateFile(str(path), 0x80000000, 0, 0, 3, 0x80, 0)   # GENERIC_READ, share 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+        try:
+            yield
+        finally:
+            _winapi.CloseHandle(handle)
+
+    def planner_outcome(self, dv: Path, args: str) -> tuple[subprocess.CompletedProcess, str, float]:
+        """Get-DvLegSetPlan on the COPY's display-matrix set: ('planned <n> <sha256s>' | the thrown message, seconds taken)."""
+        import time
+        script = (f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu {args}; "
+                  "[ordered]@{ msg = ('planned ' + @($p.plan).Count + ' ' + (@($p.plan | ForEach-Object { $_.specSha256 }) -join ',')) } | ConvertTo-Json -Compress }\n"
+                  "catch { [ordered]@{ msg = [string]$_.Exception.Message } | ConvertTo-Json -Compress }")
+        t0 = time.monotonic()
+        proc = run_pwsh(["-Command", script], timeout=300)
+        took = time.monotonic() - t0
+        try:
+            msg = json.loads(proc.stdout)["msg"]
+        except (ValueError, KeyError):
+            msg = ""
+        return proc, msg, took
+
+    def test_legset_planner_bounded_read_a_stalled_read_ends_at_the_callers_deadline(self) -> None:
+        """RED on 2cf34419 (no deadline parameter: the read was synchronous). A read that would take 60 s with the deadline 6 s out is given up at the deadline: the typed
+        DVE_LEGSET_READ_DEADLINE, well inside the stall."""
+        dv = self.mutated_runner([])
+        proc, msg, took = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -ReadDelayMs 60000")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertLess(took, 40.0, f"the stalled planner read held the caller {took:.1f} s")
+
+    def test_legset_planner_bounded_read_a_read_that_uses_its_whole_cap_is_typed_timeout(self) -> None:
+        """RED on 2cf34419. No deadline, a 1 s cap and a 60 s stall: DVE_LEGSET_READ_TIMEOUT (the cap, not the deadline, ended it), well inside the stall."""
+        dv = self.mutated_runner([])
+        proc, msg, took = self.planner_outcome(dv, "-ReadCapSec 1 -ReadDelayMs 60000")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_TIMEOUT "), proc.stdout + proc.stderr)
+        self.assertLess(took, 40.0)
+
+    def test_legset_planner_bounded_read_an_expired_deadline_starts_no_read_of_a_held_spec(self) -> None:
+        """RED on 2cf34419 (the read started after the deadline and threw the sharing violation). No read starts once the deadline left no room: DVE_LEGSET_READ_DEADLINE."""
+        dv = self.mutated_runner([])
+        with self.held_without_sharing(dv / "legs" / self.LEGSET_FIRST_SPEC):
+            proc, msg, _ = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertNotIn("another process", msg)
+
+    def test_legset_planner_bounded_read_a_held_set_or_spec_is_typed_unreadable(self) -> None:
+        """RED on 2cf34419 (an untyped 'Exception calling ReadAllBytes'). With room left, a read that fails (a sharing violation) is DVE_LEGSET_UNREADABLE naming the file."""
+        for leaf in ("legsets/display-matrix.json", "legs/" + self.LEGSET_FIRST_SPEC):
+            with self.subTest(leaf):
+                self.make_harness()   # a fresh tree per case: mutated_runner's copy is named by its mutations
+                dv = self.mutated_runner([])
+                with self.held_without_sharing(dv / leaf):
+                    proc, msg, _ = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(120))")
+                self.assertTrue(msg.startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+                self.assertIn(Path(leaf).name, msg)
+
+    def test_legset_planner_bounded_read_control_a_deadline_with_room_plans_the_same_bytes(self) -> None:
+        dv = self.mutated_runner([])
+        _, plain, _ = self.planner_outcome(dv, "")
+        _, bounded, _ = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(300)) -ReadCapSec 60")
+        self.assertTrue(plain.startswith("planned 6 "), plain)
+        self.assertEqual(bounded, plain)
+
+    def test_legset_planner_bounded_read_the_planner_has_no_direct_file_read(self) -> None:
+        """RED on 2cf34419. The class guard: no synchronous File read API is left in the set planner's body (every read goes through Read-DvLegSetPlanFile)."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        body = text[text.index("function Get-DvLegSetPlan {"):]
+        body = body[:body.index("\nfunction ")]
+        self.assertIsNone(re.search(r"\[(?:System\.)?IO\.File\]::(?:Read|Open)|Get-Content|\[IO\.StreamReader\]::new\(\s*\$", body), "a direct read is back in Get-DvLegSetPlan")
+        self.assertEqual(body.count("Read-DvLegSetPlanFile "), 2, "the set read and the spec read both go through the bounded reader")
+
+    def test_legset_planner_bounded_read_chain_expired_deadline_with_a_held_spec_is_exit_3_with_chain_result(self) -> None:
+        """RED on 2cf34419 (CHAIN_USAGE exit 2 with the sharing violation and no CHAIN_RESULT). The finding's literal: -LegSet display-matrix -Backend cpu -DeadlineUtc
+        2000-01-01T00:00:00Z with the first spec held FileShare.None: exit 3, CHAIN_RESULT stopReason DEADLINE, the typed LEGSET_NOT_PLANNED line, no leg."""
+        dv = self.mutated_runner([])
+        fx = self.chain_fixture(dv, None, None)
+        with self.held_without_sharing(dv / "legs" / self.LEGSET_FIRST_SPEC):
+            proc = self.run_fixture_chain(dv, fx, ["-LegSet", "display-matrix", "-Backend", "cpu", "-NoSupplementary"], deadline="2000-01-01T00:00:00Z")
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertNotIn("another process", proc.stdout + proc.stderr)
+        result = json.loads([l for l in proc.stdout.splitlines() if l.startswith("CHAIN_RESULT=")][-1][len("CHAIN_RESULT="):])
+        self.assertEqual((result["exitCode"], result["stopReason"]), (3, "DEADLINE"), result)
+        self.assertTrue(any(" LEGSET_NOT_PLANNED legSet=display-matrix DEADLINE reason=deadline-before-plan " in l for l in proc.stdout.splitlines()), proc.stdout)
+        self.assertEqual(self.fixture_legs(), [], "no leg may start")
+
+    def test_legset_planner_bounded_read_chain_a_stalled_planner_read_ends_at_the_deadline(self) -> None:
+        """RED on 2cf34419 (the planner's read ignored the stall and the bounded re-read ended it, so LEGSET_NOT_PLANNED never printed). The chain's stall seam reaches the planner's
+        own read: deadline 6 s out, a 60 s stall, exit 3 with CHAIN_RESULT well inside the stall."""
+        import time
+        from datetime import datetime, timedelta, timezone
+        dv = self.mutated_runner([])
+        fx = self.chain_fixture(dv, None, None)
+        t0 = time.monotonic()
+        proc = self.run_fixture_chain(dv, fx, ["-LegSet", "display-matrix", "-Backend", "cpu", "-NoSupplementary"], "-TestSpecReadDelaySec", "60",
+                                      deadline=(datetime.now(timezone.utc) + timedelta(seconds=6)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertLess(time.monotonic() - t0, 45.0)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertTrue(any(" LEGSET_NOT_PLANNED legSet=display-matrix DEADLINE " in l for l in proc.stdout.splitlines()), proc.stdout)
+        self.assertTrue(any(l.startswith("CHAIN_RESULT=") for l in proc.stdout.splitlines()), proc.stdout)
+
+    def test_legset_planner_bounded_read_chain_a_held_spec_with_room_left_is_a_typed_usage_refusal(self) -> None:
+        """RED on 2cf34419 (an untyped usage line). With room left the sharing violation is still a usage refusal (as the -LegSpec route's LEG_SPEC_UNREADABLE), typed."""
+        dv = self.mutated_runner([])
+        fx = self.chain_fixture(dv, None, None)
+        with self.held_without_sharing(dv / "legs" / self.LEGSET_FIRST_SPEC):
+            proc = self.run_fixture_chain(dv, fx, ["-LegSet", "display-matrix", "-Backend", "cpu", "-NoSupplementary"])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertTrue(any(l.startswith("CHAIN_USAGE DVE_LEGSET_UNREADABLE ") and self.LEGSET_FIRST_SPEC in l for l in proc.stderr.splitlines()), proc.stderr)
+        self.assertEqual(self.fixture_legs(), [])
+
+    def test_legset_planner_bounded_read_batch_expired_deadline_with_a_held_spec_is_spec_read_timeout(self) -> None:
+        """RED on 2cf34419 (BATCH_USAGE with the sharing violation: the read started after the deadline). The batch types a read the deadline or the cap ended as
+        SPEC_READ_TIMEOUT on its scalar route; its -LegSet route now does the same, and starts no read once the deadline left no room."""
+        dv = self.mutated_runner([])
+        fake = self.tmp / "batch-fake-script.ps1"
+        fake.write_text("exit 0\n", encoding="utf-8")
+        with self.held_without_sharing(dv / "legs" / self.LEGSET_FIRST_SPEC):
+            proc = run_pwsh(["-File", str(dv / "Invoke-VenueLeaseBatch.ps1"), "-Venue", "bachelor", "-LegSet", "display-matrix", "-Backend", "cpu", "-RunDir", str(self.tmp / "batch-run"),
+                             "-SourceCommit", self.sha, "-BuildManifestSha256", self.build_sha, "-UmRunScript", str(self.um), "-QuietScript", str(fake), "-LegScript", str(fake),
+                             "-ClaimDir", str(self.tmp / "claims"), "-AgentShare", str(self.share), "-DeadlineUtc", "2000-01-01T00:00:00Z"], timeout=420)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertTrue(any(l.startswith("BATCH_USAGE SPEC_READ_TIMEOUT DVE_LEGSET_READ_DEADLINE ") for l in proc.stderr.splitlines()), proc.stdout + proc.stderr)
+        self.assertNotIn("another process", proc.stdout + proc.stderr)
+        self.assertFalse((self.tmp / "claims").exists() and any((self.tmp / "claims").iterdir()), "no claim is taken")
 
     # r2 (adversary pass 1 on 071c4ea6, A1): the batch bound every child through the PATH-keyed SpecBudgetSha256, i.e. the LAST preflight read of a path. A set naming one
     # path twice, planned and judged as bytes A for entry 1 and B for entry 2 (the bytes changed between the two preflights), bound BOTH children to B.

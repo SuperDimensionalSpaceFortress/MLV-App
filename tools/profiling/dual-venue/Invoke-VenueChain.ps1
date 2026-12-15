@@ -219,6 +219,7 @@ function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text
 # plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
 $specReadCapSec = 120.0
 $planDeadlineHit = $false
+$legSetUnplanned = ''   # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the planner's DVE_LEGSET_READ_DEADLINE line when the deadline left the -LegSet planner no room (no entry was planned)
 function Read-PlanSpec([string]$Path) {
     # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
     # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
@@ -256,7 +257,19 @@ $plan = [System.Collections.Generic.List[object]]::new()
 if ($LegSet) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     $setPath = Join-Path $here "legsets\$LegSet.json"
-    $sp = try { Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2): the planner's own reads of the set and its specs are the bounded read too, under this chain's deadline and
+    # read cap (it used to read both synchronously, BEFORE the bounded re-read below: a stalled share held the chain past -DeadlineUtc, and a sharing violation on an expired
+    # deadline was a usage exit 2 with no CHAIN_RESULT). A read the deadline cut short (DVE_LEGSET_READ_DEADLINE) is the deadline's: the set is left unplanned and the chain ends
+    # through the deadline guard (exit 3, CHAIN_RESULT); a read that used its whole cap with room left is the typed SPEC_READ_TIMEOUT, as the -LegSpec route's.
+    $sp = $null
+    try { $sp = Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec $specReadCapSec -ReadDelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) }
+    catch {
+        $planMsg = [string]$_.Exception.Message
+        if ($planMsg -cmatch '^DVE_LEGSET_READ_DEADLINE ') { $planDeadlineHit = $true; $legSetUnplanned = $planMsg -replace '\s+', ' ' }
+        elseif ($planMsg -cmatch '^DVE_LEGSET_READ_TIMEOUT ') { Stop-Usage "SPEC_READ_TIMEOUT $planMsg; no probe or claim is taken" }
+        else { Stop-Usage $planMsg }
+    }
+    if ($null -eq $sp) { $sp = [pscustomobject]@{ plan = @() } }
     # r6 (adversary-de8e3799.json A3): the planned leg type is read HERE, at planning, before any leg runs; a spec replaced later never grants an exemption
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3): no second read of the path. The type is the planner's own (Get-DvLegSetPlan judged it from the
     # bytes it hashed), and the planner's raw sha256 goes to the child as -ExpectSpecSha256, so the leg runs the planned bytes or refuses DVE_LEG_SPEC_CHANGED
@@ -700,6 +713,12 @@ if ($PreferQuietWindows) {
 }
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
+if ($legSetUnplanned) {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the deadline ended the -LegSet planner before it produced an entry, so the leg loop below has no leg to stop: the plan ends here, as an
+    # expired deadline does (exit 3, CHAIN_RESULT stopReason DEADLINE), with no probe and no claim
+    $stopReason = 'DEADLINE'; $exitCode = 3
+    L "LEGSET_NOT_PLANNED legSet=$LegSet DEADLINE reason=deadline-before-plan detail=$legSetUnplanned"
+}
 $legIndex = 0
 foreach ($leg in $plan) {
     $legIndex++

@@ -2987,6 +2987,67 @@ function Test-DvPathHasLinkBelow {
     $false
 }
 
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the reserve the planner leaves before its caller's deadline (the chain's and the lease batch's spec reads leave the same 2 s:
+# VenueLegSpecPreflight.psm1 Get-VenueLegSpecReadBoundSec), so the caller's typed answer still lands before the deadline.
+$script:LegSetPlanReadReserveSec = 2.0
+
+function ConvertTo-DvLegSetPlanDeadline {
+    # the caller's deadline as a UTC DateTime, or $null (no deadline). A Local value is converted; an Unspecified one is read as UTC (the callers hand UTC values).
+    param([AllowNull()][Nullable[datetime]]$NotAfterUtc)
+    if ($null -eq $NotAfterUtc) { return $null }
+    $t = [datetime]$NotAfterUtc   # (PowerShell hands a Nullable[datetime] parameter over as the plain DateTime: no .Value)
+    if ($t.Kind -eq [DateTimeKind]::Local) { return $t.ToUniversalTime() }
+    [DateTime]::SpecifyKind($t, [DateTimeKind]::Utc)
+}
+
+function Assert-DvLegSetPlanRoom {
+    <#
+    .SYNOPSIS
+    VENUE-LEGSET-PLANNER-BOUNDED-READ-1: throw DVE_LEGSET_READ_DEADLINE when the caller's deadline is within the read reserve, so no planner step (a path check, a link walk, a read)
+    starts once the deadline has left no room. No deadline: never throws.
+    #>
+    param([AllowNull()][Nullable[datetime]]$NotAfterUtc, [string]$What, [string]$Path)
+    $na = ConvertTo-DvLegSetPlanDeadline $NotAfterUtc
+    if ($null -eq $na) { return }
+    if (($na - [DateTime]::UtcNow).TotalSeconds -le $script:LegSetPlanReadReserveSec) {
+        throw "DVE_LEGSET_READ_DEADLINE $What '$Path' was not read: the deadline $($na.ToString('o')) left no room (less $($script:LegSetPlanReadReserveSec) s) before it"
+    }
+}
+
+function ConvertFrom-DvLegSetPlanBytes {
+    # decoded BOM-detected, as File.ReadAllText does (UTF-8 when there is no mark)
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes), [Text.Encoding]::UTF8, $true)
+    try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
+}
+
+function Read-DvLegSetPlanFile {
+    <#
+    .SYNOPSIS
+    VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the bytes of one file the leg-set planner reads (the set, a spec), through the shared BOUNDED read (VenueLegSpecPreflight.psm1
+    Read-VenueLegSpecBytesWithin: a pool-thread read given up on at its bound; no read starts, and no answer is taken, at or after -NotAfterUtc). The bound is what is left
+    before -NotAfterUtc less the 2 s reserve, under -CapSec. Returns the byte[] or throws ONE typed line:
+      DVE_LEGSET_UNREADABLE     the read failed (a sharing violation, a directory, a file gone)
+      DVE_LEGSET_READ_TIMEOUT   no answer within the whole cap while the deadline was still further off than the reserve
+      DVE_LEGSET_READ_DEADLINE  any other no-answer: the deadline was the bound, or no room was left (the caller's deadline path, never a usage refusal of its own)
+    The classification is the chain's Read-PlanSpec rule (Invoke-VenueChain.ps1), so the two routes agree on which no-answer is the deadline's.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$What, [AllowNull()][Nullable[datetime]]$NotAfterUtc, [double]$CapSec = 120.0, [int]$DelayMs = 0)
+    # (imported on first use, as Get-VenuePlannedLegType is below: VenueLegSpecPreflight.psm1 imports this module, so it cannot be imported at this module's load)
+    if (-not (Get-Command -Name Read-VenueLegSpecBytesWithin -ErrorAction SilentlyContinue)) {
+        Import-Module (Join-Path $PSScriptRoot 'VenueLegSpecPreflight.psm1') -Function Read-VenueLegSpecBytesWithin -DisableNameChecking
+    }
+    $na = ConvertTo-DvLegSetPlanDeadline $NotAfterUtc
+    $reserve = $script:LegSetPlanReadReserveSec
+    $bound = $(if ($null -ne $na) { [Math]::Min($CapSec, ($na - [DateTime]::UtcNow).TotalSeconds - $reserve) } else { $CapSec })
+    $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs $DelayMs -NotAfterUtc $na
+    if ($read.state -ceq 'OK') { return , ([byte[]]$read.bytes) }
+    if ($read.state -ceq 'FAILED') { throw "DVE_LEGSET_UNREADABLE $What '$Path' could not be read ($(([string]$read.error) -replace '\s+', ' '))" }
+    $roomNow = $(if ($null -ne $na) { ($na - [DateTime]::UtcNow).TotalSeconds } else { [double]::PositiveInfinity })
+    if ($bound -ge $CapSec -and $roomNow -gt $reserve) { throw "DVE_LEGSET_READ_TIMEOUT $What '$Path' could not be read within $([Math]::Round($bound, 1)) s" }
+    throw "DVE_LEGSET_READ_DEADLINE $What '$Path' was not read before the deadline $($na.ToString('o')) (bound $([Math]::Round([Math]::Max(0.0, $bound), 1)) s, less $reserve s reserve)"
+}
+
 function Get-DvLegSetPlan {
     <#
     .SYNOPSIS
@@ -2997,12 +3058,22 @@ function Get-DvLegSetPlan {
     neighbour's job) lands on both ends of every comparison instead of on one arm. Every spec of a set must name the set's clip and card (fail closed: a set that mixed clips would
     not be one matrix), and the cell ids must be unique.
     Returns [pscustomobject]@{ legSet; card; clipId; repeats; cells (the forward list); plan (the walk, in run order) }.
+    VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2 and its repeats): the set file and every spec are read through the shared BOUNDED read
+    (Read-DvLegSetPlanFile: VenueLegSpecPreflight.psm1 Read-VenueLegSpecBytesWithin, the read the chain and the lease batch plan a -LegSpec with), never a synchronous
+    ReadAllText/ReadAllBytes a stalled share could hold past the caller's deadline. -NotAfterUtc is the caller's deadline (no filesystem step of the planner starts within
+    2 s of it); -ReadCapSec caps each read (120 s, also with no deadline); -ReadDelayMs is an offline test seam (0 in production). A read that cannot answer is one typed
+    throw: DVE_LEGSET_READ_DEADLINE (the deadline left no room, or cut the read short), DVE_LEGSET_READ_TIMEOUT (the cap ran out with room left) or DVE_LEGSET_UNREADABLE
+    (the read failed: a sharing violation, a directory, ...). A caller tells them apart by that first token.
     #>
-    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '')
+    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '',
+        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 3600.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 3600000)][int]$ReadDelayMs = 0)
+    $readArgs = @{ NotAfterUtc = $NotAfterUtc; CapSec = $ReadCapSec; DelayMs = $ReadDelayMs }
+    Assert-DvLegSetPlanRoom -NotAfterUtc $NotAfterUtc -What 'the leg set' -Path $LegSetPath
     if (-not (Test-Path -LiteralPath $LegSetPath -PathType Leaf)) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
-    $setDir = Split-Path -Parent (Resolve-Path -LiteralPath $LegSetPath).Path
+    $setFull = (Resolve-Path -LiteralPath $LegSetPath).Path   # (the file Test-Path judged, resolved against the PowerShell location: the read below opens THIS path)
+    $setDir = Split-Path -Parent $setFull
     $dvDir = Split-Path -Parent $setDir
-    $set = [IO.File]::ReadAllText($LegSetPath) | ConvertFrom-Json
+    $set = ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFile -Path $setFull -What 'the leg set' @readArgs) | ConvertFrom-Json
     if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
     $setName = [string](Get-DvProp $set 'legSet')
     if ($setName -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$') { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }
@@ -3013,6 +3084,7 @@ function Get-DvLegSetPlan {
     $legsDir = [IO.Path]::GetFullPath((Join-Path $dvDir 'legs')).TrimEnd('\') + '\'
     $specs = [System.Collections.Generic.List[object]]::new()
     foreach ($ref in $legRefs) {
+        Assert-DvLegSetPlanRoom -NotAfterUtc $NotAfterUtc -What 'the leg spec' -Path ([string]$ref)   # (no spec's path checks or read start once the deadline left no room)
         $full = [IO.Path]::GetFullPath((Join-Path $dvDir ([string]$ref)))
         # a leg named by a set is always one of the committed specs under legs/ (production finds the spec a receipt names ONLY there)
         # (r11, adversary r11 A1: the suffix test is ORDINAL; the culture-aware EndsWith ignored a soft hyphen, so `x.jso<U+00AD>n` passed it as `.json`)
@@ -3028,10 +3100,10 @@ function Get-DvLegSetPlan {
         # (decoded exactly as File.ReadAllText does, BOM-detected, so a spec the base planner could read is still readable: adversary r7 A5)
         # r11 (adversary r10 pass 3 A1, A2; hub ruling 20261123T2147Z): every identity judged here (legId, twin, the name the set reached, planned hash) comes from THESE bytes.
         # r10's second link walk after this read is gone: a path probe cannot say what was read, and a link flipped in and out between two probes passed both.
-        $specBytes = [IO.File]::ReadAllBytes($full)
+        # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: that one read is the shared BOUNDED read (Read-DvLegSetPlanFile), never a synchronous ReadAllBytes
+        $specBytes = Read-DvLegSetPlanFile -Path $full -What 'the leg spec' @readArgs
         $specSha256 = Get-DvSha256OfBytes $specBytes
-        $specReader = [IO.StreamReader]::new([IO.MemoryStream]::new($specBytes), [Text.Encoding]::UTF8, $true)
-        try { $specText = $specReader.ReadToEnd() } finally { $specReader.Dispose() }
+        $specText = ConvertFrom-DvLegSetPlanBytes $specBytes
         $spec = $specText | ConvertFrom-Json
         if ([string]$spec.clipId -cne $clipId -or [string]$spec.card -cne $card) { throw "DVE_LEGSET_INVALID leg '$($spec.legId)' does not name the set's clip and card" }
         # r6: refused by the RESOLVED spec (its legId and its file leaf), so no spelling of the reference gets a visual twin into a speed-cell matrix
