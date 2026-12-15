@@ -6085,9 +6085,37 @@ class ForegroundVerifiedGateTests(EvidenceFactory, ModuleMutationMixin, unittest
         _, receipt, _ = self.leg([FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED_2, FG_SESSION_FOREGROUND])
         self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
 
+    # r1 adversary pass (5fab62da) A1-A5: each input verbatim; each must refuse the leg ---------------------------------------------------------
+    def test_r1_adversary_inputs_never_read_as_verified(self) -> None:
+        good_session = FG_SESSION_FOREGROUND
+        bad_canonical = FG_SESSION_FOREGROUND.replace("foreground_at_begin=1 foreground_at_gate=1 foreground_lost_count=0", "foreground_at_begin=0 foreground_at_gate=0 foreground_lost_count=1")
+        cases = {
+            # A1: a telemetry_enabled that is neither 1 nor absent skipped every check
+            "A1-telemetry-2": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical.replace("telemetry_enabled=1", "telemetry_enabled=2")],
+            "A1-telemetry-0": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical.replace("telemetry_enabled=1", "telemetry_enabled=0")],
+            # A2: a zero-width space after the value equals "0" under PowerShell's culture comparison
+            "A2-zwsp-lost-count": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, good_session.replace("foreground_lost_count=0", "foreground_lost_count=0​")],
+            # A3: a malformed header, a bad canonical record followed by a good one, a second session key
+            "A3-double-space-header": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical.replace("playback_smoke.foreground session=3", "playback_smoke.foreground  session=3")],
+            "A3-bad-then-good": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical, good_session],
+            "A3-second-session-key": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, good_session + " session=4"],
+            # A4: proof fields in the bracketed prefix, and a tab that hides a conflicting duplicate inside another value
+            "A4-prefix-fields": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2,
+                                 "[telemetry_enabled=1 foreground_at_begin=1 foreground_at_gate=1 foreground_lost_count=0 ] playback_smoke.foreground session=3"],
+            "A4-tab-hidden-duplicate": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, good_session + " x=y\tforeground_lost_count=1"],
+            # A5: the only verified request precedes the placement, so it does not describe the measured window
+            "A5-request-before-placement": ["gui_smoke.foreground_request requested=1 verified=1", FULLSCREEN_PLACEMENT],
+        }
+        for case, lines in cases.items():
+            with self.subTest(case=case):
+                _, receipt, _ = self.leg(lines)
+                self.assertEqual(receipt["outcome"], "INVALID", f"{case}: {receipt['outcomeDetail']}")
+                self.assertIn("FOREGROUND_NOT_VERIFIED", receipt["outcomeDetail"])
+                self.assertTrue(receipt["foreground"]["blocks"], receipt["foreground"])
+
     def test_a_request_spelled_inside_another_records_quoted_span_does_not_count(self) -> None:
         forged = 'interaction_trace event=gui_smoke.note text="gui_smoke.foreground_request requested=1 verified=1"'
-        _, receipt, _ = self.leg([FG_REQ_UNVERIFIED, FULLSCREEN_PLACEMENT, forged, FG_SESSION_FOREGROUND])
+        _, receipt, _ = self.leg([FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED, forged, FG_SESSION_FOREGROUND])
         self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
         self.assertEqual(receipt["foreground"]["requestLineCount"], 1)
 
@@ -6148,17 +6176,52 @@ class ForegroundVerifiedGateTests(EvidenceFactory, ModuleMutationMixin, unittest
         reasons = self.assertNotValid(receipt, repo, "FOREGROUND_NOT_VERIFIED", status="INVALID")
         self.assertTrue(any("verified=0 (last of 2)" in r for r in reasons), reasons)
 
+    # An INDEPENDENT mirror of the block the writer stores for the dc7300aa log (every member, so a stored block is compared whole).
+    DC7300AA_BLOCK = {"applies": True, "requestLineCount": 2, "requestVerified": True, "sessionRecordPresent": True, "foregroundAtBegin": 1, "foregroundAtGate": 1,
+                      "foregroundLostCount": 0, "verdict": "VERIFIED", "reason": None, "blocks": False}
+
     def test_a_pass_over_the_dc7300aa_log_re_derives_as_advisory_with_or_without_the_block(self) -> None:
-        repo, _, receipt = self.production("dc73", DC7300AA_LINES, foreground={"verdict": "VERIFIED", "requestVerified": True})
+        repo, _, receipt = self.production("dc73", DC7300AA_LINES, foreground=dict(self.DC7300AA_BLOCK))
         self.assertAdvisory(receipt, repo)
         repo, _, receipt = self.production("dc73-old", DC7300AA_LINES)
         self.assertAdvisory(receipt, repo)
 
     def test_a_foreground_block_that_misstates_the_log_does_not_re_derive(self) -> None:
-        repo, _, receipt = self.production("forged", E0AE29E4_LINES, foreground={"verdict": "VERIFIED", "requestVerified": False})
+        repo, _, receipt = self.production("forged", E0AE29E4_LINES, foreground=dict(self.DC7300AA_BLOCK))
         self.assertNotValid(receipt, repo, "FOREGROUND_NOT_FROM_EVIDENCE: foreground.verdict", status="INVALID")
-        repo, _, receipt = self.production("forged-req", DC7300AA_LINES, foreground={"verdict": "VERIFIED", "requestVerified": False})
+        repo, _, receipt = self.production("forged-req", DC7300AA_LINES, foreground=dict(self.DC7300AA_BLOCK, requestVerified=False))
         self.assertNotValid(receipt, repo, "FOREGROUND_NOT_FROM_EVIDENCE: foreground.requestVerified", status="INVALID")
+
+    def test_r1_adversary_a6_a7_a_stored_block_is_compared_whole_and_ordinally(self) -> None:
+        cases = {
+            # A6: a soft hyphen inside the verdict equals VERIFIED under PowerShell's culture comparison
+            "A6-soft-hyphen-verdict": (dict(self.DC7300AA_BLOCK, verdict="VERI­FIED"), "foreground.verdict"),
+            # A7: every other member is compared too, and a member the derivation does not have is refused
+            "A7-contradicting-fields": (dict(self.DC7300AA_BLOCK, applies=False, requestLineCount=0, sessionRecordPresent=False, foregroundAtBegin=0, foregroundAtGate=0,
+                                             foregroundLostCount=99, blocks=True), "foreground.foregroundLostCount"),
+            "A7-extra-member": (dict(self.DC7300AA_BLOCK, verifiedBy="hand"), "foreground.verifiedBy"),
+            "A7-not-an-object": ("VERIFIED", "foreground is not an object"),
+        }
+        for case, (block, needle) in cases.items():
+            with self.subTest(case=case):
+                repo, _, receipt = self.production("a67-" + case, DC7300AA_LINES, foreground=block)
+                self.assertNotValid(receipt, repo, "FOREGROUND_NOT_FROM_EVIDENCE: " + needle, status="INVALID")
+
+    def test_r1_adversary_a6_duplicate_foreground_members_in_the_receipt_text_are_refused(self) -> None:
+        repo, _, receipt = self.production("a6-dup", DC7300AA_LINES, foreground=dict(self.DC7300AA_BLOCK))
+        good = json.dumps(receipt)
+        member = '"foreground": ' + json.dumps(self.DC7300AA_BLOCK)
+        self.assertEqual(good.count(member), 1)
+        texts = {"inner": good.replace(member, member[:-1] + ', "verdict": "VERIFIED"}'),
+                 "outer": good.replace(member, '"foreground": ' + json.dumps(dict(self.DC7300AA_BLOCK, verdict="NOT_VERIFIED")) + ", " + member)}
+        for case, text in texts.items():
+            with self.subTest(case=case):
+                proc = _ps_json(f"$v = Test-DvReceiptValid -Receipt ($env:DVE_RECEIPT_TEXT | ConvertFrom-Json) -RepoRoot '{repo.root}' -ReceiptText $env:DVE_RECEIPT_TEXT\n"
+                                "Write-Output ('STATUS=' + $v.status)\n$v.reasons | ForEach-Object { Write-Output ('REASON=' + $_) }\n",
+                                DV / "DualVenueRunner.psm1", {"DVE_RECEIPT_TEXT": text})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("STATUS=INVALID", proc.stdout)
+                self.assertIn("FOREGROUND_DUPLICATE_MEMBER", proc.stdout)
 
     # -- one mutation per rule ------------------------------------------------------------------------------------------------------------
     def test_mutation_without_the_writer_gate_the_e0ae29e4_leg_is_a_counted_fail(self) -> None:

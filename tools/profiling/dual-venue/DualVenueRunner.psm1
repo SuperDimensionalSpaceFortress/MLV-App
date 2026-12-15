@@ -1826,55 +1826,93 @@ function Get-DvForegroundEvidence {
     verified=0 twice and foreground_at_begin=0 foreground_at_gate=0, and its PRESENTMON_UNAVAILABLE became a counted product FAIL.
 
     `applies` only when the display block says fullscreen was requested AND observed (Get-DvDisplayEvidence). Then, FAIL CLOSED:
-      UNKNOWN       no foreground_request record (the build that logs a fullscreen placement logs this line in the same function), or one is unreadable
-      NOT_VERIFIED  the last record says verified=0, or the measured session's record says telemetry_enabled=1 and foreground_at_begin, foreground_at_gate or
-                    foreground_lost_count is not 1 / 1 / 0, or one of them (or telemetry_enabled) is absent, duplicated or unreadable
+      UNKNOWN       no foreground_request record (the build that logs a fullscreen placement logs this line in the same function, before AND after the placement), or one
+                    is unreadable, or the last one does not come after the last gui_smoke.window_placement record (r2, r1 adversary A5: it would describe the window
+                    before it went full screen)
+      NOT_VERIFIED  the last record says verified=0; or any playback_smoke.foreground record is not the app's exact grammar (r2, A3/A4); or ANY record of the measured
+                    session repeats a key, or does not say telemetry_enabled=1, foreground_at_begin=1, foreground_at_gate=1 and foreground_lost_count=0 (r2, A1/A3: the
+                    app writes this record only with telemetry on, so another telemetry value is unreadable, and a bad record is not hidden by a later good one)
       VERIFIED      otherwise (an absent session record does not block by itself)
+    Every value is compared ORDINALLY (r2, A2: PowerShell's -ceq is a culture comparison that ignores a zero-width space).
     and `blocks` is true for UNKNOWN and NOT_VERIFIED. Not applicable (windowed, unknown or mismatched mode, an export leg with no display block): NOT_APPLICABLE and
     blocks false, with the fields still read from the log (recorded, not gated). Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it.
     #>
     param([AllowNull()]$Display, [AllowNull()][AllowEmptyString()][string]$LogText)
     $applies = ($null -ne $Display -and [string](Get-DvProp $Display 'requestedMode') -ceq 'fullscreen' -and [string](Get-DvProp $Display 'observedMode') -ceq 'fullscreen')
+    $ordinal = [StringComparison]::Ordinal
     $requestCount = 0
     $unreadableRequests = 0
     $requestVerified = $null
-    # Records are matched on the quote-masked record body only (Get-DvLogRecordBodies), anchored at the record start, culture-invariant ($script:DvCi). A record that
-    # starts with the name but is not exactly `gui_smoke.foreground_request requested=1 verified=<0|1>` is unreadable, never a verdict. The record is FOUND
-    # case-insensitively and READ case-sensitively (?-i:), so an upper-case or Kelvin-sign spelling counts as a record and reads as unreadable (UNKNOWN).
-    $recordPattern = $script:DvRecordStart + 'gui_smoke\.foreground_request(?!' + $script:DvNameChar + ')'
-    $wholePattern = $script:DvRecordStart + '(?-i:gui_smoke\.foreground_request requested=1 verified=(?<v>[01]))\z'
-    foreach ($body in (Get-DvLogRecordBodies -LogText $LogText)) {
-        if (-not [regex]::IsMatch($body, $recordPattern, $script:DvCi)) { continue }
-        $requestCount++
-        $m = [regex]::Match($body, $wholePattern, $script:DvCi)
-        if ($m.Success) { $requestVerified = ($m.Groups['v'].Value -ceq '1') }
-        else { $unreadableRequests++; $requestVerified = $null }
-    }
+    $lastRequestAt = -1
+    $lastPlacementAt = -1
+    # Records are matched on the quote-masked record body only (Get-DvLogRecordBodies), anchored at the record start, culture-invariant ($script:DvCi). A record is FOUND
+    # by its name case-insensitively and READ case-sensitively (?-i:) against the app's exact text, so an upper-case or Kelvin-sign spelling, an extra token or a
+    # quoted value is a record that is unreadable, never a verdict.
+    $requestRecord = $script:DvRecordStart + 'gui_smoke\.foreground_request(?!' + $script:DvNameChar + ')'
+    $requestWhole = $script:DvRecordStart + '(?-i:gui_smoke\.foreground_request requested=1 verified=(?<v>[01]))\z'
+    $placementRecord = $script:DvRecordStart + 'gui_smoke\.window_placement(?!' + $script:DvNameChar + ')'
+    $sessionRecord = $script:DvRecordStart + 'playback_smoke\.foreground(?!' + $script:DvNameChar + ')'
+    # r2 (r1 adversary A3/A4): the app's own grammar (MainWindow.cpp): the marker, ` session=<n>`, then ` <key>=<value>` tokens each after ONE ASCII space, a value
+    # printable ASCII with no space or `=`. Fields are read after the marker only, so a bracketed record-start prefix never supplies one; a tab, a double space or a
+    # LOCATION_UNREADABLE tail makes the record unreadable.
+    $sessionWhole = $script:DvRecordStart + '(?-i:playback_smoke\.foreground session=(?<s>[0-9]{1,18})(?<rest>(?: [A-Za-z0-9_]+=[\x21-\x3C\x3E-\x7E]*)*))\z'
     $session = $null
     if (-not [string]::IsNullOrEmpty($LogText)) { $session = (Get-DvSmokeSummaryFields -LogText $LogText).session }
-    $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'foreground'
-    $sessionValue = {
-        param([string]$Key)
-        if ($read.unreadable -or $Key -in @($read.duplicates) -or -not $read.fields.ContainsKey($Key)) { return $null }
-        [string]$read.fields[$Key]
+    $sessionRecords = [System.Collections.Generic.List[object]]::new()   # the measured session's records in order: a key table each, $null for one that repeats a key
+    $unreadableSessionRecords = 0
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    for ($i = 0; $i -lt $bodies.Count; $i++) {
+        $body = $bodies[$i]
+        if ([regex]::IsMatch($body, $placementRecord, $script:DvCi)) { $lastPlacementAt = $i; continue }
+        if ([regex]::IsMatch($body, $requestRecord, $script:DvCi)) {
+            $requestCount++
+            $lastRequestAt = $i
+            $m = [regex]::Match($body, $requestWhole, $script:DvCi)
+            if ($m.Success) { $requestVerified = [string]::Equals($m.Groups['v'].Value, '1', $ordinal) }
+            else { $unreadableRequests++; $requestVerified = $null }
+            continue
+        }
+        if (-not [regex]::IsMatch($body, $sessionRecord, $script:DvCi)) { continue }
+        $m = [regex]::Match($body, $sessionWhole, $script:DvCi)
+        if (-not $m.Success) { $unreadableSessionRecords++; continue }
+        if ($null -eq $session -or -not [string]::Equals($m.Groups['s'].Value, [string]$session, $ordinal)) { continue }
+        $keys = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $repeats = $false
+        foreach ($t in [regex]::Matches($m.Groups['rest'].Value, ' (?<k>[A-Za-z0-9_]+)=(?<v>[\x21-\x3C\x3E-\x7E]*)')) {
+            $k = $t.Groups['k'].Value
+            # a second `session` key (A3) or any repeated key: the record does not say ONE value for it
+            if ($keys.ContainsKey($k) -or [string]::Equals($k, 'session', [StringComparison]::OrdinalIgnoreCase)) { $repeats = $true } else { $keys[$k] = $t.Groups['v'].Value }
+        }
+        # (added directly: a Dictionary returned through $(...) would be unrolled into its pairs)
+        if ($repeats) { $sessionRecords.Add($null) } else { $sessionRecords.Add($keys) }
     }
-    $asCount = { param($Value) if ($null -ne $Value -and $Value -cmatch '^[0-9]{1,9}\z') { [int]$Value } else { $null } }
-    $telemetry = & $sessionValue 'telemetry_enabled'
-    $atBegin = & $sessionValue 'foreground_at_begin'
-    $atGate = & $sessionValue 'foreground_at_gate'
-    $lostCount = & $sessionValue 'foreground_lost_count'
+    $lastRecord = $null
+    if ($sessionRecords.Count -gt 0) { $lastRecord = $sessionRecords[$sessionRecords.Count - 1] }
+    $asCount = {
+        param([string]$Key)
+        if ($null -eq $lastRecord -or -not $lastRecord.ContainsKey($Key)) { return $null }
+        $v = $lastRecord[$Key]
+        if ($v -cmatch '^[0-9]{1,9}\z') { [int]$v } else { $null }
+    }
     $verdict = 'VERIFIED'
     $reason = $null
+    $where = "for measured session $session"
     if ($requestCount -eq 0) { $verdict = 'UNKNOWN'; $reason = 'the run log has no gui_smoke.foreground_request record, so whether the app window was the OS foreground is unknown' }
     elseif ($unreadableRequests -gt 0) { $verdict = 'UNKNOWN'; $reason = "gui_smoke.foreground_request is unreadable ($unreadableRequests of $requestCount records are not 'requested=1 verified=<0|1>')" }
+    elseif ($lastPlacementAt -lt 0 -or $lastRequestAt -lt $lastPlacementAt) {
+        $verdict = 'UNKNOWN'
+        $reason = 'no gui_smoke.foreground_request record follows the gui_smoke.window_placement record, so none describes the measured fullscreen window'
+    }
     elseif ($requestVerified -ne $true) { $verdict = 'NOT_VERIFIED'; $reason = "gui_smoke.foreground_request verified=0 (last of $requestCount)" }
-    elseif ($read.found) {
-        $where = "for measured session $session"
-        if ($null -eq $telemetry) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground telemetry_enabled is absent, duplicated or unreadable $where" }
-        elseif ($telemetry -ceq '1') {
-            foreach ($want in @(@('foreground_at_begin', $atBegin, '1'), @('foreground_at_gate', $atGate, '1'), @('foreground_lost_count', $lostCount, '0'))) {
-                if ($null -eq $want[1]) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0]) is absent, duplicated or unreadable $where"; break }
-                if ($want[1] -cne $want[2]) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0])=$($want[1]) $where"; break }
+    elseif ($unreadableSessionRecords -gt 0) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground is unreadable ($unreadableSessionRecords record(s) are not the app's 'session=<n> <key>=<value> ...' text)" }
+    else {
+        for ($n = 0; $n -lt $sessionRecords.Count -and $verdict -ceq 'VERIFIED'; $n++) {
+            $rec = $sessionRecords[$n]
+            $tag = $(if ($sessionRecords.Count -gt 1) { " (record $($n + 1) of $($sessionRecords.Count))" } else { '' })
+            if ($null -eq $rec) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground repeats a key $where$tag"; break }
+            foreach ($want in @(@('telemetry_enabled', '1'), @('foreground_at_begin', '1'), @('foreground_at_gate', '1'), @('foreground_lost_count', '0'))) {
+                if (-not $rec.ContainsKey($want[0])) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0]) is absent $where$tag"; break }
+                if (-not [string]::Equals($rec[$want[0]], $want[1], $ordinal)) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0])=$($rec[$want[0]]) $where$tag"; break }
             }
         }
     }
@@ -1887,10 +1925,10 @@ function Get-DvForegroundEvidence {
         applies = $applies
         requestLineCount = $requestCount
         requestVerified = $requestVerified
-        sessionRecordPresent = [bool]$read.found
-        foregroundAtBegin = (& $asCount $atBegin)
-        foregroundAtGate = (& $asCount $atGate)
-        foregroundLostCount = (& $asCount $lostCount)
+        sessionRecordPresent = ($sessionRecords.Count -gt 0 -or $unreadableSessionRecords -gt 0)
+        foregroundAtBegin = (& $asCount 'foreground_at_begin')
+        foregroundAtGate = (& $asCount 'foreground_at_gate')
+        foregroundLostCount = (& $asCount 'foreground_lost_count')
         verdict = $verdict
         reason = $reason
         blocks = ($verdict -cin @('UNKNOWN', 'NOT_VERIFIED'))
@@ -3724,19 +3762,22 @@ function Get-DvKeys($Object) {
 
 function Test-DvJsonEquivalent {
     # Structural equality of two parsed-JSON values: numbers compare as doubles (a JSON round trip may turn 900.0 into 900), strings
-    # case-sensitively, objects by key set and member, arrays by order. $null equals only $null.
+    # ORDINALLY, objects by key set (ordinal names) and member, arrays by order. $null equals only $null.
+    # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1 r2 (r1 adversary A6): ordinal, not -ceq / Sort-Object -CaseSensitive. Those are culture comparisons that ignore a soft
+    # hyphen or a zero-width character, so a stored `VERI<U+00AD>FIED` equalled a derived `VERIFIED` for every caller of this function.
     param($A, $B)
     if ($null -eq $A -or $null -eq $B) { return ($null -eq $A -and $null -eq $B) }
     if (Test-DvNumber $A) { return ((Test-DvNumber $B) -and ([double]$A -eq [double]$B)) }
     if ($A -is [bool]) { return (($B -is [bool]) -and $A -eq $B) }
-    if ($A -is [string]) { return (($B -is [string]) -and $A -ceq $B) }
+    if ($A -is [string]) { return (($B -is [string]) -and [string]::Equals($A, $B, [StringComparison]::Ordinal)) }
     $aMap = ($A -is [System.Collections.IDictionary]) -or ($A -is [System.Management.Automation.PSCustomObject])
     $bMap = ($B -is [System.Collections.IDictionary]) -or ($B -is [System.Management.Automation.PSCustomObject])
     if ($aMap -or $bMap) {
         if (-not ($aMap -and $bMap)) { return $false }
-        $ak = @(Get-DvKeys $A | Sort-Object -CaseSensitive); $bk = @(Get-DvKeys $B | Sort-Object -CaseSensitive)
+        [string[]]$ak = @(Get-DvKeys $A); [string[]]$bk = @(Get-DvKeys $B)
         if ($ak.Count -ne $bk.Count) { return $false }
-        for ($i = 0; $i -lt $ak.Count; $i++) { if ($ak[$i] -cne $bk[$i]) { return $false } }
+        [Array]::Sort($ak, [StringComparer]::Ordinal); [Array]::Sort($bk, [StringComparer]::Ordinal)
+        for ($i = 0; $i -lt $ak.Count; $i++) { if (-not [string]::Equals($ak[$i], $bk[$i], [StringComparison]::Ordinal)) { return $false } }
         foreach ($k in $ak) { if (-not (Test-DvJsonEquivalent (Get-DvProp $A $k) (Get-DvProp $B $k))) { return $false } }
         return $true
     }
@@ -7468,8 +7509,24 @@ function Test-DvReceiptValid {
             $foregroundVerdict = Get-DvForegroundEvidence -Display $displayVerdict -LogText $ev.logText
             $storedForeground = Get-DvProp $Receipt 'foreground'
             if ($null -ne $storedForeground) {
-                foreach ($f in @('verdict', 'requestVerified')) {
-                    if (-not (Test-DvJsonEquivalent (Get-DvProp $storedForeground $f) $foregroundVerdict[$f])) { $invalid.Add("FOREGROUND_NOT_FROM_EVIDENCE: foreground.$f is not what the hashed run log derives") }
+                # r2 (r1 adversary A6/A7): the stored block is compared WHOLE -- every member, by ordinal name and ordinal value (Test-DvJsonEquivalent) -- so no member
+                # the log does not derive survives, and a soft hyphen or zero-width character inside a value is a different value
+                if (-not (($storedForeground -is [System.Collections.IDictionary]) -or ($storedForeground -is [System.Management.Automation.PSCustomObject]))) {
+                    $invalid.Add('FOREGROUND_NOT_FROM_EVIDENCE: foreground is not an object; the hashed run log derives a foreground block')
+                } else {
+                    $storedNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-DvKeys $storedForeground), [System.StringComparer]::Ordinal)
+                    $derivedNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($foregroundVerdict.Keys), [System.StringComparer]::Ordinal)
+                    $allNames = [System.Collections.Generic.List[string]]::new([string[]]@($foregroundVerdict.Keys))
+                    foreach ($k in $storedNames) { if (-not $derivedNames.Contains($k)) { $allNames.Add($k) } }
+                    foreach ($k in $allNames) {
+                        if (-not ($storedNames.Contains($k) -and $derivedNames.Contains($k)) -or -not (Test-DvJsonEquivalent (Get-DvProp $storedForeground $k) $foregroundVerdict[$k])) {
+                            $invalid.Add("FOREGROUND_NOT_FROM_EVIDENCE: foreground.$k is not what the hashed run log derives")
+                        }
+                    }
+                }
+                # r2 (r1 adversary A6): ConvertFrom-Json keeps only the LAST of two same-name members, so a duplicate foreground block or member shows only in the text
+                if (Test-DvReceiptTextForegroundDuplicate -ReceiptText $ReceiptText) {
+                    $invalid.Add('FOREGROUND_DUPLICATE_MEMBER: the receipt text names foreground, or a member inside it, more than once (or cannot be read to rule that out); the parsed receipt kept only the last')
                 }
             }
             if ($outcome -in @('PASS', 'FAIL') -and $foregroundVerdict.blocks) {
@@ -9366,6 +9423,29 @@ function Get-DvReceiptTextDisplayPathFacts {
     } catch { $facts = $unreadableFacts }
     finally { $doc.Dispose() }
     $facts
+}
+
+function Test-DvReceiptTextForegroundDuplicate {
+    # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1 r2 (r1 adversary A6): does the receipt TEXT name `foreground` more than once at the root, or a member more than once inside
+    # a foreground object (any letter case)? ConvertFrom-Json keeps only the last, so the parsed receipt cannot show it. Empty text (a caller that passed none) is
+    # $false. Text that was supplied but that the strict System.Text.Json reader cannot inspect is $true: a duplicate cannot be ruled out (as for DISPLAY_PATH_TEXT_UNREADABLE).
+    param([AllowNull()][AllowEmptyString()][string]$ReceiptText)
+    if ([string]::IsNullOrEmpty($ReceiptText)) { return $false }
+    $doc = $null
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($ReceiptText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { return $true }
+    try {
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $true }
+        $blocks = @(Get-DvJsonMembersNamed -Element $root -Name 'foreground' -SkipUnreadable)
+        if ($blocks.Count -gt 1) { return $true }
+        foreach ($b in $blocks) {
+            if ($b.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($p in $b.Value.EnumerateObject()) { if (-not $seen.Add([string]$p.Name)) { return $true } }
+        }
+        return $false
+    } catch { return $true }
+    finally { $doc.Dispose() }
 }
 
 function Test-DvReceiptCarriesDisplayPath {
