@@ -39,38 +39,32 @@ bool Writer::open(const QString &path, const SessionHeader &header, QString *err
         if ( error ) *error = QStringLiteral("PREVIEW_EVIDENCE_FILE_EXISTS");
         return false;
     }
+    // reserve the new file now; its content is written whole by end()
     if ( !m_file.open(QIODevice::WriteOnly | QIODevice::NewOnly) )
     {
         if ( error ) *error = QStringLiteral("PREVIEW_EVIDENCE_OPEN_FAILED");
         return false;
     }
-    QJsonObject clips;
-    for ( auto it = header.clips.constBegin(); it != header.clips.constEnd(); ++it ) clips.insert(it.key(), it.value());
-    QJsonObject head;
-    head.insert(QStringLiteral("schema"), QString::fromLatin1(kSchema));
-    head.insert(QStringLiteral("kind"), QStringLiteral("session"));
-    head.insert(QStringLiteral("source"), header.source);
-    head.insert(QStringLiteral("exe_sha256"), header.exeSha256);
-    head.insert(QStringLiteral("dll_sha256"), header.dllSha256);
-    head.insert(QStringLiteral("host"), header.host);
-    head.insert(QStringLiteral("pid"), header.pid);
-    head.insert(QStringLiteral("requested_scale"), header.requestedScale);
-    head.insert(QStringLiteral("loop"), false);
-    head.insert(QStringLiteral("clips"), clips);
+    m_header = header;
+    m_records.clear();
     m_seq = 0;
-    write(head);   // the session record carries no seq
-    return m_error.isEmpty();
+    return true;
 }
 
 void Writer::write(QJsonObject record)
 {
     if ( !m_file.isOpen() ) return;
-    if ( record.value(QStringLiteral("kind")).toString() != QStringLiteral("session") )
-        record.insert(QStringLiteral("seq"), ++m_seq);
-    QByteArray line = QJsonDocument(record).toJson(QJsonDocument::Compact);
-    line.append('\n');
-    if ( m_file.write(line) != line.size() || !m_file.flush() )
-        m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
+    record.insert(QStringLiteral("seq"), ++m_seq);
+    m_records.append(QJsonDocument(record).toJson(QJsonDocument::Compact));
+    m_records.append('\n');
+}
+
+void Writer::commitOffscreenPaint(quint64 swappedSerial)
+{
+    if ( !m_heldPaintValid ) return;
+    m_heldPaintValid = false;
+    if ( m_heldPaint.serial != swappedSerial || swappedSerial == 0 ) return;
+    notePaint(m_heldPaint);
 }
 
 QString Writer::clipForSerial(quint64 serial) const
@@ -142,7 +136,25 @@ bool Writer::end()
     r.insert(QStringLiteral("processing_readbacks"), static_cast<qint64>(m_processingReadbacks));
     r.insert(QStringLiteral("capture_readbacks"), static_cast<qint64>(m_captureReadbacks));
     write(r);
+    QJsonObject clips;
+    for ( auto it = m_header.clips.constBegin(); it != m_header.clips.constEnd(); ++it ) clips.insert(it.key(), it.value());
+    QJsonObject head;
+    head.insert(QStringLiteral("schema"), QString::fromLatin1(kSchema));
+    head.insert(QStringLiteral("kind"), QStringLiteral("session"));
+    head.insert(QStringLiteral("source"), m_header.source);
+    head.insert(QStringLiteral("exe_sha256"), m_header.exeSha256);
+    head.insert(QStringLiteral("dll_sha256"), m_header.dllSha256);
+    head.insert(QStringLiteral("host"), m_header.host);
+    head.insert(QStringLiteral("pid"), m_header.pid);
+    head.insert(QStringLiteral("requested_scale"), m_header.requestedScale);
+    head.insert(QStringLiteral("loop"), false);
+    head.insert(QStringLiteral("clips"), clips);
+    QByteArray all = QJsonDocument(head).toJson(QJsonDocument::Compact);   // the session record carries no seq
+    all.append('\n');
+    all.append(m_records);
+    if ( m_file.write(all) != all.size() || !m_file.flush() ) m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
     m_file.close();
+    m_records.clear();
     return m_error.isEmpty();
 }
 
@@ -206,8 +218,17 @@ void Writer::writeEmitted(const PresentJoin::Emitted &e)
     if ( !e.painted ) ++m_unpaintedWritten;
 }
 
-void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p)
+RouteKind classifiedRoute(const Presentation &p)
 {
+    if ( p.route == QLatin1String("texture_no_readback") ) return RouteKind::TextureNoReadback;
+    if ( p.route == QLatin1String("readback") ) return RouteKind::Readback;
+    return RouteKind::Cpu;
+}
+
+void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p,
+                          bool hostValidationReadback)
+{
+    if ( hostValidationReadback && route == RouteKind::TextureNoReadback ) route = RouteKind::Readback;
     p->reason.clear();
     if ( route == RouteKind::Cpu )
     {
@@ -252,6 +273,17 @@ QString clipTokenForFile(const QString &path, QString *error)
         if ( error ) *error = QStringLiteral("CLIP_MLVI_SHORT");
         return QString();
     }
+    return clipTokenForMlviBlock(block);
+}
+
+QString clipTokenForMlviBlock(const QByteArray &block)
+{
+    if ( block.size() < 16 || !block.startsWith("MLVI") ) return QString();
+    const quint32 size = static_cast<quint32>(static_cast<uint8_t>(block[4]))
+                       | (static_cast<quint32>(static_cast<uint8_t>(block[5])) << 8)
+                       | (static_cast<quint32>(static_cast<uint8_t>(block[6])) << 16)
+                       | (static_cast<quint32>(static_cast<uint8_t>(block[7])) << 24);
+    if ( size != static_cast<quint32>(block.size()) ) return QString();
     QByteArray message("mlvapp.preview-clip.v1");
     message.append('\0');
     message.append(block);

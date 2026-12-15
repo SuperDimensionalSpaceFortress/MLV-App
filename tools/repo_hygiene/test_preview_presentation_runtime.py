@@ -56,6 +56,11 @@ SCENARIOS = {
     # every digest of the session is unavailable, so the producer's session-wide tail check sees them all as one
     # (absent) image and refuses the whole session before any cell is built
     "self-check-mismatch": ("main-s2.jsonl", "UNCHANGED_IMAGE", "session"),
+    # r2 (adversary 58c1e858): A1 a frame the output validation downloaded; A2 a capture paint that never reached the
+    # screen; A3 a session whose recon DLL was never resolved from the loaded module
+    "validation-readback": ("noreadback-s2.jsonl", "READBACK", (2, "no-readback")),
+    "offscreen-capture-failed": ("main-s2.jsonl", "MISSED_PRESENT", "session"),
+    "dll-unresolved": ("main-s2.jsonl", "UNBOUND_BINARY", "session"),
 }
 
 
@@ -240,6 +245,33 @@ class FailureScenarioTests(unittest.TestCase):
         self.assertTrue(all(d["basis"] == "unavailable" and d["failure"] == "gpu_digest_self_check_mismatch"
                             for d in digests))
 
+    def test_output_validation_download_is_never_no_readback(self):   # r2 A1
+        self.assert_costs("validation-readback")
+        s = gpm.load_session(GOLDEN / "validation-readback" / "noreadback-s2.jsonl")
+        routes = [e["route"] for e in s["events"] if e["kind"] == "present"]
+        self.assertEqual(routes, ["texture_no_readback", "readback", "texture_no_readback"])
+        self.assertEqual(s["events"][-1]["processing_readbacks"], 1)
+
+    def test_a_failed_capture_paint_never_discharges_its_presentation(self):   # r2 A2
+        self.assert_costs("offscreen-capture-failed")
+        s = gpm.load_session(GOLDEN / "offscreen-capture-failed" / "main-s2.jsonl")
+        p = next(e for e in s["events"] if e["kind"] == "present" and e["frame"] == 11)
+        self.assertEqual((p["painted_serial"], p["digest"]["basis"]), (p["serial"] + 1, "unavailable"))
+
+    def test_a_committed_capture_paint_counts_like_any_paint(self):   # r2 A2, the good path
+        s = next(x for x in good_sessions() if x["name"] == "main-s2.jsonl")
+        warm, cur = [], None
+        for e in s["events"]:
+            cur = e["phase"] if e["kind"] == "phase" else cur
+            if e["kind"] == "present" and cur == "warm":
+                warm.append(e)
+        self.assertEqual([(p["frame"], p["painted_serial"] == p["serial"]) for p in warm], [(10, True), (11, True), (12, True)])
+
+    def test_unresolved_recon_dll_is_unbound(self):   # r2 A3
+        self.assert_costs("dll-unresolved")
+        s = gpm.load_session(GOLDEN / "dll-unresolved" / "main-s2.jsonl")
+        self.assertEqual(s["head"]["dll_sha256"], "")
+
     def test_the_self_check_runs_once_in_cold_and_never_in_no_readback(self):
         for s in good_sessions():
             phases = [e for e in s["events"] if e["kind"] in ("phase", "end")]
@@ -304,6 +336,88 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(len(doc["preview"]), 19)
 
 
+def _function_body(text: str, signature: str) -> str:
+    """The brace-balanced body of the first function whose definition starts with ``signature``."""
+    start = text.index(signature)
+    i = text.index("{", start)
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i:j + 1]
+    raise AssertionError(f"unbalanced body for {signature}")
+
+
+class AppWiringContractTests(unittest.TestCase):
+    """r2 (adversary 58c1e858): the app-side wiring the fixture cannot run (no playback here). Each test pins the
+    source shape that closes one finding; the fixture scenarios above prove the writer's side of the same rule."""
+
+    MAIN = (ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8")
+    WINDOW = (ROOT / "platform" / "qt" / "GpuDisplayWindow.cpp").read_text(encoding="utf-8")
+    DIGEST = (ROOT / "platform" / "qt" / "GpuPresentedFrameDigest.cpp").read_text(encoding="utf-8")
+
+    def test_a1_output_validation_is_a_readback(self):
+        note = _function_body(self.MAIN, "void MainWindow::notePreviewEvidencePresentation(")
+        self.assertIn("playbackGpuNoReadbackOutputValidationEnabled()", note)
+        self.assertIn("classifiedRoute( p ) == preview_evidence::RouteKind::Readback", note)
+        session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+        self.assertIn("OUTPUT_VALIDATION_READS_BACK", session)
+
+    def test_a2_only_a_composed_paint_discharges_a_presentation(self):
+        paint = _function_body(self.WINDOW, "void GpuDisplayWindow::paintGL(")
+        self.assertIn("if ( playback_paint_credit::paintIsComposed() ) evidence.notePaint(paint);", paint)
+        self.assertIn("else evidence.holdOffscreenPaint(paint);", paint)
+        grab = _function_body(self.WINDOW, "bool GpuDisplayWindow::grabPresentedFramebufferIfActive(")
+        fail = grab.index("if ( !win->m_captureReadbackSucceeded )")
+        swap = grab.index("swapOutsidePaintEventAndRecord(win, glContext);")
+        self.assertIn("dropOffscreenPaint()", grab[fail:swap])
+        self.assertIn("commitOffscreenPaint(", grab[swap:])
+
+    def test_a3_dll_identity_is_the_loaded_module(self):
+        evidence_code = (_function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+                         + _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession("))
+        self.assertNotIn("MLVAPP_GPU_PLAYBACK_RECON_DLL", evidence_code)
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        self.assertIn("backendInfo.resolved_path", finish)
+        self.assertLess(finish.index("setDllSha256"), finish.index("writer.end()"))
+
+    def test_a5_token_is_the_opened_clips_mlvi_and_must_match_the_path(self):
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        opened = smoke.index("openMlvSet( QStringList() << inputInfo.absoluteFilePath() );")
+        check = smoke.index("clipTokenForMlviBlock(")
+        self.assertLess(opened, check)
+        self.assertIn("&m_pMlvObject->MLVI", smoke[check:check + 300])
+        self.assertIn("CLIP_CHANGED_DURING_OPEN", smoke[check:check + 800])
+        self.assertLess(check, smoke.index("preview_evidence::global().clipOpen( loadedToken"))
+
+    def test_a18_a_failed_unmap_is_no_digest(self):
+        body = _function_body(self.DIGEST, "bool GpuPresentedFrameDigest::digestTarget(")
+        self.assertIn("unmapped = gl->glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE;", body)
+        self.assertIn("if ( !unmapped ) hex.clear();", body)
+
+    def test_a20_the_drain_is_after_every_measured_interval_sample(self):
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        finish = smoke.index("finishPreviewEvidenceSession()")
+        self.assertLess(smoke.index("const qint64 playedMs = playbackClock.elapsed();"), finish)
+        self.assertLess(smoke.index("const qint64 contactSheetMeasuredElapsedMs = playbackClock.elapsed();"), finish)
+        self.assertLess(smoke.index("preview_evidence::global().stopIntake();"),
+                        smoke.index("const qint64 playedMs = playbackClock.elapsed();"))
+
+    def test_a5_loaded_block_token_equals_the_producers_token(self):
+        exe = os.environ.get(FIXTURE_ENV)
+        if not exe or not Path(exe).is_file():
+            self.skipTest(f"SKIP no preview_evidence_fixture: set {FIXTURE_ENV}")
+        with tempfile.TemporaryDirectory() as t:
+            clip = Path(t) / "a.bin"
+            clip.write_bytes(CLIP_A_BYTES)
+            out = subprocess.run([exe, "--token-of", str(clip)], check=True, capture_output=True, text=True,
+                                 timeout=60).stdout.split()
+        self.assertEqual(out, [A, A])
+
+
 class FixtureDriftTests(unittest.TestCase):
     def test_fixture_regenerates_the_committed_sessions(self):
         exe = os.environ.get(FIXTURE_ENV)
@@ -329,12 +443,19 @@ def regenerate() -> int:
     if not exe or not Path(exe).is_file():
         print(f"set {FIXTURE_ENV} to a built preview_evidence_fixture", file=sys.stderr)
         return 2
-    for scenario in ["good"] + sorted(SCENARIOS):
-        target = GOLDEN / scenario
-        target.mkdir(parents=True, exist_ok=True)
-        for old in target.glob("*.jsonl"):
-            old.unlink()
-        run_fixture(exe, target, scenario)
+    # r2 (adversary A21 on 58c1e858): every scenario is generated into a scratch directory first; the committed set is
+    # replaced only after all of them were written, so a failing fixture leaves it untouched
+    with tempfile.TemporaryDirectory() as t:
+        scratch = Path(t)
+        for scenario in ["good"] + sorted(SCENARIOS):
+            run_fixture(exe, scratch / scenario, scenario)
+        for scenario in ["good"] + sorted(SCENARIOS):
+            target = GOLDEN / scenario
+            target.mkdir(parents=True, exist_ok=True)
+            for old in target.glob("*.jsonl"):
+                old.unlink()
+            for new in (scratch / scenario).glob("*.jsonl"):
+                (target / new.name).write_bytes(new.read_bytes())
     return 0
 
 

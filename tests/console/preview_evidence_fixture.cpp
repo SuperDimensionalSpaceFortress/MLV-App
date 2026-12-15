@@ -43,6 +43,7 @@ struct Args
 const char *const kScenarios[] = {
     "good", "stale-paint", "missing-paint", "digest-failure", "bad-aspect", "readback", "capture-readback",
     "silent-fallback", "gl-compute-claim", "cross-clip", "loop", "truncated", "self-check-mismatch",
+    "validation-readback", "offscreen-capture-failed", "dll-unresolved",
 };
 
 // The deterministic stand-in image for (clip, frame, actual scale) at the clip's display size, RGBA top row first.
@@ -74,21 +75,21 @@ public:
     Script(const Args &args, int scale, const QString &name, const QString &mutation)
         : m_args(args), m_scale(scale), m_mutation(mutation)
     {
+        // as the app: the DLL and the clip tokens are not known at open; they are set once loaded (r2, A3/A5)
         SessionHeader h;
         h.source = args.source;
         h.exeSha256 = args.exe;
-        h.dllSha256 = args.dll;
         h.host = args.host;
         h.pid = (name.startsWith(QStringLiteral("main")) ? 100 : 200) + scale;
         h.requestedScale = scale;
-        h.clips.insert(QStringLiteral("A"), args.a.token);
-        h.clips.insert(QStringLiteral("B"), args.b.token);
         QString error;
         if ( !m_writer.open(QDir(args.out).filePath(name), h, &error) )
         {
             std::fprintf(stderr, "open %s: %s\n", qPrintable(name), qPrintable(error));
             std::exit(3);
         }
+        m_writer.setClip(QStringLiteral("A"), args.a.token);
+        m_writer.setClip(QStringLiteral("B"), args.b.token);
     }
 
     const Clip &clip(const QString &token) const { return token == m_args.a.token ? m_args.a : m_args.b; }
@@ -100,8 +101,11 @@ public:
 
     // One presentation of `frame` of the loaded clip at `actual` scale on `route`; facts and paint reach the writer
     // in alternating order, as a paint-per-submit window (paint first) and a deferred paint (facts first) deliver them.
+    enum class Capture { None, Committed, Failed };   // an offscreen capture paint: swapped (committed) or not
+
     void present(qint64 frame, int actual, RouteKind route = RouteKind::TextureNoReadback, bool glCompute = false,
-                 const QString &fallback = QString(), int paintWidthDelta = 0, bool paint = true, bool digestOk = true)
+                 const QString &fallback = QString(), int paintWidthDelta = 0, bool paint = true, bool digestOk = true,
+                 bool validationReadback = false, Capture capture = Capture::None)
     {
         Presentation p;
         p.serial = m_nextSerial++;
@@ -109,8 +113,8 @@ public:
         p.frame = frame;
         p.requestedScale = m_scale;
         p.actualScale = actual;
-        classifyPresentation(route, glCompute, fallback, &p);
-        if ( route == RouteKind::Readback ) m_writer.noteProcessingReadback();
+        classifyPresentation(route, glCompute, fallback, &p, validationReadback);
+        if ( classifiedRoute(p) == RouteKind::Readback && m_writer.intakeOpen() ) m_writer.noteProcessingReadback();
         const Clip &c = clip(p.clipToken);
         PaintDigest d;
         d.serial = p.serial;
@@ -129,6 +133,16 @@ public:
         {
             m_writer.noteCaptureReadback();
             m_writer.noteDigestSelfCheck(!mutation("self-check-mismatch"), QStringLiteral("mismatch"));
+        }
+        if ( capture != Capture::None )
+        {
+            // GpuDisplayWindow::grabPresentedFramebufferIfActive: the facts are in, the capture paints offscreen, then
+            // either swaps (commit under the swapped serial) or fails its read (drop)
+            m_writer.notePresentation(p);
+            m_writer.holdOffscreenPaint(d);
+            if ( capture == Capture::Committed ) m_writer.commitOffscreenPaint(p.serial);
+            else m_writer.dropOffscreenPaint();
+            return;
         }
         const bool paintFirst = (p.serial % 2) == 0;
         if ( paint && paintFirst ) m_writer.notePaint(d);
@@ -171,7 +185,8 @@ public:
     quint64 reserveSerial() { return m_nextSerial++; }
     void captureReadback() { m_writer.noteCaptureReadback(); }
     void loop() { m_writer.loop(); }
-    void end() { m_writer.end(); }
+    // as the app: the DLL identity is the loaded module's, set at the end (r2, A3); "dll-unresolved" has none
+    void end() { m_writer.setDllSha256(mutation("dll-unresolved") ? QString() : m_args.dll); m_writer.end(); }
     bool mutation(const char *name) const { return m_mutation == QLatin1String(name); }
 
 private:
@@ -202,11 +217,16 @@ void mainSession(const Args &args, int s, const QString &mutation)
         else if ( m.mutation("gl-compute-claim") ) m.present(11, full, RouteKind::TextureNoReadback, true);
         else if ( m.mutation("digest-failure") ) m.present(11, full, RouteKind::TextureNoReadback, false, QString(), 0, true, false);
         else if ( m.mutation("bad-aspect") ) m.present(11, full, RouteKind::TextureNoReadback, false, QString(), -1);
+        else if ( m.mutation("offscreen-capture-failed") )
+            m.present(11, full, RouteKind::TextureNoReadback, false, QString(), 0, true, true, false, Script::Capture::Failed);
         else m.present(11, full);
         m.present(12, full);
     }
     m.phase("warm");
-    for ( qint64 f : { 10, 11, 12 } ) m.present(f, full);
+    m.present(10, full);
+    // a capture-triggered paint that the capture's swap put on screen counts like any other paint
+    m.present(11, full, RouteKind::TextureNoReadback, false, QString(), 0, true, true, false, Script::Capture::Committed);
+    m.present(12, full);
     m.phase("seek");
     m.seek(40);
     m.present(40, still);
@@ -244,6 +264,8 @@ void noReadbackSession(const Args &args, int s, const QString &mutation)
     n.phase("no-readback");
     n.present(30, full);
     if ( n.mutation("readback") ) n.present(31, full, RouteKind::Readback);
+    else if ( n.mutation("validation-readback") )   // texture route, but the output validation downloaded it
+        n.present(31, full, RouteKind::TextureNoReadback, false, QString(), 0, true, true, true);
     else n.present(31, full);
     if ( n.mutation("capture-readback") ) n.captureReadback();
     n.present(32, full, RouteKind::TextureNoReadback, false, QString(), 0, !n.mutation("missing-paint"));
@@ -268,6 +290,18 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     const QStringList a = app.arguments();
+    // --token-of FILE: the clip token from the path (clipTokenForFile) and from the MLVI block as loaded into memory
+    // (clipTokenForMlviBlock over the first 52 bytes, sizeof(mlv_file_hdr_t)), one per line
+    if ( a.size() == 3 && a[1] == QLatin1String("--token-of") )
+    {
+        QString error;
+        const QString fromPath = clipTokenForFile(a[2], &error);
+        QFile f(a[2]);
+        const QByteArray loaded = f.open(QIODevice::ReadOnly) ? f.read(52) : QByteArray();
+        std::printf("%s\n%s\n", qPrintable(fromPath.isEmpty() ? error : fromPath),
+                    qPrintable(clipTokenForMlviBlock(loaded)));
+        return 0;
+    }
     Args args;
     for ( int i = 1; i + 1 < a.size(); i += 2 )
     {
@@ -298,7 +332,8 @@ int main(int argc, char **argv)
     }
     // a failure scenario writes only the one session it mutates (scale 2); the test swaps it into the good set
     const bool noReadbackMutation = mutation == QLatin1String("readback") || mutation == QLatin1String("capture-readback")
-                                 || mutation == QLatin1String("missing-paint");
+                                 || mutation == QLatin1String("missing-paint")
+                                 || mutation == QLatin1String("validation-readback");
     if ( noReadbackMutation ) noReadbackSession(args, 2, mutation);
     else mainSession(args, 2, mutation);
     return 0;

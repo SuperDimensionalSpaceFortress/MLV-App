@@ -155,12 +155,26 @@ private:
     quint64 m_lastEmittedSerial = 0;
 };
 
+/* r2 (adversary A3/A5 on 58c1e858): the session is held in memory and written whole by end(), so the session record
+ * carries identities only known later -- the recon DLL the backend actually LOADED (setDllSha256, from its resolved
+ * module) and the token of the clip actually LOADED (setClip, from the opened clip's own MLVI). open() only reserves
+ * the new file. A session that never reaches end() leaves that file empty, which the producer refuses. */
 class Writer
 {
 public:
     bool open(const QString &path, const SessionHeader &header, QString *error);
     bool isOpen() const { return m_file.isOpen(); }
     QString path() const { return m_file.fileName(); }
+    void setDllSha256(const QString &sha256) { m_header.dllSha256 = sha256; }
+    void setClip(const QString &slot, const QString &token) { m_header.clips.insert(slot, token); }
+
+    /* r2 (adversary A2 on 58c1e858): a paint drawn inside an offscreen capture reaches the screen only if the capture's
+     * swap happens. Its paint is held, committed after that swap, and dropped when the capture fails, so a frame that
+     * never reached the screen can never discharge its presentation. */
+    void holdOffscreenPaint(const PaintDigest &d) { m_heldPaint = d; m_heldPaintValid = true; }
+    /* swappedSerial: the serial the capture's swap put on screen; a held paint of any other serial is dropped */
+    void commitOffscreenPaint(quint64 swappedSerial);
+    void dropOffscreenPaint() { m_heldPaintValid = false; }
 
     /* firstSerial: the first render request serial the newly loaded clip can receive. A presentation whose serial
      * is older belongs to the clip loaded before it (clipForSerial), so a stale present after a switch shows the
@@ -205,6 +219,10 @@ private:
     void writeEmitted(const PresentJoin::Emitted &e);
 
     QFile m_file;
+    SessionHeader m_header;
+    QByteArray m_records;   // every record after the session record, written by end()
+    PaintDigest m_heldPaint;
+    bool m_heldPaintValid = false;
     qint64 m_seq = 0;
     quint64 m_processingReadbacks = 0;
     quint64 m_captureReadbacks = 0;
@@ -227,7 +245,13 @@ enum class RouteKind { TextureNoReadback, Readback, Cpu };
 /* backend / route / reason for one presentation, shared by the app and the fixture. A CUDA frame at another scale
  * than requested is the declared clamp only on the texture route; a CPU frame keeps its own fallback reason (empty
  * stays empty, so the producer refuses a silent fallback); GL compute is named as itself, never as cuda. */
-void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p);
+/* r2 (adversary A1 on 58c1e858): hostValidationReadback -- the no-readback output validation
+ * (playbackGpuNoReadbackOutputValidationEnabled) downloads texture-route frames for its parity check, so such a frame is
+ * classified on the readback route, never as no-readback. */
+void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p,
+                          bool hostValidationReadback = false);
+/* The route a frame is counted on after classifyPresentation (Readback counts a processing readback). */
+RouteKind classifiedRoute(const Presentation &p);
 
 /* The process-wide writer the app uses; enabled() is false until a run opens it. */
 Writer &global();
@@ -235,6 +259,9 @@ bool enabled();
 
 /* First 16 hex of sha256("mlvapp.preview-clip.v1\0" + the clip's MLVI block), as the producer recomputes it. */
 QString clipTokenForFile(const QString &path, QString *error);
+/* The same token over an MLVI block already in memory (the opened clip's own header); empty unless the block's
+ * blockSize field equals its length, which is the only case where it is the file's whole first block. */
+QString clipTokenForMlviBlock(const QByteArray &block);
 /* Lowercase hex sha256 of a whole file; empty on any error. */
 QString fileSha256(const QString &path);
 /* "bachelor" / "ultra-magnus" from a machine name; otherwise the lowercased name (refused downstream). */

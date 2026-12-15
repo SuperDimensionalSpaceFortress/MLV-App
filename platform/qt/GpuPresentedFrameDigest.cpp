@@ -320,12 +320,15 @@ bool GpuPresentedFrameDigest::digestTarget(QOpenGLContext *ctx, QString *sha256H
     // The only transfer: 32 bytes of digest.
     gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_outBuffer);
     QString hex;
+    bool unmapped = false;
     if ( const void *mapped = gl->glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 32, GL_MAP_READ_BIT) )
     {
         const unsigned int *words = static_cast<const unsigned int *>(mapped);
         for ( int i = 0; i < 8; ++i ) hex += QStringLiteral("%1").arg(words[i], 8, 16, QLatin1Char('0'));
-        gl->glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        // r2 (adversary A18 on 58c1e858): GL_FALSE means the store was corrupted while mapped: the words are not the digest
+        unmapped = gl->glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE;
     }
+    if ( !unmapped ) hex.clear();
     gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     gl->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
     gl->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, 0);
@@ -335,7 +338,7 @@ bool GpuPresentedFrameDigest::digestTarget(QOpenGLContext *ctx, QString *sha256H
     if ( hex.size() != 64 || error != GL_NO_ERROR )
     {
         if ( failure )
-            *failure = hex.size() != 64 ? QStringLiteral("gpu_digest_map_failed")
+            *failure = hex.size() != 64 ? QStringLiteral("gpu_digest_map_or_unmap_failed")
                                         : QStringLiteral("gpu_digest_gl_error_0x%1").arg(error, 0, 16);
         return false;
     }

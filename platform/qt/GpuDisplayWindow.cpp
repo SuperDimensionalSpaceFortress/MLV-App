@@ -3022,6 +3022,7 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
 
     if ( !win->m_captureReadbackSucceeded )
     {
+        if ( preview_evidence::enabled() ) preview_evidence::global().dropOffscreenPaint();   // never swapped: not on screen
         if ( madeCurrent ) win->doneCurrent();
         if ( reason ) *reason = win->m_captureReadbackError.isEmpty()
             ? QStringLiteral("GPU window framebuffer readback failed")
@@ -3035,6 +3036,8 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
     swapOutsidePaintEventAndRecord(win, glContext);
     if ( win->m_presentedSerialValid ) playback_paint_credit::notePainted( win->m_presentedSerial );   // r29: presented by that swap
     win->m_composedPaint.notePaint( win->m_presentedSerialValid ? win->m_presentedSerial : 0 );   // r30: composed by that swap
+    if ( preview_evidence::enabled() )   // on screen through that swap
+        preview_evidence::global().commitOffscreenPaint( win->m_presentedSerialValid ? win->m_presentedSerial : 0 );
     if ( madeCurrent ) win->doneCurrent();
 
     if ( outImage ) *outImage = win->m_captureReadbackImage;
@@ -3859,7 +3862,10 @@ void GpuDisplayWindow::paintGL()
                 : QString();
             evidence.noteDigestSelfCheck(read && reference == paint.sha256, read ? QStringLiteral("mismatch") : readFailure);
         }
-        evidence.notePaint(paint);
+        // r2 (adversary A2 on 58c1e858): a capture's offscreen paint reaches the screen only through the capture's own
+        // swap; it is held until then (grabPresentedFramebufferIfActive commits or drops it), never taken as painted
+        if ( playback_paint_credit::paintIsComposed() ) evidence.notePaint(paint);
+        else evidence.holdOffscreenPaint(paint);
     }
 
     if ( !m_loggedPresented )

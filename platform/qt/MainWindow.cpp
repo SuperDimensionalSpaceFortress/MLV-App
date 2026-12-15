@@ -11477,6 +11477,13 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
         *reason = QStringLiteral( "ZEBRAS_NOT_OFF (pass --no-zebras)" );
         return false;
     }
+    // r2 (adversary A1 on 58c1e858): the output validation reads texture-route frames back; a no-readback session is
+    // refused with it on rather than recording frames it downloaded
+    if( phase == QStringLiteral( "no-readback" ) && playbackGpuNoReadbackOutputValidationEnabled() )
+    {
+        *reason = QStringLiteral( "OUTPUT_VALIDATION_READS_BACK (unset MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT)" );
+        return false;
+    }
     QString tokenError;
     const QString token = preview_evidence::clipTokenForFile( options.inputPath, &tokenError );
     if( token.isEmpty() )
@@ -11487,11 +11494,11 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
     preview_evidence::SessionHeader header;
     header.source = preview_evidence::sourceFromBuildStamp( kMlvAppBuildStamp );
     header.exeSha256 = preview_evidence::fileSha256( QCoreApplication::applicationFilePath() );
-    header.dllSha256 = preview_evidence::fileSha256( qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_DLL" ) );
+    // r2 (adversary A3/A5 on 58c1e858): the recon DLL hash comes from the module the backend actually loaded, and the
+    // clip token from the clip actually opened; both are set later (finishPreviewEvidenceSession, runGuiPlaybackSmoke)
     header.host = preview_evidence::venueHostForMachineName( QSysInfo::machineHostName() );
     header.pid = QCoreApplication::applicationPid();
     header.requestedScale = playbackScaleFactorPolicyDecision();
-    header.clips.insert( QStringLiteral( "A" ), token );
     QString openError;
     if( !preview_evidence::global().open( options.previewEvidencePath, header, &openError ) )
     {
@@ -11514,6 +11521,14 @@ bool MainWindow::finishPreviewEvidenceSession()
     while( writer.pendingCount() > 0 && drain.elapsed() < 3000 )
         qApp->processEvents( QEventLoop::AllEvents, 20 );
     if( m_playbackSmokeWrapped ) writer.loop();   // never expected (Loop is forced off); the producer refuses it
+    // r2 (adversary A3 on 58c1e858): the DLL identity is the module the recon backend actually LOADED (its resolved
+    // path), never a path from the environment; no loaded backend leaves it empty, which the producer refuses
+    llrpGpuPlaybackReconBackendInfo_t backendInfo;
+    memset( &backendInfo, 0, sizeof( backendInfo ) );
+    const bool backendKnown = llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo, 500 ) != 0
+                           && backendInfo.available && backendInfo.resolved_path[0] != '\0';
+    writer.setDllSha256( backendKnown
+        ? preview_evidence::fileSha256( QString::fromLocal8Bit( backendInfo.resolved_path ) ) : QString() );
     const int presents = writer.presentsWritten();
     const int unpainted = writer.unpaintedWritten();
     const bool ok = writer.end();
@@ -11612,8 +11627,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     show();
     qApp->processEvents( QEventLoop::AllEvents );
 
-    if( preview_evidence::enabled() )
-        preview_evidence::global().clipOpen( previewEvidenceTokenA, m_nextRenderRequestSerial );
+    const quint64 previewEvidenceFirstSerial = m_nextRenderRequestSerial;   // the first request the opened clip can get
     openMlvSet( QStringList() << inputInfo.absoluteFilePath() );
     forceLookAssistOffForSmoke();
     if( !m_pMlvObject || !m_fileLoaded )
@@ -11621,6 +11635,21 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         err << "[GUI-SMOKE] ERROR: failed to open clip: "
             << inputInfo.absoluteFilePath() << "\n";
         return 4;
+    }
+    // r2 (adversary A5 on 58c1e858): the token is the OPENED clip's own MLVI (the object the frames come from), and it
+    // must equal the token read from the path before the open; a clip replaced in between ends the run
+    if( preview_evidence::enabled() )
+    {
+        const QString loadedToken = preview_evidence::clipTokenForMlviBlock(
+            QByteArray( reinterpret_cast<const char *>( &m_pMlvObject->MLVI ), static_cast<int>( sizeof( m_pMlvObject->MLVI ) ) ) );
+        if( loadedToken.isEmpty() || loadedToken != previewEvidenceTokenA )
+        {
+            err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE CLIP_CHANGED_DURING_OPEN (the opened clip's MLVI is not the one read "
+                   "before the open)\n";
+            return 2;
+        }
+        preview_evidence::global().setClip( QStringLiteral( "A" ), loadedToken );
+        preview_evidence::global().clipOpen( loadedToken, previewEvidenceFirstSerial );
     }
 
     // PLAYBACK-CLIP-LENGTH-ENFORCE-1 round 2: a launch-only probe opens the clip and returns. It NEVER
@@ -12954,13 +12983,9 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     }
     m_pacedMeasuredHoldSession = 0;
     endMeasuredDispatchLoop();
-    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the phase takes no presentation after the measured window; the ones
-    // already presented get their paints, then the session ends (an unpainted one is written as such, never dropped).
-    if( preview_evidence::enabled() && !finishPreviewEvidenceSession() )
-    {
-        err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << preview_evidence::global().lastError() << "\n";
-        return 2;
-    }
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the phase takes no presentation after the measured window. r2 (adversary
+    // A20 on 58c1e858): nothing waits here; the paint drain and the end run after the measured interval is sampled below.
+    if( preview_evidence::enabled() ) preview_evidence::global().stopIntake();
     const qint64 playedMs = playbackClock.elapsed();
     // LOOK-LABEL-PLAYBACK-INFO-1: what the corner drew while playing (the last sample the fps hook took, <= 4 Hz).
     qInfo().noquote()
@@ -13030,6 +13055,13 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // once, so the span becomes cutIn..cutOut: the same two settings values on every host,
     // never a presented-frame artifact that can differ run to run.
     const qint64 contactSheetMeasuredElapsedMs = playbackClock.elapsed();
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 (adversary A20 on 58c1e858): the presentations already taken get the paints
+    // they are owed, then the session ends -- after every sample of the measured interval, so the drain is never in it
+    if( preview_evidence::enabled() && !finishPreviewEvidenceSession() )
+    {
+        err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << preview_evidence::global().lastError() << "\n";
+        return 2;
+    }
     const bool contactSheetSpanWrapped = m_playbackSmokeWrapped;
     int contactSheetStartFrame = options.startFrame;
     int contactSheetEndFrame = m_playbackSmokeLastPresentedFrame >= 0
@@ -42848,10 +42880,14 @@ void MainWindow::notePreviewEvidencePresentation( uint64_t displayFrame,
     // clamp included); a host-presented frame carries the scale the renderer actually applied.
     if( route != preview_evidence::RouteKind::TextureNoReadback && readyFrame.playbackScaleFactorActive > 0 )
         p.actualScale = readyFrame.playbackScaleFactorActive;
-    preview_evidence::classifyPresentation( route, playback_backend::openGlComputeRequested(), fallbackReason, &p );
+    // r2 (adversary A1 on 58c1e858): the no-readback output validation downloads texture-route frames for its parity
+    // check, so with it on those frames are classified (and counted) on the readback route
+    preview_evidence::classifyPresentation( route, playback_backend::openGlComputeRequested(), fallbackReason, &p,
+                                            playbackGpuNoReadbackOutputValidationEnabled() );
     // a frame read back for the host presenter is a processing readback of the open phase; frames after the
     // measured window (taken by no phase) are not counted into it
-    if( route == preview_evidence::RouteKind::Readback && writer.intakeOpen() ) writer.noteProcessingReadback();
+    if( preview_evidence::classifiedRoute( p ) == preview_evidence::RouteKind::Readback && writer.intakeOpen() )
+        writer.noteProcessingReadback();
     writer.notePresentation( p );
 }
 
