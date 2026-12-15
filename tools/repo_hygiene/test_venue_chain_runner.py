@@ -2927,6 +2927,35 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             want = "NONE" if b in spec["criteria"].get("supplementary", {}) else "NO_SUPPLEMENTARY_CRITERIA"
             self.assertEqual(skip(real, b), want, b)
 
+    def test_supp_backend_membership_is_the_legs_own_in_any_letter_case(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 advisory A8): the supplementary skip judged backend membership with -cnotcontains, so a backend the leg
+        itself runs (Invoke-VenueLeg.ps1 and the shared Get-VenueLegSpecRefusal compare with -notin, ignoring letter case) read BACKEND_NOT_IN_SPEC. Membership is now
+        the leg's own: a spelling the shared predicate admits is a member here, and one it refuses (BAD_BACKEND) is BACKEND_NOT_IN_SPEC."""
+        lower = self.case / "lower.json"
+        lower.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "lower", "backends": ["cuda", "cpu"], "criteria": {"acceptance": {"cuda": [], "cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        upper = self.case / "upper.json"   # the spec spells the backend in capitals; the leg is asked for it in lower case
+        upper.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "upper", "backends": ["cuda", "CPU"], "criteria": {"acceptance": {"cuda": [], "CPU": []}, "supplementary": {"CPU": []}}}), encoding="utf-8")
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        for path, backend, want in ((lower, "CPU", "NONE"), (lower, "Cpu", "NONE"), (lower, "CUDA", "NO_SUPPLEMENTARY_CRITERIA"), (upper, "cpu", "NONE"),
+                                    (lower, "gpu", "BACKEND_NOT_IN_SPEC"), (lower, "cpu", "NONE")):
+            with self.subTest(spec=path.name, backend=backend):
+                got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueSupplementarySpecSkip -SpecPath '{path}' -Backend '{backend}'; if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
+                self.assertEqual(got, want)
+                # parity: the leg's own predicate refuses the backend (BAD_BACKEND) exactly when the supplementary skip says it is not in the spec
+                code = pwsh_text(f"Import-Module '{mod}' -Force -DisableNameChecking; $b = [IO.File]::ReadAllBytes('{path}'); $c = [string](Get-VenueLegSpecRefusal -Bytes $b -Path '{path}' -Backend '{backend}' -PlannedLegType 'playback').code; if ($c) {{ $c }} else {{ 'OK' }}")
+                self.assertEqual(code == "BAD_BACKEND", want == "BACKEND_NOT_IN_SPEC", f"leg predicate code={code} supplementary skip={got}")
+
+    def test_a_chain_asked_for_backend_CPU_still_offers_the_leg_on_ultra_magnus(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1: Invoke-VenueChain -Backend CPU passes its ValidateSet and the Bachelor leg runs, but the supplementary skip read it as
+        BACKEND_NOT_IN_SPEC, so the offer was skipped and the census dropped ultra-magnus's claim file from its outputs. The leg is offered there as with -Backend cpu."""
+        rd = self.case / "lane-CPU-UPPER"
+        r = self.run_chain(rd, [self.specs[0]], "-Backend", "CPU")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor"), ("sp-a.json", "ultra-magnus")])
+        log = self.chain_log(rd)
+        self.assertEqual([l for l in log if "BACKEND_NOT_IN_SPEC" in l], [], log)
+        self.assertEqual(len([l for l in log if " SUPPLEMENTARY_RAN " in l]), 1, log)
+
     def test_bounded_process_kills_a_child_past_its_timeout(self) -> None:
         t0 = time.time()
         out = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 2; \"$($r.timedOut) [$($r.exit)]\"")
