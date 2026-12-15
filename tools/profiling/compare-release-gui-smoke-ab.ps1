@@ -18,6 +18,9 @@ $ErrorActionPreference = "Stop"
 # gap: this comparator's own list used to omit capture-invalid and capture-too-dark, so an
 # A/B leg with an unusable or artifacted capture could still report PASS.
 . (Join-Path $PSScriptRoot 'gui-smoke-color-artifact-scan.ps1')
+# ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 r1 pass 2 (adversary A3): the record-body rule the producer parses with (Get-GuiSmokeLogRecordBody).
+# This script's own Convert-PlaybackLogLineToObject, defined below, replaces the gate's for this comparator's numeric reading.
+. (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (sol r5 B1): the host-load block is judged by the venue reader's ONE strict rule (VenueChain.psm1
 # ConvertFrom-VenueSmokeHostLoad and Get-VenueReferenceHostLoadRefusal), never by a second, looser parser here.
 Import-Module (Join-Path $PSScriptRoot 'dual-venue\VenueChain.psm1') -Function ConvertFrom-VenueSmokeHostLoad, Get-VenueReferenceHostLoadRefusal, ConvertFrom-VenueSmokeResultText -DisableNameChecking
@@ -194,7 +197,13 @@ function Convert-PlaybackLogLineToObject {
     param([string]$Line)
 
     $result = [ordered]@{}
-    $matches = [regex]::Matches($Line, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
+    # ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 r1 pass 2 (adversary A3 on 2faf8a1a): the producer (run-release-gui-smoke.ps1, through the gate's
+    # converter) parses each raw line as its record BODY, so this comparator reads the same body by the same rule
+    # (Get-GuiSmokeLogRecordBody, gui-smoke-length-gate.ps1): a key=value in the Qt location path never adds or overrides a field, and an
+    # unreadable tail yields no field, exactly as the producer recorded it.
+    $body = Get-GuiSmokeLogRecordBody -Line $Line
+    if ($null -eq $body -or $body.EndsWith(' (LOCATION_UNREADABLE)', [StringComparison]::Ordinal)) { return [pscustomobject]$result }
+    $matches = [regex]::Matches($body, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
     foreach ($match in $matches) {
         $key = $match.Groups["key"].Value
         $rawValue = $match.Groups["value"].Value.Trim('"')

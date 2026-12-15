@@ -1746,7 +1746,6 @@ class LogRecordBodyParityTests(unittest.TestCase):
         "playback_smoke.summary session=1 source_advanced=1 (C:/build x)/M.cpp:7)",
         "playback_smoke.summary session=1 source_advanced=1 (C:/b x/M.cpp:1) trailing",
         "playback_smoke.summary session=1 source_advanced=1 (settings_store=venue)",
-        'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)" (C:/b x/M.cpp:3)',
         'playback_smoke.summary session=1 note="unclosed ( value source_advanced=9 (C:/b x/M.cpp:3)',
         'playback_smoke.summary session=1 note="x"y (z)" source_advanced=2 (C:/b x/M.cpp:3)',
         'gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" (a:1)',
@@ -1754,16 +1753,112 @@ class LogRecordBodyParityTests(unittest.TestCase):
         'playback_smoke.summary xgui_fps_status_text="Playback: 24 fps (59.94 -> 24)" source_advanced=3 (C:/b x/M.cpp:3)',
         'playback_smoke.summary gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" a=1 gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" b=2 (C:/b x/M.cpp:3)',
         "gpu.reject reason=transform (upside down) enabled source_advanced=4 (C:/b x/M.cpp:3)",
+        "gpu.reject gpu_preview_processing_reject_reason=transform (upside down) enabledx a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject xgpu_preview_processing_reject_reason=transform (upside down) enabled a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject a=1 (C:/b gpu_preview_processing_reject_reason=transform (upside down) enabled source_advanced=9 x/M.cpp:3)",
+        'playback_smoke.summary session=1 a=1 (C:/b x="y (z" source_advanced=600 w/M.cpp:1)',
         '="lead ( paren" a=1 (C:/b x/M.cpp:3)',
         "trailing paren only )",
         "a=1 (",
     ]
 
-    def test_parity_the_gate_and_the_dual_venue_runner_cut_every_line_the_same(self) -> None:
-        got = self._run(
+    # The two DECLARED divergences from Get-DvLogRecordBody (r1 pass 2, adversary A1 / A2 on 2faf8a1a; Get-GuiSmokeLocationOpenIndex documents
+    # them): the gate steps over a quoted value that holds `=` (its tokenizer reads `<key>="<text>"` as one token) and the app's one unquoted
+    # body group `gpu_preview_processing_reject_reason=transform (upside down) enabled`. Each row: line -> the gate's body (Dv cuts earlier).
+    A1_SCREENSHOT = ('interaction_trace event=gui_smoke.screenshot path="C:/shots/day (take=2)/clip.png" width=1920 height=1080 '
+                     'method=app_internal_presented_pixmap bytes=42 frame=7 serial=9 generation=1')
+    A2_VISUAL = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 scale_request=2 quality_mode=1 "
+                 "gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=cinematic")
+    SUFFIX = " (C:/build/MainWindow.cpp:1749)"
+    DIVERGENT = {
+        A1_SCREENSHOT: A1_SCREENSHOT,
+        A1_SCREENSHOT + SUFFIX: A1_SCREENSHOT,
+        A2_VISUAL: A2_VISUAL,
+        A2_VISUAL + SUFFIX: A2_VISUAL,
+        'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)" (C:/b x/M.cpp:3)':
+            'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)"',
+    }
+
+    def _bodies(self, lines: list[str]) -> list[dict]:
+        return self._run(
             f". {_q(GATE)}; Import-Module {_q(self.DV_MODULE)} -Force -DisableNameChecking; "
             "$out = @(foreach ($l in $lines) { [ordered]@{ line = [string]$l; gate = (Get-GuiSmokeLogRecordBody -Line ([string]$l)); "
-            "dv = (Get-DvLogRecordBody -Line ([string]$l)) } })", self.PARITY_LINES)
+            "dv = (Get-DvLogRecordBody -Line ([string]$l)) } })", lines)
+
+    def test_parity_the_declared_divergences_are_exactly_these(self) -> None:
+        got = self._bodies(list(self.DIVERGENT))
+        self.assertEqual(len(got), len(self.DIVERGENT))
+        for row in got:
+            with self.subTest(line=row["line"]):
+                self.assertEqual(row["gate"], self.DIVERGENT[row["line"]], row)
+                self.assertNotEqual(row["dv"], row["gate"], "no longer a divergence: drop the row and the documented exception")
+
+    def test_red_a1_a_quoted_path_holding_an_equals_sign_keeps_every_screenshot_field(self) -> None:
+        """r1 pass 2 adversary A1 on 2faf8a1a, its input: the screenshot event lost method/frame/serial (the runner then said the capture
+        event was missing) because the quoted path's ` (` was taken for the location."""
+        want = {"event": "gui_smoke.screenshot", "path": "C:/shots/day (take=2)/clip.png", "width": 1920, "height": 1080,
+                "method": "app_internal_presented_pixmap", "bytes": 42, "frame": 7, "serial": 9, "generation": 1}
+        window = (self.A1_SCREENSHOT.replace("gui_smoke.screenshot", "gui_smoke.window_screenshot")
+                  + ' fps_status="Playback: 24 fps"' + self.SUFFIX)
+        for got in self._convert(self.A1_SCREENSHOT, self.A1_SCREENSHOT + self.SUFFIX, window):
+            with self.subTest(got=got):
+                self.assertEqual(got.get("path"), want["path"], got)
+                self.assertEqual(got.get("method"), want["method"], got)
+                self.assertEqual((got.get("frame"), got.get("serial"), got.get("generation")), (7, 9, 1), got)
+        self.assertEqual(self._convert(self.A1_SCREENSHOT)[0], want)
+        self.assertEqual(self._convert(window)[0].get("fps_status"), "Playback: 24 fps")
+
+    def test_red_a2_the_unquoted_reject_reason_keeps_the_visual_state_fields(self) -> None:
+        """r1 pass 2 adversary A2 on 2faf8a1a, its input: gui_smoke.visual_state read empty (quality_mode compared as 0) or lost
+        look_assist_flavor because the reject reason's ` (upside down)` was taken for the location."""
+        for line in (self.A2_VISUAL, self.A2_VISUAL + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got.get("quality_mode"), 1, got)
+                self.assertEqual(got.get("look_assist_flavor"), "cinematic", got)
+                self.assertEqual(got.get("gpu_preview_processing_reject_reason"), "transform", got)
+        # the group is recognised only in its place: a location path holding it is still the location and supplies nothing
+        (got,) = self._convert("gui_smoke.visual_state quality_mode=1 (C:/b gpu_preview_processing_reject_reason=transform (upside down) enabled "
+                               "quality_mode=0 x/M.cpp:3)")
+        self.assertEqual(got, {"quality_mode": 1})
+
+    def test_red_a3_the_ab_comparator_reads_the_same_body_as_the_producer(self) -> None:
+        """r1 pass 2 adversary A3 on 2faf8a1a, its input: a visual-state line whose location path holds build_tag=42. The producer (the gate's
+        converter) records no build_tag; the comparator's own converter must read the same fields, or it throws 'visual state differs'."""
+        source = (PROFILING / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
+        self.assertIn(". (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')", source, "the comparator no longer loads the body rule")
+        start = source.index("function Convert-PlaybackLogLineToObject {")
+        compare_fn = source[start:source.index("\nfunction ", start + 1)]
+        lines = [self.A2_VISUAL + " (C:/build build_tag=42 x/MainWindow.cpp:1749)",
+                 "playback_smoke.summary session=3 presented_frames=900 (C:/b presented_frames=0 x/M.cpp:1)",
+                 self.A1_SCREENSHOT + " (C:/b serial=0 x/M.cpp:1)",
+                 "playback_smoke.summary session=3 presented_frames=900 (C:/x)"]
+        with tempfile.TemporaryDirectory(prefix="ab-compare-fn-") as tmp:
+            fn = Path(tmp) / "compare-fn.ps1"
+            fn.write_text(compare_fn, encoding="utf-8")
+            got = self._run(
+                f". {_q(GATE)}; $producer = @(foreach ($l in $lines) {{ ConvertTo-Json -Compress -InputObject (Convert-PlaybackLogLineToObject -Line ([string]$l)) }}); "
+                f". {_q(fn)}; $out = @(for ($i = 0; $i -lt $lines.Count; $i++) {{ [ordered]@{{ producer = ($producer[$i] | ConvertFrom-Json); "
+                "comparator = (Convert-PlaybackLogLineToObject -Line ([string]$lines[$i])) } })", lines)
+        for line, row in zip(lines, got):
+            with self.subTest(line=line):
+                self.assertEqual(set(row["comparator"]), set(row["producer"]), row)
+                self.assertNotIn("build_tag", row["comparator"])
+        self.assertEqual(got[1]["comparator"]["presented_frames"], 900)
+        self.assertEqual(got[2]["comparator"]["serial"], 9)
+        self.assertEqual(got[3]["comparator"], {})
+
+    def test_red_a6_a7_the_conform_helper_is_bounded_and_never_throws(self) -> None:
+        """r1 pass 2 adversary A6 / A7 on 2faf8a1a: an index outside the line is no group (no throw), and a huge digit run is refused in O(1)."""
+        got = self._run(
+            f". {_q(GATE)}; $big = ' (' + ('9' * 200000) + ' -> 24)' + [char]34; "
+            "$conformed = 'gui_fps_status_text=' + [char]34 + 'Playback: 24 fps (59.94 -> 24)' + [char]34; "
+            "$out = @((Test-GuiSmokeConformStatusGroupAt -Line 'x' -Index -1), (Test-GuiSmokeConformStatusGroupAt -Line 'x' -Index 2), "
+            "(Test-GuiSmokeConformStatusGroupAt -Line $big -Index 0), (Test-GuiSmokeConformStatusGroupAt -Line $conformed -Index 37))", [])
+        self.assertEqual(got, [False, False, False, True])
+
+    def test_parity_the_gate_and_the_dual_venue_runner_cut_every_line_the_same(self) -> None:
+        got = self._bodies(self.PARITY_LINES)
         self.assertEqual(len(got), len(self.PARITY_LINES))
         classes = set()
         for row in got:

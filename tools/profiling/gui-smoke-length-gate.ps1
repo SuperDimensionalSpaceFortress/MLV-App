@@ -572,17 +572,43 @@ function Get-GuiSmokeRefusalReason {
 # ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 (r19 adversary af002fce A1, the length-gate sibling left OPEN by #811): the record-body rule of
 # DualVenueRunner.psm1 (Test-DvConformStatusGroupAt, Get-DvLocationOpenIndex, Get-DvLogRecordBody), MIRRORED here because the gate is
 # dot-sourced by launchers and staged kits that cannot import that module (the same reason the conform proof is mirrored above). A parity
-# test executes both carriers on one table (test_playback_clip_length_gate.py LogRecordBodyParityTests); change them together.
+# test executes both carriers on one table (test_playback_clip_length_gate.py LogRecordBodyParityTests); change them together. The two
+# DECLARED divergences (a quoted value holding `=`, the app's unquoted reject-reason group) are listed at Get-GuiSmokeLocationOpenIndex.
+# compare-release-gui-smoke-ab.ps1 reads the same raw lines through Get-GuiSmokeLogRecordBody too, so producer and comparator agree.
 # What Get-GuiSmokeLogRecordBody puts in place of a location it cannot read: no `=` and no record marker, so it supplies no field.
 $script:GuiSmokeLocationUnreadable = ' (LOCATION_UNREADABLE)'
-$script:GuiSmokeConformStatusGroup = [regex]::new('\G \((?:[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?) -> (?:[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?)\)"', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# r1 pass 2 (adversary A7 on 2faf8a1a): every number in the group is length-bounded (the app prints QString::number(x, 'g', 5)), so one
+# call is O(1) whatever the line holds.
+$script:GuiSmokeConformStatusGroup = [regex]::new('\G \((?:[0-9]{1,16}(?:\.[0-9]{1,16})?(?:e[+-][0-9]{1,4})?) -> (?:[0-9]{1,16}(?:\.[0-9]{1,16})?(?:e[+-][0-9]{1,4})?)\)"', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 $script:GuiSmokeConformStatusKey = 'gui_fps_status_text="Playback: '
 $script:GuiSmokeConformStatusMeasured = [regex]::new('^[0-9]+(?:\.[0-9])? fps$', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# r1 pass 2 (adversary A2 on 2faf8a1a): the ONE unquoted ` (` the app writes inside a record body. GpuPreviewProcessing.cpp rejects an Upside
+# Down transform with the reason "transform (upside down) enabled", and gui_smoke.visual_state prints it raw
+# (`gpu_preview_processing_reject_reason=%47`, MainWindow.cpp). The group is recognised only in that exact place: directly after
+# `gpu_preview_processing_reject_reason=transform` (the key at the line start or after a space) and followed by a space or the line end.
+# A location path that merely holds the text is never reached: the location's own ` (` comes first.
+$script:GuiSmokeRejectReasonKey = 'gpu_preview_processing_reject_reason=transform'
+$script:GuiSmokeRejectReasonGroup = ' (upside down) enabled'
+
+function Test-GuiSmokeKnownBodyParenAt {
+    # r1 pass 2 (adversary A2): is the ` (` at $Index the app's unquoted reject-reason group above, not a Qt location? O(1).
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
+    $keyLength = $script:GuiSmokeRejectReasonKey.Length
+    $end = $Index + $script:GuiSmokeRejectReasonGroup.Length
+    if ($Index -lt $keyLength -or $end -gt $Line.Length) { return $false }
+    if ([string]::CompareOrdinal($Line, $Index, $script:GuiSmokeRejectReasonGroup, 0, $script:GuiSmokeRejectReasonGroup.Length) -ne 0) { return $false }
+    if ($end -lt $Line.Length -and $Line[$end] -cne [char]' ') { return $false }
+    $keyAt = $Index - $keyLength
+    if ([string]::CompareOrdinal($Line, $keyAt, $script:GuiSmokeRejectReasonKey, 0, $keyLength) -ne 0) { return $false }
+    $keyAt -eq 0 -or $Line[$keyAt - 1] -ceq [char]' '
+}
 
 function Test-GuiSmokeConformStatusGroupAt {
     # Mirror of Test-DvConformStatusGroupAt: is the ` (` at $Index the conform group the app writes inside its own
     # gui_fps_status_text="Playback: <n> fps (<clip> -> <rate>)" value, not a Qt location? Bounded look-back (96 characters), so O(1).
-    param([Parameter(Mandatory = $true)][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
+    # r1 pass 2 (adversary A6 on 2faf8a1a): an index outside the line is no group (Regex.Match would throw on it)
+    if ($Index -lt 0 -or $Index -ge $Line.Length) { return $false }
     if (-not $script:GuiSmokeConformStatusGroup.Match($Line, $Index).Success) { return $false }
     $from = [Math]::Max(0, $Index - 96)
     $before = $Line.Substring($from, $Index - $from)
@@ -594,8 +620,14 @@ function Test-GuiSmokeConformStatusGroupAt {
 
 function Get-GuiSmokeLocationOpenIndex {
     # Mirror of Get-DvLocationOpenIndex: the index of the ` (` that starts the Qt location, or -1 when the line has none. A ` (` inside a
-    # `<key>="<text>"` value (key at the line start or after a space, closed by the first `"` that ends the line or precedes a space, and
-    # holding no `=`) is never the location; the conform status group is stepped over once, in its place. Linear: each IndexOf is reused.
+    # `<key>="<text>"` value (key at the line start or after a space, closed by the first `"` that ends the line or precedes a space) is never
+    # the location; the conform status group is stepped over once, in its place. Linear: each IndexOf is reused.
+    # TWO DECLARED DIVERGENCES from the Dv rule (r1 pass 2, adversary A1 and A2 on 2faf8a1a; LogRecordBodyParityTests pins both):
+    # (1) a quoted value is stepped over EVEN when it holds `=` (gui_smoke.screenshot path="C:/shots/day (take=2)/clip.png"). The Dv rule
+    #     refuses that because its readers match keys anywhere in a body; Convert-PlaybackLogLineToObject's tokenizer reads `<key>="<text>"`
+    #     as ONE token, so an `=` inside the quotes never becomes a field here.
+    # (2) the app's one unquoted body group, `gpu_preview_processing_reject_reason=transform (upside down) enabled`, is stepped over in its
+    #     place (Test-GuiSmokeKnownBodyParenAt). The Dv rule cuts there and refuses through Get-DvLogRecordDiscardedText instead.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
     $n = $Line.Length
     $i = 0
@@ -611,12 +643,13 @@ function Get-GuiSmokeLocationOpenIndex {
             while ($k -ge 0 -and (($Line[$k] -ge [char]'A' -and $Line[$k] -le [char]'Z') -or ($Line[$k] -ge [char]'a' -and $Line[$k] -le [char]'z') -or ($Line[$k] -ge [char]'0' -and $Line[$k] -le [char]'9') -or $Line[$k] -ceq [char]'_')) { $k-- }
             if ($k -lt $q - 1 -and ($k -lt 0 -or $Line[$k] -ceq [char]' ')) {
                 $c = $Line.IndexOf('"', $q + 2, [StringComparison]::Ordinal)
-                if ($c -ge 0 -and ($c -eq $n - 1 -or $Line[$c + 1] -ceq [char]' ') -and $Line.IndexOf('=', $q + 2, $c - $q - 2, [StringComparison]::Ordinal) -lt 0) { $i = $c + 1; continue }
+                if ($c -ge 0 -and ($c -eq $n - 1 -or $Line[$c + 1] -ceq [char]' ')) { $i = $c + 1; continue }
             }
             $i = $q + 2
             continue
         }
         if (-not $conformSkipped -and (Test-GuiSmokeConformStatusGroupAt -Line $Line -Index $p)) { $conformSkipped = $true; $i = $p + 2; continue }
+        if (Test-GuiSmokeKnownBodyParenAt -Line $Line -Index $p) { $i = $p + 2; continue }
         return $p
     }
     -1
