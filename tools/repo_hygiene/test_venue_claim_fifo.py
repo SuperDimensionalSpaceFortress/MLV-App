@@ -2409,6 +2409,76 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         r = self.ps(self.BUSY_HOLDER)
         self.assertEqual((r["b1"], r["b1Granted"]), ("TAKEN", True), "an unreadable ticket's phase is unknown: it is not ready, so it cannot block")
 
+    # The race test's 60 s HANG bound, in its two shapes: the PowerShell wait (every hold and the publish wait) and the python updater-ready wait. Each looks for its signal FIRST
+    # and reads the clock AFTER the look, so a signal first SEEN at or past the bound fails however long one look or one poll sleep takes (adversary d4e4e272 A1 and its sibling).
+    HANG_WAIT = "while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}"
+    HANG_BOUND = 60.0
+    SWEEP_PROBE = (0.01, 0.68, 5.0)   # what one look costs (a loaded host or a slow share can stall one Test-Path / exists() for seconds)
+    SWEEP_NAP = (0.1, 0.75, 3.0)      # what one poll sleep really takes (5 ms / 100 ms asked; a loaded host oversleeps)
+    SWEEP_APPEAR = tuple(i * 2.5 for i in range(49)) + (59.0, 59.9, 59.99, 60.0, 60.01, 60.1)   # when the signal lands: 0..120 s in 2.5 s steps, plus the edge of the bound
+
+    @staticmethod
+    def hang_wait(seen, clock, sleep, alive=lambda: True, bound: float = 60.0) -> tuple[bool, bool]:
+        """(seen, late): look for the signal, THEN read the clock; stop on a sighting, at the bound, or when the process it waits on is gone."""
+        t0 = clock()
+        while True:
+            hit = seen()
+            late = clock() - t0 >= bound
+            if late or hit or not alive():
+                return hit, late
+            sleep(0.1)
+
+    def check_hang_sweep(self, shape: str, results: list) -> None:
+        # results: (probe, nap, appear, passed, looks). Per point: a signal landing at or past the bound fails; one landing a look and a nap before it passes; the loop looks at
+        # most bound / (probe + nap) + 2 times (it ends at the bound, whatever the signal does).
+        self.assertEqual(len(results), len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(self.SWEEP_APPEAR), f"{shape}: the sweep did not run every point")
+        bad = []
+        for probe, nap, appear, passed, looks in results:
+            if appear >= self.HANG_BOUND and passed:
+                bad.append(("landed at/after the bound and passed", probe, nap, appear))
+            if appear + probe + nap < self.HANG_BOUND - 1e-6 and not passed:
+                bad.append(("landed in time and failed", probe, nap, appear))
+            if looks > self.HANG_BOUND / (probe + nap) + 2:
+                bad.append(("did not end at the bound", probe, nap, appear, looks))
+        self.assertEqual(bad, [], f"{shape}: the 60 s hang bound is wrong at {len(bad)} of {len(results)} points")
+
+    def test_every_race_hang_bound_fails_a_signal_first_seen_at_or_past_60_s_whatever_the_probe_and_nap_cost(self) -> None:
+        # TIMING-BOUND-SWEEP (r4): both shapes, driven by a fake clock (no real sleep), over every (look cost, poll-sleep cost, landing time) point of the SWEEP_* grids.
+        results = []
+        for probe in self.SWEEP_PROBE:
+            for nap in self.SWEEP_NAP:
+                for appear in self.SWEEP_APPEAR:
+                    now, looks = [0.0], [0]
+                    def seen(probe=probe, appear=appear, now=now, looks=looks) -> bool:
+                        now[0] += probe
+                        looks[0] += 1
+                        return now[0] >= appear
+                    def oversleep(_sec: float, nap=nap, now=now) -> None:
+                        now[0] += nap
+                    hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep)
+                    results.append((probe, nap, appear, hit and not late, looks[0]))
+        self.check_hang_sweep("python updater-ready wait", results)
+        # the PowerShell wait exactly as the holds use it, with Test-Path, Start-Sleep and the stopwatch faked in one process
+        loop = self.HANG_WAIT.format(path="'sig'", late="return 'LATE'")
+        grid = lambda xs: ", ".join(repr(x) for x in xs)
+        r = self.ps(f"""
+function Test-Path {{ param([string]$LiteralPath) $global:Now += $global:Probe; $global:Looks++; $global:Now -ge $global:Appear }}
+function Start-Sleep {{ param([int]$Milliseconds) $global:Now += $global:Nap }}
+function Invoke-HangWait {{
+    $sw = [pscustomobject]@{{ }}; Add-Member -InputObject $sw -MemberType ScriptProperty -Name Elapsed -Value {{ [pscustomobject]@{{ TotalSeconds = $global:Now }} }}
+    {loop}
+    'SEEN'
+}}
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($probe in @({grid(self.SWEEP_PROBE)})) {{ foreach ($nap in @({grid(self.SWEEP_NAP)})) {{ foreach ($appear in @({grid(self.SWEEP_APPEAR)})) {{
+    $global:Now = 0.0; $global:Looks = 0; $global:Probe = [double]$probe; $global:Nap = [double]$nap; $global:Appear = [double]$appear
+    $res = @(Invoke-HangWait)
+    $out.Add([pscustomobject]@{{ probe = $probe; nap = $nap; appear = $appear; passed = ($res.Count -eq 1 -and $res[0] -ceq 'SEEN'); looks = $global:Looks }})
+}} }} }}
+[pscustomobject]@{{ rows = @($out) }} | ConvertTo-Json -Compress -Depth 4
+""")
+        self.check_hang_sweep("PowerShell hold wait", [(x["probe"], x["nap"], x["appear"], x["passed"], x["looks"]) for x in r["rows"]])
+
     def test_an_older_ready_ticket_being_heartbeat_rewritten_is_never_overtaken_by_a_younger_waiter(self) -> None:
         # Grok CoS G4 (#878, 678e5fad): Update-VenueTicket rewrote the ticket IN PLACE (open ReadWrite + FileShare.Read, SetLength(0), Write), so a younger waiter that read the older
         # READY ticket inside that window got BUSY or a truncated body, took it for not ready, made itself head and took the claim. The REAL writer runs in one process while
@@ -2452,8 +2522,9 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         stop, updater_log = self.case / "waiter-stop.txt", self.case / "updater-out.txt"
         sig.mkdir()
         # Every 60 s bound below is a HANG bound per step, never a count: its clock starts BEFORE the signal it waits on is written (adversary 50bcab4e A4) and is read AFTER the file
-        # was looked for (218312f3 A1); the scenario as a whole has no wall cap (7fb8af94 A1, 50bcab4e A3: a slow host is slow, not wrong).
-        wait = "while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}"
+        # was looked for (218312f3 A1); the scenario as a whole has no wall cap (7fb8af94 A1, 50bcab4e A3: a slow host is slow, not wrong). Both loops are swept with fake clocks in
+        # test_every_race_hang_bound_fails_a_signal_first_seen_at_or_past_60_s_whatever_the_probe_and_nap_cost.
+        wait = self.HANG_WAIT
         hold = (
             "function Wait-FifoRaceHold([string]$Side) {\n"
             f"    $sig = '{sig}'\n"
@@ -2511,13 +2582,7 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         with open(updater_log, "w", encoding="utf-8") as out:   # adversary 8b242be4 A6: an updater that dies is reported with its own error, never as a bare missing file
             p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT)
         self._children.append(p)
-        t0 = time.monotonic()
-        while True:   # adversary d4e4e272 A1 (sibling): the file is looked for FIRST and the clock read AFTER it, so a start seen only past 60 s fails instead of passing
-            seen = ready.exists()
-            late = time.monotonic() - t0 >= 60
-            if late or seen or p.poll() is not None:
-                break
-            time.sleep(0.1)
+        seen, late = self.hang_wait(ready.exists, time.monotonic, time.sleep, lambda: p.poll() is None)   # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails
         self.assertTrue(seen and not late, f"the updater process did not start within 60 s (seen={seen}):\n{updater_log.read_text(encoding='utf-8', errors='replace')}")
         pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
         try:
