@@ -725,6 +725,79 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
                     fixture = f"inline int probe(const Event *e) {{\nreturn e->{gap}position{suffix}();\n}}\n"
                     self.assertEqual(unguarded_qt6_calls(fixture), [])
 
+    def test_a_dangling_prefix_flows_through_the_arms_and_empty_conditional_groups(self) -> None:
+        # r2 pass 5 A1/A2/A3: the prefix is carried through each arm; an arm that consumes it into a
+        # complete expression ends its flow, an empty arm passes it on, and the code after the #endif
+        # continues only what some arm left live.
+        head = "inline QPointF f(const QMouseEvent *e) {\n"
+        for label, body, lines in (
+            ("qualifier and name inside one arm", "return e->\n#if FLAG\nQMouseEvent::\nposition();\n#else\nlocalPos();\n#endif\n}\n", [2]),
+            ("scope operator after the endif", "return e->QMouseEvent\n#if FLAG\n#endif\n::\nposition();\n}\n", [2]),
+            ("empty groups between the tokens", "return e->\n#if A\n#endif\nQMouseEvent::\n#if B\n#endif\nposition();\n}\n", [2]),
+            ("one empty arm passes it on", "return e->\n#if FLAG\n#else\nlocalPos();\n#endif\nposition();\n}\n", [2]),
+            ("an arm without #else passes it on", "return e->\n#if FLAG\nlocalPos();\n#endif\nposition();\n}\n", [2]),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + body)], lines)
+        for label, body in (
+            ("every arm consumes it", "e->\n#if FLAG\nlocalPos();\n#else\nlocalPos();\n#endif\nposition();\n}\n"),
+            ("a nested group inside the arm", "e->\n#if FLAG\nlocalPos();\n#if INNER\n#endif\n#else\nlocalPos();\n#endif\nposition();\n}\n"),
+            ("an empty include after the arms", 'e->\n#if FLAG\nlocalPos();\n#else\nlocalPos();\n#endif\n#include "Empty.inc"\n}\n'),
+            ("a guarded include arm", 'return e->\n#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n#include "Position.inc"\n#else\nlocalPos()\n#endif\n;\n}\n'),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(unguarded_qt6_calls("inline void position() {}\n" + head + body), [])
+
+    def test_identifier_characters_cover_every_non_ascii_character(self) -> None:
+        # r2 pass 5 A4/A5: a Devanagari vowel sign (a spacing mark, outside `\w`) continues an identifier.
+        self.assertEqual(
+            [n for n, _ in unguarded_qt6_calls("using Qा = QMouseEvent;\ninline QPointF f(const QMouseEvent* e) { return e->\nQा::\nposition(); }\n")],
+            [4],
+        )
+        self.assertEqual(
+            [n for n, _ in unguarded_qt6_calls("inline QPointF f(const QMouseEvent* e) {\nreturn e->Qा::\n#if FLAG\n#endif\nposition();\n}\n")],
+            [2],
+        )
+        self.assertEqual(unguarded_qt6_calls("struct E { int positionा() const; };\ninline int f(const E* e) { return e->\npositionा(); }\n"), [])
+        # a user-defined literal suffix with `$` or a mark before a digit is still one token before the dot
+        for literal in ("1_event$2", "1_eventा2", "1_event\\u0041"):
+            with self.subTest(literal=literal):
+                fixture = f"inline QPointF f() {{\nreturn {literal}.\n#if FLAG\n#endif\nposition();\n}}\n"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+
+    def test_raw_string_delimiters_may_contain_a_quote(self) -> None:
+        # r2 pass 5 A6: d-chars are any basic source character except space, parentheses, backslash and
+        # control characters, so `R""(...)""` and `R"-"(...)-""` are valid raw strings.
+        for opener, closer in (('R""(', ')""'), ('R"-"(', ')-""'), ('R"x"(', ')x""')):
+            with self.subTest(opener=opener):
+                self.assertEqual(unguarded_qt6_calls(f"const char *s = {opener}e->\nposition(){closer};\n"), [])
+
+    def test_a_splice_with_trailing_blanks_or_crlf_is_a_splice_everywhere(self) -> None:
+        # r2 pass 5 A7: GCC accepts blanks between the backslash and the newline (and CRLF line ends).
+        self.assertEqual(unguarded_qt6_calls("/\\ \t\n* e->\nposition(); */\n"), [])
+        self.assertEqual(unguarded_qt6_calls("/\\ \n/ e->\nposition();\n"), [])
+        self.assertEqual(len(unguarded_qt6_calls("/* note *\\ \n/ auto p = e->position();\n")), 1)
+        for call in ("e->pos\\ \t\nition()", "e->pos\\\r\nition()", "e->pos\\\t \nition()"):
+            with self.subTest(call=call):
+                self.assertEqual(len(unguarded_qt6_calls(f"auto p = {call};\n")), 1)
+
+    def test_a_byte_order_mark_does_not_hide_the_first_directive(self) -> None:
+        # r2 pass 5 A8: the compiler strips a leading U+FEFF before it lexes the first line.
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        self.assertEqual([n for n, _ in unguarded_qt6_calls("﻿#include <vendor/\\\n*types.h>\n" + live)], [3])
+        self.assertEqual(unguarded_qt6_calls("﻿#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\nauto p = e->position();\n#endif\n"), [])
+
+    def test_the_final_else_after_a_qt_below_6_check_stays_a_qt6_arm(self) -> None:
+        # r2 pass 5 A9: the `< 6` check must fail for any later arm to run, however many alternatives intervene.
+        for keyword in ("elif", "elifdef", "elifndef"):
+            with self.subTest(keyword=keyword):
+                fixture = (
+                    "#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)\ninline int oldOnly() { return 0; }\n"
+                    f"#{keyword} FLAG\ninline int alternate() {{ return 0; }}\n#else\n"
+                    "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n#endif\n"
+                )
+                self.assertEqual(unguarded_qt6_calls(fixture), [])
+
     def test_c23_alternative_arm_directives_never_join_or_inherit_a_qt6_arm(self) -> None:
         # r2 / pass 3 A5 and A6: `#elifdef` / `#elifndef` are alternative arms like `#elif`.
         def arms(keyword: str) -> str:
