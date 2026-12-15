@@ -28,7 +28,7 @@ def recipe_for(mode, mean):
     return recipe
 
 
-def trial(app, env, root, case, mode, codec, mean, gpu, source):
+def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha=None):
     arm = 'cuda' if gpu else 'cpu'
     name = f'{case}-{mode}-{arm}'
     output = root / (case + ('-saved' if mode == 'resume' else '-' + mode) + '-' + arm)
@@ -40,10 +40,12 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source):
                    MLVAPP_CRASH_FORENSICS_LOG_DIR=str(root / 'logs' / name))
     if gpu:
         dll_path = app.with_name('igpu_recon_cuda.dll')
+        if expected_dll_sha:
+            require(digest(dll_path) == expected_dll_sha, 'bound CUDA DLL changed before launch')
         run_env.update(MLVAPP_GPU_EXPORT='1', MLVAPP_GPU_EXPORT_TRUSTED='1',
                        MLVAPP_GPU_EXPORT_BACKEND='cuda',
                        MLVAPP_GPU_EXPORT_DLL=str(dll_path),
-                       MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256=digest(dll_path))
+                       MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256=expected_dll_sha or digest(dll_path))
     start = time.perf_counter()
     with (root / (name + '.txt')).open('wb') as out:
         subprocess.run([str(app), '--batch', '--input', str(root / 'input.MLV'),
@@ -118,7 +120,10 @@ def main():
                 order = [False] if args.cpu_only else [bool(j % 2), not bool(j % 2)]
                 pair = []
                 for gpu in order:
-                    row = trial(app, env, root, case, mode, codec, mean, gpu, args.source)
+                    row = trial(app, env, root, case, mode, codec, mean, gpu, args.source, identity['dll'])
+                    if gpu:
+                        require(digest(app.with_name('igpu_recon_cuda.dll')) == identity['dll'],
+                                'bound CUDA DLL changed after launch')
                     print(row['name'], round(row['seconds'], 3), flush=True)
                     rows.append(row)
                     pair.append((row['hashes'], row['levels']))

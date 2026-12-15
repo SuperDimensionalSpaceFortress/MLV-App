@@ -101,7 +101,7 @@ def verify_export(text, pins):
     require(single(lines, 'HOST ').split()[0].lower() == host, 'wrong hardware')
     require(any(s.startswith('DEVICE ') and 'NVIDIA' in s and 'driver=' in s for s in lines),
             'NVIDIA driver record')
-    require('VIEWS_CLOSED' in lines and not re.search(r'GPU_FALLBACK|ATTRCUDA_OWNER_VIEW_LEFT|'
+    require(not re.search(r'GPU_FALLBACK|ATTRCUDA_OWNER_VIEW_LEFT|'
             r'\[BATCH\] ERROR|NO_MEASUREMENT', text), 'incomplete or failed job')
     for name in ('MLVApp.exe', 'igpu_recon_cuda.dll', 'saved.marxml'):
         actual = single(lines, 'FILE ' + name + ' ').lower()
@@ -113,6 +113,7 @@ def verify_export(text, pins):
                 single(lines, f'PART {i} ').lower() == h.lower(), 'input hash')
     starts = [i for i, line in enumerate(lines) if line.startswith('BEGIN ')]
     require(len(starts) == 6, 'missing trial')
+    require('VIEWS_CLOSED' in lines[starts[-1]:], 'views not closed after trials')
     starts.append(len(lines))
     first = 'gpu' if host == 'bachelor' else 'cpu'
     second = 'cpu' if first == 'gpu' else 'gpu'

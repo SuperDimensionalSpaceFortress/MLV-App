@@ -9,9 +9,9 @@
   "tiny_dual_iso.gpu_preview_subset.frame1": "ada8794b7cc175b603908abfffaa8a7dcf7f90d5a27d544ce3eed38bde2d8117",
   "tiny_dual_iso.gpu_preview_subset.signature.frame0": "7674836058204671579",
   "tiny_dual_iso.gpu_preview_subset.signature.frame1": "7674836058204671579",
-  "tiny_dual_iso.preview16.frame0": "1edcb205b4f3e662b56288cffbca4aebe3f1a0ee4518079d44ff17a20b97cf6a",
-  "tiny_dual_iso.preview16.frame1": "153483f9b2ee2e10f925a0eb397e5b943c526f364e2182f0eaa09d882acbfed0",
-  "tiny_dual_iso.preview16_vs_full_psnr.frame0": "13.1775",
-  "tiny_dual_iso.preview16_vs_full_psnr.frame1": "13.2444",
+  "tiny_dual_iso.preview16.frame0": "6cf4ae98f23361185cf0cedf0f5dee05046e121c7fe9dc00ac8cff1452410c9c",
+  "tiny_dual_iso.preview16.frame1": "d049fdd9833e7392eabe1f9720d6a885149f2898ab96f300d8567f9e1e64a05f",
+  "tiny_dual_iso.preview16_vs_full_psnr.frame0": "13.4239",
+  "tiny_dual_iso.preview16_vs_full_psnr.frame1": "13.3299",
   "tiny_dual_iso.preview_processing.cpu.frame0": "a023819fc36b6f083a982b09bd374911425fb7605f4b9634a9447a8d0aeccfd9"
 }

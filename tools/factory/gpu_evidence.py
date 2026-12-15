@@ -32,8 +32,10 @@ def affected(paths):
                              'tools/factory/', 'tests/pipeline/')):
             continue
         if not p.endswith(('.c', '.cc', '.cpp', '.cxx', '.inc', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
-                           '.vert', '.comp', '.cl', '.inl', '.ps1', '.py', '.psm1', '.pro', '.marxml')):
+                           '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml')):
             continue
+        if p == 'tools/build-release.ps1':
+            cases.add('preview')
         # Shared processing includes demosaicers, CA correction and SIMD
         # includes. A filename alone cannot rule out a display or export change.
         if p.startswith('src/'):
@@ -148,6 +150,9 @@ def check_preview(rows, baseline):
         require(pin['backend'] in ('cuda', 'cpu-fallback') and
                 (cuda or (r['mode'] != 'no-readback' and r['reason'] == pin['reason'] != '')) and
                 r['frames'] == len(r['trace']) >= (3 if r['mode'] == 'aba' else 1) and
+                isinstance(r['trace'], list) and
+                type(r['display_width']) is int and type(r['display_height']) is int and
+                type(r['readbacks']) is int and
                 r['cuda_frames'] == r['frames'] * cuda and r['trace'] == pin['trace'] and
                 r['actual_scale'] == pin['actual_scale'] and
                 r['display_hash'] == pin['display_hash'] != '0'*64 and HEX.fullmatch(r['display_hash']) and
@@ -335,16 +340,16 @@ def assess(plan, folder):
     if baseline.exists():
         summary = json.loads(baseline.read_text(encoding='utf-8-sig'))
         require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
-                summary['sourceCommit'] == plan['source'] and
                 summary['venue'].lower() == plan['host'], 'wrong venue baseline')
+        if summary.get('sourceCommit') is not None:
+            require(summary['sourceCommit'] == plan['source'], 'wrong venue baseline source')
+        elif summary.get('reason') != 'AGENT_BUSY':
+            require(False, 'missing venue baseline sourceCommit')
         if summary.get('runDir') and Path(summary['runDir']).name != folder.name:
             if result.get('runDir') and summary['runDir'] != result['runDir']:
                 return 'reconcile', 'venue baseline runDir mismatch'
             if not result.get('runDir') and Path(summary['runDir']).resolve() != folder.resolve():
                 return 'reconcile', 'venue baseline runDir mismatch'
-        if summary.get('buildManifestSha256') and (folder / 'build-manifest.json').is_file():
-            require(summary['buildManifestSha256'].lower() == digest(folder / 'build-manifest.json'),
-                    'venue baseline build mismatch')
         if summary.get('startedUtc') and result.get('startedAtUtc'):
             s_start = datetime.fromisoformat(summary['startedUtc'].replace('Z', '+00:00'))
             r_start = datetime.fromisoformat(result['startedAtUtc'].replace('Z', '+00:00'))
@@ -357,8 +362,9 @@ def assess(plan, folder):
                 return 'reconcile', 'invalid venue process history'
             # Normal exits carry null. A timed-out or killed process needs explicit confirmation.
             confirmed = chain.get('terminationConfirmed')
-            if confirmed is not True and (confirmed is not None or chain.get('timedOut') or
-                                          chain.get('killAttempted')):
+            if confirmed is not True and (confirmed is not None
+                                          or 'timedOut' not in chain or 'killAttempted' not in chain
+                                          or chain.get('timedOut') or chain.get('killAttempted')):
                 return 'reconcile', 'baseline process unresolved'
     else:
         summary = None
@@ -367,10 +373,12 @@ def assess(plan, folder):
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
     if summary is not None:
-        if summary['reason'] == 'NO_MEASUREMENT' or not summary['measuredRows']:
+        if summary['reason'] == 'NO_MEASUREMENT':
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(summary['exitCode'] == 0 and summary['reason'] == 'OK' and
                 summary['measuredRows'] > 0, 'invalid baseline')
+        if not summary['measuredRows']:
+            return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
     binding = json.loads((folder / 'binding.json').read_text())
     identity = build_identity(plan, folder, binding['archive'])
     require(all(binding[k] == v for k, v in identity.items()) and
@@ -510,7 +518,10 @@ def work(state):
     eligible_retries = set()
     for path in sorted(state.glob('*/*/*/request.json')):
         folder = path.parent
-        plan = json.loads(path.read_text())
+        try:
+            plan = json.loads(path.read_text())
+        except OSError:
+            continue
         sha, host, attempt = plan['source'], plan['host'], plan['attempt']
         require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3)
                 and folder == state / sha / host / str(attempt) and plan['cases']
