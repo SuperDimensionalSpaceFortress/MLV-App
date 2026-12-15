@@ -80,9 +80,10 @@ EXACT_PLAYBACK_DEFEATER_FAMILY_ROWS = {
 # number is a corpus change that a reviewer should see: adding a deny row to either suite means raising the matching number here in
 # the same commit; DELETING one fails this test. The floors above stay as the coarse lower bound.
 EXACT_DERIVED_HOOK_ROWS = 212      # DENY rows of test_mlv_never_authorized.CASES
-EXACT_DERIVED_PLAYBACK_ROWS = 6831  # must-refuse sentences of test_hub_vm_no_local_playback.py, deduplicated by (name, text): 211 + 5,807 non-fuzz RULE4_* rows
+EXACT_DERIVED_PLAYBACK_ROWS = 6844  # must-refuse sentences of test_hub_vm_no_local_playback.py, deduplicated by (name, text): 211 + 5,807 non-fuzz RULE4_* rows
 # + 758 of NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1 (RULE4_SPLIT_REFUSE 700, RULE4_SPLIT_SLASH_GUARDS 16, RULE4_SPLIT_SPAN_GUARDS 42)
-# + 55 of LOCAL-PLAYBACK-LINT-HERE-FP-1 (HERE_FP_GUARDS: the GUARD_REFUSE rows of HereStatusAndNegatedComplementTests; its MUTATION_REFUSE rows are all among them)
+# + 68 of LOCAL-PLAYBACK-LINT-HERE-FP-1 (HERE_FP_GUARDS: the 67 GUARD_REFUSE rows of HereStatusAndNegatedComplementTests plus the one MUTATION_REFUSE
+#   row that is not among them; r1 55, r2 + 13 for adversary f040fb63 A1-A3)
 # r18 (hub ruling #3, amends #2): rows of #465's two seeded FUZZ tuples, left out of the derived corpus above, head AND baseline, by the
 # explicit list slp.PARITY_EXCLUDED_DIFFERENTIAL_TUPLES (parity cost: 12,018 rows did not finish in 1,198 s). Pinned so deleting one, or adding
 # an unlisted row to a listed tuple, is visible: RULE4_R9_FUZZ_REFUSE 3,600 + RULE4_R10_FUZZ_REFUSE 2,400.
