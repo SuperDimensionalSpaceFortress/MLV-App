@@ -282,7 +282,11 @@ switch ($mode) {
         $busy = $(if ($env:FAKE_AE_BUSY_PROBES) { $n -lt [int]$env:FAKE_AE_BUSY_PROBES } else { [int]$stq.opens -le 1 })
         $fj = $(if ($env:FAKE_AE_FOREIGN_JOB) { $env:FAKE_AE_FOREIGN_JOB } else { 'mix42-ba-control112-keyframed-8c2656f' })
         $mk = Join-Path $env:FAKE_SHARE "running\$fj.started.json"
-        if (-not $busy) { Remove-Item -LiteralPath $mk -Force -ErrorAction SilentlyContinue; "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
+        if (-not $busy) {
+            # the foreign job is done: its marker leaves running\ (kept under finished\ so a case can read what the probes saw)
+            if (Test-Path -LiteralPath $mk) { New-Item -ItemType Directory -Force -Path (Join-Path $env:FAKE_SHARE 'finished') | Out-Null; Move-Item -LiteralPath $mk -Destination (Join-Path $env:FAKE_SHARE "finished\$fj.started.json") -Force }
+            "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0
+        }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mk) | Out-Null
         if (-not (Test-Path -LiteralPath $mk)) { Set-Content -LiteralPath $mk -Value (([ordered]@{ jobId = $fj; phase = 'admission-wait'; childPid = $null; startedUtc = [DateTimeOffset]::UtcNow.ToString('o') }) | ConvertTo-Json -Compress) }
         if ($env:FAKE_AE_AT -ne 'open') { . (Join-Path $PSScriptRoot 'fake-agent-end.ps1'); Add-FakeAgentEnd ([string]$stq.token) ([string]$stq.leaseId) }
@@ -315,6 +319,10 @@ function Add-FakeAgentEnd([string]$Token, [string]$LeaseId) {
         endedUtc = $(if ($env:FAKE_AE_ENDED) { [string]$env:FAKE_AE_ENDED } else { [DateTimeOffset]::UtcNow.ToString('o') })
         heldSec = $(if ($env:FAKE_AE_HELD) { [int]$env:FAKE_AE_HELD } else { 130 }); endReason = $reason
         why = $(if ($env:FAKE_AE_WHY) { [string]$env:FAKE_AE_WHY } else { 'job=mix42-ba-picture106-02a08be' }); jobsRun = 0 }
+    # the agent's Stop-QuietLease outcome (Write-LeaseBatchReceipt: [string] releaseRc and wrapperRc): released by default; FAKE_AE_WRAPPER_RC / FAKE_AE_RELEASE_RC override, 'none' omits
+    foreach ($kv in @(@('releaseRc', [string]$env:FAKE_AE_RELEASE_RC), @('wrapperRc', [string]$env:FAKE_AE_WRAPPER_RC))) {
+        if ($kv[1] -ne 'none') { $rec[$kv[0]] = $(if ($kv[1]) { $kv[1] } else { '0' }) }
+    }
     switch ([string]$env:FAKE_AE_SHAPE) {
         'array' { $rec['endReason'] = @($reason) }
         'token' { $rec['token'] = 'ffffffffffff' }
@@ -322,6 +330,8 @@ function Add-FakeAgentEnd([string]$Token, [string]$LeaseId) {
     }
     $line = $rec | ConvertTo-Json -Compress
     if ($env:FAKE_AE_SHAPE -eq 'nonobj') { $line = "[$line]" }
+    # adversary-3e8ec199.json A2: the member named twice, an array first and the scalar last (ConvertFrom-Json keeps the last)
+    if ($env:FAKE_AE_SHAPE -eq 'dupkey') { $line = '{"endReason":["' + $reason + '"],' + $line.Substring(1) }
     Add-Content -LiteralPath (Join-Path $lg "lease-batch-$Token.jsonl") -Value $line
 }
 """
@@ -496,7 +506,7 @@ if ($env:FAKE_LEG_IDLE_END -in 'foreign-then-idle', 'foreign') {
     Add-Content -LiteralPath (Join-Path $share "logs\lease-batch-$($st.token).jsonl") -Value (([ordered]@{ token = 'ffffffffffff'; leaseId = $st.leaseId; endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); endReason = $(if ($env:FAKE_LEG_IDLE_END -eq 'foreign') { 'idle' } else { 'closed' }) }) | ConvertTo-Json -Compress)
 }
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: FAKE_LEG_AGENT_END=1 is the agent's end of the batch lease (fake-agent-end.ps1, FAKE_AE_*) landing after the pre-launch read: pair it with FAKE_LEG_LOSE
-if ($env:FAKE_LEG_AGENT_END -eq '1') { . (Join-Path $PSScriptRoot 'fake-agent-end.ps1'); Add-FakeAgentEnd ([string]$st.token) ([string]$st.leaseId) }
+if ((Pick $env:FAKE_LEG_AGENT_END $k '0') -eq '1') { . (Join-Path $PSScriptRoot 'fake-agent-end.ps1'); Add-FakeAgentEnd ([string]$st.token) ([string]$st.leaseId) }
 if ($env:FAKE_LEG_IDLE_END -in '1', 'foreign-then-idle') {
     New-Item -ItemType Directory -Force -Path (Join-Path $share 'logs') | Out-Null
     Add-Content -LiteralPath (Join-Path $share "logs\lease-batch-$($st.token).jsonl") -Value (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $st.token; leaseId = $st.leaseId; endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); heldSec = 301; endReason = 'idle'; why = 'no job for 301s > 300s'; jobsRun = 1 }) | ConvertTo-Json -Compress)
@@ -1734,8 +1744,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         return (self.run_dir / "batch.log").read_text(encoding="utf-8").splitlines()
 
     def _batch_kinds(self, token: str) -> list[str]:
+        # the batch's events: after its OPEN, up to its CLOSE, or up to the next OPEN when no close was sent (a foreign-job end the agent released, adversary-3e8ec199.json A1)
         k = self.kinds()
-        return k[k.index(f"OPEN:{token}") + 1:k.index(f"CLOSE:{token}")]
+        at = k.index(f"OPEN:{token}") + 1
+        end = next((i for i in range(at, len(k)) if k[i] == f"CLOSE:{token}" or k[i].startswith("OPEN:")), len(k))
+        return k[at:end]
 
     def _assert_agent_end_then_leg_in_next_batch(self, r: subprocess.CompletedProcess, end: str, lease: str) -> tuple[dict, dict]:
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1761,16 +1774,60 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertRegex(hit[0], r" leg=\S*fx-a\S* ", "the line names the leg that goes to the next batch")
         self.assertIn("endReason=other-job", b1["endDetail"])
         self.assertIn("job=mix42-ba-picture106-02a08be", b1["endDetail"])
-        # the lease's end is clamped to the agent's endedUtc, and the agent's own receipt (the close-time read) is attached unchanged
-        self.assertEqual(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), datetime(2026, 12, 15, 7, 21, 7, 78000, tzinfo=timezone.utc), b1["leaseEndUtc"])
+        self.assertIn("release=confirmed", hit[0])
+        # the agent's own receipt (the close-time read) is attached unchanged
         self.assertEqual((b1["agent"]["endReason"], b1["agent"]["heldSec"]), ("other-job", 130), b1["agent"])
-        # the ledger charges open-to-close (unchanged math): the close now comes right after the detection, never at a room-short end
+        # adversary-3e8ec199.json A4: the agent's 07:21:07Z lies before this lease's recorded start (the evidence's clock, not this run's), so the clamp stops at the start, never
+        # before it: the recorded end never precedes the recorded start
+        self.assertEqual(b1["leaseEndUtc"], b1["ledger"]["startUtc"], (b1["leaseEndUtc"], b1["ledger"]))
+        # adversary-3e8ec199.json A1: no close job is sent for a lease the agent released for a foreign job (it would queue behind that gated job, and the open-to-close charge with
+        # it); the ledger charges open-to-close (unchanged math) and that close is now the detection
+        self.assertNotIn(f"CLOSE:{b1['token']}", self.kinds())
+        self.assertEqual((b1["closeJobId"], b1["closeOutcome"]), (None, "SKIPPED"), b1)
+        self.assertEqual(len([l for l in lines if " BATCH_CLOSE_SKIPPED batch=1 " in l]), 1, lines)
         detected = datetime.fromisoformat(hit[0].split(" ", 1)[0].replace("Z", "+00:00"))
         charged_end = datetime.fromisoformat(b1["ledger"]["endUtc"].replace("Z", "+00:00"))
         self.assertLessEqual(charged_end, detected + timedelta(seconds=10), (b1["ledger"], hit[0]))
         self.assertEqual(b1["ledger"]["basis"], "open-to-close")
-        # the stub's foreign job had its running\ marker (phase admission-wait, no child) while the lease was held
-        self.assertTrue((self.share / "running").is_dir())
+        # the stub's foreign job held its running\ marker (phase admission-wait, no child) while the lease was held (the card's fixture: the job in the gate,
+        # mix42-ba-control112-keyframed-8c2656f, is not the one the receipt names)
+        mk = json.loads((self.share / "finished" / "mix42-ba-control112-keyframed-8c2656f.started.json").read_text(encoding="utf-8"))
+        self.assertEqual((mk["phase"], mk["childPid"]), ("admission-wait", None), mk)
+
+    def test_foreign_job_admit_adv_a3_a_release_the_agent_could_not_confirm_is_no_completed_lease_end(self) -> None:
+        # adversary-3e8ec199.json A3: Stop-QuietLease's wrapper still running (wrapperRc still-running, releaseRc 1): the batch still ends (the agent no longer holds it for this
+        # batch), but the lease's end is not moved, the detail and the line say the release is unconfirmed, and the close job is still sent
+        r = self.run_batch(self.specs[:1], **{**self.FJ_R1, "FAKE_AE_ENDED": "", "FAKE_AE_RELEASE_RC": "1", "FAKE_AE_WRAPPER_RC": "still-running"})
+        b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
+        hit = [l for l in self._log_lines() if " FOREIGN_JOB_IN_LEASE batch=1 " in l]
+        self.assertEqual(len(hit), 1, self._log_lines())
+        self.assertIn("release=unconfirmed", hit[0])
+        self.assertIn("release UNCONFIRMED", b1["endDetail"])
+        self.assertIn(f"CLOSE:{b1['token']}", self.kinds(), "an unconfirmed release keeps the close")
+        ended = datetime.fromisoformat(b1["agent"]["endedUtc"].replace("Z", "+00:00"))
+        self.assertGreater(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), ended + timedelta(seconds=30), "the lease's end was moved to an unconfirmed release")
+
+    def test_foreign_job_admit_adv_a4_an_agent_clock_ahead_never_moves_the_end_past_the_detection(self) -> None:
+        # adversary-3e8ec199.json A4 (the other side): the agent's endedUtc 30 s in this host's future lies inside the lease, so the old clamp set a lease end that had not come yet
+        r = self.run_batch(self.specs[:1], **{**self.FJ_R1, "FAKE_AE_ENDED": utc_iso(datetime.now(timezone.utc) + timedelta(seconds=40))})
+        b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
+        hit = [l for l in self._log_lines() if " FOREIGN_JOB_IN_LEASE batch=1 " in l]
+        detected = datetime.fromisoformat(hit[0].split(" ", 1)[0].replace("Z", "+00:00"))
+        self.assertLessEqual(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), detected + timedelta(seconds=1), (b1["leaseEndUtc"], hit[0]))
+
+    def test_foreign_job_admit_adv_a5_a_withdrawn_leg_after_a_foreign_end_stays_pending(self) -> None:
+        # adversary-3e8ec199.json A5: the leg's job left no agent result (um-run UNRESOLVED, withdrawn) and the agent's receipt says other-job: nothing shows it ran, so it is
+        # not RAN; it goes to the next batch, where it runs and counts
+        r = self.run_batch(self.specs[:1], FAKE_LEG_MODES="unresolved,ok", FAKE_LEG_AGENT_END="1,0", FAKE_AE_REASON="other-job")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1, b2 = self.batches()
+        self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 0, 0), b1)
+        self.assertEqual([(l["status"], l["class"], l["counted"], l.get("withdraw")) for l in b1["legs"]], [("RETRY", "FOREIGN_JOB_IN_LEASE", False, "REQUESTED")], b1["legs"])
+        self.assertIn("left no agent result", b1["endDetail"])
+        self.assertNotIn("ran off the lease", b1["endDetail"])
+        self.assertEqual((b2["endReason"], b2["legsRan"], b2["legsCounted"]), ("ALL_LEGS_DONE", 1, 1), b2)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["ran"], res["counted"], res["notRun"]), (1, 1, 0), res)
 
     def test_foreign_job_admit_r2_a_receipt_already_there_at_the_first_in_lease_probe(self) -> None:
         r = self.run_batch(self.specs[:1], FAKE_OPEN_LEASE_IDS=f"{self.FJ_R2_LEASE},lease-2", FAKE_AE_AT="open", FAKE_AE_REASON="other-job", FAKE_AE_HELD="33",
@@ -1790,6 +1847,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(len(hit), 1, self._log_lines())
         self.assertIn("agentReason=demoted ", hit[0])
         self.assertNotIn("FOREIGN_JOB_IN_LEASE", "\n".join(self._log_lines()))
+        self.assertIn(f"CLOSE:{b1['token']}", self.kinds(), "only a foreign-job end the agent released skips the close")
 
     def test_foreign_job_admit_g1_an_idle_end_is_unchanged_and_still_counts_as_churn(self) -> None:
         # control: endReason idle through the same reader is LEASE_IDLE_ENDED exactly as before, and -IdleEndedZeroLegMax 1 stops the run on it (LEASE_IDLE_CHURN, exit 14)
@@ -1816,7 +1874,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # the reader's guards are kept: an endReason that is not one string, a line for another token or lease id, a line that is not one JSON object, an unreadable share (UNKNOWN),
         # and a foreign LIGHT job that ran under the lease without ending it (no line: G3). The batch behaves as today: the busy probe retries in the lease, the next one is QUIET and
         # the leg runs on the lease, counted.
-        for shape in ("array", "token", "lease", "nonobj", "unknown", "none"):
+        # adversary-3e8ec199.json A2: dupkey, the endReason member named twice (["other-job"] then "other-job"): ConvertFrom-Json keeps the last, so it read as one scalar
+        for shape in ("array", "dupkey", "token", "lease", "nonobj", "unknown", "none"):
             with self.subTest(shape=shape):
                 self.setUp()
                 env = {**self.FJ_R1, "FAKE_AE_BUSY_PROBES": "1", "FAKE_AE_SHAPE": shape}
@@ -1868,7 +1927,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # Grok G9's rule for the new ends: the reason is assigned once, inside Set-BatchLeaseAgentEnded, and every site that finds an agent end that is not idle calls it (the probe's
         # read, the room-short end, the RETRY and RAN off-lease ends); idle keeps its own helper and its four calls
         text = RUNNER.read_text(encoding="utf-8")
-        self.assertEqual(text.count("Set-BatchLeaseAgentEnded $b "), 4)
+        self.assertEqual(text.count("Set-BatchLeaseAgentEnded $b "), 5, "+ the withdrawn leg's end (adversary-3e8ec199.json A5)")
         self.assertEqual(text.count("Set-BatchLeaseIdleEnded $b "), 4)
         self.assertEqual(text.count("Get-LeaseIdleEnd"), 0, "every read site takes any agent end (Get-LeaseAgentEnd)")
         start = text.index("function Set-BatchLeaseAgentEnded")
