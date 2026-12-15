@@ -48,8 +48,8 @@
     },
     "reason": "The repository owner approved A10 and autonomous Dual ISO golden synchronization.",
     "approval_witness": {
-      "path": "receipts/pipeline-golden-sync-human-approval-20260819.json",
-      "sha256": "55f9461a284d68056727631186979690c7aa8a67b8e7d2a92f18d763b8313300",
+      "path": "receipts/pipeline-golden-sync-human-approval-20261215.json",
+      "sha256": "d01f17c0e60b54c2ceeee9ecba4a0b58e8ccfd233eb4d3790a5774402b38591b",
       "hash_mode": "lf_normalized_sha256"
     }
   },
@@ -61,7 +61,7 @@
   },
   "generator": {
     "executable": "pipeline_tests.exe",
-    "source_state_commit": "e18c63604e74a3e1620b5c8f4a9b70bcb72441d7",
+    "source_state_commit": "f1f63e296542389cecfd76dfaf1df2de93947bf3",
     "dependency_snapshot": {
       "complete": false,
       "scope": "listed_generator_sources_and_declared_fixture_receipt_inputs_only",
