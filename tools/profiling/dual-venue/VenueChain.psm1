@@ -911,9 +911,11 @@ function Get-VenueSupplementarySpecSkip {
     try { $spec = $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) }) | ConvertFrom-Json -ErrorAction Stop } catch { return 'SPEC_UNREADABLE' }
     $backends = @($spec.backends | Where-Object { $_ })
     $b = $(if ($Backend) { $Backend } elseif ($backends.Count -gt 0) { [string]$backends[0] } else { '' })
-    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 A8): membership is the leg's own -notin (Invoke-VenueLeg.ps1, VenueLegSpecPreflight.psm1 Get-VenueLegSpecRefusal), which
-    # ignores letter case; -cnotcontains skipped a 'CPU' leg the primary leg runs, and dropped it from the census's supplementary candidates (Invoke-VenueChain.ps1 $suppPossible)
-    if ($backends.Count -gt 0 -and $b -notin $backends) { return 'BACKEND_NOT_IN_SPEC' }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 A8; r1 adversary A2 on d3a2d9e5): membership stays ORDINAL. The leg writes the backend it is handed into its receipt
+    # verbatim and the receipt validator binds it to the committed spec's backends ordinally (DualVenueRunner.psm1 LEG_SPEC_MISMATCH), so a backend that matches only when
+    # letter case is ignored (cpu against a spec's ["CPU"]) can never yield valid evidence and takes no claim or probe. The chain hands this helper the canonical spelling
+    # (Invoke-VenueChain.ps1 maps -Backend CPU to cpu before planning), which is what closed A8: a CPU chain is offered exactly where a cpu chain is.
+    if ($backends.Count -gt 0 -and $backends -cnotcontains $b) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary -and $b) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     if ($null -eq $block) { return 'NO_SUPPLEMENTARY_CRITERIA' }

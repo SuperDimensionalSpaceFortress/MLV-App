@@ -2929,23 +2929,35 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             want = "NONE" if b in spec["criteria"].get("supplementary", {}) else "NO_SUPPLEMENTARY_CRITERIA"
             self.assertEqual(skip(real, b), want, b)
 
-    def test_supp_backend_membership_is_the_legs_own_in_any_letter_case(self) -> None:
-        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 advisory A8): the supplementary skip judged backend membership with -cnotcontains, so a backend the leg
-        itself runs (Invoke-VenueLeg.ps1 and the shared Get-VenueLegSpecRefusal compare with -notin, ignoring letter case) read BACKEND_NOT_IN_SPEC. Membership is now
-        the leg's own: a spelling the shared predicate admits is a member here, and one it refuses (BAD_BACKEND) is BACKEND_NOT_IN_SPEC."""
+    def test_supp_backend_membership_is_the_receipts_ordinal_binding(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A2 on d3a2d9e5): the leg writes the backend it is handed into its receipt verbatim, and the receipt validator binds it
+        to the committed spec's backends ORDINALLY (LEG_SPEC_MISMATCH), so the supplementary helper's membership stays ordinal: cpu against a spec's ["CPU"] is
+        BACKEND_NOT_IN_SPEC (no claim or probe for evidence that can never bind). PR #1000 A8 (a chain run with -Backend CPU) is closed where the spelling enters: the chain
+        hands the helper the canonical cpu (test_a_chain_asked_for_backend_CPU_still_offers_the_leg_on_ultra_magnus)."""
         lower = self.case / "lower.json"
         lower.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "lower", "backends": ["cuda", "cpu"], "criteria": {"acceptance": {"cuda": [], "cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
-        upper = self.case / "upper.json"   # the spec spells the backend in capitals; the leg is asked for it in lower case
-        upper.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "upper", "backends": ["cuda", "CPU"], "criteria": {"acceptance": {"cuda": [], "CPU": []}, "supplementary": {"CPU": []}}}), encoding="utf-8")
-        mod = DV / "VenueLegSpecPreflight.psm1"
-        for path, backend, want in ((lower, "CPU", "NONE"), (lower, "Cpu", "NONE"), (lower, "CUDA", "NO_SUPPLEMENTARY_CRITERIA"), (upper, "cpu", "NONE"),
-                                    (lower, "gpu", "BACKEND_NOT_IN_SPEC"), (lower, "cpu", "NONE")):
+        upper = self.case / "upper.json"   # the spec spells the backend in capitals
+        upper.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "upper", "backends": ["CPU"], "criteria": {"acceptance": {"CPU": []}, "supplementary": {"CPU": []}}}), encoding="utf-8")
+        for path, backend, want in ((lower, "cpu", "NONE"), (lower, "cuda", "NO_SUPPLEMENTARY_CRITERIA"), (lower, "gpu", "BACKEND_NOT_IN_SPEC"),
+                                    (upper, "cpu", "BACKEND_NOT_IN_SPEC"), (upper, "CPU", "NONE"), (upper, "", "NONE")):
             with self.subTest(spec=path.name, backend=backend):
                 got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueSupplementarySpecSkip -SpecPath '{path}' -Backend '{backend}'; if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
                 self.assertEqual(got, want)
-                # parity: the leg's own predicate refuses the backend (BAD_BACKEND) exactly when the supplementary skip says it is not in the spec
-                code = pwsh_text(f"Import-Module '{mod}' -Force -DisableNameChecking; $b = [IO.File]::ReadAllBytes('{path}'); $c = [string](Get-VenueLegSpecRefusal -Bytes $b -Path '{path}' -Backend '{backend}' -PlannedLegType 'playback').code; if ($c) {{ $c }} else {{ 'OK' }}")
-                self.assertEqual(code == "BAD_BACKEND", want == "BACKEND_NOT_IN_SPEC", f"leg predicate code={code} supplementary skip={got}")
+
+    def test_r1_adv_a2_a_spec_spelling_its_backend_CPU_is_never_offered_to_a_cpu_chain(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A2 on d3a2d9e5): a cpu chain over a spec whose backends are ["CPU"] took an ultra-magnus claim and probe for a
+        supplementary leg whose receipt (subject.backend cpu) the validator refuses against the committed ["CPU"]. It is one typed BACKEND_NOT_IN_SPEC skip, as on base."""
+        spec = self.case / "upper-cpu.json"
+        spec.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "upper-cpu", "backends": ["CPU"], "criteria": {"acceptance": {"CPU": []}, "supplementary": {"CPU": []}}}), encoding="utf-8")
+        rd = self.case / "lane-A2-UPPER-SPEC"
+        r = self.run_chain(rd, [spec], "-Backend", "cpu", "-SupplementaryHeldSec", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"])
+        skip = [l for l in self.chain_log(rd) if " SUPPLEMENTARY_SKIPPED " in l]
+        self.assertEqual(len(skip), 1, skip)
+        self.assertIn("reason=BACKEND_NOT_IN_SPEC", skip[0])
+        self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [])
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
 
     def test_a_chain_asked_for_backend_CPU_still_offers_the_leg_on_ultra_magnus(self) -> None:
         """VENUE-CHAIN-SUPP-BACKEND-CASE-1: Invoke-VenueChain -Backend CPU passes its ValidateSet and the Bachelor leg runs, but the supplementary skip read it as
@@ -2999,7 +3011,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             with self.subTest(block=block):
                 p = self.case / f"a3-{i}.json"
                 p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "a3", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": block}}}), encoding="utf-8")
-                for backend in ("cpu", "CPU"):
+                for backend in ("cpu", ""):
                     got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend '{backend}'; if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
                     self.assertEqual(got, want, backend)
 
