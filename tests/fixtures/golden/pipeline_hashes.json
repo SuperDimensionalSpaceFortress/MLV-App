@@ -1,17 +1,17 @@
 {
-  "tiny_dual_iso.debayer.amaze.cpu.frame0": "6ec27fcff006deaec0c623f5575549725d09019c00d0be6dc5dcc1bde5eb9f1b",
-  "tiny_dual_iso.debayer.bilinear.cpu.frame0": "f9622bd0d136b5ef64d38118ac5ab1048f7fd923c32a54a7393b6ebee6ca8456",
-  "tiny_dual_iso.full16.frame0": "9ec5e5894e19283ab0407f9e0dc9b3d3f31a88d4a01e1720f7615ba8780d4489",
-  "tiny_dual_iso.full16.frame1": "a30cda2032d6a2933aa19b21e488f1c491b50c0eec4294f6c80da57675069297",
-  "tiny_dual_iso.gpu_preview_subset.exposure_0_75.frame0": "ca952256523d99a009cef5d751eebc9fccb2034822adc23ae650bd553718e42b",
+  "tiny_dual_iso.debayer.amaze.cpu.frame0": "667b8821542194d64096592f6c5470ab55a0d3465cb5747bd67466b853ea1395",
+  "tiny_dual_iso.debayer.bilinear.cpu.frame0": "dcb55efb9dcbccd0d8e730d59720e641513f30bd9ae8de208075fdd860bb9bb9",
+  "tiny_dual_iso.full16.frame0": "1106e496441db7a4d54529a5ee94403e0d67d5adf9639705e78fbd82cec73165",
+  "tiny_dual_iso.full16.frame1": "9eecb9561ddd13a2fe0d1909bae4120b55f306f6ab7336a7b501ae7b5c913766",
+  "tiny_dual_iso.gpu_preview_subset.exposure_0_75.frame0": "1a3fc4257c53b3b03e16da9495798fa0447cdfb9714fde4e8400c9a24ad70606",
   "tiny_dual_iso.gpu_preview_subset.exposure_0_75.signature.frame0": "9520649149386926546",
-  "tiny_dual_iso.gpu_preview_subset.frame0": "a023819fc36b6f083a982b09bd374911425fb7605f4b9634a9447a8d0aeccfd9",
-  "tiny_dual_iso.gpu_preview_subset.frame1": "ada8794b7cc175b603908abfffaa8a7dcf7f90d5a27d544ce3eed38bde2d8117",
+  "tiny_dual_iso.gpu_preview_subset.frame0": "4378fd16ecc98945237bc60a8e0ebed310e1b61cefdcb31e30de98eda3ad9ba5",
+  "tiny_dual_iso.gpu_preview_subset.frame1": "95115ec0b6bd7f4e253c8b6d0fe1cf2dbaef1b727849b533db0ba88603c89792",
   "tiny_dual_iso.gpu_preview_subset.signature.frame0": "7674836058204671579",
   "tiny_dual_iso.gpu_preview_subset.signature.frame1": "7674836058204671579",
   "tiny_dual_iso.preview16.frame0": "6cf4ae98f23361185cf0cedf0f5dee05046e121c7fe9dc00ac8cff1452410c9c",
   "tiny_dual_iso.preview16.frame1": "d049fdd9833e7392eabe1f9720d6a885149f2898ab96f300d8567f9e1e64a05f",
   "tiny_dual_iso.preview16_vs_full_psnr.frame0": "13.4239",
   "tiny_dual_iso.preview16_vs_full_psnr.frame1": "13.3299",
-  "tiny_dual_iso.preview_processing.cpu.frame0": "a023819fc36b6f083a982b09bd374911425fb7605f4b9634a9447a8d0aeccfd9"
+  "tiny_dual_iso.preview_processing.cpu.frame0": "4378fd16ecc98945237bc60a8e0ebed310e1b61cefdcb31e30de98eda3ad9ba5"
 }

@@ -110,14 +110,29 @@ $shaOk = ($stamp.Success -and $stampSha -eq $head)
 if (-not $stamp.Success) { Write-Host "FAIL: no MLVAPP_BUILDSTAMP_v1 provenance field in the exe" -ForegroundColor Red }
 elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != HEAD $head" -ForegroundColor Red }
 
-$dest = Join-Path $OutRoot $tag
+$resolvedOutRoot = [IO.Path]::GetFullPath($OutRoot)
+$dest = Join-Path $resolvedOutRoot $tag
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
+$destBytes = [Text.Encoding]::UTF8.GetBytes(([IO.Path]::GetFullPath($dest)).ToLowerInvariant())
+$destHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($destBytes)).Replace('-', '').Substring(0, 16)
+$pkgMutex = New-Object System.Threading.Mutex($false, "Local\MLVAppBuildRelease-$destHash")
+$pkgLockHeld = $false
+try {
+    $pkgLockHeld = $pkgMutex.WaitOne([TimeSpan]::FromMinutes(10))
+} catch [System.Threading.AbandonedMutexException] {
+    $pkgLockHeld = $true
+}
+if (-not $pkgLockHeld) {
+    Write-Host "FAIL: timed out waiting for build-release lock on $dest" -ForegroundColor Red
+    exit 8
+}
+try {
 $dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
 # the first payload change so a failed rebuild cannot advertise the old kit.
 $priorManifest = Join-Path $dest 'build-manifest.json'
 if (Test-Path -LiteralPath $priorManifest) {
-    $history = Join-Path $OutRoot '.manifest-history'
+    $history = Join-Path ([IO.Path]::GetFullPath($OutRoot)) '.manifest-history'
     [void][IO.Directory]::CreateDirectory($history)
     [IO.File]::Move($priorManifest, (Join-Path $history "$tag-$([guid]::NewGuid()).json"))
 }
@@ -346,3 +361,7 @@ try {
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
 if (-not $shaOk) { exit 6 }
+} finally {
+    if ($pkgLockHeld) { $pkgMutex.ReleaseMutex() }
+    $pkgMutex.Dispose()
+}
