@@ -597,6 +597,67 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
             with self.subTest(tail=tail):
                 self.assertEqual([n for n, _ in unguarded_qt6_calls(f"auto p =\n{tail}\n#if FLAG\n#endif\n::position();\n")], [2])
 
+    def test_a_dangling_operator_is_judged_by_what_the_arms_after_the_barrier_supply(self) -> None:
+        # r2 pass 4 A1/A2: no `)`/keyword guess about a trailing return type; the scan asks whether the
+        # code after the barrier completes the prefix into an accessor.
+        for tail in ("return (e)->QMouseEvent", "return final->QMouseEvent", "return e->QMouseEvent", "return (*e)->"):
+            with self.subTest(tail=tail):
+                fixture = f"inline QPointF probe(const QMouseEvent *e) {{\n{tail}\n#if FLAG\n#endif\n::position();\n}}\n"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+        for fixture in (
+            "inline auto answer() ->\n#if FLAG\nint\n#else\nlong\n#endif\n{ return 1; }\n",
+            "inline auto answer() -> std::\n#if FLAG\nsize_t\n#else\nptrdiff_t\n#endif\n{ return 1; }\n",
+            "return e->\n#if FLAG\n localPos();\n#else\n pos();\n#endif\n",
+        ):
+            with self.subTest(fixture=fixture):
+                self.assertEqual(unguarded_qt6_calls(fixture), [])
+        # a completion that only the Qt 6 arm supplies is guarded
+        qt6_only = "return e->\n#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n position();\n#else\n localPos();\n#endif\n"
+        self.assertEqual(unguarded_qt6_calls(qt6_only), [])
+
+    def test_a_user_defined_literal_before_a_dot_is_not_a_floating_point_token(self) -> None:
+        # r2 pass 4 A3: `1_event.` is a literal-operator call result, then a member dot.
+        fixture = "inline QPointF probe() {\nreturn 1_event.\n#if FLAG\n#endif\nposition();\n}\n"
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+
+    def test_splice_formed_comment_markers_hide_a_split_access(self) -> None:
+        # r2 pass 4 A4: `/<splice>*` opens a block comment and `/<splice>/` a line comment.
+        for label, fixture in {
+            "block opener": "/\\\n* mouse->\nposition(); */\n",
+            "line opener": "/\\\n/ mouse->\nposition();\n",
+        }.items():
+            with self.subTest(label=label):
+                self.assertEqual(unguarded_qt6_calls(fixture), [])
+        self.assertEqual(len(unguarded_qt6_calls("/* note *\\\n/ auto p = e->position();\n")), 1)
+
+    def test_header_names_are_not_comments_whether_or_not_they_are_split(self) -> None:
+        # r2 pass 4 A7 (advisory, same lexer fault as pass 3 A1): `/*` inside `<...>` after an include
+        # or a __has_include probe is a header-name character pair, so live code after it stays visible.
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        for head in (
+            "#if __has_include(<vendor/*types.h>)\n#endif\n",
+            "#if __has_include_next( <vendor/*types.h> )\n#endif\n",
+            "#include <vendor/*types.h>\n",
+            "%: include <vendor/*types.h>\n",
+            "#import <vendor/*types.h>\n",
+        ):
+            with self.subTest(head=head):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + live)], [head.count("\n") + 1])
+        # a `<` that is not a header name still lets a comment open
+        self.assertEqual(unguarded_qt6_calls("int a = b </* e->\nposition(); */ c;\n"), [])
+
+    def test_identifier_characters_beyond_ascii_are_part_of_the_name(self) -> None:
+        # r2 pass 4 A5/A6: universal character names and combining marks continue an identifier.
+        for qualifier in ("\\u03A9", "\\U000003A9", "q́", "A$"):
+            with self.subTest(qualifier=qualifier):
+                fixture = f"inline QPointF probe(const QMouseEvent *e) {{\nreturn e->{qualifier}::\n#if FLAG\n#endif\nposition();\n}}\n"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+        for suffix in ("\\u03A9", "\\U000003A9", "q́", "$x"):
+            for gap in ("\n", " "):
+                with self.subTest(suffix=suffix, gap=repr(gap)):
+                    fixture = f"inline int probe(const Event *e) {{\nreturn e->{gap}position{suffix}();\n}}\n"
+                    self.assertEqual(unguarded_qt6_calls(fixture), [])
+
     def test_c23_alternative_arm_directives_never_join_or_inherit_a_qt6_arm(self) -> None:
         # r2 / pass 3 A5 and A6: `#elifdef` / `#elifndef` are alternative arms like `#elif`.
         def arms(keyword: str) -> str:
