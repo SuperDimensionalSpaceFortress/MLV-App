@@ -1545,6 +1545,52 @@ class VenueChainRunnerTests(unittest.TestCase):
                 else:
                     self.assertEqual(res["code"], "", res)
 
+    def test_vpgvp1_r1_adversary_pass1_a4_a5_a7(self) -> None:
+        """r1 adversary pass 1: A4 a play window whose FIXED smoke time alone is over the runner's 3600 s ceiling (playSeconds 3508 on cuda) is refused by the generator's own
+        time budget (lifted from AttrCudaArtifacts.psm1) for every clip; A5 the clip id is bound too ("M16-1243\\n" passes admission's $ and fails the generator's \\z, on a
+        playback and an export leg); A7 the binder refuses first (playbackConform 'ON' with partitionLoadThreads 4 and no mask names PlaybackConform, as the generator does).
+        Controls: playSeconds 3507 on cuda and a clean clip id pass."""
+        export = {"legType": "export", "backends": ["cpu"], "export": {"format": "prores", "maxFrames": 24, "receipt": "look-receipts/x.marxml",
+                                                                       "receiptSha256": "0" * 64, "dualIsoExpected": False}}
+        rows = [
+            ("a4-3508-cuda", {"playSeconds": 3508}, "cuda", "playback", "ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING"),
+            ("a5-clip-lf", {"clipId": "M16-1243\n"}, "cpu", "playback", "ClipId"),
+            ("a5-clip-lf-export", {**export, "clipId": "M16-1243\n"}, "cpu", "export", "ClipId"),
+            ("a7-binder-first", {"generatorArgs": {"playbackConform": "ON", "partitionLoadThreads": 4}}, "cpu", "playback", "PlaybackConform"),
+            ("a4-3507-cuda", {"playSeconds": 3507}, "cuda", "playback", ""),
+            ("a5-clip-clean", {"clipId": "M16-1243"}, "cpu", "playback", ""),
+            ("a5-clip-clean-export", {**export, "clipId": "M16-1243"}, "cpu", "export", ""),
+        ]
+        calls = []
+        for i, (_label, extra, backend, planned, _token) in enumerate(rows):
+            p = self.case / f"vpgvp1-p1-{i}.json"
+            p.write_text(json.dumps({**VALID_SPEC, **extra}), encoding="utf-8")
+            calls.append(f"$b = [IO.File]::ReadAllBytes('{p}'); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType '{planned}' | Select-Object code, reason))")
+        got = self.preflight("$out = [Collections.Generic.List[object]]::new(); " + "; ".join(calls) + "; ConvertTo-Json -Compress -Depth 3 -InputObject @($out)")
+        for (label, _extra, _backend, _planned, token), res in zip(rows, got):
+            with self.subTest(label):
+                if token:
+                    self.assertEqual(res["code"], "LEG_SPEC_INVALID", res)
+                    self.assertIn(token, res["reason"])
+                    if label == "a7-binder-first":
+                        self.assertNotIn("CORE_PARTITION", res["reason"])
+                else:
+                    self.assertEqual(res["code"], "", res)
+
+    def test_vpgvp1_r1_adversary_pass1_a2_the_generator_is_read_at_import_not_per_call(self) -> None:
+        """r1 adversary pass 1 A2: a preflight call read the generator's bytes inside the caller's deadline-bound planning, with no bound. The generators are now read and
+        parsed once at import: no call made after the import reads them, so deleting them afterwards changes no verdict."""
+        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = mod[mod.index("function Get-VenueLegSpecRefusal"):mod.index("function Get-VenueChainOutputRefusal")]
+        for fn in ("Get-VenueGeneratorBindRefusal", "Get-VenuePlaybackGeneratorComboRefusal", "Get-VenuePlaybackTimeBudgetRefusal", "Get-VenueGeneratorArguments"):
+            fb = mod[mod.index("function " + fn):]
+            fb = fb[:fb.index("\n}\n")]
+            body += fb
+        body = re.sub(r"#[^\n]*", "", body)   # the code, not its comments
+        for io in ("ReadAllBytes", "ReadAllText", "Read-VenueGeneratorContract", "ParseFile", "ParseInput", "Get-Content"):
+            with self.subTest(io):
+                self.assertNotIn(io, body)
+
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""
         spec = self.case / "spec-vpgvp1.json"

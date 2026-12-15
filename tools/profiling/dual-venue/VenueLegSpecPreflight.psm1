@@ -511,18 +511,23 @@ $script:VenuePaceLegGeneratorForwarded = [ordered]@{ lookFlavor = @('LookFlavor'
 
 function Get-VenueGeneratorArguments {
     # The job generator's arguments Invoke-VenueLeg derives from the spec alone, with its casts (a cast that throws throws here too). What the leg derives from the venue,
-    # the build or files it writes (SourceCommit, BuildManifestSha256, ClipId, OutFile, RepoRoot, Venue, the receipt paths, DisplayMode's constant 'windowed') is not here:
+    # the build or files it writes (SourceCommit, BuildManifestSha256, OutFile, RepoRoot, Venue, the receipt paths, DisplayMode's constant 'windowed') is not here:
     # admission and the leg judge those.
     param([Parameter(Mandatory)][object]$Spec, [Parameter(Mandatory)][string]$Backend, [Parameter(Mandatory)][int]$PlaySeconds, [int]$AcceptedScale, [bool]$VisualCapture, [bool]$IsExport)
+    # r1 (adversary pass 1 A5): the clip id as the leg passes it ([string]$spec.clipId), so the generator's own end-anchored pattern judges it (admission's looser read
+    # accepted "M16-1243`n"). A spec with no clip id or an empty one is refused by admission itself before any generator runs, so it is not bound here.
+    $clip = $(if ($null -ne $Spec.PSObject.Properties['clipId'] -and -not [string]::IsNullOrEmpty([string]$Spec.clipId)) { [string]$Spec.clipId } else { $null })
     if ($IsExport) {
         $ex = $Spec.export
         $a = [ordered]@{ Backend = $Backend; PlaySeconds = $PlaySeconds; Format = [string]$ex.format; MaxFrames = [int]$ex.maxFrames; DualIsoExpected = [bool]$ex.dualIsoExpected; ExpectReceiptSha256 = [string]$ex.receiptSha256 }
+        if ($null -ne $clip) { $a['ClipId'] = $clip }
         $exGa = Get-DvProp $Spec 'generatorArgs'
         if ($null -ne (Get-DvProp $exGa 'cpuQuiescenceThresholdPercent')) { $a['CpuQuiescenceThresholdPercent'] = [double]$exGa.cpuQuiescenceThresholdPercent }
         return $a
     }
     $isLook = ($Spec.legType -ceq 'look')
     $a = [ordered]@{ Backend = $Backend; PlaySeconds = $PlaySeconds; ScaleFactor = [int]$Spec.scaleFactor; ExpectedScaleRequest = $AcceptedScale }
+    if ($null -ne $clip) { $a['ClipId'] = $clip }
     $gaProp = $Spec.PSObject.Properties['generatorArgs']
     if ($null -ne $gaProp -and $null -ne $gaProp.Value) {
         $ga = $gaProp.Value
@@ -558,26 +563,38 @@ function Get-VenueGeneratorArguments {
     $a
 }
 
-$script:VenueGeneratorParamCache = @{}
+function Read-VenueGeneratorContract {
+    # r1 (adversary pass 1 A2): read and parsed ONCE, when this module is imported, so no preflight call reads a file: the deadline-bound planning (Invoke-VenueChain.ps1, the
+    # lease batch) never waits on the generator's bytes. @{ params = name -> its attributes' text; ast; error } -- error set (fail closed) when it cannot be read or parsed.
+    param([Parameter(Mandatory)][string]$Path)
+    $p = $Path -replace '[\\/]', [string][IO.Path]::DirectorySeparatorChar
+    $text = $null
+    try { $text = [IO.File]::ReadAllText($p, [Text.UTF8Encoding]::new($false)) } catch { return @{ params = $null; ast = $null; error = "GENERATOR_UNREADABLE '$Path' cannot be read ($($_.Exception.Message -replace '\s+', ' '))" } }
+    $tok = $null; $perr = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$perr)
+    if (@($perr).Count -gt 0) { return @{ params = $null; ast = $null; error = "GENERATOR_UNREADABLE '$Path' does not parse" } }
+    $params = @{}
+    if ($null -ne $ast.ParamBlock) { foreach ($pa in $ast.ParamBlock.Parameters) { $params[$pa.Name.VariablePath.UserPath] = (@($pa.Attributes | ForEach-Object { $_.Extent.Text }) -join ' ') } }
+    @{ params = $params; ast = $ast; error = $null }
+}
+$script:VenuePlaybackGeneratorContract = Read-VenueGeneratorContract -Path $script:VenuePlaybackGeneratorPath
+$script:VenueExportGeneratorContract = Read-VenueGeneratorContract -Path $script:VenueExportGeneratorPath
+# r1 (adversary pass 1 A4): the generator's time budget (Get-AttrCudaLegTimeBudget, which the generator imports from AttrCudaArtifacts.psm1) refuses a play window whose
+# FIXED smoke time alone is over the runner's 3600 s ceiling, whatever the clip. That function itself is lifted from its AST at import and called with no input bytes.
+$script:VenueTimeBudgetContract = Read-VenueGeneratorContract -Path (Join-Path $PSScriptRoot '..\bachelor\AttrCudaArtifacts.psm1')
+$script:VenueLegTimeBudget = $null
+if ($null -eq $script:VenueTimeBudgetContract.error) {
+    $tbAst = $script:VenueTimeBudgetContract.ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Get-AttrCudaLegTimeBudget' }, $true)
+    if ($null -ne $tbAst) { $script:VenueLegTimeBudget = $tbAst.Body.GetScriptBlock() }
+}
+
 function Get-VenueGeneratorBindRefusal {
-    # '' when the generator's OWN parameter binder accepts -Arguments, else its refusal. The param block is lifted from the generator's AST (cached by the file's sha256) and
-    # only the parameters passed are declared, each with every attribute it carries there verbatim, so binding runs exactly the generator's validation and none of its body.
-    # A generator that cannot be read or parsed, or that declares no parameter of that name, is a refusal (fail closed).
-    param([Parameter(Mandatory)][string]$GeneratorPath, [Parameter(Mandatory)][System.Collections.IDictionary]$Arguments)
-    $path = $GeneratorPath -replace '[\\/]', [string][IO.Path]::DirectorySeparatorChar
-    # (assigned INSIDE the try: `$x = try { ... }` sends the array through the pipeline one boxed byte at a time)
-    $bytes = $null
-    try { $bytes = [IO.File]::ReadAllBytes($path) } catch { return "GENERATOR_UNREADABLE the job generator '$GeneratorPath' cannot be read ($($_.Exception.Message -replace '\s+', ' '))" }
-    $key = Get-VenueLegSpecSha256 -Bytes $bytes
-    $params = $script:VenueGeneratorParamCache[$key]
-    if ($null -eq $params) {
-        $tok = $null; $perr = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseInput([Text.Encoding]::UTF8.GetString($bytes), [ref]$tok, [ref]$perr)
-        if (@($perr).Count -gt 0 -or $null -eq $ast.ParamBlock) { return "GENERATOR_UNREADABLE the job generator '$GeneratorPath' does not parse" }
-        $params = @{}
-        foreach ($pa in $ast.ParamBlock.Parameters) { $params[$pa.Name.VariablePath.UserPath] = (@($pa.Attributes | ForEach-Object { $_.Extent.Text }) -join ' ') }
-        $script:VenueGeneratorParamCache[$key] = $params
-    }
+    # '' when the generator's OWN parameter binder accepts -Arguments, else its refusal. The param block was lifted from the generator's AST at import
+    # (Read-VenueGeneratorContract) and only the parameters passed are declared, each with every attribute it carries there verbatim, so binding runs exactly the generator's
+    # validation and none of its body. A generator that could not be read or parsed, or that declares no parameter of that name, is a refusal (fail closed).
+    param([Parameter(Mandatory)][hashtable]$Contract, [Parameter(Mandatory)][System.Collections.IDictionary]$Arguments)
+    if ($null -ne $Contract.error) { return [string]$Contract.error }
+    $params = $Contract.params
     $decl = [Collections.Generic.List[string]]::new()
     foreach ($name in @($Arguments.Keys)) {
         if (-not $params.ContainsKey([string]$name)) { return "GENERATOR_PARAMETER_UNKNOWN the job generator declares no -$name" }
@@ -613,6 +630,17 @@ function Get-VenuePlaybackGeneratorComboRefusal {
     if ($pre.Count -gt 4 -or @($pre | Where-Object { $_ -cnotmatch '^((700|702|719|999)@[1-9][0-9]*|none)$' }).Count -gt 0) { return 'DUAL_VENUE_GPU_PRE_LAUNCH_INVALID -GpuPreLaunches takes at most 4 entries, each <700|702|719|999>@<n >= 1> or none' }
     if ($pre.Count -gt 0 -and [string]::IsNullOrEmpty([string]$Arguments['AutomationSettingsDir'])) { return 'DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SETTINGS_DIR -GpuPreLaunches needs -AutomationSettingsDir (the launches prove a persisted flag through ONE shared settings store)' }
     if ($pre.Count -gt 0 -and (& $on 'ContactSheet')) { return 'DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SPEED_LEG -GpuPreLaunches cannot be combined with -ContactSheet (a pre-launch would write into the measured run''s contact sheet)' }
+    ''
+}
+
+function Get-VenuePlaybackTimeBudgetRefusal {
+    # r1 (adversary pass 1 A4): the generator's own Get-AttrCudaLegTimeBudget (lifted at import), on what the generator passes it with NO input bytes: the play allowance
+    # max(40, playSeconds), ShareSmokeCeiling. A refusal here is one for EVERY clip (more input only adds read time). The cpu leg's longer pace ceiling is applied by the
+    # generator only when the runner COMMITTED at the build's SourceCommit declares -CpuPlayPaceInformational, which the preflight cannot read, so it is not assumed here
+    # (no clip-independent refusal is invented). '' when it fits; the function lifted at import missing is a refusal (fail closed).
+    param([Parameter(Mandatory)][int]$PlaySeconds)
+    if ($null -eq $script:VenueLegTimeBudget) { return "GENERATOR_UNREADABLE the generator's time budget (Get-AttrCudaLegTimeBudget in AttrCudaArtifacts.psm1) could not be lifted ($($script:VenueTimeBudgetContract.error))" }
+    try { $null = & $script:VenueLegTimeBudget -InputBytes 0 -ColdReadMBps 1 -FixedPreLaunchSeconds 0 -PostRunSeconds 0 -PlaySeconds ([int][Math]::Max(40, $PlaySeconds)) -ShareSmokeCeiling } catch { return ($_.Exception.Message -replace '\s+', ' ') }
     ''
 }
 
@@ -656,6 +684,17 @@ function Get-VenueLegSpecRefusal {
         # r2 adversary pass 2 A7: what the leg hands the playback generator, judged by the generator's own bounds (playback-attr-3-cuda-job.ps1 [ValidateRange(1, 16)] ScaleFactor,
         # [ValidateRange(-1, 16)] ExpectedScaleRequest, both cast [int] by Invoke-VenueLeg as here), and the leg's own -Backend set (Invoke-VenueLeg.ps1 [ValidateSet('cuda', 'cpu')])
         if ($be -notin @('cuda', 'cpu')) { throw "BAD_BACKEND backend '$be' is not one Invoke-VenueLeg runs (cuda, cpu)" }
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: what the leg would pass the job generator, dry-bound against the generator's own param block FIRST (r1 adversary pass 1
+        # A7: the generator's binder refuses before any rule of its body runs), then its body's rules below
+        $genKind = $(if ($isExport) { 'export' } else { 'playback' })
+        $genArgs = Get-VenueGeneratorArguments -Spec $spec -Backend $be -PlaySeconds $ps -AcceptedScale ([int]$scaleEv.acceptedEffectiveScale) -VisualCapture ([bool]$visualReq.requested) -IsExport $isExport
+        $bindWhy = Get-VenueGeneratorBindRefusal -Contract $(if ($isExport) { $script:VenueExportGeneratorContract } else { $script:VenuePlaybackGeneratorContract }) -Arguments $genArgs
+        if ($bindWhy) { throw "GENERATOR_ARGS_REFUSED $bindWhy (the $genKind job generator refuses what the leg would pass it)" }
+        if (-not $isExport) {
+            # the generator's time budget comes before its argument-combination rules (playback-attr-3-cuda-job.ps1 Get-AttrCudaLegTimeBudget, then Assert-CorePartitionArgs)
+            $tbWhy = Get-VenuePlaybackTimeBudgetRefusal -PlaySeconds $ps
+            if ($tbWhy) { throw "GENERATOR_ARGS_REFUSED $tbWhy (the playback job generator refuses this play window for every clip)" }
+        }
         if (-not $isExport) {
             $sf = [int]$spec.scaleFactor
             if ($sf -lt 1 -or $sf -gt 16) { throw "SCALE_OUT_OF_RANGE scaleFactor $sf is outside 1..16, the scale the playback job generator accepts" }
@@ -683,11 +722,7 @@ function Get-VenueLegSpecRefusal {
                 if ($cpWhy) { throw "GENERATOR_ARGS_REFUSED $cpWhy (the playback job generator refuses this core-partition combination)" }
             }
         }
-        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: what the leg would pass the job generator, dry-bound against the generator's own param block, then its body's rules
-        $genKind = $(if ($isExport) { 'export' } else { 'playback' })
-        $genArgs = Get-VenueGeneratorArguments -Spec $spec -Backend $be -PlaySeconds $ps -AcceptedScale ([int]$scaleEv.acceptedEffectiveScale) -VisualCapture ([bool]$visualReq.requested) -IsExport $isExport
-        $bindWhy = Get-VenueGeneratorBindRefusal -GeneratorPath $(if ($isExport) { $script:VenueExportGeneratorPath } else { $script:VenuePlaybackGeneratorPath }) -Arguments $genArgs
-        if ($bindWhy) { throw "GENERATOR_ARGS_REFUSED $bindWhy (the $genKind job generator refuses what the leg would pass it)" }
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: the generator body's rules on the arguments bound above
         if (-not $isExport) {
             $comboWhy = Get-VenuePlaybackGeneratorComboRefusal -Arguments $genArgs -Backend $be
             if ($comboWhy) { throw "GENERATOR_ARGS_REFUSED $comboWhy (the playback job generator refuses this combination)" }

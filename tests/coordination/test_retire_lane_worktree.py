@@ -4555,6 +4555,14 @@ UNRESOLVED_EXECUTED_SITES = {
          "TerminateJobObject / QueryInformationJobObject / CloseHandle only) and calls Create / Active / Close once to warm them. It compiles a type and "
          "opens and closes one empty job object; nothing here launches a process"),
     ],
+    "tools/profiling/dual-venue/VenueLegSpecPreflight.psm1": [
+        ("[scriptblock]::Create(\"[CmdletBinding()] param(\" + ($decl -join ', ') + \")\")",
+         "VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r1 (adversary pass 1 A1): Get-VenueGeneratorBindRefusal dry-binds the leg's generator arguments. The string is "
+         "a param block ONLY (no statement after it, so nothing runs but parameter binding): the literal `[CmdletBinding()] param(` + `)` and, per argument, "
+         "the attribute text of that parameter in a TRACKED job generator's own param block (playback-attr-3-cuda-job.ps1 / export-stage-job.ps1, read once "
+         "at import by Read-VenueGeneratorContract from the generator's AST; rule S scans those attributes in the generator itself) plus `$<name>` for a "
+         "name already found in that param block. It is invoked in-process with the arguments splatted; nothing here launches a process"),
+    ],
     "tools/profiling/dual-venue/Wait-VenueQuiet.ps1": [
         ("[void]$ps.AddScript($script:UmRunWorker.ToString())",
          "BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-84291577.json A1, adversary-bab29ded.json A2): Invoke-UmRunByHardCutoff runs the probe's one um-run call on a worker "
