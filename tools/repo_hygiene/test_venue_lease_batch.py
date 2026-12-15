@@ -1745,7 +1745,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         return (self.run_dir / "batch.log").read_text(encoding="utf-8").splitlines()
 
     def _batch_kinds(self, token: str) -> list[str]:
-        # the batch's events: after its OPEN, up to its CLOSE, or up to the next OPEN when no close was sent (a foreign-job end the agent released, adversary-3e8ec199.json A1)
+        # the batch's events: after its OPEN, up to its CLOSE (or the next OPEN)
         k = self.kinds()
         at = k.index(f"OPEN:{token}") + 1
         end = next((i for i in range(at, len(k)) if k[i] == f"CLOSE:{token}" or k[i].startswith("OPEN:")), len(k))
@@ -1781,11 +1781,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # adversary-3e8ec199.json A4: the agent's 07:21:07Z lies before this lease's recorded start (the evidence's clock, not this run's), so the clamp stops at the start, never
         # before it: the recorded end never precedes the recorded start
         self.assertEqual(b1["leaseEndUtc"], b1["ledger"]["startUtc"], (b1["leaseEndUtc"], b1["ledger"]))
-        # adversary-3e8ec199.json A1: no close job is sent for a lease the agent released for a foreign job (it would queue behind that gated job, and the open-to-close charge with
-        # it); the ledger charges open-to-close (unchanged math) and that close is now the detection
-        self.assertNotIn(f"CLOSE:{b1['token']}", self.kinds())
-        self.assertEqual((b1["closeJobId"], b1["closeOutcome"]), (None, "SKIPPED"), b1)
-        self.assertEqual(len([l for l in lines if " BATCH_CLOSE_SKIPPED batch=1 " in l]), 1, lines)
+        # the batch's close job is sent as for every other end (the base close, unchanged); the ledger charges open-to-close (unchanged math): the close now comes right after
+        # the detection, never at a room-short end
+        self.assertIn(f"CLOSE:{b1['token']}", self.kinds())
+        self.assertTrue(b1["closeJobId"], b1)
+        self.assertNotIn("BATCH_CLOSE_SKIPPED", "\n".join(lines))
         detected = datetime.fromisoformat(hit[0].split(" ", 1)[0].replace("Z", "+00:00"))
         charged_end = datetime.fromisoformat(b1["ledger"]["endUtc"].replace("Z", "+00:00"))
         self.assertLessEqual(charged_end, detected + timedelta(seconds=10), (b1["ledger"], hit[0]))
@@ -1797,7 +1797,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
 
     def test_foreign_job_admit_adv_a3_a_release_the_agent_could_not_confirm_is_no_completed_lease_end(self) -> None:
         # adversary-3e8ec199.json A3: Stop-QuietLease's wrapper still running (wrapperRc still-running, releaseRc 1): the batch still ends (the agent no longer holds it for this
-        # batch), but the lease's end is not moved, the detail and the line say the release is unconfirmed, and the close job is still sent
+        # batch), but the lease's end is not moved, the detail and the line say the release is unconfirmed, and the close job is sent
         # adversary-3bfddea5.json A8: a wrapperRc that is no whole Int32 exit code ("0" plus a newline, 2147483648) confirms nothing either
         for wrc in ("still-running", "0\n", "2147483648"):
             with self.subTest(wrapperRc=wrc):
@@ -1808,7 +1808,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 self.assertEqual(len(hit), 1, self._log_lines())
                 self.assertIn("release=unconfirmed", hit[0])
                 self.assertIn("release UNCONFIRMED", b1["endDetail"])
-                self.assertIn(f"CLOSE:{b1['token']}", self.kinds(), "an unconfirmed release keeps the close")
+                self.assertIn(f"CLOSE:{b1['token']}", self.kinds(), "the close is sent")
                 ended = datetime.fromisoformat(b1["agent"]["endedUtc"].replace("Z", "+00:00"))
                 self.assertGreater(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), ended + timedelta(seconds=30), "the lease's end was moved to an unconfirmed release")
 
@@ -1820,56 +1820,25 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         detected = datetime.fromisoformat(hit[0].split(" ", 1)[0].replace("Z", "+00:00"))
         self.assertLessEqual(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), detected + timedelta(seconds=1), (b1["leaseEndUtc"], hit[0]))
 
-    def test_foreign_job_admit_adv_a5_a_retracted_leg_after_a_foreign_end_stays_pending(self) -> None:
-        # adversary-3e8ec199.json A5: um-run RETRACTED the leg's job (it never showed a started marker; no agent result) and the agent's receipt says other-job: it provably never
-        # ran, so it is not RAN; it goes to the next batch, where it runs and counts. The detail never says it ran (adversary-3bfddea5.json A2)
-        r = self.run_batch(self.specs[:1], FAKE_LEG_MODES="retracted,ok", FAKE_LEG_AGENT_END="1,0", FAKE_AE_REASON="other-job")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        b1, b2 = self.batches()
-        self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 0, 0), b1)
-        self.assertEqual([(l["status"], l["class"], l["counted"], l["outcome"]) for l in b1["legs"]], [("RETRY", "FOREIGN_JOB_IN_LEASE", False, "RETRACTED")], b1["legs"])
-        self.assertIn("result=ABSENT", b1["endDetail"])
-        self.assertNotIn("ran off the lease", b1["endDetail"])
-        self.assertEqual((b2["endReason"], b2["legsRan"], b2["legsCounted"]), ("ALL_LEGS_DONE", 1, 1), b2)
-        res = batch_result(r.stdout)
-        self.assertEqual((res["ran"], res["counted"], res["notRun"]), (1, 1, 0), res)
-
-    def test_foreign_job_admit_adv2_a1_an_unresolved_leg_is_no_proof_it_never_ran(self) -> None:
-        # adversary-3bfddea5.json A1: no agent result that could be read is no evidence the job did not run (um-run UNRESOLVED: it gave up waiting; a stalled read): the leg goes the
-        # base way, RAN uncounted and never re-run, typed by the agent's end, and the detail claims nothing about its execution
-        r = self.run_batch(self.specs[:1], FAKE_LEG_MODES="unresolved", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        [b1] = self.batches()
-        self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 1, 0), b1)
-        self.assertEqual([(l["status"], l["class"], l["counted"]) for l in b1["legs"]], [("RAN", "FOREIGN_JOB_IN_LEASE", False)], b1["legs"])
-        self.assertNotIn("ran off the lease", b1["endDetail"])
-        res = batch_result(r.stdout)
-        self.assertEqual((res["ran"], res["counted"], res["notRun"]), (1, 0, 0), res)
-
-    def test_foreign_job_admit_adv2_a3_a_batch_that_launched_a_leg_always_sends_its_close(self) -> None:
-        # adversary-3bfddea5.json A3: a leg launched in the batch may have taken a replacement lease under the token, so a later probe-time other-job end never skips the close
-        r = self.run_batch(self.specs[:2], **{**self.FJ_R1, "FAKE_QUIET_MODES": "QUIET,AGENTEND", "FAKE_LEASE_REMAIN": "2700"})
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        b1, b2 = self.batches()
-        self.assertEqual((b1["endReason"], b1["legsAttempted"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 1, 1), b1)
-        self.assertIn(f"CLOSE:{b1['token']}", self.kinds())
-        self.assertNotIn("BATCH_CLOSE_SKIPPED", "\n".join(self._log_lines()))
-        self.assertEqual((b2["endReason"], b2["legsRan"], b2["legsCounted"]), ("ALL_LEGS_DONE", 1, 1), b2)
-
-    def test_foreign_job_admit_adv2_a5_a_skipped_close_reads_the_receipt_once(self) -> None:
-        # adversary-3bfddea5.json A5: after the skip the close-time read of the same receipt could stall on the share (30 s) and be charged to the lease: the record in hand is kept
-        self._tree_with_agent_idle(b"300")
-        chain = self.runner.parent / "VenueChain.psm1"
-        text = chain.read_text(encoding="utf-8")
-        anchor = "    $path = $AgentShare.TrimEnd('\\') + '\\logs\\lease-batch-' + $Token + '.jsonl'\n"
-        self.assertEqual(text.count(anchor), 1, "Read-VenueLeaseBatchReceipt moved: update this fixture")
-        chain.write_text(text.replace(anchor, anchor + "    Add-Content -LiteralPath ($AgentShare.TrimEnd('\\') + '\\fake-receipt-reads.txt') -Value $Token\n"), encoding="utf-8")
-        r = self.run_batch(self.specs[:1], **self.FJ_R1)
-        b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
-        self.assertEqual(b1["closeOutcome"], "SKIPPED", b1)
-        reads = (self.share / "fake-receipt-reads.txt").read_text(encoding="utf-8").split()
-        self.assertEqual(reads.count(b1["token"]), 1, reads)
-        self.assertEqual((b1["agent"]["endReason"], b1["agent"]["why"]), ("other-job", "job=mix42-ba-picture106-02a08be"), b1["agent"])
+    def test_foreign_job_admit_an_off_lease_leg_after_an_agent_end_goes_the_base_ran_way(self) -> None:
+        # The leg's off-lease read found the agent's other-job end after the leg's job ran (or was withdrawn) off the batch lease. The leg goes the base off-lease way, as it does
+        # after LEASE_LOST or LEASE_IDLE_ENDED: RAN, uncounted, never re-run, the batch typed by the agent's end. um-run RETRACTED (no agent result) and UNRESOLVED (it gave up
+        # waiting) are both no RETRY (hub ruling r2: the off-lease RETRY branch of r1 is removed). The detail claims nothing about the job's execution (adversary-3e8ec199.json
+        # A5 / adversary-3bfddea5.json A2 wording): it names the agent result's state and um-run's outcome.
+        for mode, outcome in (("retracted", "RETRACTED"), ("unresolved", "UNRESOLVED")):
+            with self.subTest(mode=mode):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_MODES=mode, FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                [b1] = self.batches()
+                self.assertEqual((b1["endReason"], b1["legsRan"], b1["legsCounted"]), ("FOREIGN_JOB_IN_LEASE", 1, 0), b1)
+                self.assertEqual([(l["status"], l["class"], l["counted"]) for l in b1["legs"]], [("RAN", "FOREIGN_JOB_IN_LEASE", False)], b1["legs"])
+                self.assertNotIn("ran off the lease", b1["endDetail"])
+                self.assertIn(f"outcome={outcome}", b1["endDetail"])
+                self.assertIn(f"CLOSE:{b1['token']}", self.kinds())
+                self.assertNotIn("RETRY_IN_LEASE", "\n".join(self._log_lines()), "no RETRY row for an agent end")
+                res = batch_result(r.stdout)
+                self.assertEqual((res["ran"], res["counted"], res["notRun"]), (1, 0, 0), res)
 
     def test_foreign_job_admit_adv2_a6_the_clamp_never_leaves_the_recorded_interval(self) -> None:
         # adversary-3bfddea5.json A6: the read instant is taken at the receipt read and the start floor is applied last. The runner's clock stepped back below the lease's recorded
@@ -1881,7 +1850,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "function LogBest([string]$m) { }\n"
             "$t0 = [DateTime]::UtcNow.AddHours(1); $out = [ordered]@{}\n"
             "foreach ($case in @(@('stepback', $t0.AddSeconds(8), $t0.AddSeconds(-30)), @('inside', $t0.AddSeconds(8), $t0.AddSeconds(20)))) {\n"
-            "  $script:leaseStartUtc = $t0; $script:leaseEnd = $t0.AddMinutes(45); $script:agentEndReadUtc = $case[2]; $script:closeSkipWhy = $null; $script:closeSkipRecord = $null\n"
+            "  $script:leaseStartUtc = $t0; $script:leaseEnd = $t0.AddMinutes(45); $script:agentEndReadUtc = $case[2]\n"
             "  $B = [pscustomobject]@{ batch = 1; leaseId = 'L1'; leaseEndUtc = $null; endReason = $null; endDetail = $null; legsAttempted = 0 }\n"
             "  $Ae = [pscustomobject]@{ endReason = 'other-job'; endedUtc = $case[1].ToString('o'); heldSec = 8; why = 'job=x'; wrapperRc = '0'; releaseRc = '0' }\n"
             "  Set-BatchLeaseAgentEnded $B $Ae 'leg' 'tail' 'why'\n"
@@ -1914,7 +1883,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(len(hit), 1, self._log_lines())
         self.assertIn("agentReason=demoted ", hit[0])
         self.assertNotIn("FOREIGN_JOB_IN_LEASE", "\n".join(self._log_lines()))
-        self.assertIn(f"CLOSE:{b1['token']}", self.kinds(), "only a foreign-job end the agent released skips the close")
+        self.assertIn(f"CLOSE:{b1['token']}", self.kinds(), "the close is sent")
 
     def test_foreign_job_admit_g1_an_idle_end_is_unchanged_and_still_counts_as_churn(self) -> None:
         # control: endReason idle through the same reader is LEASE_IDLE_ENDED exactly as before, and -IdleEndedZeroLegMax 1 stops the run on it (LEASE_IDLE_CHURN, exit 14)
@@ -1992,9 +1961,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
 
     def test_foreign_job_admit_the_agent_ends_are_typed_in_one_helper(self) -> None:
         # Grok G9's rule for the new ends: the reason is assigned once, inside Set-BatchLeaseAgentEnded, and every site that finds an agent end that is not idle calls it (the probe's
-        # read, the room-short end, the RETRY and RAN off-lease ends); idle keeps its own helper and its four calls
+        # read, the room-short end, the LEG_NOT_QUIESCENT retry and the RAN off-lease end); idle keeps its own helper and its four calls
         text = RUNNER.read_text(encoding="utf-8")
-        self.assertEqual(text.count("Set-BatchLeaseAgentEnded $b "), 5, "+ the withdrawn leg's end (adversary-3e8ec199.json A5)")
+        self.assertEqual(text.count("Set-BatchLeaseAgentEnded $b "), 4, "one per site Set-BatchLeaseIdleEnded has")
+        # hub ruling r2 (option 1): the base batch close and the base off-lease RAN path, unchanged: no close skip, no RETRY row for an agent end
+        for gone in ("BATCH_CLOSE_SKIPPED", "closeSkip", "reason=$leaseClass"):
+            self.assertNotIn(gone, text)
         self.assertEqual(text.count("Set-BatchLeaseIdleEnded $b "), 4)
         self.assertEqual(text.count("Get-LeaseIdleEnd"), 0, "every read site takes any agent end (Get-LeaseAgentEnd)")
         start = text.index("function Set-BatchLeaseAgentEnded")

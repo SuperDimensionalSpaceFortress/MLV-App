@@ -35,7 +35,7 @@
 #      and an in-lease probe's wait is cut below the agent's idle bound, AGENT_IDLE_BOUND_UNKNOWN exit 10 when the agent script gives none), the agent ended the parked lease for
 #      another reason (BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1, read from the same receipt at the same three sites: a gated job of another batch reached its inbox, endReason
 #      other-job -> FOREIGN_JOB_IN_LEASE; any other agent reason -> LEASE_AGENT_ENDED. No leg launches on it, the leg goes to the next batch uncounted, the run goes on: no exit
-#      code, and neither counts toward -IdleEndedZeroLegMax; after an other-job release the agent confirmed, no close job is sent: it would queue behind that gated job),
+#      code, and neither counts toward -IdleEndedZeroLegMax; the batch's close job is sent as for every other end),
 #      the deadline passed (DEADLINE), or a probe
 #      could not measure (PROBE_<verdict>: the run stops). An open still
 #      unanswered is cancelled and reconciled first (7a). The light job
@@ -2274,11 +2274,8 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # the detail and the line say so, and the close job is still sent.
     # adversary-3e8ec199.json A4: the agent's endedUtc is on the AGENT's clock, so the clamp never moves the end past this runner's own READ of the receipt ($agentEndReadUtc,
     # taken in Get-LeaseAgentEnd at the read; adversary-3bfddea5.json A6) nor, applied LAST so it wins over a clock stepped back, before this lease's recorded start
-    # ($leaseStartUtc, the ledger's start): the recorded end always lies inside the interval this runner recorded.
-    # adversary-3e8ec199.json A1: a close job is light only when the agent's inbox loop reaches it (Invoke-ExemptJobsDuringWait runs GateExemptJobPattern jobs only), so it
-    # queues behind the foreign GATED job that ended the lease, and the open-to-close ledger charge with it. With a confirmed other-job release and NO leg launched in this
-    # batch (adversary-3bfddea5.json A3: no job under the token but the open and light probes, so no replacement lease can be parked under it), no close is sent
-    # ($script:closeSkipWhy), and the record in hand is the batch's agent receipt (A5: never read a second time).
+    # ($leaseStartUtc, the ledger's start): the clamp only ever LOWERS the end (as Set-BatchLeaseIdleEnded's does), to a point inside the interval this runner recorded.
+    # The batch's close job is sent as for every other end (the base close: Set-BatchLeaseIdleEnded and LEASE_LOST send it too).
     $aeAt = ConvertTo-AgentUtc $Ae.endedUtc
     $cls = Get-LeaseAgentEndClass $Ae
     # adversary-3bfddea5.json A8: a whole Int32 exit code, as Stop-QuietLease's $p.ExitCode writes it (\z: no trailing newline; TryParse: no 2147483648)
@@ -2296,10 +2293,6 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     $what = "the agent ended lease $($B.leaseId) (endReason=$($Ae.endReason) endedUtc=$aeText heldSec=$($Ae.heldSec) why=$($Ae.why); $rel) $DetailTail"
     $B.endReason = $cls
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what })
-    if ($released -and $cls -ceq 'FOREIGN_JOB_IN_LEASE' -and $B.legsAttempted -eq 0) {
-        $script:closeSkipWhy = "the agent released lease $($B.leaseId) for foreign $($Ae.why) (wrapperRc=$($Ae.wrapperRc)) and no leg of this batch was launched; a close job would queue behind that gated job"
-        $script:closeSkipRecord = $Ae
-    }
     $tag = $(if ($cls -ceq 'FOREIGN_JOB_IN_LEASE') { "foreignJob=$($Ae.why)" } else { "agentReason=$($Ae.endReason)" })
     LogBest "$cls batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$aeText heldSec=$($Ae.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
 }
@@ -2795,7 +2788,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
     # Submit-AgentJob: a job file that could not be created or written here (JOB_WRITE_FAILED) reached no one.
     $op = $null; $leaseStartUtc = $null; $openSubmitUtc = $null; $openLive = $null; $cr = $null; $inFlightLeg = $null
     $openSubmitTs = 0L; $openResultTs = $null   # r4 (adversary r4 A1): monotonic instants of the open's submit and of its result's return (the idle anchor, Get-AgentJobEndTs)
-    $script:closeSkipWhy = $null; $script:closeSkipRecord = $null; $script:agentEndReadUtc = $null   # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: per batch (Set-BatchLeaseAgentEnded)
+    $script:agentEndReadUtc = $null   # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: per batch (Get-LeaseAgentEnd's read instant, Set-BatchLeaseAgentEnded's clamp bound)
     # r5 (key3 F1): the try opens IMMEDIATELY after the keeper starts, so every throw from here on ends with the keeper stopped, the claim released and the batch
     # receipt written (the finally), and as a typed exit 12 (the catch). A throw outside it left the keeper runspace renewing the claim of a process that had died.
     try {
@@ -3337,8 +3330,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $leaseClass = $(if ($agentStop) { switch ($agentStop) { 'lease-end' { 'LEASE_EXPIRED' } 'demoted' { 'LEASE_DEMOTED' } default { 'LEASE_LOST' } } }
                     elseif (-not $onLease) { $(if ($null -ne $legIe) { Get-LeaseAgentEndClass $legIe } else { 'LEASE_LOST' }) } elseif ($null -eq $gap) { 'LEASE_RENEW_UNKNOWN' } elseif ($gap -gt $RenewGapMaxSec) { 'LEASE_DEMOTED' } else { $null })
                 $leaseWhy = "jobId=$legJobId result=$($jr.state)$(if ($withdraw) { " withdraw=$withdraw" }) jobLease=$jobLease slotContinuity=$(if ($ja) { $ja.slotContinuity }) renewOkMaxGapSec=$(if ($null -ne $gap) { $gap } else { 'UNKNOWN' })$(if ($agentStop) { " leaseStop=$agentStop" })$(if ($jr.error) { " error=$($jr.error)" })"
-                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5, adversary-3bfddea5.json A2): what is KNOWN of the leg's job, never more: its agent result's state and
-                # label (a FOUND result can be a cancelled-in-gate one that never started), and whether um-run retracted it (RETRACTED: no started marker ever, the job withdrawn)
+                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5, adversary-3bfddea5.json A2): the detail states what is KNOWN of the leg's job, never more (its
+                # agent result's state and label, um-run's outcome); the leg itself goes the base off-lease way (RAN uncounted, as LEASE_LOST and LEASE_IDLE_ENDED do)
                 $aeLegTail = "before leg $($leg.name)'s job was admitted on it (result=$($jr.state)$(if ($ja) { " label=$($ja.label)" }) outcome=$outcome$(if ($withdraw) { " withdraw=$withdraw" })): the leg is not on the batch lease, uncounted"
                 # r3 (fable r2): a leg whose job took a fresh lease under this token carries that request's exit-75 refusals; the batch receipt counts them too.
                 $legRef = $(if ($null -ne $ja) { @(@($ja.leaseRefusals) | Where-Object { $null -ne $_ -and [string]$_.rc -eq '75' }).Count } else { 0 })
@@ -3353,17 +3346,6 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     if ($leaseClass -cin 'FOREIGN_JOB_IN_LEASE', 'LEASE_AGENT_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseAgentEnded $b $legIe $leg.name $aeLegTail 'the leg goes to the next batch: uncounted' -AppendDetail; break }
                     if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                     continue
-                }
-                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5): the agent ended the lease (not idle) and um-run RETRACTED the leg's job (it withdrew a job that
-                # never showed a started marker) with no agent result by name: it provably never ran, so it is no RAN leg. It stays pending for the next batch (a RETRY row, uncounted),
-                # as a probe-time end leaves it. adversary-3bfddea5.json A1: only that proof; a result that could not be read (UNKNOWN) or an UNRESOLVED um-run is no evidence
-                # the job did not run, and the leg goes the base way (RAN, uncounted, never re-run).
-                if ($leaseClass -cin 'FOREIGN_JOB_IN_LEASE', 'LEASE_AGENT_ENDED' -and $outcome -ceq 'RETRACTED' -and $jr.state -ceq 'ABSENT') {
-                    $b.retries++; $b.legRetries++
-                    $b.legs.Add([pscustomobject][ordered]@{ batch = $batchNo; attempt = $attempt; status = 'RETRY'; outcome = $outcome; class = $leaseClass; thermalWaitSec = $th.doneWaitSec; receipt = $receipt; jobId = $legJobId; jobLease = $jobLease; onLease = $onLease; renewOkMaxGapSec = $gap; counted = $false; legSec = $legSec; exit75Refusals = $legRef; withdraw = $withdraw; heatAtProbe = $th.firstHeat; heatAtProbeText = $th.firstHeatText })
-                    Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
-                    LogBest "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=$leaseClass receipt=$receipt onLease=$onLease $leaseWhy"
-                    $b.endDetail = $leaseWhy; Set-BatchLeaseAgentEnded $b $legIe $leg.name $aeLegTail 'the leg goes to the next batch: uncounted' -AppendDetail; break
                 }
                 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2 (adversary A1/A2/A4 on 682bf7e7): the pre-load sample is read ONCE; the class and the count gate below both use it
                 # r2 fix 1 (adversary A1/A2 on 0e2657ae): bound to the receipt bytes the child published (the same sha the host-load read below binds) and its summary hash
@@ -3513,17 +3495,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             LogBest "BATCH_OPEN_LIVENESS_END batch=$batchNo job=$($b.openJobId) end=$($b.openLiveness.end) writes=$($b.openLiveness.writes) writeFailures=$($b.openLiveness.writeFailures) lastAliveUntilUtc=$($b.openLiveness.lastAliveUntilUtc)"
         }
         if ($openSent) {
-            # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A1): the agent already released this lease for a foreign gated job (its receipt is in hand, the wrapper
-            # exited) and no leg of this batch was launched: there is no parked lease to close, and a close job would wait behind that foreign job. Not sent (closeOutcome SKIPPED);
-            # the batch's agent receipt is the record in hand (adversary-3bfddea5.json A5: a second read could stall on the share and be charged to the lease).
-            $closeSkipped = ($b.endReason -ceq 'FOREIGN_JOB_IN_LEASE' -and $script:closeSkipWhy -and $null -ne $script:closeSkipRecord)
-            if ($closeSkipped) { $b.closeOutcome = 'SKIPPED'; $b.agent = $script:closeSkipRecord; LogBest "BATCH_CLOSE_SKIPPED batch=$batchNo lease=$($b.leaseId) ($($script:closeSkipWhy))" }
-            else {
             $b.closeJobId = "lease-batch-close-$stamp-lb$token"
             $cl = Submit-AgentJob $b.closeJobId "Write-Output 'LEASE_BATCH_CLOSE token=$token'" 60 300
             $b.closeOutcome = $cl.outcome
-            }
-            if ($b.leaseId -and -not $closeSkipped) {
+            if ($b.leaseId) {
                 $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $token -LeaseId $b.leaseId
                 $b.agent = $(if ($ar.state -ceq 'FOUND') { $ar.record } else { [pscustomobject]@{ state = $ar.state; error = $ar.error } })
             }
