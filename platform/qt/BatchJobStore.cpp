@@ -372,6 +372,15 @@ void refreshTotals( QueuedJob *job )
 
 } // namespace
 
+qint64 BatchJobStore::telemetryCount( const QJsonValue &value )
+{
+    if( !value.isDouble() ) return -1;
+    const double d = value.toDouble();
+    if( !( d >= 0.0 && d < 9007199254740992.0 ) ) return -1; /* also refuses NaN */
+    const qint64 n = static_cast<qint64>( d );
+    return static_cast<double>( n ) == d ? n : -1;
+}
+
 bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
 {
     const QString kind = event.value( QStringLiteral("event") ).toString();
@@ -392,8 +401,10 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
      * earlier reason (the launch's own fallback, a GPU_FALLBACK line) is kept. */
     if( kind == QLatin1String("gpu") )
     {
-        const qint64 gpuFrames = static_cast<qint64>( event.value( QStringLiteral("gpuFrames") ).toDouble( -1 ) );
-        const qint64 frames = static_cast<qint64>( event.value( QStringLiteral("frames") ).toDouble( -1 ) );
+        /* adversary ad126a4c A12: only integral telemetry counts (a fractional or non-numeric gpuFrames is not zero). */
+        const qint64 gpuFrames = telemetryCount( event.value( QStringLiteral("gpuFrames") ) );
+        const qint64 frames = telemetryCount( event.value( QStringLiteral("frames") ) );
+        /* ad126a4c A7: the first clip without GPU frames is named; BatchManager says "partly" when another clip ran on it. */
         if( !job->gpuExport || gpuFrames != 0 || frames <= 0 || !job->gpuFallbackReason.isEmpty() ) return false;
         job->gpuFallbackReason = QStringLiteral("the CUDA backend reconstructed none of the %1 frame(s) of clip %2")
                                      .arg( frames ).arg( event.value( QStringLiteral("clip") ).toString() );

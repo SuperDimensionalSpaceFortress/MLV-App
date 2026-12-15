@@ -113,6 +113,9 @@ public:
     /* Fold one --progress-json event of the job's child into its progress. True when something visible
      * changed. */
     static bool applyEvent( QueuedJob *job, const QJsonObject &event );
+    /* A frame count from child telemetry: a JSON number that is a whole value in [0, 2^53), else -1 (adversary ad126a4c
+     * A12: a fractional or non-numeric count is never read as 0 or 1). */
+    static qint64 telemetryCount( const QJsonValue &value );
     /* Reset run-local progress before a (re)start. */
     static void resetRun( QueuedJob *job );
     /* r4 B4: the child ended without settling every clip (crash, non-zero exit, pause, cancel). A clip no DONE or

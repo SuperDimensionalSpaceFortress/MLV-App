@@ -1222,6 +1222,7 @@ bool BatchManager::launch( QueuedJob *job, bool allowGpu, const QString &gpuFall
     if( !m_store.writeJobFile( *job, &error ) ) return fail( error );
     /* IN-APP-BATCH-GPU-EXPORT-GATE-1: use the single off-thread resolved gate decision from schedule()
      * (never re-probing nvidia-smi or re-hashing binaries on the GUI thread, and never racing into a busy GPU slot). */
+    m_jobsWithGpuFrames.remove( job->job.id ); /* adversary ad126a4c A7: per run */
     const bool wantsGpu = job->gpuExport && !isRenderedFormat( job->job.exportFormat );
     const bool gpu = wantsGpu && allowGpu && !m_pool.hasRunningGpuJob();
     const QString useDll = gpu ? pinnedDll : QString();
@@ -1283,6 +1284,10 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
     }
     QueuedJob *q = m_store.find( id );
     if( !q ) return;
+    /* adversary ad126a4c A7: remember that some clip of this run reconstructed frames on the GPU (A12: a whole count only). */
+    if( event.value( QStringLiteral("event") ).toString() == QLatin1String("gpu")
+     && BatchJobStore::telemetryCount( event.value( QStringLiteral("gpuFrames") ) ) >= 1 )
+        m_jobsWithGpuFrames.insert( id );
     if( BatchJobStore::applyEvent( q, event ) ) emit jobChanged( id );
 }
 
@@ -1311,7 +1316,9 @@ void BatchManager::onJobFinished( const QString &id, int exitCode, bool stopped 
             q->state = QueuedJobState::Done;
             q->framesTotal = qMax( q->framesTotal, q->framesDone );
             q->framesDone = q->framesTotal;
-            if( !q->gpuFallbackReason.isEmpty() )
+            if( !q->gpuFallbackReason.isEmpty() && m_jobsWithGpuFrames.contains( id ) )
+                q->message = tr( "Ran partly on the CPU (%1; the other clips ran on the GPU)" ).arg( q->gpuFallbackReason );
+            else if( !q->gpuFallbackReason.isEmpty() )
                 q->message = tr( "Ran on CPU (GPU export unavailable: %1)" ).arg( q->gpuFallbackReason );
             else
                 q->message.clear();
@@ -2464,23 +2471,34 @@ namespace {
 
 /* adversary 14b07074 A2: move a finished temporary file to its final name only if that name is free (never replacing a
  * file, with no check-then-write race): MoveFileExW without MOVEFILE_REPLACE_EXISTING, or link() + unlink() on POSIX.
- * QFile::rename is not used: when its rename fails it falls back to copying over the target. */
-bool publishWithoutReplacing( const QString &from, const QString &to )
+ * QFile::rename is not used: when its rename fails it falls back to copying over the target. adversary ad126a4c A9
+ * sibling: a temporary name the POSIX route cannot unlink after the link is added to *kept. */
+bool publishWithoutReplacing( const QString &from, const QString &to, QStringList *kept )
 {
 #ifdef Q_OS_WIN
+    Q_UNUSED( kept );
     return MoveFileExW( reinterpret_cast<LPCWSTR>( QDir::toNativeSeparators( from ).utf16() ),
                         reinterpret_cast<LPCWSTR>( QDir::toNativeSeparators( to ).utf16() ),
                         MOVEFILE_WRITE_THROUGH ) != 0;
 #else
     const QByteArray f = QFile::encodeName( from );
     if( ::link( f.constData(), QFile::encodeName( to ).constData() ) != 0 ) return false;
-    ::unlink( f.constData() );
+    if( ::unlink( f.constData() ) != 0 && kept ) *kept << QDir::toNativeSeparators( from );
     return true;
 #endif
 }
 
-/* A new file under a name of its own (".<stem>.<uuid>.tmp" in dir), holding bytes; empty on failure. */
-QString writeTemporarySibling( const QString &dir, const QString &stem, const QByteArray &bytes )
+/* True when path is a regular file holding exactly bytes. */
+bool fileHoldsExactly( const QString &path, const QByteArray &bytes )
+{
+    QFile f( path );
+    if( !QFileInfo( path ).isFile() || f.size() != bytes.size() || !f.open( QIODevice::ReadOnly ) ) return false;
+    return f.readAll() == bytes;
+}
+
+/* A new file under a name of its own (".<stem>.<uuid>.tmp" in dir), holding bytes; empty on failure. adversary ad126a4c A9:
+ * a failed write's file that cannot be removed is added to *kept. */
+QString writeTemporarySibling( const QString &dir, const QString &stem, const QByteArray &bytes, QStringList *kept )
 {
     const QString path = QDir( dir ).filePath( QStringLiteral(".%1.%2.tmp")
                                                    .arg( stem, QUuid::createUuid().toString( QUuid::WithoutBraces ) ) );
@@ -2490,7 +2508,7 @@ QString writeTemporarySibling( const QString &dir, const QString &stem, const QB
     f.close();
     if( !ok || f.error() != QFileDevice::NoError )
     {
-        QFile::remove( path );
+        if( QFileInfo::exists( path ) && !QFile::remove( path ) && kept ) *kept << QDir::toNativeSeparators( path );
         return QString();
     }
     return path;
@@ -2533,14 +2551,16 @@ QString BatchManager::saveCompareReport( const QString &storeDir, const GpuExpor
     auto keptNote = [&kept]() {
         return kept.isEmpty() ? tr( "nothing was kept" ) : tr( "kept: %1" ).arg( kept.join( QStringLiteral(", ") ) );
     };
-    const QString txtTmp = failTextForTest ? QString() : writeTemporarySibling( dir, stem, proof.defectReport().toUtf8() );
+    const QByteArray text = proof.defectReport().toUtf8();
+    const QString txtTmp = failTextForTest ? QString() : writeTemporarySibling( dir, stem, text, &kept );
     if( txtTmp.isEmpty() )
     {
-        if( error ) *error = tr( "cannot write the defect text for %1 in %2; nothing was kept" )
-                                 .arg( stem + QStringLiteral(".txt"), QDir::toNativeSeparators( dir ) );
+        if( error ) *error = tr( "cannot write the defect text for %1 in %2; %3" )
+                                 .arg( stem + QStringLiteral(".txt"), QDir::toNativeSeparators( dir ), keptNote() );
+        if( !kept.isEmpty() ) qWarning().noquote() << "BatchManager: GPU compare report" << keptNote();
         return QString();
     }
-    const QString jsonTmp = writeTemporarySibling( dir, stem, QJsonDocument( proof.toJson() ).toJson( QJsonDocument::Indented ) );
+    const QString jsonTmp = writeTemporarySibling( dir, stem, QJsonDocument( proof.toJson() ).toJson( QJsonDocument::Indented ), &kept );
     if( jsonTmp.isEmpty() )
     {
         removeOrKeep( txtTmp );
@@ -2555,9 +2575,24 @@ QString BatchManager::saveCompareReport( const QString &storeDir, const GpuExpor
         const QString t = QDir( dir ).filePath( name + QStringLiteral(".txt") );
         if( QFileInfo::exists( j ) || QFileInfo::exists( t ) ) continue;
         if( gpu_export_proof::hasLinkedAncestorOrSelf( j ) || gpu_export_proof::hasLinkedAncestorOrSelf( t ) ) continue;
-        if( !publishWithoutReplacing( txtTmp, t ) ) continue; /* taken meanwhile: try the next name */
+        if( !publishWithoutReplacing( txtTmp, t, &kept ) ) continue; /* taken meanwhile: try the next name */
         if( afterTextPublishedForTest ) afterTextPublishedForTest( t, j );
-        if( publishWithoutReplacing( jsonTmp, j ) ) return j;
+        if( publishWithoutReplacing( jsonTmp, j, &kept ) )
+        {
+            /* adversary ad126a4c A8: the .json is advertised only while the .txt beside it holds exactly the text this
+             * report wrote; if something moved, cut or replaced it in between, the .json is taken back, the .txt (no longer
+             * this report's) is left alone, and nothing is reported as saved. */
+            if( fileHoldsExactly( t, text ) )
+            {
+                if( !kept.isEmpty() ) qWarning().noquote() << "BatchManager: GPU compare report" << keptNote();
+                return j;
+            }
+            removeOrKeep( j );
+            if( error ) *error = tr( "%1 disappeared or changed before %2 was published; %3" )
+                                     .arg( QDir::toNativeSeparators( t ), QDir::toNativeSeparators( j ), keptNote() );
+            if( !kept.isEmpty() ) qWarning().noquote() << "BatchManager: GPU compare report" << keptNote();
+            return QString();
+        }
         /* The .json could not be published: take the .txt back so no half pair is left, and say what stayed. */
         removeOrKeep( t );
         removeOrKeep( jsonTmp );
@@ -2629,18 +2664,23 @@ QString contentSha256( const QString &path, const std::atomic<bool> *cancelFlag 
     return QString::fromLatin1( h.result().toHex() );
 }
 
-/* The external dark frame a receipt names (<darkFrameFileName>, ReceiptLoader.cpp), or empty. */
-QString receiptDarkFrame( const QString &receiptPath )
+/* Every external dark frame a receipt names (<darkFrameFileName>, ReceiptLoader.cpp). adversary ad126a4c A2: the loader
+ * keeps the LAST tag; all of them are listed (the last one is the one in effect), so none can change unseen. */
+QStringList receiptDarkFrames( const QString &receiptPath )
 {
+    QStringList out;
     QFile f( receiptPath );
-    if( !f.open( QIODevice::ReadOnly ) ) return QString();
+    if( !f.open( QIODevice::ReadOnly ) ) return out;
     QXmlStreamReader xml( &f );
     while( !xml.atEnd() )
     {
         if( xml.readNext() == QXmlStreamReader::StartElement && xml.name() == QLatin1String("darkFrameFileName") )
-            return xml.readElementText().trimmed();
+        {
+            const QString dark = xml.readElementText().trimmed();
+            if( !dark.isEmpty() ) out << dark;
+        }
     }
-    return QString();
+    return out;
 }
 
 } // namespace
@@ -2668,6 +2708,11 @@ QStringList BatchManager::exportInputsFingerprint( const BatchJob &job, const QS
     auto digestClip = [&]( const QString &label, const QString &path ) {
         digest( label, path );
         if( path.size() < 2 || QFileInfo( path ).suffix().compare( QLatin1String("mlv"), Qt::CaseInsensitive ) != 0 ) return;
+        /* adversary ad126a4c A1: the .MAPP index a full open reads instead of walking the clip (video_mlv.c load_mapp: the
+         * path up to its last '.' + ".MAPP"); recorded when missing too, so one that appears counts. */
+        const QString mapp = path.left( path.lastIndexOf( QLatin1Char('.') ) ) + QStringLiteral(".MAPP");
+        if( QFileInfo( mapp ).isFile() ) digest( label + QStringLiteral(" index"), mapp );
+        else out << QStringLiteral("%1 index %2|missing").arg( label, QDir::toNativeSeparators( mapp ) );
         for( int n = 0; n < 99; ++n )
         {
             const QString chunk = path.left( path.size() - 2 ) + QStringLiteral("%1").arg( n, 2, 10, QLatin1Char('0') );
@@ -2683,8 +2728,8 @@ QStringList BatchManager::exportInputsFingerprint( const BatchJob &job, const QS
     auto digestReceipt = [&]( const QString &label, const QString &path ) {
         if( path.isEmpty() ) return;
         digest( label, path );
-        const QString dark = receiptDarkFrame( path );
-        if( !dark.isEmpty() ) digestClip( label + QStringLiteral(" dark frame"), resolve( dark ) );
+        for( const QString &dark : receiptDarkFrames( path ) )
+            digestClip( label + QStringLiteral(" dark frame"), resolve( dark ) );
     };
     digest( QStringLiteral("DNG properties"), QStandardPaths::writableLocation( QStandardPaths::DocumentsLocation )
                                                   + QStringLiteral("/mlv-dng-params.txt") );
@@ -2708,6 +2753,14 @@ QStringList BatchManager::exportInputsFingerprint( const BatchJob &job, const QS
         digestReceipt( QStringLiteral("clip receipt"), resolve( clip.receiptPath ) );
         digestClip( QStringLiteral("clip"), resolve( clip.path ) );
     }
+    /* ad126a4c A1 sibling: the focus (.fpm) and bad (.bpm) pixel maps the child opens by a bare name, so from its working
+     * directory (pixelproc.c load_pixel_map: "<camera id>_<w>x<h>" + the suffix). Every one there is listed, so a map
+     * that is edited, appears or goes away between the stages counts. */
+    const QStringList maps = workDir.entryList( { QStringLiteral("*.fpm"), QStringLiteral("*.bpm") },
+                                                QDir::Files | QDir::Hidden, QDir::Name | QDir::IgnoreCase );
+    out << QStringLiteral("pixel maps %1|%2").arg( QDir::toNativeSeparators( workDir.absolutePath() ) ).arg( maps.size() );
+    for( const QString &map : maps )
+        digest( QStringLiteral("pixel map"), workDir.absoluteFilePath( map ) );
     return out;
 }
 
@@ -2822,8 +2875,8 @@ void BatchManager::finalizeProofCleanupDone()
     }
     m_proofRun = ProofRun();
     /* adversary 14b07074 A5: a gate refresh refused or dropped while the compare ran is redone now, so Use GPU never
-     * stays on a stale or unready snapshot after a compare. */
-    if( m_gateRefreshOwedAfterCompare )
+     * stays on a stale or unready snapshot after a compare. ad126a4c A6: and after EVERY compare, owed or not: the
+     * compare may have found the backend changed or gone, which the cached snapshot does not know. */
     {
         m_gateRefreshOwedAfterCompare = false;
         if( m_gateRefreshThread ) m_gateRefreshQueued = true; /* one is probing: run again when it ends */

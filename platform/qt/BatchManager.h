@@ -257,8 +257,9 @@ private:
     void endCompareStatus( const QString &text );
     /* adversary 6e788946 A2 + 14b07074 A1: what the export reads besides the app, DLL and GPU, each file by size and full
      * SHA-256: <Documents>/mlv-dng-params.txt; each clip and the spanned chunks the MLV reader opens beside it (its name
-     * minus the last two characters + 00..98, up to the first missing one); the job and clip receipts, the GUI default
-     * receipt when a clip would use it, and the dark frame each receipt names. Relative paths resolve against
+     * minus the last two characters + 00..98, up to the first missing one) and its .MAPP index; the job and clip receipts,
+     * the GUI default receipt when a clip would use it, and every dark frame each receipt names; the focus and bad pixel
+     * maps (*.fpm, *.bpm) in childWorkDir (adversary ad126a4c A1, A2). Relative paths resolve against
      * childWorkDir, where the child export runs (BatchWorkerPool: the program's folder), never the parent's CWD. A change
      * between the stages is inconclusive. cancelFlag stops the hashing early (the result is then incomplete). */
     static QStringList exportInputsFingerprint( const BatchJob &job, const QString &childWorkDir,
@@ -330,6 +331,8 @@ private:
     /* adversary 14b07074 A5: a gate refresh was refused or its result dropped while a compare ran; finalizeProofCleanupDone
      * redoes it, so the snapshot never stays unready after a compare. */
     bool m_gateRefreshOwedAfterCompare = false;
+    /* adversary ad126a4c A7: queue jobs whose current run reported GPU frames for some clip (cleared at launch). */
+    QSet<QString> m_jobsWithGpuFrames;
     QThread *m_gateRefreshThread = nullptr;
     ProofRun m_proofRun;
 };

@@ -623,8 +623,25 @@ bool GpuExportIdentity::backendUsable( QString *why ) const
                                      | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3E ) ) ) << 16 )
                                      | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3F ) ) ) << 24 );
                 if( lfanew >= 0x40 && static_cast<qint64>( lfanew ) + 24 <= dll.size() && dll.seek( lfanew ) )
-                    pe = dll.read( 4 ) == QByteArray( "PE\0\0", 4 );
+                {
+                    const QByteArray nt = dll.read( 6 );
+                    pe = nt.size() == 6 && nt.startsWith( QByteArray( "PE\0\0", 4 ) );
+#if defined( Q_PROCESSOR_X86_64 )
+                    /* adversary ad126a4c A5: built for this process (IMAGE_FILE_MACHINE_AMD64) */
+                    pe = pe && static_cast<quint8>( nt.at( 4 ) ) == 0x64 && static_cast<quint8>( nt.at( 5 ) ) == 0x86;
+#endif
+                }
             }
+        }
+        dll.close();
+        if( pe )
+        {
+            /* adversary ad126a4c A5: right signatures are not enough; Windows must map it as an image. Mapped as an image
+             * resource: no code runs and no dependency loads. */
+            const HMODULE mapped = LoadLibraryExW( reinterpret_cast<LPCWSTR>( QDir::toNativeSeparators( reconDllPath ).utf16() ),
+                                                   nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE );
+            pe = mapped != nullptr;
+            if( mapped ) FreeLibrary( mapped );
         }
         if( !pe )
             return fail( QStringLiteral("CUDA backend %1 is not a Windows DLL (no PE image header)")
@@ -704,6 +721,7 @@ bool GpuExportProof::passed( QString *why ) const
         return false;
     };
     if( !comparisonError.isEmpty() ) return fail( comparisonError );
+    if( partial ) return fail( partialReason ); /* adversary ad126a4c A10: an incomplete comparison never passes */
     if( cpuExitCode != 0 ) return fail( QStringLiteral("the CPU reference export failed (exit %1)").arg( cpuExitCode ) );
     if( gpuExitCode != 0 ) return fail( QStringLiteral("the GPU export failed (exit %1)").arg( gpuExitCode ) );
     if( filesCompared <= 0 ) return fail( QStringLiteral("no files were compared") );
@@ -1865,6 +1883,16 @@ bool validateReceiptAgainst( const QJsonObject &o, const ReceiptBinding &binding
                          .arg( commit, binding.sourceCommit ) );
     if( o.value( QStringLiteral("evidencePacketSha256") ).toString() != binding.evidencePacketSha256 )
         return fail( QStringLiteral("dev proof evidencePacketSha256 is not the packet this build records") );
+    {
+        /* adversary ad126a4c A4: the packet is committed beside the receipt (docs/receipts/...), so the activation test
+         * (DevProofReceiptIsRecordedAndPassing) opens it and matches its SHA-256; an absolute, parent-relative or
+         * out-of-repo path is evidence nothing can open. */
+        const QString packet = o.value( QStringLiteral("evidencePacket") ).toString().trimmed();
+        if( !packet.startsWith( QLatin1String("docs/receipts/") ) || packet.contains( QLatin1Char('\\') )
+         || packet.contains( QLatin1Char(':') ) || packet.split( QLatin1Char('/') ).contains( QStringLiteral("..") )
+         || QDir::cleanPath( packet ) != packet )
+            return fail( QStringLiteral("dev proof evidencePacket %1 is not a repo path under docs/receipts/").arg( packet ) );
+    }
     {
         /* A UTC time with its zone: "Z" or "+hh:mm" / "-hh:mm". A bare local time means nothing on another machine. */
         const QString created = o.value( QStringLiteral("createdUtc") ).toString().trimmed();
