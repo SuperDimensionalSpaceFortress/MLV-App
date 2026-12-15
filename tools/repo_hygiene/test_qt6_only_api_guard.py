@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import bisect
 import re
+import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -882,6 +884,137 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
                     "#endif\n"
                 )
                 self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [3])
+
+    def test_a_header_name_is_lexed_only_where_one_is_grammatical(self) -> None:
+        # r3 / pass 6 A1: `__has_include` opens a header name only as a whole identifier, so
+        # `pick$__has_include(` (a `$` identifier, GCC accepts it) is an ordinary call whose `<%` is
+        # the brace digraph; the base reports the member access on line 2.
+        for name in ("__has_include", "__has_include_next", "__has_embed"):
+            with self.subTest(name=f"pick$ prefix, {name}"):
+                fixture = (
+                    f"inline QPointF pick${name}(std::initializer_list<QPointF> xs) {{ return *xs.begin(); }}\n"
+                    f"inline QPointF f(const QMouseEvent *e) {{ return pick${name}(<% e->position() %>); }}\n"
+                )
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+            with self.subTest(name=f"UCN prefix, {name}"):
+                fixture = f"inline QPointF f(const QMouseEvent *e) {{ return \\u00c9{name}(<% e->position() %>); }}\n"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [1])
+
+    def test_every_grammatical_header_name_context_hides_a_comment_opener(self) -> None:
+        # r3 / pass 6 A2: `#pragma GCC dependency <...>`, `#embed <...>` and `__has_embed(<...>)` take a
+        # header name too, so `/*` or `//` inside it (even across a splice) opens no comment. The live
+        # call after the directive stays visible (the base reports it).
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        for head in (
+            "#pragma GCC dependency <vendor/\\\n*types.h>\n",
+            "%:pragma GCC dependency <vendor/\\ \n*types.h>\n",
+            "#  pragma   GCC   dependency <vendor/*types.h>\n",
+            "#pragma GCC dependency <vendor/\\\n/types.h>\n",
+            "#embed <vendor/\\\n*data.bin>\n",
+            "%: embed <vendor/*data.bin>\n",
+            "#if __has_embed(<vendor/\\\n*data.bin>)\n#endif\n",
+        ):
+            with self.subTest(head=head):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + live)], [head.count("\n") + 1])
+        # a `<` after other pragmas is a comparison or a template bracket, so a comment can open
+        self.assertEqual(unguarded_qt6_calls("#pragma GCC diagnostic < /* e->\nposition(); */\n"), [])
+
+    def test_a_dangling_prefix_never_joins_a_tail_from_a_mutually_exclusive_arm(self) -> None:
+        # r3 / pass 6 A3: the prefix exists only when FLAG holds and the tail only when it does not, so
+        # the two are never one expression (FLAG is the same unchanged macro at both tests; the base
+        # returns []).
+        fixture = (
+            "inline QPointF position() { return {}; }\n"
+            "inline QPointF f(const QMouseEvent *e) {\n"
+            "return\n#if FLAG\ne->\n#endif\n#if FLAG\nlocalPos();\n#else\nposition();\n#endif\n}\n"
+        )
+        self.assertEqual(unguarded_qt6_calls(fixture), [])
+        head = "inline QPointF f(const QMouseEvent *e) {\nreturn\n"
+        # Exclusive only by the same condition text with opposite polarity (`#ifdef X` / `#ifndef X`, an
+        # `#if X` and the `#else` of another `#if X`); anything else may both hold, so it joins and reports.
+        for label, body, expected in (
+            ("ifdef then ifndef", "#ifdef FLAG\ne->\n#endif\n#ifndef FLAG\nposition();\n#endif\n}\n", []),
+            ("an elif arm that needs the same condition", "#if A\ne->\n#endif\n#if B\nlocalPos();\n#elif A\nposition();\n#endif\n}\n", [4]),
+            ("a differently spelled negation", "#if A\ne->\n#endif\n#if !A\nposition();\n#endif\n}\n", [4]),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + body)], expected)
+        # the same arms are one expression when nothing makes them exclusive
+        self.assertEqual(
+            [n for n, _ in unguarded_qt6_calls(head + "#if FLAG\ne->\n#endif\nposition();\n}\n")],
+            [4],
+        )
+        self.assertEqual(
+            [n for n, _ in unguarded_qt6_calls(head + "#if FLAG\ne->\n#endif\n#if OTHER\nlocalPos();\n#else\nposition();\n#endif\n}\n")],
+            [4],
+        )
+        # a macro that is defined or undefined anywhere in the file may differ between the two tests
+        redefined = (
+            "inline QPointF f(const QMouseEvent *e) {\nreturn\n#if FLAG\ne->\n#endif\n#undef FLAG\n"
+            "#if FLAG\nlocalPos();\n#else\nposition();\n#endif\n}\n"
+        )
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(redefined)], [4])
+
+    def test_independent_conditional_groups_do_not_multiply_the_live_prefixes(self) -> None:
+        # r3 / pass 6 A4: each group adds an equivalent qualifier on both arms, so the live set doubled per
+        # group (4,096 strings at 12 groups, 2**32 at 32). The set is merged by what the future needs and
+        # capped. The bound is asserted as work done (pattern calls), not as a timing.
+        groups = 32
+        fixture = (
+            "struct E : QMouseEvent { using A = E; using B = E; };\n"
+            "inline QPointF f(const E *e) {\nreturn e->E::\n"
+            + "".join(f"#if B{i}\nA::\n#else\nB::\n#endif\n" for i in range(groups))
+            + "localPos();\n}\n"
+        )
+
+        class Counting:
+            def __init__(self, pattern: "re.Pattern[str]", budget: int) -> None:
+                self.pattern, self.budget, self.calls = pattern, budget, 0
+
+            def match(self, *args: object, **kwargs: object):
+                self.calls += 1
+                if self.calls > self.budget:
+                    raise AssertionError(f"live prefix set is unbounded: more than {self.budget} candidate matches")
+                return self.pattern.match(*args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self.pattern, name)
+
+        counting = Counting(QT6_ONLY_CALL, 64 * groups)
+        with mock.patch.object(sys.modules[__name__], "QT6_ONLY_CALL", counting):
+            self.assertEqual(unguarded_qt6_calls(fixture), [])
+
+    def test_a_live_prefix_set_over_the_cap_fails_closed(self) -> None:
+        # r3 / pass 6 A4: past MAX_LIVE_PREFIXES the scan reports the line (as it does for an #include it
+        # cannot read) instead of dropping prefixes or running on.
+        fixture = "inline QPointF f(const QMouseEvent *e) {\nreturn e->\n#if FLAG\nQMouseEvent::\n#endif\nlocalPos();\n}\n"
+        self.assertEqual(unguarded_qt6_calls(fixture), [])
+        with mock.patch.object(sys.modules[__name__], "MAX_LIVE_PREFIXES", 1):
+            self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+
+    def test_the_final_else_after_an_elif_is_a_qt6_arm_only_when_the_version_macros_are_trusted(self) -> None:
+        # r3 / pass 6 A5: with QT_VERSION or QT_VERSION_CHECK redefined in the file, the check says nothing
+        # about the Qt kit, so the final #else (after an #elif) is not a Qt 6 arm (the base reports line 9).
+        body = (
+            "#if QT_VERSION < QT_VERSION_CHECK(6,0,0)\nint oldOnly;\n#elif 0\nint alt;\n#else\n"
+            "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n#endif\n"
+        )
+        for label, prologue, epilogue in (
+            (
+                "QT_VERSION_CHECK overridden",
+                '#pragma push_macro("QT_VERSION_CHECK")\n#undef QT_VERSION_CHECK\n#define QT_VERSION_CHECK(a,b,c) 0\n',
+                '#pragma pop_macro("QT_VERSION_CHECK")\n',
+            ),
+            (
+                "QT_VERSION overridden",
+                '#pragma push_macro("QT_VERSION")\n#undef QT_VERSION\n#define QT_VERSION 0x060000\n',
+                '#pragma pop_macro("QT_VERSION")\n',
+            ),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(prologue + body + epilogue)], [9])
+        # trusted macros: the arm after the #elif is still Qt 6 only (pass 5 A9), and so is the plain form
+        self.assertEqual(unguarded_qt6_calls(body), [])
 
 
 if __name__ == "__main__":
