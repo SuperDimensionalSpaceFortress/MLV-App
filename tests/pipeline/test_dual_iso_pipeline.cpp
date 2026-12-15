@@ -11812,15 +11812,9 @@ TEST(DualIsoPipeline, ForcedReEntryExplicitPatternIsDeterministicFromFirstRender
     ASSERT_EQ(static_cast<std::uint16_t>(0), compare.max_abs_diff);
 }
 
-TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
+static void attach_test_dark_frame(MlvPipelineFixture & fixture, int offset)
 {
-    MlvPipelineFixture fixture;
-    assert_fixture_ready(fixture);
-
     const QString dark_frame_path = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
-
-    QString error_message;
-    ASSERT_TRUE(fixture.applyReceipt(&error_message));
 
     llrpSetDarkFrameMode(fixture.video(), 1);
     QByteArray dark_frame_path_bytes = dark_frame_path.toLocal8Bit();
@@ -11837,7 +11831,8 @@ TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
     ASSERT_TRUE(llrawproc->dark_frame_data != nullptr);
     const uint32_t pixel_count = llrawproc->dark_frame_size / sizeof(uint16_t);
     for (uint32_t i = 0; i < pixel_count; ++i) {
-        llrawproc->dark_frame_data[i] = static_cast<uint16_t>(fixture.video()->RAWI.raw_info.black_level);
+        llrawproc->dark_frame_data[i] = static_cast<uint16_t>(fixture.video()->RAWI.raw_info.black_level
+            + ((i & 1) ? offset : -offset));
     }
     memset(&llrawproc->dark_frame_hdr, 0, sizeof(llrawproc->dark_frame_hdr));
     llrawproc->dark_frame_hdr.black_level = fixture.video()->RAWI.raw_info.black_level;
@@ -11848,6 +11843,40 @@ TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
     memcpy(llrawproc->dark_frame_loaded_filename, dark_frame_path_bytes.constData(), static_cast<size_t>(dark_frame_path_bytes.size()));
     llrawproc->dark_frame_version = 77;
     pthread_mutex_unlock(&fixture.video()->llrawproc_mutex);
+}
+
+TEST(DualIsoPipeline, GpuPlaybackDarkCorrectionRequiresReconstructedMaskSource)
+{
+    qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT");
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON", QByteArrayLiteral("1"));
+    for (const bool corrected : {false, true}) {
+        ASSERT_EQ(1, llrpResetGpuPlaybackReconRunForTesting());
+        MlvPipelineFixture fixture;
+        assert_fixture_ready(fixture);
+        configure_gpu_export_supported_dual_iso(fixture);
+        // A single sensor white cannot describe both offsets. For white 15000,
+        // 15000 - 100 looks unclipped while 14900 + 100 looks clipped.
+        if (corrected) attach_test_dark_frame(fixture, 100);
+        const GpuPlaybackReconThreadOptIn opt_in(true);
+        const GpuPlaybackReconTexturePresentOptIn texture_present(true);
+        const GpuPlaybackReconTexturePrepareOnlyOptIn prepare_only(true);
+        const auto frame = fixture.renderFrame16(0, 1);
+        ASSERT_TRUE(!frame.empty());
+        ASSERT_EQ(1, llrpGpuPlaybackReconLastStateValidForTesting());
+        if (corrected) ASSERT_TRUE(current_worker(fixture)->dark_frame_data_copy != nullptr);
+        ASSERT_EQ(corrected ? 0 : 1, llrpGpuPlaybackReconLastPrepareOnlyForTesting());
+    }
+    qunsetenv("MLVAPP_GPU_PLAYBACK_RECON");
+    ASSERT_EQ(1, llrpResetGpuPlaybackReconRunForTesting());
+}
+
+TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
+{
+    MlvPipelineFixture fixture;
+    assert_fixture_ready(fixture);
+    QString error_message;
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+    attach_test_dark_frame(fixture, 0);
 
     llrpResetDebugDarkFrameCopyCount();
 

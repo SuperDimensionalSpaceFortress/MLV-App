@@ -7216,15 +7216,22 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 && diso_averaging == DISOI_AMAZE
                 && llrawproc_gpu_export_amaze_env_allows()
                 && llrawproc_gpu_export_amaze_symbol_present();
+            /* Dark subtraction can move a sensor sample across white in
+             * either direction. A prepared texture has only one white
+             * level, so keep the reconstructed Bayer for the S/H mask.
+             * Decide before borrowing and use the same snapshot below. */
+            const int can_prepare_texture =
+                g_llrawproc_gpu_playback_texture_prepare_only_allowed
+                && g_llrawproc_gpu_playback_texture_present_preferred
+                && !gpu_playback_output_validation_requested
+                && !gpu_export_input
+                && dark_frame_mode == DF_OFF;
             if (!isolated_analysis
              && llrawproc_gpu_playback_recon_enabled()
              && raw_image_size > 0)
             {
                 llrawproc_gpu_playback_reset_last_run_state();
-                if (g_llrawproc_gpu_playback_texture_prepare_only_allowed
-                 && g_llrawproc_gpu_playback_texture_present_preferred
-                 && !gpu_playback_output_validation_requested
-                 && !gpu_export_input)
+                if (can_prepare_texture)
                 {
                     gpu_playback_input = raw_image_buff;
                     gpu_playback_input_borrowed_from_raw_image = 1;
@@ -7320,10 +7327,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                      || (bad_pixels && bad_interpolate_outside_lock
                          && bad_status_snapshot == 2 && bad_map_for_interpolation);
                     const int gpu_playback_prepare_only_allowed =
-                        g_llrawproc_gpu_playback_texture_prepare_only_allowed
-                        && g_llrawproc_gpu_playback_texture_present_preferred
-                        && !gpu_playback_output_validation_requested
-                        && !gpu_export_input
+                        can_prepare_texture
                         && gpu_playback_state.valid
                         && llrawproc_gpu_playback_recon_state_matches_validated_config(
                             &gpu_playback_state)
@@ -8137,6 +8141,7 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     }
     if (!llrawproc_gpu_playback_recon_enabled()
      || !g_llrawproc_gpu_playback_texture_prepare_only_allowed
+     || dark_frame_mode != DF_OFF
      || !g_llrawproc_gpu_playback_texture_present_preferred
      || llrawproc_gpu_playback_recon_output_validation_enabled()
      || raw_image_size == 0)
