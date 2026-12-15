@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -252,7 +253,12 @@ class GpuEvidenceTests(unittest.TestCase):
             git('add', 'src/dualiso.c')
             git('commit', '-qm', 'case')
             head = git('rev-parse', 'HEAD')
+            trace = root / 'unexpected-scan-trace.log'
             gate.scan(state, root, base, head)
+            subprocess.run([sys.executable, '-B', str(ROOT / 'tools/factory/gpu_evidence.py'),
+                            '--repo', str(root), '--state', str(state), '--base', head, '--head', head],
+                           env=dict(os.environ, GIT_TRACE=str(trace)), check=True, capture_output=True, timeout=15)
+            self.assertFalse(trace.exists())
             one = state / head / 'bachelor/1'
             plan = json.loads((one / 'request.json').read_text())
             self.assertEqual(plan['reference_sha256'], gate.digest(ref))
@@ -262,6 +268,32 @@ class GpuEvidenceTests(unittest.TestCase):
             gate.publish(one / 'result.json', dict(plan, status='busy', running=False))
             gate.work(state)
             self.assertEqual(gate.digest(one.parent / '2' / ref.name), plan['reference_sha256'])
+
+    def test_unresolved_venue_chain_preempts_retries_and_completed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            folder = state / SHA / 'bachelor/1'
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'bachelor')
+            gate.publish(folder / 'request.json', plan)
+            chain = dict(backend='cuda', timedOut=True, killAttempted=True)
+            baseline = dict(schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA,
+                            venue='bachelor', exitCode=3, measuredRows=1, reason='BASELINE_CAP_EXCEEDED')
+            for status in ('busy', 'skipped', 'NO_MEASUREMENT', 'measured', 'partial', 'failed'):
+                gate.publish(folder / 'result.json', dict(plan, status=status, running=False))
+                for confirmation in (False, None):
+                    with self.subTest(status=status, confirmed=confirmation):
+                        chains = [dict(terminationConfirmed=None), dict(chain, terminationConfirmed=confirmation)]
+                        gate.publish(folder / 'venue-baseline.json', dict(baseline, chains=chains))
+                        self.assertEqual(gate.decision(plan, folder)[0], 'reconcile')
+            jobs = gate.work(state)
+            self.assertEqual([j['role'] for j in jobs], ['RECONCILE'])
+            self.assertFalse((folder.parent / '2').exists())
+            gate.publish(folder / 'result.json', dict(plan, status='busy', running=False))
+            for stopped in (dict(chain, terminationConfirmed=True),
+                            dict(timedOut=False, killAttempted=False, terminationConfirmed=None)):
+                gate.publish(folder / 'venue-baseline.json',
+                             dict(baseline, measuredRows=0, reason='NO_MEASUREMENT', chains=[stopped]))
+                self.assertEqual(gate.decision(plan, folder)[0], 'retry')
 
     def test_zero_exit_unmeasured_and_build_only_do_not_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -303,8 +335,11 @@ class GpuEvidenceTests(unittest.TestCase):
 if (!$NotBeforeUtc -or $Id -notlike 'gpu-proof-*') { exit 3 }
 [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64))
 """)
-            good = subprocess.run(command, capture_output=True, timeout=30)
+            trace = repo / 'unexpected-watch-trace.log'
+            good = subprocess.run(command, capture_output=True, timeout=30,
+                                  env=dict(os.environ, GIT_TRACE2_EVENT=str(trace)))
             self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertFalse(trace.exists())
             self.assertIn(b'-Dispatch', good.stdout)
             self.assertEqual(cursor.read_text(), subprocess.check_output(
                 ['git', 'rev-parse', 'HEAD'], cwd=repo, text=True, timeout=10).strip())

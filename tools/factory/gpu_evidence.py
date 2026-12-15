@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import time
@@ -198,21 +199,34 @@ def assess(plan, folder):
     result = json.loads(terminal.read_text())
     require(all(result[k] == plan[k] for k in ('source', 'host', 'attempt', 'cases')), 'wrong request')
     status = result['status']
-    if status in ('busy', 'skipped', 'NO_MEASUREMENT') and result.get('running') is False:
-        return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status in ('unknown', 'timeout') or result.get('running') is not False:
         return 'reconcile', 'unknown execution state'
-    if status not in ('measured', 'partial'):
-        return 'repair', 'retain original failure and reproduce'
+    # A later chain can time out after earlier chains measured valid rows.
+    # Check the venue's termination record before choosing any retry or repair.
     baseline = folder / 'venue-baseline.json'
     if baseline.exists():
         summary = json.loads(baseline.read_text(encoding='utf-8-sig'))
         require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
                 summary['sourceCommit'] == plan['source'] and
                 summary['venue'].lower() == plan['host'], 'wrong venue baseline')
-        if summary['reason'] == 'NO_MEASUREMENT' or not summary['measuredRows']:
-            if any(c.get('terminationConfirmed') is False for c in summary['chains']):
+        if not isinstance(summary.get('chains'), list):
+            return 'reconcile', 'missing venue process history'
+        for chain in summary['chains']:
+            if not isinstance(chain, dict):
+                return 'reconcile', 'invalid venue process history'
+            # Normal exits carry null. A timed-out or killed process needs explicit confirmation.
+            confirmed = chain.get('terminationConfirmed')
+            if confirmed is not True and (confirmed is not None or chain.get('timedOut') or
+                                          chain.get('killAttempted')):
                 return 'reconcile', 'baseline process unresolved'
+    else:
+        summary = None
+    if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
+        return ('retry' if plan['attempt'] < 3 else 'escalate'), status
+    if status not in ('measured', 'partial'):
+        return 'repair', 'retain original failure and reproduce'
+    if summary is not None:
+        if summary['reason'] == 'NO_MEASUREMENT' or not summary['measuredRows']:
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(summary['exitCode'] == 0 and summary['reason'] == 'OK' and
                 summary['measuredRows'] > 0, 'invalid baseline')
@@ -261,8 +275,11 @@ def publish(path, value):
 
 
 def scan(state, repo, before, head):
+    # An inherited Git trace target can write even during a read-only comparison.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+
     def git(*args):
-        return subprocess.check_output(['git', '-C', str(repo), *args], timeout=30)
+        return subprocess.check_output(['git', '-C', str(repo), *args], timeout=30, env=env)
     require(re.fullmatch('[0-9a-f]{40}', head) and re.fullmatch('[0-9a-f]{40}', before), 'exact refs')
     git('merge-base', '--is-ancestor', before, head)
     paths = git('diff', '--no-renames', '--name-only', '-z', before, head).decode('utf8').split('\0')

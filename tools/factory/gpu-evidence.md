@@ -114,7 +114,10 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
 
 When a venue baseline job participates, include its raw summary as
 venue-baseline.json. Zero measured rows cannot satisfy a request. An
-unconfirmed termination goes to reconciliation. Write result.json atomically
+unconfirmed termination goes to reconciliation even if earlier chains measured
+frames or the worker reports a busy venue. A timed-out chain or an attempted
+kill needs explicit termination confirmation before another job can run.
+Normal exits may have a null confirmation. Write result.json atomically
 last. Copy source, host, cases and attempt from
 request.json. Add status, running, exe, dll and any required preview evidence.
 Use measured only for finished work with running false. A confirmed terminal

@@ -72,8 +72,27 @@ try {
     $cursor = Join-Path $StateDir 'last-master'
     $options = @('--repo', $Repo, '--state', $StateDir)
     if ($Watch) {
-        $Head = & git -C $Repo rev-parse --verify refs/remotes/fork/master
-        if ($LASTEXITCODE -or $Head -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot read fork/master' }
+        # Keep inherited Git tracing and repository overrides out of this child only.
+        $info = [Diagnostics.ProcessStartInfo]::new('git')
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        foreach ($name in @($info.Environment.Keys)) {
+            if ($name -like 'GIT_*') { [void]$info.Environment.Remove($name) }
+        }
+        foreach ($arg in @('-C', $Repo, 'rev-parse', '--verify', 'refs/remotes/fork/master')) {
+            $info.ArgumentList.Add($arg)
+        }
+        $git = [Diagnostics.Process]::Start($info)
+        try {
+            $output = $git.StandardOutput.ReadToEndAsync()
+            if (!$git.WaitForExit(30000)) {
+                $git.Kill($true)
+                throw 'Timeout reading fork/master'
+            }
+            $Head = $output.GetAwaiter().GetResult().Trim()
+            if ($git.ExitCode -or $Head -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot read fork/master' }
+        } finally { $git.Dispose() }
         # First activation starts from the observed head. Never create a historical backlog.
         $Base = if (Test-Path -LiteralPath $cursor) { [IO.File]::ReadAllText($cursor).Trim() } else { $Head }
     }
