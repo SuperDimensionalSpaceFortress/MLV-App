@@ -235,7 +235,7 @@ function Remove-NoLocalPlaybackSection {
 # inherits the negation of the clause before it even when it has a verb ("NO GUI or playback run ..." is one prohibition).
 function Get-LintClauses {
     param([string]$Sentence, [string]$Separator, [string]$Contrast, [string]$LaunchVerb, [string]$StrongNeg, [string]$WeakNeg, [string]$VenueQualified,
-        [string]$NegatedLead = '', [string]$PlaybackWord = '', [string]$NounLead = '')
+        [string]$NegatedLead = '', [string]$PlaybackWord = '', [string]$NounLead = '', [string]$Incident = '')
     $cuts = New-Object System.Collections.Generic.List[object]
     foreach ($m in (Get-LintRegex $Separator).Matches($Sentence)) { $cuts.Add([pscustomobject]@{ Index = $m.Index; Length = $m.Length; Contrast = $false; Disjunct = ($m.Value.Trim() -ieq 'or'); Hard = ($m.Value -ceq ';') }) }
     if ($Contrast) {
@@ -273,36 +273,41 @@ function Get-LintClauses {
     # of the span must be clean to be covered ("Manual fallback (graphics only, never start the overlay): <app> <mode> <clip>." -- the app
     # command is no part of the prohibition, so nothing is restored and master's reading stands). A3: a complement whose lead word is a NOUN is no imperative
     # (Test-NounLeadComplement: after a `neither`, `of` after the lead, or a copula / auxiliary in the span), so it keeps master's reading.
+    # r2 fix 1 (adversary b233531b): the head ends at the first character outside a CLOSED set -- word characters, white space, `.` and
+    # `-` (A2: a quote or an em dash is a boundary too, as is every bracket, colon and comma); `neither` is found once per sentence (A6).
+    # When the whole rest is clean the span is split at its first comma exactly as on master, and that clean piece inherits from the head
+    # as on master (A5: "Do not deploy the agent, never start the overlay, even as a fallback, or run ..." keeps its "Do not") while it
+    # also carries the restored prohibition (InheritRestored).
+    $neitherAt = -1
+    if ($NegatedLead) { $nm = (Get-LintRegex '(?i)(?<![\w\-])neither(?![\w\-])').Match($Sentence); if ($nm.Success) { $neitherAt = $nm.Index } }
     $flat = New-Object System.Collections.Generic.List[object]
     foreach ($sp in $spans) {
         if ($sp.Contrast -and $sp.End -gt $sp.Start) {
             $comma = $Sentence.IndexOf(',', $sp.Start, $sp.End - $sp.Start)
-            $bound = $sp.End
-            $rComma = -1
+            $headEnd = $sp.End
             $restore = $false
-            if ($sp.NegLead -and $NegatedLead -and $NounLead) {
+            if ($sp.NegLead -and $NegatedLead -and $NounLead -and $Incident -and -not ($neitherAt -ge 0 -and $neitherAt -lt $sp.Start)) {
                 $spanText = $Sentence.Substring($sp.Start, $sp.End - $sp.Start)
-                $bm = [regex]::Match($spanText, '[()\[\]{}:]')
-                if ($bm.Success) { $bound = $sp.Start + $bm.Index }
-                $rComma = $Sentence.IndexOf(',', $sp.Start, $bound - $sp.Start)
-                $headEnd = if ($rComma -ge 0) { $rComma } else { $bound }
+                $bm = (Get-LintRegex '[^\w\s.\-]').Match($spanText)
+                if ($bm.Success) { $headEnd = $sp.Start + $bm.Index }
                 $restore = [bool]((Test-NegatedComplement -Text $Sentence.Substring($sp.Start, $headEnd - $sp.Start) -NegatedLead $NegatedLead -LaunchVerb $LaunchVerb) -and
-                    -not (Test-NounLeadComplement -Before $Sentence.Substring(0, $sp.Start) -Span $spanText -NounLead $NounLead))
+                    -not (Test-NounLeadComplement -Span $spanText -NounLead $NounLead))
             }
             if ($restore) {
-                # everything after the head -- its comma pieces AND whatever follows a bracket or colon -- is clean: one prohibition clause
-                if (Test-CleanContinuation -Text $Sentence.Substring($headEnd, $sp.End - $headEnd) -LaunchVerb $LaunchVerb -PlaybackWord $PlaybackWord) {
+                $clean = Test-CleanContinuation -Text $Sentence.Substring($headEnd, $sp.End - $headEnd) -LaunchVerb $LaunchVerb -PlaybackWord $PlaybackWord -Incident $Incident
+                # no comma and a clean rest: one prohibition clause, as "Never launch MLVApp locally (forbidden)." is at the start of a sentence
+                if ($clean -and $comma -lt 0) {
                     $sp.Restored = $true
                     $flat.Add($sp)
                     continue
                 }
-                # a comma before the bracket: the head is restored and the rest is cut off at that comma, as on master
-                if ($rComma -ge 0) {
-                    $flat.Add([pscustomobject]@{ Start = $sp.Start; End = $rComma; Contrast = $true; NoInherit = $false; Disjunct = $sp.Disjunct; Hard = $sp.Hard; NegLead = $sp.NegLead; Restored = $true })
-                    $flat.Add([pscustomobject]@{ Start = $rComma + 1; End = $sp.End; Contrast = $false; NoInherit = $true; Disjunct = $false; Hard = $false; NegLead = $false; Restored = $false })
+                # a comma: master's split. The head part is restored; the rest carries the prohibition only when the whole rest is clean, and
+                # it is restored at all only when that comma is the head's own boundary or the rest is clean (else master's reading below).
+                if ($comma -ge 0 -and ($clean -or $comma -eq $headEnd)) {
+                    $flat.Add([pscustomobject]@{ Start = $sp.Start; End = $comma; Contrast = $true; NoInherit = $false; Disjunct = $sp.Disjunct; Hard = $sp.Hard; NegLead = $sp.NegLead; Restored = $true })
+                    $flat.Add([pscustomobject]@{ Start = $comma + 1; End = $sp.End; Contrast = $false; NoInherit = $true; Disjunct = $false; Hard = $false; NegLead = $false; Restored = $false; InheritRestored = $clean })
                     continue
                 }
-                # no comma before a bracket / colon whose rest is not clean: nothing is restored, master's reading below
             }
             if ($comma -ge 0) {
                 $flat.Add([pscustomobject]@{ Start = $sp.Start; End = $comma; Contrast = $true; NoInherit = $false; Disjunct = $sp.Disjunct; Hard = $sp.Hard; NegLead = $sp.NegLead; Restored = $false })
@@ -345,13 +350,16 @@ function Get-LintClauses {
         $inherit = (-not $hasVerb -or $sp.Disjunct) -and $from
         if ($inherit) {
             $fromOwn = [bool]$from.OwnStrong
-            if ($from.Restored -and -not (Test-CleanContinuation -Text $text -LaunchVerb $LaunchVerb -PlaybackWord $PlaybackWord)) {
+            if ($from.Restored -and -not (Test-CleanContinuation -Text $text -LaunchVerb $LaunchVerb -PlaybackWord $PlaybackWord -Incident $Incident)) {
                 # the restored origin stops here; the source's own negation travels as on master
                 $strong = $strong -or $fromOwn; $ownStrong = $ownStrong -or $fromOwn; $weak = $weak -or $from.Weak
             } else {
                 $strong = $strong -or $from.Strong; $ownStrong = $ownStrong -or $fromOwn; $weak = $weak -or $from.Weak; $restored = $restored -or [bool]$from.Restored
             }
         }
+        # r2 fix 1 (adversary b233531b A5): the clean comma piece of a restored prohibition inherited from the head above, as on master, and
+        # also carries the prohibition it continues (", never launch MLVApp, on this host.")
+        if ($sp.InheritRestored) { $restored = $true; $strong = $true }
         if ($sp.Contrast) { $head = $prev }
         $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified); Restored = $restored; OwnStrong = $ownStrong }
         $clauses.Add($c)
@@ -369,33 +377,38 @@ function Get-LintClauses {
 # glued ";run ..." is a second instruction: adversary f60a64e1 A2). Anything else keeps the contrast reading, i.e. master's verdict.
 # r1 fix 2 (adversary 7d8a4f99 A4): the ONE launch verb the complement holds must be the lead itself ("never kick  off the overlay to play
 # MLVApp here" -- the lead spells `kick off` with two spaces, which the launch-verb count does not read, so its only counted verb was `play`).
+# r2 fix 1 (adversary b233531b A3): the verb count reads WHITE-SPACE-NORMALISED text, so `kick  off` (two spaces, a tab) is the launch
+# verb it spells; the lead, being a launch verb itself, is then always the first counted one, so "exactly one" is the whole test.
 function Test-NegatedComplement {
     param([string]$Text, [string]$NegatedLead, [string]$LaunchVerb)
     if ($Text.Contains(';')) { return $false }
-    if (-not (Get-LintRegex $NegatedLead).IsMatch($Text)) { return $false }
-    $verbs = @((Get-LintRegex $LaunchVerb).Matches($Text))
-    return ($verbs.Count -eq 1 -and $verbs[0].Index -eq ($Text.Length - $Text.TrimStart().Length))
+    $norm = (Get-LintRegex '\s+').Replace($Text, ' ')
+    if (-not (Get-LintRegex $NegatedLead).IsMatch($norm)) { return $false }
+    $verbs = @((Get-LintRegex $LaunchVerb).Matches($norm))
+    return ($verbs.Count -eq 1)
 }
 
 # H2, r2 (adversary f040fb63 A3): "Neither preparation nor launch of MLVApp on this host is optional." -- the lead `launch` is a NOUN,
 # the subject of a copula, so the complement is no imperative and restores nothing. Closed signals (any one keeps master's reading): a
-# `neither` before the cut, `of` directly after the lead, or a ComplementPredicateWords member (a copula / auxiliary / modal) anywhere in
-# the contrast span. Fail closed: an empty pattern reads as a noun lead.
+# `neither` before the cut (Get-LintClauses, read once per sentence), `of` directly after the lead, or a ComplementPredicateWords member
+# (a copula / auxiliary / modal) anywhere in the contrast span. Fail closed: an empty pattern reads as a noun lead.
 function Test-NounLeadComplement {
-    param([string]$Before, [string]$Span, [string]$NounLead)
+    param([string]$Span, [string]$NounLead)
     if (-not $NounLead) { return $true }
-    if ($Before -match '(?i)(?<![\w\-])neither(?![\w\-])') { return $true }
     return [bool]($Span -match $NounLead)
 }
 
 # H2: a piece a restored prohibition may cover beyond its own launch -- after its comma, or as a verbless continuation -- names no launch
 # verb, no playback word, no launcher token (.exe / .ps1 / pwsh / powershell / a --mode flag) and no ';'. ", on this host" is clean;
 # ", next: <app> <mode> <clip>" and "then playback on this host" are not. Fail closed: an empty pattern matches everything.
+# r2 fix 1 (adversary b233531b A3, A4): it reads white-space-normalised text (`kick  off` is a launch verb) and refuses the incident
+# phrase ("where a desktop session exists") as well; an absent incident pattern fails closed.
 function Test-CleanContinuation {
-    param([string]$Text, [string]$LaunchVerb, [string]$PlaybackWord)
-    if (-not $LaunchVerb -or -not $PlaybackWord -or $Text.Contains(';')) { return $false }
-    if ($Text -match $LaunchVerb -or $Text -match $PlaybackWord) { return $false }
-    return -not ($Text -match '(?i)\.(?:exe|ps1)(?![\w])|(?<![\w\-])(?:pwsh|powershell)(?![\w\-])|(?<![\w\-])--?[a-z]')
+    param([string]$Text, [string]$LaunchVerb, [string]$PlaybackWord, [string]$Incident = '')
+    if (-not $LaunchVerb -or -not $PlaybackWord -or -not $Incident -or $Text.Contains(';')) { return $false }
+    $norm = (Get-LintRegex '\s+').Replace($Text, ' ')
+    if ($norm -match $LaunchVerb -or $norm -match $PlaybackWord -or $norm -match $Incident) { return $false }
+    return -not ($norm -match '(?i)\.(?:exe|ps1)(?![\w])|(?<![\w\-])(?:pwsh|powershell)(?![\w\-])|(?<![\w\-])--?[a-z]')
 }
 
 # The clause a match starting at $Index sits in (the last clause that starts at or before it).
@@ -609,30 +622,33 @@ function Test-ReadOnlyLauncherMention {
 # so the clause may be an instruction about that item. What precedes the NP must be CLOSED ($StatusLead): nothing but opening punctuation
 # (the NP is the clause subject: "The gui-smoke row is open here."), a StatusLabels label ("Status: ..."), or "<StatusSubjects subject>
 # <MentionVerbs verb>" ("This card closes the gui-smoke sibling ..."), then an optional determiner. Anything else keeps `open` a launch.
+# r2 fix 1 (adversary b233531b A1): "The MLVApp playback item that you must leave open here." -- after a relative the status verb must be a
+# PAST form ($RelativeStatus: RelativeStatusVerbs, "that r19 left") and the relative may hold no ComplementPredicateWords member
+# ($RelativeDefeat: "that you must have left"); a base form or `still` there reads as an instruction. A6: every scan is linear -- the
+# pre-modifier run is walked back from the head once, and the lead is the text before it (no unanchored suffix search).
 function Get-HereStatusDiscount {
-    param([string]$Text, [string]$LaunchVerb, [string]$PlaybackWord, [string]$StatusShape, [string]$StatusLead = '', [bool]$SentenceStart = $false)
-    if (-not $StatusLead) { return $null }
+    param([string]$Text, [string]$LaunchVerb, [string]$PlaybackWord, [string]$StatusShape, [string]$StatusLead = '', [bool]$SentenceStart = $false,
+        [string]$RelativeStatus = '', [string]$RelativeDefeat = '')
+    if (-not $StatusLead -or -not $RelativeStatus -or -not $RelativeDefeat) { return $null }
     $m = (Get-LintRegex $StatusShape).Match($Text)
-    if ($m.Success) {
-        $headAt = $m.Groups['head'].Index
-        # Every playback word of the clause must be a PRE-MODIFIER of the status head ("the gui-smoke sibling", "the MLVApp playback card"):
-        # nothing but other playback words between it and the head. A playback word anywhere else ("Double-click MLVApp for
-        # playback here, with the ticket still open here.") is not what the status is about, so nothing is discounted (adversary f60a64e1 A1).
-        # A playback word in the relative ("the card that MLVApp left open here") comes after the head and fails this too; a launch verb in
-        # it is counted below like any other launch-verb token.
-        $modifiersOnly = $true
-        foreach ($pm in (Get-LintRegex $PlaybackWord).Matches($Text)) {
-            $after = $pm.Index + $pm.Length
-            if ($after -gt $headAt) { $modifiersOnly = $false; break }
-            # only white space and other playback words may stand between ("the MLVApp playback card"); "MLVApp for the ticket" is no modifier
-            $between = $Text.Substring($after, $headAt - $after)
-            if ($between -notmatch '^\s' -or ($between -replace $PlaybackWord, ' ') -notmatch '^\s+$') { $modifiersOnly = $false; break }
-        }
-        # the lead: the text before the head, less its pre-modifier playback words, must be a closed lead (r2: A1)
-        $lead = (Get-LintRegex ('(?:\s*(?:' + $PlaybackWord + '))*\s*\z')).Replace($Text.Substring(0, $headAt), '', 1)
-        $lm = (Get-LintRegex $StatusLead).Match($lead)
-        if ($modifiersOnly -and $lm.Success -and ($SentenceStart -or $lm.Groups['subj'].Success)) { return [pscustomobject]@{ Here = $m.Groups['here'].Index; Word = $m.Groups['word'].Index } }
+    if (-not $m.Success) { return $null }
+    if ($m.Groups['rel'].Success -and (($m.Groups['sv'].Value -notmatch $RelativeStatus) -or ($m.Groups['rel'].Value -match $RelativeDefeat))) { return $null }
+    # Every playback word of the clause must be a PRE-MODIFIER of the status head ("the gui-smoke sibling", "the MLVApp playback card"):
+    # one run of playback words separated by white space only, ending in white space before the head. A playback word anywhere else
+    # ("Double-click MLVApp for playback here, with the ticket still open here.") is not what the status is about, so nothing is
+    # discounted (adversary f60a64e1 A1). A playback word in the relative ("the card that MLVApp left open here") comes after the head and
+    # fails this too; a launch verb in it is counted by Test-HereClauseLaunches like any other launch-verb token.
+    $pms = @((Get-LintRegex $PlaybackWord).Matches($Text))
+    $at = $m.Groups['head'].Index
+    for ($i = $pms.Count - 1; $i -ge 0; $i--) {
+        $after = $pms[$i].Index + $pms[$i].Length
+        if ($after -gt $at) { return $null }
+        if ($after -eq $at -or $Text.Substring($after, $at - $after).Trim().Length -ne 0) { return $null }
+        $at = $pms[$i].Index
     }
+    # the lead: the text before that run (or before the head) must be a closed lead (r2: f040fb63 A1)
+    $lm = (Get-LintRegex $StatusLead).Match($Text.Substring(0, $at))
+    if ($lm.Success -and ($SentenceStart -or $lm.Groups['subj'].Success)) { return [pscustomobject]@{ Here = $m.Groups['here'].Index; Word = $m.Groups['word'].Index } }
     return $null
 }
 
@@ -725,7 +741,11 @@ function Get-LocalPlaybackLintWordLists {
         StatusLabels               = @('status', 'state', 'note')
         StatusSubjects             = @('card', 'PR', 'round', 'change', 'commit', 'fix', 'patch', 'lane', 'ticket', 'issue', 'it', 'this', 'which')
         MentionVerbs               = @('closes', 'closed', 'names', 'named', 'tracks', 'tracked', 'supersedes', 'superseded', 'cites', 'cited', 'mentions', 'mentioned', 'references', 'referenced', 'replaces', 'replaced', 'resolves', 'resolved', 'lists', 'listed')
+        # r2 fix 1 (adversary b233531b A1): the only status verbs a RELATIVE may end in -- past forms ("that r19 left open here"); a base form
+        # or `still` after "that you ..." reads as an instruction. A StatusVerbs subset.
+        RelativeStatusVerbs        = @('left', 'kept', 'stayed', 'remained')
         # r2 (adversary f040fb63 A3, H2): a copula / auxiliary / modal in a negated complement makes its lead a NOUN (Test-NounLeadComplement).
+        # r2 fix 1 (b233531b A1): the same words void a status relative ("that you must have left open here").
         ComplementPredicateWords   = @('is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', "isn't", "aren't", "wasn't", "weren't", 'must', 'should', 'shall', 'will', 'would', 'can', 'could', 'may', 'might', 'does', 'did', 'has', 'have', 'had', 'remains', 'stays', 'matters', 'counts')
     }
 }
@@ -894,13 +914,18 @@ function Get-LintPatternSet {
     $rsq = [string][char]0x2019; $rdq = [string][char]0x201D
     # r1 fix 2 (7d8a4f99 A5): the lookahead after `here` is the marker's own ((?![\w\-'])), so a closing 0x2019 the marker accepts reaches the class.
     $statusTail = '(?![\w\-''])[\s.!?;:,)\]}"''`*_' + $rsq + $rdq + ']*\z'
-    $statusShape = "(?i)${b}(?<head>$(ConvertTo-LintAlternation -Words @($lists.StatusCardNouns)))${e}(?<rel>\s+(?:that|which)(?:\s+[\w'${rsq}\-]+){0,3}?)?\s+(?:$(ConvertTo-LintAlternation -Words @($lists.StatusVerbs)))\s+(?<word>$(ConvertTo-LintAlternation -Words @($lists.StatusLaunchWords)))\s+(?<here>here)" + $statusTail
+    $statusShape = "(?i)${b}(?<head>$(ConvertTo-LintAlternation -Words @($lists.StatusCardNouns)))${e}(?<rel>\s+(?:that|which)(?:\s+[\w'${rsq}\-]+){0,3}?)?\s+(?<sv>$(ConvertTo-LintAlternation -Words @($lists.StatusVerbs)))\s+(?<word>$(ConvertTo-LintAlternation -Words @($lists.StatusLaunchWords)))\s+(?<here>here)" + $statusTail
     # r2 (adversary f040fb63 A1): the closed lead before the status NP (Get-HereStatusDiscount), read on the text before the head less its
     # pre-modifier playback words. Group `subj` marks the "<subject> <mention verb>" form; the bare and label forms need a sentence-initial
     # clause (the caller checks), so an elliptic "..., then the playback card that r19 left open here" keeps `open`.
     $lsq = [string][char]0x2018; $ldq = [string][char]0x201C
-    $leadOpen = '[\s"''`(\[{*_' + $lsq + $ldq + ']*'
+    # r2 fix 1 (adversary b233531b A6): the opening run is ATOMIC, so a long run of white space is read once, never re-split by backtracking
+    $leadOpen = '(?>[\s"''`(\[{*_' + $lsq + $ldq + ']*)'
     $statusLead = "(?i)\A${leadOpen}(?:(?:$(ConvertTo-LintAlternation -Words @($lists.StatusLabels)))${e}\s*:?${leadOpen}|(?<subj>(?:(?:this|the|that|our|its)\s+)?(?:$(ConvertTo-LintAlternation -Words @($lists.StatusSubjects)))\s+(?:$(ConvertTo-LintAlternation -Words @($lists.MentionVerbs)))${e}\s*))?(?:(?:the|this|that|these|those|its|our|their|a|an)${e})?\s*\z"
+    # r2 fix 1 (adversary b233531b A1): after a relative, only a RelativeStatusVerbs (past form) status verb, and no ComplementPredicateWords
+    # member in the relative ("that you must leave open here", "that you must have left open here" keep `open` a launch).
+    $relativeStatus = "(?i)\A(?:$(ConvertTo-LintAlternation -Words @($lists.RelativeStatusVerbs)))\z"
+    $relativeDefeat = "(?i)${b}(?:$(ConvertTo-LintAlternation -Words @($lists.ComplementPredicateWords)))${e}"
     # r2 (adversary f040fb63 A3, Test-NounLeadComplement): `of` directly after the lead, or a ComplementPredicateWords member in the span.
     $nounLead = "(?i)\A\s*\S+\s+of${e}|${b}(?:$(ConvertTo-LintAlternation -Words @($lists.ComplementPredicateWords)))${e}"
     # H2 (Test-NegatedComplement): the BASE forms of the launch verbs (no -s / -ing / -ed form), the only lead of a negated imperative complement.
@@ -1031,7 +1056,7 @@ function Get-LintPatternSet {
         Incident = $incident; LocalMarker = $localMarker; HostMarker = $hostMarker; HereMarker = $hereMarker
         HostDefeaters = $hostDefeaters; HostDefeatersLaunch = $hostDefeatersLaunch
         CompilePiece = $compilePiece; DriveTail = $driveTail; DriveBare = $driveBare; DriveNext = $driveNext; LaunchObject = $launchObject
-        MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost; StatusShape = $statusShape; NegatedLead = $negatedLead; StatusLead = $statusLead; NounLead = $nounLead
+        MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost; StatusShape = $statusShape; NegatedLead = $negatedLead; StatusLead = $statusLead; NounLead = $nounLead; RelativeStatus = $relativeStatus; RelativeDefeat = $relativeDefeat
         MentionDefeaters = @((New-LintRegex $mentionInvoke), (New-LintRegex $localMarker), (New-LintRegex $hostMarker), (New-LintRegex $hereMarker))
         Direct = $direct; ClipLaunch = $clipLaunch; ClipMention = $clipMention; AppBare = $appBare; AppEnd = $appEnd; ModeFlag = $modeFlag
         # the rule triggers, in the order they were always tried (the incident phrase, the three markers, the mode flag, then the launch patterns)
@@ -1107,7 +1132,7 @@ function Get-LocalPlaybackPromptFindings {
             $triggered = $neighbourMode
             if (-not $triggered) { foreach ($rx in $triggers) { if ($rx.IsMatch($s)) { $triggered = $true; break } } }
             if (-not $triggered) { continue }
-            $clauses = @(Get-LintClauses -Sentence $s -Separator $separator -Contrast $contrast -LaunchVerb $launchVerb -StrongNeg $strongNeg -WeakNeg $weakNeg -VenueQualified $venueQualified -NegatedLead $patterns.NegatedLead -PlaybackWord $playbackWord -NounLead $patterns.NounLead)
+            $clauses = @(Get-LintClauses -Sentence $s -Separator $separator -Contrast $contrast -LaunchVerb $launchVerb -StrongNeg $strongNeg -WeakNeg $weakNeg -VenueQualified $venueQualified -NegatedLead $patterns.NegatedLead -PlaybackWord $playbackWord -NounLead $patterns.NounLead -Incident $patterns.Incident)
             # Playback test per semicolon group: "Build MLVApp; run the tests on this host" is two instructions, as it was when ';' split sentences.
             $groupFirst = @{}
             $groupLast = @{}
@@ -1186,7 +1211,7 @@ function Get-LocalPlaybackPromptFindings {
                     if (-not ($c.HasVerb -and ($c.Text -match $playbackWord)) -or $c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index)) { continue }
                     # H1: the clause must hold a launch verb that is not the status adjective of a work item ("... sibling that r19 left OPEN
                     # here") for THIS marker; the status shape is read once per clause (r1 fix 2: 7d8a4f99 A1, A6)
-                    if (-not $hereStatus.ContainsKey([int]$c.Start)) { $hereStatus[[int]$c.Start] = Get-HereStatusDiscount -Text $c.Text -LaunchVerb $launchVerb -PlaybackWord $playbackWord -StatusShape $patterns.StatusShape -StatusLead $patterns.StatusLead -SentenceStart ($s.Substring(0, [int]$c.Start).Trim().Length -eq 0) }
+                    if (-not $hereStatus.ContainsKey([int]$c.Start)) { $hereStatus[[int]$c.Start] = Get-HereStatusDiscount -Text $c.Text -LaunchVerb $launchVerb -PlaybackWord $playbackWord -StatusShape $patterns.StatusShape -StatusLead $patterns.StatusLead -RelativeStatus $patterns.RelativeStatus -RelativeDefeat $patterns.RelativeDefeat -SentenceStart ($s.Substring(0, [int]$c.Start).Trim().Length -eq 0) }
                     if (Test-HereClauseLaunches -Text $c.Text -LaunchVerb $launchVerb -Discount $hereStatus[[int]$c.Start] -MarkerIndex ($m.Index - $c.Start)) { $hit = 'run-playback-here'; break }
                 }
             }
