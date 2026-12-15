@@ -1770,15 +1770,18 @@ function Read-VenueLeaseBatchReceipt {
     .SYNOPSIS
     The venue agent's own receipt for one batch lease (ultra-magnus-agent.ps1 lease-batch item 5): the line of <AgentShare>\logs\lease-batch-<Token>.jsonl whose token is
     -Token AND whose leaseId is -LeaseId (both scalar strings, ordinal), read by NAME on one bounded worker. A line with a missing, non-string or other token is never this batch's.
+    BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (sol r3b A3): -All returns EVERY such line in file order as records (each { record; line }, line the raw text), record the first,
+    so a caller whose own checks reject a line still sees a later one (the first-match return hid the agent's genuine release behind a line the runner rejects).
     .OUTPUTS
-    [pscustomobject]@{ state (FOUND | ABSENT | UNKNOWN); record; error }
+    [pscustomobject]@{ state (FOUND | ABSENT | UNKNOWN); record; error } (with -All, also records)
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [switch]$All)
     $path = $AgentShare.TrimEnd('\') + '\logs\lease-batch-' + $Token + '.jsonl'
     $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllLines($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; error = $r.error } }
     $lines = @($r.value | ForEach-Object { [string]$_ } | Where-Object { $_ })
-    if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; error = $null } }
+    if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); error = $null } }
+    $found = [System.Collections.Generic.List[object]]::new()
     foreach ($line in $lines) {
         $rec = Read-VenueJsonObjectLine $line
         # r12 (adversary r11 A2): ordinal on the exact lease id (-ceq is culture-aware); an empty or whitespace-only -LeaseId names no lease, so it matches no line
@@ -1786,9 +1789,13 @@ function Read-VenueLeaseBatchReceipt {
         # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r2 (adversary-48823ce9.json A1): a line that names a member twice is no record (Test-VenueJsonMemberNamedTwice): skipped, so a
         # later well-formed line for this lease still answers
         if ($null -ne $rec -and -not [string]::IsNullOrWhiteSpace($LeaseId) -and $rec.token -is [string] -and [string]::Equals($rec.token, $Token, [StringComparison]::Ordinal) -and
-            $rec.leaseId -is [string] -and [string]::Equals($rec.leaseId, $LeaseId, [StringComparison]::Ordinal) -and -not (Test-VenueJsonMemberNamedTwice $line)) { return [pscustomobject]@{ state = 'FOUND'; record = $rec; error = $null } }
+            $rec.leaseId -is [string] -and [string]::Equals($rec.leaseId, $LeaseId, [StringComparison]::Ordinal) -and -not (Test-VenueJsonMemberNamedTwice $line)) {
+            if (-not $All) { return [pscustomobject]@{ state = 'FOUND'; record = $rec; error = $null } }
+            $found.Add([pscustomobject]@{ record = $rec; line = $line })
+        }
     }
-    [pscustomobject]@{ state = 'ABSENT'; record = $null; error = "no line for lease $LeaseId among $($lines.Count)" }
+    if ($found.Count -gt 0) { return [pscustomobject]@{ state = 'FOUND'; record = $found[0].record; records = $found.ToArray(); error = $null } }
+    [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); error = "no line for lease $LeaseId among $($lines.Count)" }
 }
 
 function Get-VenueInterleavedLegPlan {

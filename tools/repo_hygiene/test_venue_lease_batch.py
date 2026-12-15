@@ -1842,7 +1842,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 # adversary-48823ce9.json A2: an unreadable or absent result proves no order of the agent's end and the leg's admission: the detail names none
                 self.assertNotIn("was admitted", b1["endDetail"])
                 self.assertIn("found at leg ", b1["endDetail"])
-                self.assertIn(f"outcome={outcome}", b1["endDetail"])
+                # sol r3b hardening (pass 6 A6): the field is labelled by its source, the leg's DVE_OUTCOME line
+                self.assertIn(f"dveOutcome={outcome}", b1["endDetail"])
                 self.assertIn(f"CLOSE:{b1['token']}", self.kinds())
                 self.assertNotIn("RETRY_IN_LEASE", "\n".join(self._log_lines()), "no RETRY row for an agent end")
                 res = batch_result(r.stdout)
@@ -1854,7 +1855,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         text = RUNNER.read_text(encoding="utf-8")
         script = (
             f"{ps_parse_source(RUNNER)}\n"
-            "foreach ($n in 'ConvertTo-AgentUtc', 'Get-LeaseAgentEndClass', 'Set-BatchLeaseAgentEnded') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            f"{self.R4_LOAD}"
             "function LogBest([string]$m) { }\n"
             "$t0 = [DateTime]::UtcNow.AddHours(1); $out = [ordered]@{}\n"
             "foreach ($case in @(@('stepback', $t0.AddSeconds(8), $t0.AddSeconds(-30)), @('inside', $t0.AddSeconds(8), $t0.AddSeconds(20)))) {\n"
@@ -1978,18 +1979,29 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     def test_foreign_job_admit_adv5_agent_text_stays_one_line_and_a_bare_date_is_no_instant(self) -> None:
         # adversary-410115c1.json A3: a why with a newline in it (JSON "\n") must not split the event: every batch.log line keeps its UTC prefix, the control character becomes '?'
         # adversary-410115c1.json A5: an endedUtc that is a bare date (no time, no zone) parses as midnight: it is no instant, so the lease's end is not moved and the text shows it
-        for case, env in (("newline", {"FAKE_AE_WHY": "job=foreign-1\nsecond physical line"}), ("baredate", {"FAKE_AE_ENDED": "12/15/2026"})):
+        # r4 (sol r3b A2): a why or endReason carrying a line break is not what the agent writes (Write-LeaseBatchReceipt turns every byte outside printable ASCII into '?'):
+        # no evidence, nothing ends; the batch goes the base way (the busy probe retries until room-short) and every event is still one line. A demoted end's why with a
+        # line break is still evidence (why names a job only for other-job) and prints on one line.
+        for case, env in (("newline", {"FAKE_AE_WHY": "job=foreign-1\nsecond physical line"}), ("reason_nl", {"FAKE_AE_REASON": "other-job\n"}),
+                          ("demoted_nl", {"FAKE_AE_REASON": "demoted", "FAKE_AE_WHY": "x\nsecond physical line"}), ("baredate", {"FAKE_AE_ENDED": "12/15/2026"})):
             with self.subTest(case=case):
                 self.setUp()
                 r = self.run_batch(self.specs[:1], **{**self.FJ_R1, **env})
-                b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
                 lines = self._log_lines()
                 self.assertEqual([l for l in lines if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", l) and not l.startswith("LEASE_BATCH_RESULT=")], [],
                                  "every event is one line with its UTC prefix")
-                hit = [l for l in lines if " FOREIGN_JOB_IN_LEASE batch=1 " in l]
+                if case in ("newline", "reason_nl"):
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    b1 = self.batches()[0]
+                    self.assertEqual(b1["endReason"], "LEASE_REMAINING_SHORT", b1)
+                    self.assertNotIn("FOREIGN_JOB_IN_LEASE batch=", "\n".join(lines))
+                    self.assertNotIn("LEASE_AGENT_ENDED batch=", "\n".join(lines))
+                    continue
+                b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "LEASE_AGENT_ENDED" if case == "demoted_nl" else "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
+                hit = [l for l in lines if " FOREIGN_JOB_IN_LEASE batch=1 " in l or " LEASE_AGENT_ENDED batch=1 " in l]
                 self.assertEqual(len(hit), 1, lines)
-                if case == "newline":
-                    self.assertIn("foreignJob=job=foreign-1?second physical line ", hit[0])
+                if case == "demoted_nl":
+                    self.assertIn("why=x?second physical line", b1["endDetail"])
                     self.assertNotIn("\n", b1["endDetail"])
                 else:
                     self.assertIn("endedUtc=12/15/2026 ", hit[0])
@@ -2029,11 +2041,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                     "wrapperRc": "0", "releaseRc": "0"} for k, v in cases.items()}
         script = (
             f"{ps_parse_source(RUNNER)}\n"
-            "foreach ($n in 'Get-LeaseAgentEnd', 'Get-LeaseAgentEndClass') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            f"{self.R4_LOAD}"
             f"$recs = '{json.dumps(recs)}' | ConvertFrom-Json\n"
             "$AgentShare = 'X:\\none'; $out = [ordered]@{}\n"
-            "foreach ($p in $recs.PSObject.Properties) { $script:rec = $p.Value\n"
-            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId) [pscustomobject]@{ state = 'FOUND'; record = $script:rec; error = $null } }\n"
+            "foreach ($p in $recs.PSObject.Properties) { $script:rec = $p.Value; $script:line = ConvertTo-Json -InputObject $p.Value -Compress\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) [pscustomobject]@{ state = 'FOUND'; record = $script:rec; records = @([pscustomobject]@{ record = $script:rec; line = $script:line }); error = $null } }\n"
             f"  $ae = Get-LeaseAgentEnd '{tok}' 'L1'\n"
             "  $out[$p.Name] = $(if ($null -eq $ae) { $null } else { Get-LeaseAgentEndClass $ae }) }\n"
             "$out | ConvertTo-Json -Compress\n"
@@ -2075,7 +2087,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             want.append(ticks if zone else None)
         script = (
             f"{ps_parse_source(RUNNER)}\n"
-            "foreach ($n in 'ConvertTo-AgentUtc', 'Get-LeaseAgentEndClass', 'Set-BatchLeaseAgentEnded') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            f"{self.R4_LOAD}"
             "function LogBest([string]$m) { }\n"
             f"$stamps = '{'|'.join(stamps)}' -split '\\|'\n"
             "$t0 = [DateTime]::SpecifyKind([DateTime]'2026-12-15T07:00:00', [DateTimeKind]::Utc); $res = [Collections.Generic.List[object]]::new()\n"
@@ -2083,6 +2095,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "  $script:leaseStartUtc = $t0; $script:leaseEnd = $t0.AddMinutes(45); $script:agentEndReadUtc = $t0.AddMinutes(10)\n"
             "  $B = [pscustomobject]@{ batch = 1; leaseId = 'L1'; leaseEndUtc = $null; endReason = $null; endDetail = $null; legsAttempted = 0 }\n"
             "  $Ae = ('{\"endReason\":\"other-job\",\"why\":\"job=x\",\"heldSec\":8,\"wrapperRc\":\"0\",\"releaseRc\":\"0\",\"endedUtc\":' + (ConvertTo-Json -InputObject ([string]$s)) + '}') | ConvertFrom-Json\n"
+            # r4 (sol r3b A1): the record reaches the helper with endedUtc as the raw string of its line (Test-LeaseAgentEndUsable), never ConvertFrom-Json's DateTime
+            "  $Ae | Add-Member -NotePropertyName endedUtc -NotePropertyValue ([string]$s) -Force\n"
             "  Set-BatchLeaseAgentEnded $B $Ae 'leg' 'tail' 'why'\n"
             "  $res.Add([string]$script:leaseEnd.Ticks) }\n"
             "ConvertTo-Json -InputObject $res.ToArray() -Compress\n"
@@ -2095,6 +2109,223 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(bad, [], f"{len(bad)} of {len(stamps)} disagree with the oracle")
         self.assertGreater(sum(1 for w in want if w is None), 40)
         self.assertGreater(sum(1 for w in want if w is not None), 100)
+
+    # r4 (sol r3b on 589d08c2, pass 7 A1-A4 and pass 3 A5): the runner functions these unit tests load from the runner's AST (a name the code under test lacks is skipped, so
+    # the same script runs RED on the older head)
+    R4_LOAD = ("foreach ($n in 'ConvertTo-AgentUtc', 'ConvertFrom-AgentIsoInstant', 'Get-JsonRawStringMember', 'Test-LeaseAgentEndUsable', 'Get-LeaseAgentEnd', 'Get-LeaseAgentEndClass',"
+               " 'Set-BatchLeaseAgentEnded') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
+
+    @staticmethod
+    def _r4_instant_oracle(s: str) -> int | None:
+        # the exact oracle for an agent endedUtc: an ISO 8601 date-time with seconds, 0..7 fraction digits and a zone (Z or +-hh:mm, at most 14:00), every field in range;
+        # its UTC instant in .NET ticks, else None
+        m = re.fullmatch(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,7}))?(Z|([+-])([0-9]{2}):([0-9]{2}))", s)
+        if not m:
+            return None
+        try:
+            local = datetime(*(int(m.group(i)) for i in range(1, 7)))
+        except ValueError:
+            return None
+        off = 0
+        if m.group(8) != "Z":
+            oh, om = int(m.group(10)), int(m.group(11))
+            if om > 59 or oh > 14 or (oh == 14 and om != 0):
+                return None
+            off = (oh * 60 + om) * (1 if m.group(9) == "+" else -1)
+        try:
+            utc = local - timedelta(minutes=off)
+        except OverflowError:
+            return None
+        return (utc - datetime(1, 1, 1)) // timedelta(seconds=1) * 10_000_000 + (int(m.group(7).ljust(7, "0")) if m.group(7) else 0)
+
+    def test_foreign_job_admit_r4_sol_a1_a_malformed_end_stamp_never_moves_the_end_differential(self) -> None:
+        # sol r3b A1 (pass 7 A1): ConvertFrom-Json turned endedUtc "2026-12-15T08:45:00+00:99" and "/Date(1797318360000)/" into zoned DateTimes (07:06Z) and the non-idle clamp
+        # took them. Generated stamps (valid Z and offsets up to 14:00, offsets out of range, fields out of range, /Date()/ forms, zone-less, bare dates, a lower-case z, 8 fraction
+        # digits) go through the receipt read seam (the record as ConvertFrom-Json hands it back, plus its raw line), Get-LeaseAgentEnd and Set-BatchLeaseAgentEnded, checked
+        # against an exact integer-tick oracle (_r4_instant_oracle): only a valid zoned instant moves the end, to exactly that instant.
+        import random
+        rnd = random.Random(1106)
+        t0 = datetime(2026, 12, 15, 7, 0, 0)
+        end_ticks = ((t0 + timedelta(minutes=45)) - datetime(1, 1, 1)) // timedelta(seconds=1) * 10_000_000
+        stamps: list[str] = ["2026-12-15T08:45:00+00:99", "/Date(1797318360000)/", "/Date(1797318360000+0000)/", "2026-12-15T21:06:00+14:00", "2026-12-15T21:06:00+14:01",
+                             "2026-12-14T17:06:00-14:00"]
+        for _ in range(300):
+            utc = t0 + timedelta(seconds=rnd.randrange(1, 600))
+            frac = "".join(rnd.choice("0123456789") for _ in range(rnd.randrange(0, 8)))
+            kind = rnd.choice(["Z", "off", "badoffmin", "badoffhour", "badfield", "date", "nozone", "lowz", "bare", "frac8"])
+            off = rnd.randrange(-14 * 60, 14 * 60 + 1)
+            local = utc + timedelta(minutes=off if kind == "off" else 0)
+            base = local.strftime("%Y-%m-%dT%H:%M:%S") + (f".{frac}" if frac else "")
+            if kind == "Z":
+                s = base + "Z"
+            elif kind == "off":
+                s = base + f"{'+' if off >= 0 else '-'}{abs(off) // 60:02d}:{abs(off) % 60:02d}"
+            elif kind == "badoffmin":
+                s = base + f"+00:{rnd.randrange(60, 100):02d}"
+            elif kind == "badoffhour":
+                s = base + rnd.choice([f"+{rnd.randrange(15, 100):02d}:00", f"-14:{rnd.randrange(1, 60):02d}"])
+            elif kind == "badfield":
+                s = rnd.choice(["2026-12-15T24:00:00Z", "2026-12-15T07:60:00Z", "2026-12-15T07:06:60Z", "2026-13-15T07:06:00Z", "2026-12-32T07:06:00Z", "2026-02-29T07:06:00Z", "2026-02-30T07:06:00+01:00"])
+            elif kind == "date":
+                ms = (utc - datetime(1970, 1, 1)) // timedelta(milliseconds=1)
+                s = rnd.choice([f"/Date({ms})/", f"/Date({ms}+0000)/", f"/Date({ms}-0600)/"])
+            elif kind == "nozone":
+                s = base
+            elif kind == "lowz":
+                s = base + "z"
+            elif kind == "bare":
+                s = utc.strftime(rnd.choice(["%m/%d/%Y", "%Y-%m-%d"]))
+            else:
+                s = local.strftime("%Y-%m-%dT%H:%M:%S") + ".12345678Z"
+            stamps.append(s)
+        want = [self._r4_instant_oracle(s) for s in stamps]
+        self.assertGreater(sum(1 for w in want if w is not None), 40)
+        self.assertGreater(sum(1 for w in want if w is None), 150)
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            "function LogBest([string]$m) { }\n"
+            f"$stamps = '{'|'.join(stamps)}' -split '\\|'\n"
+            "$AgentShare = 'X:\\none'; $t0 = [DateTime]::SpecifyKind([DateTime]'2026-12-15T07:00:00', [DateTimeKind]::Utc); $res = [Collections.Generic.List[object]]::new()\n"
+            "foreach ($s in $stamps) {\n"
+            "  $script:line = '{\"schema\":\"mlv-agent-lease-batch.v1\",\"token\":\"0123456789ab\",\"leaseId\":\"L1\",\"endReason\":\"other-job\",\"why\":\"job=x\",\"heldSec\":8,\"wrapperRc\":\"0\",\"releaseRc\":\"0\",\"endedUtc\":' + (ConvertTo-Json -InputObject ([string]$s)) + '}'\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $r = $script:line | ConvertFrom-Json; [pscustomobject]@{ state = 'FOUND'; record = $r; records = @([pscustomobject]@{ record = $r; line = $script:line }); error = $null } }\n"
+            "  $script:leaseStartUtc = $t0; $script:leaseEnd = $t0.AddMinutes(45)\n"
+            "  $B = [pscustomobject]@{ batch = 1; leaseId = 'L1'; leaseEndUtc = $null; endReason = $null; endDetail = $null; legsAttempted = 0 }\n"
+            "  $Ae = Get-LeaseAgentEnd '0123456789ab' 'L1'\n"
+            "  $script:agentEndReadUtc = $t0.AddMinutes(10)\n"
+            "  if ($null -ne $Ae) { Set-BatchLeaseAgentEnded $B $Ae 'leg' 'tail' 'why' }\n"
+            "  $res.Add([string]$script:leaseEnd.Ticks) }\n"
+            "ConvertTo-Json -InputObject $res.ToArray() -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = [int(x) for x in json.loads(out.stdout)]
+        self.assertEqual(len(got), len(stamps))
+        bad = [(s, g, w if w is not None else end_ticks) for s, g, w in zip(stamps, got, want) if g != (w if w is not None else end_ticks)]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(stamps)} disagree with the oracle")
+
+    def test_foreign_job_admit_r4_sol_a2_a_contradictory_or_malformed_other_job_why_is_no_evidence(self) -> None:
+        # sol r3b A2 (pass 7 A2): the agent writes other-job with why exactly "job=<inbox job id>" (Sync-LeaseBatchForJob), never for a job of this batch (Get-LeaseBatchToken
+        # -cne) and never for any batch's close job (Test-LeaseBatchCloseJobId returns first). A padded, null, array, empty or spaced why, this batch's job, and any close job
+        # id are no evidence: nothing ends. A foreign job and another batch's ordinary job still type FOREIGN_JOB_IN_LEASE.
+        tok = "0123456789ab"
+        cases = {
+            "padded": (f"job=leg-lb{tok} ", None), "lead_space": (" job=mix42-ba-picture106-02a08be", None), "null": (None, None), "array": ([f"job=leg-lb{tok}"], None),
+            "array_foreign": (["job=mix42-ba-picture106-02a08be"], None), "empty": ("job=", None), "spaced": ("job=mix42 ba", None), "nojob": ("mix42-ba-picture106-02a08be", None),
+            "own_close": (f"job=lease-batch-close-20261215T071214Z-lb{tok}", None), "other_close": ("job=lease-batch-close-c-lbffffffffffff", None),
+            "own": (f"job=dve-leg-a-lb{tok}", None), "tab": ("job=mix42\tba", None),
+            "foreign": ("job=mix42-ba-picture106-02a08be", "FOREIGN_JOB_IN_LEASE"), "other_token": ("job=dve-leg-a-lbffffffffffff", "FOREIGN_JOB_IN_LEASE"),
+            "other_open": ("job=lease-batch-open-20261215T071214Z-lbffffffffffff", "FOREIGN_JOB_IN_LEASE"),
+            # the reason itself: a line break or a space in it is no agent reason (no evidence); a plain other reason is LEASE_AGENT_ENDED
+            "reason_nl": ("job=mix42-ba-picture106-02a08be", None, "other-job\n"), "reason_pad": ("job=mix42-ba-picture106-02a08be", None, "other-job "),
+            "reason_demoted_nl": ("x", None, "demoted\nx"), "reason_demoted": ("x", "LEASE_AGENT_ENDED", "demoted"),
+        }
+        lines = {k: json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": v[2] if len(v) > 2 else "other-job", "why": v[0],
+                                "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) for k, v in cases.items()}
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            f"$lines = '{json.dumps(lines)}' | ConvertFrom-Json\n"
+            "$AgentShare = 'X:\\none'; $out = [ordered]@{}\n"
+            "foreach ($p in $lines.PSObject.Properties) { $script:line = [string]$p.Value\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $r = $script:line | ConvertFrom-Json; [pscustomobject]@{ state = 'FOUND'; record = $r; records = @([pscustomobject]@{ record = $r; line = $script:line }); error = $null } }\n"
+            f"  $ae = Get-LeaseAgentEnd '{tok}' 'L1'\n"
+            "  $out[$p.Name] = $(if ($null -eq $ae) { $null } else { Get-LeaseAgentEndClass $ae }) }\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), {k: v[1] for k, v in cases.items()})
+
+    def test_foreign_job_admit_r4_sol_a3_a_rejected_first_line_never_hides_a_usable_later_one(self) -> None:
+        # sol r3b A3 (pass 7 A3): the reader returned the FIRST line for this token and lease, and the runner judged it after the scan: a line it rejects (wrong schema, this
+        # batch's own job, an array endReason) hid the agent's genuine release on the next line, so the busy probe retried on an ended lease. Read through the REAL
+        # Read-VenueLeaseBatchReceipt (VenueChain.psm1) from a receipt file: the first usable line answers; a file of rejected lines alone is no evidence. The usable record's
+        # endedUtc is the raw string of its line (A1), never a DateTime ConvertFrom-Json made.
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        (case / "share" / "logs").mkdir(parents=True)
+        tok = "0123456789ab"
+
+        def ln(**kw: object) -> str:
+            return json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job", "why": "job=mix42-ba-picture106-02a08be",
+                               "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **kw})
+        files = {
+            "schema_then_valid": [ln(schema="other.v1"), ln()],
+            "own_then_valid": [ln(why=f"job=dve-leg-a-lb{tok}"), ln()],
+            "array_then_valid": [ln(endReason=["other-job"]), ln()],
+            "padded_then_demoted": [ln(why=f"job=leg-lb{tok} "), ln(endReason="demoted")],
+            "rejected_only": [ln(schema="other.v1"), ln(why=f"job=dve-leg-a-lb{tok}")],
+            "valid": [ln()],
+        }
+        want = {"schema_then_valid": "FOREIGN_JOB_IN_LEASE", "own_then_valid": "FOREIGN_JOB_IN_LEASE", "array_then_valid": "FOREIGN_JOB_IN_LEASE",
+                "padded_then_demoted": "LEASE_AGENT_ENDED", "rejected_only": None, "valid": "FOREIGN_JOB_IN_LEASE"}
+        for k, ls in files.items():
+            (case / f"{k}.jsonl").write_text("\n".join(ls) + "\n", encoding="ascii")
+        script = (
+            f"Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking\n"
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            f"$AgentShare = '{psq(case / 'share')}'; $log = Join-Path $AgentShare 'logs\\lease-batch-{tok}.jsonl'; $out = [ordered]@{{}}\n"
+            f"foreach ($k in {', '.join(repr(k) for k in files)}) {{\n"
+            f"  [IO.File]::Copy((Join-Path '{psq(case)}' \"$k.jsonl\"), $log, $true)\n"
+            f"  $ae = Get-LeaseAgentEnd '{tok}' 'L1'\n"
+            "  $out[$k] = $(if ($null -eq $ae) { $null } else { Get-LeaseAgentEndClass $ae })\n"
+            "  if ($k -ceq 'valid') { $out['valid_endedUtc_type'] = $ae.endedUtc.GetType().Name } }\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), {**want, "valid_endedUtc_type": "String"})
+
+    def test_foreign_job_admit_r4_sol_a4_an_off_lease_detail_with_a_raw_lease_id_stays_one_line(self) -> None:
+        # sol r3b A4 (pass 7 A4): an off-lease leg result whose leaseId carries a line break ("L2\nsecond line") reached endDetail through $leaseWhy (jobLease=) ahead of the
+        # sanitized tail, and BATCH_END printed it on two physical lines. The whole detail is one line, and every batch.log event keeps its UTC prefix.
+        r = self.run_batch(self.specs[:1], FAKE_LEG_LEASE_ID="L2\nsecond line", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=mix42-ba-picture106-02a08be")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1 = self.batches()[0]
+        self.assertEqual(b1["endReason"], "FOREIGN_JOB_IN_LEASE", b1)
+        lines = self._log_lines()
+        self.assertEqual([l for l in lines if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", l) and not l.startswith("LEASE_BATCH_RESULT=")], [],
+                         "every event is one line with its UTC prefix")
+        self.assertNotIn("\n", b1["endDetail"])
+        self.assertIn("L2?second line", b1["endDetail"])
+
+    def test_foreign_job_admit_r4_sol_a4_sibling_the_idle_end_text_stays_one_line(self) -> None:
+        # sol r3b A4 class sweep: Set-BatchLeaseIdleEnded printed the agent's why, endedUtc and heldSec raw in the detail and the LEASE_IDLE_ENDED line. Both stay one line.
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            "foreach ($n in 'Set-BatchLeaseIdleEnded') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            "$script:logged = [Collections.Generic.List[string]]::new(); function LogBest([string]$m) { $script:logged.Add($m) }\n"
+            "$script:leaseEnd = [DateTime]::UtcNow.AddMinutes(45)\n"
+            "$B = [pscustomobject]@{ batch = 1; leaseId = \"L1`nx\"; leaseEndUtc = $null; endReason = $null; endDetail = \"before`r`nprior\" }\n"
+            "$Ie = [pscustomobject]@{ endReason = 'idle'; endedUtc = \"2026-12-15T07:06:00Z`nsecond\"; heldSec = \"301`n\"; why = \"no job`u{2028}for 301s\" }\n"
+            "Set-BatchLeaseIdleEnded $B $Ie 'leg' 'tail' 'why' -AppendDetail\n"
+            "[ordered]@{ detail = $B.endDetail; line = $script:logged[0] } | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        for k in ("detail", "line"):
+            self.assertIsNone(re.search(r"[\x00-\x1f\x7f  ]", got[k]), got)
+        self.assertIn("why=no job?for 301s", got["detail"])
+        self.assertIn("endedUtc=2026-12-15T07:06:00Z?second", got["line"])
+
+    def test_foreign_job_admit_r4_sol_pass3_a5_the_end_never_stays_before_the_recorded_start(self) -> None:
+        # sol r3b (pass 3 A5): start 07:00Z, the host clock stepped back so an on-lease result already set the end to 06:05Z; a confirmed agent end at 06:02Z read at 06:02:01Z
+        # left the end at 06:05Z, before the start. The start floor applies to the resulting end: it is the recorded start.
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            "function LogBest([string]$m) { }\n"
+            "$t0 = [DateTime]::SpecifyKind([DateTime]'2026-12-15T07:00:00', [DateTimeKind]::Utc)\n"
+            "$script:leaseStartUtc = $t0; $script:leaseEnd = $t0.AddMinutes(-55); $script:agentEndReadUtc = $t0.AddMinutes(-58).AddSeconds(1)\n"
+            "$B = [pscustomobject]@{ batch = 1; leaseId = 'L1'; leaseEndUtc = $null; endReason = $null; endDetail = $null; legsAttempted = 0 }\n"
+            "$Ae = [pscustomobject]@{ schema = 'mlv-agent-lease-batch.v1'; endReason = 'other-job'; endedUtc = '2026-12-15T06:02:00.0000000Z'; heldSec = 8; why = 'job=x'; wrapperRc = '0'; releaseRc = '0' }\n"
+            "Set-BatchLeaseAgentEnded $B $Ae 'leg' 'tail' 'why'\n"
+            "[ordered]@{ end = $script:leaseEnd.ToString('o'); start = $t0.ToString('o') } | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(got["end"], got["start"], got)
 
     def test_foreign_job_admit_adv4_a_fresh_lease_with_no_room_for_a_leg_still_stops_whoever_ended_it(self) -> None:
         # adversary-48823ce9.json A4: a fresh lease that cannot hold one leg (30 s of room for a 60 s leg budget: no probe, no leg) stops LEG_BUDGET_EXCEEDS_LEASE, exit 2, with one
@@ -2124,7 +2355,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(text.count("Get-LeaseIdleEnd"), 0, "every read site takes any agent end (Get-LeaseAgentEnd)")
         start = text.index("function Set-BatchLeaseAgentEnded")
         body = text[start:text.index("\n}\n", start)]
-        for needle in ("ConvertTo-AgentUtc $Ae.endedUtc", "$B.endReason = $cls", 'LogBest "$cls batch='):
+        for needle in ("ConvertFrom-AgentIsoInstant $Ae.endedUtc", "$B.endReason = $cls", 'LogBest "$cls batch='):
             self.assertIn(needle, body)
         self.assertNotIn("Set-Stop", body)
 

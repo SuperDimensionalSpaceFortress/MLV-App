@@ -2161,18 +2161,67 @@ function Get-LeaseAgentEnd([string]$Token, [string]$LeaseId) {
     # LEASE_REMAINING_SHORT (batch 1 of CPU-GOAL-WATCH-BENCH 2026-12-15: 410 retries, charged 2391 s for a 130 s agent hold). Returns the agent's record for THIS token and leaseId
     # when it is FOUND and its endReason is a non-empty scalar string, else $null (absent, unreadable, or an endReason that is not one string: an unreadable share is no evidence,
     # so nothing ends, and the leg's own admission still types a lost lease after it runs). Get-LeaseAgentEndClass names the end.
+    # r4 (sol r3b A3): every line for this token and lease (-All), in file order: the FIRST one Test-LeaseAgentEndUsable accepts answers, so a line it rejects never hides a
+    # later genuine release
     if ([string]::IsNullOrWhiteSpace($LeaseId)) { return $null }
-    $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $Token -LeaseId $LeaseId
+    $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $Token -LeaseId $LeaseId -All
     $script:agentEndReadUtc = [DateTime]::UtcNow   # adversary-3bfddea5.json A6: the instant this runner READ the receipt (the clamp's upper bound), taken at the read
+    if ($ar.state -cne 'FOUND') { return $null }
+    foreach ($c in @($ar.records)) { $u = Test-LeaseAgentEndUsable $c.record ([string]$c.line) $Token; if ($null -ne $u) { return $u } }
+    $null
+}
+
+function Get-JsonRawStringMember([string]$Line, [string]$Name) {
+    # r4 (sol r3b A1): one top-level member of a JSON object line exactly as its text holds it, when it is a JSON string: ConvertFrom-Json turns a date-shaped string into a
+    # DateTime ("2026-12-15T08:45:00+00:99" and "/Date(1797318360000)/" both became 07:06Z), so an agent stamp is read from the text, never from that coercion. The name is
+    # matched ignoring case, as PowerShell's member access is (a line naming a member twice in any case is already no record: Test-VenueJsonMemberNamedTwice). $null when the
+    # line is not one JSON object, has no such member, or the member is not a string.
+    $doc = $null
+    try {
+        $opt = [System.Text.Json.JsonDocumentOptions]::new()
+        $opt.MaxDepth = 1024; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip
+        $doc = [System.Text.Json.JsonDocument]::Parse($Line, $opt)
+        if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
+        foreach ($p in $doc.RootElement.EnumerateObject()) {
+            if ([string]::Equals($p.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) { if ($p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return $p.Value.GetString() }; return $null }
+        }
+        $null
+    } catch { $null } finally { if ($null -ne $doc) { $doc.Dispose() } }
+}
+
+function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
+    # r4 (sol r3b A3): Get-LeaseAgentEnd's checks of ONE receipt line, applied inside its scan. Returns the record (its endedUtc replaced by the raw string of the line, sol r3b
+    # A1: Get-JsonRawStringMember) when it is evidence of an agent end, else $null.
     # exact scalar only (adversary A2: a one-element array casts to 'idle'); the line is one JSON object for this token and lease id, both ordinal (Read-VenueLeaseBatchReceipt)
-    if ($ar.state -cne 'FOUND' -or $ar.record.endReason -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$ar.record.endReason)) { return $null }
-    if ([string]::Equals([string]$ar.record.endReason, 'idle', [StringComparison]::Ordinal)) { return $ar.record }   # idle: read as before this card
+    if ($Rec.endReason -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Rec.endReason)) { return $null }
+    $Rec | Add-Member -NotePropertyName endedUtc -NotePropertyValue (Get-JsonRawStringMember $Line 'endedUtc') -Force
+    if ([string]::Equals([string]$Rec.endReason, 'idle', [StringComparison]::Ordinal)) { return $Rec }   # idle: read as before this card
     # r2 (adversary-410115c1.json A2): any other end is the agent's own receipt only, the schema its Write-LeaseBatchReceipt writes (ultra-magnus-agent.ps1), an exact scalar
-    if (-not ($ar.record.schema -is [string] -and [string]::Equals([string]$ar.record.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
-    # r3 (adversary-96f443ea.json A5): the agent writes other-job only for a job whose batch token is NOT this one (Sync-LeaseBatchForJob: Get-LeaseBatchToken -cne, why "job=<id>",
-    # the token the id's "-lb<12 hex>" ending). An other-job line naming a job of THIS batch is a contradiction the writer cannot produce: no evidence, nothing ends
-    if ([string]::Equals([string]$ar.record.endReason, 'other-job', [StringComparison]::Ordinal) -and $ar.record.why -is [string] -and $ar.record.why -cmatch ('-lb' + [regex]::Escape($Token) + '$')) { return $null }
-    $ar.record
+    if (-not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
+    # r4 (sol r3b A2/A4): the agent's reasons are short tokens (other-job, closed, demoted, mode-<mode>, ...); one with a space, a line break or another character none of
+    # them has is no evidence
+    if ($Rec.endReason -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z') { return $null }
+    if ([string]::Equals([string]$Rec.endReason, 'other-job', [StringComparison]::Ordinal)) {
+        # r3 (adversary-96f443ea.json A5) and r4 (sol r3b A2): the agent writes other-job with why exactly "job=<inbox job id>" (Sync-LeaseBatchForJob; Write-LeaseBatchReceipt
+        # turns any byte outside printable ASCII into '?', and a job id is a file name, so it has no space), only for a GATED job whose batch token is NOT this one (Get-LeaseBatchToken
+        # -cne: the id's "-lb<12 hex>" ending) and never for any batch's close job (Test-LeaseBatchCloseJobId returns before it). A why that is not that one string (padded, null,
+        # an array, empty, spaced), names a job of THIS batch, or names a close job is a contradiction the writer cannot produce: no evidence, nothing ends
+        if (-not ($Rec.why -is [string] -and $Rec.why -cmatch '\Ajob=([\x21-\x7E]+)\z')) { return $null }
+        $jid = $Matches[1]
+        if ($jid -cmatch '-lb([0-9a-f]{12})\z' -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)) { return $null }
+        if ($jid -cmatch '\Alease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}\z') { return $null }
+    }
+    $Rec
+}
+
+function ConvertFrom-AgentIsoInstant($Value) {
+    # r4 (sol r3b A1): an agent endedUtc as a UTC DateTime, ONLY from the string the agent writes ((Get-Date).ToUniversalTime().ToString("o")): an ISO 8601 date-time with
+    # seconds, 0..7 fraction digits and a zone (Z, or +-hh:mm of at most 14:00), every field in range (TryParseExact). Anything else (a DateTime ConvertFrom-Json made, a
+    # zone-less stamp, a bare date, an offset such as +00:99, a /Date(ms)/ form) is no instant: $null.
+    if ($Value -isnot [string] -or $Value -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-](0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00)\z') { return $null }
+    $o = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParseExact($Value, "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$o)) { return $o.UtcDateTime }
+    $null
 }
 
 function Get-LeaseAgentEndClass($Ae) {
@@ -2267,8 +2316,10 @@ function Set-BatchLeaseIdleEnded($B, $Ie, [string]$LegName, [string]$DetailTail,
     if ($null -ne $ieAt -and $null -ne $script:leaseEnd -and $ieAt -lt $script:leaseEnd) { $script:leaseEnd = $ieAt; $B.leaseEndUtc = $ieAt.ToString('o') }
     $what = "the agent released lease $($B.leaseId) as idle (endedUtc=$($Ie.endedUtc) heldSec=$($Ie.heldSec) why=$($Ie.why)) $DetailTail"
     $B.endReason = 'LEASE_IDLE_ENDED'
-    $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what })
-    LogBest "LEASE_IDLE_ENDED batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$($Ie.endedUtc) heldSec=$($Ie.heldSec) ($LogWhy)"
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (sol r3b A4 sibling): the agent's text stays on one physical line, in the detail and the line, as Set-BatchLeaseAgentEnded's
+    $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
+    $g = @{}; foreach ($k in 'endedUtc', 'heldSec') { $g[$k] = ([string]$Ie.$k) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' }
+    LogBest "LEASE_IDLE_ENDED batch=$($B.batch) leg=$LegName lease=$($B.leaseId -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') endedUtc=$($g.endedUtc) heldSec=$($g.heldSec) ($LogWhy)"
 }
 
 function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail, [string]$LogWhy, [switch]$AppendDetail) {
@@ -2285,9 +2336,10 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # r2 (adversary-410115c1.json A5): the agent writes endedUtc as an ISO 8601 round-trip stamp ((Get-Date).ToUniversalTime().ToString("o")), which ConvertFrom-Json hands back
     # as a DateTime. Only that, or a string with a date, a time and a zone, is an instant: a bare date ("12/15/2026") parses as midnight, so it is no instant (nothing is moved,
     # and the text shows what the agent published).
-    # r3 (adversary-96f443ea.json A3): a DateTime counts only with a zone (Kind Utc from a "Z" stamp, Local from an offset): a zone-less "2026-12-15T07:06:00" comes back
-    # Unspecified and is no instant either
-    $aeAt = $(if (($Ae.endedUtc -is [DateTime] -and $Ae.endedUtc.Kind -ne [DateTimeKind]::Unspecified) -or $Ae.endedUtc -is [DateTimeOffset] -or ($Ae.endedUtc -is [string] -and $Ae.endedUtc -cmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})\z')) { ConvertTo-AgentUtc $Ae.endedUtc } else { $null })
+    # r3 (adversary-96f443ea.json A3): a zone-less "2026-12-15T07:06:00" is no instant either.
+    # r4 (sol r3b A1): ConvertFrom-Json also made zoned DateTimes of "+00:99" and "/Date(ms)/" stamps, so a DateTime is never trusted: endedUtc is the raw string of the
+    # receipt line (Test-LeaseAgentEndUsable), read strictly (ConvertFrom-AgentIsoInstant)
+    $aeAt = ConvertFrom-AgentIsoInstant $Ae.endedUtc
     $cls = Get-LeaseAgentEndClass $Ae
     # r2 (adversary-410115c1.json A3): every agent-written field this helper prints is one physical line (a control character, a newline among them, becomes '?'), so each log
     # event stays one line with its UTC prefix, in the detail too
@@ -2295,18 +2347,23 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # adversary-3bfddea5.json A8: a whole Int32 exit code, as Stop-QuietLease's $p.ExitCode writes it (\z: no trailing newline; TryParse: no 2147483648)
     $wrc = 0
     $released = ($Ae.wrapperRc -is [string] -and $Ae.wrapperRc -cmatch '\A-?[0-9]{1,10}\z' -and [int]::TryParse($Ae.wrapperRc, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$wrc))
+    # r4 (sol r3b, pass 3 A5): the start floor applies to the RESULTING end, not to the candidate: an end an earlier on-lease result already set before the start (a host clock
+    # stepped back) is raised to the start, so the recorded end never precedes the recorded start
     if ($released -and $null -ne $aeAt -and $null -ne $script:leaseEnd) {
         $clampAt = $aeAt
         if ($null -ne $script:agentEndReadUtc -and $clampAt -gt $script:agentEndReadUtc) { $clampAt = $script:agentEndReadUtc }
-        if ($null -ne $script:leaseStartUtc -and $clampAt -lt $script:leaseStartUtc) { $clampAt = $script:leaseStartUtc }
-        if ($clampAt -lt $script:leaseEnd) { $script:leaseEnd = $clampAt; $B.leaseEndUtc = $clampAt.ToString('o') }
+        $newEnd = $(if ($clampAt -lt $script:leaseEnd) { $clampAt } else { $script:leaseEnd })
+        if ($null -ne $script:leaseStartUtc -and $newEnd -lt $script:leaseStartUtc) { $newEnd = $script:leaseStartUtc }
+        if ($newEnd -ne $script:leaseEnd) { $script:leaseEnd = $newEnd; $B.leaseEndUtc = $newEnd.ToString('o') }
     }
     # the agent's instant as ISO UTC (ConvertFrom-Json hands a DateTime back, which interpolates in a culture format with no zone and no fraction); as published when unreadable
     $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { $f.endedUtc })
     $rel = $(if ($released) { "release=confirmed wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)" } else { "release UNCONFIRMED (wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)): the venue may still be held, the lease's end is not moved" })
     $what = "the agent ended lease $($B.leaseId) (endReason=$($f.endReason) endedUtc=$aeText heldSec=$($f.heldSec) why=$($f.why); $rel) $DetailTail"
     $B.endReason = $cls
-    $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what })
+    # r4 (sol r3b A4): the WHOLE detail is one physical line, the text it is appended to too (an off-lease leg's $leaseWhy carries the leg result's raw leaseId, slotContinuity
+    # and error ahead of the sanitized tail)
+    $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
     $tag = $(if ($cls -ceq 'FOREIGN_JOB_IN_LEASE') { "foreignJob=$($f.why)" } else { "agentReason=$($f.endReason)" })
     LogBest "$cls batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$aeText heldSec=$($f.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
 }
@@ -3343,11 +3400,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $legIe = $(if (-not $agentStop -and -not $onLease) { Get-LeaseAgentEnd $token ([string]$b.leaseId) } else { $null })
                 $leaseClass = $(if ($agentStop) { switch ($agentStop) { 'lease-end' { 'LEASE_EXPIRED' } 'demoted' { 'LEASE_DEMOTED' } default { 'LEASE_LOST' } } }
                     elseif (-not $onLease) { $(if ($null -ne $legIe) { Get-LeaseAgentEndClass $legIe } else { 'LEASE_LOST' }) } elseif ($null -eq $gap) { 'LEASE_RENEW_UNKNOWN' } elseif ($gap -gt $RenewGapMaxSec) { 'LEASE_DEMOTED' } else { $null })
-                $leaseWhy = "jobId=$legJobId result=$($jr.state)$(if ($withdraw) { " withdraw=$withdraw" }) jobLease=$jobLease slotContinuity=$(if ($ja) { $ja.slotContinuity }) renewOkMaxGapSec=$(if ($null -ne $gap) { $gap } else { 'UNKNOWN' })$(if ($agentStop) { " leaseStop=$agentStop" })$(if ($jr.error) { " error=$($jr.error)" })"
+                $leaseWhy = "jobId=$legJobId result=$($jr.state)$(if ($withdraw) { " withdraw=$withdraw" }) jobLease=$jobLease slotContinuity=$(if ($ja) { $ja.slotContinuity }) renewOkMaxGapSec=$(if ($null -ne $gap) { $gap } else { 'UNKNOWN' })$(if ($agentStop) { " leaseStop=$agentStop" })$(if ($jr.error) { " error=$($jr.error)" })" -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'   # r4 (sol r3b A4): the leg result's raw leaseId, slotContinuity and error stay on one line in every event that prints it (the end detail, LEG RAN, RETRY_IN_LEASE)
                 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5, adversary-3bfddea5.json A2, adversary-48823ce9.json A2): the detail states what is KNOWN of the
                 # leg's job, never more: its agent result's state and label and um-run's outcome, and that the agent's end was found at the leg's off-lease check. It names no order
                 # of the end and the leg's admission (an unreadable result, UNKNOWN, proves neither). The leg goes the base off-lease way (RAN uncounted, as LEASE_LOST does).
-                $aeLegTail = "found at leg $($leg.name)'s off-lease check (result=$($jr.state)$(if ($ja) { " label=$($ja.label)" }) outcome=$outcome$(if ($withdraw) { " withdraw=$withdraw" })): the leg is uncounted" -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'   # r3 (adversary-96f443ea.json A4): one line, as Set-BatchLeaseAgentEnded's fields
+                $aeLegTail = "found at leg $($leg.name)'s off-lease check (result=$($jr.state)$(if ($ja) { " label=$($ja.label)" }) dveOutcome=$outcome$(if ($withdraw) { " withdraw=$withdraw" })): the leg is uncounted" -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'   # r3 (adversary-96f443ea.json A4): one line, as Set-BatchLeaseAgentEnded's fields
                 # r3 (fable r2): a leg whose job took a fresh lease under this token carries that request's exit-75 refusals; the batch receipt counts them too.
                 $legRef = $(if ($null -ne $ja) { @(@($ja.leaseRefusals) | Where-Object { $null -ne $_ -and [string]$_.rc -eq '75' }).Count } else { 0 })
                 if ($legRef -gt 0) { $b.legExit75Refusals += $legRef; $b.exit75Refusals += $legRef; $b.exit75Class = 'WAIT_RETRY' }
@@ -3543,7 +3600,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         $relResult = try { Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir } catch { "ERROR: $($_.Exception.Message -replace '\s+', ' ')" }
         LogBest "CLAIM_RELEASED batch=$batchNo result=$relResult"
         # r7 (sol r6b): BATCH_END is logged BEFORE the receipt snapshots logWriteFailures, so a failure logging it is counted in the receipt written for that batch.
-        LogBest "BATCH_END batch=$batchNo token=$token lease=$($b.leaseId) reason=$($b.endReason) attempted=$($b.legsAttempted) ran=$($b.legsRan) counted=$($b.legsCounted) retries=$($b.retries) probeRetries=$($b.probeRetries) legRetries=$($b.legRetries) refusals=$(@($b.refusals).Count) exit75=$($b.exit75Refusals)/$($b.exit75Class) renewOkMaxGapSec=$($b.renewOkMaxGapSec) preOpenWait=$($b.preOpenWait.reason):$($b.preOpenWait.waitSec)s close=$($b.closeOutcome) agentEnd=$(if ($b.agent) { $b.agent.endReason })$(if ($b.endDetail) { " detail=$($b.endDetail)" })"
+        LogBest "BATCH_END batch=$batchNo token=$token lease=$($b.leaseId) reason=$($b.endReason) attempted=$($b.legsAttempted) ran=$($b.legsRan) counted=$($b.legsCounted) retries=$($b.retries) probeRetries=$($b.probeRetries) legRetries=$($b.legRetries) refusals=$(@($b.refusals).Count) exit75=$($b.exit75Refusals)/$($b.exit75Class) renewOkMaxGapSec=$($b.renewOkMaxGapSec) preOpenWait=$($b.preOpenWait.reason):$($b.preOpenWait.waitSec)s close=$($b.closeOutcome) agentEnd=$(if ($b.agent) { ([string]$b.agent.endReason) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' })$(if ($b.endDetail) { " detail=$(([string]$b.endDetail) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?')" })"   # r4 (sol r3b A4 and its hardening, pass 7 A5): one physical line
         $b.logWriteFailures = $script:logWriteFailures
         if ($script:outputRedirect) { $b.outputRedirect = $script:outputRedirect }   # r16 (sol r15 B2): MADE, or FAILED with its error (the close job then had no folder)
         Write-BatchReceipt $b
