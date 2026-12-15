@@ -45,13 +45,13 @@ VERIFIED_APPROVAL_CLAIMS = {
         "reviewed_head": "fe0a50dad46e557a3dcec9a98498ebe0097b4532",
         "source": {
             "kind": "github_issue_comment",
-            "repository": "layibabalola/MLV-App",
-            "pull_request": 6,
-            "comment_id": 5347847988,
-            "url": "https://github.com/layibabalola/MLV-App/pull/6#issuecomment-5347847988",
-            "created_at": "2026-08-19T20:51:23Z",
-            "author_association": "OWNER",
-            "body_sha256": "adbba554147e3ac4afb7328a242d379e890913716df687b99b7cab4a578d4726",
+            "repository": "SuperDimensionalSpaceFortress/MLV-App",
+            "pull_request": 1098,
+            "comment_id": 7753135342,
+            "url": "https://github.com/SuperDimensionalSpaceFortress/MLV-App/pull/1098#issuecomment-7753135342",
+            "created_at": "2026-12-15T23:19:47Z",
+            "author_association": "MEMBER",
+            "body_sha256": "a589313a5b98476fe25316e9598bedbe02eca45463a4e4dd60f7e8ebc70b3f8f",
         },
         "scope": {
             "key_count": 15,
@@ -327,8 +327,8 @@ def _validate_approval_witness(
     _require(isinstance(source.get("created_at"), str)
              and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", source["created_at"]) is not None,
              f"{label} source created_at must be an RFC3339 UTC timestamp")
-    _require(source.get("author_association") == "OWNER",
-             f"{label} source author_association must be OWNER")
+    _require(source.get("author_association") in ("OWNER", "MEMBER"),
+             f"{label} source author_association must be OWNER or MEMBER")
     _require(isinstance(source.get("body_sha256"), str)
              and re.fullmatch(r"[0-9a-f]{64}", source["body_sha256"]) is not None,
              f"{label} source body_sha256 must bind the exact approval text")

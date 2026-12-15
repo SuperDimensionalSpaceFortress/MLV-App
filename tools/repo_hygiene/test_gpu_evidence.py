@@ -711,7 +711,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]))
             self.assertEqual(gate.assess(dict(plan, attempt=2), attempt_dir)[0], 'reconcile')
 
-            # A4: unstamped harness/oracle rejected by bind(); vectors pinned when supplied
+            # A4: distinct harness/oracle required by bind(); vectors pinned when supplied
             mroot = root / 'mesh'
             mroot.mkdir()
             mplan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'bachelor')
@@ -770,3 +770,42 @@ Add-Content "$PSScriptRoot/calls" $Id
             # A12: gpu_fixture sets MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256
             src_text = (ROOT / 'tools/factory/gpu_fixture.py').read_text(encoding='utf-8')
             self.assertIn('MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256', src_text)
+
+    def test_lying_request_and_identity_fields_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            folder = state / SHA / 'bachelor' / '1'
+            plan = gate.plan_for(SHA, ['src/mlv/llrawproc/dualiso.c'], 'bachelor', attempt=1)
+            gate.publish(folder / 'request.json', plan)
+            req_hash = gate.digest(folder / 'request.json')
+            good_card = f'GPU-BENCH-{SHA[:12].upper()}-BACHELOR-1'
+            wrong_card = f'GPU-BENCH-{SHA[:12].upper()}-ULTRA-MAGNUS-1'
+            with self.assertRaisesRegex(ValueError, 'bench request changed'):
+                gate.check_bench_admission(folder / 'request.json', '0' * 64, good_card)
+            with self.assertRaisesRegex(ValueError, 'wrong bench request'):
+                gate.check_bench_admission(folder / 'request.json', req_hash, wrong_card)
+
+            gate.publish(folder / 'result.json', dict(source='0' * 40, host='bachelor', attempt=1, cases=plan['cases'], status='busy', running=False))
+            with self.assertRaisesRegex(ValueError, 'wrong request'):
+                gate.assess(plan, folder)
+            gate.publish(folder / 'result.json', dict(plan, host='ultra-magnus', status='busy', running=False))
+            with self.assertRaisesRegex(ValueError, 'wrong request'):
+                gate.assess(plan, folder)
+            gate.publish(folder / 'result.json', dict(plan, status='busy', running=False))
+            gate.publish(folder / 'venue-baseline.json', dict(schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA))
+            with self.assertRaisesRegex(ValueError, 'wrong venue baseline'):
+                gate.assess(plan, folder)
+            gate.publish(folder / 'venue-baseline.json', dict(schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit='0' * 40))
+            with self.assertRaisesRegex(ValueError, 'wrong venue baseline source'):
+                gate.assess(plan, folder)
+
+            fx = root / 'fixture'
+            fx.mkdir()
+            binding = dict(source=SHA, exe=HEX, dll=HEX, host='bachelor')
+            gate.publish(fx / 'matrix.json', dict(identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='ULTRA-MAGNUS'), rows=[]))
+            with self.assertRaisesRegex(ValueError, 'build or host'):
+                gate.fixture(fx, binding)
+            gate.publish(fx / 'matrix.json', dict(identity=dict(source=SHA, exe=HEX, dll=HEX, clip='0' * 64, host='BACHELOR'), rows=[]))
+            with self.assertRaisesRegex(ValueError, 'build or host'):
+                gate.fixture(fx, binding)
