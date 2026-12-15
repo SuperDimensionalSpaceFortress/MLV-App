@@ -7417,6 +7417,70 @@ exit 0
         self.assertTrue(clean.startswith("planned 6 "), clean)
         self.assertEqual(foreign, clean, proc.stdout + proc.stderr)
 
+    def test_legset_planner_r1_fix2_a5_a_deadline_at_the_start_of_the_calendar_is_typed(self) -> None:
+        """RED on 034e4899 (adversary dfb7ac4f A5: AddSeconds(-2) underflowed on 0001-01-01 before any typed answer). It is an end already passed: DVE_LEGSET_READ_DEADLINE."""
+        dv = self.mutated_runner([])
+        proc, msg, _ = self.planner_outcome(dv, "-NotAfterUtc ([datetime]::new(1, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r1_fix2_a6_the_cap_is_never_above_120_s(self) -> None:
+        """RED on 034e4899 (adversary dfb7ac4f A6: -ReadCapSec 3600 was taken, past the documented 120 s whole-plan cap). A larger cap is refused at the parameter."""
+        dv = self.mutated_runner([])
+        proc, msg, _ = self.planner_outcome(dv, "-ReadCapSec 3600")
+        self.assertFalse(msg.startswith("planned "), msg)
+        self.assertIn("ReadCapSec", msg)
+
+    def test_legset_planner_r1_fix2_a7_a_caller_join_path_never_moves_the_worker_module(self) -> None:
+        """RED on 034e4899 (adversary dfb7ac4f A7: the worker's module path was joined at call time through the caller's Join-Path). A global Join-Path that points the module
+        elsewhere changes nothing: the plan is the clean session's."""
+        dv = self.mutated_runner([])
+        _, clean, _ = self.planner_outcome(dv, "")
+        prelude = ("function global:Join-Path { param($Path, $ChildPath) if ($ChildPath -ceq 'DualVenueRunner.psm1') { 'C:\\missing-fixture\\DualVenueRunner.psm1' } "
+                   "else { Microsoft.PowerShell.Management\\Join-Path -Path $Path -ChildPath $ChildPath } }\n")
+        proc, foreign, _ = self.planner_outcome(dv, "", prelude=prelude)
+        self.assertTrue(clean.startswith("planned 6 "), clean)
+        self.assertEqual(foreign, clean, proc.stdout + proc.stderr)
+
+    def test_legset_planner_r1_fix2_a8_an_item_of_another_provider_is_no_leg_set(self) -> None:
+        """RED on 034e4899 (adversary dfb7ac4f A8: 'Env:display-matrix.json' became the bare text display-matrix.json and was read from the process directory). It is refused
+        DVE_LEGSET_INVALID, never planned from a file of that name."""
+        dv = self.mutated_runner([])
+        legsets = str(dv / "legsets").replace("'", "''")
+        script = (f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\nSet-Location -LiteralPath '{legsets}'; [Environment]::CurrentDirectory = '{legsets}'\n"
+                  "try { $p = Get-DvLegSetPlan -LegSetPath 'Env:display-matrix.json' -Backend cpu; 'planned ' + @($p.plan).Count } catch { $_.Exception.Message }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        self.assertTrue(proc.stdout.strip().startswith("DVE_LEGSET_INVALID "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r1_fix2_a3_a_gate_seen_closed_on_both_counts_names_the_one_that_ran_out_first(self) -> None:
+        """RED on 034e4899 (adversary dfb7ac4f A3: with both ends passed at one look, DEADLINE was named even when the cap ran out first)."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { $r = @(); foreach ($endAt in 5.0, -1.0) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -CapSec 1 -LegSetPath 'x' -Seam @{}\n"
+                  "  $g['capMs'] = [long]0; $g['endTicks'] = [DateTime]::UtcNow.AddSeconds(-1).Ticks; $g['endMsAtEntry'] = $endAt; $r += (Test-DvLegSetPlanGate -Gate $g) }; $r -join ',' }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        self.assertEqual(proc.stdout.strip(), "TIMEOUT,DEADLINE", proc.stdout + proc.stderr)
+
+    def test_legset_planner_r1_fix2_a1_the_workers_own_load_check_asks_both_ends_and_latches(self) -> None:
+        """RED on 034e4899 (adversary dfb7ac4f A1: the worker's check before its module load read the deadline only, and returned without latching what it saw)."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        worker = text[text.index("$script:LegSetPlanWorkerScript = @'"):]
+        worker = worker[:worker.index("'@")]
+        self.assertIn("$g['capMs']", worker)
+        self.assertIn("[Threading.Monitor]::Enter($g['lock'])", worker)
+        self.assertIn("$g['expired'] = $true", worker)
+
+    def test_legset_planner_r1_fix2_a9_an_expired_chain_reads_no_gate_log_before_its_deadline_terminal(self) -> None:
+        """RED on 034e4899 (adversary dfb7ac4f A9: -PreferQuietWindows read the gate log before the deadline terminal, so a held log ended the chain with no CHAIN_RESULT)."""
+        dv = self.mutated_runner([])
+        fx = self.chain_fixture(dv, None, None)
+        gate_log = self.tmp / "held-gate.log"
+        gate_log.write_text("", encoding="utf-8")
+        with self.held_without_sharing(gate_log):
+            proc = self.run_fixture_chain(dv, fx, ["-LegSet", "display-matrix", "-Backend", "cpu", "-NoSupplementary"], "-PreferQuietWindows", "-GateLogPath", str(gate_log),
+                                          deadline="2000-01-01T00:00:00Z")
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertTrue(any(l.startswith("CHAIN_RESULT=") for l in proc.stdout.splitlines()), proc.stdout)
+        self.assertTrue(any(" LEGSET_NOT_PLANNED " in l for l in proc.stdout.splitlines()), proc.stdout)
+
     def test_legset_planner_r1_fix1_a7_a_deadline_seen_stays_the_deadline_after_a_clock_step_back(self) -> None:
         """RED on dde0f984 (adversary A7: the no-answer was re-classified from a room sampled after a wall-clock step back, so a deadline read as a cap timeout). The gate keeps
         the reason it saw: once the absolute end was observed, a clock that steps back neither reopens it nor turns it into TIMEOUT."""

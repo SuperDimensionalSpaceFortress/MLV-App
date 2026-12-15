@@ -3011,12 +3011,28 @@ function New-DvLegSetPlanGate {
     #>
     param([AllowNull()][Nullable[datetime]]$NotAfterUtc, [double]$CapSec, [string]$LegSetPath, [hashtable]$Seam)
     $na = ConvertTo-DvLegSetPlanDeadline $NotAfterUtc
+    # r1 fix 2 (adversary dfb7ac4f A5): the reserve is taken off in TICKS, clamped, so a deadline at the start of the calendar (0001-01-01) is an end already passed (1 tick), never an
+    # AddSeconds underflow that threw before any typed answer existed
+    $reserveTicks = [long]($script:LegSetPlanReadReserveSec * [TimeSpan]::TicksPerSecond)
+    $endTicks = $(if ($null -ne $na) { [long][Math]::Max(1L, $na.Ticks - $reserveTicks) } else { [long]0 })
+    # r1 fix 2 (adversary dfb7ac4f A6): the cap is never more than the documented 120 s and never rounded up (a fractional cap is floored, at least 1 ms)
+    $capMs = [long][Math]::Max(1.0, [Math]::Floor([Math]::Min(120.0, $CapSec) * 1000.0))
+    $now = [DateTime]::UtcNow.Ticks
     [hashtable]::Synchronized(@{
-        lock = [object]::new(); expired = $false; reason = ''; step = 'the plan'; legSet = $LegSetPath; deadline = $na
-        endTicks = $(if ($null -ne $na) { [long][Math]::Max(1L, $na.AddSeconds(-$script:LegSetPlanReadReserveSec).Ticks) } else { [long]0 })
-        capSec = $CapSec; capMs = [long][Math]::Ceiling($CapSec * 1000.0); sw = [Diagnostics.Stopwatch]::StartNew()
+        lock = [object]::new(); expired = $false; reason = ''; step = 'the plan'; legSet = $LegSetPath; deadline = $na; endTicks = $endTicks
+        # (adversary dfb7ac4f A3: how far the end was at entry, on the same clock as the cap, so a gate seen closed on BOTH counts names the one that ran out first)
+        endMsAtEntry = $(if ($endTicks -gt 0) { [double](($endTicks - $now) / [TimeSpan]::TicksPerMillisecond) } else { [double]::PositiveInfinity })
+        capSec = ($capMs / 1000.0); capMs = $capMs; sw = [Diagnostics.Stopwatch]::StartNew()
         seam = $(if ($null -ne $Seam) { $Seam } else { @{} })
     })
+}
+
+function Get-DvLegSetPlanGateLeftMs {
+    # what is left before the gate's nearer end (the cap on the monotonic clock, the absolute end on the wall clock), in ms, never below 0
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $left = [double]$Gate['capMs'] - $Gate['sw'].ElapsedMilliseconds
+    if ($Gate['endTicks'] -gt 0) { $left = [Math]::Min($left, ($Gate['endTicks'] - [DateTime]::UtcNow.Ticks) / [TimeSpan]::TicksPerMillisecond) }
+    [Math]::Max(0.0, $left)
 }
 
 function Test-DvLegSetPlanGate {
@@ -3030,8 +3046,12 @@ function Test-DvLegSetPlanGate {
     try {
         if ($Gate['expired']) { return [string]$Gate['reason'] }
         $why = ''
-        if ($Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $Gate['endTicks']) { $why = 'DEADLINE' }
-        elseif ($Gate['sw'].ElapsedMilliseconds -ge $Gate['capMs']) { $why = 'TIMEOUT' }
+        $endSeen = ($Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $Gate['endTicks'])
+        $capSeen = ($Gate['sw'].ElapsedMilliseconds -ge $Gate['capMs'])
+        # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
+        if ($endSeen -and $capSeen) { $why = $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
+        elseif ($endSeen) { $why = 'DEADLINE' }
+        elseif ($capSeen) { $why = 'TIMEOUT' }
         if ($why) { $Gate['reason'] = $why; $Gate['expired'] = $true }
         $why
     } finally { [Threading.Monitor]::Exit($Gate['lock']) }
@@ -3060,6 +3080,8 @@ function Assert-DvLegSetPlanGate {
     #>
     param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Step, [Parameter(Mandatory)][string]$StepId)
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    # (adversary dfb7ac4f A2, DISTINGUISHED: the step this admits may physically start just after the gate closes, if this thread is suspended between the check and the
+    # call; every step is read-only, and the CALLER's contract is held by the waiter, which never waits past either end and never takes an answer after one)
     $Gate['step'] = $Step
     $seam = $Gate['seam']
     $delay = [int]$(if ($StepId -like '*-read') { $seam['readDelayMs'] } elseif (-not $seam['metadataDelayStep'] -or [string]$seam['metadataDelayStep'] -ceq $StepId) { $seam['metadataDelayMs'] } else { 0 })
@@ -3111,11 +3133,25 @@ function Invoke-DvLegSetPlanWorker {
 }
 
 # The worker: a FRESH runspace (no profile, no caller function can stand in for a planner command: adversary dde0f984 A6) imports this module by its own path and plans there.
+# r1 fix 2 (adversary dfb7ac4f A7): that path is fixed HERE, at module load, from the module's own file, never joined at call time through a command a caller could replace
+$script:LegSetPlanModuleFile = [string]$PSCommandPath
 $script:LegSetPlanWorkerScript = @'
 param([string]$ModulePath, [hashtable]$A)
 $ErrorActionPreference = 'Stop'
-# (the module load is a file system step too: none starts once the gate's absolute end passed or the waiter closed it)
-if ($A.Gate['expired'] -or ($A.Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.Gate['endTicks'])) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_DEADLINE the leg-set planner module was not loaded: the gate had closed' } }
+# (the module load is a file system step too: none starts once the gate closed. r1 fix 2, adversary dfb7ac4f A1: BOTH ends are asked (the cap too), and a close seen here is
+# LATCHED on the shared gate under its lock with the reason seen, exactly as Test-DvLegSetPlanGate does, which this fresh runspace cannot call before the module is loaded)
+$g = $A.Gate
+[Threading.Monitor]::Enter($g['lock'])
+try {
+    if (-not $g['expired']) {
+        $endSeen = ($g['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $g['endTicks']); $capSeen = ($g['sw'].ElapsedMilliseconds -ge $g['capMs'])
+        if ($endSeen -and $capSeen) { $g['reason'] = $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }); $g['expired'] = $true }
+        elseif ($endSeen) { $g['reason'] = 'DEADLINE'; $g['expired'] = $true }
+        elseif ($capSeen) { $g['reason'] = 'TIMEOUT'; $g['expired'] = $true }
+    }
+    $closed = [bool]$g['expired']
+} finally { [Threading.Monitor]::Exit($g['lock']) }
+if ($closed) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_' + $(if ($g['reason'] -ceq 'TIMEOUT') { 'TIMEOUT' } else { 'DEADLINE' }) + ' the leg-set planner module was not loaded: the gate had closed' } }
 try { $m = Import-Module -Name $ModulePath -PassThru -Force -DisableNameChecking }
 catch { return [pscustomobject]@{ plan = $null; error = "DVE_LEGSET_UNREADABLE the leg-set planner module '$ModulePath' could not be loaded ($($_.Exception.Message -replace '\s+', ' '))" } }
 & $m { param($a) Invoke-DvLegSetPlanWorker @a } $A
@@ -3139,41 +3175,43 @@ function Get-DvLegSetPlan {
     apart by that first token. -ReadDelayMs and -TestSeam are offline test seams (0 and none in production).
     #>
     param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '',
-        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 3600.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 3600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null)
+        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 120.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 3600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null)
     $seam = @{}
     if ($null -ne $TestSeam) { foreach ($k in $TestSeam.Keys) { $seam[[string]$k] = $TestSeam[$k] } }
     if ($ReadDelayMs -gt 0) { $seam['readDelayMs'] = $ReadDelayMs }
     # the set path as a file system path, without touching the file system (adversary dde0f984 A10: a FileSystem:: spelling is the native path; a relative one is the PowerShell location's)
-    $setPathFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LegSetPath) } catch { throw "DVE_LEGSET_INVALID no leg set at the given path ($($_.Exception.Message -replace '\s+', ' '))" }
+    # r1 fix 2 (adversary dfb7ac4f A8): the provider is asked too: an item of another provider (Env:, Variable:, ...) is no leg set, never its internal name read as a file
+    $setProvider = $null; $setDrive = $null
+    $setPathFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LegSetPath, [ref]$setProvider, [ref]$setDrive) } catch { throw "DVE_LEGSET_INVALID no leg set at the given path ($($_.Exception.Message -replace '\s+', ' '))" }
+    if ($null -eq $setProvider -or -not [string]::Equals([string]$setProvider.Name, 'FileSystem', [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID no leg set at the given path (it names an item of the $([string]$setProvider.Name) provider, not a file)" }
     $gate = New-DvLegSetPlanGate -NotAfterUtc $NotAfterUtc -CapSec $ReadCapSec -LegSetPath $setPathFs -Seam $seam
     if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }   # no room: no worker, no step
-    if ([int]$seam['holdBeforeStartMs'] -gt 0) { Start-Sleep -Milliseconds ([int]$seam['holdBeforeStartMs']) }   # offline seam: this caller suspended between the gate and the worker
+    if ([int]$seam['holdBeforeStartMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdBeforeStartMs']) }   # offline seam: this caller suspended between the gate and the worker
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
-    [void]$ps.AddScript($script:LegSetPlanWorkerScript).AddArgument((Join-Path $PSScriptRoot 'DualVenueRunner.psm1')).AddArgument(@{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate })
+    [void]$ps.AddScript($script:LegSetPlanWorkerScript).AddArgument($script:LegSetPlanModuleFile).AddArgument(@{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate })
     $handle = $ps.BeginInvoke()
     $why = ''
     while ($true) {
         $why = Test-DvLegSetPlanGate -Gate $gate
         if ($why -or $handle.IsCompleted) { break }
-        [void]$handle.AsyncWaitHandle.WaitOne(50)
+        # r1 fix 2 (adversary dfb7ac4f A3): a wait slice never runs past the nearer end (at most 50 ms, at least 1 ms)
+        [void]$handle.AsyncWaitHandle.WaitOne([int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling((Get-DvLegSetPlanGateLeftMs -Gate $gate)))))
     }
-    if (-not $why -and [int]$seam['holdAnswerMs'] -gt 0) { Start-Sleep -Milliseconds ([int]$seam['holdAnswerMs']) }   # offline seam: this caller suspended after the worker answered
+    if (-not $why -and [int]$seam['holdAnswerMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdAnswerMs']) }   # offline seam: this caller suspended after the worker answered
     $out = $null
-    if (-not $why) { $out = @($ps.EndInvoke($handle)) }
-    # adversary dde0f984 A4: the gate is asked once more AFTER the answer was collected and right before it is taken, so an answer that arrived, or was collected, after the end is never used
+    if (-not $why) { $out = @($ps.EndInvoke($handle)); $ps.Dispose(); $rs.Dispose() }
+    $res = $(if ($null -ne $out -and $out.Count -gt 0) { $out[0] } else { $null })
+    # adversary dde0f984 A4 / dfb7ac4f A4: the gate is asked once more AFTER the answer was collected and the worker disposed, as the LAST step before the answer (or its error) is
+    # given back, so an answer collected after the end is never used. (A caller suspended between this check and its own next statement is past any check a function can make.)
     if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }
     if ($why) {
         Close-DvLegSetPlanGate -Gate $gate -Reason $why
         if (-not $handle.IsCompleted) { try { [void]$ps.BeginStop($null, $null) } catch { } }   # an abandoned worker (a stalled step) is stopped, never joined; its thread is a background one
-        else { $ps.Dispose(); $rs.Dispose() }
         throw (Get-DvLegSetPlanGateRefusal -Gate $gate)
     }
-    Close-DvLegSetPlanGate -Gate $gate -Reason 'DONE'
-    $ps.Dispose(); $rs.Dispose()
-    $res = $(if ($out.Count -gt 0) { $out[0] } else { $null })
     if ($null -eq $res) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered nothing" }
     if ($res.error) { throw [string]$res.error }
     $res.plan

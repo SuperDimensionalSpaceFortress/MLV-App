@@ -706,7 +706,9 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 }
 
 $rateTable = $null
-if ($PreferQuietWindows) {
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r1 fix 2 (adversary dfb7ac4f A9): a plan the deadline already ended reads no gate log (a held or stalled log stopped the chain before its
+# deadline terminal, LEGSET_NOT_PLANNED and CHAIN_RESULT); the window choice is moot for a chain that runs no leg
+if ($PreferQuietWindows -and -not $planDeadlineHit) {
     $rt = Get-RateTable
     $rateTable = $rt.table
     L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
