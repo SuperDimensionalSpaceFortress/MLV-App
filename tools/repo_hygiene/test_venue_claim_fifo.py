@@ -2187,10 +2187,10 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         time.sleep(1.0)
         return p
 
-    def ps(self, script: str, module: Path | None = None) -> dict:
+    def ps(self, script: str, module: Path | None = None, timeout: float = 120) -> dict:
         f = self.case / f"scenario-{len(list(self.case.glob('scenario-*.ps1')))}.ps1"
         f.write_text(f"$ErrorActionPreference = 'Stop'\nImport-Module '{module or MODULE}' -Force -DisableNameChecking\n$d = '{self.claims}'\n{script}\n", encoding="utf-8")
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
             raise AssertionError(f"scenario failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
         return json.loads([l for l in r.stdout.splitlines() if l.strip()][-1])
@@ -2517,8 +2517,8 @@ for ($f = 1; $f -le {rounds}; $f++) {{
 }}
 [IO.File]::WriteAllText('{stop}', '1')
 [pscustomobject]@{{ rows = @($rows); tries = $tries }} | ConvertTo-Json -Compress -Depth 4
-""", module=copy)
-        p.wait(timeout=60)
+""", module=copy, timeout=60 * (3 * rounds + 2))   # adversary 7fb8af94 A1: no whole-scenario wall cap below the sum of its per-step 60 s bounds (a slow host is slow, not wrong)
+        p.wait(timeout=120)
         self.assertTrue(done.exists(), f"the updater ended without its result:\n{updater_log.read_text(encoding='utf-8', errors='replace')}")
         u = json.loads(done.read_text(encoding="utf-8"))
         self.assertEqual(u["error"], "", f"the race was not exercised: {u}")
