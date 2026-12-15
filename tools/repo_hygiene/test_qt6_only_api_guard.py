@@ -1125,6 +1125,89 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
         # trusted macros: the arm after the #elif is still Qt 6 only (pass 5 A9), and so is the plain form
         self.assertEqual(unguarded_qt6_calls(body), [])
 
+    def test_a_condition_whose_text_was_blanked_proves_no_exclusivity(self) -> None:
+        # r3 / pass 7 A1: string, character and header-name contents are blanked before a condition is read,
+        # so `'A' == 'A'` and `'A' == 'B'` (or two different `__has_include(<...>)` probes) read as one text.
+        # Such a condition is not comparable, so the two groups may both hold and the access joins (reported).
+        head = "inline QPointF f(const QMouseEvent *e) {\nreturn\n"
+        for label, first, second in (
+            ("character literals", "'A' == 'A'", "'A' == 'B'"),
+            ("string literals", '"a" == "a"', '"a" == "b"'),
+            ("angle header probes", "__has_include(<a.h>)", "__has_include(<b.h>)"),
+            ("quoted header probes", '__has_include("a.h")', '__has_include("b.h")'),
+        ):
+            with self.subTest(label=label):
+                fixture = f"{head}#if {first}\ne->\n#endif\n#if {second}\nlocalPos();\n#else\nposition();\n#endif\n}}\n"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [4])
+
+    def test_a_splice_formed_comment_opener_on_a_directive_line_hides_nothing(self) -> None:
+        # r3 / pass 7 A4: a directive line can hold a header name the lexer cannot recognise (a macro alias of
+        # __has_include, #pragma include_alias, a header-unit `import <...>`); a `/` and `*` joined only by a
+        # splice there is not trusted as a comment opener, so the live call after it stays visible.
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        for head in (
+            "#define HAS_HEADER __has_include\n#if HAS_HEADER(<vendor/\\\n*types.h>)\n#endif\n",
+            "#pragma include_alias(<vendor/\\\n*types.h>, <other.h>)\n",
+            "import <vendor/\\\n*types.h>;\n",
+            "export import <vendor/\\\n*types.h>;\n",
+        ):
+            with self.subTest(head=head):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + live)], [head.count("\n") + 1])
+        # a real comment opener that is not spliced still opens a comment on a directive line, and a spliced one
+        # outside a directive line still does
+        self.assertEqual(unguarded_qt6_calls("#if FLAG /* e->\nposition(); */\n#endif\n"), [])
+        self.assertEqual(unguarded_qt6_calls("/\\\n* e->\nposition(); */\n"), [])
+
+    def test_a_header_probe_name_the_file_redefines_or_escapes_is_not_a_probe(self) -> None:
+        # r3 / pass 7 A5: `#undef __has_include` makes it an ordinary name, and `\u{41}` / `\N{...}` (C++23
+        # delimited and named escapes) end in a brace but continue an identifier.
+        tail = "inline QPointF f(const QMouseEvent *e) {\nreturn __has_include(<% e->position() %>);\n}\n"
+        self.assertEqual(
+            [n for n, _ in unguarded_qt6_calls("#undef __has_include\ninline QPointF __has_include(std::initializer_list<QPointF> x) { return *x.begin(); }\n" + tail)],
+            [4],
+        )
+        for escape in ("\\u{41}", "\\N{LATIN CAPITAL LETTER A}", "\\u0041", "$"):
+            with self.subTest(escape=escape):
+                fixture = f"inline QPointF f(const QMouseEvent *e) {{ return {escape}__has_include(<% e->position() %>); }}\n"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [1])
+        # the real probe still hides a comment opener inside its header name
+        live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
+        self.assertEqual([n for n, _ in unguarded_qt6_calls("#if __has_include(<vendor/*types.h>)\n#endif\n" + live)], [3])
+
+    def test_a_prefix_survives_a_conditional_only_on_the_paths_that_did_not_consume_it(self) -> None:
+        # r3 / pass 7 A6: when an arm consumes the prefix, the prefix continues past the group only where that arm
+        # was not taken, so a later group's arm that needs the opposite condition never joins it. The origin of a
+        # prefix is a disjunction of the paths that kept it alive.
+        head = "inline QPointF position() { return {}; }\ninline QPointF f(const QMouseEvent *e) {\n"
+        for label, body in (
+            ("implicit else of the consuming group", "e->\n#if FLAG\nlocalPos();\n#endif\n#if FLAG\nposition();\n#else\nlocalPos();\n#endif\nreturn {};\n}\n"),
+            ("explicit empty else", "e->\n#if FLAG\nlocalPos();\n#else\n#endif\n#if FLAG\nposition();\n#else\nlocalPos();\n#endif\nreturn {};\n}\n"),
+            (
+                "surviving paths are a disjunction",
+                "e->\n#if A\nQMouseEvent::\n#elif B\nQMouseEvent::\n#else\nlocalPos();\n#endif\n"
+                "#if A\nlocalPos();\n#elif B\nlocalPos();\n#else\nposition();\n#endif\n}\n",
+            ),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(unguarded_qt6_calls(head + body), [])
+        # a path on which nothing consumed it still joins: the first group has no arm that is taken when FLAG is false
+        still = "e->\n#if FLAG\nlocalPos();\n#endif\nposition();\n}\n"
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(head + still)], [3])
+
+    def test_a_qualifier_named_like_the_accessor_is_not_the_accessor(self) -> None:
+        # r3 / pass 7 A8: `e->position::localPos()` names the member after a scope operator, so `position` is a
+        # qualifier there; the base returned [] on the split form, the head reported it.
+        head = "using position = QMouseEvent;\ninline QPointF f(const QMouseEvent *e) {\n"
+        for label, body in (
+            ("split by a conditional", "return e->\n#if FLAG\n#endif\nposition::localPos();\n}\n"),
+            ("one line", "return e->position::localPos();\n}\n"),
+            ("scope operator on the next line", "return e->position\n::localPos();\n}\n"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(unguarded_qt6_calls(head + body), [])
+        self.assertEqual(len(unguarded_qt6_calls("auto p = e->position ();\n")), 1)
+        self.assertEqual(len(unguarded_qt6_calls("auto p = e->QMouseEvent::position();\n")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
