@@ -2435,7 +2435,11 @@ $sustainedGuiFpsSample =
 
 # r2 (sol r1 B3): an unreadable probe row is NOT a probe: it is counted apart (unreadableProbeCount) and fails a requested GL validation
 $glProbeObjects = @($glProbeLines | ForEach-Object { Convert-PlaybackLogLineToReadableObject $_ } | Where-Object { $null -ne $_ })
-$glUnreadableProbeCount = @($glProbeLines).Count - @($glProbeObjects).Count
+# (adversary pass 2 A5): only the `playback_smoke.gl_probe` event itself, never the sibling gl_probe_detail / live-vector rows the substring filter admits
+#   r3: the record name is matched as the line's FIRST occurrence followed by a space (Test-GuiSmokeLogRecordEventIs), so a path holding it never counts
+$glUnreadableProbeCount = @($glProbeLines | Where-Object {
+    (Test-GuiSmokeLogRecordEventIs -Line $_ -EventName 'playback_smoke.gl_probe') -and -not (Test-GuiSmokeLogRecordReadable -Line $_)
+}).Count
 $glProbeActiveObjects = @($glProbeObjects | Where-Object {
     [int](Get-ObjectPropertyValue $_ "active") -eq 1
 })

@@ -608,30 +608,66 @@ function Test-GuiSmokeKnownBodyParenAt {
     $keyAt -eq 0 -or $Line[$keyAt - 1] -ceq [char]' '
 }
 
-# r2 (sol r1 B1 on 310c6f48): the app prints some reasons RAW (unquoted free text) mid-record, and the text can hold a ` (`:
+# r2 (sol r1 B1 on 310c6f48; adversary pass 2 A1/A2/A3 on 82f03d20): the app prints one reason RAW (unquoted free text) mid-record, and the text can
+# hold a ` (` and any other character (the DLL path is interpolated verbatim):
 #   gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (<dll path>): <qt error>   (GpuDebayer.cpp:497)
-#   playback_processing_reason=box blur radius exceeds the float32-exact limit (127)                              (GpuPreviewProcessing.cpp:6646)
-# printed by MainWindow.cpp (gui_smoke.visual_state, `<key>=%N`) and always followed by the record's own later keys. A ` (` inside such a value is
-# the app's text, not the Qt location. The value is stepped over from its key to the next ` <key>=` token of the record (the closed list below, the
-# keys the writer prints after them), and ONLY when that next key exists: a raw field with nothing after it cannot be bounded, so a path could
-# forge the field that ends it; then the scan REFUSES the record (Get-GuiSmokeLocationOpenIndex returns -2) rather than guess. The key must follow
-# a space; a location path that merely holds the key text is never reached, because the location's own ` (` comes first. Dv has no such rule (it
-# refuses these records through Get-DvLogRecordDiscardedText): a DECLARED divergence, pinned by LogRecordBodyParityTests.
-$script:GuiSmokeRawTextKeys = @(' gpu_amaze_texture_present_fallback_reason=', ' playback_processing_reason=')
-$script:GuiSmokeRawTextNextKey = [regex]::new(' (?:gpu_amaze_texture_present_cpu_readback_fallback_active|gpu_viewport_installed|gpu_preview_processing_env_requested|gpu_preview_processing_compatible|render_thread_using_gpu_preview_processing|render_thread_using_gpu_amaze_debayer|gpu_amaze_debayer_environment_requested|gpu_amaze_debayer_compatible|gpu_amaze_texture_present_environment_requested|does_mlv_always_use_amaze|gpu16_preview_active|playback_processing_reason|gpu_preview_processing_reject_reason|look_assist_flavor)=', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# printed by MainWindow.cpp (gui_smoke.visual_state, `<key>=%34`) and ALWAYS followed, in the writer's fixed order, by
+#   gpu_amaze_texture_present_cpu_readback_fallback_active=<0|1> gpu_viewport_installed=<0|1>
+# A ` (` inside the raw value is the app's text, not the Qt location. The value ends at that two-key ANCHOR (both keys, in order, each with a 0 or 1,
+# the second followed by a space or the line end), never at a lone key (adversary pass 2 A3: a path holding ` gpu_viewport_installed=9 (qa)`).
+# r3 (A3): the writer prints the anchor EXACTLY ONCE after the key, so the anchor is a boundary free text cannot supply: when the text after the key
+# holds it MORE than once (a DLL path, a Qt error or a Qt location that copies it), nothing says which one is the writer's, and the record is
+# REFUSED (Get-GuiSmokeLocationOpenIndex -2), never guessed. With no anchor after the key the value is NOT stepped over (the scan cuts at its first
+# ` (`, which drops fields and never forges). The key counts only in the writer's own record (`event=gui_smoke.visual_state ` before it) and only
+# before any quoted value (the writer prints none before it; adversary pass 2 A2: a quoted screenshot path holding the key text is one quoted
+# value, never a raw field). A record with no Qt location (a release build prints none) returns -1 as before (A1). The key must follow a space.
+# Get-GuiSmokeFieldBody then reads NO field from the raw text itself (A4). Dv has no such rule (it refuses these records through
+# Get-DvLogRecordDiscardedText): a DECLARED divergence, pinned by LogRecordBodyParityTests.
+$script:GuiSmokeRawTextKeys = @(' gpu_amaze_texture_present_fallback_reason=')
+$script:GuiSmokeRawTextEvent = 'event=gui_smoke.visual_state '
+$script:GuiSmokeRawTextAnchor = [regex]::new(' gpu_amaze_texture_present_cpu_readback_fallback_active=[01] gpu_viewport_installed=[01](?= |$)', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Get-GuiSmokeRawTextKeyIndex {
+    # r3 (adversary pass 2 A2/A3): the index of the raw key the writer printed in $Line, or -1: its first occurrence, in a gui_smoke.visual_state
+    # record, with no `="` (a quoted value) before it. Two IndexOf per line, so O(n) once per LINE.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][string]$Key)
+    $at = $Line.IndexOf($Key, [StringComparison]::Ordinal)
+    if ($at -lt 0) { return -1 }
+    $event = $Line.IndexOf($script:GuiSmokeRawTextEvent, [StringComparison]::Ordinal)
+    if ($event -lt 0 -or $event -gt $at) { return -1 }
+    $quote = $Line.IndexOf('="', [StringComparison]::Ordinal)
+    if ($quote -ge 0 -and $quote -lt $at) { return -1 }
+    $at
+}
 
 function Get-GuiSmokeRawTextSpans {
-    # The [from, to) character spans of the raw free-text values in $Line (first occurrence of each key only): `from` is the key's index, `to` the
-    # index of the next record key. A key with no next key yields NO span. At most 2 IndexOf and 2 Regex.Match calls per LINE (not per candidate).
+    # The [from, to) character spans of the raw free-text values in $Line (Get-GuiSmokeRawTextKeyIndex): `from` is the key's index, `to` the
+    # index of the first anchor that follows it. A key with no anchor yields NO span. One IndexOf pair and one Regex.Match per key per LINE (not
+    # per candidate). A second anchor in the BODY is refused by Get-GuiSmokeLogRecordBody (Test-GuiSmokeRawTextAmbiguous); one in the Qt location
+    # after the body is cut off with the location and supplies nothing.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
     $spans = @()
     foreach ($key in $script:GuiSmokeRawTextKeys) {
-        $at = $Line.IndexOf($key, [StringComparison]::Ordinal)
+        $at = Get-GuiSmokeRawTextKeyIndex -Line $Line -Key $key
         if ($at -lt 0) { continue }
-        $next = $script:GuiSmokeRawTextNextKey.Match($Line, $at + $key.Length)
+        $next = $script:GuiSmokeRawTextAnchor.Match($Line, $at + $key.Length)
         if ($next.Success) { $spans += , @($at, $next.Index) }
     }
     , $spans
+}
+
+function Test-GuiSmokeRawTextAmbiguous {
+    # r3 (adversary pass 2 A3): does the record BODY hold the anchor MORE than once after the raw key? The writer prints it once, so a second one
+    # came from the raw text (a DLL path or Qt error that copies it) and nothing says which is the writer's: Get-GuiSmokeLogRecordBody REFUSES the
+    # record. At most two Regex matches per line.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Body)
+    foreach ($key in $script:GuiSmokeRawTextKeys) {
+        $at = Get-GuiSmokeRawTextKeyIndex -Line $Body -Key $key
+        if ($at -lt 0) { continue }
+        $first = $script:GuiSmokeRawTextAnchor.Match($Body, $at + $key.Length)
+        if ($first.Success -and $first.NextMatch().Success) { return $true }
+    }
+    $false
 }
 
 function Test-GuiSmokeConformStatusKeyBefore {
@@ -668,25 +704,21 @@ function Get-GuiSmokeLocationOpenIndex {
     #     as ONE token, so an `=` inside the quotes never becomes a field here.
     # (2) the app's one unquoted body group, `gpu_preview_processing_reject_reason=transform (upside down) enabled`, is stepped over in its
     #     place (Test-GuiSmokeKnownBodyParenAt). The Dv rule cuts there and refuses through Get-DvLogRecordDiscardedText instead.
-    # (3) r2 (sol r1 B1 and B4 on 310c6f48): the app's RAW free-text reasons (Get-GuiSmokeRawTextSpans) are stepped over from their key to the
-    #     record's next key, which the Dv rule does not do. And a ` (` that follows `gui_fps_status_text="Playback: <n> fps` but is NOT the conform
-    #     group (a number longer than the gate's 16-digit bound, which the app never prints, in a quoted value no space closes) is no location and no
-    #     body text: the record is REFUSED (-2, Get-GuiSmokeLogRecordBody then returns it unreadable) where the Dv rule keeps its fields. Same for a
-    #     raw reason that no later record key bounds. Returns -1 for a line with no location and -2 for a refused record.
+    # (3) r2 (sol r1 B1 and B4 on 310c6f48): the app's RAW free-text reason (Get-GuiSmokeRawTextSpans) is stepped over from its key to the
+    #     writer's two-key anchor, which the Dv rule does not do (r3: a body holding it twice is refused by Get-GuiSmokeLogRecordBody). And a ` (` that follows `gui_fps_status_text="Playback: <n> fps` but is NOT the
+    #     conform group (a number longer than the gate's 16-digit bound, which the app never prints, in a quoted value no space closes) is no
+    #     location and no body text: the record is REFUSED (-2, Get-GuiSmokeLogRecordBody then returns it unreadable) where the Dv rule keeps its
+    #     fields. Returns -1 for a line with no location and -2 for a refused record.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
     $n = $Line.Length
     $i = 0
     $p = -2
     $q = -2
     $conformSkipped = $false
-    $rawSkipped = $false
     $rawSpans = Get-GuiSmokeRawTextSpans -Line $Line
     while ($i -lt $n) {
         if ($p -ne -1 -and $p -lt $i) { $p = $Line.IndexOf(' (', $i, [StringComparison]::Ordinal) }
-        if ($p -lt 0) { if ($rawSkipped) { return -2 } else { return -1 } }
-        $rawEnd = -1
-        foreach ($span in $rawSpans) { if ($p -gt $span[0] -and $p -lt $span[1]) { $rawEnd = $span[1] } }
-        if ($rawEnd -ge 0) { $rawSkipped = $true; $i = $rawEnd; continue }
+        if ($p -lt 0) { return -1 }
         if ($q -ne -1 -and $q -lt $i) { $q = $Line.IndexOf('="', $i, [StringComparison]::Ordinal) }
         if ($q -ge 0 -and $q -lt $p) {
             $k = $q - 1
@@ -698,6 +730,10 @@ function Get-GuiSmokeLocationOpenIndex {
             $i = $q + 2
             continue
         }
+        # r2 (adversary pass 2 A2): AFTER the quoted-value rule, so a quoted path holding the raw key's text stays one quoted value
+        $rawEnd = -1
+        foreach ($span in $rawSpans) { if ($p -gt $span[0] -and $p -lt $span[1]) { $rawEnd = $span[1] } }
+        if ($rawEnd -ge 0) { $i = $rawEnd; continue }
         if (-not $conformSkipped -and (Test-GuiSmokeConformStatusKeyBefore -Line $Line -Index $p)) {
             if (-not (Test-GuiSmokeConformStatusGroupAt -Line $Line -Index $p)) { return -2 }
             $conformSkipped = $true; $i = $p + 2; continue
@@ -705,7 +741,7 @@ function Get-GuiSmokeLocationOpenIndex {
         if (Test-GuiSmokeKnownBodyParenAt -Line $Line -Index $p) { $i = $p + 2; continue }
         return $p
     }
-    if ($rawSkipped) { return -2 } else { return -1 }
+    -1
 }
 
 function Get-GuiSmokeLogRecordBody {
@@ -715,14 +751,19 @@ function Get-GuiSmokeLogRecordBody {
     The location starts at the first ` (` outside a quoted value (Get-GuiSmokeLocationOpenIndex). No such ` (`: the line, unchanged. A readable
     tail -- ` (<non-empty path>:<digits>)` or the old writer's `:%2)` at the very end -- is cut and the body returned. Any other tail returns the
     body plus ' (LOCATION_UNREADABLE)': the record is UNREADABLE (Convert-PlaybackLogLineToObject then reads no field from it). A record the
-    scan REFUSES (Get-GuiSmokeLocationOpenIndex -2: a malformed conform group, a raw reason nothing bounds) returns just ' (LOCATION_UNREADABLE)'.
+    scan REFUSES (Get-GuiSmokeLocationOpenIndex -2: a malformed conform group; r3: a body holding the raw reason's anchor twice,
+    Test-GuiSmokeRawTextAmbiguous) returns just ' (LOCATION_UNREADABLE)'.
     It may refuse; it never forges. Linear: no regex over the tail.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
     $open = Get-GuiSmokeLocationOpenIndex -Line $Line
     if ($open -eq -2) { return $script:GuiSmokeLocationUnreadable }
-    if ($open -lt 0) { return $Line }
+    if ($open -lt 0) {
+        # r3 (adversary pass 2 A3): a body holding the raw reason's anchor twice is REFUSED, never guessed
+        if (Test-GuiSmokeRawTextAmbiguous -Body $Line) { return $script:GuiSmokeLocationUnreadable }
+        return $Line
+    }
     $body = $Line.Substring(0, $open)
     $end = $Line.Length - 1
     $colon = -1
@@ -732,8 +773,47 @@ function Get-GuiSmokeLogRecordBody {
         if ($i -lt $end - 1 -and $Line[$i] -ceq [char]':') { $colon = $i }
         elseif ($Line.EndsWith(':%2)', [StringComparison]::Ordinal)) { $colon = $end - 3 }
     }
-    if ($colon -gt $open + 2) { return $body }
+    if ($colon -gt $open + 2) {
+        if (Test-GuiSmokeRawTextAmbiguous -Body $body) { return $script:GuiSmokeLocationUnreadable }
+        return $body
+    }
     $body + $script:GuiSmokeLocationUnreadable
+}
+
+function Get-GuiSmokeFieldBody {
+    <#
+    .SYNOPSIS
+    r2 (adversary pass 2 A4 on 82f03d20): the text a tokenizer may read fields from -- the record body (Get-GuiSmokeLogRecordBody) with the RAW free-text
+    reason cut down to its first word (`gpu_amaze_texture_present_fallback_reason=GPU`), so the app's interpolated DLL path or Qt error can never supply
+    or override a field (`... (C:/kit look_assist_enabled=0 bin/amaze.dll) ...`). $null for an unreadable or refused record. Both the gate's and the A/B
+    comparator's converters read through it, so producer and comparator agree. r3: with no anchor after the raw key (not the writer's shape) the
+    body ends after that first word: whatever follows may be the raw text, so it supplies no field (later fields dropped, nothing forged).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    $body = Get-GuiSmokeLogRecordBody -Line $Line
+    if ($null -eq $body -or $body.EndsWith($script:GuiSmokeLocationUnreadable, [StringComparison]::Ordinal)) { return $null }
+    $key = $script:GuiSmokeRawTextKeys[0]
+    $at = Get-GuiSmokeRawTextKeyIndex -Line $body -Key $key
+    if ($at -lt 0) { return $body }
+    $firstSpace = $body.IndexOf(' ', $at + $key.Length, [StringComparison]::Ordinal)
+    if ($firstSpace -lt 0) { return $body }
+    $anchor = $script:GuiSmokeRawTextAnchor.Match($body, $at + $key.Length)
+    if (-not $anchor.Success) { return $body.Substring(0, $firstSpace) }
+    if ($firstSpace -lt $anchor.Index) { $body = $body.Remove($firstSpace, $anchor.Index - $firstSpace) }
+    $body
+}
+
+function Test-GuiSmokeLogRecordEventIs {
+    # r3 (adversary pass 2 A5): is $Line the record named $EventName -- its FIRST occurrence followed by a space or the line end? The record name is
+    # printed before any free text, so a sibling record (`playback_smoke.gl_probe_detail`, `playback_smoke.gl_probe_live_vector_dump`) or a later
+    # path that holds the name never counts.
+    param([AllowNull()][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][string]$EventName)
+    if ([string]::IsNullOrEmpty($Line)) { return $false }
+    $at = $Line.IndexOf($EventName, [StringComparison]::Ordinal)
+    if ($at -lt 0) { return $false }
+    if ($at -gt 0 -and -not [char]::IsWhiteSpace($Line[$at - 1])) { return $false }
+    $end = $at + $EventName.Length
+    $end -eq $Line.Length -or $Line[$end] -ceq [char]' '
 }
 
 function Convert-PlaybackLogLineToObject {
@@ -748,8 +828,8 @@ function Convert-PlaybackLogLineToObject {
     param([string]$Line)
 
     $result = [ordered]@{}
-    $body = Get-GuiSmokeLogRecordBody -Line $Line
-    if ($null -eq $body -or $body.EndsWith($script:GuiSmokeLocationUnreadable, [StringComparison]::Ordinal)) { return [pscustomobject]$result }
+    $body = Get-GuiSmokeFieldBody -Line $Line
+    if ($null -eq $body) { return [pscustomobject]$result }
     $matches = [regex]::Matches($body, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
     foreach ($match in $matches) {
         $key = $match.Groups["key"].Value

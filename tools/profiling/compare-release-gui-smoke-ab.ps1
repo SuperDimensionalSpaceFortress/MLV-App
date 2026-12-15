@@ -201,8 +201,8 @@ function Convert-PlaybackLogLineToObject {
     # converter) parses each raw line as its record BODY, so this comparator reads the same body by the same rule
     # (Get-GuiSmokeLogRecordBody, gui-smoke-length-gate.ps1): a key=value in the Qt location path never adds or overrides a field, and an
     # unreadable tail yields no field, exactly as the producer recorded it.
-    $body = Get-GuiSmokeLogRecordBody -Line $Line
-    if ($null -eq $body -or $body.EndsWith(' (LOCATION_UNREADABLE)', [StringComparison]::Ordinal)) { return [pscustomobject]$result }
+    $body = Get-GuiSmokeFieldBody -Line $Line
+    if ($null -eq $body) { return [pscustomobject]$result }
     $matches = [regex]::Matches($body, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
     foreach ($match in $matches) {
         $key = $match.Groups["key"].Value
