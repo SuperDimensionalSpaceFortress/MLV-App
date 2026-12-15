@@ -578,8 +578,11 @@ function Get-GuiSmokeRefusalReason {
 # What Get-GuiSmokeLogRecordBody puts in place of a location it cannot read: no `=` and no record marker, so it supplies no field.
 $script:GuiSmokeLocationUnreadable = ' (LOCATION_UNREADABLE)'
 # r1 pass 2 (adversary A7 on 2faf8a1a): every number in the group is length-bounded (the app prints QString::number(x, 'g', 5)), so one
-# call is O(1) whatever the line holds.
-$script:GuiSmokeConformStatusGroup = [regex]::new('\G \((?:[0-9]{1,16}(?:\.[0-9]{1,16})?(?:e[+-][0-9]{1,4})?) -> (?:[0-9]{1,16}(?:\.[0-9]{1,16})?(?:e[+-][0-9]{1,4})?)\)"', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# call is O(1) whatever the line holds. r2 (TB-01, MEASURED on 310c6f48): Regex.Match(string, int) and [string]::CompareOrdinal(a, i, b, j, n)
+# cost O(line length) per call in this runtime, which made a line of n body groups cost O(n^2). Every per-candidate test below therefore cuts
+# a bounded window with Substring (O(window)) and matches THAT: the group is anchored with ^ on a window of at most 96 characters (the longest
+# group is 2 + 39 + 4 + 39 + 2 = 86).
+$script:GuiSmokeConformStatusGroup = [regex]::new('^ \((?:[0-9]{1,16}(?:\.[0-9]{1,16})?(?:e[+-][0-9]{1,4})?) -> (?:[0-9]{1,16}(?:\.[0-9]{1,16})?(?:e[+-][0-9]{1,4})?)\)"', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 $script:GuiSmokeConformStatusKey = 'gui_fps_status_text="Playback: '
 $script:GuiSmokeConformStatusMeasured = [regex]::new('^[0-9]+(?:\.[0-9])? fps$', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 # r1 pass 2 (adversary A2 on 2faf8a1a): the ONE unquoted ` (` the app writes inside a record body. GpuPreviewProcessing.cpp rejects an Upside
@@ -594,22 +597,48 @@ function Test-GuiSmokeKnownBodyParenAt {
     # r1 pass 2 (adversary A2): is the ` (` at $Index the app's unquoted reject-reason group above, not a Qt location? O(1).
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
     $keyLength = $script:GuiSmokeRejectReasonKey.Length
-    $end = $Index + $script:GuiSmokeRejectReasonGroup.Length
+    $groupLength = $script:GuiSmokeRejectReasonGroup.Length
+    $end = $Index + $groupLength
     if ($Index -lt $keyLength -or $end -gt $Line.Length) { return $false }
-    if ([string]::CompareOrdinal($Line, $Index, $script:GuiSmokeRejectReasonGroup, 0, $script:GuiSmokeRejectReasonGroup.Length) -ne 0) { return $false }
+    # r2 (TB-01): Substring + ordinal Equals, never CompareOrdinal(string, int, string, int, int) (O(line length) per call here)
+    if (-not [string]::Equals($Line.Substring($Index, $groupLength), $script:GuiSmokeRejectReasonGroup, [StringComparison]::Ordinal)) { return $false }
     if ($end -lt $Line.Length -and $Line[$end] -cne [char]' ') { return $false }
     $keyAt = $Index - $keyLength
-    if ([string]::CompareOrdinal($Line, $keyAt, $script:GuiSmokeRejectReasonKey, 0, $keyLength) -ne 0) { return $false }
+    if (-not [string]::Equals($Line.Substring($keyAt, $keyLength), $script:GuiSmokeRejectReasonKey, [StringComparison]::Ordinal)) { return $false }
     $keyAt -eq 0 -or $Line[$keyAt - 1] -ceq [char]' '
 }
 
-function Test-GuiSmokeConformStatusGroupAt {
-    # Mirror of Test-DvConformStatusGroupAt: is the ` (` at $Index the conform group the app writes inside its own
-    # gui_fps_status_text="Playback: <n> fps (<clip> -> <rate>)" value, not a Qt location? Bounded look-back (96 characters), so O(1).
+# r2 (sol r1 B1 on 310c6f48): the app prints some reasons RAW (unquoted free text) mid-record, and the text can hold a ` (`:
+#   gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (<dll path>): <qt error>   (GpuDebayer.cpp:497)
+#   playback_processing_reason=box blur radius exceeds the float32-exact limit (127)                              (GpuPreviewProcessing.cpp:6646)
+# printed by MainWindow.cpp (gui_smoke.visual_state, `<key>=%N`) and always followed by the record's own later keys. A ` (` inside such a value is
+# the app's text, not the Qt location. The value is stepped over from its key to the next ` <key>=` token of the record (the closed list below, the
+# keys the writer prints after them), and ONLY when that next key exists: a raw field with nothing after it cannot be bounded, so a path could
+# forge the field that ends it; then the scan REFUSES the record (Get-GuiSmokeLocationOpenIndex returns -2) rather than guess. The key must follow
+# a space; a location path that merely holds the key text is never reached, because the location's own ` (` comes first. Dv has no such rule (it
+# refuses these records through Get-DvLogRecordDiscardedText): a DECLARED divergence, pinned by LogRecordBodyParityTests.
+$script:GuiSmokeRawTextKeys = @(' gpu_amaze_texture_present_fallback_reason=', ' playback_processing_reason=')
+$script:GuiSmokeRawTextNextKey = [regex]::new(' (?:gpu_amaze_texture_present_cpu_readback_fallback_active|gpu_viewport_installed|gpu_preview_processing_env_requested|gpu_preview_processing_compatible|render_thread_using_gpu_preview_processing|render_thread_using_gpu_amaze_debayer|gpu_amaze_debayer_environment_requested|gpu_amaze_debayer_compatible|gpu_amaze_texture_present_environment_requested|does_mlv_always_use_amaze|gpu16_preview_active|playback_processing_reason|gpu_preview_processing_reject_reason|look_assist_flavor)=', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Get-GuiSmokeRawTextSpans {
+    # The [from, to) character spans of the raw free-text values in $Line (first occurrence of each key only): `from` is the key's index, `to` the
+    # index of the next record key. A key with no next key yields NO span. At most 2 IndexOf and 2 Regex.Match calls per LINE (not per candidate).
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
+    $spans = @()
+    foreach ($key in $script:GuiSmokeRawTextKeys) {
+        $at = $Line.IndexOf($key, [StringComparison]::Ordinal)
+        if ($at -lt 0) { continue }
+        $next = $script:GuiSmokeRawTextNextKey.Match($Line, $at + $key.Length)
+        if ($next.Success) { $spans += , @($at, $next.Index) }
+    }
+    , $spans
+}
+
+function Test-GuiSmokeConformStatusKeyBefore {
+    # The look-back half of Test-GuiSmokeConformStatusGroupAt: does `gui_fps_status_text="Playback: <n> fps` (the key at the line start or after a
+    # space) end exactly at $Index? Bounded look-back (96 characters), so O(1).
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
-    # r1 pass 2 (adversary A6 on 2faf8a1a): an index outside the line is no group (Regex.Match would throw on it)
-    if ($Index -lt 0 -or $Index -ge $Line.Length) { return $false }
-    if (-not $script:GuiSmokeConformStatusGroup.Match($Line, $Index).Success) { return $false }
+    if ($Index -lt 0 -or $Index -gt $Line.Length) { return $false }
     $from = [Math]::Max(0, $Index - 96)
     $before = $Line.Substring($from, $Index - $from)
     $k = $before.LastIndexOf($script:GuiSmokeConformStatusKey, [StringComparison]::Ordinal)
@@ -618,25 +647,46 @@ function Test-GuiSmokeConformStatusGroupAt {
     $script:GuiSmokeConformStatusMeasured.IsMatch($before.Substring($k + $script:GuiSmokeConformStatusKey.Length))
 }
 
+function Test-GuiSmokeConformStatusGroupAt {
+    # Mirror of Test-DvConformStatusGroupAt: is the ` (` at $Index the conform group the app writes inside its own
+    # gui_fps_status_text="Playback: <n> fps (<clip> -> <rate>)" value, not a Qt location? Bounded window and look-back (96 characters), so O(1).
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
+    # r1 pass 2 (adversary A6 on 2faf8a1a): an index outside the line is no group (Regex.Match would throw on it)
+    if ($Index -lt 0 -or $Index -ge $Line.Length) { return $false }
+    $window = $Line.Substring($Index, [Math]::Min(96, $Line.Length - $Index))
+    if (-not $script:GuiSmokeConformStatusGroup.IsMatch($window)) { return $false }
+    Test-GuiSmokeConformStatusKeyBefore -Line $Line -Index $Index
+}
+
 function Get-GuiSmokeLocationOpenIndex {
     # Mirror of Get-DvLocationOpenIndex: the index of the ` (` that starts the Qt location, or -1 when the line has none. A ` (` inside a
     # `<key>="<text>"` value (key at the line start or after a space, closed by the first `"` that ends the line or precedes a space) is never
     # the location; the conform status group is stepped over once, in its place. Linear: each IndexOf is reused.
-    # TWO DECLARED DIVERGENCES from the Dv rule (r1 pass 2, adversary A1 and A2 on 2faf8a1a; LogRecordBodyParityTests pins both):
+    # THREE DECLARED DIVERGENCES from the Dv rule (r1 pass 2, adversary A1 and A2 on 2faf8a1a, r2 sol B1 and B4 on 310c6f48; LogRecordBodyParityTests pins all):
     # (1) a quoted value is stepped over EVEN when it holds `=` (gui_smoke.screenshot path="C:/shots/day (take=2)/clip.png"). The Dv rule
     #     refuses that because its readers match keys anywhere in a body; Convert-PlaybackLogLineToObject's tokenizer reads `<key>="<text>"`
     #     as ONE token, so an `=` inside the quotes never becomes a field here.
     # (2) the app's one unquoted body group, `gpu_preview_processing_reject_reason=transform (upside down) enabled`, is stepped over in its
     #     place (Test-GuiSmokeKnownBodyParenAt). The Dv rule cuts there and refuses through Get-DvLogRecordDiscardedText instead.
+    # (3) r2 (sol r1 B1 and B4 on 310c6f48): the app's RAW free-text reasons (Get-GuiSmokeRawTextSpans) are stepped over from their key to the
+    #     record's next key, which the Dv rule does not do. And a ` (` that follows `gui_fps_status_text="Playback: <n> fps` but is NOT the conform
+    #     group (a number longer than the gate's 16-digit bound, which the app never prints, in a quoted value no space closes) is no location and no
+    #     body text: the record is REFUSED (-2, Get-GuiSmokeLogRecordBody then returns it unreadable) where the Dv rule keeps its fields. Same for a
+    #     raw reason that no later record key bounds. Returns -1 for a line with no location and -2 for a refused record.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
     $n = $Line.Length
     $i = 0
     $p = -2
     $q = -2
     $conformSkipped = $false
+    $rawSkipped = $false
+    $rawSpans = Get-GuiSmokeRawTextSpans -Line $Line
     while ($i -lt $n) {
         if ($p -ne -1 -and $p -lt $i) { $p = $Line.IndexOf(' (', $i, [StringComparison]::Ordinal) }
-        if ($p -lt 0) { return -1 }
+        if ($p -lt 0) { if ($rawSkipped) { return -2 } else { return -1 } }
+        $rawEnd = -1
+        foreach ($span in $rawSpans) { if ($p -gt $span[0] -and $p -lt $span[1]) { $rawEnd = $span[1] } }
+        if ($rawEnd -ge 0) { $rawSkipped = $true; $i = $rawEnd; continue }
         if ($q -ne -1 -and $q -lt $i) { $q = $Line.IndexOf('="', $i, [StringComparison]::Ordinal) }
         if ($q -ge 0 -and $q -lt $p) {
             $k = $q - 1
@@ -648,11 +698,14 @@ function Get-GuiSmokeLocationOpenIndex {
             $i = $q + 2
             continue
         }
-        if (-not $conformSkipped -and (Test-GuiSmokeConformStatusGroupAt -Line $Line -Index $p)) { $conformSkipped = $true; $i = $p + 2; continue }
+        if (-not $conformSkipped -and (Test-GuiSmokeConformStatusKeyBefore -Line $Line -Index $p)) {
+            if (-not (Test-GuiSmokeConformStatusGroupAt -Line $Line -Index $p)) { return -2 }
+            $conformSkipped = $true; $i = $p + 2; continue
+        }
         if (Test-GuiSmokeKnownBodyParenAt -Line $Line -Index $p) { $i = $p + 2; continue }
         return $p
     }
-    -1
+    if ($rawSkipped) { return -2 } else { return -1 }
 }
 
 function Get-GuiSmokeLogRecordBody {
@@ -661,12 +714,14 @@ function Get-GuiSmokeLogRecordBody {
     Mirror of Get-DvLogRecordBody: one app log line without the Qt location suffix CrashForensics::writeLogLine appends (` (<file>:<line>)`).
     The location starts at the first ` (` outside a quoted value (Get-GuiSmokeLocationOpenIndex). No such ` (`: the line, unchanged. A readable
     tail -- ` (<non-empty path>:<digits>)` or the old writer's `:%2)` at the very end -- is cut and the body returned. Any other tail returns the
-    body plus ' (LOCATION_UNREADABLE)': the record is UNREADABLE (Convert-PlaybackLogLineToObject then reads no field from it). It may refuse;
-    it never forges. Linear: no regex over the tail.
+    body plus ' (LOCATION_UNREADABLE)': the record is UNREADABLE (Convert-PlaybackLogLineToObject then reads no field from it). A record the
+    scan REFUSES (Get-GuiSmokeLocationOpenIndex -2: a malformed conform group, a raw reason nothing bounds) returns just ' (LOCATION_UNREADABLE)'.
+    It may refuse; it never forges. Linear: no regex over the tail.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
     $open = Get-GuiSmokeLocationOpenIndex -Line $Line
+    if ($open -eq -2) { return $script:GuiSmokeLocationUnreadable }
     if ($open -lt 0) { return $Line }
     $body = $Line.Substring(0, $open)
     $end = $Line.Length - 1
@@ -731,6 +786,25 @@ function Convert-PlaybackLogLineToObject {
         }
     }
     [pscustomobject]$result
+}
+
+function Test-GuiSmokeLogRecordReadable {
+    # r2 (sol r1 B2/B3 on 310c6f48): is this one log line a readable record -- non-empty and with a Qt location (or none) that
+    # Get-GuiSmokeLogRecordBody could cut? $false for an empty line and for an unreadable tail or a refused record.
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return $false }
+    $body = Get-GuiSmokeLogRecordBody -Line $Line
+    $null -ne $body -and -not $body.EndsWith($script:GuiSmokeLocationUnreadable, [StringComparison]::Ordinal)
+}
+
+function Convert-PlaybackLogLineToReadableObject {
+    # r2 (sol r1 B2/B3 on 310c6f48): Convert-PlaybackLogLineToObject returns an EMPTY object for an unreadable line, which a caller that tests
+    # only PRESENCE (`$null -ne $record`, `-not $record`, a count of rows) read as evidence (Look Assist applied or disabled, a GL parity row, a
+    # no-readback summary). A caller of POSITIVE evidence reads through this wrapper instead: $null for an unreadable (or empty) line, the parsed
+    # object for a readable one, so an unreadable record is the same as an absent one and the caller's missing-record rule fails it closed.
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if (-not (Test-GuiSmokeLogRecordReadable -Line $Line)) { return $null }
+    Convert-PlaybackLogLineToObject -Line $Line
 }
 
 function Test-GuiSmokeIntegerLiteral {
