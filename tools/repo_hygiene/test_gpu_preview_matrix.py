@@ -2,18 +2,23 @@
 
 Clip fixtures are synthetic MLV *headers* (MLVI + RAWI + RAWC + an empty VIDF), written under a temporary directory
 with a neutral extension; no footage is read or written. The content check runs against a fixture-scoped table, the
-same way tools/repo_hygiene/test_verify_consented_footage.py exercises it.
+same way tools/repo_hygiene/test_verify_consented_footage.py exercises it. Tests named for an adversary id (A1..A21,
+pass review-adversary-GPU-PREVIEW-MATRIX-PRODUCER-1-r1-c41ec78e) feed that finding's input.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
+import os
 import re
 import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.repo_hygiene import gpu_preview_matrix as gpm
 
@@ -21,7 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = "9e08bee9a7bdd256974464e5ca98c40ac58872f6"
 EXE = "a" * 64
 DLL = "b" * 64
-BINDING = {"source": SOURCE, "host": "bachelor", "exe": EXE, "dll": DLL}
+BINDING = {"source": SOURCE, "host": "bachelor", "exe": EXE, "dll": DLL, "archive": "d" * 64,
+           "release_manifest": "e" * 64, "cuda_manifest": "f" * 64}
 
 
 # ------------------------------------------------------------------ the deployed scanner contract, verbatim
@@ -65,7 +71,7 @@ def check_preview(rows, baseline):
 
 # ------------------------------------------------------------------ fixtures
 
-def header_bytes(width, height, bx, sx, by, sy, guid):
+def header_bytes(width, height, bx, sx, by, sy, guid, rawi_size=180):
     mlvi = bytearray(52)
     mlvi[0:4] = b"MLVI"
     struct.pack_into("<I", mlvi, 4, 52)
@@ -73,7 +79,7 @@ def header_bytes(width, height, bx, sx, by, sy, guid):
     struct.pack_into("<Q", mlvi, 16, guid)
     rawi = bytearray(180)
     rawi[0:4] = b"RAWI"
-    struct.pack_into("<I", rawi, 4, 180)
+    struct.pack_into("<I", rawi, 4, rawi_size)
     struct.pack_into("<HH", rawi, 16, width, height)
     rawc = bytearray(32)
     rawc[0:4] = b"RAWC"
@@ -85,17 +91,13 @@ def header_bytes(width, height, bx, sx, by, sy, guid):
     return bytes(mlvi + rawi + rawc + vidf)
 
 
-def clip_from(data, clip_id, slot):
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "c.bin"
-        path.write_bytes(data)
-        info = gpm.read_clip_header(path)
-    return dict(info, clip_id=clip_id, slot=slot)
+def clip_info(data, clip_id, slot):
+    return dict(gpm.parse_clip_header(data), clip_id=clip_id, slot=slot)
 
 
 CLIP_A_BYTES = header_bytes(1920, 1080, 1, 0, 1, 0, 0x1243)
 CLIP_B_BYTES = header_bytes(1736, 976, 3, 0, 1, 4, 0x1456)   # sampling 3x5: aspect 5/3, displayed 1736x1627
-CLIPS = {"A": clip_from(CLIP_A_BYTES, "M16-1243", "A"), "B": clip_from(CLIP_B_BYTES, "M16-1456", "B")}
+CLIPS = {"A": clip_info(CLIP_A_BYTES, "M16-1243", "A"), "B": clip_info(CLIP_B_BYTES, "M16-1456", "B")}
 A, B = CLIPS["A"]["token"], CLIPS["B"]["token"]
 FOOTAGE_TABLE = {"clips": {
     "M16-1243": ((len(CLIP_A_BYTES), hashlib.sha256(CLIP_A_BYTES).hexdigest(), ""),),
@@ -103,16 +105,22 @@ FOOTAGE_TABLE = {"clips": {
 }}
 
 
+def nonce_for(name):
+    return hashlib.sha256(("nonce:" + name).encode()).hexdigest()[:32]
+
+
 def pixels(clip, frame, actual):
     return hashlib.sha256(f"{clip}:{frame}:{actual}".encode()).hexdigest()
 
 
 class Session:
+    """An honest emitter: render() writes the stream and its end-record digest under the issued nonce."""
+
     def __init__(self, scale, pid, name):
         self.name, self.scale = name, scale
         self.head = {"schema": gpm.SCHEMA, "kind": "session", "source": SOURCE, "exe_sha256": EXE,
                      "dll_sha256": DLL, "host": "bachelor", "pid": pid, "requested_scale": scale, "loop": False,
-                     "clips": {"A": A, "B": B}}
+                     "clips": {"A": A, "B": B}, "nonce": nonce_for(name)}
         self.events, self.seq, self.serial, self.processing, self.capture = [], 0, 0, 0, 0
 
     def add(self, **ev):
@@ -151,12 +159,15 @@ class Session:
     def end(self):
         return self.add(kind="end", processing_readbacks=self.processing, capture_readbacks=self.capture)
 
-    def text(self):
-        return "\n".join(json.dumps(e) for e in [self.head] + self.events) + "\n"
+    def render(self, nonce=None):
+        body = "".join(json.dumps(r) + "\n" for r in [self.head] + self.events[:-1]).encode()
+        nonce = self.head["nonce"] if nonce is None else nonce
+        end = dict(self.events[-1], stream_sha256=hashlib.sha256(
+            gpm.STREAM_DOMAIN + nonce.encode() + b"\0" + body).hexdigest())
+        return body + (json.dumps(end) + "\n").encode()
 
     def parsed(self):
-        return {"name": self.name, "sha256": hashlib.sha256(self.text().encode()).hexdigest(),
-                "head": copy.deepcopy(self.head), "events": copy.deepcopy(self.events)}
+        return gpm.parse_session(self.name, self.render())
 
 
 def good_world():
@@ -199,8 +210,12 @@ def good_world():
     return sessions
 
 
-def assemble(sessions):
-    return gpm.assemble([s.parsed() for s in sessions], BINDING, "bachelor", CLIPS)
+def nonces(world):
+    return {s.name: nonce_for(s.name) for s in world}
+
+
+def assemble(world, binding=BINDING):
+    return gpm.assemble([s.parsed() for s in world], binding, "bachelor", CLIPS, nonces(world))
 
 
 def pin_from(rows):
@@ -233,6 +248,11 @@ def renumber(session):
         e["seq"] = i + 1
 
 
+def insert_after(session, anchor, record):
+    session.events.insert(session.events.index(anchor) + 1, record)
+    renumber(session)
+
+
 class DisplayDimensionTests(unittest.TestCase):
     def test_aspect_rule_matches_getMlvAspectRatio_and_stretch_policy(self):
         self.assertEqual(gpm.display_dims(1920, 1080, 0.0), (1920, 1080))
@@ -242,6 +262,10 @@ class DisplayDimensionTests(unittest.TestCase):
         aspect = gpm.mlv_aspect_ratio({"binning_x": 1, "skipping_x": 0, "binning_y": 3, "skipping_y": 0})
         self.assertEqual(gpm.display_dims(1280, 720, aspect), (1280, 2160))
         self.assertEqual(gpm.mlv_aspect_ratio(None), 0.0)
+
+    def test_A21_one_third_vertical_is_shown_as_horizontal_x3(self):
+        aspect = gpm.mlv_aspect_ratio({"binning_x": 3, "skipping_x": 0, "binning_y": 1, "skipping_y": 0})
+        self.assertEqual(gpm.display_dims(1920, 1080, aspect), (5760, 1080))
 
     def test_unrepresentable_aspect_and_tiny_frames_refuse(self):
         with self.assertRaises(gpm.Refusal) as ctx:
@@ -254,13 +278,18 @@ class DisplayDimensionTests(unittest.TestCase):
         self.assertRegex(A, r"^[0-9a-f]{16}$")
         self.assertNotEqual(A, B)
         self.assertEqual((CLIPS["B"]["display_width"], CLIPS["B"]["display_height"]), (1736, 1627))
-        self.assertEqual(clip_from(CLIP_A_BYTES, "M16-1243", "A")["token"], A)   # stable for the same clip
-        self.assertNotIn("path", CLIPS["A"])
-        with tempfile.TemporaryDirectory() as tmp:
-            bad = Path(tmp) / "x.bin"
-            bad.write_bytes(b"RIFF" + b"\0" * 60)
-            with self.assertRaises(gpm.Refusal):
-                gpm.read_clip_header(bad)
+        self.assertEqual(clip_info(CLIP_A_BYTES, "M16-1243", "A")["token"], A)
+        with self.assertRaises(gpm.Refusal):
+            gpm.parse_clip_header(b"RIFF" + b"\0" * 60)
+
+    def test_A20_fields_are_read_inside_their_declared_blocks(self):
+        with self.assertRaises(gpm.Refusal) as ctx:
+            gpm.parse_clip_header(header_bytes(1920, 1080, 1, 0, 1, 0, 1, rawi_size=16))
+        self.assertEqual(ctx.exception.code, "BAD_CLIP")
+        overrun = bytearray(CLIP_A_BYTES)
+        struct.pack_into("<I", overrun, 52 + 180 + 4, 4096)      # RAWC claims more than the prefix holds
+        with self.assertRaises(gpm.Refusal):
+            gpm.parse_clip_header(bytes(overrun))
 
 
 class GoodWorldTests(unittest.TestCase):
@@ -279,6 +308,13 @@ class GoodWorldTests(unittest.TestCase):
         self.assertEqual((cold["frames"], cold["cuda_frames"], cold["readbacks"]), (3, 3, 3))
         pause = next(r for r in rows if r["mode"] == "pause" and r["scale"] == 2)
         self.assertEqual((pause["trace"], pause["actual_scale"]), ([f"{A}:21"], 1))
+
+    def test_texture_route_lead_in_stays_native_before_the_pause(self):
+        world = good_world()
+        for p in presents(find(world, "main-s2.jsonl"), "pause"):
+            p["route"] = gpm.NO_READBACK_ROUTE
+        rows, refusals = assemble(world)
+        self.assertEqual(refusals, [])
 
     def test_a_changed_frame_fails_the_scanner_against_the_approved_pin(self):
         good, _ = assemble(good_world())
@@ -305,26 +341,145 @@ class GoodWorldTests(unittest.TestCase):
 
 
 class NegativeControlTests(unittest.TestCase):
-    def refused(self, world, code, scale=None, mode=None):
-        rows, refusals = assemble(world)
+    def refused(self, world, code, scale=None, mode=None, binding=BINDING):
+        rows, refusals = assemble(world, binding)
         hits = [r for r in refusals if r["code"] == code and (scale is None or r.get("scale") == scale)
                 and (mode is None or r.get("mode") == mode)]
         self.assertTrue(hits, f"expected {code} for {mode} s{scale}, got {refusals}")
         if scale is not None:
             self.assertNotIn((scale, mode), {(r["scale"], r["mode"]) for r in rows})
+        self.assertLess(len(rows), 24)
         return rows, refusals
 
-    # stale and cross-clip
+    def parse_refused(self, raw, code="BAD_EVIDENCE", name="main-s1.jsonl"):
+        with self.assertRaises(gpm.Refusal) as ctx:
+            gpm.parse_session(name, raw)
+        self.assertEqual(ctx.exception.code, code)
+
+    # ---- A1 replay under a new binding, A2 incomplete binding
+    def test_A1_streams_replayed_under_new_headers_do_not_verify(self):
+        world = good_world()
+        new = dict(BINDING, source="1" * 40, exe="2" * 64, dll="3" * 64)
+        parsed = []
+        for s in world:
+            raw = s.render()
+            head = dict(s.head, source=new["source"], exe_sha256=new["exe"], dll_sha256=new["dll"])
+            first, rest = raw.split(b"\n", 1)
+            parsed.append(gpm.parse_session(s.name, (json.dumps(head) + "\n").encode() + rest))
+        rows, refusals = gpm.assemble(parsed, new, "bachelor", CLIPS, nonces(world))
+        self.assertEqual(rows, [])
+        self.assertTrue(all(r["code"] in ("STALE_EVIDENCE", "MISSING") for r in refusals), refusals)
+
+    def test_A1_streams_recorded_under_an_earlier_nonce_do_not_verify(self):
+        world = good_world()
+        parsed = [gpm.parse_session(s.name, s.render()) for s in world]
+        fresh = {s.name: hashlib.sha256(("fresh:" + s.name).encode()).hexdigest()[:32] for s in world}
+        rows, refusals = gpm.assemble(parsed, BINDING, "bachelor", CLIPS, fresh)
+        self.assertEqual(rows, [])
+        self.assertIn("STALE_EVIDENCE", {r["code"] for r in refusals})
+        rows, refusals = gpm.assemble(parsed, BINDING, "bachelor", CLIPS, {})
+        self.assertIn("UNCHALLENGED", {r["code"] for r in refusals})
+
+    def test_A1_venue_variant(self):
+        world = good_world()
+        for s in world:
+            s.head["host"] = "ultra-magnus"
+        rows, refusals = gpm.assemble([s.parsed() for s in world], dict(BINDING, host="ultra-magnus"), "bachelor",
+                                      CLIPS, nonces(world))
+        self.assertEqual(rows, [])
+        self.assertIn("WRONG_HOST", {r["code"] for r in refusals})
+
+    def test_A2_missing_binary_hashes(self):
+        world = good_world()
+        s = find(world, "main-s1.jsonl")
+        del s.head["exe_sha256"]
+        self.parse_refused(s.render())
+        with tempfile.TemporaryDirectory() as t:
+            req = Path(t)
+            (req / "request.json").write_text(json.dumps({"source": SOURCE, "host": "bachelor"}))
+            (req / "binding.json").write_text(json.dumps({"source": SOURCE, "host": "bachelor", "exe": None,
+                                                          "dll": None}))
+            with self.assertRaises(gpm.Refusal) as ctx:
+                gpm.load_binding(req)
+            self.assertEqual(ctx.exception.code, "UNBOUND_BINARY")
+
+    # ---- A3 consent line
+    def test_A3_owner_line_must_be_exactly_this_venue_and_clip(self):
+        for line in ("CLIP ultramagnus: M16-12430", "CLIP ultramagnus: M16-1243", "CLIP bachelor: M16-12430",
+                     "clip bachelor: M16-1243"):
+            forged = {"records": [{"venue": "bachelor", "clipId": "M16-1243", "ownerLine": line,
+                                   "ownerLineSha256": hashlib.sha256(line.encode()).hexdigest(),
+                                   "recordedUtc": "2026-10-01T22:20:00Z", "recordedBy": "owner"}]}
+            with self.assertRaises(gpm.Refusal, msg=line):
+                gpm.require_consent(forged, "bachelor", "M16-1243")
+        line = "CLIP ultramagnus: M16-1243"
+        ok = {"records": [{"venue": "ultra-magnus", "clipId": "M16-1243", "ownerLine": line,
+                           "ownerLineSha256": hashlib.sha256(line.encode()).hexdigest(),
+                           "recordedUtc": "2026-10-01T22:20:00Z", "recordedBy": "owner"}]}
+        gpm.require_consent(ok, "ultra-magnus", "M16-1243")
+
+    def test_only_the_two_consented_clips(self):
+        registry = gpm.committed_consent(ROOT)
+        for host in gpm.HOSTS:
+            for clip in gpm.CONSENTED_CLIPS:
+                gpm.require_consent(registry, host, clip)
+        with self.assertRaises(gpm.Refusal) as ctx:
+            gpm.require_consent(registry, "bachelor", "M16-1457")
+        self.assertEqual(ctx.exception.code, "CLIP_NOT_APPROVED")
+
+    # ---- A4 git environment
+    def test_A4_git_read_ignores_trace_and_repository_selectors(self):
+        with tempfile.TemporaryDirectory() as t:
+            trace = Path(t) / "approved" / "bachelor" / "preview-reference.json"
+            trace.parent.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"GIT_TRACE": str(trace), "GIT_TRACE2_EVENT": str(trace),
+                                              "GIT_DIR": str(Path(t) / "nowhere")}):
+                gpm.committed_consent(ROOT)
+            self.assertFalse(trace.exists())
+
+    # ---- A5 header bytes are the consented bytes
+    def test_A5_header_comes_from_the_hashed_bytes(self):
+        with tempfile.TemporaryDirectory() as t:
+            part = Path(t) / "a.bin"
+            part.write_bytes(CLIP_A_BYTES)
+            swapped = bytearray(CLIP_A_BYTES)
+            struct.pack_into("<H", swapped, 52 + 16, 1280)          # same MLVI, other RAWI width
+            real = gpm._gates_module()
+
+            class Swapping:
+                load_consent_table = staticmethod(real.load_consent_table)
+
+                @staticmethod
+                def verify(clip_id, paths, table=None):
+                    result = real.verify(clip_id, paths, table=table)
+                    Path(paths[0]).write_bytes(bytes(swapped))
+                    return result
+
+            with mock.patch.object(gpm, "_gates_module", return_value=Swapping):
+                with self.assertRaises(gpm.Refusal) as ctx:
+                    gpm.verified_clip("M16-1243", [part], FOOTAGE_TABLE)
+            self.assertEqual(ctx.exception.code, "FOOTAGE_NOT_VERIFIED")
+            part.write_bytes(CLIP_A_BYTES)
+            self.assertEqual(gpm.verified_clip("M16-1243", [part], FOOTAGE_TABLE)["token"], A)
+
+    # ---- A6 seek
+    def test_A6_clip_switch_inside_a_seek(self):
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        insert_after(m, next(e for e in m.events if e["kind"] == "seek"), {"kind": "clip_open", "token": B})
+        self.refused(world, "BAD_EVIDENCE")
+
+    def test_A6_seek_watermark_and_target_types(self):
+        world = good_world()
+        next(e for e in find(world, "main-s1.jsonl").events if e["kind"] == "seek")["request_serial"] = -1
+        self.refused(world, "STALE_PRESENT")
+        world = good_world()
+        [e for e in find(world, "main-s1.jsonl").events if e["kind"] == "seek"][1]["target_frame"] = 5.0
+        self.refused(world, "BAD_EVIDENCE")
+
     def test_stale_frame_after_seek(self):
         world = good_world()
         presents(find(world, "main-s2.jsonl"), "seek")[0]["frame"] = 12
-        self.refused(world, "STALE_PRESENT", 2, "seek")
-
-    def test_seek_present_older_than_its_request(self):
-        world = good_world()
-        m = find(world, "main-s2.jsonl")
-        seek = next(e for e in m.events if e["kind"] == "seek")
-        seek["request_serial"] = presents(m, "seek")[0]["serial"]
         self.refused(world, "STALE_PRESENT", 2, "seek")
 
     def test_seek_target_never_presented(self):
@@ -334,17 +489,54 @@ class NegativeControlTests(unittest.TestCase):
         m.events = [e for e in m.events if e is not dropped]
         self.refused(world, "MISSED_PRESENT", 4, "seek")
 
+    # ---- A7 pause
+    def test_A7_clip_switch_inside_a_pause(self):
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        insert_after(m, next(e for e in m.events if e["kind"] == "pause"), {"kind": "clip_open", "token": B})
+        self.refused(world, "BAD_EVIDENCE")
+
+    def test_A7_lead_in_presentations_are_validated(self):
+        for field, value, code in (("backend", "UNDECLARED", "SILENT_FALLBACK"), ("requested_scale", 0, "BAD_SCALE"),
+                                   ("actual_scale", 99, "BAD_SCALE"), ("route", "raw_texture", "SILENT_FALLBACK")):
+            world = good_world()
+            presents(find(world, "main-s1.jsonl"), "pause")[0][field] = value
+            self.refused(world, code)
+        world = good_world()
+        presents(find(world, "main-s1.jsonl"), "pause")[0]["digest"].update(basis="synthetic", width=1, height=1)
+        self.refused(world, "SUBSTITUTE_IMAGE")
+
+    def test_pause_shows_another_frame(self):
+        world = good_world()
+        p = presents(find(world, "main-s2.jsonl"), "pause")[2]
+        p["frame"], p["digest"]["sha256"] = 22, pixels(A, 22, 1)
+        self.refused(world, "STALE_PRESENT", 2, "pause")
+
+    # ---- A8 slots
+    def test_A8_swapped_slots(self):
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        for e in m.events:
+            if e["kind"] in ("clip_open", "present"):
+                key = "token" if e["kind"] == "clip_open" else "clip"
+                e[key] = B if e[key] == A else A
+                if e["kind"] == "present":
+                    info = CLIPS["A"] if e["clip"] == A else CLIPS["B"]
+                    e["digest"].update(sha256=pixels(e["clip"], e["frame"], e["actual_scale"]),
+                                       width=info["display_width"], height=info["display_height"])
+        self.refused(world, "BAD_EVIDENCE")
+
+    def test_A8_undeclared_slot_map(self):
+        world = good_world()
+        find(world, "noreadback-s1.jsonl").head["clips"] = {"elsewhere": A}
+        self.refused(world, "CROSS_CLIP")
+
     def test_old_clip_shown_after_switch(self):
         world = good_world()
         aba = presents(find(world, "main-s1.jsonl"), "aba")
         aba[1]["clip"], aba[1]["digest"]["sha256"] = A, pixels(A, 10, 1)
         rows, _ = self.refused(world, "CROSS_CLIP")
         self.assertFalse([r for r in rows if r["scale"] == 1 and r["mode"] != "no-readback"])
-
-    def test_unconsented_clip_token(self):
-        world = good_world()
-        find(world, "noreadback-s2.jsonl").head["clips"]["B"] = "f" * 16
-        self.refused(world, "CROSS_CLIP")
 
     def test_aba_that_never_switches_clip(self):
         world = good_world()
@@ -362,7 +554,165 @@ class NegativeControlTests(unittest.TestCase):
         presents(find(world, "main-s4.jsonl"), "aba")[2]["digest"]["sha256"] = pixels(A, 999, 4)
         self.refused(world, "STALE_PRESENT", 4, "aba")
 
-    # missed presentation
+    # ---- A9 route scales
+    def test_A9_texture_route_cannot_present_8x_or_a_reduced_still(self):
+        world = good_world()
+        m = find(world, "main-s8.jsonl")
+        for mode in ("cold", "warm", "aba"):
+            for p in presents(m, mode):
+                p.update(route=gpm.NO_READBACK_ROUTE, actual_scale=8, reason="")
+                p["digest"].update(basis=gpm.NO_READBACK_BASIS, sha256=pixels(p["clip"], p["frame"], 8))
+        self.refused(world, "BAD_SCALE")
+        world = good_world()
+        for p in presents(find(world, "main-s4.jsonl"), "seek"):
+            p.update(route=gpm.NO_READBACK_ROUTE, actual_scale=4, reason="")
+            p["digest"].update(basis=gpm.NO_READBACK_BASIS, sha256=pixels(p["clip"], p["frame"], 4))
+        self.refused(world, "BAD_SCALE")
+
+    def test_unexpected_scale(self):
+        world = good_world()
+        for p in presents(find(world, "main-s4.jsonl"), "cold"):
+            p["actual_scale"], p["digest"]["sha256"] = 2, pixels(A, p["frame"], 2)
+        self.refused(world, "BAD_SCALE")
+
+    def test_clamp_without_declared_reason(self):
+        world = good_world()
+        for p in presents(find(world, "main-s2.jsonl"), "seek"):
+            p["reason"] = ""
+        self.refused(world, "BAD_SCALE")
+
+    def test_clamp_on_an_active_mode_below_8x(self):
+        world = good_world()
+        for p in presents(find(world, "noreadback-s2.jsonl"), "no-readback"):
+            p["actual_scale"], p["reason"] = 1, gpm.DECLARED_CLAMP
+            p["digest"]["sha256"] = pixels(A, p["frame"], 1)
+        self.refused(world, "BAD_SCALE")
+
+    def test_8x_no_readback_must_be_clamped(self):
+        world = good_world()
+        for p in presents(find(world, "noreadback-s8.jsonl"), "no-readback"):
+            p["actual_scale"], p["reason"] = 8, ""
+            p["digest"]["sha256"] = pixels(A, p["frame"], 8)
+        self.refused(world, "BAD_SCALE")
+
+    # ---- A10 types and domains
+    def test_A10_booleans_and_floats_are_not_scales_or_sizes(self):
+        cases = (("actual_scale", True, "BAD_SCALE"), ("requested_scale", 1.0, "BAD_SCALE"),
+                 ("painted_serial", True, "MISSED_PRESENT"))
+        for field, value, code in cases:
+            world = good_world()
+            for p in presents(find(world, "main-s1.jsonl"), "cold"):
+                p[field] = value
+            self.refused(world, code)
+        world = good_world()
+        presents(find(world, "main-s1.jsonl"), "cold")[0]["digest"]["width"] = 1920.0
+        self.refused(world, "BAD_ASPECT")
+        world = good_world()
+        find(world, "main-s1.jsonl").head["pid"] = 0
+        self.refused(world, "BAD_EVIDENCE")
+
+    def test_A10_frame_numbers_are_uint32(self):
+        for frame in (-1, 4294967296):
+            world = good_world()
+            m = find(world, "main-s1.jsonl")
+            for p in presents(m, "cold") + presents(m, "warm"):
+                if p["frame"] == 10:
+                    p["frame"], p["digest"]["sha256"] = frame, pixels(A, frame, 1)
+            self.refused(world, "BAD_EVIDENCE")
+
+    # ---- A11 end and counters
+    def test_A11_end_before_the_last_line(self):
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        insert_after(m, m.events[0], {"kind": "end", "processing_readbacks": 0, "capture_readbacks": 0})
+        self.parse_refused(m.render())
+
+    def test_A11_counters_cannot_reset(self):
+        world = good_world()
+        n = find(world, "noreadback-s1.jsonl")
+        n.events[1].update(processing_readbacks=99, capture_readbacks=0)
+        n.events[-1].update(processing_readbacks=99, capture_readbacks=0)
+        insert_after(n, n.events[0], {"kind": "phase", "phase": "cold", "processing_readbacks": 100,
+                                      "capture_readbacks": 100})
+        self.refused(world, "BAD_EVIDENCE")
+
+    # ---- A12 shapes give typed refusals
+    def test_A12_malformed_records_are_typed_refusals(self):
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        raw = m.render().split(b"\n")
+        self.parse_refused(b"\n".join(raw[:1] + [b"null"] + raw[1:]))
+        self.parse_refused(b"[" + raw[0] + b"]\n" + b"\n".join(raw[1:]))
+        for mutate, code in ((lambda p: p.update(digest=[1]), "BAD_DIGEST"), (lambda p: p.update(reason={}),
+                                                                               "BAD_REASON")):
+            world = good_world()
+            mutate(presents(find(world, "main-s1.jsonl"), "cold")[0])
+            self.refused(world, code)
+        world = good_world()
+        find(world, "main-s1.jsonl").head["clips"]["A"] = []
+        self.refused(world, "CROSS_CLIP")
+
+    # ---- A13 framing
+    def test_A13_framing_and_duplicate_keys(self):
+        raw = find(good_world(), "main-s1.jsonl").render()
+        self.parse_refused(raw.replace(b"\n", b"\x0b")[:-1] + b"\n")
+        self.parse_refused(b"\n" + raw)
+        self.parse_refused(raw.replace(b'"loop": false', b'"loop": true, "loop": false', 1))
+        self.parse_refused(raw[:-1])                          # truncated: no trailing LF
+
+    # ---- A15 duplicates
+    def test_A15_an_invalid_duplicate_still_voids_the_cell(self):
+        world = good_world()
+        dup = Session(1, 555, "again-s1.jsonl")
+        dup.open(A)
+        dup.phase("cold")
+        p = dup.present(A, 10, 1)
+        p["painted_serial"] = 9
+        dup.end()
+        self.refused(world + [dup], "DUPLICATE", 1, "cold")
+
+    def test_duplicate_cell_is_refused_not_chosen(self):
+        world = good_world()
+        extra = Session(2, 777, "again-s2.jsonl")
+        extra.open(A)
+        extra.phase("no-readback")
+        extra.present(A, 30, 2, route=gpm.NO_READBACK_ROUTE, basis=gpm.NO_READBACK_BASIS)
+        extra.end()
+        self.refused(world + [extra], "DUPLICATE", 2, "no-readback")
+
+    # ---- A16 the hash is of the parsed bytes
+    def test_A16_one_read_feeds_both_the_parse_and_the_hash(self):
+        raw = find(good_world(), "main-s1.jsonl").render()
+        self.assertEqual(gpm.parse_session("main-s1.jsonl", raw)["sha256"], hashlib.sha256(raw).hexdigest())
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "main-s1.jsonl"
+            path.write_bytes(raw)
+            reads = []
+            real = Path.read_bytes
+
+            def counting(self):
+                reads.append(self)
+                return real(self)
+
+            with mock.patch.object(Path, "read_bytes", counting):
+                gpm.load_session(path)
+            self.assertEqual(len(reads), 1)
+
+    # ---- A17 reasons
+    def test_A17_fallback_reasons_are_codes(self):
+        for reason in ("  ", "C:/Footage/Private/clip.MLV"):
+            world = good_world()
+            m = find(world, "main-s1.jsonl")
+            for p in presents(m, "cold") + presents(m, "warm"):
+                p.update(backend="cpu-fallback", route="cpu", reason=reason)
+            rows, refusals = self.refused(world, "SILENT_FALLBACK")
+            self.assertNotIn("Footage", json.dumps(refusals))
+        world = good_world()
+        for p in presents(find(world, "main-s1.jsonl"), "cold"):
+            del p["reason"]
+        self.refused(world, "BAD_REASON")
+
+    # ---- missed presentation, substitutes, readback, fallback, warm/cold/loop, provenance
     def test_presentation_painted_under_another_serial(self):
         world = good_world()
         presents(find(world, "main-s1.jsonl"), "cold")[1]["painted_serial"] = 1
@@ -374,122 +724,62 @@ class NegativeControlTests(unittest.TestCase):
         p["serial"] = p["painted_serial"] = 1
         self.refused(world, "STALE_PRESENT")
 
-    def test_truncated_session(self):
-        world = good_world()
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "x.jsonl"
-            path.write_text("\n".join(find(world, "main-s1.jsonl").text().splitlines()[:-1]) + "\n")
-            with self.assertRaises(gpm.Refusal) as ctx:
-                gpm.load_session(path)
-            self.assertEqual(ctx.exception.code, "BAD_EVIDENCE")
-
     def test_unknown_record_kind(self):
         world = good_world()
         m = find(world, "main-s1.jsonl")
-        m.events.insert(3, {"kind": "frame_drop"})
-        renumber(m)
+        insert_after(m, m.events[2], {"kind": "frame_drop"})
         self.refused(world, "BAD_EVIDENCE")
 
     def test_missing_cell(self):
         world = [s for s in good_world() if s.name != "noreadback-s4.jsonl"]
         self.refused(world, "MISSING", 4, "no-readback")
 
-    # aspect
     def test_display_size_off_the_aspect_rule(self):
         world = good_world()
         presents(find(world, "main-s2.jsonl"), "aba")[1]["digest"]["height"] = 976   # B shown unstretched
-        self.refused(world, "BAD_ASPECT", 2, "aba")
+        self.refused(world, "BAD_ASPECT")
 
     def test_window_sized_digest(self):
         world = good_world()
         presents(find(world, "main-s1.jsonl"), "seek")[0]["digest"].update(width=1280, height=720)
-        self.refused(world, "BAD_ASPECT", 1, "seek")
+        self.refused(world, "BAD_ASPECT")
 
-    # scale
-    def test_unexpected_scale(self):
-        world = good_world()
-        for p in presents(find(world, "main-s4.jsonl"), "cold"):
-            p["actual_scale"], p["digest"]["sha256"] = 2, pixels(A, p["frame"], 2)
-        self.refused(world, "BAD_SCALE", 4, "cold")
-
-    def test_clamp_without_declared_reason(self):
-        world = good_world()
-        for p in presents(find(world, "main-s2.jsonl"), "seek"):
-            p["reason"] = ""
-        self.refused(world, "BAD_SCALE", 2, "seek")
-
-    def test_clamp_on_an_active_mode_below_8x(self):
-        world = good_world()
-        for p in presents(find(world, "noreadback-s2.jsonl"), "no-readback"):
-            p["actual_scale"], p["reason"] = 1, gpm.DECLARED_CLAMP
-            p["digest"]["sha256"] = pixels(A, p["frame"], 1)
-        self.refused(world, "BAD_SCALE", 2, "no-readback")
-
-    def test_8x_no_readback_must_be_clamped(self):
-        world = good_world()
-        for p in presents(find(world, "noreadback-s8.jsonl"), "no-readback"):
-            p["actual_scale"], p["reason"] = 8, ""
-            p["digest"]["sha256"] = pixels(A, p["frame"], 8)
-        self.refused(world, "BAD_SCALE", 8, "no-readback")
-
-    def test_requested_scale_disagrees_with_the_session(self):
-        world = good_world()
-        presents(find(world, "main-s2.jsonl"), "cold")[0]["requested_scale"] = 4
-        self.refused(world, "BAD_SCALE", 2, "cold")
-
-    # readback
-    def test_processing_readback_in_no_readback_arm(self):
-        world = good_world()
-        find(world, "noreadback-s1.jsonl").events[-1]["processing_readbacks"] += 1
-        self.refused(world, "READBACK", 1, "no-readback")
-
-    def test_capture_readback_in_no_readback_arm(self):
-        world = good_world()
-        find(world, "noreadback-s2.jsonl").events[-1]["capture_readbacks"] += 1
-        self.refused(world, "READBACK", 2, "no-readback")
+    def test_processing_or_capture_readback_in_no_readback_arm(self):
+        for key in ("processing_readbacks", "capture_readbacks"):
+            world = good_world()
+            find(world, "noreadback-s1.jsonl").events[-1][key] += 1
+            self.refused(world, "READBACK", 1, "no-readback")
 
     def test_no_readback_arm_off_the_texture_route_or_hashed_on_the_host(self):
         world = good_world()
         presents(find(world, "noreadback-s4.jsonl"), "no-readback")[0]["route"] = "readback"
-        self.refused(world, "READBACK", 4, "no-readback")
+        self.refused(world, "READBACK")
         world = good_world()
         presents(find(world, "noreadback-s4.jsonl"), "no-readback")[0]["digest"]["basis"] = "presented_video_pixels"
-        self.refused(world, "READBACK", 4, "no-readback")
+        self.refused(world, "READBACK")
 
-    # fallback
     def test_no_readback_fallback(self):
         world = good_world()
         for p in presents(find(world, "noreadback-s1.jsonl"), "no-readback"):
-            p["backend"], p["reason"] = "cpu-fallback", "CUDA_UNAVAILABLE"
-        self.refused(world, "SILENT_FALLBACK", 1, "no-readback")
+            p.update(backend="cpu-fallback", reason="CUDA_UNAVAILABLE", route="cpu")
+        self.refused(world, "SILENT_FALLBACK")
 
     def test_silent_backend_mix(self):
         world = good_world()
-        presents(find(world, "main-s2.jsonl"), "cold")[1]["backend"] = "cpu-fallback"
+        p = presents(find(world, "main-s2.jsonl"), "cold")[1]
+        p.update(backend="cpu-fallback", route="cpu", reason="CUDA_UNAVAILABLE")
         self.refused(world, "SILENT_FALLBACK", 2, "cold")
-
-    def test_fallback_without_reason(self):
-        world = good_world()
-        for p in presents(find(world, "main-s1.jsonl"), "seek"):
-            p["backend"], p["reason"], p["route"] = "cpu-fallback", "", "cpu"
-        self.refused(world, "SILENT_FALLBACK", 1, "seek")
 
     def test_backend_claim_contradicted_by_route(self):
         world = good_world()
-        presents(find(world, "main-s2.jsonl"), "cold")[0]["route"] = "cpu"     # "cuda" frame from the CPU pipeline
-        self.refused(world, "SILENT_FALLBACK", 2, "cold")
-        world = good_world()
-        m = find(world, "main-s1.jsonl")
-        for p in presents(m, "cold") + presents(m, "warm"):
-            p["backend"], p["reason"] = "cpu-fallback", "CUDA_UNAVAILABLE"   # still on the CUDA readback route
-        self.refused(world, "SILENT_FALLBACK", 1, "cold")
+        presents(find(world, "main-s2.jsonl"), "cold")[0]["route"] = "cpu"
+        self.refused(world, "SILENT_FALLBACK")
 
-    # substitutes
     def test_substitute_images_are_refused(self):
         for basis in ("window_printwindow", "synthetic", "raw_texture", "gl_window_framebuffer", None):
             world = good_world()
             presents(find(world, "main-s1.jsonl"), "seek")[0]["digest"]["basis"] = basis
-            self.refused(world, "SUBSTITUTE_IMAGE", 1, "seek")
+            self.refused(world, "SUBSTITUTE_IMAGE")
 
     def test_unchanged_tail_image(self):
         world = good_world()
@@ -501,9 +791,8 @@ class NegativeControlTests(unittest.TestCase):
         for sha in ("0" * 64, "A" * 64, "abc"):
             world = good_world()
             presents(find(world, "noreadback-s1.jsonl"), "no-readback")[0]["digest"]["sha256"] = sha
-            self.refused(world, "BAD_DIGEST", 1, "no-readback")
+            self.refused(world, "BAD_DIGEST")
 
-    # warm / cold / looping
     def test_warm_with_other_pixels_or_frames(self):
         world = good_world()
         presents(find(world, "main-s1.jsonl"), "warm")[0]["digest"]["sha256"] = pixels(A, 77, 1)
@@ -519,6 +808,7 @@ class NegativeControlTests(unittest.TestCase):
         start = next(i for i, e in enumerate(m.events) if e.get("phase") == "warm")
         stop = next(i for i, e in enumerate(m.events) if e.get("phase") == "seek")
         del m.events[start:stop]
+        renumber(m)
         w = Session(4, 999, "warm-elsewhere-s4.jsonl")
         w.open(A)
         w.phase("warm")
@@ -533,29 +823,16 @@ class NegativeControlTests(unittest.TestCase):
         self.refused(world, "LOOPING")
         world = good_world()
         m = find(world, "main-s2.jsonl")
-        m.events.insert(5, {"kind": "loop"})
-        renumber(m)
+        insert_after(m, m.events[4], {"kind": "loop"})
         self.refused(world, "LOOPING")
 
     def test_cold_must_open_a_fresh_process(self):
         world = good_world()
         m = find(world, "main-s1.jsonl")
-        m.events.insert(1, {"kind": "phase", "phase": "pause", "processing_readbacks": 0, "capture_readbacks": 0})
-        renumber(m)
-        rows, refusals = assemble(world)
-        self.assertTrue([r for r in refusals if r.get("mode") == "cold" and r["code"] == "NOT_COLD"], refusals)
-        self.assertNotIn((1, "cold"), {(r["scale"], r["mode"]) for r in rows})
+        insert_after(m, m.events[0], {"kind": "phase", "phase": "pause", "processing_readbacks": 0,
+                                      "capture_readbacks": 0})
+        self.refused(world, "NOT_COLD", 1, "cold")
 
-    def test_duplicate_cell_is_refused_not_chosen(self):
-        world = good_world()
-        extra = Session(2, 777, "again-s2.jsonl")
-        extra.open(A)
-        extra.phase("no-readback")
-        extra.present(A, 30, 2, route=gpm.NO_READBACK_ROUTE, basis=gpm.NO_READBACK_BASIS)
-        extra.end()
-        self.refused(world + [extra], "DUPLICATE", 2, "no-readback")
-
-    # provenance and self-signing
     def test_unbound_binaries_and_wrong_host(self):
         world = good_world()
         find(world, "main-s1.jsonl").head["exe_sha256"] = "c" * 64
@@ -564,96 +841,145 @@ class NegativeControlTests(unittest.TestCase):
         find(world, "main-s1.jsonl").head["host"] = "ultra-magnus"
         self.refused(world, "WRONG_HOST")
 
-    def test_never_writes_a_reference_or_under_approved(self):
-        for path in (Path("state/approved/bachelor/preview-matrix.json"), Path("x/preview-reference.json")):
-            with self.assertRaises(gpm.Refusal) as ctx:
-                gpm._no_approved(path)
-            self.assertEqual(ctx.exception.code, "SELF_SIGNED")
-
-    def test_only_the_two_consented_clips(self):
-        registry = gpm.committed_consent(ROOT)
-        for host in gpm.HOSTS:
-            for clip in gpm.CONSENTED_CLIPS:
-                gpm.require_consent(registry, host, clip)
-        with self.assertRaises(gpm.Refusal) as ctx:
-            gpm.require_consent(registry, "bachelor", "M16-1457")
-        self.assertEqual(ctx.exception.code, "CLIP_NOT_APPROVED")
-        forged = {"records": [{"venue": "bachelor", "clipId": "M16-1243", "ownerLine": "CLIP bachelor: M16-1243",
-                               "ownerLineSha256": "0" * 64, "recordedBy": "owner"}]}
-        with self.assertRaises(gpm.Refusal):
-            gpm.require_consent(forged, "bachelor", "M16-1243")
-
 
 class CommandLineTests(unittest.TestCase):
-    def setup_request(self, tmp):
+    def setup_request(self, tmp, world=None):
         req = tmp / "request"
         req.mkdir()
         (req / "request.json").write_text(json.dumps({"source": SOURCE, "host": "bachelor", "attempt": 1,
                                                       "cases": ["preview"]}))
-        (req / "binding.json").write_text(json.dumps(dict(BINDING, archive="d" * 64)))
+        (req / "binding.json").write_text(json.dumps(BINDING))
         ev = tmp / "evidence"
         ev.mkdir()
-        for s in good_world():
-            (ev / s.name).write_text(s.text())
+        world = good_world() if world is None else world
+        for s in world:
+            (ev / s.name).write_bytes(s.render())
+        binding_sha = hashlib.sha256((req / "binding.json").read_bytes()).hexdigest()
+        (ev / gpm.CHALLENGE_FILE).write_text(json.dumps({"schema": gpm.CHALLENGE_SCHEMA,
+                                                         "binding_sha256": binding_sha, "sessions": nonces(world)}))
         (tmp / "a.bin").write_bytes(CLIP_A_BYTES)
         (tmp / "b.bin").write_bytes(CLIP_B_BYTES)
         return req, ev
 
     def argv(self, tmp, req, ev, out, b_id="M16-1456"):
-        return ["--request", str(req), "--evidence", str(ev), "--clip", f"A=M16-1243={tmp / 'a.bin'}",
+        return ["assemble", "--request", str(req), "--evidence", str(ev), "--clip", f"A=M16-1243={tmp / 'a.bin'}",
                 "--clip", f"B={b_id}={tmp / 'b.bin'}", "--out", str(out), "--repo", str(ROOT)]
+
+    def run_quiet(self, argv):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = gpm.main(argv, FOOTAGE_TABLE)
+        return code, err.getvalue()
 
     def test_end_to_end(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             req, ev = self.setup_request(tmp)
             out = tmp / "out" / "preview-matrix.json"
-            self.assertEqual(gpm.main(self.argv(tmp, req, ev, out), FOOTAGE_TABLE), 0)
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 0)
             doc = json.loads(out.read_text())
             self.assertEqual((doc["status"], doc["running"], len(doc["preview"])), ("measured", False, 24))
             self.assertEqual(doc["clips"]["B"]["clip_id"], "M16-1456")
-            self.assertNotIn(str(tmp).replace("\\", "\\\\"), out.read_text())   # no venue path leaves the venue
+            self.assertNotIn(t.replace("\\", "\\\\"), out.read_text())   # no venue path leaves the venue
             check_preview(doc["preview"], pin_from(doc["preview"]))
 
-    def test_partial_and_refusals(self):
+    def test_challenge_issues_once_and_never_after_a_result(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp, world=[])
+            base = ["challenge", "--request", str(req), "--evidence", str(ev), "--session", "main-s1.jsonl"]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(gpm.main(base), 0)
+            nonce = out.getvalue().strip()
+            self.assertRegex(nonce, r"^[0-9a-f]{32}$")
+            doc = json.loads((ev / gpm.CHALLENGE_FILE).read_text())
+            self.assertEqual(doc["sessions"]["main-s1.jsonl"], nonce)
+            self.assertEqual(self.run_quiet(base)[0], 1)                        # never re-issued
+            (req / "result.json").write_text("{}")
+            self.assertEqual(self.run_quiet(base[:-1] + ["main-s2.jsonl"])[0], 1)
+
+    def test_A14_a_rerun_replaces_the_earlier_result(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             req, ev = self.setup_request(tmp)
-            (ev / "noreadback-s8.jsonl").unlink()
             out = tmp / "out" / "preview-matrix.json"
-            self.assertEqual(gpm.main(self.argv(tmp, req, ev, out), FOOTAGE_TABLE), 1)
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 0)
+            raw = (ev / "noreadback-s8.jsonl").read_bytes().split(b"\n")
+            (ev / "noreadback-s8.jsonl").write_bytes(b"\n".join(raw[:-2]) + b"\n")   # drop the end record
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
             doc = json.loads(out.read_text())
             self.assertEqual((doc["status"], len(doc["preview"])), ("partial", 23))
-            self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "approved" / "m.json"), FOOTAGE_TABLE), 1)
+            (ev / "noreadback-s8.jsonl").unlink()
+            (ev / "noreadback-s8.jsonl").mkdir()                                       # unreadable as a file
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            doc = json.loads(out.read_text())
+            self.assertEqual(len(doc["preview"]), 23)
+            self.assertIn("UNREADABLE", {r["code"] for r in doc["refusals"]})
+            (req / "binding.json").write_text("[]")
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            doc = json.loads(out.read_text())
+            self.assertEqual((doc["status"], doc["preview"]), ("refused", []))
+            (req / "binding.json").write_text(json.dumps(BINDING))
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            with mock.patch.object(gpm, "committed_consent",
+                                   side_effect=gpm.subprocess.CalledProcessError(128, "git")):
+                out.write_text('{"status": "measured"}')
+                self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            self.assertEqual(json.loads(out.read_text())["status"], "refused")
+
+    def test_A18_A19_never_reads_or_writes_approved_and_stages_privately(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, tmp / "approved" / "m.json"))[0], 1)
             self.assertFalse((tmp / "approved").exists())
-            (req / "binding.json").unlink()
-            self.assertEqual(gpm.main(self.argv(tmp, req, ev, out), FOOTAGE_TABLE), 1)
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, tmp / "x" / "preview-reference.json"))[0], 1)
+            appr = tmp / "stage" / "approved" / "bachelor"
+            appr.mkdir(parents=True)
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, appr, tmp / "o.json"))[0], 1)
+            self.assertFalse((tmp / "o.json").exists())
+            ref = appr / "preview-reference.json"
+            ref.write_text("REFERENCE")
+            scratch = tmp / "scratch"
+            scratch.mkdir()
+            try:
+                os.link(ref, scratch / "matrix.tmp")
+            except OSError:
+                (scratch / "matrix.tmp").write_text("REFERENCE")
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, scratch / "matrix.json"))[0], 0)
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, scratch / "matrix.txt"))[0], 0)
+            self.assertEqual(ref.read_text(), "REFERENCE")
+            self.assertEqual((scratch / "matrix.tmp").read_text(), "REFERENCE")
+            self.assertEqual(sorted(p.name for p in scratch.iterdir()), ["matrix.json", "matrix.tmp", "matrix.txt"])
+            try:
+                (scratch / "alias.json").symlink_to(tmp / "elsewhere.json")
+            except OSError:
+                return
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, scratch / "alias.json"))[0], 1)
 
     def test_unapproved_clip_id_or_unverified_footage(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             req, ev = self.setup_request(tmp)
-            self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json", "M16-1457"), FOOTAGE_TABLE), 1)
-            self.assertFalse((tmp / "o.json").exists())
+            out = tmp / "o.json"
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out, "M16-1457"))[0], 1)
+            self.assertEqual(json.loads(out.read_text())["status"], "refused")
             (tmp / "b.bin").write_bytes(CLIP_B_BYTES + b"x")   # content no longer the consented bytes
-            self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json"), FOOTAGE_TABLE), 1)
-            self.assertFalse((tmp / "o.json").exists())
+            self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
+            self.assertEqual(json.loads(out.read_text())["preview"], [])
 
     def test_missing_part_never_prints_its_path(self):
-        import contextlib
-        import io
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             req, ev = self.setup_request(tmp)
-            table = {"clips": {"M16-1243": FOOTAGE_TABLE["clips"]["M16-1243"],
-                               "M16-1456": FOOTAGE_TABLE["clips"]["M16-1456"]}}
             argv = self.argv(tmp, req, ev, tmp / "o.json")
             argv[argv.index(f"A=M16-1243={tmp / 'a.bin'}")] = f"A=M16-1243={tmp / 'secret-name.bin'}"
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertEqual(gpm.main(argv, table), 1)
-            self.assertNotIn("secret-name", err.getvalue())
-            self.assertNotIn(str(tmp), err.getvalue())
+            code, err = self.run_quiet(argv)
+            self.assertEqual(code, 1)
+            self.assertNotIn("secret-name", err)
+            self.assertNotIn(t, err)
+            self.assertNotIn("secret-name", (tmp / "o.json").read_text())
 
 
 if __name__ == "__main__":

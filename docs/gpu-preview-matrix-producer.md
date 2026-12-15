@@ -28,16 +28,28 @@ The producer recomputes two values on the venue, independently of the app:
 - **Clip token.** The first 16 hex characters of sha256 over `mlvapp.preview-clip.v1\0` followed by
   the clip's MLVI header block.
 - **Display size.** `mainWindowGpuTexturePresentDisplaySize(RAWI.xRes, RAWI.yRes, stretch)`. The
-  stretch is `rawAspectStretchSelectionForRatio(getMlvAspectRatio())`. A clip without RAWC is unstretched.
+  stretch is the display stretch (`downScale=false`) of the combo indices that
+  `rawAspectStretchSelectionForRatio(getMlvAspectRatio())` picks. The 1/3 vertical setting is shown
+  as horizontal x3 with vertical 1. A clip without RAWC is unstretched.
 
-Before it opens a clip, the producer:
+The producer does three things before it reads a clip header:
 
-1. checks every part through the protected content check
-   (`tools/gates/verify_consented_footage.py` `verify`);
-2. requires a committed, per-clip owner record for the venue in
-   `tools/profiling/dual-venue/venue-clip-consent.json`, read at HEAD.
+1. It checks every part through the protected content check
+   (`tools/gates/verify_consented_footage.py` `verify`).
+2. It reads part 0 once, hashing it and keeping its leading bytes. That length and sha256 must
+   equal the frozen table's, so the header comes from the consented bytes.
+3. It requires a committed, per-clip owner record for the venue in
+   `tools/profiling/dual-venue/venue-clip-consent.json`, read at HEAD with every `GIT_*` selector
+   removed. The `ownerLine` must be exactly `CLIP <venue>: <clip>` for this venue and clip.
 
 Only M16-1243 and M16-1456 are accepted. The blanket record is deliberately not used.
+
+**Freshness.** `challenge` issues a random nonce for one session, after `binding.json` exists and
+before that session is launched. It never re-issues a nonce and refuses once `result.json` exists.
+The session echoes the nonce. Its `end` record carries `stream_sha256`: sha256 over
+`mlvapp.preview-stream.v1\0`, the nonce, `\0`, and every byte of the file before the end line.
+A stream recorded for an earlier request or build does not verify. This is freshness and
+integrity, not a signature: the trust boundary is the booked venue.
 
 The row's `display_hash` is sha256 over the ordered `trace digest` pairs, so it binds every
 presented frame of the row. `trace` entries are `<clip token>:<frame>`. For aba, the row size is
@@ -46,23 +58,38 @@ phase's processing readbacks. `capture_readbacks` is reported separately.
 
 ## Evidence schema `mlvapp.preview-presentation-evidence.v1`
 
-There is one JSONL file per app process. Line 1 is the session record:
+There is one file per app process, named like `main-s2.jsonl`. It holds one JSON object per line,
+separated by LF, ending with LF. Blank lines and repeated keys are refused. Line 1 is the session
+record, with exactly these keys:
 
     {"schema":"mlvapp.preview-presentation-evidence.v1","kind":"session","source":<40-hex>,
-     "exe_sha256":<64-hex>,"dll_sha256":<64-hex>,"host":"bachelor|ultra-magnus","pid":<int>,
-     "requested_scale":1|2|4|8,"loop":false,"clips":{"A":<token>,"B":<token>}}
+     "exe_sha256":<64-hex>,"dll_sha256":<64-hex>,"host":"bachelor|ultra-magnus","pid":<int >= 1>,
+     "requested_scale":1|2|4|8,"loop":false,"clips":{"A":<token>,"B":<token>},"nonce":<32-hex>}
 
-Each later line has a strictly increasing `seq` and one of these kinds:
+`clips` must be exactly the A and B clips given on the command line. Each later line has a
+strictly increasing integer `seq` and one of these kinds. Integers are JSON integers, never
+booleans or floats. Frames are uint32.
 
 | kind | fields |
 |---|---|
-| `clip_open` | `token` (must be a declared clip) |
-| `phase` | `phase` (a mode), `processing_readbacks`, `capture_readbacks` (cumulative) |
+| `clip_open` | `token`. Exactly one before the first phase, and it opens clip A. |
+| `phase` | `phase` (a mode), `processing_readbacks`, `capture_readbacks` (cumulative, never decreasing) |
 | `present` | `serial`, `painted_serial`, `clip`, `frame`, `requested_scale`, `actual_scale`, `backend` (`cuda` or `cpu-fallback`), `route` (`texture_no_readback`, `readback` or `cpu`), `reason`, `digest` {`basis`, `sha256`, `width`, `height`} |
-| `seek` | `target_frame`, `request_serial` (the last serial before the request) |
+| `seek` | `target_frame`, `request_serial` (equal to the last presented serial) |
 | `pause` | `frame` |
-| `end` | `processing_readbacks`, `capture_readbacks` (cumulative; closes the last phase) |
+| `end` | the last line only: `processing_readbacks`, `capture_readbacks`, `stream_sha256` |
 | `loop` | never valid: the session is refused |
+
+Allowed inside a phase:
+
+- cold, warm and no-readback: `present` only;
+- seek: `seek` and `present`;
+- pause: `present` and `pause`;
+- aba: `present` and `clip_open`.
+
+The `reason` key is required. A CUDA reason is `""` or `DECLARED_CLAMP`. A `cpu-fallback` reason
+is an upper-case code such as `CUDA_UNAVAILABLE`. Every presentation is validated, including a
+pause's playing lead-in, which does not enter the row.
 
 Two digest bases are accepted:
 
@@ -90,27 +117,40 @@ Rules for every row:
 - **Backend and route.** One backend, and its routes must agree with it. A `cpu-fallback` row
   needs its own reason.
 - **Scale.** The actual scale equals the requested scale. The one exception is the CUDA clamp to
-  1x at 8x, or in seek or pause, with reason `DECLARED_CLAMP`.
+  1x at 8x, or in seek or pause, with reason `DECLARED_CLAMP`. On the texture route that clamp is
+  required: it cannot present 8x, a sought frame or a paused frame at a reduced scale.
 - **Paint.** `painted_serial == serial`, and serials strictly increase.
 - **Clip.** The presented clip is the loaded clip.
 - **Digest.** The digest is 64 lowercase hex and not all zero, at the aspect-rule size. Two
   different frame identities in one process may not share a digest (an unchanged tail image).
-- **Provenance.** The session's source, exe and dll are the request's `binding.json`. The host
-  is the request's host. A cell seen twice is refused, not chosen.
+- **Provenance.** The session's source, exe and dll are the request's `binding.json`, whose exe,
+  dll, archive and both manifest digests must all be 64 hex. The host is the request's host. The
+  nonce and stream digest verify. A cell claimed twice is refused, not chosen, even when one copy
+  is invalid.
 
 ## Invocation (on the venue, after `gpu_evidence.py --bind`)
 
-    py -3 -B tools/repo_hygiene/gpu_preview_matrix.py --request <REQUEST_DIR> --evidence <SESSION_DIR> --clip "A=M16-1243=<part0>|<part1>..." --clip "B=M16-1456=<part0>..." --out <PRIVATE_DIR>\preview-matrix.json
+Before launching each session:
+
+    py -3 -B tools/repo_hygiene/gpu_preview_matrix.py challenge --request <REQUEST_DIR> --evidence <SESSION_DIR> --session main-s2.jsonl
+
+After the sessions:
+
+    py -3 -B tools/repo_hygiene/gpu_preview_matrix.py assemble --request <REQUEST_DIR> --evidence <SESSION_DIR> --clip "A=M16-1243=<part0>|<part1>..." --clip "B=M16-1456=<part0>..." --out <PRIVATE_DIR>\preview-matrix.json
 
 Exit codes:
 
 - 0: all 24 rows proven, and `status` is `measured`.
-- 1: partial or refused. The output lists every refusal by scale, mode and code.
+- 1: partial or refused. The output lists every refusal by scale, mode and code. An unreadable
+  session is one refusal, not an abort. A refusal before assembly still writes the output, with
+  `status: refused` and no rows, so a stale earlier result never survives a rerun.
 - 2: usage error.
 
-The output never contains a path. The worker copies `preview` into `result.json` (step 4). It
-reports `partial` with `running: false` when any row is refused. The producer refuses an output
-under any `approved` directory, or one named `preview-reference.json`.
+The output never contains a path, and refusals never echo free text. The worker copies `preview`
+into `result.json` (step 4). It reports `partial` with `running: false` when any row is refused.
+The producer refuses an output, an evidence directory or a request directory under any `approved`
+directory, given or resolved, and an output named `preview-reference.json` or that is a link. It
+writes through a fresh, exclusively created staging file, then one replace.
 
 ## Operator sequence
 
@@ -119,7 +159,7 @@ Do not run playback on the hub VM.
 1. Build and bind as in gpu-evidence steps 1 and 2.
 2. On each venue in turn, with the venue booked through the normal chain runner, run per scale
    one main process (cold, warm, seek, pause and aba with clips A and B) and one no-readback
-   process. This gives 8 JSONL files.
+   process. This gives 8 JSONL files. Issue each one's challenge just before its launch.
 3. Run the producer above and keep its output private.
 4. An independent reviewer approves `approved/HOST/preview-reference.json`, and a human approves
    the golden. Only then may a new pinned candidate run start. The producer has no part in that
