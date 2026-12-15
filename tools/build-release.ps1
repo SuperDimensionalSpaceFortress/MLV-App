@@ -110,23 +110,55 @@ $shaOk = ($stamp.Success -and $stampSha -eq $head)
 if (-not $stamp.Success) { Write-Host "FAIL: no MLVAPP_BUILDSTAMP_v1 provenance field in the exe" -ForegroundColor Red }
 elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != HEAD $head" -ForegroundColor Red }
 
-$resolvedOutRoot = [IO.Path]::GetFullPath($OutRoot)
-$dest = Join-Path $resolvedOutRoot $tag
+function Enter-BuildPackageLock {
+    param([Parameter(Mandatory = $true)][string]$DestPath)
+    $full = [IO.Path]::GetFullPath($DestPath)
+    try {
+        $fso = New-Object -ComObject Scripting.FileSystemObject
+        $full = [string]$fso.GetFolder($full).Path
+    } catch {}
+    $destBytes = [Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant())
+    $destHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($destBytes)).Replace('-', '').Substring(0, 16)
+    $mutex = $null
+    try {
+        $mutex = New-Object System.Threading.Mutex($false, "Global\MLVAppBuildRelease-$destHash")
+    } catch [System.UnauthorizedAccessException] {
+        $mutex = New-Object System.Threading.Mutex($false, "Local\MLVAppBuildRelease-$destHash")
+    }
+    $held = $false
+    try {
+        $held = $mutex.WaitOne([TimeSpan]::FromMinutes(10))
+    } catch [System.Threading.AbandonedMutexException] {
+        $held = $true
+    }
+    return [pscustomobject]@{
+        mutex = $mutex
+        held  = $held
+    }
+}
+
+function Exit-BuildPackageLock {
+    param($LockState)
+    if ($null -eq $LockState -or $null -eq $LockState.mutex) { return }
+    if ($LockState.held) {
+        try { $LockState.mutex.ReleaseMutex() } catch {}
+        $LockState.held = $false
+    }
+    $LockState.mutex.Dispose()
+    $LockState.mutex = $null
+}
+
+$dest = Join-Path $OutRoot $tag
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-$destBytes = [Text.Encoding]::UTF8.GetBytes(([IO.Path]::GetFullPath($dest)).ToLowerInvariant())
-$destHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($destBytes)).Replace('-', '').Substring(0, 16)
-$pkgMutex = New-Object System.Threading.Mutex($false, "Local\MLVAppBuildRelease-$destHash")
-$pkgLockHeld = $false
-try {
-    $pkgLockHeld = $pkgMutex.WaitOne([TimeSpan]::FromMinutes(10))
-} catch [System.Threading.AbandonedMutexException] {
-    $pkgLockHeld = $true
-}
-if (-not $pkgLockHeld) {
+$pkgLock = Enter-BuildPackageLock -DestPath $dest
+if (-not $pkgLock.held) {
+    Exit-BuildPackageLock -LockState $pkgLock
     Write-Host "FAIL: timed out waiting for build-release lock on $dest" -ForegroundColor Red
-    exit 8
+    exit 11
 }
-try {
+$null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
+    if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
+}
 $dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
 # the first payload change so a failed rebuild cannot advertise the old kit.
@@ -360,8 +392,5 @@ try {
 }
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
+Exit-BuildPackageLock -LockState $pkgLock
 if (-not $shaOk) { exit 6 }
-} finally {
-    if ($pkgLockHeld) { $pkgMutex.ReleaseMutex() }
-    $pkgMutex.Dispose()
-}

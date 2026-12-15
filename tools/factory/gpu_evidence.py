@@ -37,10 +37,12 @@ def affected(paths):
             continue
         if not p.endswith(('.c', '.cc', '.cpp', '.cxx', '.inc', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
                            '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml',
-                           '.map')):
+                           '.map', '.ui', '.qrc')):
             continue
         if p.startswith('platform/qt/') and p.endswith(('.pri', '.pro')):
             cases.update(('mesh', 'export', 'preview'))
+        if p.startswith('platform/qt/') and p.endswith(('.ui', '.qrc')):
+            cases.add('preview')
         # Shared processing includes demosaicers, CA correction and SIMD
         # includes. A filename alone cannot rule out a display or export change.
         if p.startswith('src/'):
@@ -53,7 +55,7 @@ def affected(paths):
         if re.search('export|batch|receipt|dng|lj92|codec|compression', p):
             cases.add('export')
         if re.search('playback|mainwindow|render|texture|viewport|display|frame|scheduler|'
-                     'prefetch|glcompute|shader|gpu|preview', p):
+                     'prefetch|glcompute|shader|gpu|preview|slider', p):
             cases.add('preview')
     return sorted(cases)
 
@@ -536,6 +538,9 @@ def work(state):
         folder = path.parent
         try:
             _reject_reparse_point(state, folder)
+        except (OSError, ValueError):
+            continue
+        try:
             plan = json.loads(path.read_text())
             sha, host, attempt = plan['source'], plan['host'], plan['attempt']
             require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3)

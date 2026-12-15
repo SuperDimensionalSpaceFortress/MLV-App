@@ -2,7 +2,6 @@
 target: specs/mlv-app/cards.md
 kind: trap
 source_commit: 5860a75a684fcdc59c5ec5f1968b7155c999be4f
-published_as: 6e322f5b9f87f12e4a8978e2dc69425142e59b51
 law4: attested
 ---
 ## mlv-app/gpu-evidence-and-repair
