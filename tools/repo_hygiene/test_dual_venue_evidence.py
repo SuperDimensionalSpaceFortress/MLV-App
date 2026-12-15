@@ -1984,9 +1984,14 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
         """VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): the caller's preflight judged the generator's bytes; the leg is handed their sha256
         (-ExpectPlaybackGeneratorSha256) and refuses DVE_GENERATOR_CHANGED before the generator runs when the one it would run has other bytes (replaced, or deleted: no
         hash at all). Nothing is generated or submitted. Controls: the generator's own sha256 runs as before, and the export digest is not the one a playback leg checks."""
-        own = hashlib.sha256(Path(self.gen).read_bytes()).hexdigest()
+        # r2 adversary pass 3 A6: the digest covers the generator and the two files it loads (the time-budget module, the length gate); A8: an UPPERCASE digest binds too
+        shared = [DV.parent / "bachelor" / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1"]
+        own = hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [Path(self.gen), *shared]).encode("utf-8")).hexdigest()
+        gen_only = hashlib.sha256(Path(self.gen).read_bytes()).hexdigest()
         for label, extra, refused in (("other-bytes", ["-ExpectPlaybackGeneratorSha256", "0" * 64], True),
+                                      ("generator-alone", ["-ExpectPlaybackGeneratorSha256", gen_only], True),
                                       ("own-bytes", ["-ExpectPlaybackGeneratorSha256", own], False),
+                                      ("own-bytes-uppercase", ["-ExpectPlaybackGeneratorSha256", own.upper()], False),
                                       ("export-digest-only", ["-ExpectExportGeneratorSha256", "0" * 64], False)):
             with self.subTest(label):
                 proc, receipt, submitted = self.run_leg("bachelor", self.write_spec(), extra=extra)
@@ -1998,6 +2003,27 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
                 else:
                     self.assertNotEqual(receipt.get("refusal"), "DVE_GENERATOR_CHANGED", receipt)
                     self.assertNotEqual(self.generator_calls(), [])
+
+    def test_vpgvp1_r2_p3_a1_the_hashed_files_stay_locked_until_the_generator_returns(self) -> None:
+        """r2 adversary pass 3 A1 (blocker): the hash handle closed before the generator ran, so a file replaced in between ran unjudged. The leg now holds each of the three
+        files open (read, sharing read only) from its hash until the generator returns: a generator that tries to open any of them for writing, or to delete it, is refused
+        by the file system while it runs. Probed from inside a stub generator that then stops with a typed refusal (nothing is written to any file)."""
+        probe_log = self.tmp / "lock-probe.log"
+        stub = self.tmp / "gen-lock-probe-stub.ps1"
+        shared = [DV.parent / "bachelor" / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1"]
+        stub.write_text("param()\n"
+                        f"foreach ($f in @($PSCommandPath, '{shared[0]}', '{shared[1]}')) {{\n"
+                        "    $state = try { $h = [IO.FileStream]::new($f, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $h.Dispose(); 'WRITABLE' } catch { 'LOCKED' }\n"
+                        f"    Add-Content -LiteralPath '{probe_log}' -Value ((Split-Path -Leaf $f) + ' ' + $state)\n"
+                        "}\n"
+                        "throw 'DUAL_VENUE_LOCK_PROBE_DONE the probe stops the leg here'\n", encoding="utf-8")
+        digest = hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [stub, *shared]).encode("utf-8")).hexdigest()
+        self.gen = stub
+        proc, receipt, submitted = self.run_leg("bachelor", self.write_spec(), extra=["-ExpectPlaybackGeneratorSha256", digest])
+        self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+        self.assertEqual(receipt.get("refusal"), "GENERATOR_REFUSED_DUAL_VENUE_LOCK_PROBE_DONE", receipt)
+        self.assertEqual(probe_log.read_text(encoding="utf-8").split(), ["gen-lock-probe-stub.ps1", "LOCKED", "AttrCudaArtifacts.psm1", "LOCKED", "gui-smoke-length-gate.ps1", "LOCKED"])
+        self.assertEqual(submitted, [])
 
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")

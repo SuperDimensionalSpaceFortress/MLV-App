@@ -1683,10 +1683,42 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         line = args_log.read_text(encoding="utf-8").splitlines()[0].split()
         bachelor = DV.parent / "bachelor"
+        # r2 adversary pass 3 A6: the digest covers the generator AND the two files every generator loads (the time-budget module, the length gate)
+        shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1"]
         for flag, gen in (("-ExpectPlaybackGeneratorSha256", "playback-attr-3-cuda-job.ps1"), ("-ExpectExportGeneratorSha256", "export-stage-job.ps1")):
             with self.subTest(flag):
                 self.assertIn(flag, line)
-                self.assertEqual(line[line.index(flag) + 1], hashlib.sha256((bachelor / gen).read_bytes()).hexdigest())
+                text = "".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [bachelor / gen, *shared])
+                self.assertEqual(line[line.index(flag) + 1], hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+    def test_vpgvp1_r2_p3_a7_a_playback_plan_never_needs_the_export_generator(self) -> None:
+        """r2 adversary pass 3 A7: the loader read all five files for every spec, so an export generator held FileShare.None (or gone) refused a playback plan that never runs
+        it. Each kind now loads only its own generator and the files it loads: with export-stage-job.ps1 held exclusively, a playback spec is judged ('' here)."""
+        spec = self.case / "a7.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        export_gen = DV.parent / "bachelor" / "export-stage-job.ps1"
+        got = self.preflight(f"$h = [IO.FileStream]::new('{export_gen}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); "
+                             f"try {{ $b = [IO.File]::ReadAllBytes('{spec}'); $r = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' }} finally {{ $h.Dispose() }}; "
+                             "$r | Select-Object code, reason | ConvertTo-Json -Compress")
+        self.assertEqual(got["code"], "", got)
+
+    def test_vpgvp1_r2_p3_a3_a4_one_end_for_the_load_and_the_batch_deadline_by_scope(self) -> None:
+        """r2 adversary pass 3 A3: each of the five reads got a fresh allowance, so one load could take five bounds. The loader now fixes ONE end at entry (the bound from now,
+        or the deadline less its reserve) and every read and parse fits inside it. A4: the batch's deadline lookups name -Scope Script, so a caller's
+        $PSDefaultParameterValues['Get-Variable:Scope'] cannot hide the deadline. Pinned on the code (the interleavings cannot be scheduled from a test)."""
+        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = mod[mod.index("function Get-VenueGeneratorContractSet"):mod.index("function Get-VenueGeneratorContractDigest")]
+        self.assertEqual(body.count("Read-VenueLegSpecBytesWithin"), 1)
+        self.assertIn("$rd = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $left -NotAfterUtc $end", body)
+        self.assertLess(body.index("$end = $now.AddSeconds("), body.index("foreach ($k in $keys)"))
+        self.assertRegex(body, r"\$left = \(\$end - \[DateTime\]::UtcNow\)\.TotalSeconds\s+if \(\$left -le 0\)")
+        self.assertIn("if ([DateTime]::UtcNow -ge $end) { return (& $fail $late $true $byDl) }", body)
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        for fn in ("function Get-BatchNotAfterUtc", "function Get-SpecReadBoundSec"):
+            fb = batch[batch.index(fn):]
+            fb = fb[:fb.index("\n}\n")]
+            with self.subTest(fn):
+                self.assertIn("Get-Variable -Name deadline -Scope Script -ValueOnly -ErrorAction Ignore", fb)
 
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""

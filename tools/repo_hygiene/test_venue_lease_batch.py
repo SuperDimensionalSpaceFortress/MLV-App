@@ -1763,6 +1763,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         agent = AGENT.read_bytes()
         self.assertEqual(agent.count(b"[int]$LeaseBatchIdleSec = 300,"), 1, "the agent's idle bound moved: update this fixture")
         (tree / "bachelor" / AGENT.name).write_bytes(agent.replace(b"[int]$LeaseBatchIdleSec = 300,", b"[int]$LeaseBatchIdleSec = " + idle + b","))
@@ -2701,6 +2702,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         agent = AGENT.read_bytes()
         (tree / "bachelor" / AGENT.name).write_bytes(agent.replace(b"[int]$LeaseBatchIdleSec = 300,", b"[int]$LeaseBatchIdleSec,"))
         self.runner = tree / "dual-venue" / RUNNER.name
@@ -3262,6 +3264,7 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
         mod = tree / "dual-venue" / "VenueChain.psm1"
@@ -3718,6 +3721,7 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): and every neighbouring-folder module the dual-venue modules read (..\bachelor\AttrCudaArtifacts.psm1)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
@@ -4697,6 +4701,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): and every neighbouring-folder module the dual-venue modules read (..\bachelor\AttrCudaArtifacts.psm1)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
