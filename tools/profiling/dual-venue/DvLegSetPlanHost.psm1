@@ -1,0 +1,102 @@
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2: the HOST of the leg-set planner's worker runspace (Get-DvLegSetPlan in DualVenueRunner.psm1 drives it under its gate).
+# It lives apart from DualVenueRunner.psm1 because that module is a SPLICE SOURCE: tools/repo_hygiene/attr3_publish_write_scan.ps1 cannot prove the binding of any body
+# spliced out of a file that names an engine type ([runspacefactory], [powershell]) or a session root ($ExecutionContext) anywhere (r1 fast-suites batch on 139ffb0f8:
+# SplicedBodyScanOnRealSourcesTests). Nothing here reads a leg set or a spec: the worker does, behind the gate.
+# DualVenueRunner.psm1 imports this module at its own load, except in the worker runspace itself (which needs none of it).
+
+$script:LegSetPlanAbandonedWorkers = 0
+
+# The worker: a FRESH runspace (no profile, no caller function can stand in for a planner command: adversary dde0f984 A6) imports the planner module by its own path and plans
+# there. ($ModulePath is DualVenueRunner.psm1's own $PSCommandPath, fixed at that module's load: r1 fix 2, adversary dfb7ac4f A7.)
+$script:LegSetPlanWorkerScript = @'
+param([string]$ModulePath, [hashtable]$A)
+$ErrorActionPreference = 'Stop'
+# (the module load is a file system step too: none starts once the gate closed. r1 fix 2, adversary dfb7ac4f A1: BOTH ends are asked (the cap too), and a close seen here is
+# LATCHED on the shared gate under its lock with the reason seen, exactly as Test-DvLegSetPlanGate does, which this fresh runspace cannot call before the module is loaded)
+$g = $A.Gate
+[Threading.Monitor]::Enter($g['lock'])
+try {
+    if (-not $g['expired']) {
+        $endSeen = ($g['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $g['endTicks']); $capSeen = ($g['sw'].ElapsedMilliseconds -ge $g['capMs'])
+        if ($endSeen -and $capSeen) { $g['reason'] = $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }); $g['expired'] = $true }
+        elseif ($endSeen) { $g['reason'] = 'DEADLINE'; $g['expired'] = $true }
+        elseif ($capSeen) { $g['reason'] = 'TIMEOUT'; $g['expired'] = $true }
+    }
+    $closed = [bool]$g['expired']
+} finally { [Threading.Monitor]::Exit($g['lock']) }
+if ($closed) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_' + $(if ($g['reason'] -ceq 'TIMEOUT') { 'TIMEOUT' } else { 'DEADLINE' }) + ' the leg-set planner module was not loaded: the gate had closed' } }
+# ('dv-legset-plan-worker': DualVenueRunner.psm1 then loads no host module of its own in here)
+try { $m = Import-Module -Name $ModulePath -ArgumentList 'dv-legset-plan-worker' -PassThru -Force -DisableNameChecking }
+catch { return [pscustomobject]@{ plan = $null; error = "DVE_LEGSET_UNREADABLE the leg-set planner module '$ModulePath' could not be loaded ($($_.Exception.Message -replace '\s+', ' '))" } }
+# r2 (adversary dc761279 A8): a module that loads but lacks the entry (a file replaced under its path) is a typed answer too, never a raw error across the runspace boundary
+try { & $m { param($a) Invoke-DvLegSetPlanWorker @a } $A }
+catch { [pscustomobject]@{ plan = $null; error = "DVE_LEGSET_UNREADABLE the leg-set planner module '$ModulePath' could not plan ($($_.Exception.Message -replace '\s+', ' '))" } }
+'@
+
+function Resolve-DvLegSetPlanHostPath {
+    # the path as a file system path WITHOUT touching the file system, and the provider it names (adversary dde0f984 A10, dfb7ac4f A8). Throws on an unresolvable drive.
+    param([Parameter(Mandatory)][string]$Path)
+    $provider = $null; $drive = $null
+    $fs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    [pscustomobject]@{ path = [string]$fs; provider = $(if ($null -ne $provider) { [string]$provider.Name } else { '' }) }
+}
+
+function New-DvLegSetPlanHostWorker {
+    <#
+    .SYNOPSIS
+    r2 (adversary dc761279 A3): creates the worker runspace and starts opening it ASYNCHRONOUSLY. Open() ran the provider startup (a profile directory probe, say) on the caller,
+    before any bound; the caller now waits for the open under its gate (Get-DvLegSetPlanHostWorkerState), and starts the worker only once it is Opened.
+    #>
+    param([Parameter(Mandatory)][string]$ModulePath, [Parameter(Mandatory)][hashtable]$Arguments)
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.OpenAsync()
+    [pscustomobject]@{ rs = $rs; ps = $null; async = $null; modulePath = $ModulePath; arguments = $Arguments }
+}
+
+function Get-DvLegSetPlanHostWorkerState {
+    # the worker runspace's state: BeforeOpen | Opening | Opened | Broken | ...
+    param([Parameter(Mandatory)]$Worker)
+    [string]$Worker.rs.RunspaceStateInfo.State
+}
+
+function Start-DvLegSetPlanHostWorker {
+    # starts the planner on the OPENED worker runspace; the caller waits on .async under its gate
+    param([Parameter(Mandatory)]$Worker)
+    $ps = [powershell]::Create()
+    $ps.Runspace = $Worker.rs
+    [void]$ps.AddScript($script:LegSetPlanWorkerScript).AddArgument($Worker.modulePath).AddArgument($Worker.arguments)
+    $Worker.ps = $ps
+    $Worker.async = $ps.BeginInvoke()
+}
+
+function Stop-DvLegSetPlanHostWorker {
+    <#
+    .SYNOPSIS
+    The gate closed with the worker still busy (a stalled step) or still opening: ABANDON it, as Invoke-VenueBoundedRead abandons a read. BeginStop only asks it to stop, and it is
+    never Dispose()d (Dispose waits for a running pipeline or an opening runspace). r2 (adversary dc761279 A2): the abandonment is COUNTED, in this module and in every loaded
+    VenueChain module's VenueAbandonedReads, so Complete-VenueProcess (the chain's and the batch's exit) and the single-leg wrapper (Get-DvLegSetPlanAbandonedCount) end the process
+    at once instead of letting the host wait for the stuck thread at exit.
+    #>
+    param([Parameter(Mandatory)]$Worker)
+    $script:LegSetPlanAbandonedWorkers++
+    foreach ($vc in @(Get-Module -All -Name VenueChain)) { try { & $vc { $script:VenueAbandonedReads++ } } catch { } }
+    if ($null -ne $Worker.ps) { try { [void]$Worker.ps.BeginStop($null, $null) } catch { } }
+}
+
+function Complete-DvLegSetPlanHostWorker {
+    # r2 (adversary dc761279 A8): the answer of a worker that FINISHED: its output, or the one typed error line when EndInvoke threw; the worker is disposed either way
+    param([Parameter(Mandatory)]$Worker)
+    $out = @(); $err = $null
+    try { $out = @($Worker.ps.EndInvoke($Worker.async)) }
+    catch { $err = "the planner worker failed ($($_.Exception.Message -replace '\s+', ' '))" }
+    finally { try { $Worker.ps.Dispose() } catch { }; try { $Worker.rs.Dispose() } catch { } }
+    [pscustomobject]@{ out = $out; error = $err }
+}
+
+function Get-DvLegSetPlanHostAbandonedCount {
+    # how many planner workers this process abandoned (each one a live thread the host would wait for at exit)
+    $script:LegSetPlanAbandonedWorkers
+}
+
+Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath, New-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostWorkerState, Start-DvLegSetPlanHostWorker, Stop-DvLegSetPlanHostWorker,
+    Complete-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostAbandonedCount

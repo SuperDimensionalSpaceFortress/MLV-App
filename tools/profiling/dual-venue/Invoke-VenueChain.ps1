@@ -136,7 +136,7 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 # compile starts here and DualVenueRunner.psm1 is held, so the child starts suspended in its job and its lease-end kill is proved by the job, long before the first leg
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 
-function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
+function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }   # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2, adversary dc761279 A2: a planner worker abandoned at its cap never holds the exit)
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
@@ -262,7 +262,7 @@ if ($LegSet) {
     # deadline was a usage exit 2 with no CHAIN_RESULT). A read the deadline cut short (DVE_LEGSET_READ_DEADLINE) is the deadline's: the set is left unplanned and the chain ends
     # through the deadline guard (exit 3, CHAIN_RESULT); a read that used its whole cap with room left is the typed SPEC_READ_TIMEOUT, as the -LegSpec route's.
     $sp = $null
-    try { $sp = Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec $specReadCapSec -ReadDelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) }
+    try { $sp = Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec $specReadCapSec -ReadDelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -TestSeam $null }   # (r2, adversary dc761279 A9: both seams explicit, so no $PSDefaultParameterValues entry binds one)
     catch {
         $planMsg = [string]$_.Exception.Message
         if ($planMsg -cmatch '^DVE_LEGSET_READ_DEADLINE ') { $planDeadlineHit = $true; $legSetUnplanned = $planMsg -replace '\s+', ' ' }

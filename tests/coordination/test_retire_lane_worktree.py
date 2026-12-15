@@ -4421,12 +4421,6 @@ UNRESOLVED_EXECUTED_SITES = {
          "is test-only, runs under pytest tmp dirs and never runs against a lane worktree "
          "(test_launcher_census_stub_executed_string_interpolates_only_its_own_values)"),
     ],
-    "tools/profiling/dual-venue/DualVenueRunner.psm1": [
-        ("[void]$ps.AddScript($script:LegSetPlanWorkerScript)",
-         "VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r1 (adversary 034e4899 A1): Get-DvLegSetPlan runs the leg-set planner on a worker runspace it abandons at the caller's "
-         "deadline. $script:LegSetPlanWorkerScript is the single-quoted here-string literal assigned once at module load in this file, its only writer: it imports "
-         "this module by its own $PSCommandPath ($script:LegSetPlanModuleFile) and calls Invoke-DvLegSetPlanWorker, which reads the set and its specs and launches nothing"),
-    ],
     "tools/profiling/bachelor/AttrCudaArtifacts.psm1": [
         ("[void]$shell.AddScript($loopScript)",
          "r5 rule V2: $loopScript is the { } literal at :6242 in the same function (Start-AttrCudaDisplayWakeKeepAlive), its only writer, "

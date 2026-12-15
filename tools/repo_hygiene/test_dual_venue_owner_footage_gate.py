@@ -148,6 +148,13 @@ PY_PRIMITIVE = re.compile(r"\bos\.(?:remove|unlink|rename|replace)\(|\bshutil\.(
 ROUTE_DELETE_ALLOWED = {
     ("DualVenueRunner.psm1", "Remove-Item -LiteralPath `$scratch -Force"):
         "the health-probe job text: removes the 4 MiB `dve-health-<guid>.bin` the probe itself wrote under the agent root one line earlier.",
+    ("DualVenueRunner.psm1", "Move-Item -LiteralPath ([string]$seam['vanishPath']) -Destination ([string]$seam['vanishPath'] + '.vanished') -Force"):
+        "VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the leg-set planner's OFFLINE test seam (a file gone mid-plan). It runs only when Get-DvLegSetPlan is handed "
+        "-TestSeam @{ vanishStep; vanishPath }, and every route that plans a set (Invoke-VenueChain.ps1, Invoke-VenueLeaseBatch.ps1, Invoke-VenueLeg.ps1) hands "
+        "-TestSeam $null explicitly, which outranks any $PSDefaultParameterValues entry (r2, test_legset_planner_r2_a9_...); the planner moves only a test fixture's file.",
+    ("DualVenueRunner.psm1", "[IO.File]::Delete([string]$seam['linkPath']); $null = [IO.File]::CreateSymbolicLink([string]$seam['linkPath'], [string]$seam['linkTo'])"):
+        "VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the same offline seam (a link flipped in between the walk and the read), reached only through -TestSeam "
+        "@{ linkStep; linkPath; linkTo }, which no route can bind (every route passes -TestSeam $null); it replaces only a test fixture's spec file.",
     ("um-run.ps1", "Move-Item -LiteralPath $jobFile -Destination $retractedTmp -ErrorAction Stop"):
         "retraction: renames this submission's own job script (inbox\\<id>.job.ps1) aside, no -Force; a job script is never footage.",
     ("um-run.ps1", "Remove-Item -LiteralPath $retractedTmp -Force -ErrorAction Stop"):

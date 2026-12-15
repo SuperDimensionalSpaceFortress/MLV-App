@@ -120,7 +120,13 @@ if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
 $setPlan = $null
 if ($PSCmdlet.ParameterSetName -eq 'Set') {
     if ($HealthOnly) { throw 'DVE_LEGSET_HEALTH_ONLY_REFUSED -HealthOnly probes one venue for one leg; run it with -LegSpec' }
-    $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was
+    # abandoned at its cap ends this process at once (no VenueChain is loaded here yet, so Complete-VenueProcess cannot): the host would otherwise wait for the stuck read at exit
+    try { $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -ReadDelayMs 0 -TestSeam $null }
+    catch {
+        if ((Get-DvLegSetPlanAbandonedCount) -gt 0) { [Console]::Error.WriteLine([string]$_.Exception.Message); [Console]::Out.Flush(); [Console]::Error.Flush(); [Environment]::Exit(1) }
+        throw
+    }
     Write-Output "DVE_LEGSET=$($setPlan.legSet) CARD=$($setPlan.card) CLIP=$($setPlan.clipId) CELLS=$(@($setPlan.cells).Count) REPEATS=$Repeats LEGS=$(@($setPlan.plan).Count)"
     foreach ($entry in $setPlan.plan) {
         Write-Output ('DVE_PLAN {0}/{1} repeat={2} cell={3} leg={4} backend={5} display={6} scale={7} resolution={8}' -f $entry.seq, @($setPlan.plan).Count, $entry.repeat, $entry.cellId, $entry.legId, $entry.backend, $entry.displayMode, $entry.scaleFactor, (Get-DvScaleLabel -Factor $entry.scaleFactor))

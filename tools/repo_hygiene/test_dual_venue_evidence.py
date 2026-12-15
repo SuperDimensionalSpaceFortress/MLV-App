@@ -7357,14 +7357,23 @@ exit 0
             return b[:b.index("\nfunction ")]
         waiter = "\n".join(l for l in body_of("Get-DvLegSetPlan").splitlines() if not l.lstrip().startswith("#"))
         self.assertIsNone(re.search(r"Test-Path|Resolve-Path|\[(?:System\.)?IO\.File\]::|Get-Content|Test-DvPathHasLinkBelow", waiter), "the caller-side planner touches a file outside the gated worker")
-        self.assertIn("BeginInvoke()", waiter)
+        # (r2: the worker's runspace host moved to DvLegSetPlanHost.psm1, out of this splice source; the waiter starts it there)
+        self.assertIn("Start-DvLegSetPlanHostWorker", waiter)
         core = [l for l in body_of("Get-DvLegSetPlanCore").splitlines() if l.strip() and not l.lstrip().startswith("#")]
-        fs = re.compile(r"Test-Path|Resolve-Path|\[(?:System\.)?IO\.File\]::|Import-Module|Test-DvPathHasLinkBelow")
+        fs = re.compile(r"Test-Path|Resolve-Path|\[(?:System\.)?IO\.File(?:Stream)?\]::|Import-Module|Test-DvPathHasLinkBelow|Read-DvLegSetPlanFileBytes")
         steps = [i for i, l in enumerate(core) if fs.search(l)]
-        self.assertGreaterEqual(len(steps), 6, core)
+        self.assertGreaterEqual(len(steps), 7, core)
         for i in steps:
-            gated = "Assert-DvLegSetPlanGate" in core[i] or "Assert-DvLegSetPlanGate" in core[i - 1] or ("Test-DvPathHasLinkBelow" in core[i] and "-Gate $Gate" in core[i])
+            gated = ("Assert-DvLegSetPlanGate" in core[i] or "Assert-DvLegSetPlanGate" in core[i - 1]
+                     or (("Test-DvPathHasLinkBelow" in core[i] or "Read-DvLegSetPlanFileBytes" in core[i]) and "-Gate $Gate" in core[i]))
             self.assertTrue(gated, f"an ungated file system step in Get-DvLegSetPlanCore: {core[i].strip()}")
+        # r2 (adversary dc761279 A4): inside the gated read, the open and EVERY content read come right after a gate check
+        rd = [l for l in body_of("Read-DvLegSetPlanFileBytes").splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        io = [i for i, l in enumerate(rd) if re.search(r"FileStream\]::new|\$fs\.Read\(", l)]
+        self.assertEqual(len(io), 2, rd)
+        for i in io:
+            self.assertIn("Assert-DvLegSetPlanGate", rd[i - 1], rd[i])
+        self.assertIn("Assert-DvLegSetPlanGate", rd[io[0] + 2], "the gate is asked once the open answered, before any content read")
 
     def test_legset_planner_r1_fix1_a2_a_stalled_path_check_ends_at_the_callers_deadline(self) -> None:
         """RED on dde0f984 (adversary A2: the set's Test-Path ran synchronously on the caller, outside any bound). The set's existence check stalls 60 s (seam) with the
@@ -7461,7 +7470,7 @@ exit 0
 
     def test_legset_planner_r1_fix2_a1_the_workers_own_load_check_asks_both_ends_and_latches(self) -> None:
         """RED on 034e4899 (adversary dfb7ac4f A1: the worker's check before its module load read the deadline only, and returned without latching what it saw)."""
-        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        text = (DV / "DvLegSetPlanHost.psm1").read_text(encoding="utf-8")   # (r2: the worker script moved to the host module)
         worker = text[text.index("$script:LegSetPlanWorkerScript = @'"):]
         worker = worker[:worker.index("'@")]
         self.assertIn("$g['capMs']", worker)
@@ -7493,6 +7502,95 @@ exit 0
         got = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {}
         self.assertEqual((got.get("first"), got.get("after")), ("DEADLINE", "DEADLINE"), proc.stdout + proc.stderr)
         self.assertTrue(str(got.get("line", "")).startswith("DVE_LEGSET_READ_DEADLINE "), got)
+
+    # r2 (adversary pass 4, dc761279 A2-A9, and the r1 fast-suites batch on 139ffb0f8): each row below is RED on 139ffb0f8.
+    def test_legset_planner_r2_a2_an_abandoned_worker_is_registered_for_complete_venue_process(self) -> None:
+        """RED on 139ffb0f8 (adversary dc761279 A2: the abandoned worker was never counted, so Complete-VenueProcess let the host wait for a stuck read at exit)."""
+        dv = self.mutated_runner([])
+        prelude = f"Import-Module '{dv / 'VenueChain.psm1'}' -Force -DisableNameChecking\n"
+        script = (prelude + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"try {{ $null = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -ReadDelayMs 60000; $m = 'planned' }} catch {{ $m = $_.Exception.Message }}\n"
+                  "[ordered]@{ msg = $m; abandoned = (& (Get-Module VenueChain) { $script:VenueAbandonedReads }) } | ConvertTo-Json -Compress\n"
+                  "[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=300)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+        self.assertTrue(str(got.get("msg", "")).startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertGreater(int(got.get("abandoned", 0)), 0, "the abandoned planner worker was not counted in VenueAbandonedReads")
+        with self.subTest("every caller's usage exit ends the process at once"):
+            chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+            stop = [l for l in chain.splitlines() if l.startswith("function Stop-Usage(")]
+            self.assertEqual(len(stop), 1)
+            self.assertIn("Complete-VenueProcess -ExitCode 2", stop[0])
+            leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+            self.assertIn("Get-DvLegSetPlanAbandonedCount", leg)
+
+    def test_legset_planner_r2_a3_the_worker_runspace_is_opened_asynchronously_under_the_gate(self) -> None:
+        """RED on 139ffb0f8 (adversary dc761279 A3: Open() ran the provider startup synchronously, before any bound). The host opens it with OpenAsync and the waiter waits
+        for it under the gate; nothing in the planner opens a runspace synchronously."""
+        host = (DV / "DvLegSetPlanHost.psm1").read_text(encoding="utf-8") if (DV / "DvLegSetPlanHost.psm1").exists() else ""
+        self.assertIn(".OpenAsync()", host)
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        for text in (host, runner):
+            self.assertIsNone(re.search(r"\.Open\(\)", "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))))
+
+    def test_legset_planner_r2_a4_an_open_that_answers_after_the_end_starts_no_content_read(self) -> None:
+        """RED on 139ffb0f8 (adversary dc761279 A4 / 034e4899 A2: one check before ReadAllBytes, none between its open and its content reads). The spec's open answers 60 s
+        late (seam on the step after the open) with the deadline 6 s out: DVE_LEGSET_READ_DEADLINE naming the open, well inside the stall."""
+        dv = self.mutated_runner([])
+        proc, msg, took = self.planner_outcome(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -TestSeam @{ metadataDelayMs = 60000; metadataDelayStep = 'spec-read-open' }")
+        self.assertTrue(msg.startswith("DVE_LEGSET_READ_DEADLINE ") and "after its open answered" in msg, proc.stdout + proc.stderr)
+        self.assertLess(took, 40.0)
+
+    def test_legset_planner_r2_a5_an_autoloadable_module_never_stands_in_for_the_strict_reader(self) -> None:
+        """RED on 139ffb0f8 (adversary dc761279 A5: Get-Command autoloaded a PSModulePath module exporting Get-VenuePlannedLegType, which answered 'unknown')."""
+        dv = self.mutated_runner([])
+        _, clean, _ = self.planner_outcome(dv, "")
+        mods = self.tmp / "shadow-mods" / "LegTypeShadow"
+        mods.mkdir(parents=True, exist_ok=True)
+        (mods / "LegTypeShadow.psm1").write_text("function Get-VenuePlannedLegType { param($SpecText) 'unknown' }\nExport-ModuleMember -Function Get-VenuePlannedLegType\n", encoding="utf-8")
+        root = str(mods.parent).replace("'", "''")
+        proc, shadowed, _ = self.planner_outcome(dv, "", prelude=f"$env:PSModulePath = '{root};' + $env:PSModulePath\n")
+        self.assertTrue(clean.startswith("planned 6 "), clean)
+        self.assertEqual(shadowed, clean, proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2_a6_a_wait_slice_never_outlasts_the_room_left(self) -> None:
+        """RED on 139ffb0f8 (adversary dc761279 A6: the slice was floored at 1 ms, so a wait was granted with 0.25 ms or no room left)."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        body = text[text.index("function Get-DvLegSetPlan {"):]
+        body = body[:body.index("\nfunction ")]
+        self.assertNotIn("[Math]::Max(1.0,", body)
+        self.assertIn("Get-DvLegSetPlanWaitSliceMs", body)
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { (@(0.0, 0.25, 0.999, 1.0, 1.5, 49.9, 50.0, 70.0) | ForEach-Object { Get-DvLegSetPlanWaitSliceMs -LeftMs $_ }) -join ',' }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        self.assertEqual(proc.stdout.strip(), "0,0,0,1,1,49,50,50", proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2_a8_a_worker_module_without_the_entry_is_typed_unreadable(self) -> None:
+        """RED on 139ffb0f8 (adversary dc761279 A8: the worker's call outside the import catch threw, and EndInvoke threw raw past the disposal and the last gate check)."""
+        dv = self.mutated_runner([])
+        mod = str(dv / "DualVenueRunner.psm1").replace("'", "''")
+        script = (f"Import-Module '{mod}' -Force\n[IO.File]::WriteAllText('{mod}', 'function Get-DvUnrelated {{ 1 }}')\n"
+                  f"try {{ $null = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60; 'planned' }} catch {{ $_.Exception.Message }}")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        self.assertTrue(proc.stdout.strip().startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r2_a9_no_caller_lets_a_default_parameter_value_bind_a_seam(self) -> None:
+        """RED on 139ffb0f8 (adversary dc761279 A9: $PSDefaultParameterValues['Get-DvLegSetPlan:TestSeam'] bound the offline seam on an ordinary chain call). Every route
+        hands both seams explicitly (an explicit argument outranks a default value), so none can be bound from the session."""
+        for name in ("Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1", "Invoke-VenueLeg.ps1"):
+            calls = [l for l in (DV / name).read_text(encoding="utf-8").splitlines() if "Get-DvLegSetPlan " in l and not l.lstrip().startswith("#")]
+            self.assertTrue(calls, name)
+            for line in calls:
+                self.assertIn("-TestSeam $null", line, f"{name}: {line.strip()}")
+                self.assertIn("-ReadDelayMs ", line, f"{name}: {line.strip()}")
+
+    def test_legset_planner_r2_a12_a_seam_value_out_of_range_is_refused_before_any_step(self) -> None:
+        """RED on 139ffb0f8 (adversary 034e4899 A12: an unchecked [int] cast of 2147483648 threw raw after the worker completed, past the disposal)."""
+        dv = self.mutated_runner([])
+        for seam in ("@{ holdAnswerMs = 2147483648 }", "@{ holdBeforeStartMs = -1 }", "@{ metadataDelayMs = 'x' }", "@{ holdAnswerMs = 600001 }"):
+            with self.subTest(seam):
+                proc, msg, _ = self.planner_outcome(dv, f"-ReadCapSec 10 -TestSeam {seam}")
+                self.assertTrue(msg.startswith("DVE_LEGSET_USAGE "), proc.stdout + proc.stderr)
 
     def test_legset_planner_bounded_read_chain_expired_deadline_with_a_held_spec_is_exit_3_with_chain_result(self) -> None:
         """RED on 2cf34419 (CHAIN_USAGE exit 2 with the sharing violation and no CHAIN_RESULT). The finding's literal: -LegSet display-matrix -Backend cpu -DeadlineUtc
