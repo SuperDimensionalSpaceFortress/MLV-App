@@ -60,7 +60,7 @@ def affected(paths):
     return sorted(cases)
 
 
-def profile_ok(p, gpu, sha, compressed):
+def profile_ok(p, gpu, sha, compressed, max_ms=None):
     require(p['build_id'] == p['machineFingerprint']['build_sha'] == sha and
             p['frame_count'] == len(p['frames']) == 16, 'profile identity')
     for key in ('attempted', 'replaced', 'trusted', 'skipped'):
@@ -73,7 +73,8 @@ def profile_ok(p, gpu, sha, compressed):
                 'wrong backend frame ' + str(i))
     for k in ('frame_total_ms', 'llrawproc_dual_iso_ms', 'raw_read_decode_unpack_ms'):
         value = p['stages'][k]['avg_ms']
-        require(type(value) in (int, float) and 0 < value <= sys.float_info.max, 'invalid timing ' + k)
+        upper = max_ms if max_ms is not None else sys.float_info.max
+        require(type(value) in (int, float) and 0 < value <= upper, 'invalid timing ' + k)
 
 
 def fixture(folder, binding):
@@ -106,7 +107,7 @@ def fixture(folder, binding):
             check_tags([{int(k): v for k, v in t.items()} for t in row['tags']], mode)
         if mode in ('invalid', 'sampled'):
             require('source=sampled' in text and 'source=saved' not in text, 'wrong curve source')
-        profile_ok(json.loads(profile.read_text()), arm == 'cuda', binding['source'], codec == 'lossless')
+        profile_ok(json.loads(profile.read_text()), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
     for case in expected:
         a, b = rows[case + '-cpu'], rows[case + '-cuda']
