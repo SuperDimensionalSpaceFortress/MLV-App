@@ -150,6 +150,10 @@ struct GpuExportProof
 namespace gpu_export_proof {
 
 bool isValidSha256Hex( const QString &hex );
+/* A JSON number that is a whole value strictly inside (-2^53, 2^53), where each double is exactly one integer: true and
+ * *out set; false for anything else (fraction, NaN, infinity, +-2^53 and beyond, non-number). adversary 14b07074 A9 and
+ * ad126a4c A12: every count read from a report or child telemetry goes through this one check. */
+bool exactJsonInteger( const QJsonValue &value, qint64 *out );
 /* True if path itself is a symlink, NTFS junction/reparse point, or cannot be stat'd safely (missing path = false). */
 bool isLinkOrReparsePoint( const QString &path );
 /* True if path OR ANY ancestor directory component from filesystem root down to path is a symlink,

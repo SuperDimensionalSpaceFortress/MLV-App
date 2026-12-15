@@ -1,6 +1,7 @@
 #include "BatchJobStore.h"
 
 #include "AtomicFileReplace.h"
+#include "GpuExportProof.h"
 #include "../../src/batch/BatchJob.h"
 
 #include <QDateTime>
@@ -374,11 +375,8 @@ void refreshTotals( QueuedJob *job )
 
 qint64 BatchJobStore::telemetryCount( const QJsonValue &value )
 {
-    if( !value.isDouble() ) return -1;
-    const double d = value.toDouble();
-    if( !( d >= 0.0 && d < 9007199254740992.0 ) ) return -1; /* also refuses NaN */
-    const qint64 n = static_cast<qint64>( d );
-    return static_cast<double>( n ) == d ? n : -1;
+    qint64 n = -1;
+    return gpu_export_proof::exactJsonInteger( value, &n ) && n >= 0 ? n : -1;
 }
 
 bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )

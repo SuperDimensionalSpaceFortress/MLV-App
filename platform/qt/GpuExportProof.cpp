@@ -255,13 +255,7 @@ int openRelativeNoFollowPosix( int rootFd, const QString &relPath, qint64 *sizeO
 
 bool readExactInt64( const QJsonObject &o, const QString &key, qint64 *out )
 {
-    const QJsonValue v = o.value( key );
-    if( !v.isDouble() ) return false;
-    const double d = v.toDouble();
-    if( !std::isfinite( d ) || std::floor( d ) != d ) return false;
-    if( d < -9007199254740992.0 || d > 9007199254740992.0 ) return false;
-    *out = static_cast<qint64>( d );
-    return true;
+    return gpu_export_proof::exactJsonInteger( o.value( key ), out );
 }
 
 bool readExactInt( const QJsonObject &o, const QString &key, int *out )
@@ -1421,6 +1415,16 @@ void GpuExportProof::addGpuEvent( const QJsonObject &event )
 }
 
 namespace gpu_export_proof {
+
+bool exactJsonInteger( const QJsonValue &value, qint64 *out )
+{
+    if( !value.isDouble() ) return false;
+    const double d = value.toDouble();
+    /* Strict bounds: 2^53 + 1 already reads back as 2^53, so +-2^53 does not name one integer. Also refuses NaN. */
+    if( !( d > -9007199254740992.0 && d < 9007199254740992.0 ) || std::floor( d ) != d ) return false;
+    if( out ) *out = static_cast<qint64>( d );
+    return true;
+}
 
 bool isValidSha256Hex( const QString &hex )
 {

@@ -48,9 +48,11 @@
 #include <QUuid>
 
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <string>
+#include <vector>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -3056,6 +3058,84 @@ TEST(GpuExportProof, APartialComparisonNeverPasses)
     ASSERT_TRUE(!p.passed(&why));
     ASSERT_TRUE(why.contains(QStringLiteral("cancelled after 3")));
     ASSERT_TRUE(!p.toJson().value(QStringLiteral("passed")).toBool(true));
+}
+
+/* Exact oracle for "this double is one whole number strictly inside (-2^53, 2^53)", in integer arithmetic only: frexp and
+ * ldexp are exact, so d = m * 2^e with m a whole number below 2^53 in magnitude. */
+bool oracleExactInteger(double d, qint64 *out)
+{
+    if( !std::isfinite(d) ) return false;
+    if( d == 0.0 ) { *out = 0; return true; }
+    int e2 = 0;
+    const double frac = std::frexp(d, &e2);
+    const qint64 m = static_cast<qint64>(std::ldexp(frac, 53)); /* exact: 2^52 <= |m| < 2^53 */
+    const int e = e2 - 53;                                     /* d == m * 2^e exactly */
+    if( e > 0 ) return false;                                  /* |d| >= 2^53 */
+    if( e == 0 ) { *out = m; return true; }
+    if( -e > 62 ) return false;                                /* |d| < 1 and not 0 */
+    const qint64 div = qint64(1) << (-e);
+    if( m % div != 0 ) return false;
+    *out = m / div;
+    return true;
+}
+
+TEST(GpuExportProof, ExactJsonIntegerMatchesAnExactOracleOnGeneratedNumbers)
+{
+    /* adversary 14b07074 A9 and ad126a4c A12: every count read from a report or child telemetry (readExactInt64,
+     * BatchJobStore::telemetryCount) goes through gpu_export_proof::exactJsonInteger. Generated: whole numbers and
+     * eighths around 0, every double from 2^53 - 80 to 2^53 + 80 and their negatives, nextafter steps across 0.5, 1,
+     * 2^52 and 2^53, large values, infinities and NaN. */
+    std::vector<double> values;
+    for( int k = -300; k <= 300; ++k )
+        for( int j = 0; j < 8; ++j ) values.push_back(k + j / 8.0);
+    const qint64 two53 = qint64(1) << 53;
+    for( qint64 k = two53 - 80; k <= two53 + 80; ++k )
+    {
+        values.push_back(static_cast<double>(k));
+        values.push_back(-static_cast<double>(k));
+    }
+    for( double anchor : {0.5, 1.0, 4503599627370496.0, 9007199254740992.0} )
+        for( double sign : {1.0, -1.0} )
+        {
+            double up = sign * anchor;
+            double down = sign * anchor;
+            for( int s = 0; s < 40; ++s )
+            {
+                values.push_back(up);
+                values.push_back(down);
+                up = std::nextafter(up, std::numeric_limits<double>::infinity());
+                down = std::nextafter(down, -std::numeric_limits<double>::infinity());
+            }
+        }
+    for( double v : {1e15, 1e16, 1e300, -1e300, 4.9e-324, -4.9e-324, std::numeric_limits<double>::infinity(),
+                     -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()} )
+        values.push_back(v);
+
+    int checked = 0;
+    for( double d : values )
+    {
+        qint64 want = 0;
+        const bool wantOk = oracleExactInteger(d, &want);
+        qint64 got = -12345;
+        const bool gotOk = gpu_export_proof::exactJsonInteger(QJsonValue(d), &got);
+        ASSERT_EQ(wantOk, gotOk);
+        if( wantOk ) ASSERT_EQ(want, got);
+        ASSERT_EQ(BatchJobStore::telemetryCount(QJsonValue(d)), wantOk && want >= 0 ? want : qint64(-1));
+        ++checked;
+    }
+    ASSERT_TRUE(checked > 5000);
+    /* The boundary itself: +-2^53 is refused (2^53 + 1 reads back as 2^53), the largest whole double below it is taken. */
+    qint64 out = 0;
+    ASSERT_TRUE(!gpu_export_proof::exactJsonInteger(QJsonValue(9007199254740992.0), &out));
+    ASSERT_TRUE(!gpu_export_proof::exactJsonInteger(QJsonValue(-9007199254740992.0), &out));
+    ASSERT_TRUE(gpu_export_proof::exactJsonInteger(QJsonValue(9007199254740991.0), &out));
+    ASSERT_EQ(out, two53 - 1);
+    /* Not a number at all. */
+    for( const QJsonValue &v : {QJsonValue(QStringLiteral("5")), QJsonValue(true), QJsonValue(), QJsonValue(QJsonArray{1})} )
+    {
+        ASSERT_TRUE(!gpu_export_proof::exactJsonInteger(v, &out));
+        ASSERT_EQ(BatchJobStore::telemetryCount(v), qint64(-1));
+    }
 }
 
 TEST(GpuExportProof, AReportWhoseTextIsReplacedBeforeTheJsonIsPublishedIsNotSaved)
