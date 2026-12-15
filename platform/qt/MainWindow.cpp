@@ -2214,8 +2214,9 @@ static QImage captureTopLevelWindowByPrintWindow( QWidget *topLevel,
         }
         else
         {
-        if( preview_evidence::enabled() ) preview_evidence::global().noteCaptureReadback();   // GPU-PREVIEW-PRESENTATION-RUNTIME-1
         const BOOL printed = PrintWindow( hwnd, memoryDc, PW_RENDERFULLCONTENT );
+        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r4: counted AFTER PrintWindow, so nothing sits between the start gate's clock read and the capture start
+        if( preview_evidence::enabled() ) preview_evidence::global().noteCaptureReadback();
         GdiFlush();
         if( printed )
         {
