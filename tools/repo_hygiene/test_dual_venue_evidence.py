@@ -25362,20 +25362,17 @@ class DriftLegSpecTests(unittest.TestCase):
             spec = json.loads((DV / "legs" / "m16-1243-speed.json").read_text(encoding="utf-8"))
             (root / "legsets" / "one.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": "one", "card": spec["card"], "clipId": spec["clipId"],
                                                                    "legs": ["legs/capture-compat.json"]}), encoding="utf-8")
+            # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r1: the planner now runs in its own worker runspace (a fresh copy of the module), so the module-scope override of
+            # Test-DvPathHasLinkBelow in THIS session no longer reaches it. The same interleaving (an ordinary file at the walk, a symlink to the twin at the read) is made exact
+            # by the planner's own offline seam: linkStep flips the link in just before the spec read, after the walk passed.
             proc = run_pwsh(["-Command", f"Import-Module '{root / 'DualVenueRunner.psm1'}' -Force\n"
-                             "$m = Get-Module DualVenueRunner\n"
-                             f"& $m {{ $script:FlipCalls = 0; $script:FlipPath = '{target}'; $script:FlipTwin = '{twin}'; $script:FlipOrdinary = '{ordinary}'\n"
-                             "  function script:Test-DvPathHasLinkBelow { param($Path, $Root)\n"
-                             "    $script:FlipCalls++\n"
-                             "    if ($script:FlipCalls -eq 1) { [IO.File]::Delete($script:FlipPath); $null = [IO.File]::CreateSymbolicLink($script:FlipPath, $script:FlipTwin) }\n"
-                             "    elseif ($script:FlipCalls -eq 2) { [IO.File]::Delete($script:FlipPath); [IO.File]::Copy($script:FlipOrdinary, $script:FlipPath) }\n"
-                             "    $false } }\n"
-                             f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{root / 'legsets' / 'one.json'}'; $r = [ordered]@{{ planned = @($p.plan).Count; why = ''; sha = [string]$p.plan[0].specSha256 }} }}\n"
+                             f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{root / 'legsets' / 'one.json'}' -TestSeam @{{ linkStep = 'spec-read'; linkPath = '{target}'; linkTo = '{twin}' }}; "
+                             "$r = [ordered]@{ planned = @($p.plan).Count; why = ''; sha = [string]$p.plan[0].specSha256 } }\n"
                              "catch { $r = [ordered]@{ planned = 0; why = $_.Exception.Message; sha = '' } }\n"
-                             "$r.calls = & $m { $script:FlipCalls }; $r | ConvertTo-Json -Compress"])
+                             "$r | ConvertTo-Json -Compress"])
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             got = json.loads(proc.stdout)
-            self.assertGreaterEqual(got["calls"], 1, "the seam ran: the link was flipped in after the first walk")
+            self.assertTrue(target.is_symlink(), "the seam ran: the link was flipped in after the walk")
             self.assertEqual(got["planned"], 0, f"the planner planned the bytes of a link flipped in between its checks (planned sha {got['sha']})")
             self.assertIn("DVE_LEGSET_INVALID", got["why"])
             self.assertIn("legId", got["why"])

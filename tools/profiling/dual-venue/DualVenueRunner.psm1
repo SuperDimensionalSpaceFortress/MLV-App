@@ -3070,6 +3070,12 @@ function Assert-DvLegSetPlanGate {
     if ($seam['vanishStep'] -and [string]$seam['vanishStep'] -ceq $StepId -and (Test-Path -LiteralPath ([string]$seam['vanishPath']))) {
         Move-Item -LiteralPath ([string]$seam['vanishPath']) -Destination ([string]$seam['vanishPath'] + '.vanished') -Force
     }
+    # (linkStep/linkPath/linkTo: once, just before the named step, linkPath becomes a symbolic link to linkTo: a link flipped in between the walk and the read. The planner runs
+    # in its own worker runspace, so a test can no longer replace a module function in the caller's copy of the module to make that interleaving exact.)
+    if ($seam['linkStep'] -and [string]$seam['linkStep'] -ceq $StepId -and -not $Gate['linkDone']) {
+        $Gate['linkDone'] = $true
+        [IO.File]::Delete([string]$seam['linkPath']); $null = [IO.File]::CreateSymbolicLink([string]$seam['linkPath'], [string]$seam['linkTo'])
+    }
 }
 
 function ConvertFrom-DvLegSetPlanBytes {
