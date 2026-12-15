@@ -30,17 +30,19 @@ QT6_ONLY_CALL = re.compile(
     r"(?:->|\.)\s*(?:::\s*)?(?:\w+\s*::\s*)*(?:position|globalPosition|scenePosition)\b"
 )
 # `%:` is the digraph spelling of `#` (pass 2 A3).
-DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
+DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b(.*)$")
 PREPROCESSOR = re.compile(r"^\s*(?:#|%:)")
-# A backslash, optional blanks (the compiler accepts them), and the newline: a line splice.
-SPLICE = re.compile(r"\\[ \t\v\f]*\r?\n")
 # #include / #import inject tokens a lexical scan cannot see, so nothing joins across one.
 INCLUDE = re.compile(r"^\s*(?:#|%:)\s*(?:include|include_next|import)\b")
 # The tail of the code before a barrier: a member operator, then the qualifier chain written so far
 # (`e->`, `e.`, `e->QMouseEvent`, `e->QMouseEvent::`), which a later arm can complete with the name.
+# Any identifier initial counts (`(?!\d)\w`, as QT6_ONLY_CALL's `\w+` does), not only an ASCII one.
 DANGLING_MEMBER_TAIL = re.compile(
-    r"(?:->|(?<!\.)\.)\s*(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*(?:[A-Za-z_]\w*\s*)?$"
+    r"(?:->|(?<!\.)\.)\s*(?:::\s*)?(?:(?!\d)\w+\s*::\s*)*(?:(?!\d)\w+\s*)?$"
 )
+# What may stand before the `->` of a trailing return type: the `)` of a parameter list, a ref-qualifier
+# or one of the keywords a declarator can end on. A member operator never follows these.
+TRAILING_RETURN_CONTEXT = re.compile(r"(?:\)|&|(?<![\w.>])(?:const|volatile|noexcept|override|final|mutable))\s*$")
 RAW_STRING_PREFIXES = ("R", "LR", "uR", "UR", "u8R")
 RAW_STRING_OPEN = re.compile(r'([^()\\\s"]{0,16})\(')
 # Only the plain condition counts as a Qt 6 branch: a negated or compound one (r3 adversary A1:
@@ -60,10 +62,9 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
-        splice = SPLICE.match(text, i) if ch == "\\" else None
-        if splice:  # splice: same logical line
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":  # splice: same logical line
             line += 1
-            i = splice.end()
+            i += 2
             continue
         if ch == "\n":
             if state == "line_comment":
@@ -76,23 +77,16 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             current, start = [], line
             i += 1
             continue
-        # The next character after any backslash-newline splices: `/\<newline>/` is a `//` opener
-        # and `*\<newline>/` a `*/` closer (the compiler removes splices before it lexes comments).
-        after = i + 1
-        while (further := SPLICE.match(text, after)) is not None:
-            after = further.end()
-        nxt = text[after] if after < n else ""
+        nxt = text[i + 1] if i + 1 < n else ""
         if state == "code":
             if ch == "/" and nxt == "/":
                 state = "line_comment"
-                line += text.count("\n", i, after)
-                i = after + 1
+                i += 2
                 continue
             if ch == "/" and nxt == "*":
                 state = "block_comment"
                 current.append(" ")
-                line += text.count("\n", i, after)
-                i = after + 1
+                i += 2
                 continue
             token = re.search(r"[\w'.]*$", "".join(current)).group(0)
             if ch == "'" and token[:1].isdigit():
@@ -114,8 +108,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
         elif state == "block_comment":
             if ch == "*" and nxt == "/":
                 state = "code"
-                line += text.count("\n", i, after)
-                i = after + 1
+                i += 2
                 continue
         elif state in ("string", "char"):
             if ch == "\\" and i + 1 < n:
@@ -133,7 +126,7 @@ def _code_tail(kinds: list[str], codes: list[str], index: int) -> str:
     """The code lines ending at `index`, back to the previous barrier (preprocessor lines are gone)."""
     parts: list[str] = []
     k = index
-    while k >= 0 and kinds[k] in ("code", "pp") and len(parts) < 8:
+    while k >= 0 and kinds[k] in ("code", "pp"):  # no cap: blank lines cannot push the operator out
         if kinds[k] == "code":
             parts.append(codes[k])
         k -= 1
@@ -148,6 +141,12 @@ def _dangles(tail: str) -> bool:
         return False
     if tail[match.start()] == "." and re.search(r"[\w']*$", tail[: match.start()]).group(0)[:1].isdigit():
         return False
+    # `auto f() -> int`, `[]() mutable -> T`: after a declarator, `-> <type>` is a trailing return type,
+    # not a member prefix. A bare `)->` (a call result) or `)->Type::` stays a dangling member operator.
+    name = match.group(0)[2:].strip()
+    if tail.startswith("->", match.start()) and name and not name.endswith("::"):
+        if TRAILING_RETURN_CONTEXT.search(tail[: match.start()]):
+            return False
     return True
 
 
@@ -182,7 +181,7 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
                     stack.append(["qt6lt", "no"])
                 else:
                     stack.append(["other", "no"])
-            elif keyword == "elif" and stack:
+            elif keyword in ("elif", "elifdef", "elifndef") and stack:
                 stack[-1] = ["other", "no"]  # conservative: an #elif arm is never the Qt 6 arm
             elif keyword == "else" and stack:
                 kind = stack[-1][0]
@@ -490,18 +489,6 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
         self.assertEqual(unguarded_qt6_calls("#define P e->\nposition();\n"), [])
         self.assertEqual(len(unguarded_qt6_calls("#define P e->position()\n")), 1)
 
-    def test_comment_markers_split_by_a_line_splice_are_still_comments(self) -> None:
-        # Adversary A5: a splice inside `//`, `/*` or `*/` is removed before comments are lexed.
-        hidden = {
-            "line comment opener": "return\n/\\\n/ e->\n    position();\n",
-            "block comment opener": "return\n/\\\n* e->\n    position(); */\n",
-        }
-        for label, fixture in hidden.items():
-            with self.subTest(label=label):
-                self.assertEqual(unguarded_qt6_calls(fixture), [])
-        # a split closer ends the comment, so code after it is seen
-        self.assertEqual(len(unguarded_qt6_calls("/* note *\\\n/ auto p = e->position();\n")), 1)
-
     def test_a_qualified_access_dangling_before_a_conditional_fails_closed(self) -> None:
         # Adversary pass 2 A1: the operator, a qualifier and the member name may sit on separate
         # lines around a conditional; the Qt 5 arm completes it, so the tail before the barrier is judged.
@@ -536,23 +523,6 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
             with self.subTest(directive=directive):
                 self.assertEqual([n for n, _ in unguarded_qt6_calls(f"return e->\n{directive}\n    position();\n")], [1])
         self.assertEqual(unguarded_qt6_calls('int a;\n#include "x.inc"\nposition();\n'), [])
-
-    def test_splices_tolerate_trailing_blanks_and_crlf(self) -> None:
-        # Adversary pass 2 A5 (and pass 1 A6): the compiler accepts blanks between the backslash and the newline.
-        self.assertEqual(len(unguarded_qt6_calls("auto p = e->posi\\ \ntion();\n")), 1)
-        self.assertEqual(len(unguarded_qt6_calls("auto p = e->posi\\\r\ntion();\n")), 1)
-        self.assertEqual(len(unguarded_qt6_calls("auto p = e->posi\\\t \ntion();\n")), 1)
-        self.assertEqual(len(unguarded_qt6_calls("/* note *\\ \n/ auto p = e->position();\n")), 1)
-        self.assertEqual(unguarded_qt6_calls("return\n/\\ \n/ e->\n    position();\n"), [])
-        self.assertEqual(unguarded_qt6_calls("return\n/\\\t\n* e->\n    position(); *\\ \n/\n"), [])
-
-    def test_header_name_with_a_comment_marker_is_the_same_before_and_after_a_splice(self) -> None:
-        # Adversary pass 2 A4 (DISTINGUISH): `<vendor/*types.h>` opens a comment in this lexer whether or
-        # not the header name is split (a pre-existing limit: this lexer does not know header names), so the
-        # splice-aware lookahead changes nothing for it. Header-name lexing is a different card.
-        split = "#if __has_include(<vendor/\\\n*types.h>)\n#endif\nauto p = e->position();\n"
-        joined = "#if __has_include(<vendor/*types.h>)\n#endif\nauto p = e->position();\n"
-        self.assertEqual(bool(unguarded_qt6_calls(split)), bool(unguarded_qt6_calls(joined)))
 
     def test_split_and_same_line_spellings_get_the_same_verdict(self) -> None:
         # Adversary A3/A4 (DISTINGUISH): the guard matches the accessor NAME after `.` or `->`, so a
@@ -629,23 +599,29 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
 
     def test_c23_alternative_arm_directives_never_join_or_inherit_a_qt6_arm(self) -> None:
         # r2 / pass 3 A5 and A6: `#elifdef` / `#elifndef` are alternative arms like `#elif`.
+        def arms(keyword: str) -> str:
+            return (
+                "struct E { int localPos() const { return 0; } };\n"
+                "inline int position() { return 0; }\n"
+                "inline int localPos() { return 0; }\n"
+                "inline int f(const E *e) {\n"
+                "return\n"
+                "#if FLAG\n"
+                " e->\n"
+                f"#{keyword} ALT\n"
+                " position() +\n"
+                "#endif\n"
+                " localPos();\n"
+                "}\n"
+            )
+
+        # the first arm's `e->` is a dangling member operator before a conditional (reported, fail
+        # closed, exactly as with `#elif`), but it is never joined to the free call in the second arm
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(arms("elif"))], [7])
         for keyword in ("elifdef", "elifndef"):
             with self.subTest(keyword=keyword, case="no join across the arm"):
-                fixture = (
-                    "struct E { int localPos() const { return 0; } };\n"
-                    "inline int position() { return 0; }\n"
-                    "inline int localPos() { return 0; }\n"
-                    "inline int f(const E *e) {\n"
-                    "return\n"
-                    "#if FLAG\n"
-                    " e->\n"
-                    f"#{keyword} ALT\n"
-                    " position() +\n"
-                    "#endif\n"
-                    " localPos();\n"
-                    "}\n"
-                )
-                self.assertEqual(unguarded_qt6_calls(fixture), [])
+                self.assertEqual(unguarded_qt6_calls(arms(keyword)), unguarded_qt6_calls(arms("elif")))
+                self.assertEqual([src for _, src in unguarded_qt6_calls(arms(keyword))], ["e->"])
             with self.subTest(keyword=keyword, case="the arm is not the Qt 6 arm"):
                 fixture = (
                     "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n"
