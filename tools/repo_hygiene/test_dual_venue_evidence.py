@@ -6113,6 +6113,27 @@ class ForegroundVerifiedGateTests(EvidenceFactory, ModuleMutationMixin, unittest
                 self.assertIn("FOREGROUND_NOT_VERIFIED", receipt["outcomeDetail"])
                 self.assertTrue(receipt["foreground"]["blocks"], receipt["foreground"])
 
+    # r2 adversary pass (44e173b9) A1-A2 and A4-A6: each input verbatim (A2 in the harness's order: its summary closes the log, so the late request precedes it)
+    def test_r2_adversary_inputs_never_read_as_verified(self) -> None:
+        cases = {
+            # A1: a location path that spells a bogus placement eclipses the genuine one in the display parser (observed UNKNOWN on a legacy leg)
+            "A1-placement-eclipsed": (None, E0AE29E4_LINES + ["diagnostic (C:/!build/gui_smoke.window_placement mode=bogus screen=DISPLAY1 verified=1 window=0,0 2560x1600 preview=2560x1600 x/MainWindow.cpp:38448)"]),
+            # A2: a failed request after the placement is not overwritten by a later success
+            "A2-late-success": ("fullscreen", [FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED, "playback_smoke.measured_session id=3", FG_REQ_VERIFIED_2]),
+            # A4: a contradicting field hidden in a parenthesised group the location cutter removes
+            "A4-cut-field": ("fullscreen", [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, FG_SESSION_FOREGROUND + " (foreground_lost_count=1) (C:/!build/MainWindow.cpp:40164)"]),
+            # A5: a non-canonical spelling of the measured session id
+            "A5-session-03": ("fullscreen", [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, FG_SESSION_BACKGROUND.replace("session=3", "session=03")]),
+            # A6: an upper-case key and values outside the app's grammar
+            "A6-case-and-grammar": ("fullscreen", [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2,
+                                                   FG_SESSION_FOREGROUND.replace("foreground_at_begin=1", "FOREGROUND_AT_BEGIN=1") + ' diagnostic="x" extra=']),
+        }
+        for case, (mode, lines) in cases.items():
+            with self.subTest(case=case):
+                _, receipt, _ = self.leg(lines, display_mode=mode)
+                self.assertEqual(receipt["outcome"], "INVALID", f"{case}: {receipt['outcomeDetail']}")
+                self.assertIn("FOREGROUND_NOT_VERIFIED", receipt["outcomeDetail"])
+
     def test_a_request_spelled_inside_another_records_quoted_span_does_not_count(self) -> None:
         forged = 'interaction_trace event=gui_smoke.note text="gui_smoke.foreground_request requested=1 verified=1"'
         _, receipt, _ = self.leg([FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED, forged, FG_SESSION_FOREGROUND])
@@ -6213,7 +6234,9 @@ class ForegroundVerifiedGateTests(EvidenceFactory, ModuleMutationMixin, unittest
         member = '"foreground": ' + json.dumps(self.DC7300AA_BLOCK)
         self.assertEqual(good.count(member), 1)
         texts = {"inner": good.replace(member, member[:-1] + ', "verdict": "VERIFIED"}'),
-                 "outer": good.replace(member, '"foreground": ' + json.dumps(dict(self.DC7300AA_BLOCK, verdict="NOT_VERIFIED")) + ", " + member)}
+                 "outer": good.replace(member, '"foreground": ' + json.dumps(dict(self.DC7300AA_BLOCK, verdict="NOT_VERIFIED")) + ", " + member),
+                 # r2 adversary A3: a last `foreground: null` hid the duplicate from a check that only ran on a non-null parsed block
+                 "outer-last-null": good.replace(member, '"foreground": {"verdict": "NOT_VERIFIED"}, "foreground": null')}
         for case, text in texts.items():
             with self.subTest(case=case):
                 proc = _ps_json(f"$v = Test-DvReceiptValid -Receipt ($env:DVE_RECEIPT_TEXT | ConvertFrom-Json) -RepoRoot '{repo.root}' -ReceiptText $env:DVE_RECEIPT_TEXT\n"
