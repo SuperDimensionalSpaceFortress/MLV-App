@@ -2206,7 +2206,9 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # turns any byte outside printable ASCII into '?', and a job id is a file name, so it has no space), only for a GATED job whose batch token is NOT this one (Get-LeaseBatchToken
         # -cne: the id's "-lb<12 hex>" ending) and never for any batch's close job (Test-LeaseBatchCloseJobId returns before it). A why that is not that one string (padded, null,
         # an array, empty, spaced), names a job of THIS batch, or names a close job is a contradiction the writer cannot produce: no evidence, nothing ends
-        if (-not ($Rec.why -is [string] -and $Rec.why -cmatch '\Ajob=([\x21-\x7E]+)\z')) { return $null }
+        # adversary-2db2556b.json A1: a job id may hold a space inside it (an inbox file "mix42 ba.job.ps1" is a job the agent runs), never at either end (padding: Win32 strips
+        # a trailing space from a file name, and a leading one is refused, failing closed)
+        if (-not ($Rec.why -is [string] -and $Rec.why -cmatch '\Ajob=([\x21-\x7E]|[\x21-\x7E][\x20-\x7E]*[\x21-\x7E])\z')) { return $null }
         $jid = $Matches[1]
         if ($jid -cmatch '-lb([0-9a-f]{12})\z' -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)) { return $null }
         if ($jid -cmatch '\Alease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}\z') { return $null }
@@ -2365,7 +2367,7 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # and error ahead of the sanitized tail)
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
     $tag = $(if ($cls -ceq 'FOREIGN_JOB_IN_LEASE') { "foreignJob=$($f.why)" } else { "agentReason=$($f.endReason)" })
-    LogBest "$cls batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$aeText heldSec=$($f.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
+    LogBest "$cls batch=$($B.batch) leg=$LegName lease=$(([string]$B.leaseId) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') endedUtc=$aeText heldSec=$($f.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
 }
 
 # r4 (Grok G6 on #817): the run's own in-lease waits are checked against the agent's idle bound BEFORE any lease is asked for (the agent script's default here: the running

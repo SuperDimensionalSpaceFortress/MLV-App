@@ -2212,7 +2212,10 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         tok = "0123456789ab"
         cases = {
             "padded": (f"job=leg-lb{tok} ", None), "lead_space": (" job=mix42-ba-picture106-02a08be", None), "null": (None, None), "array": ([f"job=leg-lb{tok}"], None),
-            "array_foreign": (["job=mix42-ba-picture106-02a08be"], None), "empty": ("job=", None), "spaced": ("job=mix42 ba", None), "nojob": ("mix42-ba-picture106-02a08be", None),
+            "array_foreign": (["job=mix42-ba-picture106-02a08be"], None), "empty": ("job=", None), "nojob": ("mix42-ba-picture106-02a08be", None),
+            # adversary-2db2556b.json A1: an inbox job "mix42 ba.job.ps1" is a genuine foreign job (a space inside the id); padding at either end is not
+            "spaced": ("job=mix42 ba", "FOREIGN_JOB_IN_LEASE"), "one_char": ("job=x", "FOREIGN_JOB_IN_LEASE"), "lead_space_id": ("job= mix42", None),
+            "trail_space_id": ("job=mix42 ", None), "spaced_own": (f"job=leg a-lb{tok}", None),
             "own_close": (f"job=lease-batch-close-20261215T071214Z-lb{tok}", None), "other_close": ("job=lease-batch-close-c-lbffffffffffff", None),
             "own": (f"job=dve-leg-a-lb{tok}", None), "tab": ("job=mix42\tba", None),
             "foreign": ("job=mix42-ba-picture106-02a08be", "FOREIGN_JOB_IN_LEASE"), "other_token": ("job=dve-leg-a-lbffffffffffff", "FOREIGN_JOB_IN_LEASE"),
