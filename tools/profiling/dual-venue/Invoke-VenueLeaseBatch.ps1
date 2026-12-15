@@ -2286,7 +2286,7 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     $cls = Get-LeaseAgentEndClass $Ae
     # r2 (adversary-410115c1.json A3): every agent-written field this helper prints is one physical line (a control character, a newline among them, becomes '?'), so each log
     # event stays one line with its UTC prefix, in the detail too
-    $f = @{}; foreach ($k in 'endReason', 'why', 'heldSec', 'wrapperRc', 'releaseRc', 'endedUtc') { $f[$k] = ([string]$Ae.$k) -replace '[\p{Cc}  ]', '?' }
+    $f = @{}; foreach ($k in 'endReason', 'why', 'heldSec', 'wrapperRc', 'releaseRc', 'endedUtc') { $f[$k] = ([string]$Ae.$k) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' }
     # adversary-3bfddea5.json A8: a whole Int32 exit code, as Stop-QuietLease's $p.ExitCode writes it (\z: no trailing newline; TryParse: no 2147483648)
     $wrc = 0
     $released = ($Ae.wrapperRc -is [string] -and $Ae.wrapperRc -cmatch '\A-?[0-9]{1,10}\z' -and [int]::TryParse($Ae.wrapperRc, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$wrc))
