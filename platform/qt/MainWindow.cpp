@@ -11521,11 +11521,36 @@ bool MainWindow::finishPreviewEvidenceSession()
     // r3 (adversary 15359056 A2): no drain and no event dispatch here. Every paint that already happened has been
     // joined; a presentation still waiting for its paint is written unpainted (refused), never waited for.
     if( m_playbackSmokeWrapped ) writer.loop();   // never expected (Loop is forced off); the producer refuses it
+    // r2 continuation (adversary 88dd8c7e A2): the clip must still be held against writers, exactly as it was at the
+    // open; a guard that was lost or whose files moved publishes nothing (the reservation stays empty)
+    const QString sourceRefusal = previewEvidenceSourceGuardRefusal();
+    if( !sourceRefusal.isEmpty() )
+    {
+        writer.abandon( QStringLiteral( "PREVIEW_EVIDENCE_" ) + sourceRefusal );
+        qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
+        return false;
+    }
     // r2 (adversary A3 on 58c1e858): the DLL identity is the module the recon backend actually LOADED (its resolved
     // path), never a path from the environment; no loaded backend leaves it empty, which the producer refuses
     llrpGpuPlaybackReconBackendInfo_t backendInfo;
     memset( &backendInfo, 0, sizeof( backendInfo ) );
-    const bool backendKnown = llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo, 500 ) != 0
+    // r2 continuation (adversary 88dd8c7e A19): the call bounds only its wait for the backend mutex; once it holds it,
+    // it runs the queued releases (a pinned invariant of every acquisition, llrawproc.c), which can take longer. So it
+    // is timed, and a call that ran past its bound is a typed overrun that publishes nothing, never a silent stall.
+    const int backendInfoBoundMs = 500;
+    const int backendInfoSlackMs = 100;   // the trylock loop's own 1 ms sleeps and tick granularity
+    QElapsedTimer backendInfoClock;
+    backendInfoClock.start();
+    const int backendInfoRead = llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo, backendInfoBoundMs );
+    const qint64 backendInfoTookMs = backendInfoClock.elapsed();
+    if( backendInfoTookMs > backendInfoBoundMs + backendInfoSlackMs )
+    {
+        writer.abandon( QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN took_ms=%1 bound_ms=%2" )
+                            .arg( backendInfoTookMs ).arg( backendInfoBoundMs ) );
+        qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
+        return false;
+    }
+    const bool backendKnown = backendInfoRead != 0
                            && backendInfo.available && backendInfo.resolved_path[0] != '\0';
     // r3 (adversary 15359056 A6): the loader falls back to the requested (possibly relative) name when it cannot
     // resolve the module, so only an absolute path that names a module this process has loaded is hashed
@@ -11549,6 +11574,23 @@ bool MainWindow::finishPreviewEvidenceSession()
                              .arg( writer.ignoredOutsidePhase() )
                              .arg( writer.digestSelfCheck() );
     return ok;
+}
+
+QString MainWindow::previewEvidenceSourceGuardRefusal() const
+{
+    // r2 continuation (adversary 88dd8c7e A2): the same two checks the visual-capture path makes before it binds a
+    // source id (held from the open, unchanged since), for the clip that is loaded now
+    if( !visual_capture_source_difference::SourceWriteGuard::excludesExistingWriters() )
+        return QStringLiteral( "SOURCE_GUARD_UNAVAILABLE (this build's guard excludes no writer)" );
+    if( !m_pMlvObject || !m_clipOpenSourceGuard
+     || m_clipOpenSourceStampObject != static_cast<const void *>( m_pMlvObject )
+     || m_clipOpenSourceStampGeneration != static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
+        return QStringLiteral( "SOURCE_NOT_HELD (no open guard for the loaded clip)" );
+    if( !m_clipOpenSourceGuard->held() )
+        return QStringLiteral( "SOURCE_NOT_HELD (the clip could not be held against writers from its open)" );
+    if( !m_clipOpenSourceGuard->unchanged() )
+        return QStringLiteral( "SOURCE_CHANGED (the clip's files moved since its open)" );
+    return QString();
 }
 
 int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
@@ -11656,6 +11698,14 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         {
             err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE CLIP_CHANGED_DURING_OPEN (the opened clip's MLVI is not the one read "
                    "before the open)\n";
+            return 2;
+        }
+        // r2 continuation (adversary 88dd8c7e A2): the run goes on only while the opened clip is held against writers
+        // and unchanged since its open (the visual-capture path's held() / unchanged() checks); else it stops here
+        const QString sourceRefusal = previewEvidenceSourceGuardRefusal();
+        if( !sourceRefusal.isEmpty() )
+        {
+            err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << sourceRefusal << "\n";
             return 2;
         }
         preview_evidence::global().setClip( QStringLiteral( "A" ), loadedToken );
@@ -12467,7 +12517,6 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         // r3 (adversary 15359056 A17): the session's requested scale is the policy decision for the requests it
         // measures, taken now that the clip is open (an Auto policy can change with the loaded clip)
         preview_evidence::global().setRequestedScale( playbackScaleFactorPolicyDecision() );
-        preview_evidence::global().phase( options.previewEvidencePhase );
     }
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old
@@ -12490,6 +12539,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // play window is timed from NOW -- the measured Play then runs the whole requested window rather than the
     // window minus its own start-up cost. Every later wait / switch / verdict below counts from this point.
     playbackClock.restart();
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary 88dd8c7e A1): the phase (and with it fact and
+    // readback intake) opens only now that the measured clock runs; the Play's start-up presents and paints above are
+    // outside it (a paint taken while intake is closed can never prove a row: PreviewPresentationEvidence.h)
+    if( preview_evidence::enabled() ) preview_evidence::global().phase( options.previewEvidencePhase );
 
     // CONTACT-SHEET-PLAYBACK-PARITY-1: arm the in-pass contact sheet on THIS measured Play (owner rule:
     // never replay). noteContactSheetPresentedFrame() grabs the first frame presented at or after each
@@ -14183,6 +14236,17 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         }
     }
 
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 (adversary 15359056 A18/A20): the evidence is written only by a run that
+    // passed every verdict above; any failing exit leaves the reserved file empty, which the producer refuses. Intake
+    // stopped at the measured window's end, so nothing after it (captures, the stop) is in the phase.
+    // r2 continuation (adversary 88dd8c7e A19): before the DONE line, so a run whose evidence was not published never
+    // prints DONE
+    if( preview_evidence::enabled() && !finishPreviewEvidenceSession() )
+    {
+        err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << preview_evidence::global().lastError() << "\n";
+        return 2;
+    }
+
     out << "[GUI-SMOKE] DONE clip=" << inputInfo.absoluteFilePath()
         << " duration_ms=" << durationMs
         << " preamble_ms=" << preambleMs
@@ -14200,15 +14264,6 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     if( !options.contactSheetDir.isEmpty() && options.contactSheetFrames > 0 )
         out << " contact_sheet_frames_written=" << contactSheetFramesWritten;
     out << "\n";
-
-    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 (adversary 15359056 A18/A20): the evidence is written only by a run that
-    // passed every verdict above; any failing exit leaves the reserved file empty, which the producer refuses. Intake
-    // stopped at the measured window's end, so nothing after it (captures, the stop) is in the phase.
-    if( preview_evidence::enabled() && !finishPreviewEvidenceSession() )
-    {
-        err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << preview_evidence::global().lastError() << "\n";
-        return 2;
-    }
     return 0;
 }
 

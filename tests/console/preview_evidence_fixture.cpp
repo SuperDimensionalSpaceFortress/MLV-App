@@ -44,6 +44,7 @@ const char *const kScenarios[] = {
     "good", "stale-paint", "missing-paint", "digest-failure", "bad-aspect", "readback", "capture-readback",
     "silent-fallback", "gl-compute-claim", "cross-clip", "loop", "truncated", "self-check-mismatch",
     "validation-readback", "offscreen-capture-failed", "dll-unresolved",
+    "paint-before-window", "paint-after-window",   // r2 continuation (adversary 88dd8c7e A1)
 };
 
 // The deterministic stand-in image for (clip, frame, actual scale) at the clip's display size, RGBA top row first.
@@ -184,6 +185,49 @@ public:
         present(nextFrame, actual);
     }
 
+    // r2 continuation (adversary 88dd8c7e A1), the opening edge: the Play's start-up paints a frame (paint-per-submit,
+    // inside its present call) before the measured clock starts and the phase opens; its facts arrive inside the phase
+    void presentPaintedBeforePhase(qint64 frame, int actual, const char *mode)
+    {
+        Presentation p;
+        p.serial = m_nextSerial++;
+        p.clipToken = m_writer.clipForSerial(p.serial);
+        p.frame = frame;
+        p.requestedScale = m_scale;
+        p.actualScale = actual;
+        classifyPresentation(RouteKind::TextureNoReadback, false, QString(), &p);
+        m_writer.notePaint(paintOf(p, frame, actual));
+        phase(mode);
+        m_writer.notePresentation(p);
+    }
+
+    // ... and the closing edge: the facts arrive inside the window, intake stops, and the frame's only paint is a held
+    // capture paint (a post-window screenshot) committed by the capture's swap; its readback is not counted
+    void presentCapturedAfterWindow(qint64 frame, int actual)
+    {
+        Presentation p;
+        p.serial = m_nextSerial++;
+        p.clipToken = m_writer.clipForSerial(p.serial);
+        p.frame = frame;
+        p.requestedScale = m_scale;
+        p.actualScale = actual;
+        classifyPresentation(RouteKind::TextureNoReadback, false, QString(), &p);
+        m_writer.notePresentation(p);
+        m_writer.stopIntake();
+        m_writer.holdOffscreenPaint(paintOf(p, frame, actual));
+        m_writer.noteCaptureReadback();   // the capture's glReadPixels: intake is closed, so it is not counted
+        m_writer.commitOffscreenPaint(p.serial);
+    }
+
+    PaintDigest paintOf(const Presentation &p, qint64 frame, int actual) const
+    {
+        const Clip &c = clip(p.clipToken);
+        const std::vector<uint8_t> px = imageFor(c, frame, actual);
+        return PaintDigest{ p.serial, true, QString::fromLatin1(kBasisGpu),
+                            referencePresentedDigest(px.data(), c.width, c.height, c.width * 4), c.width, c.height,
+                            QString() };
+    }
+
     quint64 reserveSerial() { return m_nextSerial++; }
     void captureReadback() { m_writer.noteCaptureReadback(); }
     void loop() { m_writer.loop(); }
@@ -206,7 +250,8 @@ void mainSession(const Args &args, int s, const QString &mutation)
     const int still = 1;               // paused / sought texture frames resolve to 1x
     Script m(args, s, QStringLiteral("main-s%1.jsonl").arg(s), mutation);
     m.open(args.a);
-    m.phase("cold");
+    if ( m.mutation("paint-before-window") ) m.presentPaintedBeforePhase(10, full, "cold");
+    else m.phase("cold");
     if ( m.mutation("stale-paint") )
     {
         m.presentSuperseded(10, 11, full);
@@ -214,7 +259,7 @@ void mainSession(const Args &args, int s, const QString &mutation)
     }
     else
     {
-        m.present(10, full);
+        if ( !m.mutation("paint-before-window") ) m.present(10, full);
         if ( m.mutation("silent-fallback") ) m.present(11, full, RouteKind::Cpu);
         else if ( m.mutation("gl-compute-claim") ) m.present(11, full, RouteKind::TextureNoReadback, true);
         else if ( m.mutation("digest-failure") ) m.present(11, full, RouteKind::TextureNoReadback, false, QString(), 0, true, false);
@@ -253,7 +298,8 @@ void mainSession(const Args &args, int s, const QString &mutation)
         m.present(10, full);
     }
     m.open(args.a);
-    m.present(10, full);
+    if ( m.mutation("paint-after-window") ) m.presentCapturedAfterWindow(10, full);
+    else m.present(10, full);
     if ( m.mutation("loop") ) m.loop();
     if ( !m.mutation("truncated") ) m.end();
 }
@@ -302,6 +348,44 @@ int main(int argc, char **argv)
         const QByteArray loaded = f.open(QIODevice::ReadOnly) ? f.read(52) : QByteArray();
         std::printf("%s\n%s\n", qPrintable(fromPath.isEmpty() ? error : fromPath),
                     qPrintable(clipTokenForMlviBlock(loaded)));
+        return 0;
+    }
+    // r2 continuation (adversary 88dd8c7e A19) --publish-check DIR MODE: one small session through the real end() / abandon(),
+    // MODE whole (every byte accepted), short-write (the disk accepts a prefix, then fails) or abandon (a typed failing
+    // exit). Prints "ok=<0|1> error=<lastError>"; the test then lists DIR.
+    if ( a.size() == 4 && a[1] == QLatin1String("--publish-check") )
+    {
+        const QString mode = a[3];
+        if ( mode != QLatin1String("whole") && mode != QLatin1String("short-write") && mode != QLatin1String("abandon") )
+            return 2;
+        Writer w;
+        SessionHeader h;
+        h.source = QString(40, QLatin1Char('a'));
+        h.host = QStringLiteral("bachelor");
+        h.requestedScale = 1;
+        QString error;
+        if ( !w.open(QDir(a[2]).filePath(QStringLiteral("s.jsonl")), h, &error) )
+        {
+            std::fprintf(stderr, "open: %s\n", qPrintable(error));
+            return 3;
+        }
+        w.clipOpen(QStringLiteral("0123456789abcdef"), 1);
+        w.phase(QStringLiteral("cold"));
+        Presentation p;
+        p.serial = 1;
+        p.clipToken = QStringLiteral("0123456789abcdef");
+        p.frame = 0;
+        p.requestedScale = p.actualScale = 1;
+        classifyPresentation(RouteKind::TextureNoReadback, false, QString(), &p);
+        w.notePresentation(p);
+        bool ok = false;
+        if ( mode == QLatin1String("abandon") ) w.abandon(QStringLiteral("PREVIEW_EVIDENCE_SOURCE_CHANGED (fixture)"));
+        else
+        {
+            if ( mode == QLatin1String("short-write") ) w.setWriteLimitForTest(40);
+            ok = w.end();
+        }
+        std::printf("ok=%d error=%s\n", ok ? 1 : 0, qPrintable(w.lastError()));
         return 0;
     }
     Args args;

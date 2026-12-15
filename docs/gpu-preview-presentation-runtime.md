@@ -9,8 +9,20 @@ change: nothing below runs unless a GUI smoke run passes `--preview-evidence`.
 
 Each process writes one JSONL file in schema `mlvapp.preview-presentation-evidence.v1`
 (`platform/qt/PreviewPresentationEvidence.{h,cpp}`). The file is reserved when the session opens. It is written whole only on
-the run's success exit, after every verdict has passed. Any failing exit leaves the file empty, and the producer
-refuses it. The clip is held from its open (share-read-only), as a visual-capture run holds it.
+the run's success exit, after every verdict has passed and before the `DONE` line. Any failing exit leaves the file
+empty, and the producer refuses it. The session is written to a temporary file beside the reservation and renamed
+over it only once every byte is written (`QSaveFile`), so a short write never leaves a prefix under the final name.
+
+The clip is held from its open (share-read-only), as a visual-capture run holds it. The run checks that open guard
+twice, the same way the visual-capture path does (`held()` and `unchanged()`): right after the open, and again
+before the file is written. A guard that could not be taken ends the run with `SOURCE_NOT_HELD`, files that moved
+since the open with `SOURCE_CHANGED`, and a build whose guard excludes no writer (not Windows) with
+`SOURCE_GUARD_UNAVAILABLE`.
+
+At the end, the backend-info read that names the loaded recon DLL waits at most 500 ms for the backend mutex.
+Once it holds the mutex it also runs the queued releases, which every acquisition must do, so the call is timed.
+A call that takes more than 600 ms ends the run with `PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN took_ms=<n>`, and
+nothing is written.
 
 - **Session record.** Every value is derived inside the process. None comes from an argument.
   - `source` comes from the clean `MLVAPP_BUILDSTAMP_v1` stamp. A dirty or unknown stamp is written as it
@@ -29,8 +41,12 @@ refuses it. The clip is held from its open (share-read-only), as a visual-captur
 - **`clip_open`.** It is written when the clip is loaded. It records the first render request serial the
   clip can receive. A presentation keeps the token of the clip loaded when it was *requested*. A stale
   frame shown after a switch therefore carries the old clip, and the producer refuses it as `CROSS_CLIP`.
-- **`phase`.** The measured Play is recorded as `--preview-evidence-phase` (`cold` or `no-readback`).
-  Presentations before it (open and settle) and after its window belong to no phase and are not taken.
+- **`phase`.** The measured Play is recorded as `--preview-evidence-phase` (`cold` or `no-readback`). The
+  phase opens when the measured clock starts, after the Play has started. Presentations before it (open, settle
+  and the Play's start-up) and after its window belong to no phase and are not taken. A paint made while the
+  phase is closed proves nothing. If its presentation's facts were taken, it joins them with basis `unavailable`
+  and the failure `painted_before_window` or `painted_after_window`, and the producer refuses it. This covers a
+  capture paint committed after the window, whose readback was not counted.
 - **`present`.** It joins two halves of one serial. The two arrive in either order:
   - the facts from `MainWindow::recordPresentedFrame`, which `finishPresentedFrame` calls: serial, original frame, clip, requested and actual
     scale, and backend, route and reason through `preview_evidence::classifyPresentation`;
@@ -78,8 +94,9 @@ row_i  = SHA-256( R,G,B,0xFF for each pixel of image row i, left to right )     
 digest = SHA-256( be32(width) || be32(height) || row_0 || ... || row_{h-1} )
 ```
 
-Only the 32-byte digest is mapped back. If the context has no compute shaders, or the target or digest
-fails, the present is written with basis `unavailable` and the failure. The producer refuses it. No
+Only the 32-byte digest is mapped back. If the context has no compute shaders, or the screen draw itself raised
+a GL error (`gpu_digest_screen_draw_gl_error_0x<code>`), or the target or digest fails, the present is written
+with basis `unavailable` and the failure. The producer refuses it. No
 window, raw texture, synthetic or tail image is ever substituted.
 `preview_evidence::referencePresentedDigest` is the CPU reference. The Python test re-implements it
 independently.
@@ -134,8 +151,10 @@ which links the app's writer unchanged.
 - **Good set.** All 24 rows are proven and pass the deployed `check_preview`.
 - **Failure scenarios.** Each one costs its cell or its session with the expected code: stale or missing
   paint, failed GPU digest, off-aspect size, processing or capture readback in no-readback, silent CPU
-  fallback, GL compute claimed as CUDA, stale cross-clip frame, loop, truncation, unapproved clip, and
-  unverified footage.
+  fallback, GL compute claimed as CUDA, stale cross-clip frame, loop, truncation, unapproved clip,
+  unverified footage, and a paint before or after the measured window.
+- **Publishing.** With the fixture, `--publish-check` runs the writer's real `end()` and `abandon()`. A whole
+  session is published; a short write and an abandoned session leave only the empty reservation.
 - **Fixture drift.** With `MLVAPP_PREVIEW_EVIDENCE_FIXTURE` set to a built fixture, the test regenerates
   every session and requires byte-identical output. Regenerate after a writer change with `--regenerate`.
 

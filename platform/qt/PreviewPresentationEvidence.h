@@ -171,7 +171,9 @@ public:
     /* r2 (adversary A2 on 58c1e858): a paint drawn inside an offscreen capture reaches the screen only if the capture's
      * swap happens. Its paint is held, committed after that swap, and dropped when the capture fails, so a frame that
      * never reached the screen can never discharge its presentation. */
-    void holdOffscreenPaint(const PaintDigest &d) { m_heldPaint = d; m_heldPaintValid = true; }
+    /* r2 continuation (adversary 88dd8c7e A1): a paint held while intake is closed stays outside the window even if
+     * its commit comes after a phase opens */
+    void holdOffscreenPaint(const PaintDigest &d) { m_heldPaint = d; m_heldPaintValid = true; markIfOutsideWindow(&m_heldPaint); }
     /* swappedSerial: the serial the capture's swap put on screen; a held paint of any other serial is dropped */
     void commitOffscreenPaint(quint64 swappedSerial);
     void dropOffscreenPaint() { m_heldPaintValid = false; }
@@ -185,14 +187,28 @@ public:
     void seek(qint64 targetFrame, quint64 requestSerial);
     void pause(qint64 frame);
     void loop();   // written only if a loop ever happens: the producer refuses the whole session
+    /* r2 continuation (adversary 88dd8c7e A19): the session is published whole or not at all. end() writes it to a
+     * temporary file beside the reserved one and renames it over the reservation only once every byte is written
+     * (QSaveFile), so a short write leaves the reservation empty and no prefix under the final name. */
     bool end();
+    /* A failing exit with a typed reason: nothing is written, the reservation stays empty (the producer refuses it). */
+    void abandon(const QString &reason);
+    /* Test seam only (tests/console/preview_evidence_fixture.cpp): end() hands the file system only the first `bytes`
+     * of the session, as a disk that accepts a prefix and then fails. Negative (the default) writes everything. */
+    void setWriteLimitForTest(qint64 bytes) { m_writeLimitForTest = bytes; }
 
     /* Presentation facts are taken only while a phase is open and intake has not been stopped: a presentation
-     * outside every phase belongs to no row (open/settle frames before the first phase, frames after the window). */
+     * outside every phase belongs to no row (open/settle frames before the first phase, frames after the window).
+     * r2 continuation (adversary 88dd8c7e A1): a paint taken while intake is closed is not dropped silently either:
+     * it reaches the join as a failed digest ("painted_before_window" / "painted_after_window"), so a presentation
+     * whose only paint happened outside the measured window -- a held capture paint committed after stopIntake, whose
+     * readback the closed intake did not count, included -- is written with a typed unavailable digest that the
+     * producer refuses, never as a proven frame. */
     void notePresentation(const Presentation &p);
     void notePaint(const PaintDigest &d);
-    void stopIntake() { m_intakeOpen = false; }
+    void stopIntake() { if ( m_intakeOpen ) m_intakeStopped = true; m_intakeOpen = false; }
     bool intakeOpen() const { return m_file.isOpen() && m_intakeOpen; }
+    int paintsOutsideWindow() const { return m_paintsOutsideWindow; }
 
     /* The GPU digest's self-check, once per session and only in a `cold` phase (never in `no-readback`): the presenter
      * reads its digest target back one time (counted as a capture readback) and compares the GPU digest with
@@ -221,6 +237,7 @@ public:
 private:
     void write(QJsonObject record);
     void writeEmitted(const PresentJoin::Emitted &e);
+    void markIfOutsideWindow(PaintDigest *paint);
 
     QFile m_file;
     SessionHeader m_header;
@@ -233,7 +250,10 @@ private:
     int m_presentsWritten = 0;
     int m_unpaintedWritten = 0;
     int m_ignoredOutsidePhase = 0;
+    int m_paintsOutsideWindow = 0;
+    qint64 m_writeLimitForTest = -1;
     bool m_intakeOpen = false;
+    bool m_intakeStopped = false;   // the measured window ended (stopIntake after a phase)
     QString m_phase;
     QString m_selfCheck;          // "" not run, "match", or the failure
     bool m_digestUntrusted = false;

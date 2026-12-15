@@ -2407,6 +2407,8 @@ private:
     // (preview_evidence::global()); called from finishPresentedFrame only while that writer is open.
     bool openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &options, QString *tokenA, QString *reason );
     bool finishPreviewEvidenceSession();
+    // r2 (adversary 88dd8c7e A2): empty while the loaded clip's open guard is held and unchanged, else the typed reason
+    QString previewEvidenceSourceGuardRefusal() const;
     void notePreviewEvidencePresentation( uint64_t displayFrame,
                                           const RenderFrameThread::ReadyFrame &readyFrame,
                                           const PresentationRequestContext &requestContext,

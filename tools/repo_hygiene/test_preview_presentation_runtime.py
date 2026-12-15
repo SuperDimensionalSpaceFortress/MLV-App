@@ -62,6 +62,10 @@ SCENARIOS = {
     "validation-readback": ("noreadback-s2.jsonl", "READBACK", (2, "no-readback")),
     "offscreen-capture-failed": ("main-s2.jsonl", "MISSED_PRESENT", "session"),
     "dll-unresolved": ("main-s2.jsonl", "UNBOUND_BINARY", "session"),
+    # r2 continuation (adversary 88dd8c7e A1): a paint outside the measured window -- before the phase opened, or a
+    # held capture paint committed after intake stopped -- reaches its presentation as a typed unavailable digest
+    "paint-before-window": ("main-s2.jsonl", "SUBSTITUTE_IMAGE", (2, "cold")),
+    "paint-after-window": ("main-s2.jsonl", "SUBSTITUTE_IMAGE", (2, "aba")),
 }
 
 
@@ -274,6 +278,22 @@ class FailureScenarioTests(unittest.TestCase):
         s = gpm.load_session(GOLDEN / "dll-unresolved" / "main-s2.jsonl")
         self.assertEqual(s["head"]["dll_sha256"], "")
 
+    def test_a1_a_paint_before_the_window_never_proves_a_row(self):   # r2 continuation, 88dd8c7e A1 opening edge
+        self.assert_costs("paint-before-window")
+        s = gpm.load_session(GOLDEN / "paint-before-window" / "main-s2.jsonl")
+        first = next(e for e in s["events"] if e["kind"] == "present")
+        self.assertEqual((first["frame"], first["painted_serial"] == first["serial"]), (10, True))
+        self.assertEqual(first["digest"], {"basis": "unavailable", "failure": "painted_before_window"})
+
+    def test_a1_a_capture_paint_after_the_window_is_refused_not_uncounted(self):   # 88dd8c7e A1 closing edge
+        self.assert_costs("paint-after-window")
+        s = gpm.load_session(GOLDEN / "paint-after-window" / "main-s2.jsonl")
+        last = [e for e in s["events"] if e["kind"] == "present"][-1]
+        self.assertEqual((last["frame"], last["painted_serial"] == last["serial"]), (10, True))
+        self.assertEqual(last["digest"], {"basis": "unavailable", "failure": "painted_after_window"})
+        # the capture's readback happened with intake closed: not counted, so its paint cannot prove the row either
+        self.assertEqual(s["events"][-1]["capture_readbacks"], 1)
+
     def test_the_self_check_runs_once_in_cold_and_never_in_no_readback(self):
         for s in good_sessions():
             phases = [e for e in s["events"] if e["kind"] in ("phase", "end")]
@@ -434,16 +454,77 @@ class AppWiringContractTests(unittest.TestCase):
         smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
         self.assertEqual(smoke.count("finishPreviewEvidenceSession()"), 1)
         finish = smoke.index("finishPreviewEvidenceSession()")
-        # r3 (15359056 A18): after the last verdict and the DONE line, immediately before the success return
-        self.assertLess(smoke.index('out << "[GUI-SMOKE] DONE clip="'), finish)
-        self.assertEqual(smoke[finish:].count("return 0;"), 1)
-        self.assertNotIn("return 0;", smoke[smoke.index('out << "[GUI-SMOKE] DONE clip="'):finish])
+        done = smoke.index('out << "[GUI-SMOKE] DONE clip="')
+        # r3 (15359056 A18): after the last verdict; r2 continuation (88dd8c7e A19): BEFORE the DONE line, so a run whose
+        # evidence was not published never prints DONE, and nothing returns success between them
+        self.assertLess(finish, done)
+        self.assertNotIn("return 0;", smoke[finish:done])
+        self.assertEqual(smoke[done:].count("return 0;"), 1)
+        for verdict in ("return 14;", "return 10;", "return 9;", "return 8;"):
+            self.assertNotIn(verdict, smoke[finish:], verdict)   # every failing verdict is decided before the end
         self.assertLess(smoke.index("preview_evidence::global().stopIntake();"),
                         smoke.index("const qint64 playedMs = playbackClock.elapsed();"))
-        # r3 (15359056 A2): the end dispatches no events and waits for nothing
+        # r3 (15359056 A2): the end dispatches no events and waits for nothing (it times one bounded call, below)
         body = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         self.assertNotIn("processEvents", body)
-        self.assertNotIn("elapsed()", body)
+        self.assertIsNone(re.search(r"\bwhile\s*\(|\bfor\s*\(|Sleep\(|msleep\(", body))
+
+    def test_a1_the_phase_opens_only_once_the_measured_clock_runs(self):   # r2 continuation, 88dd8c7e A1
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        phase = smoke.index("preview_evidence::global().phase( options.previewEvidencePhase );")
+        self.assertEqual(smoke.count("preview_evidence::global().phase("), 1)
+        play = smoke.index('programmaticPlay( "gui-smoke-measured"')
+        clock = smoke.index("playbackClock.restart();", play)
+        self.assertLess(play, clock)
+        self.assertLess(clock, phase)
+        self.assertNotIn("processEvents", smoke[clock:phase])
+        header = (ROOT / "platform" / "qt" / "PreviewPresentationEvidence.h").read_text(encoding="utf-8")
+        self.assertIn("markIfOutsideWindow(&m_heldPaint);", header)   # a held capture paint is marked when taken
+        writer = (ROOT / "platform" / "qt" / "PreviewPresentationEvidence.cpp").read_text(encoding="utf-8")
+        note = _function_body(writer, "void Writer::notePaint(")
+        self.assertLess(note.index("markIfOutsideWindow(&paint);"), note.index("m_join.notePaint("))
+
+    def test_a2_the_evidence_run_checks_the_open_guard_held_and_unchanged(self):   # r2 continuation, 88dd8c7e A2
+        guard = _function_body(self.MAIN, "QString MainWindow::previewEvidenceSourceGuardRefusal(")
+        for needle in ("SourceWriteGuard::excludesExistingWriters()", "m_clipOpenSourceGuard->held()",
+                       "m_clipOpenSourceGuard->unchanged()", "m_clipOpenSourceStampObject != static_cast<const void *>( m_pMlvObject )",
+                       "m_clipLifecycleBarrier.generation()"):
+            self.assertIn(needle, guard)
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        check = smoke.index("previewEvidenceSourceGuardRefusal()")
+        self.assertLess(smoke.index("openMlvSet( QStringList() << inputInfo.absoluteFilePath() );"), check)
+        self.assertLess(check, smoke.index("preview_evidence::global().clipOpen( loadedToken"))
+        self.assertIn("return 2;", smoke[check:check + 300])
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        at = finish.index("previewEvidenceSourceGuardRefusal()")
+        self.assertIn("writer.abandon(", finish[at:at + 300])
+        self.assertLess(at, finish.index("writer.end()"))
+
+    def test_a18_a_failed_screen_draw_is_never_a_digest(self):   # r2 continuation, 88dd8c7e A18
+        paint = _function_body(self.WINDOW, "void GpuDisplayWindow::paintGL(")
+        drain = paint.index("for ( int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i ) {}")
+        self.assertLess(drain, paint.index("glClear(GL_COLOR_BUFFER_BIT);"))   # before the screen's own clear
+        screen = paint.index("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);")
+        read = paint.index("const GLenum evidenceScreenDrawError = evidenceDigest ? glGetError() : GL_NO_ERROR;")
+        target = paint.index("m_presentedDigest.drawToTarget(")
+        self.assertLess(screen, read)
+        self.assertLess(read, target)
+        self.assertIn("gpu_digest_screen_draw_gl_error_0x", paint[read:target])
+        self.assertIn("else if ( evidenceDigest )", paint[read:target])   # the copy is drawn only after a clean screen draw
+
+    def test_a19_the_backend_info_call_is_bounded_or_a_typed_overrun(self):   # r2 continuation, 88dd8c7e A19
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        call = finish.index("llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo, backendInfoBoundMs )")
+        over = finish.index("if( backendInfoTookMs > backendInfoBoundMs + backendInfoSlackMs )")
+        self.assertLess(call, over)
+        self.assertIn("PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN", finish[over:over + 400])
+        self.assertIn("writer.abandon(", finish[over:over + 400])
+        self.assertLess(over, finish.index("writer.end()"))
+        writer = (ROOT / "platform" / "qt" / "PreviewPresentationEvidence.cpp").read_text(encoding="utf-8")
+        end = _function_body(writer, "bool Writer::end(")
+        self.assertIn("QSaveFile save(path);", end)
+        self.assertIn("save.cancelWriting();", end)
+        self.assertNotIn("m_file.write(", end)   # the reservation itself is never written to
 
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)
@@ -455,6 +536,35 @@ class AppWiringContractTests(unittest.TestCase):
             out = subprocess.run([exe, "--token-of", str(clip)], check=True, capture_output=True, text=True,
                                  timeout=60).stdout.split()
         self.assertEqual(out, [A, A])
+
+
+class PublishTests(unittest.TestCase):
+    """r2 continuation (adversary 88dd8c7e A19): the writer's real end() / abandon() through the fixture."""
+
+    def publish(self, mode: str) -> tuple[str, list[tuple[str, int]]]:
+        exe = os.environ.get(FIXTURE_ENV)
+        if not exe or not Path(exe).is_file():
+            self.skipTest(f"SKIP no preview_evidence_fixture: set {FIXTURE_ENV}")
+        with tempfile.TemporaryDirectory() as t:
+            out = subprocess.run([exe, "--publish-check", t, mode], check=True, capture_output=True, text=True,
+                                 timeout=60).stdout.strip()
+            return out, sorted((p.name, p.stat().st_size) for p in Path(t).iterdir())
+
+    def test_a_whole_session_is_published_under_the_final_name(self):
+        out, files = self.publish("whole")
+        self.assertEqual(out, "ok=1 error=")
+        self.assertEqual([n for n, _ in files], ["s.jsonl"])
+        self.assertGreater(files[0][1], 0)
+
+    def test_a_short_write_leaves_only_the_empty_reservation(self):
+        out, files = self.publish("short-write")
+        self.assertEqual(out, "ok=0 error=PREVIEW_EVIDENCE_WRITE_FAILED")
+        self.assertEqual(files, [("s.jsonl", 0)])   # no prefix under the final name, no temporary file left
+
+    def test_an_abandoned_session_leaves_the_empty_reservation_with_its_reason(self):
+        out, files = self.publish("abandon")
+        self.assertEqual(out, "ok=0 error=PREVIEW_EVIDENCE_SOURCE_CHANGED (fixture)")
+        self.assertEqual(files, [("s.jsonl", 0)])
 
 
 class FixtureDriftTests(unittest.TestCase):

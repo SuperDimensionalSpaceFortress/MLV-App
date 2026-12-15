@@ -3690,6 +3690,12 @@ void GpuDisplayWindow::paintGL()
 {
     // The GL window paints the preview outside the QGraphicsView: same preview paint sink.
     const preview_paint_timing::Scope paintTiming;
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary 88dd8c7e A18), opt-in evidence only: an error left by
+    // an earlier call is not this paint's (bounded: a lost context repeats one forever), so the screen draw's own result
+    // can be read below
+    const bool evidenceSession = preview_evidence::enabled();
+    if ( evidenceSession )
+        for ( int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i ) {}
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
@@ -3793,10 +3799,15 @@ void GpuDisplayWindow::paintGL()
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D2), opt-in evidence only: the same draw, same program, uniforms, texture
     // and LUTs, into a target of exactly the display size (no letterbox; the label and bar below are never in it).
-    const bool evidenceDigest = preview_evidence::enabled() && m_pendingPresentationSerialValid;
+    const bool evidenceDigest = evidenceSession && m_pendingPresentationSerialValid;
     bool evidenceTargetDrawn = false;
     QString evidenceDigestFailure;
-    if ( evidenceDigest )
+    // r2 continuation (adversary 88dd8c7e A18): the screen's own clear, upload and draw must have succeeded; the target
+    // copy below is a fresh draw, so its digest can never stand in for a screen draw that failed
+    const GLenum evidenceScreenDrawError = evidenceDigest ? glGetError() : GL_NO_ERROR;
+    if ( evidenceDigest && evidenceScreenDrawError != GL_NO_ERROR )
+        evidenceDigestFailure = QStringLiteral("gpu_digest_screen_draw_gl_error_0x%1").arg(evidenceScreenDrawError, 0, 16);
+    else if ( evidenceDigest )
     {
         static const float fullTarget[16] = {
             -1.0f,  1.0f, 0.0f, 0.0f,

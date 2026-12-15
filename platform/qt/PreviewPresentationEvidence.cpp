@@ -8,6 +8,7 @@
 #include <QJsonDocument>
 #include <QJsonValue>
 #include <QRegularExpression>
+#include <QSaveFile>
 
 namespace preview_evidence
 {
@@ -152,10 +153,32 @@ bool Writer::end()
     QByteArray all = QJsonDocument(head).toJson(QJsonDocument::Compact);   // the session record carries no seq
     all.append('\n');
     all.append(m_records);
-    if ( m_file.write(all) != all.size() || !m_file.flush() ) m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
-    m_file.close();
     m_records.clear();
+    // r2 continuation (adversary 88dd8c7e A19): the reservation is closed empty first (a rename cannot replace a file
+    // this process still holds open); the session goes to a temporary file beside it, which replaces the reservation
+    // only after every byte was written. Any failure discards the temporary file and leaves the reservation empty.
+    const QString path = m_file.fileName();
+    m_file.close();
+    QSaveFile save(path);
+    bool written = save.open(QIODevice::WriteOnly);
+    if ( written )
+    {
+        const QByteArray out = m_writeLimitForTest >= 0 ? all.left(static_cast<int>(m_writeLimitForTest)) : all;
+        written = save.write(out) == all.size();   // a prefix is a failure, whatever the device reported
+        if ( !written ) save.cancelWriting();
+    }
+    if ( !save.commit() || !written ) m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
     return m_error.isEmpty();
+}
+
+void Writer::abandon(const QString &reason)
+{
+    if ( !m_file.isOpen() ) return;
+    m_intakeOpen = false;
+    m_heldPaintValid = false;
+    m_records.clear();
+    m_file.close();   // nothing was ever written to the reservation: it stays empty
+    m_error = reason.isEmpty() ? QStringLiteral("PREVIEW_EVIDENCE_ABANDONED") : reason;
 }
 
 void Writer::notePresentation(const Presentation &p)
@@ -173,6 +196,7 @@ void Writer::notePaint(const PaintDigest &d)
 {
     if ( !m_file.isOpen() ) return;
     PaintDigest paint = d;
+    markIfOutsideWindow(&paint);
     if ( m_digestUntrusted && paint.ok )
     {
         paint.ok = false;
@@ -180,6 +204,17 @@ void Writer::notePaint(const PaintDigest &d)
         paint.failure = QStringLiteral("gpu_digest_self_check_") + m_selfCheck;
     }
     m_join.notePaint(paint, [this](const PresentJoin::Emitted &e) { writeEmitted(e); });
+}
+
+void Writer::markIfOutsideWindow(PaintDigest *paint)
+{
+    // r2 continuation (adversary 88dd8c7e A1): outside the measured window a paint proves nothing; it still joins its
+    // presentation, as a typed failure, so that presentation is refused instead of discharged or silently dropped
+    if ( m_intakeOpen || paint->serial == 0 || paint->failure.startsWith(QLatin1String("painted_")) ) return;
+    paint->ok = false;
+    paint->sha256.clear();
+    paint->failure = m_intakeStopped ? QStringLiteral("painted_after_window") : QStringLiteral("painted_before_window");
+    ++m_paintsOutsideWindow;
 }
 
 void Writer::writeEmitted(const PresentJoin::Emitted &e)
