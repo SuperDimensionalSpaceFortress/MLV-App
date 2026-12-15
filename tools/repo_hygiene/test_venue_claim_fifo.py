@@ -2414,12 +2414,13 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         # READY ticket inside that window got BUSY or a truncated body, took it for not ready, made itself head and took the claim. The REAL writer runs in one process while
         # a younger waiter requests the claim in another, over and over: the younger one must never be granted while the older ready ticket stands in the line.
         # CI-FLAKE-VENUE-CLAIM-FIFO-REQUEST-COUNT-1: the race being exercised is proved by COUNTED steps, not by how many requests fit in a 10 s window (a loaded hosted runner fit 5:
-        # merge_group run 49045715112, "5 not greater than 10"). The waiter drops q\<n>.start right before its n-th request and q\<n>.end right after it. The updater probes those
-        # markers itself, right before and right after each of its own rewrites, and credits request n to an OK rewrite when n had not ended before the rewrite began and had started
-        # by the time it returned (their spans overlap; no publish lag: the updater never reports a rewrite it did not bracket itself). When it has 21 OK rewrites and 11 credited
-        # requests it drops `enough`, and keeps rewriting until the waiter's stop file. The waiter asks until `enough` (and for at least the old 10 s, so a fast host races as long as
-        # before). Its 90 s and the updater's 150 s are safety bounds: nothing done past one is counted, and the test then FAILS on the exit reason: a race that did not happen fails.
-        ready, done, enough = self.case / "updater-ready.txt", self.case / "updater-done.txt", self.case / "updater-enough.txt"
+        # merge_group run 49045715112, "5 not greater than 10"). The waiter writes q\<n>.start right before its n-th request and q\<n>.end right after it. The updater looks for them
+        # itself: request n is credited to an OK rewrite only when n.start already existed BEFORE the rewrite began and n.end did not exist yet AFTER it returned, so the whole rewrite
+        # ran between the two markers that bracket request n (nothing else runs between them). The waiter counts a credited request only when it reached the FIFO head decision (a
+        # TICKET_PHASE_BUSY return is queued before it), and asks until 11 such requests and 21 OK rewrites (and for at least the old 10 s, so a fast host races as long as before).
+        # 90 s is a safety bound: 'enough' is judged on a clock read AFTER the evidence was seen, so evidence seen past 90 s gives 'safety' and the test FAILS: a race that did not
+        # happen still fails. The updater has no time bound of its own: it runs (owning the older ticket) until the waiter's stop file, and tearDown kills it if the waiter never writes it.
+        ready, done, ok21 = self.case / "updater-ready.txt", self.case / "updater-done.txt", self.case / "updater-ok21.txt"
         stop, q = self.case / "waiter-stop.txt", self.case / "q"
         q.mkdir()
         updater = self.case / "updater.ps1"
@@ -2428,43 +2429,45 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
             f"Import-Module '{MODULE}' -Force -DisableNameChecking\n"
             f"$A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir '{self.claims}' -StaleAfterSec 600\n"
             f"[IO.File]::WriteAllText('{ready}', '1')\n"
-            "$clock = [Diagnostics.Stopwatch]::StartNew(); $ok = 0; $other = 0; $credited = 0; $last = 0; $ended = 0; $started = 0\n"
-            f"while (-not (Test-Path -LiteralPath '{stop}') -and $clock.Elapsed.TotalSeconds -lt 150) {{\n"
-            f"  while (Test-Path -LiteralPath ('{q}\\' + ($ended + 1) + '.end')) {{ $ended++ }}\n"   # every request up to $ended had ended BEFORE this rewrite began
+            "$ok = 0; $other = 0; $credited = 0; $started = 0; $ended = 0\n"
+            f"while (-not (Test-Path -LiteralPath '{stop}')) {{\n"
+            f"  while (Test-Path -LiteralPath ('{q}\\' + ($started + 1) + '.start')) {{ $started++ }}\n"   # request $started had started BEFORE this rewrite begins
             "  $res = Update-VenueTicket -Ticket $A -Phase 'waiting'\n"
-            f"  while (Test-Path -LiteralPath ('{q}\\' + ($started + 1) + '.start')) {{ $started++ }}\n"   # every request up to $started had started BEFORE this rewrite returned
-            "  if ($clock.Elapsed.TotalSeconds -ge 150) { break }\n"   # a rewrite that returned past the safety bound is not counted
-            "  if ($res -ceq 'OK') { $ok++; for ($n = [Math]::Max($ended, $last) + 1; $n -le $started; $n++) { $credited++; $last = $n } } else { $other++ }\n"
-            f"  if ($ok -ge 21 -and $credited -ge 11 -and -not (Test-Path -LiteralPath '{enough}')) {{ [IO.File]::WriteAllText('{enough}', '1') }}\n"
+            f"  while (Test-Path -LiteralPath ('{q}\\' + ($ended + 1) + '.end')) {{ $ended++ }}\n"   # every request after $ended had NOT ended when this rewrite had returned
+            "  if ($res -cne 'OK') { $other++; continue }\n"
+            "  $ok++\n"
+            f"  if ($ok -eq 21) {{ [IO.File]::WriteAllText('{ok21}', '1') }}\n"
+            f"  if ($started -gt $ended -and -not (Test-Path -LiteralPath ('{q}\\' + $started + '.c'))) {{ [IO.File]::WriteAllText('{q}\\' + $started + '.c', ''); $credited++ }}\n"   # the whole OK rewrite ran inside request $started
             "}\n"
             f"[IO.File]::WriteAllText('{done}', ('{{0}} {{1}} {{2}}' -f $ok, $other, $credited))\n", encoding="utf-8")
         p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._children.append(p)
-        t0 = time.time()
-        while not ready.exists() and time.time() - t0 < 60:
+        t0 = time.monotonic()
+        while not ready.exists() and time.monotonic() - t0 < 60:
             time.sleep(0.1)
         self.assertTrue(ready.exists(), "the updater process never started")
         r = self.ps(f"""
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-$n = 0; $wins = 0; $exit = ''; $sw = [Diagnostics.Stopwatch]::StartNew()
+$n = 0; $wins = 0; $exit = ''; $counted = 0; $pending = [System.Collections.Generic.List[int]]::new(); $sw = [Diagnostics.Stopwatch]::StartNew()
 while ($true) {{
-  if ($sw.Elapsed.TotalSeconds -ge 90) {{ $exit = 'safety'; break }}   # checked first: enough evidence that arrived past the bound does not count
-  if (Test-Path -LiteralPath '{done}') {{ $exit = 'updater-ended'; break }}
-  if ($sw.Elapsed.TotalSeconds -ge 10 -and (Test-Path -LiteralPath '{enough}')) {{ $exit = 'enough'; break }}
+  foreach ($k in @($pending)) {{ if (Test-Path -LiteralPath ('{q}\\' + $k + '.c')) {{ $counted++; [void]$pending.Remove($k) }} elseif ($k -lt $n - 3) {{ [void]$pending.Remove($k) }} }}   # a credit not seen within 3 requests is dropped: an undercount, never an overcount
+  if ($sw.Elapsed.TotalSeconds -ge 90) {{ $exit = 'safety'; break }}
+  if ($counted -ge 11 -and (Test-Path -LiteralPath '{ok21}') -and $sw.Elapsed.TotalSeconds -ge 10) {{ $exit = $(if ($sw.Elapsed.TotalSeconds -lt 90) {{ 'enough' }} else {{ 'safety' }}); break }}   # judged on a clock read AFTER the evidence was seen
   $n++
   [IO.File]::WriteAllText('{q}\\' + $n + '.start', '')
   $r = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
   [IO.File]::WriteAllText('{q}\\' + $n + '.end', '')
   if ($r.granted) {{ $wins++; [void](Release-VenueClaim -Venue bachelor -Nonce $r.claim.nonce -ClaimDir $d) }}   # the older owner runs until the stop file below, so every grant here passed a live older READY ticket
+  elseif ($r.state -ceq 'QUEUED' -and [string]$r.note -ceq '') {{ $pending.Add($n) }}   # this request reached the FIFO head decision
 }}
 [IO.File]::WriteAllText('{stop}', '1')
-[pscustomobject]@{{ requests = $n; wins = $wins; exit = $exit; elapsed = $sw.Elapsed.TotalSeconds }} | ConvertTo-Json -Compress
+[pscustomobject]@{{ requests = $n; counted = $counted; wins = $wins; exit = $exit; elapsed = $sw.Elapsed.TotalSeconds }} | ConvertTo-Json -Compress
 """)
         p.wait(timeout=60)
         ok, other, credited = (int(x) for x in done.read_text(encoding="utf-8").split())
-        self.assertEqual(r["exit"], "enough", f"the race was not exercised: the waiter stopped on {r['exit']!r} before 21 OK rewrites and 11 credited requests ({r}; ok={ok} other={other} credited={credited})")
+        self.assertEqual(r["exit"], "enough", f"the race was not exercised: the waiter stopped on {r['exit']!r} before 11 credited head decisions and 21 OK rewrites ({r}; ok={ok} other={other} credited={credited})")
         self.assertGreater(ok, 20, f"the older ticket was hardly rewritten: the race was not exercised ({r}; credited={credited})")
-        self.assertGreater(credited, 10, f"fewer than 11 of the younger waiter's requests overlapped an OK rewrite of the older ticket: the race was not exercised ({r}; ok={ok})")
+        self.assertGreater(r["counted"], 10, f"fewer than 11 of the younger waiter's head decisions had a whole OK rewrite of the older ticket inside them: the race was not exercised ({r}; ok={ok})")
         self.assertEqual(r["wins"], 0, f"the younger waiter took the claim {r['wins']} times in {r['requests']} requests while the older READY ticket was being rewritten")
 
     FLIP_BUSY = """
