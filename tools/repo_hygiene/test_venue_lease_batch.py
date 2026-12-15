@@ -327,6 +327,9 @@ function Add-FakeAgentEnd([string]$Token, [string]$LeaseId) {
         'array' { $rec['endReason'] = @($reason) }
         'token' { $rec['token'] = 'ffffffffffff' }
         'lease' { $rec['leaseId'] = "$LeaseId-other" }
+        # adversary-410115c1.json A2: a line for this token and lease that is not the agent's receipt (another schema), or carries none
+        'schema' { $rec['schema'] = 'unrelated-receipt.v1' }
+        'noschema' { $rec.Remove('schema') }
     }
     $line = $rec | ConvertTo-Json -Compress
     if ($env:FAKE_AE_SHAPE -eq 'nonobj') { $line = "[$line]" }
@@ -1918,7 +1921,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # adversary-3e8ec199.json A2: dupkey, the endReason member named twice (["other-job"] then "other-job"): ConvertFrom-Json keeps the last, so it read as one scalar
         # adversary-48823ce9.json A1: dupscalar, endReason and wrapperRc each named twice with two scalars (closed / other-job, still-running / 0): a line that names a member
         # twice is no record (Read-VenueLeaseBatchReceipt, Test-VenueJsonMemberNamedTwice)
-        for shape in ("array", "dupkey", "dupscalar", "token", "lease", "nonobj", "unknown", "none"):
+        # adversary-410115c1.json A2: schema / noschema, a non-idle end on a line that is not the agent's own receipt (mlv-agent-lease-batch.v1)
+        for shape in ("array", "dupkey", "dupscalar", "schema", "noschema", "token", "lease", "nonobj", "unknown", "none"):
             with self.subTest(shape=shape):
                 self.setUp()
                 env = {**self.FJ_R1, "FAKE_AE_BUSY_PROBES": "1", "FAKE_AE_SHAPE": shape}
@@ -1964,7 +1968,33 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual((b1["endReason"], b1["legsAttempted"]), ("FOREIGN_JOB_IN_LEASE", 0), b1)
         self.assertIn("after a busy probe (GATE_BUSY) roomSec=", b1["endDetail"], "the room-short detail is kept, the agent's end appended to it")
         self.assertIn("endReason=other-job", b1["endDetail"])
+        # adversary-410115c1.json A4: the room-short decision and the agent's end were both found, their order is not: the detail and the line name none
+        log = "\n".join(self._log_lines())
+        self.assertNotIn("came after", b1["endDetail"])
+        self.assertNotIn("came after the agent", log)
+        self.assertIn("found at the room-short batch end", b1["endDetail"])
         self.assertEqual((b2["endReason"], b2["legsRan"]), ("ALL_LEGS_DONE", 1), b2)
+
+    def test_foreign_job_admit_adv5_agent_text_stays_one_line_and_a_bare_date_is_no_instant(self) -> None:
+        # adversary-410115c1.json A3: a why with a newline in it (JSON "\n") must not split the event: every batch.log line keeps its UTC prefix, the control character becomes '?'
+        # adversary-410115c1.json A5: an endedUtc that is a bare date (no time, no zone) parses as midnight: it is no instant, so the lease's end is not moved and the text shows it
+        for case, env in (("newline", {"FAKE_AE_WHY": "job=foreign-1\nsecond physical line"}), ("baredate", {"FAKE_AE_ENDED": "12/15/2026"})):
+            with self.subTest(case=case):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], **{**self.FJ_R1, **env})
+                b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
+                lines = self._log_lines()
+                self.assertEqual([l for l in lines if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", l) and not l.startswith("LEASE_BATCH_RESULT=")], [],
+                                 "every event is one line with its UTC prefix")
+                hit = [l for l in lines if " FOREIGN_JOB_IN_LEASE batch=1 " in l]
+                self.assertEqual(len(hit), 1, lines)
+                if case == "newline":
+                    self.assertIn("foreignJob=job=foreign-1?second physical line ", hit[0])
+                    self.assertNotIn("\n", b1["endDetail"])
+                else:
+                    self.assertIn("endedUtc=12/15/2026 ", hit[0])
+                    detected = datetime.fromisoformat(hit[0].split(" ", 1)[0].replace("Z", "+00:00"))
+                    self.assertGreater(datetime.fromisoformat(b1["leaseEndUtc"].replace("Z", "+00:00")), detected + timedelta(seconds=30), "the end was moved to a bare date")
 
     def test_foreign_job_admit_adv4_a_fresh_lease_with_no_room_for_a_leg_still_stops_whoever_ended_it(self) -> None:
         # adversary-48823ce9.json A4: a fresh lease that cannot hold one leg (30 s of room for a 60 s leg budget: no probe, no leg) stops LEG_BUDGET_EXCEEDS_LEASE, exit 2, with one
@@ -1994,7 +2024,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(text.count("Get-LeaseIdleEnd"), 0, "every read site takes any agent end (Get-LeaseAgentEnd)")
         start = text.index("function Set-BatchLeaseAgentEnded")
         body = text[start:text.index("\n}\n", start)]
-        for needle in ("$aeAt = ConvertTo-AgentUtc $Ae.endedUtc", "$B.endReason = $cls", 'LogBest "$cls batch='):
+        for needle in ("ConvertTo-AgentUtc $Ae.endedUtc", "$B.endReason = $cls", 'LogBest "$cls batch='):
             self.assertIn(needle, body)
         self.assertNotIn("Set-Stop", body)
 

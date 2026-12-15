@@ -2165,7 +2165,10 @@ function Get-LeaseAgentEnd([string]$Token, [string]$LeaseId) {
     $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $Token -LeaseId $LeaseId
     $script:agentEndReadUtc = [DateTime]::UtcNow   # adversary-3bfddea5.json A6: the instant this runner READ the receipt (the clamp's upper bound), taken at the read
     # exact scalar only (adversary A2: a one-element array casts to 'idle'); the line is one JSON object for this token and lease id, both ordinal (Read-VenueLeaseBatchReceipt)
-    if ($ar.state -ceq 'FOUND' -and $ar.record.endReason -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$ar.record.endReason)) { return $ar.record }
+    if ($ar.state -cne 'FOUND' -or $ar.record.endReason -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$ar.record.endReason)) { return $null }
+    if ([string]::Equals([string]$ar.record.endReason, 'idle', [StringComparison]::Ordinal)) { return $ar.record }   # idle: read as before this card
+    # r2 (adversary-410115c1.json A2): any other end is the agent's own receipt only, the schema its Write-LeaseBatchReceipt writes (ultra-magnus-agent.ps1), an exact scalar
+    if ($ar.record.schema -is [string] -and [string]::Equals([string]$ar.record.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal)) { return $ar.record }
     $null
 }
 
@@ -2276,8 +2279,14 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # taken in Get-LeaseAgentEnd at the read; adversary-3bfddea5.json A6) nor, applied LAST so it wins over a clock stepped back, before this lease's recorded start
     # ($leaseStartUtc, the ledger's start): the clamp only ever LOWERS the end (as Set-BatchLeaseIdleEnded's does), to a point inside the interval this runner recorded.
     # The batch's close job is sent as for every other end (the base close: Set-BatchLeaseIdleEnded and LEASE_LOST send it too).
-    $aeAt = ConvertTo-AgentUtc $Ae.endedUtc
+    # r2 (adversary-410115c1.json A5): the agent writes endedUtc as an ISO 8601 round-trip stamp ((Get-Date).ToUniversalTime().ToString("o")), which ConvertFrom-Json hands back
+    # as a DateTime. Only that, or a string with a date, a time and a zone, is an instant: a bare date ("12/15/2026") parses as midnight, so it is no instant (nothing is moved,
+    # and the text shows what the agent published).
+    $aeAt = $(if ($Ae.endedUtc -is [DateTime] -or $Ae.endedUtc -is [DateTimeOffset] -or ($Ae.endedUtc -is [string] -and $Ae.endedUtc -cmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})\z')) { ConvertTo-AgentUtc $Ae.endedUtc } else { $null })
     $cls = Get-LeaseAgentEndClass $Ae
+    # r2 (adversary-410115c1.json A3): every agent-written field this helper prints is one physical line (a control character, a newline among them, becomes '?'), so each log
+    # event stays one line with its UTC prefix, in the detail too
+    $f = @{}; foreach ($k in 'endReason', 'why', 'heldSec', 'wrapperRc', 'releaseRc', 'endedUtc') { $f[$k] = ([string]$Ae.$k) -replace '[\p{Cc}  ]', '?' }
     # adversary-3bfddea5.json A8: a whole Int32 exit code, as Stop-QuietLease's $p.ExitCode writes it (\z: no trailing newline; TryParse: no 2147483648)
     $wrc = 0
     $released = ($Ae.wrapperRc -is [string] -and $Ae.wrapperRc -cmatch '\A-?[0-9]{1,10}\z' -and [int]::TryParse($Ae.wrapperRc, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$wrc))
@@ -2288,13 +2297,13 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
         if ($clampAt -lt $script:leaseEnd) { $script:leaseEnd = $clampAt; $B.leaseEndUtc = $clampAt.ToString('o') }
     }
     # the agent's instant as ISO UTC (ConvertFrom-Json hands a DateTime back, which interpolates in a culture format with no zone and no fraction); as published when unreadable
-    $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { "$($Ae.endedUtc)" })
-    $rel = $(if ($released) { "release=confirmed wrapperRc=$($Ae.wrapperRc) releaseRc=$($Ae.releaseRc)" } else { "release UNCONFIRMED (wrapperRc=$($Ae.wrapperRc) releaseRc=$($Ae.releaseRc)): the venue may still be held, the lease's end is not moved" })
-    $what = "the agent ended lease $($B.leaseId) (endReason=$($Ae.endReason) endedUtc=$aeText heldSec=$($Ae.heldSec) why=$($Ae.why); $rel) $DetailTail"
+    $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { $f.endedUtc })
+    $rel = $(if ($released) { "release=confirmed wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)" } else { "release UNCONFIRMED (wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)): the venue may still be held, the lease's end is not moved" })
+    $what = "the agent ended lease $($B.leaseId) (endReason=$($f.endReason) endedUtc=$aeText heldSec=$($f.heldSec) why=$($f.why); $rel) $DetailTail"
     $B.endReason = $cls
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what })
-    $tag = $(if ($cls -ceq 'FOREIGN_JOB_IN_LEASE') { "foreignJob=$($Ae.why)" } else { "agentReason=$($Ae.endReason)" })
-    LogBest "$cls batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$aeText heldSec=$($Ae.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
+    $tag = $(if ($cls -ceq 'FOREIGN_JOB_IN_LEASE') { "foreignJob=$($f.why)" } else { "agentReason=$($f.endReason)" })
+    LogBest "$cls batch=$($B.batch) leg=$LegName lease=$($B.leaseId) endedUtc=$aeText heldSec=$($f.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
 }
 
 # r4 (Grok G6 on #817): the run's own in-lease waits are checked against the agent's idle bound BEFORE any lease is asked for (the agent script's default here: the running
@@ -3418,7 +3427,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 if ($null -ne $ieS -and (Get-LeaseAgentEndClass $ieS) -ceq 'LEASE_IDLE_ENDED') { Set-BatchLeaseIdleEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the idle release' 'found at the batch end: the room-short end came after the idle release' -AppendDetail }
                 # r2 (adversary-48823ce9.json A4): a FRESH lease with no room for even one leg (the stop just below) stays that stop whoever ended it: a non-idle agent end does not
                 # replace it, or the run would open and charge lease after lease that cannot hold the leg
-                elseif ($null -ne $ieS -and -not ($b.legsAttempted -eq 0 -and $b.probeRetries -eq 0 -and $b.thermalWaits -eq 0 -and $b.thermalSkips -eq 0 -and -not $launchShort)) { Set-BatchLeaseAgentEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the agent''s' 'found at the batch end: the room-short end came after the agent ended the lease' -AppendDetail }
+                elseif ($null -ne $ieS -and -not ($b.legsAttempted -eq 0 -and $b.probeRetries -eq 0 -and $b.thermalWaits -eq 0 -and $b.thermalSkips -eq 0 -and -not $launchShort)) { Set-BatchLeaseAgentEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'found at the room-short batch end: the end is the agent''s (the order of the two is not known)' 'found at the room-short batch end' -AppendDetail }
             }
             # A FRESH lease with no room for even one leg can never run it: stop rather than open lease after lease.
             # adversary r1 A1: a batch that ran out of room WAITING FOR HEAT (or skipping hot legs) had room for a leg: not a leg budget no lease can hold
