@@ -21,7 +21,7 @@
     "mingwVersion": "13.1.0",
     "executableSha256": "d2d9cd99d0672be4f67c2bcd3d5276de10d1725cee0d14aeecfe665881bd510d",
     "actualJsonSha256": "4a22c3789012deb5bc40513b751622aaa0fa3889aa6bbd0b655b02e65389bf2c",
-    "canonicalActualSha256": "35e3efcb22c31f26a99249053d4314e1e80e226a7da30f3a7421167784b5ce52",
+    "canonicalActualSha256": "24918161ae439a2d87b552dbb2510a5266241403ebd8b6b1e75d73453c8067f3",
     "result": "PRODUCERS_PASS_7_OF_7_ASSERTIONS_75_OF_75_EXPECTED_STALE_GOLDEN_EXIT_3"
   },
   "hostedCandidateArtifact": {
@@ -32,12 +32,12 @@
     "artifactId": 9370571877,
     "artifactName": "windows-product-oracles-pipeline-crash-forensics",
     "actualJsonSha256": "4a22c3789012deb5bc40513b751622aaa0fa3889aa6bbd0b655b02e65389bf2c",
-    "canonicalActualSha256": "35e3efcb22c31f26a99249053d4314e1e80e226a7da30f3a7421167784b5ce52"
+    "canonicalActualSha256": "24918161ae439a2d87b552dbb2510a5266241403ebd8b6b1e75d73453c8067f3"
   },
   "equivalence": {
     "knownGoodAndHostedActualByteIdentical": true,
     "semanticDeltaCount": 0,
-    "updatedGoldenCanonicalSha256": "35e3efcb22c31f26a99249053d4314e1e80e226a7da30f3a7421167784b5ce52",
+    "updatedGoldenCanonicalSha256": "24918161ae439a2d87b552dbb2510a5266241403ebd8b6b1e75d73453c8067f3",
     "updatedGoldenRawSha256LfCheckout": "1a4bc6b4a967052b28a10bbae3f575344be1008cd57fb4cec380821bff6333bf"
   },
   "scope": {
