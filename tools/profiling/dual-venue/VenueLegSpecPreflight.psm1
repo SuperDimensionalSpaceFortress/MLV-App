@@ -11,6 +11,9 @@
 #                                  read: not one JSON object, a legType the strict reader cannot type, the shape predicate (Get-DvLegSpecShapeRefusal), the schema, the backend
 #                                  (blank = the spec's first, as the leg does), and the fields the leg casts before its terminal try (playSeconds, the visual-capture pair, scale,
 #                                  display, card, legId). Moved here from Invoke-VenueLeaseBatch.ps1 (Get-LegSpecRefusal), which keeps its bounded read and calls this.
+#                                  VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: it also dry-binds the arguments the leg would pass the job generator
+#                                  (Get-VenueGeneratorArguments) against the generator's own param block (Get-VenueGeneratorBindRefusal) and judges the generator's
+#                                  body rules on them (Get-VenuePlaybackGeneratorComboRefusal), so no generator refusal of a spec comes after venue admission.
 #   Get-VenueChainOutputRefusal    the chain's input/output guard: ONE bounded native pass reads the file identity (volume serial + file index; links, symlinks, junctions, UNC
 #                                  and 8.3 spellings all reach the same identity) of every spec and of every EXISTING file the chain writes or deletes (-ChainLog, the claim
 #                                  files, the runner-owned names in -RunDir, everything under -RunDir\quiet and the ticket folders). A spec that is one of them is refused;
@@ -479,6 +482,140 @@ function Get-VenueCorePartitionRefusal {
     ''
 }
 
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 (PR #1000 pass 7 A2): the range table and the core-partition mirror above covered only part of what the job generator refuses
+# in what the leg hands it. Its parameter binder (ValidateSet / ValidatePattern / ValidateScript / the casts: playbackConform 'ON', lookFlavor 'bogus', telemetryArm, scope, ...)
+# and its body's combination rules (gpuPreLaunches, disableLookAssist with a forced look, qualityMode on cuda) refused AFTER venue admission. The preflight now builds the
+# arguments the leg builds from the spec (the tables below are the leg's forwarding lines; test_venue_chain_runner.py pins them) and DRY-BINDS them against the generator's
+# OWN param block, lifted from the generator's AST (Get-VenueGeneratorBindRefusal: no attribute is copied here, so none can drift), then judges the body's rules in the
+# generator's order with its messages (Get-VenuePlaybackGeneratorComboRefusal; each message is pinned to the generator's text).
+$script:VenuePlaybackGeneratorPath = Join-Path $PSScriptRoot '..\bachelor\playback-attr-3-cuda-job.ps1'
+$script:VenueExportGeneratorPath = Join-Path $PSScriptRoot '..\bachelor\export-stage-job.ps1'
+# member = (generator parameter, the leg's cast; 'switch' = passed as $true when the JSON boolean is true): Invoke-VenueLeg.ps1, every leg that is not an export
+$script:VenuePlaybackGeneratorForwarded = [ordered]@{
+    telemetryArm = @('TelemetryArm', 'string'); cpuQuiescenceThresholdPercent = @('CpuQuiescenceThresholdPercent', 'double')
+    playbackProcessing = @('PlaybackProcessing', 'string'); qualityMode = @('QualityMode', 'string'); swapInterval = @('SwapInterval', 'int')
+    playbackConform = @('PlaybackConform', 'string'); rawPrefetchDecoders = @('RawPrefetchDecoders', 'int')
+    benchAffinityMask = @('BenchAffinityMask', 'string'); partitionLoadMask = @('PartitionLoadMask', 'string'); partitionLoadThreads = @('PartitionLoadThreads', 'int')
+    corePartitionTelemetry = @('CorePartitionTelemetry', 'switch'); corePartitionHelperMask = @('CorePartitionHelperMask', 'string')
+    playbackMaxThreads = @('PlaybackMaxThreads', 'int'); cudaLaunchTimingMinMs = @('CudaLaunchTimingMinMs', 'double')
+    gpuFaultInject = @('GpuFaultInject', 'string'); gpuSafeStart = @('GpuSafeStart', 'string'); automationSettingsDir = @('AutomationSettingsDir', 'string')
+    gpuPreLaunches = @('GpuPreLaunches', 'string[]'); disableLookAssist = @('DisableLookAssist', 'switch'); presentTrace = @('PresentTrace', 'switch')
+    firstPresentCapture = @('FirstPresentCapture', 'switch'); warmReuseMissDump = @('WarmReuseMissDump', 'switch'); unpaced = @('Unpaced', 'switch')
+    disablePrepPointwiseFast = @('DisablePrepPointwiseFast', 'switch'); prepConflatedMove = @('PrepConflatedMove', 'switch')
+    disableReconReleaseDeferred = @('DisableReconReleaseDeferred', 'switch'); dueWakeDeliveryPost = @('DueWakeDeliveryPost', 'switch')
+    midPlayWindowToggles = @('MidPlayWindowToggles', 'switch'); reconOmpThreads = @('ReconOmpThreads', 'int'); prepOmpThreads = @('PrepOmpThreads', 'int')
+    utilSample = @('UtilSample', 'switch'); scope = @('Scope', 'string'); scopeIntervalMs = @('ScopeIntervalMs', 'int'); scopesDuringPlayback = @('ScopesDuringPlayback', 'string')
+}
+# forwarded only on a speed leg that forces Look Assist (the leg then also passes -ForceLookAssist -LookPaceLeg)
+$script:VenuePaceLegGeneratorForwarded = [ordered]@{ lookFlavor = @('LookFlavor', 'string'); playbackRenderLookaheadFrames = @('PlaybackRenderLookaheadFrames', 'int') }
+
+function Get-VenueGeneratorArguments {
+    # The job generator's arguments Invoke-VenueLeg derives from the spec alone, with its casts (a cast that throws throws here too). What the leg derives from the venue,
+    # the build or files it writes (SourceCommit, BuildManifestSha256, ClipId, OutFile, RepoRoot, Venue, the receipt paths, DisplayMode's constant 'windowed') is not here:
+    # admission and the leg judge those.
+    param([Parameter(Mandatory)][object]$Spec, [Parameter(Mandatory)][string]$Backend, [Parameter(Mandatory)][int]$PlaySeconds, [int]$AcceptedScale, [bool]$VisualCapture, [bool]$IsExport)
+    if ($IsExport) {
+        $ex = $Spec.export
+        $a = [ordered]@{ Backend = $Backend; PlaySeconds = $PlaySeconds; Format = [string]$ex.format; MaxFrames = [int]$ex.maxFrames; DualIsoExpected = [bool]$ex.dualIsoExpected; ExpectReceiptSha256 = [string]$ex.receiptSha256 }
+        $exGa = Get-DvProp $Spec 'generatorArgs'
+        if ($null -ne (Get-DvProp $exGa 'cpuQuiescenceThresholdPercent')) { $a['CpuQuiescenceThresholdPercent'] = [double]$exGa.cpuQuiescenceThresholdPercent }
+        return $a
+    }
+    $isLook = ($Spec.legType -ceq 'look')
+    $a = [ordered]@{ Backend = $Backend; PlaySeconds = $PlaySeconds; ScaleFactor = [int]$Spec.scaleFactor; ExpectedScaleRequest = $AcceptedScale }
+    $gaProp = $Spec.PSObject.Properties['generatorArgs']
+    if ($null -ne $gaProp -and $null -ne $gaProp.Value) {
+        $ga = $gaProp.Value
+        $tables = @($script:VenuePlaybackGeneratorForwarded)
+        if (-not $isLook -and $ga.PSObject.Properties['forceLookAssist'] -and [bool]$ga.forceLookAssist) {
+            $a['ForceLookAssist'] = $true; $a['LookPaceLeg'] = $true
+            $tables += $script:VenuePaceLegGeneratorForwarded
+        }
+        foreach ($table in $tables) {
+            foreach ($member in $table.Keys) {
+                $p = $ga.PSObject.Properties[$member]
+                if ($null -eq $p) { continue }
+                $param = $table[$member][0]; $cast = $table[$member][1]
+                if ($cast -ceq 'switch') { if ($p.Value -is [bool] -and $p.Value) { $a[$param] = $true } }
+                elseif ($cast -ceq 'int') { $a[$param] = [int]$p.Value }
+                elseif ($cast -ceq 'double') { $a[$param] = [double]$p.Value }
+                elseif ($cast -ceq 'string[]') { $a[$param] = [string[]]@($p.Value) }
+                else { $a[$param] = [string]$p.Value }
+            }
+        }
+    }
+    if ($VisualCapture) { $a['VisualCapture'] = $true }
+    if ($isLook) {
+        $look = $Spec.look
+        $a['ContactSheet'] = $true; $a['ContactSheetFrames'] = [int]$look.contactSheetFrames
+        if ($look.PSObject.Properties['pairedSeek'] -and $look.pairedSeek -is [bool] -and $look.pairedSeek) {
+            $a['ContactSheetPairedSeek'] = $true
+            if ($null -ne $look.PSObject.Properties['pairedSeekFrames']) { $a['ContactSheetSeekFrames'] = [int[]]@([long[]]@($look.pairedSeekFrames)) }
+        }
+        $flavor = [string]$look.lookFlavor; if ([string]::IsNullOrWhiteSpace($flavor)) { $flavor = 'classic' }
+        $a['ForceLookAssist'] = $true; $a['LookFlavor'] = $flavor
+    }
+    $a
+}
+
+$script:VenueGeneratorParamCache = @{}
+function Get-VenueGeneratorBindRefusal {
+    # '' when the generator's OWN parameter binder accepts -Arguments, else its refusal. The param block is lifted from the generator's AST (cached by the file's sha256) and
+    # only the parameters passed are declared, each with every attribute it carries there verbatim, so binding runs exactly the generator's validation and none of its body.
+    # A generator that cannot be read or parsed, or that declares no parameter of that name, is a refusal (fail closed).
+    param([Parameter(Mandatory)][string]$GeneratorPath, [Parameter(Mandatory)][System.Collections.IDictionary]$Arguments)
+    $path = $GeneratorPath -replace '[\\/]', [string][IO.Path]::DirectorySeparatorChar
+    # (assigned INSIDE the try: `$x = try { ... }` sends the array through the pipeline one boxed byte at a time)
+    $bytes = $null
+    try { $bytes = [IO.File]::ReadAllBytes($path) } catch { return "GENERATOR_UNREADABLE the job generator '$GeneratorPath' cannot be read ($($_.Exception.Message -replace '\s+', ' '))" }
+    $key = Get-VenueLegSpecSha256 -Bytes $bytes
+    $params = $script:VenueGeneratorParamCache[$key]
+    if ($null -eq $params) {
+        $tok = $null; $perr = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput([Text.Encoding]::UTF8.GetString($bytes), [ref]$tok, [ref]$perr)
+        if (@($perr).Count -gt 0 -or $null -eq $ast.ParamBlock) { return "GENERATOR_UNREADABLE the job generator '$GeneratorPath' does not parse" }
+        $params = @{}
+        foreach ($pa in $ast.ParamBlock.Parameters) { $params[$pa.Name.VariablePath.UserPath] = (@($pa.Attributes | ForEach-Object { $_.Extent.Text }) -join ' ') }
+        $script:VenueGeneratorParamCache[$key] = $params
+    }
+    $decl = [Collections.Generic.List[string]]::new()
+    foreach ($name in @($Arguments.Keys)) {
+        if (-not $params.ContainsKey([string]$name)) { return "GENERATOR_PARAMETER_UNKNOWN the job generator declares no -$name" }
+        $decl.Add("$($params[[string]$name]) `$$name")
+    }
+    $binder = [scriptblock]::Create("[CmdletBinding()] param(" + ($decl -join ', ') + ")")
+    $splat = @{}
+    foreach ($name in @($Arguments.Keys)) { $splat[[string]$name] = $Arguments[$name] }
+    try { $null = & $binder @splat } catch { return ($_.Exception.Message -replace '\s+', ' ') }
+    ''
+}
+
+# The playback generator's body rules on what the leg forwards (playback-attr-3-cuda-job.ps1, in its order, with its messages): they sit between I/O steps there, so they are
+# mirrored, and test_venue_chain_runner.py pins every message below to the generator's text. Already judged elsewhere, so not repeated: the core-partition combination
+# (Get-VenueCorePartitionRefusal), the paired-seek list, the team-partition pair and the windowed-only toggles (Get-DvLegSpecShapeRefusal). Never reached from a spec:
+# -DisablePaintPerSubmit (the leg never passes it) and -LookReceiptPath (the leg's own LOOK_RECEIPT_UNBOUND comes first). Returns the refusal text, or ''.
+function Get-VenuePlaybackGeneratorComboRefusal {
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Arguments, [Parameter(Mandatory)][string]$Backend)
+    $on = { param($n) $Arguments.Contains($n) -and [bool]$Arguments[$n] }
+    if ($Arguments.Contains('LookFlavor')) {
+        $names = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
+        $lf = [string]$Arguments['LookFlavor']
+        if (@($names | Where-Object { [string]::Equals([string]$_, $lf, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return "LOOK_FLAVOR_NOT_CANONICAL -LookFlavor '$lf' is not one of $($names -join ', ') (ordinal, ignoring case only)" }
+    }
+    $lookahead = $(if ($Arguments.Contains('PlaybackRenderLookaheadFrames')) { [int]$Arguments['PlaybackRenderLookaheadFrames'] } else { -1 })
+    if ($lookahead -ge 0 -and -not (& $on 'LookPaceLeg')) { return 'DUAL_VENUE_LOOKAHEAD_NEEDS_LOOK_PACE_LEG -PlaybackRenderLookaheadFrames is only for a -LookPaceLeg run (the lookahead A/B)' }
+    if ((& $on 'LookPaceLeg') -and ((& $on 'ContactSheet') -or -not (& $on 'ForceLookAssist'))) { return 'DUAL_VENUE_LOOK_PACE_LEG_SHAPE -LookPaceLeg is -ForceLookAssist WITHOUT -ContactSheet (a capture-free pace leg)' }
+    if ((& $on 'ForceLookAssist') -and -not (& $on 'ContactSheet') -and -not (& $on 'LookPaceLeg')) { return 'DUAL_VENUE_LOOK_REQUIRES_CONTACT_SHEET -ForceLookAssist (a LOOK leg) needs -ContactSheet: the look is judged on the contact sheet' }
+    if ((& $on 'DisableLookAssist') -and (& $on 'ForceLookAssist')) { return 'DUAL_VENUE_LOOK_ASSIST_CONFLICT -DisableLookAssist cannot be combined with -ForceLookAssist (a look or pace leg forces Look Assist on)' }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Arguments['QualityMode']) -and $Backend -ne 'cpu') { return 'DUAL_VENUE_QUALITY_MODE_CPU_ONLY -QualityMode needs -Backend cpu: the CUDA texture route needs Phase 3' }
+    # (the generator splits each entry on commas first: `pwsh -File` passes an array argument as ONE string)
+    $pre = @(@($(if ($Arguments.Contains('GpuPreLaunches')) { [string[]]$Arguments['GpuPreLaunches'] } else { @() })) | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($pre.Count -gt 4 -or @($pre | Where-Object { $_ -cnotmatch '^((700|702|719|999)@[1-9][0-9]*|none)$' }).Count -gt 0) { return 'DUAL_VENUE_GPU_PRE_LAUNCH_INVALID -GpuPreLaunches takes at most 4 entries, each <700|702|719|999>@<n >= 1> or none' }
+    if ($pre.Count -gt 0 -and [string]::IsNullOrEmpty([string]$Arguments['AutomationSettingsDir'])) { return 'DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SETTINGS_DIR -GpuPreLaunches needs -AutomationSettingsDir (the launches prove a persisted flag through ONE shared settings store)' }
+    if ($pre.Count -gt 0 -and (& $on 'ContactSheet')) { return 'DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SPEED_LEG -GpuPreLaunches cannot be combined with -ContactSheet (a pre-launch would write into the measured run''s contact sheet)' }
+    ''
+}
+
 function Get-VenueLegSpecRefusal {
     <#
     .SYNOPSIS
@@ -514,7 +651,7 @@ function Get-VenueLegSpecRefusal {
         $psLo = $script:VenueGeneratorPlaySecondsRange[0]; $psHi = $script:VenueGeneratorPlaySecondsRange[1]
         if ($ps -lt $psLo) { throw "PLAY_WINDOW_TOO_SHORT playSeconds $ps is under $psLo s, the shortest play window the job generator accepts" }
         if ($ps -gt $psHi) { throw "PLAY_WINDOW_TOO_LONG playSeconds $ps is over $psHi s, the longest play window the $(if ($isExport) { 'export' } else { 'playback' }) job generator accepts" }
-        $null = Get-DvVisualCaptureRequest -Spec $spec
+        $visualReq = Get-DvVisualCaptureRequest -Spec $spec
         $scaleEv = Get-DvScaleEvidence -Spec $spec -Backend $be -LogText $null
         # r2 adversary pass 2 A7: what the leg hands the playback generator, judged by the generator's own bounds (playback-attr-3-cuda-job.ps1 [ValidateRange(1, 16)] ScaleFactor,
         # [ValidateRange(-1, 16)] ExpectedScaleRequest, both cast [int] by Invoke-VenueLeg as here), and the leg's own -Backend set (Invoke-VenueLeg.ps1 [ValidateSet('cuda', 'cpu')])
@@ -545,6 +682,15 @@ function Get-VenueLegSpecRefusal {
                 $cpWhy = Get-VenueCorePartitionRefusal -GeneratorArgs $ga
                 if ($cpWhy) { throw "GENERATOR_ARGS_REFUSED $cpWhy (the playback job generator refuses this core-partition combination)" }
             }
+        }
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: what the leg would pass the job generator, dry-bound against the generator's own param block, then its body's rules
+        $genKind = $(if ($isExport) { 'export' } else { 'playback' })
+        $genArgs = Get-VenueGeneratorArguments -Spec $spec -Backend $be -PlaySeconds $ps -AcceptedScale ([int]$scaleEv.acceptedEffectiveScale) -VisualCapture ([bool]$visualReq.requested) -IsExport $isExport
+        $bindWhy = Get-VenueGeneratorBindRefusal -GeneratorPath $(if ($isExport) { $script:VenueExportGeneratorPath } else { $script:VenuePlaybackGeneratorPath }) -Arguments $genArgs
+        if ($bindWhy) { throw "GENERATOR_ARGS_REFUSED $bindWhy (the $genKind job generator refuses what the leg would pass it)" }
+        if (-not $isExport) {
+            $comboWhy = Get-VenuePlaybackGeneratorComboRefusal -Arguments $genArgs -Backend $be
+            if ($comboWhy) { throw "GENERATOR_ARGS_REFUSED $comboWhy (the playback job generator refuses this combination)" }
         }
         $null = Get-DvDisplayEvidence -Spec $spec -LogText $null
         if ([string]::IsNullOrEmpty([string]$spec.card)) { throw 'the spec has no card (Invoke-VenueLeg binds it to New-DvReceipt, which refuses an empty one)' }

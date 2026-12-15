@@ -1490,6 +1490,102 @@ class VenueChainRunnerTests(unittest.TestCase):
                 with self.subTest(member=member, value=v):
                     self.assertNotEqual(self.spec_refusal({**VALID_SPEC, "generatorArgs": {member: v}})["code"], "")
 
+    # ---------------------------------------------------------------- VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 (PR #1000 pass 7 A2)
+    def test_vpgvp1_the_generators_own_validation_is_preflighted(self) -> None:
+        """PR #1000 pass 7 A2: the preflight mirrored only the playback generator's [ValidateRange] table, so the generator's OTHER refusals of what the leg forwards (its
+        ValidateSet / ValidatePattern binder and its body's combination rules) refused after venue admission: playbackConform 'ON', a forced-look lookFlavor 'bogus', a look
+        leg's look.lookFlavor 'bogus', five gpuPreLaunches. The leg's arguments are now dry-bound against the generator's own param block (lifted from its AST) and its body's
+        combination rules are judged in its order with its messages: each is refused before any probe, claim or lease, naming the generator's own parameter or token."""
+        pace = {"forceLookAssist": True}
+        look = {"legType": "look", "look": {"contactSheetFrames": 3, "lookFlavor": "classic"}}
+        cases = {
+            "conform-ON": ({"generatorArgs": {"playbackConform": "ON"}}, "cpu", "PlaybackConform"),
+            "pace-flavor-bogus": ({"generatorArgs": {**pace, "lookFlavor": "bogus"}}, "cpu", "LookFlavor"),
+            "look-flavor-bogus": ({**look, "look": {"contactSheetFrames": 3, "lookFlavor": "bogus"}}, "cpu", "LookFlavor"),
+            "telemetry-arm": ({"generatorArgs": {"telemetryArm": "MEDIUM"}}, "cpu", "TelemetryArm"),
+            "playback-processing": ({"generatorArgs": {"playbackProcessing": "full"}}, "cpu", "PlaybackProcessing"),
+            "quality-mode-set": ({"generatorArgs": {"qualityMode": "lq"}}, "cpu", "QualityMode"),
+            "scope": ({"generatorArgs": {"scope": "histo"}}, "cpu", "Scope"),
+            "scopes-during-playback": ({"generatorArgs": {"scopesDuringPlayback": "always"}}, "cpu", "ScopesDuringPlayback"),
+            "gpu-fault-inject": ({"generatorArgs": {"gpuFaultInject": "701@1"}}, "cpu", "GpuFaultInject"),
+            "gpu-safe-start": ({"generatorArgs": {"gpuSafeStart": "wipe"}}, "cpu", "GpuSafeStart"),
+            "settings-dir": ({"generatorArgs": {"automationSettingsDir": "a/b"}}, "cpu", "AutomationSettingsDir"),
+            "pre-launches-five": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["none"] * 5}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_INVALID"),
+            "pre-launches-entry": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["700@0"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_INVALID"),
+            "pre-launches-comma": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["none,none,none", "none,none"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_INVALID"),
+            "pre-launches-no-dir": ({"generatorArgs": {"gpuPreLaunches": ["700@1"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SETTINGS_DIR"),
+            "pre-launches-look": ({**look, "generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["700@1"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SPEED_LEG"),
+            "disable-look-on-pace": ({"generatorArgs": {**pace, "disableLookAssist": True}}, "cpu", "DUAL_VENUE_LOOK_ASSIST_CONFLICT"),
+            "disable-look-on-look": ({**look, "generatorArgs": {"disableLookAssist": True}}, "cpu", "DUAL_VENUE_LOOK_ASSIST_CONFLICT"),
+            "quality-mode-cuda": ({"generatorArgs": {"qualityMode": "hq"}}, "cuda", "DUAL_VENUE_QUALITY_MODE_CPU_ONLY"),
+            "load-threads-no-mask": ({"generatorArgs": {"partitionLoadThreads": 4}}, "cpu", "CORE_PARTITION_LOAD_THREADS"),
+        }
+        # the controls: the same members with values the generator accepts pass (one-sidedness guard), on the leg's own casts
+        accepted = {
+            "conform-on": ({"generatorArgs": {"playbackConform": "on"}}, "cpu"),
+            "pace-flavor-upper": ({"generatorArgs": {**pace, "lookFlavor": "ALEXA"}}, "cpu"),
+            "look-flavor-film": ({**look, "look": {"contactSheetFrames": 3, "lookFlavor": "film"}}, "cpu"),
+            "pre-launches-four": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["700@1", "none", "719@2", "999@1"]}}, "cuda"),
+            "quality-mode-cpu": ({"generatorArgs": {"qualityMode": "hq", "telemetryArm": "LIGHT", "scope": "waveform", "scopesDuringPlayback": "live"}}, "cpu"),
+            "safe-start-fault": ({"generatorArgs": {"gpuSafeStart": "clear", "gpuFaultInject": "702@3", "automationSettingsDir": "run-1.a"}}, "cuda"),
+        }
+        rows = [(label, extra, backend, token) for label, (extra, backend, token) in cases.items()] + [(label, extra, backend, "") for label, (extra, backend) in accepted.items()]
+        calls = []
+        for i, (label, extra, backend, _token) in enumerate(rows):
+            p = self.case / f"vpgvp1-{i}.json"
+            p.write_text(json.dumps({**VALID_SPEC, **extra}), encoding="utf-8")
+            calls.append(f"$b = [IO.File]::ReadAllBytes('{p}'); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType 'playback' | Select-Object code, reason))")
+        got = self.preflight("$out = [Collections.Generic.List[object]]::new(); " + "; ".join(calls) + "; ConvertTo-Json -Compress -Depth 3 -InputObject @($out)")
+        self.assertEqual(len(got), len(rows))
+        for (label, _extra, _backend, token), res in zip(rows, got):
+            with self.subTest(label):
+                if token:
+                    self.assertEqual(res["code"], "LEG_SPEC_INVALID", res)
+                    self.assertIn(token, res["reason"])
+                else:
+                    self.assertEqual(res["code"], "", res)
+
+    def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
+        """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""
+        spec = self.case / "spec-vpgvp1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-vpgvp1", "generatorArgs": {"playbackConform": "ON"}}), encoding="utf-8")
+        rd = self.case / "lane-vpgvp1"
+        r = self.run_chain(rd, [spec], "-NoSupplementary")
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_INVALID", spec)
+        self.assertIn("PlaybackConform", r.stderr)
+
+    def test_vpgvp1_the_forwarded_member_table_is_the_legs_forwarding_lines(self) -> None:
+        """The preflight builds the generator's arguments from its own table of the generatorArgs members Invoke-VenueLeg forwards. The table must be exactly the leg's
+        forwarding lines (member, generator parameter, cast; the pace-leg pair only under forceLookAssist), so a member the leg starts forwarding is dry-bound too."""
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        start = leg.index("if ($null -ne $spec.PSObject.Properties['generatorArgs']) {")
+        end = leg.index("# PLAYBACK-VISUAL-INSPECTION-1", start)
+        pace_at = leg.index("$spec.generatorArgs.PSObject.Properties['forceLookAssist']", start)
+        row = re.compile(r"Properties\['(\w+)'\][^\n]*?\{ \$gen\['(\w+)'\] = (?:(\$true)|\[(\w+(?:\[\])?)\])")
+        plain, paced = {}, {}
+        for m in row.finditer(leg, start, end):
+            (paced if m.start() > pace_at else plain)[m.group(1)] = [m.group(2), "switch" if m.group(3) else m.group(4)]
+        self.assertIn("playbackConform", plain)
+        self.assertEqual(set(paced), {"lookFlavor", "playbackRenderLookaheadFrames"})
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        got = self.preflight("& (Get-Module VenueLegSpecPreflight) { [pscustomobject]@{ plain = $script:VenuePlaybackGeneratorForwarded; paced = $script:VenuePaceLegGeneratorForwarded } } | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(got["plain"], plain, mod)
+        self.assertEqual(got["paced"], paced, mod)
+
+    def test_vpgvp1_the_mirrored_body_rules_are_the_generators_text(self) -> None:
+        """The generator's body rules the preflight mirrors (they are statements between I/O, not a function to lift) are pinned to the generator's own text: each refusal
+        message the preflight throws is a line of playback-attr-3-cuda-job.ps1, and so is the canonical flavor list."""
+        gen = PLAYBACK_GEN.read_text(encoding="utf-8")
+        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = mod[mod.index("function Get-VenuePlaybackGeneratorComboRefusal"):mod.index("function Get-VenueLegSpecRefusal")]
+        msgs = re.findall(r"return '((?:DUAL_VENUE|LOOK_FLAVOR)_[^']*)'", body)
+        self.assertGreaterEqual(len(msgs), 7, body)
+        for msg in msgs:
+            with self.subTest(msg[:40]):
+                self.assertIn(msg, gen)
+        names = re.search(r"\$lookFlavorNames = (@\([^)]*\))", gen).group(1)
+        self.assertIn(f"$names = {names}", body)
+
     def test_r4_p7_a4_a_judged_identity_replaced_before_the_census_is_refused_in_the_pass(self) -> None:
         """adversary pass 7 (2d0811a0) A4 (blocker): the census compared outputs with the identities at the spec paths NOW; the judged identity was merged only after it
         returned OK. A spec renamed aside and replaced by identical bytes on a new identity, with RunDir\\gate.log a hard link to the ORIGINAL (judged) file, passed, and the
