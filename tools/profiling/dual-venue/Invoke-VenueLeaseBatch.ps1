@@ -2165,7 +2165,9 @@ function Get-LeaseAgentEnd([string]$Token, [string]$LeaseId) {
     # later genuine release
     if ([string]::IsNullOrWhiteSpace($LeaseId)) { return $null }
     $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $Token -LeaseId $LeaseId -All
-    $script:agentEndReadUtc = [DateTime]::UtcNow   # adversary-3bfddea5.json A6: the instant this runner READ the receipt (the clamp's upper bound), taken at the read
+    # adversary-3bfddea5.json A6: the instant this runner READ the receipt (the clamp's upper bound). adversary-dbbb696e.json A3: the reader's own stamp, taken when the share
+    # read returned and before any line was parsed; now only when the reader gave none
+    $script:agentEndReadUtc = $(if ($ar.readUtc -is [DateTime]) { $ar.readUtc } else { [DateTime]::UtcNow })
     if ($ar.state -cne 'FOUND') { return $null }
     foreach ($c in @($ar.records)) { $u = Test-LeaseAgentEndUsable $c.record ([string]$c.line) $Token; if ($null -ne $u) { return $u } }
     $null
@@ -2206,12 +2208,15 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # turns any byte outside printable ASCII into '?', and a job id is a file name, so it has no space), only for a GATED job whose batch token is NOT this one (Get-LeaseBatchToken
         # -cne: the id's "-lb<12 hex>" ending) and never for any batch's close job (Test-LeaseBatchCloseJobId returns before it). A why that is not that one string (padded, null,
         # an array, empty, spaced), names a job of THIS batch, or names a close job is a contradiction the writer cannot produce: no evidence, nothing ends
-        # adversary-2db2556b.json A1: a job id may hold a space inside it (an inbox file "mix42 ba.job.ps1" is a job the agent runs), never at either end (padding: Win32 strips
-        # a trailing space from a file name, and a leading one is refused, failing closed)
-        if (-not ($Rec.why -is [string] -and $Rec.why -cmatch '\Ajob=([\x21-\x7E]|[\x21-\x7E][\x20-\x7E]*[\x21-\x7E])\z')) { return $null }
+        # adversary-2db2556b.json A1, adversary-dbbb696e.json A1/A9: the id is an inbox file's base name, so it may hold spaces anywhere ("mix42 ba", "mix42 "), but never a
+        # character no file name has (\ / : * " < > |; '?' stays: the writer prints any non-ASCII byte as '?') and is never blank. The own-batch and close-job rules are read on
+        # the id with its outer spaces trimmed, so a padded spelling of this batch's job or of a close job is still no evidence (fails closed)
+        if (-not ($Rec.why -is [string] -and $Rec.why -cmatch '\Ajob=([\x20-\x7E]+)\z')) { return $null }
         $jid = $Matches[1]
-        if ($jid -cmatch '-lb([0-9a-f]{12})\z' -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)) { return $null }
-        if ($jid -cmatch '\Alease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}\z') { return $null }
+        if ([string]::IsNullOrWhiteSpace($jid) -or $jid -cmatch '[\\/:*"<>|]') { return $null }
+        $jt = $jid.Trim(' ')
+        if ($jt -cmatch '-lb([0-9a-f]{12})\z' -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)) { return $null }
+        if ($jt -cmatch '\Alease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}\z') { return $null }
     }
     $Rec
 }
@@ -2316,6 +2321,8 @@ function Set-BatchLeaseIdleEnded($B, $Ie, [string]$LegName, [string]$DetailTail,
     # ConvertTo-AgentUtc, never [string]), the reason and detail, and the LEASE_IDLE_ENDED log line (best effort: a log failure cannot turn the typed end into BATCH_ERROR).
     $ieAt = ConvertTo-AgentUtc $Ie.endedUtc
     if ($null -ne $ieAt -and $null -ne $script:leaseEnd -and $ieAt -lt $script:leaseEnd) { $script:leaseEnd = $ieAt; $B.leaseEndUtc = $ieAt.ToString('o') }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (adversary-dbbb696e.json A4 sibling): the recorded end never precedes the recorded start, as Set-BatchLeaseAgentEnded's
+    if ($null -ne $script:leaseEnd -and $null -ne $script:leaseStartUtc -and $script:leaseEnd -lt $script:leaseStartUtc) { $script:leaseEnd = $script:leaseStartUtc; $B.leaseEndUtc = $script:leaseEnd.ToString('o') }
     $what = "the agent released lease $($B.leaseId) as idle (endedUtc=$($Ie.endedUtc) heldSec=$($Ie.heldSec) why=$($Ie.why)) $DetailTail"
     $B.endReason = 'LEASE_IDLE_ENDED'
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (sol r3b A4 sibling): the agent's text stays on one physical line, in the detail and the line, as Set-BatchLeaseAgentEnded's
@@ -2358,6 +2365,8 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
         if ($null -ne $script:leaseStartUtc -and $newEnd -lt $script:leaseStartUtc) { $newEnd = $script:leaseStartUtc }
         if ($newEnd -ne $script:leaseEnd) { $script:leaseEnd = $newEnd; $B.leaseEndUtc = $newEnd.ToString('o') }
     }
+    # adversary-dbbb696e.json A4: the floor holds on EVERY agent end, an unconfirmed release too (that one never lowers the end, but an earlier on-lease result may have)
+    if ($null -ne $script:leaseEnd -and $null -ne $script:leaseStartUtc -and $script:leaseEnd -lt $script:leaseStartUtc) { $script:leaseEnd = $script:leaseStartUtc; $B.leaseEndUtc = $script:leaseEnd.ToString('o') }
     # the agent's instant as ISO UTC (ConvertFrom-Json hands a DateTime back, which interpolates in a culture format with no zone and no fraction); as published when unreadable
     $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { $f.endedUtc })
     $rel = $(if ($released) { "release=confirmed wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)" } else { "release UNCONFIRMED (wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)): the venue may still be held, the lease's end is not moved" })
@@ -3575,8 +3584,12 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $cl = Submit-AgentJob $b.closeJobId "Write-Output 'LEASE_BATCH_CLOSE token=$token'" 60 300
             $b.closeOutcome = $cl.outcome
             if ($b.leaseId) {
-                $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $token -LeaseId $b.leaseId
-                $b.agent = $(if ($ar.state -ceq 'FOUND') { $ar.record } else { [pscustomobject]@{ state = $ar.state; error = $ar.error } })
+                # r4 (adversary-dbbb696e.json A2): the attached record is the first line Test-LeaseAgentEndUsable accepts (the one the batch's end was typed from), else the
+                # first line, as on base
+                $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $token -LeaseId $b.leaseId -All
+                $agentUse = $null
+                if ($ar.state -ceq 'FOUND') { foreach ($c in @($ar.records)) { $agentUse = Test-LeaseAgentEndUsable $c.record ([string]$c.line) $token; if ($null -ne $agentUse) { break } } }
+                $b.agent = $(if ($null -ne $agentUse) { $agentUse } elseif ($ar.state -ceq 'FOUND') { $ar.record } else { [pscustomobject]@{ state = $ar.state; error = $ar.error } })
             }
             # CAPS b and c: the lease this batch held, into the venue's ledger, conservatively wide: from its start to the close's return (a leg that took a
             # fresh lease under this token is inside that span too). An open whose cancel was never reconciled may yet take one: counted as a full lease from now.
@@ -3602,7 +3615,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         $relResult = try { Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir } catch { "ERROR: $($_.Exception.Message -replace '\s+', ' ')" }
         LogBest "CLAIM_RELEASED batch=$batchNo result=$relResult"
         # r7 (sol r6b): BATCH_END is logged BEFORE the receipt snapshots logWriteFailures, so a failure logging it is counted in the receipt written for that batch.
-        LogBest "BATCH_END batch=$batchNo token=$token lease=$($b.leaseId) reason=$($b.endReason) attempted=$($b.legsAttempted) ran=$($b.legsRan) counted=$($b.legsCounted) retries=$($b.retries) probeRetries=$($b.probeRetries) legRetries=$($b.legRetries) refusals=$(@($b.refusals).Count) exit75=$($b.exit75Refusals)/$($b.exit75Class) renewOkMaxGapSec=$($b.renewOkMaxGapSec) preOpenWait=$($b.preOpenWait.reason):$($b.preOpenWait.waitSec)s close=$($b.closeOutcome) agentEnd=$(if ($b.agent) { ([string]$b.agent.endReason) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' })$(if ($b.endDetail) { " detail=$(([string]$b.endDetail) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?')" })"   # r4 (sol r3b A4 and its hardening, pass 7 A5): one physical line
+        LogBest "BATCH_END batch=$batchNo token=$token lease=$(([string]$b.leaseId) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') reason=$($b.endReason) attempted=$($b.legsAttempted) ran=$($b.legsRan) counted=$($b.legsCounted) retries=$($b.retries) probeRetries=$($b.probeRetries) legRetries=$($b.legRetries) refusals=$(@($b.refusals).Count) exit75=$($b.exit75Refusals)/$($b.exit75Class) renewOkMaxGapSec=$($b.renewOkMaxGapSec) preOpenWait=$($b.preOpenWait.reason):$($b.preOpenWait.waitSec)s close=$($b.closeOutcome) agentEnd=$(if ($b.agent) { ([string]$b.agent.endReason) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' })$(if ($b.endDetail) { " detail=$(([string]$b.endDetail) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?')" })"   # r4 (sol r3b A4 and its hardening, pass 7 A5): one physical line
         $b.logWriteFailures = $script:logWriteFailures
         if ($script:outputRedirect) { $b.outputRedirect = $script:outputRedirect }   # r16 (sol r15 B2): MADE, or FAILED with its error (the close job then had no folder)
         Write-BatchReceipt $b

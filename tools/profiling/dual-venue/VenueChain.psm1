@@ -1778,9 +1778,11 @@ function Read-VenueLeaseBatchReceipt {
     param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [switch]$All)
     $path = $AgentShare.TrimEnd('\') + '\logs\lease-batch-' + $Token + '.jsonl'
     $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllLines($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
-    if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; error = $r.error } }
+    # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock
+    $readUtc = [DateTime]::UtcNow
+    if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; records = @(); readUtc = $readUtc; error = $r.error } }
     $lines = @($r.value | ForEach-Object { [string]$_ } | Where-Object { $_ })
-    if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); error = $null } }
+    if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); readUtc = $readUtc; error = $null } }
     $found = [System.Collections.Generic.List[object]]::new()
     foreach ($line in $lines) {
         $rec = Read-VenueJsonObjectLine $line
@@ -1794,8 +1796,8 @@ function Read-VenueLeaseBatchReceipt {
             $found.Add([pscustomobject]@{ record = $rec; line = $line })
         }
     }
-    if ($found.Count -gt 0) { return [pscustomobject]@{ state = 'FOUND'; record = $found[0].record; records = $found.ToArray(); error = $null } }
-    [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); error = "no line for lease $LeaseId among $($lines.Count)" }
+    if ($found.Count -gt 0) { return [pscustomobject]@{ state = 'FOUND'; record = $found[0].record; records = $found.ToArray(); readUtc = $readUtc; error = $null } }
+    [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); readUtc = $readUtc; error = "no line for lease $LeaseId among $($lines.Count)" }
 }
 
 function Get-VenueInterleavedLegPlan {
