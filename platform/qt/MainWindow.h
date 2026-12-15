@@ -103,6 +103,7 @@ class MainWindow;
 }
 namespace visual_capture_source_difference {
 class SourceWriteGuard;
+class PreOpenWriteGuard;
 }
 
 class QAction;
@@ -1397,6 +1398,9 @@ private:
     // may already have decoded. Taken only when m_holdClipSourceFromOpen (set at the visual-capture smoke entry); released on free.
     bool m_holdClipSourceFromOpen = false;
     std::shared_ptr<visual_capture_source_difference::SourceWriteGuard> m_clipOpenSourceGuard;
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary b9f92abc A18): the clip's files held from BEFORE the smoke's
+    // first open (SourcePreOpenGuard.h); recordClipOpenSourceStamp takes the open guard only over files it covers, then drops it
+    std::shared_ptr<visual_capture_source_difference::PreOpenWriteGuard> m_clipPreOpenGuard;
     void recordClipOpenSourceStamp();
     QString m_phase3ClipPlaytimeFingerprint;
     qint64 m_phase3ClipPlaytimePendingMs = 0;

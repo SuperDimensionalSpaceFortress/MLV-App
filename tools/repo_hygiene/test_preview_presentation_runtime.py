@@ -412,8 +412,10 @@ class AppWiringContractTests(unittest.TestCase):
 
     def test_a4_an_evidence_run_holds_its_clip_from_the_open(self):
         smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
-        self.assertIn("m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty() || !options.previewEvidencePath.isEmpty();",
-                      smoke)
+        # r2 continuation: the visual-capture line stays byte-for-byte what tests/console/test_visual_capture_source_difference
+        # .cpp pins; the evidence run sets the hold on its own line
+        self.assertIn("m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty();\n", smoke)
+        self.assertIn("if( !options.previewEvidencePath.isEmpty() ) m_holdClipSourceFromOpen = true;", smoke)
 
     def test_a2_only_a_composed_paint_discharges_a_presentation(self):
         paint = _function_body(self.WINDOW, "void GpuDisplayWindow::paintGL(")
@@ -512,19 +514,90 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("gpu_digest_screen_draw_gl_error_0x", paint[read:target])
         self.assertIn("else if ( evidenceDigest )", paint[read:target])   # the copy is drawn only after a clean screen draw
 
-    def test_a19_the_backend_info_call_is_bounded_or_a_typed_overrun(self):   # r2 continuation, 88dd8c7e A19
+    def test_a19_the_backend_info_call_is_bounded_or_a_typed_overrun(self):   # 88dd8c7e A19, b9f92abc A17
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
-        call = finish.index("llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo, backendInfoBoundMs )")
-        over = finish.index("if( backendInfoTookMs > backendInfoBoundMs + backendInfoSlackMs )")
-        self.assertLess(call, over)
-        self.assertIn("PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN", finish[over:over + 400])
-        self.assertIn("writer.abandon(", finish[over:over + 400])
-        self.assertLess(over, finish.index("writer.end()"))
+        # the call (whose drain after the acquire can block for good) runs on its own detached thread; this thread waits
+        # for its answer at most the bound, in fact
+        worker = finish.index("std::thread( [answer, backendInfoMutexWaitMs]() {")
+        call = finish.index("llrpGpuPlaybackReconGetBackendInfoWithin( &answer->info, backendInfoMutexWaitMs )")
+        detach = finish.index("} ).detach();")
+        wait = finish.index("answered.wait_for( std::chrono::milliseconds( backendInfoBoundMs ) ) != std::future_status::ready")
+        self.assertLess(worker, call)
+        self.assertLess(call, detach)
+        self.assertLess(detach, wait)
+        self.assertNotIn("llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo", finish)   # never on this thread
+        self.assertIn("PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN", finish[wait:wait + 600])
+        self.assertIn("writer.abandon(", finish[wait:wait + 600])
+        self.assertLess(wait, finish.index("backendInfo = answer->info;"))
+        self.assertLess(wait, finish.index("writer.end()"))
+        self.assertIn("const int backendInfoMutexWaitMs = 400;", finish)
+        self.assertIn("const int backendInfoBoundMs = 500;", finish)
         writer = (ROOT / "platform" / "qt" / "PreviewPresentationEvidence.cpp").read_text(encoding="utf-8")
         end = _function_body(writer, "bool Writer::end(")
         self.assertIn("QSaveFile save(path);", end)
         self.assertIn("save.cancelWriting();", end)
         self.assertNotIn("m_file.write(", end)   # the reservation itself is never written to
+
+    def test_b_a16_a_present_reports_the_original_frame_number(self):   # r2 continuation, b9f92abc A16
+        note = _function_body(self.MAIN, "void MainWindow::notePreviewEvidencePresentation(")
+        self.assertNotIn("p.frame = static_cast<qint64>( displayFrame );", note)   # never the timeline index
+        self.assertIn("p.frame = static_cast<qint64>( getMlvFrameNumber( m_pMlvObject, displayFrame ) );", note)
+        lookup = note.index("getMlvFrameNumber(")
+        guard = note.index("p.clipToken == writer.currentClip()")
+        self.assertLess(note.index("p.frame = -1;"), guard)
+        self.assertLess(guard, lookup)
+        self.assertIn("displayFrame < static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) )", note[guard:lookup])
+
+    def test_b_a18_the_open_guard_stands_only_over_files_held_from_before_the_open(self):   # b9f92abc A18
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        take = smoke.index("m_clipPreOpenGuard = std::make_shared<visual_capture_source_difference::PreOpenWriteGuard>( "
+                           "inputInfo.absoluteFilePath() );")
+        opened = smoke.index("openMlvSet( QStringList() << inputInfo.absoluteFilePath() );")
+        self.assertLess(smoke.index("m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty();"), take)
+        self.assertIn("if( m_holdClipSourceFromOpen )", smoke[take - 120:take])
+        self.assertLess(take, opened)
+        self.assertIn("m_clipPreOpenGuard.reset();", smoke[opened:opened + 200])
+        stamp = _function_body(self.MAIN, "void MainWindow::recordClipOpenSourceStamp(")
+        made = stamp.index("m_clipOpenSourceGuard = std::make_shared<visual_capture_source_difference::SourceWriteGuard>(")
+        check = stamp.index("m_clipPreOpenGuard->covers( m_pMlvObject->file, m_pMlvObject->filenum )")
+        self.assertLess(made, check)
+        self.assertIn("m_clipOpenSourceGuard.reset();", stamp[check:check + 200])
+        self.assertIn("m_clipPreOpenGuard.reset();", stamp[check:])
+        guard = (ROOT / "platform" / "qt" / "SourcePreOpenGuard.h").read_text(encoding="utf-8")
+        self.assertIn("GENERIC_READ, FILE_SHARE_READ,", guard)   # writers are excluded while it is held
+        # the loader's own chunk naming (src/mlv/video_mlv.c): the last two characters replaced by 00, 01, ...
+        self.assertIn("path.left( path.size() - 2 ) + QStringLiteral( \"%1\" ).arg( seq, 2, 10, QLatin1Char( '0' ) )", guard)
+        loader = (ROOT / "src" / "mlv" / "video_mlv.c").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('sprintf(seq_name, "%02d", seq_number);', loader)
+        self.assertIn("strcpy(&filename[strlen(filename) - 2], seq_name);", loader)
+
+    def test_b_a19_the_evidence_file_shares_no_destination_with_the_run(self):   # b9f92abc A19
+        session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+        shared = session.index("OUTPUT_PATH_SHARED")
+        self.assertLess(shared, session.index("preview_evidence::global().open( options.previewEvidencePath"))
+        for field in ("options.screenshotOutputPath", "options.windowScreenshotOutputPath", "options.inputPath",
+                      "options.receiptPath", "options.stressSwitchInputPath", "options.contactSheetDir",
+                      "options.contactSheetSeekDir", "options.visualCaptureDir"):
+            self.assertIn(field, session[:session.index("preview_evidence::global().open(")], field)
+        header = (ROOT / "platform" / "qt" / "MainWindow.h").read_text(encoding="utf-8")
+        struct = header[header.index("struct GuiPlaybackSmokeOptions"):]
+        struct = struct[:struct.index("};")]
+        # every path option of the smoke is named in the check (a new output option must be added there too)
+        names = set(re.findall(r"QString\s+(\w+(?:Path|Dir))\s*;", struct)) - {"previewEvidencePath"}
+        for name in names:
+            self.assertIn(f"options.{name}", session, name)
+
+    def test_b_a22_the_digest_is_taken_at_the_clips_display_size_on_every_route(self):   # b9f92abc A22
+        paint = _function_body(self.WINDOW, "void GpuDisplayWindow::paintGL(")
+        self.assertIn("m_presentedDigest.drawToTarget(\n            context(), evidenceWidth, evidenceHeight,", paint)
+        self.assertIn("paint.width = evidenceWidth;", paint)
+        self.assertIn("paint.height = evidenceHeight;", paint)
+        self.assertIn("preview_evidence::global().clipDisplayWidth()", paint)
+        self.assertIn("gpu_digest_clip_display_size_unknown", paint)
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        size = smoke.index("preview_evidence::global().setClipDisplaySize(")
+        self.assertIn("mainWindowGpuTexturePresentDisplaySize(", smoke[size - 400:size])
+        self.assertLess(size, smoke.index("preview_evidence::global().phase( options.previewEvidencePhase );"))
 
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)

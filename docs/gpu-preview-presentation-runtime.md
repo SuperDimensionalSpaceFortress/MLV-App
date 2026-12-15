@@ -13,16 +13,23 @@ the run's success exit, after every verdict has passed and before the `DONE` lin
 empty, and the producer refuses it. The session is written to a temporary file beside the reservation and renamed
 over it only once every byte is written (`QSaveFile`), so a short write never leaves a prefix under the final name.
 
-The clip is held from its open (share-read-only), as a visual-capture run holds it. The run checks that open guard
+The clip is held from before its open (share-read-only), as a visual-capture run holds it. Before the loader opens
+the clip, the run opens the `.MLV` and each chunk the loader will open (`SourcePreOpenGuard.h`), so no writer can
+change a byte between the loader's first read and the open guard. The open guard is taken only over files that
+pre-open guard covers. The run checks that open guard
 twice, the same way the visual-capture path does (`held()` and `unchanged()`): right after the open, and again
 before the file is written. A guard that could not be taken ends the run with `SOURCE_NOT_HELD`, files that moved
 since the open with `SOURCE_CHANGED`, and a build whose guard excludes no writer (not Windows) with
 `SOURCE_GUARD_UNAVAILABLE`.
 
-At the end, the backend-info read that names the loaded recon DLL waits at most 500 ms for the backend mutex.
-Once it holds the mutex it also runs the queued releases, which every acquisition must do, so the call is timed.
-A call that takes more than 600 ms ends the run with `PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN took_ms=<n>`, and
-nothing is written.
+At the end, the backend-info read names the loaded recon DLL. Once it holds the backend mutex it also runs the
+queued releases, which every acquisition must do, and a driver call there can take any time. So the read runs on
+its own thread, and the run waits at most 500 ms for its answer. No answer by then ends the run with
+`PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN`, and nothing is written.
+
+The evidence file must be its own destination. A path equal to the screenshot, window screenshot, input,
+receipt or stress-switch input, or one inside the contact-sheet, seek or visual-capture directory, is refused
+with `OUTPUT_PATH_SHARED` before anything is reserved.
 
 - **Session record.** Every value is derived inside the process. None comes from an argument.
   - `source` comes from the clean `MLVAPP_BUILDSTAMP_v1` stamp. A dirty or unknown stamp is written as it
@@ -48,7 +55,8 @@ nothing is written.
   and the failure `painted_before_window` or `painted_after_window`, and the producer refuses it. This covers a
   capture paint committed after the window, whose readback was not counted.
 - **`present`.** It joins two halves of one serial. The two arrive in either order:
-  - the facts from `MainWindow::recordPresentedFrame`, which `finishPresentedFrame` calls: serial, original frame, clip, requested and actual
+  - the facts from `MainWindow::recordPresentedFrame`, which `finishPresentedFrame` calls: serial, original frame
+    (the VIDF frame number, `getMlvFrameNumber`, never the timeline index), clip, requested and actual
     scale, and backend, route and reason through `preview_evidence::classifyPresentation`;
   - the paint: the serial `GpuDisplayWindow::paintGL` actually promoted, plus the digest of what it drew.
     A paint inside a capture (`grabPresentedFramebufferIfActive`) is held. It counts only after the
@@ -83,8 +91,9 @@ After the frame is drawn on screen, `GpuDisplayWindow::paintGL` draws it a secon
 (`platform/qt/GpuPresentedFrameDigest.{h,cpp}`):
 
 - with the same program, uniforms, texture and LUTs;
-- into an RGBA8 target of exactly the display size the presenter was given
-  (`mainWindowGpuTexturePresentDisplaySize`: RAWI times the `getMlvAspectRatio` stretch);
+- into an RGBA8 target of exactly the clip's display size (`mainWindowGpuTexturePresentDisplaySize`: RAWI times
+  the `getMlvAspectRatio` stretch), set when the phase starts. This holds on every route. The host-image route
+  hands the window the scene (letterbox) size, which only sets the fit, never the digest size;
 - with no letterbox, look label or control bar, which are drawn only on screen.
 
 Two GLSL 4.30 compute passes then hash the target:

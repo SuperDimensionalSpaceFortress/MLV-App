@@ -3802,11 +3802,17 @@ void GpuDisplayWindow::paintGL()
     const bool evidenceDigest = evidenceSession && m_pendingPresentationSerialValid;
     bool evidenceTargetDrawn = false;
     QString evidenceDigestFailure;
+    // r2 continuation (adversary b9f92abc A22): the target is the CLIP's display size on every route. The texture route
+    // is handed exactly that size; the host-image route is handed the scene (letterbox) size, which only fixes the fit.
+    const int evidenceWidth = evidenceSession ? preview_evidence::global().clipDisplayWidth() : 0;
+    const int evidenceHeight = evidenceSession ? preview_evidence::global().clipDisplayHeight() : 0;
     // r2 continuation (adversary 88dd8c7e A18): the screen's own clear, upload and draw must have succeeded; the target
     // copy below is a fresh draw, so its digest can never stand in for a screen draw that failed
     const GLenum evidenceScreenDrawError = evidenceDigest ? glGetError() : GL_NO_ERROR;
     if ( evidenceDigest && evidenceScreenDrawError != GL_NO_ERROR )
         evidenceDigestFailure = QStringLiteral("gpu_digest_screen_draw_gl_error_0x%1").arg(evidenceScreenDrawError, 0, 16);
+    else if ( evidenceDigest && (evidenceWidth <= 1 || evidenceHeight <= 1) )
+        evidenceDigestFailure = QStringLiteral("gpu_digest_clip_display_size_unknown");
     else if ( evidenceDigest )
     {
         static const float fullTarget[16] = {
@@ -3816,7 +3822,7 @@ void GpuDisplayWindow::paintGL()
              1.0f, -1.0f, 1.0f, 1.0f,
         };
         evidenceTargetDrawn = m_presentedDigest.drawToTarget(
-            context(), displayWidth, displayHeight,
+            context(), evidenceWidth, evidenceHeight,
             [&]() {
                 // zebras are a UI overlay drawn by the video shader itself: never part of the video pixels
                 if ( presentingReconTexture && m_reconPresentationOptions.showZebras )
@@ -3861,8 +3867,8 @@ void GpuDisplayWindow::paintGL()
     {
         preview_evidence::PaintDigest paint;
         paint.serial = m_presentedSerial;
-        paint.width = displayWidth;
-        paint.height = displayHeight;
+        paint.width = evidenceWidth;   // r2 continuation (b9f92abc A22): the size the target was drawn at
+        paint.height = evidenceHeight;
         paint.basis = QString::fromLatin1(preview_evidence::kBasisGpu);
         paint.ok = evidenceTargetDrawn
             && m_presentedDigest.digestTarget(context(), &paint.sha256, &evidenceDigestFailure);
@@ -3877,7 +3883,7 @@ void GpuDisplayWindow::paintGL()
             evidence.noteCaptureReadback();
             const bool read = m_presentedDigest.readTargetTopDown(context(), defaultFramebufferObject(), &rgba, &readFailure);
             const QString reference = read
-                ? preview_evidence::referencePresentedDigest(rgba.data(), displayWidth, displayHeight, displayWidth * 4)
+                ? preview_evidence::referencePresentedDigest(rgba.data(), evidenceWidth, evidenceHeight, evidenceWidth * 4)
                 : QString();
             evidence.noteDigestSelfCheck(read && reference == paint.sha256, read ? QStringLiteral("mismatch") : readFailure);
         }

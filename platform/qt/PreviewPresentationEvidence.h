@@ -53,7 +53,7 @@ struct Presentation
 {
     quint64 serial = 0;
     QString clipToken;
-    qint64 frame = -1;
+    qint64 frame = -1;   // the clip's ORIGINAL frame number (VIDF frameNumber), not the timeline index (r2, b9f92abc A16)
     int requestedScale = 0;
     int actualScale = 0;
     QString backend;   // "cuda" | "cpu-fallback" | another backend name (refused downstream)
@@ -184,6 +184,7 @@ public:
     void clipOpen(const QString &token, quint64 firstSerial = 0);
     QString clipForSerial(quint64 serial) const;
     void phase(const QString &mode);
+    /* targetFrame / frame: original frame numbers, as a present's `frame` (the producer compares them) */
     void seek(qint64 targetFrame, quint64 requestSerial);
     void pause(qint64 frame);
     void loop();   // written only if a loop ever happens: the producer refuses the whole session
@@ -225,6 +226,12 @@ public:
     void noteCaptureReadback() { if ( intakeOpen() ) ++m_captureReadbacks; }
     /* r3 (adversary 15359056 A17): the session's requested scale is the policy decision when the phase starts */
     void setRequestedScale(int scale) { m_header.requestedScale = scale; }
+    /* r2 continuation (adversary b9f92abc A22): the loaded clip's display size (RAWI times the getMlvAspectRatio
+     * stretch, as the texture route presents it), set when the phase starts. The GL window digests at this size on
+     * every route; the host-image route's own size is the scene (letterbox) size, never the clip's. */
+    void setClipDisplaySize(int width, int height) { m_clipDisplayWidth = width; m_clipDisplayHeight = height; }
+    int clipDisplayWidth() const { return m_clipDisplayWidth; }
+    int clipDisplayHeight() const { return m_clipDisplayHeight; }
 
     quint64 processingReadbacks() const { return m_processingReadbacks; }
     quint64 captureReadbacks() const { return m_captureReadbacks; }
@@ -251,6 +258,8 @@ private:
     int m_unpaintedWritten = 0;
     int m_ignoredOutsidePhase = 0;
     int m_paintsOutsideWindow = 0;
+    int m_clipDisplayWidth = 0;
+    int m_clipDisplayHeight = 0;
     qint64 m_writeLimitForTest = -1;
     bool m_intakeOpen = false;
     bool m_intakeStopped = false;   // the measured window ended (stopIntake after a phase)

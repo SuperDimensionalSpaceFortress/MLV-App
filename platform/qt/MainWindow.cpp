@@ -111,11 +111,14 @@ extern "C" {
 #include <QPolygonF>
 #include <QToolTip>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <new>
+#include <thread>
 #include <unistd.h>
 #include <math.h>
 #include <sys/stat.h>
@@ -1945,6 +1948,7 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #include "OutputDirIdentity.h"
 #include "ViewerMouseRetrievalHook.h"   // PLAYER-CURSOR-AUTOHIDE-1 r2: after <windows.h>, like the two above
 #include "VisualCaptureSourceGuard.h"
+#include "SourcePreOpenGuard.h"
 
 static void syncWindowsFullscreenZOrderAndTaskbar( QWidget *windowWidget )
 {
@@ -5470,6 +5474,17 @@ void MainWindow::recordClipOpenSourceStamp()
     {
         m_clipOpenSourceGuard = std::make_shared<visual_capture_source_difference::SourceWriteGuard>(
             m_pMlvObject->file, m_pMlvObject->filenum, m_clipOpenSourceStamp );
+    }
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary b9f92abc A18): the open guard is taken after the loader
+    // opened and read the clip, so a write before it is invisible to its stamp. When the smoke held the clip's files from
+    // before the open (m_clipPreOpenGuard), the open guard stands only over files that guard covers; any other open has
+    // none. The pre-open guard is for this one open: it is released here (the open guard holds from now on).
+    if( m_clipPreOpenGuard )
+    {
+        if( m_clipOpenSourceGuard
+         && !( m_pMlvObject && m_clipPreOpenGuard->covers( m_pMlvObject->file, m_pMlvObject->filenum ) ) )
+            m_clipOpenSourceGuard.reset();
+        m_clipPreOpenGuard.reset();
     }
 }
 
@@ -11487,6 +11502,40 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
         *reason = QStringLiteral( "OUTPUT_VALIDATION_READS_BACK (unset MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT)" );
         return false;
     }
+    // r2 continuation (adversary b9f92abc A19): the evidence file is its own new destination. Another output of the run
+    // (a screenshot, a capture or contact sheet directory) or an input at the same place would be overwritten by end()
+    // or would overwrite it, so a shared destination is refused before anything is reserved.
+    {
+        auto key = []( const QString &path ) {
+            const QString clean = QDir::cleanPath( QFileInfo( path ).absoluteFilePath() );
+#ifdef Q_OS_WIN
+            return clean.toLower();
+#else
+            return clean;
+#endif
+        };
+        const QString evidenceKey = key( options.previewEvidencePath );
+        const QStringList sameFile = { options.screenshotOutputPath, options.windowScreenshotOutputPath,
+                                       options.inputPath, options.receiptPath, options.stressSwitchInputPath };
+        for( const QString &other : sameFile )
+        {
+            if( !other.isEmpty() && key( other ) == evidenceKey )
+            {
+                *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is another input or output of the run: %1)" )
+                              .arg( other );
+                return false;
+            }
+        }
+        const QStringList outputDirs = { options.contactSheetDir, options.contactSheetSeekDir, options.visualCaptureDir };
+        for( const QString &dir : outputDirs )
+        {
+            if( !dir.isEmpty() && ( evidenceKey + QLatin1Char( '/' ) ).startsWith( key( dir ) + QLatin1Char( '/' ) ) )
+            {
+                *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is inside the output directory %1)" ).arg( dir );
+                return false;
+            }
+        }
+    }
     QString tokenError;
     const QString token = preview_evidence::clipTokenForFile( options.inputPath, &tokenError );
     if( token.isEmpty() )
@@ -11534,22 +11583,43 @@ bool MainWindow::finishPreviewEvidenceSession()
     // path), never a path from the environment; no loaded backend leaves it empty, which the producer refuses
     llrpGpuPlaybackReconBackendInfo_t backendInfo;
     memset( &backendInfo, 0, sizeof( backendInfo ) );
-    // r2 continuation (adversary 88dd8c7e A19): the call bounds only its wait for the backend mutex; once it holds it,
-    // it runs the queued releases (a pinned invariant of every acquisition, llrawproc.c), which can take longer. So it
-    // is timed, and a call that ran past its bound is a typed overrun that publishes nothing, never a silent stall.
+    // r2 continuation (adversary 88dd8c7e A19, b9f92abc A17): the call bounds only its wait for the backend mutex; once it
+    // holds it, it runs the queued releases (a pinned invariant of every acquisition, llrawproc.c), and a driver call
+    // there can take any time. So it runs on its own detached thread, and this thread waits for its answer at most
+    // backendInfoBoundMs in fact. No answer by then is a typed overrun that publishes nothing; the thread keeps only
+    // what it shares (no reference to this frame), and a late answer is dropped.
     const int backendInfoBoundMs = 500;
-    const int backendInfoSlackMs = 100;   // the trylock loop's own 1 ms sleeps and tick granularity
-    QElapsedTimer backendInfoClock;
-    backendInfoClock.start();
-    const int backendInfoRead = llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo, backendInfoBoundMs );
-    const qint64 backendInfoTookMs = backendInfoClock.elapsed();
-    if( backendInfoTookMs > backendInfoBoundMs + backendInfoSlackMs )
+    const int backendInfoMutexWaitMs = 400;   // the call's own mutex wait, inside the bound
+    struct BackendInfoAnswer
     {
-        writer.abandon( QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN took_ms=%1 bound_ms=%2" )
-                            .arg( backendInfoTookMs ).arg( backendInfoBoundMs ) );
+        llrpGpuPlaybackReconBackendInfo_t info;
+        int read = 0;
+        std::promise<void> done;
+    };
+    const std::shared_ptr<BackendInfoAnswer> answer = std::make_shared<BackendInfoAnswer>();
+    memset( &answer->info, 0, sizeof( answer->info ) );
+    std::future<void> answered = answer->done.get_future();
+    bool backendInfoStarted = false;
+    try
+    {
+        std::thread( [answer, backendInfoMutexWaitMs]() {
+            answer->read = llrpGpuPlaybackReconGetBackendInfoWithin( &answer->info, backendInfoMutexWaitMs );
+            answer->done.set_value();
+        } ).detach();
+        backendInfoStarted = true;
+    }
+    catch( const std::exception & ) {}
+    if( !backendInfoStarted
+     || answered.wait_for( std::chrono::milliseconds( backendInfoBoundMs ) ) != std::future_status::ready )
+    {
+        writer.abandon( backendInfoStarted
+            ? QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN bound_ms=%1 (no answer in time)" ).arg( backendInfoBoundMs )
+            : QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_THREAD_FAILED" ) );
         qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
         return false;
     }
+    backendInfo = answer->info;   // ready: the thread wrote it before set_value
+    const int backendInfoRead = answer->read;
     const bool backendKnown = backendInfoRead != 0
                            && backendInfo.available && backendInfo.resolved_path[0] != '\0';
     // r3 (adversary 15359056 A6): the loader falls back to the requested (possibly relative) name when it cannot
@@ -11601,7 +11671,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // PLAYBACK-SOURCE-FRAME-IDENTITY-1 r8 pass 1 A1: a visual-capture run holds every clip it opens from the open (see recordClipOpenSourceStamp)
     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 (adversary 15359056 A4): an evidence run holds its clip from the open too, so
     // no writer can change the bytes the frames are decoded from while the session runs
-    m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty() || !options.previewEvidencePath.isEmpty();
+    m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty();
+    if( !options.previewEvidencePath.isEmpty() ) m_holdClipSourceFromOpen = true;
     // PLAYBACK-CLIP-LENGTH-ENFORCE-2: Loop is forced OFF at every automation entry, before anything else.
     forceLoopOffForAutomation( "gui-smoke-entry" );
     isolateAutomationPacing( "gui-smoke-entry" );
@@ -11680,7 +11751,12 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     qApp->processEvents( QEventLoop::AllEvents );
 
     const quint64 previewEvidenceFirstSerial = m_nextRenderRequestSerial;   // the first request the opened clip can get
+    // r2 continuation (adversary b9f92abc A18): a run that holds its clip from the open holds the clip's files from BEFORE
+    // the loader opens them; recordClipOpenSourceStamp takes the open guard only over files this covers
+    if( m_holdClipSourceFromOpen )
+        m_clipPreOpenGuard = std::make_shared<visual_capture_source_difference::PreOpenWriteGuard>( inputInfo.absoluteFilePath() );
     openMlvSet( QStringList() << inputInfo.absoluteFilePath() );
+    m_clipPreOpenGuard.reset();   // already released by the open's stamp; an open that failed before it releases it here
     forceLookAssistOffForSmoke();
     if( !m_pMlvObject || !m_fileLoaded )
     {
@@ -12517,6 +12593,12 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         // r3 (adversary 15359056 A17): the session's requested scale is the policy decision for the requests it
         // measures, taken now that the clip is open (an Auto policy can change with the loaded clip)
         preview_evidence::global().setRequestedScale( playbackScaleFactorPolicyDecision() );
+        // r2 continuation (adversary b9f92abc A22): the size every route's digest is taken at, the texture route's
+        // own display size (mainWindowGpuTexturePresentDisplaySize over the clip and its stretch)
+        const QSize evidenceDisplaySize = mainWindowGpuTexturePresentDisplaySize(
+            static_cast<int>( getMlvWidth( m_pMlvObject ) ), static_cast<int>( getMlvHeight( m_pMlvObject ) ),
+            getHorizontalStretchFactor( false ), getVerticalStretchFactor( false ) );
+        preview_evidence::global().setClipDisplaySize( evidenceDisplaySize.width(), evidenceDisplaySize.height() );
     }
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old
@@ -42933,9 +43015,15 @@ void MainWindow::notePreviewEvidencePresentation( uint64_t displayFrame,
     preview_evidence::Writer &writer = preview_evidence::global();
     preview_evidence::Presentation p;
     p.serial = static_cast<quint64>( readyFrame.requestSerial );
-    p.frame = static_cast<qint64>( displayFrame );
     // the clip loaded when this serial was REQUESTED, never the live one: a stale present after a switch keeps its own
     p.clipToken = writer.clipForSerial( p.serial );
+    // r2 continuation (adversary b9f92abc A16): the ORIGINAL frame number (the VIDF's frameNumber, getMlvFrameNumber),
+    // not the timeline index. It is read from the loaded clip only when the presentation belongs to it; a frame of
+    // another clip (a stale present after a switch, refused as CROSS_CLIP) is -1, never another clip's number.
+    p.frame = -1;
+    if( m_pMlvObject && !p.clipToken.isEmpty() && p.clipToken == writer.currentClip()
+     && displayFrame < static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) )
+        p.frame = static_cast<qint64>( getMlvFrameNumber( m_pMlvObject, displayFrame ) );
     p.requestedScale = requestContext.playbackScaleFactorPolicy;
     p.actualScale = requestContext.playbackScaleFactor;
     const GpuPlaybackPipelineStatus status = static_cast<GpuPlaybackPipelineStatus>( gpuPlaybackPipelineStatus );
