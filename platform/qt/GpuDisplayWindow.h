@@ -36,6 +36,7 @@
 #include "GpuGlComputeAmaze.h"
 #include "GpuGlComputeContext.h"
 #include "GpuGlComputeRecon.h"
+#include "GpuPresentedFrameDigest.h"
 #include "GpuPreviewProcessing.h"
 #include "GpuWindowSwapTelemetry.h"
 #include "PlaybackWarmOutputReusePolicy.h"
@@ -573,6 +574,9 @@ private:
     // HFR-NATIVE-60FPS-FULLRES-1 r30 (adversary A1 on 71104385): the serial last put ON SCREEN -- a paintGL outside an offscreen scope,
     // or the capture's swap after a successful readback; paintPendingForSerialIfActive reads it, never m_presentedSerial
     playback_paint_credit::ComposedPaintSerial m_composedPaint;
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D2): display-size digest of the painted video pixels; idle unless the
+    // opt-in preview evidence session is open (preview_evidence::enabled()).
+    GpuPresentedFrameDigest m_presentedDigest;
     /* Set only for the duration of a synchronous grabPresentedFramebufferIfActive()
      * call: tells paintGL() to glReadPixels into m_captureReadback* right after it
      * finishes drawing, so the readback and the draw it reads back are the same call. */

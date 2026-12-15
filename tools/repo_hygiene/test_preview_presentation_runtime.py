@@ -1,0 +1,344 @@
+"""GPU-PREVIEW-PRESENTATION-RUNTIME-1: the matrix producer consumes the app's own evidence writer output.
+
+The sessions under tests/fixtures/preview_evidence/ are written by tests/console/preview_evidence_fixture.exe, which
+links platform/qt/PreviewPresentationEvidence.cpp unchanged (the writer MainWindow and GpuDisplayWindow call) and
+drives it through scripted presentation orders: facts before paint and paint before facts, clip switches with their
+request-serial boundaries, a superseded serial, a paint that never comes, a failed GPU digest, readbacks. The pixels
+are a deterministic stand-in (pixels_for below mirrors the fixture); on a venue the presenter digests the frame it
+drew on the GPU. Nothing here plays a clip or reads footage: the clips are synthetic MLV headers, as in
+test_gpu_preview_matrix.py.
+
+With MLVAPP_PREVIEW_EVIDENCE_FIXTURE pointing at a built fixture, test_fixture_regenerates_the_committed_sessions
+re-runs it and requires byte-identical output (else that one test SKIPs; every other test reads the committed files).
+Regenerate after a writer change:  py -3 -m tools.repo_hygiene.test_preview_presentation_runtime --regenerate
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools.repo_hygiene import gpu_preview_matrix as gpm
+from tools.repo_hygiene import test_gpu_preview_matrix as base
+
+ROOT = Path(__file__).resolve().parents[2]
+GOLDEN = ROOT / "tests" / "fixtures" / "preview_evidence"
+FIXTURE_ENV = "MLVAPP_PREVIEW_EVIDENCE_FIXTURE"
+
+# Small synthetic clips: A is unstretched 64x36; B has RAWC sampling 3x5 (aspect 5/3), shown 60 x lround(24*1.6667).
+CLIP_A_BYTES = base.header_bytes(64, 36, 1, 0, 1, 0, 0x1243)
+CLIP_B_BYTES = base.header_bytes(60, 24, 3, 0, 1, 4, 0x1456)
+CLIPS = {"A": base.clip_from(CLIP_A_BYTES, "M16-1243", "A"), "B": base.clip_from(CLIP_B_BYTES, "M16-1456", "B")}
+A, B = CLIPS["A"]["token"], CLIPS["B"]["token"]
+FOOTAGE_TABLE = {"clips": {
+    "M16-1243": ((len(CLIP_A_BYTES), hashlib.sha256(CLIP_A_BYTES).hexdigest(), ""),),
+    "M16-1456": ((len(CLIP_B_BYTES), hashlib.sha256(CLIP_B_BYTES).hexdigest(), ""),),
+}}
+BINDING = base.BINDING
+SCENARIOS = {
+    # scenario: (the one session it replaces, the refusal code it must cost, the cells it must cost)
+    "stale-paint": ("main-s2.jsonl", "MISSED_PRESENT", "session"),
+    "missing-paint": ("noreadback-s2.jsonl", "MISSED_PRESENT", "session"),
+    "digest-failure": ("main-s2.jsonl", "SUBSTITUTE_IMAGE", (2, "cold")),
+    "bad-aspect": ("main-s2.jsonl", "BAD_ASPECT", (2, "cold")),
+    "readback": ("noreadback-s2.jsonl", "READBACK", (2, "no-readback")),
+    "capture-readback": ("noreadback-s2.jsonl", "READBACK", (2, "no-readback")),
+    "silent-fallback": ("main-s2.jsonl", "SILENT_FALLBACK", (2, "cold")),
+    "gl-compute-claim": ("main-s2.jsonl", "SILENT_FALLBACK", (2, "cold")),
+    "cross-clip": ("main-s2.jsonl", "CROSS_CLIP", "session"),
+    "loop": ("main-s2.jsonl", "LOOPING", "session"),
+    "truncated": ("main-s2.jsonl", "BAD_EVIDENCE", "load"),
+    # every digest of the session is unavailable, so the producer's session-wide tail check sees them all as one
+    # (absent) image and refuses the whole session before any cell is built
+    "self-check-mismatch": ("main-s2.jsonl", "UNCHANGED_IMAGE", "session"),
+}
+
+
+def fixture_args(out: Path, scenario: str) -> list[str]:
+    return ["--out", str(out), "--scenario", scenario, "--source", base.SOURCE, "--exe", base.EXE, "--dll", base.DLL,
+            "--host", "bachelor",
+            "--clip-a", f"{A}:{CLIPS['A']['display_width']}x{CLIPS['A']['display_height']}",
+            "--clip-b", f"{B}:{CLIPS['B']['display_width']}x{CLIPS['B']['display_height']}"]
+
+
+def run_fixture(exe: str, out: Path, scenario: str) -> None:
+    subprocess.run([exe] + fixture_args(out, scenario), check=True, timeout=120)
+
+
+def load_dir(path: Path) -> list[dict]:
+    return [gpm.load_session(p) for p in sorted(path.glob("*.jsonl"))]
+
+
+def good_sessions() -> list[dict]:
+    return load_dir(GOLDEN / "good")
+
+
+def with_replaced(name: str, replacement: Path) -> list[dict]:
+    sessions = [s for s in good_sessions() if s["name"] != name]
+    return sessions + [gpm.load_session(replacement / name)]
+
+
+def pixels_for(token: str, frame: int, actual: int, width: int, height: int) -> bytes:
+    """Mirror of imageFor() in tests/console/preview_evidence_fixture.cpp (RGBA, top row first)."""
+    seed = int.from_bytes(hashlib.sha256(f"{token}:{frame}:{actual}".encode()).digest()[:4], "big")
+    out = bytearray()
+    for y in range(height):
+        for x in range(width):
+            out += bytes(((x * 7 + y * 13 + seed) & 0xFF, ((x * 3) ^ (y * 5) ^ (seed >> 8)) & 0xFF,
+                          (x + y + (seed >> 16)) & 0xFF, 0x7F))
+    return bytes(out)
+
+
+def presented_digest(rgba: bytes, width: int, height: int) -> str:
+    """The definition mlvapp.presented-digest.v1 (GpuPresentedFrameDigest's two compute passes), written out here
+    independently of the C++: SHA-256 per row over R,G,B,0xFF, then SHA-256(be32 w || be32 h || row digests)."""
+    rows = b""
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            p = rgba[(y * width + x) * 4:(y * width + x) * 4 + 4]
+            row += bytes((p[0], p[1], p[2], 0xFF))
+        rows += hashlib.sha256(bytes(row)).digest()
+    return hashlib.sha256(width.to_bytes(4, "big") + height.to_bytes(4, "big") + rows).hexdigest()
+
+
+class WriterOutputTests(unittest.TestCase):
+    def test_producer_proves_all_24_rows_from_the_writer_output(self):
+        rows, refusals = gpm.assemble(good_sessions(), BINDING, "bachelor", CLIPS)
+        self.assertEqual(refusals, [])
+        self.assertEqual(len(rows), 24)
+        base.check_preview(rows, base.pin_from(rows))
+        aba = next(r for r in rows if r["mode"] == "aba" and r["scale"] == 4)
+        self.assertEqual(aba["trace"], [f"{A}:10", f"{B}:10", f"{A}:10"])
+        self.assertEqual((aba["display_width"], aba["display_height"]), (64, 36))
+        nr8 = next(r for r in rows if r["mode"] == "no-readback" and r["scale"] == 8)
+        self.assertEqual((nr8["actual_scale"], nr8["reason"], nr8["readbacks"], nr8["capture_readbacks"]),
+                         (1, gpm.DECLARED_CLAMP, 0, 0))
+        seek = next(r for r in rows if r["mode"] == "seek" and r["scale"] == 2)
+        self.assertEqual((seek["actual_scale"], seek["reason"]), (1, gpm.DECLARED_CLAMP))
+
+    def test_every_present_is_painted_under_its_own_serial_with_a_gpu_digest(self):
+        for s in good_sessions():
+            presents = [e for e in s["events"] if e["kind"] == "present"]
+            self.assertTrue(presents, s["name"])
+            for p in presents:
+                self.assertEqual(p["painted_serial"], p["serial"])
+                self.assertEqual(p["digest"]["basis"], "gpu_presented_digest")
+                self.assertEqual(p["backend"], "cuda")
+                self.assertEqual(p["route"], "texture_no_readback")
+
+    def test_digests_follow_the_presented_digest_definition(self):
+        clips = {A: CLIPS["A"], B: CLIPS["B"]}
+        checked = 0
+        for s in good_sessions():
+            if s["name"] not in ("main-s2.jsonl", "noreadback-s8.jsonl"):
+                continue
+            for p in (e for e in s["events"] if e["kind"] == "present"):
+                c = clips[p["clip"]]
+                w, h = c["display_width"], c["display_height"]
+                self.assertEqual((p["digest"]["width"], p["digest"]["height"]), (w, h))
+                expect = presented_digest(pixels_for(p["clip"], p["frame"], p["actual_scale"], w, h), w, h)
+                self.assertEqual(p["digest"]["sha256"], expect, f"{s['name']} serial {p['serial']}")
+                checked += 1
+        self.assertGreater(checked, 10)
+
+    def test_the_digest_ignores_alpha_and_sees_one_changed_pixel(self):
+        img = bytearray(pixels_for(A, 1, 1, 8, 4))
+        ref = presented_digest(bytes(img), 8, 4)
+        img[3] = 0x00
+        self.assertEqual(presented_digest(bytes(img), 8, 4), ref)
+        img[4 * 9] ^= 1
+        self.assertNotEqual(presented_digest(bytes(img), 8, 4), ref)
+        self.assertNotEqual(presented_digest(bytes(img[:4 * 8 * 2]), 8, 2), presented_digest(bytes(img[:4 * 8 * 2]), 16, 1))
+
+    def test_session_identity_is_the_bound_request(self):
+        for s in good_sessions():
+            head = s["head"]
+            self.assertEqual((head["source"], head["exe_sha256"], head["dll_sha256"], head["host"], head["loop"]),
+                             (base.SOURCE, base.EXE, base.DLL, "bachelor", False))
+        other = dict(BINDING, exe="c" * 64)
+        rows, refusals = gpm.assemble(good_sessions(), other, "bachelor", CLIPS)
+        self.assertEqual(rows, [])
+        self.assertTrue(all(r["code"] in ("UNBOUND_BINARY", "MISSING") for r in refusals))
+
+
+class FailureScenarioTests(unittest.TestCase):
+    def assert_costs(self, scenario: str):
+        name, code, cost = SCENARIOS[scenario]
+        replacement = GOLDEN / scenario
+        if cost == "load":
+            with self.assertRaises(gpm.Refusal) as ctx:
+                gpm.load_session(replacement / name)
+            self.assertEqual(ctx.exception.code, code)
+            return
+        rows, refusals = gpm.assemble(with_replaced(name, replacement), BINDING, "bachelor", CLIPS)
+        if cost == "session":
+            hit = [r for r in refusals if r.get("session") == name]
+            self.assertEqual([r["code"] for r in hit], [code], refusals)
+        else:
+            scale, mode = cost
+            hit = [r for r in refusals if r.get("scale") == scale and r.get("mode") == mode]
+            self.assertEqual([r["code"] for r in hit], [code], refusals)
+            self.assertNotIn((scale, mode), {(r["scale"], r["mode"]) for r in rows})
+        self.assertLess(len(rows), 24)
+
+    def test_superseded_serial_is_written_unpainted_and_refused(self):
+        self.assert_costs("stale-paint")
+        s = gpm.load_session(GOLDEN / "stale-paint" / "main-s2.jsonl")
+        unpainted = [e for e in s["events"] if e["kind"] == "present" and e["painted_serial"] != e["serial"]]
+        self.assertEqual(len(unpainted), 1)
+        self.assertEqual(unpainted[0]["painted_serial"], unpainted[0]["serial"] + 1)
+        self.assertEqual(unpainted[0]["digest"]["basis"], "unavailable")
+
+    def test_paint_that_never_came_is_written_and_refused(self):
+        self.assert_costs("missing-paint")
+        s = gpm.load_session(GOLDEN / "missing-paint" / "noreadback-s2.jsonl")
+        last = [e for e in s["events"] if e["kind"] == "present"][-1]
+        self.assertIsNone(last["painted_serial"])
+
+    def test_failed_gpu_digest_is_never_substituted(self):
+        self.assert_costs("digest-failure")
+
+    def test_digest_off_the_aspect_rule(self):
+        self.assert_costs("bad-aspect")
+
+    def test_processing_readback_in_the_no_readback_arm(self):
+        self.assert_costs("readback")
+        s = gpm.load_session(GOLDEN / "readback" / "noreadback-s2.jsonl")
+        self.assertEqual(s["events"][-1]["processing_readbacks"], 1)
+
+    def test_capture_readback_in_the_no_readback_arm(self):
+        self.assert_costs("capture-readback")
+
+    def test_cpu_frame_without_its_reason(self):
+        self.assert_costs("silent-fallback")
+
+    def test_gl_compute_is_never_claimed_as_cuda(self):
+        self.assert_costs("gl-compute-claim")
+        s = gpm.load_session(GOLDEN / "gl-compute-claim" / "main-s2.jsonl")
+        self.assertIn("gl-compute", {e.get("backend") for e in s["events"]})
+
+    def test_stale_frame_of_the_old_clip_after_a_switch(self):
+        self.assert_costs("cross-clip")
+
+    def test_looping_session(self):
+        self.assert_costs("loop")
+
+    def test_session_without_its_end_record(self):
+        self.assert_costs("truncated")
+
+    def test_a_failed_digest_self_check_refuses_every_later_digest(self):
+        self.assert_costs("self-check-mismatch")
+        s = gpm.load_session(GOLDEN / "self-check-mismatch" / "main-s2.jsonl")
+        digests = [e["digest"] for e in s["events"] if e["kind"] == "present"]
+        self.assertTrue(digests)
+        self.assertTrue(all(d["basis"] == "unavailable" and d["failure"] == "gpu_digest_self_check_mismatch"
+                            for d in digests))
+
+    def test_the_self_check_runs_once_in_cold_and_never_in_no_readback(self):
+        for s in good_sessions():
+            phases = [e for e in s["events"] if e["kind"] in ("phase", "end")]
+            if s["name"].startswith("main"):
+                # the one self-check readback lands inside cold and is the only capture of the session
+                self.assertEqual([p["capture_readbacks"] for p in phases], [0, 1, 1, 1, 1, 1], s["name"])
+            else:
+                self.assertEqual([p["capture_readbacks"] for p in phases], [0, 0], s["name"])
+
+
+class CommandLineTests(unittest.TestCase):
+    def setup_request(self, tmp: Path, evidence: Path | None = None):
+        req = tmp / "request"
+        req.mkdir()
+        (req / "request.json").write_text(json.dumps({"source": base.SOURCE, "host": "bachelor", "attempt": 1,
+                                                      "cases": ["preview"]}))
+        (req / "binding.json").write_text(json.dumps(dict(BINDING, archive="d" * 64)))
+        (tmp / "a.bin").write_bytes(CLIP_A_BYTES)
+        (tmp / "b.bin").write_bytes(CLIP_B_BYTES)
+        return req, evidence or (GOLDEN / "good")
+
+    def argv(self, tmp, req, ev, out, a_id="M16-1243", b_id="M16-1456"):
+        return ["--request", str(req), "--evidence", str(ev), "--clip", f"A={a_id}={tmp / 'a.bin'}",
+                "--clip", f"B={b_id}={tmp / 'b.bin'}", "--out", str(out), "--repo", str(ROOT)]
+
+    def test_end_to_end_from_writer_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            out = tmp / "out" / "preview-matrix.json"
+            self.assertEqual(gpm.main(self.argv(tmp, req, ev, out), FOOTAGE_TABLE), 0)
+            doc = json.loads(out.read_text())
+            self.assertEqual((doc["status"], doc["running"], len(doc["preview"])), ("measured", False, 24))
+            base.check_preview(doc["preview"], base.pin_from(doc["preview"]))
+
+    def test_consent_errors_refuse_before_any_row(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json", b_id="M16-1457"), FOOTAGE_TABLE), 1)
+            self.assertFalse((tmp / "o.json").exists())
+            self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json", a_id="M16-1456", b_id="M16-1243"),
+                                      FOOTAGE_TABLE), 1)
+            self.assertFalse((tmp / "o.json").exists())
+            (tmp / "a.bin").write_bytes(CLIP_A_BYTES + b"x")   # not the consented bytes any more
+            self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json"), FOOTAGE_TABLE), 1)
+            self.assertFalse((tmp / "o.json").exists())
+
+    def test_one_failure_scenario_makes_the_matrix_partial(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ev = tmp / "evidence"
+            ev.mkdir()
+            for p in (GOLDEN / "good").glob("*.jsonl"):
+                (ev / p.name).write_bytes(p.read_bytes())
+            (ev / "main-s2.jsonl").write_bytes((GOLDEN / "stale-paint" / "main-s2.jsonl").read_bytes())
+            req, _ = self.setup_request(tmp, ev)
+            out = tmp / "m.json"
+            self.assertEqual(gpm.main(self.argv(tmp, req, ev, out), FOOTAGE_TABLE), 1)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["status"], "partial")
+            self.assertEqual(len(doc["preview"]), 19)
+
+
+class FixtureDriftTests(unittest.TestCase):
+    def test_fixture_regenerates_the_committed_sessions(self):
+        exe = os.environ.get(FIXTURE_ENV)
+        if not exe or not Path(exe).is_file():
+            self.skipTest(f"SKIP no preview_evidence_fixture: set {FIXTURE_ENV} to a build of "
+                          "tests/console/preview_evidence_fixture.pro")
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            for scenario in ["good"] + sorted(SCENARIOS):
+                run_fixture(exe, tmp / scenario, scenario)
+                want = sorted(p.name for p in (GOLDEN / scenario).glob("*.jsonl"))
+                got = sorted(p.name for p in (tmp / scenario).glob("*.jsonl"))
+                self.assertEqual(got, want, scenario)
+                for name in want:
+                    # the writer writes LF; a core.autocrlf checkout may hold CRLF, which is not a writer change
+                    committed = (GOLDEN / scenario / name).read_bytes().replace(b"\r\n", b"\n")
+                    self.assertEqual((tmp / scenario / name).read_bytes(), committed,
+                                     f"{scenario}/{name} differs from the writer's output: regenerate")
+
+
+def regenerate() -> int:
+    exe = os.environ.get(FIXTURE_ENV)
+    if not exe or not Path(exe).is_file():
+        print(f"set {FIXTURE_ENV} to a built preview_evidence_fixture", file=sys.stderr)
+        return 2
+    for scenario in ["good"] + sorted(SCENARIOS):
+        target = GOLDEN / scenario
+        target.mkdir(parents=True, exist_ok=True)
+        for old in target.glob("*.jsonl"):
+            old.unlink()
+        run_fixture(exe, target, scenario)
+    return 0
+
+
+if __name__ == "__main__":
+    if "--regenerate" in sys.argv:
+        sys.exit(regenerate())
+    unittest.main()

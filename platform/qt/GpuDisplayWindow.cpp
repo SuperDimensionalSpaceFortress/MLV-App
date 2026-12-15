@@ -17,6 +17,7 @@
 #include "PlaybackEnvFlags.h"
 #include "PlaybackRouteStagedSlotPolicy.h"
 #include "PreviewPaintTiming.h"
+#include "PreviewPresentationEvidence.h"
 #include "PlaybackScaling.h"
 #include "PlaybackSourceAdvanceTracker.h"
 #include "PlaybackStartupSplit.h"
@@ -3315,6 +3316,7 @@ void GpuDisplayWindow::cleanupGLResources()
     m_glComputeAmaze.cleanup(m_glComputeContext);
     m_glComputeContext.reset();
     m_supportsGl43Compute = false;
+    m_presentedDigest.cleanup(glContext);   // GPU-PREVIEW-PRESENTATION-RUNTIME-1: its target and programs are context-bound
 
     releaseStagedReconSlot();
     destroyTexture();
@@ -3778,6 +3780,33 @@ void GpuDisplayWindow::paintGL()
     activeProgram->setAttributeArray(posLoc, GL_FLOAT, verts, 2, 4 * sizeof(float));
     activeProgram->setAttributeArray(texLoc, GL_FLOAT, verts + 2, 2, 4 * sizeof(float));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D2), opt-in evidence only: the same draw, same program, uniforms, texture
+    // and LUTs, into a target of exactly the display size (no letterbox; the label and bar below are never in it).
+    const bool evidenceDigest = preview_evidence::enabled() && m_pendingPresentationSerialValid;
+    bool evidenceTargetDrawn = false;
+    QString evidenceDigestFailure;
+    if ( evidenceDigest )
+    {
+        static const float fullTarget[16] = {
+            -1.0f,  1.0f, 0.0f, 0.0f,
+             1.0f,  1.0f, 1.0f, 0.0f,
+            -1.0f, -1.0f, 0.0f, 1.0f,
+             1.0f, -1.0f, 1.0f, 1.0f,
+        };
+        evidenceTargetDrawn = m_presentedDigest.drawToTarget(
+            context(), displayWidth, displayHeight,
+            [&]() {
+                // zebras are a UI overlay drawn by the video shader itself: never part of the video pixels
+                if ( presentingReconTexture && m_reconPresentationOptions.showZebras )
+                    activeProgram->setUniformValue("zebraEnabled", 0.0f);
+                activeProgram->setAttributeArray(posLoc, GL_FLOAT, fullTarget, 2, 4 * sizeof(float));
+                activeProgram->setAttributeArray(texLoc, GL_FLOAT, fullTarget + 2, 2, 4 * sizeof(float));
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                if ( presentingReconTexture && m_reconPresentationOptions.showZebras )
+                    activeProgram->setUniformValue("zebraEnabled", 1.0f);
+            },
+            defaultFramebufferObject(), std::max(1, fbw), std::max(1, fbh), &evidenceDigestFailure);
+    }
     activeProgram->disableAttributeArray(posLoc);
     activeProgram->disableAttributeArray(texLoc);
     m_texture->release();
@@ -3804,6 +3833,34 @@ void GpuDisplayWindow::paintGL()
     if ( m_presentedSerialValid ) playback_paint_credit::notePainted( m_presentedSerial );
     m_composedPaint.notePaint( m_presentedSerialValid ? m_presentedSerial : 0 );   // r30: the gate's paint check; not inside the capture's scope
     if ( swapTelemetryEnabled() ) notePaintFate(true);   // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the open frame was painted
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1/D2): this paint drew m_presentedSerial; its digest is hashed on the GPU
+    // and only the 32-byte digest is mapped back. A failed digest is recorded as a failure, never substituted.
+    if ( evidenceDigest && m_presentedSerialValid )
+    {
+        preview_evidence::PaintDigest paint;
+        paint.serial = m_presentedSerial;
+        paint.width = displayWidth;
+        paint.height = displayHeight;
+        paint.basis = QString::fromLatin1(preview_evidence::kBasisGpu);
+        paint.ok = evidenceTargetDrawn
+            && m_presentedDigest.digestTarget(context(), &paint.sha256, &evidenceDigestFailure);
+        paint.failure = evidenceDigestFailure;
+        preview_evidence::Writer &evidence = preview_evidence::global();
+        if ( paint.ok && evidence.wantsDigestSelfCheck() )
+        {
+            // once per cold session: the shader's digest against the CPU reference over the same target (a readback,
+            // counted as a capture; never in a no-readback phase)
+            std::vector<unsigned char> rgba;
+            QString readFailure;
+            evidence.noteCaptureReadback();
+            const bool read = m_presentedDigest.readTargetTopDown(context(), defaultFramebufferObject(), &rgba, &readFailure);
+            const QString reference = read
+                ? preview_evidence::referencePresentedDigest(rgba.data(), displayWidth, displayHeight, displayWidth * 4)
+                : QString();
+            evidence.noteDigestSelfCheck(read && reference == paint.sha256, read ? QStringLiteral("mismatch") : readFailure);
+        }
+        evidence.notePaint(paint);
+    }
 
     if ( !m_loggedPresented )
     {
@@ -3830,6 +3887,7 @@ void GpuDisplayWindow::paintGL()
         {
             QImage grabbed(fbw, fbh, QImage::Format_RGBA8888);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            if ( preview_evidence::enabled() ) preview_evidence::global().noteCaptureReadback();   // scoped capture count
             glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, grabbed.bits());
             const GLenum readbackError = glGetError();
             if ( readbackError != GL_NO_ERROR )
@@ -3860,6 +3918,7 @@ void GpuDisplayWindow::paintGL()
         if ( rbCounter < 24 && fbw > 0 && fbh > 0 )
         {
             QImage out(fbw, fbh, QImage::Format_RGBA8888);
+            if ( preview_evidence::enabled() ) preview_evidence::global().noteCaptureReadback();   // scoped capture count
             glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, out.bits());
             static const bool mk = QDir().mkpath(QString::fromLocal8Bit(rbDir));
             Q_UNUSED(mk);

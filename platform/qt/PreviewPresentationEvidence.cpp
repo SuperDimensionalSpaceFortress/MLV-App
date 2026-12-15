@@ -1,0 +1,330 @@
+/*!
+ * \file PreviewPresentationEvidence.cpp
+ * \brief GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): see PreviewPresentationEvidence.h.
+ */
+#include "PreviewPresentationEvidence.h"
+
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonValue>
+#include <QRegularExpression>
+
+namespace preview_evidence
+{
+
+const char *const kSchema = "mlvapp.preview-presentation-evidence.v1";
+const char *const kBasisGpu = "gpu_presented_digest";
+const char *const kBasisUnavailable = "unavailable";
+const char *const kDeclaredClamp = "DECLARED_CLAMP";
+
+namespace
+{
+Writer g_writer;
+}
+
+Writer &global() { return g_writer; }
+bool enabled() { return g_writer.isOpen(); }
+
+bool Writer::open(const QString &path, const SessionHeader &header, QString *error)
+{
+    if ( m_file.isOpen() )
+    {
+        if ( error ) *error = QStringLiteral("PREVIEW_EVIDENCE_ALREADY_OPEN");
+        return false;
+    }
+    m_file.setFileName(path);
+    // A new file per process: an existing file is never appended to or overwritten (one JSONL per app process).
+    if ( m_file.exists() )
+    {
+        if ( error ) *error = QStringLiteral("PREVIEW_EVIDENCE_FILE_EXISTS");
+        return false;
+    }
+    if ( !m_file.open(QIODevice::WriteOnly | QIODevice::NewOnly) )
+    {
+        if ( error ) *error = QStringLiteral("PREVIEW_EVIDENCE_OPEN_FAILED");
+        return false;
+    }
+    QJsonObject clips;
+    for ( auto it = header.clips.constBegin(); it != header.clips.constEnd(); ++it ) clips.insert(it.key(), it.value());
+    QJsonObject head;
+    head.insert(QStringLiteral("schema"), QString::fromLatin1(kSchema));
+    head.insert(QStringLiteral("kind"), QStringLiteral("session"));
+    head.insert(QStringLiteral("source"), header.source);
+    head.insert(QStringLiteral("exe_sha256"), header.exeSha256);
+    head.insert(QStringLiteral("dll_sha256"), header.dllSha256);
+    head.insert(QStringLiteral("host"), header.host);
+    head.insert(QStringLiteral("pid"), header.pid);
+    head.insert(QStringLiteral("requested_scale"), header.requestedScale);
+    head.insert(QStringLiteral("loop"), false);
+    head.insert(QStringLiteral("clips"), clips);
+    m_seq = 0;
+    write(head);   // the session record carries no seq
+    return m_error.isEmpty();
+}
+
+void Writer::write(QJsonObject record)
+{
+    if ( !m_file.isOpen() ) return;
+    if ( record.value(QStringLiteral("kind")).toString() != QStringLiteral("session") )
+        record.insert(QStringLiteral("seq"), ++m_seq);
+    QByteArray line = QJsonDocument(record).toJson(QJsonDocument::Compact);
+    line.append('\n');
+    if ( m_file.write(line) != line.size() || !m_file.flush() )
+        m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
+}
+
+QString Writer::clipForSerial(quint64 serial) const
+{
+    auto it = m_clipByFirstSerial.upper_bound(serial);
+    if ( it == m_clipByFirstSerial.begin() ) return QString();   // requested before any declared clip was loaded
+    return std::prev(it)->second;
+}
+
+void Writer::clipOpen(const QString &token, quint64 firstSerial)
+{
+    m_currentClip = token;
+    m_clipByFirstSerial[firstSerial] = token;
+    QJsonObject r;
+    r.insert(QStringLiteral("kind"), QStringLiteral("clip_open"));
+    r.insert(QStringLiteral("token"), token);
+    write(r);
+}
+
+void Writer::noteDigestSelfCheck(bool match, const QString &detail)
+{
+    m_selfCheck = match ? QStringLiteral("match") : (detail.isEmpty() ? QStringLiteral("mismatch") : detail);
+    if ( !match ) m_digestUntrusted = true;
+}
+
+void Writer::phase(const QString &mode)
+{
+    m_intakeOpen = true;
+    m_phase = mode;
+    QJsonObject r;
+    r.insert(QStringLiteral("kind"), QStringLiteral("phase"));
+    r.insert(QStringLiteral("phase"), mode);
+    r.insert(QStringLiteral("processing_readbacks"), static_cast<qint64>(m_processingReadbacks));
+    r.insert(QStringLiteral("capture_readbacks"), static_cast<qint64>(m_captureReadbacks));
+    write(r);
+}
+
+void Writer::seek(qint64 targetFrame, quint64 requestSerial)
+{
+    QJsonObject r;
+    r.insert(QStringLiteral("kind"), QStringLiteral("seek"));
+    r.insert(QStringLiteral("target_frame"), targetFrame);
+    r.insert(QStringLiteral("request_serial"), static_cast<qint64>(requestSerial));
+    write(r);
+}
+
+void Writer::pause(qint64 frame)
+{
+    QJsonObject r;
+    r.insert(QStringLiteral("kind"), QStringLiteral("pause"));
+    r.insert(QStringLiteral("frame"), frame);
+    write(r);
+}
+
+void Writer::loop()
+{
+    QJsonObject r;
+    r.insert(QStringLiteral("kind"), QStringLiteral("loop"));
+    write(r);
+}
+
+bool Writer::end()
+{
+    if ( !m_file.isOpen() ) return false;
+    m_intakeOpen = false;
+    m_join.flush([this](const PresentJoin::Emitted &e) { writeEmitted(e); });
+    QJsonObject r;
+    r.insert(QStringLiteral("kind"), QStringLiteral("end"));
+    r.insert(QStringLiteral("processing_readbacks"), static_cast<qint64>(m_processingReadbacks));
+    r.insert(QStringLiteral("capture_readbacks"), static_cast<qint64>(m_captureReadbacks));
+    write(r);
+    m_file.close();
+    return m_error.isEmpty();
+}
+
+void Writer::notePresentation(const Presentation &p)
+{
+    if ( !m_file.isOpen() ) return;
+    if ( !m_intakeOpen )
+    {
+        ++m_ignoredOutsidePhase;
+        return;
+    }
+    m_join.notePresentation(p, [this](const PresentJoin::Emitted &e) { writeEmitted(e); });
+}
+
+void Writer::notePaint(const PaintDigest &d)
+{
+    if ( !m_file.isOpen() ) return;
+    PaintDigest paint = d;
+    if ( m_digestUntrusted && paint.ok )
+    {
+        paint.ok = false;
+        paint.sha256.clear();
+        paint.failure = QStringLiteral("gpu_digest_self_check_") + m_selfCheck;
+    }
+    m_join.notePaint(paint, [this](const PresentJoin::Emitted &e) { writeEmitted(e); });
+}
+
+void Writer::writeEmitted(const PresentJoin::Emitted &e)
+{
+    const Presentation &p = e.presentation;
+    QJsonObject r;
+    r.insert(QStringLiteral("kind"), QStringLiteral("present"));
+    r.insert(QStringLiteral("serial"), static_cast<qint64>(p.serial));
+    r.insert(QStringLiteral("painted_serial"),
+             e.hasPaintedSerial ? QJsonValue(static_cast<qint64>(e.paintedSerial)) : QJsonValue(QJsonValue::Null));
+    r.insert(QStringLiteral("clip"), p.clipToken);
+    r.insert(QStringLiteral("frame"), p.frame);
+    r.insert(QStringLiteral("requested_scale"), p.requestedScale);
+    r.insert(QStringLiteral("actual_scale"), p.actualScale);
+    r.insert(QStringLiteral("backend"), p.backend);
+    r.insert(QStringLiteral("route"), p.route);
+    r.insert(QStringLiteral("reason"), p.reason);
+    QJsonObject digest;
+    if ( e.painted && e.digest.ok )
+    {
+        digest.insert(QStringLiteral("basis"), e.digest.basis);
+        digest.insert(QStringLiteral("sha256"), e.digest.sha256);
+        digest.insert(QStringLiteral("width"), e.digest.width);
+        digest.insert(QStringLiteral("height"), e.digest.height);
+    }
+    else
+    {
+        // no paint, or a paint whose digest could not be made: never a substitute image
+        digest.insert(QStringLiteral("basis"), QString::fromLatin1(kBasisUnavailable));
+        digest.insert(QStringLiteral("failure"), e.painted ? e.digest.failure : QStringLiteral("not_painted"));
+    }
+    r.insert(QStringLiteral("digest"), digest);
+    write(r);
+    m_join.noteEmitted(p.serial);
+    ++m_presentsWritten;
+    if ( !e.painted ) ++m_unpaintedWritten;
+}
+
+void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p)
+{
+    p->reason.clear();
+    if ( route == RouteKind::Cpu )
+    {
+        p->route = QStringLiteral("cpu");
+        p->backend = QStringLiteral("cpu-fallback");
+        p->reason = fallbackReason;
+        return;
+    }
+    p->route = route == RouteKind::TextureNoReadback ? QStringLiteral("texture_no_readback") : QStringLiteral("readback");
+    p->backend = glCompute ? QStringLiteral("gl-compute") : QStringLiteral("cuda");
+    if ( p->actualScale != p->requestedScale )
+        p->reason = route == RouteKind::TextureNoReadback ? QString::fromLatin1(kDeclaredClamp)
+                                                          : QStringLiteral("undeclared_scale_change");
+}
+
+QString clipTokenForFile(const QString &path, QString *error)
+{
+    QFile f(path);
+    if ( !f.open(QIODevice::ReadOnly) )
+    {
+        if ( error ) *error = QStringLiteral("CLIP_OPEN_FAILED");
+        return QString();
+    }
+    const QByteArray head = f.read(16);
+    if ( head.size() < 16 || !head.startsWith("MLVI") )
+    {
+        if ( error ) *error = QStringLiteral("CLIP_NOT_MLV");
+        return QString();
+    }
+    const quint32 size = static_cast<quint32>(static_cast<uint8_t>(head[4]))
+                       | (static_cast<quint32>(static_cast<uint8_t>(head[5])) << 8)
+                       | (static_cast<quint32>(static_cast<uint8_t>(head[6])) << 16)
+                       | (static_cast<quint32>(static_cast<uint8_t>(head[7])) << 24);
+    if ( size < 16 || size > (1u << 20) )
+    {
+        if ( error ) *error = QStringLiteral("CLIP_MLVI_SIZE");
+        return QString();
+    }
+    QByteArray block = head + f.read(static_cast<qint64>(size) - 16);
+    if ( block.size() != static_cast<int>(size) )
+    {
+        if ( error ) *error = QStringLiteral("CLIP_MLVI_SHORT");
+        return QString();
+    }
+    QByteArray message("mlvapp.preview-clip.v1");
+    message.append('\0');
+    message.append(block);
+    return QString::fromLatin1(QCryptographicHash::hash(message, QCryptographicHash::Sha256).toHex().left(16));
+}
+
+QString fileSha256(const QString &path)
+{
+    QFile f(path);
+    if ( path.isEmpty() || !f.open(QIODevice::ReadOnly) ) return QString();
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    if ( !h.addData(&f) ) return QString();
+    return QString::fromLatin1(h.result().toHex());
+}
+
+QString venueHostForMachineName(const QString &machineName)
+{
+    const QString lower = machineName.trimmed().toLower();
+    QString compact = lower;
+    compact.remove(QLatin1Char('-')).remove(QLatin1Char('_'));
+    if ( compact == QStringLiteral("bachelor") ) return QStringLiteral("bachelor");
+    if ( compact == QStringLiteral("ultramagnus") ) return QStringLiteral("ultra-magnus");
+    return lower;
+}
+
+QString sourceFromBuildStamp(const char *stamp)
+{
+    const QString text = QString::fromLatin1(stamp ? stamp : "");
+    static const QRegularExpression re(QStringLiteral("^MLVAPP_BUILDSTAMP_v1\\|sha=([0-9a-f]{40})\\|dirty=([01])$"));
+    const QRegularExpressionMatch m = re.match(text);
+    if ( !m.hasMatch() ) return QStringLiteral("unknown");
+    if ( m.captured(2) != QStringLiteral("0") ) return QStringLiteral("dirty:") + m.captured(1);
+    return m.captured(1);
+}
+
+static void appendBe32(QByteArray *out, quint32 v)
+{
+    out->append(static_cast<char>((v >> 24) & 0xFF));
+    out->append(static_cast<char>((v >> 16) & 0xFF));
+    out->append(static_cast<char>((v >> 8) & 0xFF));
+    out->append(static_cast<char>(v & 0xFF));
+}
+
+QString combineRowDigests(int width, int height, const QByteArray &rowDigests)
+{
+    if ( width <= 0 || height <= 0 || rowDigests.size() != height * 32 ) return QString();
+    QByteArray message;
+    message.reserve(8 + rowDigests.size());
+    appendBe32(&message, static_cast<quint32>(width));
+    appendBe32(&message, static_cast<quint32>(height));
+    message.append(rowDigests);
+    return QString::fromLatin1(QCryptographicHash::hash(message, QCryptographicHash::Sha256).toHex());
+}
+
+QString referencePresentedDigest(const uint8_t *rgba, int width, int height, int bytesPerLine)
+{
+    if ( !rgba || width <= 0 || height <= 0 || bytesPerLine < width * 4 ) return QString();
+    QByteArray rows;
+    rows.reserve(height * 32);
+    QByteArray row(width * 4, '\0');
+    for ( int y = 0; y < height; ++y )
+    {
+        const uint8_t *src = rgba + static_cast<size_t>(y) * static_cast<size_t>(bytesPerLine);
+        for ( int x = 0; x < width; ++x )
+        {
+            row[4 * x + 0] = static_cast<char>(src[4 * x + 0]);
+            row[4 * x + 1] = static_cast<char>(src[4 * x + 1]);
+            row[4 * x + 2] = static_cast<char>(src[4 * x + 2]);
+            row[4 * x + 3] = static_cast<char>(0xFF);
+        }
+        rows.append(QCryptographicHash::hash(row, QCryptographicHash::Sha256));
+    }
+    return combineRowDigests(width, height, rows);
+}
+
+} // namespace preview_evidence

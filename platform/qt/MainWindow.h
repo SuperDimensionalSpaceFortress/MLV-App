@@ -260,6 +260,11 @@ public:
         // resolution always wins first. Empty means no preference (the pre-round-1c rule:
         // max physical pixels, then refresh, then primary).
         QString displayPreferSubstring;
+        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): default off (empty). A new JSONL file that receives this process's
+        // mlvapp.preview-presentation-evidence.v1 session; the measured Play is recorded as previewEvidencePhase
+        // ("cold" or "no-readback").
+        QString previewEvidencePath;
+        QString previewEvidencePhase = QStringLiteral("cold");
     };
 
     int runHeadlessPlaybackProfile(const PlaybackProfileOptions & options);
@@ -2398,6 +2403,14 @@ private:
     void noteContactSheetPresentedFrame( uint64_t displayFrame,
                                         const RenderFrameThread::ReadyFrame &readyFrame,
                                         const PresentationRequestContext &requestContext );
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): one presentation's facts for the opt-in preview evidence writer
+    // (preview_evidence::global()); called from finishPresentedFrame only while that writer is open.
+    bool openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &options, QString *tokenA, QString *reason );
+    bool finishPreviewEvidenceSession();
+    void notePreviewEvidencePresentation( uint64_t displayFrame,
+                                          const RenderFrameThread::ReadyFrame &readyFrame,
+                                          const PresentationRequestContext &requestContext,
+                                          int gpuPlaybackPipelineStatus );
     // PLAYBACK-STARTUP-WAIT-PREWARM-1 identity capture: the presented viewport (GL framebuffer when the GPU window is
     // active, else the graphics view), and the after-stop writer of identity-pre-play.png / identity-first-present.png /
     // identity.json.

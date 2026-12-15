@@ -1644,6 +1644,20 @@ static int runGuiPlaybackSmoke(QApplication &app)
         QStringLiteral("file"));
     parser.addOption(stageLogOpt);
 
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1/D2): default off. See docs/gpu-preview-presentation-runtime.md.
+    const QCommandLineOption previewEvidenceOpt(
+        QStringLiteral("preview-evidence"),
+        QStringLiteral("Write this process's per-presentation evidence (mlvapp.preview-presentation-evidence.v1) to a NEW JSONL file. Off unless given."),
+        QStringLiteral("file"));
+    parser.addOption(previewEvidenceOpt);
+
+    const QCommandLineOption previewEvidencePhaseOpt(
+        QStringLiteral("preview-evidence-phase"),
+        QStringLiteral("The evidence phase the measured Play is recorded as: cold or no-readback."),
+        QStringLiteral("phase"),
+        QStringLiteral("cold"));
+    parser.addOption(previewEvidencePhaseOpt);
+
     parser.process(app);
 
     QTextStream out(stdout);
@@ -2028,6 +2042,21 @@ static int runGuiPlaybackSmoke(QApplication &app)
         : QFileInfo(parser.value(stressSwitchInputOpt)).absoluteFilePath();
     options.stressSwitchAtMs = stressSwitchAtMs;
     options.stressSeekFrame = stressSeekFrame;
+    if (parser.isSet(previewEvidencePhaseOpt) && !parser.isSet(previewEvidenceOpt))
+    {
+        err << "[GUI-SMOKE] ERROR: --preview-evidence-phase needs --preview-evidence.\n";
+        return 2;
+    }
+    if (parser.isSet(previewEvidenceOpt))
+    {
+        if (parser.value(previewEvidenceOpt).isEmpty())
+        {
+            err << "[GUI-SMOKE] ERROR: --preview-evidence needs a file path.\n";
+            return 2;
+        }
+        options.previewEvidencePath = QFileInfo(parser.value(previewEvidenceOpt)).absoluteFilePath();
+        options.previewEvidencePhase = parser.value(previewEvidencePhaseOpt);
+    }
 
     QByteArray appName = QCoreApplication::applicationFilePath().toLocal8Bit();
     char *smokeArgv[] = { appName.data(), nullptr };

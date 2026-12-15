@@ -1867,6 +1867,8 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "GpuDebayer.h"
 #include "GpuDisplayViewport.h"
 #include "GpuDisplayWindow.h"
+#include "PreviewPresentationEvidence.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1
+#include <QSysInfo>
 #include "FullscreenControlBar.h"   // PLAYER-FULLSCREEN-CONTROL-BAR-1
 #include "GpuWindowViewerInputForwarder.h"
 #include "ViewerDoubleClickFilter.h"
@@ -2208,6 +2210,7 @@ static QImage captureTopLevelWindowByPrintWindow( QWidget *topLevel,
         }
         else
         {
+        if( preview_evidence::enabled() ) preview_evidence::global().noteCaptureReadback();   // GPU-PREVIEW-PRESENTATION-RUNTIME-1
         const BOOL printed = PrintWindow( hwnd, memoryDc, PW_RENDERFULLCONTENT );
         GdiFlush();
         if( printed )
@@ -11449,6 +11452,82 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
     return 0;
 }
 
+// GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): opens the opt-in evidence session. Every identity in the session record is
+// derived here from what this process is, never taken from an argument: the clean build stamp, the hashes of the
+// running exe and of the recon DLL it was told to load, the venue from the machine name, the clip token from the
+// clip's own MLVI block. A value that is not clean is written as it is, and the producer refuses it.
+bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &options, QString *tokenA, QString *reason )
+{
+    const QString phase = options.previewEvidencePhase;
+    if( phase != QStringLiteral( "cold" ) && phase != QStringLiteral( "no-readback" ) )
+    {
+        *reason = QStringLiteral( "PHASE_UNSUPPORTED phase=%1 (cold or no-readback)" ).arg( phase );
+        return false;
+    }
+    // a run that opens another clip, loops or replays would present frames the session cannot attribute honestly
+    if( options.loopPlayback || options.exerciseClipLifecycleStress || options.launchOnly )
+    {
+        *reason = QStringLiteral( "INCOMPATIBLE_RUN (loop, clip lifecycle stress and launch-only are refused)" );
+        return false;
+    }
+    // zebras are an overlay: the GL window keeps them out of the digest, but a host-rendered frame bakes them in, so a
+    // session must turn them off explicitly (--no-zebras) rather than inherit a persisted setting
+    if( !options.forceZebras || options.zebras )
+    {
+        *reason = QStringLiteral( "ZEBRAS_NOT_OFF (pass --no-zebras)" );
+        return false;
+    }
+    QString tokenError;
+    const QString token = preview_evidence::clipTokenForFile( options.inputPath, &tokenError );
+    if( token.isEmpty() )
+    {
+        *reason = QStringLiteral( "CLIP_TOKEN %1" ).arg( tokenError );
+        return false;
+    }
+    preview_evidence::SessionHeader header;
+    header.source = preview_evidence::sourceFromBuildStamp( kMlvAppBuildStamp );
+    header.exeSha256 = preview_evidence::fileSha256( QCoreApplication::applicationFilePath() );
+    header.dllSha256 = preview_evidence::fileSha256( qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_DLL" ) );
+    header.host = preview_evidence::venueHostForMachineName( QSysInfo::machineHostName() );
+    header.pid = QCoreApplication::applicationPid();
+    header.requestedScale = playbackScaleFactorPolicyDecision();
+    header.clips.insert( QStringLiteral( "A" ), token );
+    QString openError;
+    if( !preview_evidence::global().open( options.previewEvidencePath, header, &openError ) )
+    {
+        *reason = openError;
+        return false;
+    }
+    *tokenA = token;
+    qInfo().noquote() << QStringLiteral( "preview_evidence.session_open phase=%1 clip=%2 requested_scale=%3 host=%4" )
+                             .arg( phase, token ).arg( header.requestedScale ).arg( header.host );
+    return true;
+}
+
+bool MainWindow::finishPreviewEvidenceSession()
+{
+    preview_evidence::Writer &writer = preview_evidence::global();
+    writer.stopIntake();
+    // the presentations already taken get the paints they are owed; one that never paints is written unpainted
+    QElapsedTimer drain;
+    drain.start();
+    while( writer.pendingCount() > 0 && drain.elapsed() < 3000 )
+        qApp->processEvents( QEventLoop::AllEvents, 20 );
+    if( m_playbackSmokeWrapped ) writer.loop();   // never expected (Loop is forced off); the producer refuses it
+    const int presents = writer.presentsWritten();
+    const int unpainted = writer.unpaintedWritten();
+    const bool ok = writer.end();
+    qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=%1 presents=%2 unpainted=%3 "
+                                         "processing_readbacks=%4 capture_readbacks=%5 ignored_outside_phase=%6 "
+                                         "digest_self_check=%7" )
+                             .arg( ok ? 1 : 0 ).arg( presents ).arg( unpainted )
+                             .arg( static_cast<qulonglong>( writer.processingReadbacks() ) )
+                             .arg( static_cast<qulonglong>( writer.captureReadbacks() ) )
+                             .arg( writer.ignoredOutsidePhase() )
+                             .arg( writer.digestSelfCheck() );
+    return ok;
+}
+
 int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
 {
     QTextStream out(stdout);
@@ -11517,9 +11596,24 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         ui->actionUseDefaultReceipt->setChecked( false );
     }
 
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1), opt-in: the evidence session is opened before the clip, so the clip's
+    // own load is its clip_open; a session that cannot be opened stops the run before anything is presented.
+    QString previewEvidenceTokenA;
+    if( !options.previewEvidencePath.isEmpty() )
+    {
+        QString reason;
+        if( !openPreviewEvidenceSession( options, &previewEvidenceTokenA, &reason ) )
+        {
+            err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << reason << "\n";
+            return 2;
+        }
+    }
+
     show();
     qApp->processEvents( QEventLoop::AllEvents );
 
+    if( preview_evidence::enabled() )
+        preview_evidence::global().clipOpen( previewEvidenceTokenA, m_nextRenderRequestSerial );
     openMlvSet( QStringList() << inputInfo.absoluteFilePath() );
     forceLookAssistOffForSmoke();
     if( !m_pMlvObject || !m_fileLoaded )
@@ -12327,6 +12421,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         m_identityFirstPresentReason.clear();
         m_identityFirstPresentArmed = true;   // finishPresentedFrame() grabs the measured Play's first present
     }
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the measured Play is this process's first evidence phase; presentations
+    // before it (open and settle) belong to no phase and are not recorded.
+    if( preview_evidence::enabled() )
+        preview_evidence::global().phase( options.previewEvidencePhase );
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old
     // code requested the LARGER of the two and let a short timeout hide behind a long target).
@@ -12856,6 +12954,13 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     }
     m_pacedMeasuredHoldSession = 0;
     endMeasuredDispatchLoop();
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the phase takes no presentation after the measured window; the ones
+    // already presented get their paints, then the session ends (an unpainted one is written as such, never dropped).
+    if( preview_evidence::enabled() && !finishPreviewEvidenceSession() )
+    {
+        err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << preview_evidence::global().lastError() << "\n";
+        return 2;
+    }
     const qint64 playedMs = playbackClock.elapsed();
     // LOOK-LABEL-PLAYBACK-INFO-1: what the corner drew while playing (the last sample the fps hook took, <= 4 Hz).
     qInfo().noquote()
@@ -42624,6 +42729,10 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
                                 "gpu_playback_recon_texture_present_no_readback_active" ),
             telemetryBoolValue( readyFrame.stageTimingTelemetry,
                                 "gpu_amaze_texture_present_active" ) );
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1), opt-in evidence only: this serial's facts, joined to its paint by serial.
+    if( preview_evidence::enabled() )
+        notePreviewEvidencePresentation( readyFrame.frameNumber, readyFrame, requestContext,   // drawFrameReady's display_frame
+                                         static_cast<int>( gpuPlaybackPipelineStatus ) );
     if( gpuPlaybackReconUsedForAdmission || gpuPlaybackReconTexForAdmission )
     {
         m_r16AdmissionSeedState.observedCudaRecon = true;
@@ -42711,6 +42820,39 @@ bool MainWindow::isLookAssistFrameSettledForAnalysis( int baselineFrame,
     }
 
     return static_cast<int>( m_lastPresentedRequestContext.frameNumber ) == baselineFrame;
+}
+
+void MainWindow::notePreviewEvidencePresentation( uint64_t displayFrame,
+                                                  const RenderFrameThread::ReadyFrame &readyFrame,
+                                                  const PresentationRequestContext &requestContext,
+                                                  int gpuPlaybackPipelineStatus )
+{
+    preview_evidence::Writer &writer = preview_evidence::global();
+    preview_evidence::Presentation p;
+    p.serial = static_cast<quint64>( readyFrame.requestSerial );
+    p.frame = static_cast<qint64>( displayFrame );
+    // the clip loaded when this serial was REQUESTED, never the live one: a stale present after a switch keeps its own
+    p.clipToken = writer.clipForSerial( p.serial );
+    p.requestedScale = requestContext.playbackScaleFactorPolicy;
+    p.actualScale = requestContext.playbackScaleFactor;
+    const GpuPlaybackPipelineStatus status = static_cast<GpuPlaybackPipelineStatus>( gpuPlaybackPipelineStatus );
+    const preview_evidence::RouteKind route =
+        status == GpuPlaybackPipelineStatus::GpuTextureNoReadback ? preview_evidence::RouteKind::TextureNoReadback
+        : ( status == GpuPlaybackPipelineStatus::GpuTextureReadback || status == GpuPlaybackPipelineStatus::GpuReconReadback )
+            ? preview_evidence::RouteKind::Readback
+            : preview_evidence::RouteKind::Cpu;
+    // the fallback's own reason; an empty one stays empty and the producer refuses it as a silent fallback
+    const QString fallbackReason = !requestContext.gpuPlaybackReconTexturePresentFallbackReason.isEmpty()
+        ? requestContext.gpuPlaybackReconTexturePresentFallbackReason : readyFrame.gpuAmazeFallbackReason;
+    // The scale this frame was presented at: the texture route reconstructs at the request's effective scale (its
+    // clamp included); a host-presented frame carries the scale the renderer actually applied.
+    if( route != preview_evidence::RouteKind::TextureNoReadback && readyFrame.playbackScaleFactorActive > 0 )
+        p.actualScale = readyFrame.playbackScaleFactorActive;
+    preview_evidence::classifyPresentation( route, playback_backend::openGlComputeRequested(), fallbackReason, &p );
+    // a frame read back for the host presenter is a processing readback of the open phase; frames after the
+    // measured window (taken by no phase) are not counted into it
+    if( route == preview_evidence::RouteKind::Readback && writer.intakeOpen() ) writer.noteProcessingReadback();
+    writer.notePresentation( p );
 }
 
 void MainWindow::finishPresentedFrame( uint64_t displayFrame,

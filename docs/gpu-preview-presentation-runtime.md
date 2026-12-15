@@ -1,0 +1,136 @@
+# GPU preview presentation runtime (evidence emitter and GPU digest)
+
+Card GPU-PREVIEW-PRESENTATION-RUNTIME-1. It implements D1 and D2 of
+[gpu-preview-matrix-producer.md](gpu-preview-matrix-producer.md): the app side that writes the evidence
+`tools/repo_hygiene/gpu_preview_matrix.py` consumes. Default off. Ordinary playback and export do not
+change: nothing below runs unless a GUI smoke run passes `--preview-evidence`.
+
+## What the app writes
+
+Each process writes one JSONL file in schema `mlvapp.preview-presentation-evidence.v1`
+(`platform/qt/PreviewPresentationEvidence.{h,cpp}`).
+
+- **Session record.** Every value is derived inside the process. None comes from an argument.
+  - `source` comes from the clean `MLVAPP_BUILDSTAMP_v1` stamp. A dirty or unknown stamp is written as it
+    is.
+  - `exe_sha256` hashes the running exe. `dll_sha256` hashes the `MLVAPP_GPU_PLAYBACK_RECON_DLL` the app was
+    given.
+  - `host` comes from the machine name (`bachelor` or `ultra-magnus`, otherwise the name itself).
+  - `requested_scale` is `playbackScaleFactorPolicyDecision()`. `loop` is false.
+  - `clips.A` is the clip token, computed the way the producer computes it.
+
+  The producer refuses any value that is not clean.
+- **`clip_open`.** It is written when the clip is loaded. It records the first render request serial the
+  clip can receive. A presentation keeps the token of the clip loaded when it was *requested*. A stale
+  frame shown after a switch therefore carries the old clip, and the producer refuses it as `CROSS_CLIP`.
+- **`phase`.** The measured Play is recorded as `--preview-evidence-phase` (`cold` or `no-readback`).
+  Presentations before it (open and settle) and after its window belong to no phase and are not taken.
+- **`present`.** It joins two halves of one serial. The two arrive in either order:
+  - the facts from `MainWindow::recordPresentedFrame`, which `finishPresentedFrame` calls: serial, original frame, clip, requested and actual
+    scale, and backend, route and reason through `preview_evidence::classifyPresentation`;
+  - the paint: the serial `GpuDisplayWindow::paintGL` actually promoted, plus the digest of what it drew.
+
+  A serial whose paint never comes is still written. Its `painted_serial` is the serial painted instead,
+  or null at the end. The producer refuses it as `MISSED_PRESENT`. A paint without facts is never written.
+- **`end`.** It carries the cumulative counters. A session without it is refused as truncated. If a loop
+  ever happens, a `loop` record is written and the whole session is refused.
+
+Backend, route and reason:
+
+| Route | backend | reason |
+|---|---|---|
+| texture, no readback | `cuda` (`gl-compute` under GL compute, never claimed as cuda) | empty, or `DECLARED_CLAMP` when the actual scale differs |
+| CUDA recon read back for the host presenter | `cuda` | empty, or `undeclared_scale_change` (refused) |
+| CPU | `cpu-fallback` | the fallback's own reason. An empty reason stays empty and is refused as a silent fallback. |
+
+Readback scope:
+
+- `processing_readbacks` counts presented frames on the readback route.
+- `capture_readbacks` counts each GL-window framebuffer read and each PrintWindow capture while the session
+  is open.
+- The 32-byte digest transfer is neither. No downloaded frame is ever counted as no-readback.
+
+## The digest (`gpu_presented_digest`, definition `mlvapp.presented-digest.v1`)
+
+After the frame is drawn on screen, `GpuDisplayWindow::paintGL` draws it a second time
+(`platform/qt/GpuPresentedFrameDigest.{h,cpp}`):
+
+- with the same program, uniforms, texture and LUTs;
+- into an RGBA8 target of exactly the display size the presenter was given
+  (`mainWindowGpuTexturePresentDisplaySize`: RAWI times the `getMlvAspectRatio` stretch);
+- with no letterbox, look label or control bar, which are drawn only on screen.
+
+Two GLSL 4.30 compute passes then hash the target:
+
+```
+row_i  = SHA-256( R,G,B,0xFF for each pixel of image row i, left to right )     i = 0 is the top row
+digest = SHA-256( be32(width) || be32(height) || row_0 || ... || row_{h-1} )
+```
+
+Only the 32-byte digest is mapped back. If the context has no compute shaders, or the target or digest
+fails, the present is written with basis `unavailable` and the failure. The producer refuses it. No
+window, raw texture, synthetic or tail image is ever substituted.
+`preview_evidence::referencePresentedDigest` is the CPU reference. The Python test re-implements it
+independently.
+
+**Self-check on the venue.** In a `cold` session, the first digested paint also reads its target back one
+time. The paint then compares the GPU digest with the CPU reference over those pixels. That read is counted
+as a capture readback inside `cold`. It never runs in a `no-readback` session. If the digests differ, or the
+read fails, every later digest of the session is written as `unavailable` with
+`gpu_digest_self_check_<detail>`, and the producer refuses the session. The session-end log line
+`preview_evidence.session_end ... digest_self_check=match|mismatch|not_run` reports the outcome.
+
+The digest exists only on the GL window presenter (`MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT=1`). That is
+the presenter the CUDA venue legs use. Every other presenter writes `unavailable`.
+
+## Invocation (on a booked venue only)
+
+Never on the hub VM. The app's `hubHostPlaybackRefused()` and the runner's HUB-VM guard refuse there. The
+supported route is `tools/profiling/run-release-gui-smoke.ps1` with its existing `-AdditionalArgs`
+pass-through and the CUDA environment of the venue job:
+
+    -ScaleFactor <1|2|4|8> -DropFrameMode off -Zebras off -AdditionalArgs @('--preview-evidence', '<PRIVATE_DIR>\<phase>-s<scale>.jsonl', '--preview-evidence-phase', '<cold|no-readback>')
+
+The runner's pass-through gate (`tools/profiling/gui-smoke-length-gate.ps1`) classifies both options
+`allow`: they record the measured Play and never change what is played or for how long.
+
+The app refuses a session (exit 2, before anything is presented) in these cases:
+
+- the phase is not `cold` or `no-readback`;
+- the run loops, runs the clip lifecycle stress, or is launch-only;
+- zebras are not explicitly off. A host-rendered frame bakes them in.
+- the clip has no MLVI block;
+- the evidence file already exists.
+
+Keep the GL window's default paint-per-submit. Without it, a coalesced paint leaves a serial unpainted, and the
+producer refuses the session.
+
+The evidence file must be new: an existing file is refused. It and the producer's output stay in the venue's
+private evidence directory. They are never uploaded or committed. Feed them to the producer exactly as
+[gpu-preview-matrix-producer.md](gpu-preview-matrix-producer.md) describes. The producer runs the protected
+content check and requires the committed per-clip owner record (M16-1243 and M16-1456 only) before it opens a
+clip.
+
+## Tests
+
+`tools/repo_hygiene/test_preview_presentation_runtime.py` (`py -3 -B -m unittest
+tools.repo_hygiene.test_preview_presentation_runtime`) feeds the producer the sessions under
+`tests/fixtures/preview_evidence/`. Those sessions are written by `tests/console/preview_evidence_fixture.pro`,
+which links the app's writer unchanged.
+
+- **Good set.** All 24 rows are proven and pass the deployed `check_preview`.
+- **Failure scenarios.** Each one costs its cell or its session with the expected code: stale or missing
+  paint, failed GPU digest, off-aspect size, processing or capture readback in no-readback, silent CPU
+  fallback, GL compute claimed as CUDA, stale cross-clip frame, loop, truncation, unapproved clip, and
+  unverified footage.
+- **Fixture drift.** With `MLVAPP_PREVIEW_EVIDENCE_FIXTURE` set to a built fixture, the test regenerates
+  every session and requires byte-identical output. Regenerate after a writer change with `--regenerate`.
+
+## Not yet in this card (successors)
+
+- **D3.** The in-process driver for warm, seek, pause and A-B-A in one process, through real
+  presentation. Today a process records only its measured Play as `cold` or `no-readback`.
+- **D4.** Committed venue legs or generator forwarding for the 8 sessions per venue and both clips (s8,
+  CUDA seek, M16-1456).
+- **Collection.** Independent UNAPPROVED baselines on Bachelor and Ultra-Magnus, one after the other. A human
+  approves before any reference is promoted. This card authors no pin, no reference and no golden.

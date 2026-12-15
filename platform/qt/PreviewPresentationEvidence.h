@@ -1,0 +1,255 @@
+/*!
+ * \file PreviewPresentationEvidence.h
+ * \brief GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the opt-in per-presentation evidence writer.
+ *
+ * Writes the JSONL schema `mlvapp.preview-presentation-evidence.v1` that tools/repo_hygiene/gpu_preview_matrix.py
+ * consumes (docs/gpu-preview-matrix-producer.md, docs/gpu-preview-presentation-runtime.md). Default off: nothing is
+ * opened, hashed or written unless a GUI smoke run passes --preview-evidence. Qt Core only, so the console fixture
+ * (tests/console/preview_evidence_fixture.pro) links the very same writer the app runs.
+ *
+ * A `present` record is written only when BOTH halves of one presentation serial have arrived:
+ *  - the presentation facts from MainWindow::recordPresentedFrame, called by finishPresentedFrame (serial, original frame, clip token, requested and
+ *    effective scale, backend, route, fallback or clamp reason), and
+ *  - the paint: the serial the presenter's paintGL() actually drew, with the digest of the video pixels it drew at
+ *    display size (GpuPresentedFrameDigest; overlays are never in it).
+ * The two arrive in either order (a paint-per-submit window paints before finishPresentedFrame runs). A serial
+ * whose paint never comes is still written, with painted_serial naming the serial that was painted instead (or
+ * null at the end of the session), so the producer refuses it as MISSED_PRESENT instead of never seeing it.
+ * A paint without its facts is never written: nothing is substituted for a presentation.
+ */
+#ifndef PREVIEWPRESENTATIONEVIDENCE_H
+#define PREVIEWPRESENTATIONEVIDENCE_H
+
+#include <QByteArray>
+#include <QFile>
+#include <QJsonObject>
+#include <QMap>
+#include <QString>
+
+#include <cstdint>
+#include <iterator>
+#include <map>
+
+namespace preview_evidence
+{
+
+extern const char *const kSchema;            // "mlvapp.preview-presentation-evidence.v1"
+extern const char *const kBasisGpu;          // "gpu_presented_digest"
+extern const char *const kBasisUnavailable;  // "unavailable" -- the producer refuses it (never a substitute)
+extern const char *const kDeclaredClamp;     // "DECLARED_CLAMP"
+
+struct SessionHeader
+{
+    QString source;          // 40-hex clean build stamp sha, else what the stamp says (refused downstream)
+    QString exeSha256;
+    QString dllSha256;
+    QString host;            // "bachelor" | "ultra-magnus" (derived from the machine name, never claimed)
+    qint64 pid = 0;
+    int requestedScale = 0;
+    QMap<QString, QString> clips;   // slot ("A", "B") -> clip token
+};
+
+struct Presentation
+{
+    quint64 serial = 0;
+    QString clipToken;
+    qint64 frame = -1;
+    int requestedScale = 0;
+    int actualScale = 0;
+    QString backend;   // "cuda" | "cpu-fallback" | another backend name (refused downstream)
+    QString route;     // "texture_no_readback" | "readback" | "cpu"
+    QString reason;    // "" | "DECLARED_CLAMP" | the fallback's own reason
+};
+
+struct PaintDigest
+{
+    quint64 serial = 0;     // the serial this paint drew (the presenter's promoted serial)
+    bool ok = false;
+    QString basis;          // kBasisGpu when ok
+    QString sha256;         // 64 lowercase hex when ok
+    int width = 0;
+    int height = 0;
+    QString failure;        // why no digest (ok == false)
+};
+
+/* The pure join of presentation facts and paints, by serial. Emits records through a callback so the
+ * writer and the unit fixture share it. Single-threaded (GUI thread). */
+class PresentJoin
+{
+public:
+    struct Emitted
+    {
+        Presentation presentation;
+        bool painted = false;           // painted under its own serial
+        bool hasPaintedSerial = false;  // false: no paint at all followed (end of session)
+        quint64 paintedSerial = 0;
+        PaintDigest digest;
+    };
+
+    template <typename Sink>
+    void notePresentation(const Presentation &p, Sink &&sink)
+    {
+        auto paint = m_paints.find(p.serial);
+        if ( paint != m_paints.end() )
+        {
+            Emitted e{ p, true, true, p.serial, paint->second };
+            m_paints.erase(m_paints.begin(), std::next(paint));
+            sink(e);
+            return;
+        }
+        if ( m_highestPaint > p.serial )
+        {
+            // a later serial is already on screen: this one was superseded before it was ever painted
+            Emitted e{ p, false, true, m_highestPaint, PaintDigest() };
+            sink(e);
+            return;
+        }
+        m_pending[p.serial] = p;
+    }
+
+    template <typename Sink>
+    void notePaint(const PaintDigest &d, Sink &&sink)
+    {
+        if ( d.serial == 0 ) return;
+        if ( d.serial > m_highestPaint ) m_highestPaint = d.serial;
+        // every pending presentation older than this paint was superseded unpainted
+        while ( !m_pending.empty() && m_pending.begin()->first < d.serial )
+        {
+            Emitted e{ m_pending.begin()->second, false, true, d.serial, PaintDigest() };
+            m_pending.erase(m_pending.begin());
+            sink(e);
+        }
+        auto it = m_pending.find(d.serial);
+        if ( it != m_pending.end() )
+        {
+            Emitted e{ it->second, true, true, d.serial, d };
+            m_pending.erase(it);
+            sink(e);
+            return;
+        }
+        // facts not here yet (paint-per-submit paints inside the present call); the first paint of a serial wins,
+        // a repaint of the same serial (expose, resize) is not a second presentation
+        if ( m_paints.find(d.serial) == m_paints.end() && d.serial > m_lastEmittedSerial ) m_paints[d.serial] = d;
+    }
+
+    template <typename Sink>
+    void flush(Sink &&sink)
+    {
+        for ( auto &kv : m_pending )
+        {
+            Emitted e{ kv.second, false, false, 0, PaintDigest() };
+            sink(e);
+        }
+        m_pending.clear();
+        m_paints.clear();
+    }
+
+    int pendingCount() const { return static_cast<int>(m_pending.size()); }
+    void noteEmitted(quint64 serial) { if ( serial > m_lastEmittedSerial ) m_lastEmittedSerial = serial; }
+    quint64 lastEmittedSerial() const { return m_lastEmittedSerial; }
+
+private:
+    std::map<quint64, Presentation> m_pending;
+    std::map<quint64, PaintDigest> m_paints;
+    quint64 m_highestPaint = 0;
+    quint64 m_lastEmittedSerial = 0;
+};
+
+class Writer
+{
+public:
+    bool open(const QString &path, const SessionHeader &header, QString *error);
+    bool isOpen() const { return m_file.isOpen(); }
+    QString path() const { return m_file.fileName(); }
+
+    /* firstSerial: the first render request serial the newly loaded clip can receive. A presentation whose serial
+     * is older belongs to the clip loaded before it (clipForSerial), so a stale present after a switch shows the
+     * old clip's token and the producer refuses it as CROSS_CLIP. */
+    void clipOpen(const QString &token, quint64 firstSerial = 0);
+    QString clipForSerial(quint64 serial) const;
+    void phase(const QString &mode);
+    void seek(qint64 targetFrame, quint64 requestSerial);
+    void pause(qint64 frame);
+    void loop();   // written only if a loop ever happens: the producer refuses the whole session
+    bool end();
+
+    /* Presentation facts are taken only while a phase is open and intake has not been stopped: a presentation
+     * outside every phase belongs to no row (open/settle frames before the first phase, frames after the window). */
+    void notePresentation(const Presentation &p);
+    void notePaint(const PaintDigest &d);
+    void stopIntake() { m_intakeOpen = false; }
+    bool intakeOpen() const { return m_file.isOpen() && m_intakeOpen; }
+
+    /* The GPU digest's self-check, once per session and only in a `cold` phase (never in `no-readback`): the presenter
+     * reads its digest target back one time (counted as a capture readback) and compares the GPU digest with
+     * referencePresentedDigest. A mismatch or a failed read makes every later digest of the session a failure
+     * ("gpu_digest_self_check_*"), so the producer refuses them instead of trusting an unproven shader. */
+    bool wantsDigestSelfCheck() const { return intakeOpen() && m_phase == QLatin1String("cold") && m_selfCheck.isEmpty(); }
+    void noteDigestSelfCheck(bool match, const QString &detail);
+    QString digestSelfCheck() const { return m_selfCheck.isEmpty() ? QStringLiteral("not_run") : m_selfCheck; }
+    int pendingCount() const { return m_join.pendingCount(); }
+    int ignoredOutsidePhase() const { return m_ignoredOutsidePhase; }
+    void noteProcessingReadback() { ++m_processingReadbacks; }
+    void noteCaptureReadback() { ++m_captureReadbacks; }
+
+    quint64 processingReadbacks() const { return m_processingReadbacks; }
+    quint64 captureReadbacks() const { return m_captureReadbacks; }
+    quint64 lastEmittedSerial() const { return m_join.lastEmittedSerial(); }
+    int presentsWritten() const { return m_presentsWritten; }
+    int unpaintedWritten() const { return m_unpaintedWritten; }
+    QString currentClip() const { return m_currentClip; }
+    QString lastError() const { return m_error; }
+
+private:
+    void write(QJsonObject record);
+    void writeEmitted(const PresentJoin::Emitted &e);
+
+    QFile m_file;
+    qint64 m_seq = 0;
+    quint64 m_processingReadbacks = 0;
+    quint64 m_captureReadbacks = 0;
+    int m_presentsWritten = 0;
+    int m_unpaintedWritten = 0;
+    int m_ignoredOutsidePhase = 0;
+    bool m_intakeOpen = false;
+    QString m_phase;
+    QString m_selfCheck;          // "" not run, "match", or the failure
+    bool m_digestUntrusted = false;
+    QString m_currentClip;
+    std::map<quint64, QString> m_clipByFirstSerial;
+    QString m_error;
+    PresentJoin m_join;
+};
+
+/* How a presented frame reached the screen (MainWindow maps its GpuPlaybackPipelineStatus onto this). */
+enum class RouteKind { TextureNoReadback, Readback, Cpu };
+
+/* backend / route / reason for one presentation, shared by the app and the fixture. A CUDA frame at another scale
+ * than requested is the declared clamp only on the texture route; a CPU frame keeps its own fallback reason (empty
+ * stays empty, so the producer refuses a silent fallback); GL compute is named as itself, never as cuda. */
+void classifyPresentation(RouteKind route, bool glCompute, const QString &fallbackReason, Presentation *p);
+
+/* The process-wide writer the app uses; enabled() is false until a run opens it. */
+Writer &global();
+bool enabled();
+
+/* First 16 hex of sha256("mlvapp.preview-clip.v1\0" + the clip's MLVI block), as the producer recomputes it. */
+QString clipTokenForFile(const QString &path, QString *error);
+/* Lowercase hex sha256 of a whole file; empty on any error. */
+QString fileSha256(const QString &path);
+/* "bachelor" / "ultra-magnus" from a machine name; otherwise the lowercased name (refused downstream). */
+QString venueHostForMachineName(const QString &machineName);
+/* The 40-hex sha of a clean MLVAPP_BUILDSTAMP_v1 stamp; otherwise "dirty:<sha>" or "unknown" (refused downstream). */
+QString sourceFromBuildStamp(const char *stamp);
+
+/* The presented-frame digest definition `mlvapp.presented-digest.v1`, CPU reference of the GPU shader:
+ * row_i = SHA-256 of image row i (top row first) as bytes R,G,B,0xFF per pixel, left to right;
+ * digest = SHA-256( be32(width) || be32(height) || row_0 || ... || row_{h-1} ).
+ * rgba points at the top row; the alpha byte of the input is ignored. Returns 64 lowercase hex. */
+QString referencePresentedDigest(const uint8_t *rgba, int width, int height, int bytesPerLine);
+/* The final step alone, over row digests the GPU produced (exposed for the shader self-check). */
+QString combineRowDigests(int width, int height, const QByteArray &rowDigests);
+
+} // namespace preview_evidence
+
+#endif // PREVIEWPRESENTATIONEVIDENCE_H
