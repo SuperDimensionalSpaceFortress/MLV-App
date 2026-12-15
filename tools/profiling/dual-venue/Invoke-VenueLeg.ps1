@@ -979,6 +979,9 @@ $scaleNote = "requested scale $($scale.requestedScale) [$(Get-DvScaleLabel -Fact
 # The display mode the app RAN in and the window it presented in, from its own gui_smoke.window_placement line (never from the spec): the receipt carries the requested and the observed mode.
 $display = Get-DvDisplayEvidence -Spec $spec -LogText $runLogText
 $receipt.display = $display
+# VENUE-LEG-FOREGROUND-VERIFIED-GATE-1: was the app window the OS foreground, from its own gui_smoke.foreground_request / playback_smoke.foreground lines (gated below).
+$foreground = Get-DvForegroundEvidence -Display $display -LogText $runLogText
+$receipt.foreground = $foreground
 # LOOK-FULLSCREEN-PARITY-1: the look label the app showed (fullscreen corner or windowed status bar), from its own gui_smoke.look_label line. Informational.
 $receipt.lookLabel = Get-DvLookLabelEvidence -LogText $runLogText
 $smokeRefusalReason = $(if ($null -ne $summary -and $summary.PSObject.Properties['smokeRefusalReason']) { [string]$summary.smokeRefusalReason } else { '' })
@@ -1183,6 +1186,13 @@ if ($outcome -eq 'CAPTURED') {
 # run log cannot confirm, is not a valid measurement under that mode: a typed INVALID with the reason, never a PASS or FAIL. (A legacy spec that names no mode keeps its old behaviour.)
 if ($outcome -in @('PASS', 'FAIL') -and $display.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but DISPLAY_MODE_NOT_HONOURED: $($display.reason). A run that did not use the display mode the leg names is no measurement under it"
+    $outcome = 'INVALID'
+}
+# VENUE-LEG-FOREGROUND-VERIFIED-GATE-1, FAIL CLOSED: a fullscreen leg (requested AND observed) whose run log does not prove the app window was the OS foreground is no
+# measurement: a typed INVALID, never a PASS or FAIL. e0ae29e4 (r2) logged foreground_request verified=0 twice and foreground_at_begin=0 foreground_at_gate=0, and its
+# PRESENTMON_UNAVAILABLE was counted as a product FAIL. Venue outcomes (VENUE_UNHEALTHY, DISPLAY_ASLEEP) are already uncounted and keep their outcome; the block is recorded.
+if ($outcome -in @('PASS', 'FAIL') -and $null -ne $foreground -and $foreground.blocks) {
+    $detail = "INVALID: the job result was $outcome ($detail) but FOREGROUND_NOT_VERIFIED: $($foreground.reason). A fullscreen leg whose window was not the OS foreground is no measurement"
     $outcome = 'INVALID'
 }
 # PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1, FAIL CLOSED: a leg with a usable PresentMon status whose capture has a gap longer than the bound (5000 ms, the job's own temporal

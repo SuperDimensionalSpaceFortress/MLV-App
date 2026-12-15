@@ -1817,6 +1817,86 @@ function Get-DvDisplayEvidence {
     }
 }
 
+function Get-DvForegroundEvidence {
+    <#
+    .SYNOPSIS
+    The receipt's `foreground` block (VENUE-LEG-FOREGROUND-VERIFIED-GATE-1): was the app window the OS foreground in a fullscreen playback leg? Read from the app's own
+    records only: the LAST `gui_smoke.foreground_request requested=1 verified=<0|1>` (MainWindow.cpp logs it before and after the window placement; the last one is the
+    measured window) and the MEASURED session's `playback_smoke.foreground` (foreground_at_begin / foreground_at_gate / foreground_lost_count). e0ae29e4 (r2) logged
+    verified=0 twice and foreground_at_begin=0 foreground_at_gate=0, and its PRESENTMON_UNAVAILABLE became a counted product FAIL.
+
+    `applies` only when the display block says fullscreen was requested AND observed (Get-DvDisplayEvidence). Then, FAIL CLOSED:
+      UNKNOWN       no foreground_request record (the build that logs a fullscreen placement logs this line in the same function), or one is unreadable
+      NOT_VERIFIED  the last record says verified=0, or the measured session's record says telemetry_enabled=1 and foreground_at_begin, foreground_at_gate or
+                    foreground_lost_count is not 1 / 1 / 0, or one of them (or telemetry_enabled) is absent, duplicated or unreadable
+      VERIFIED      otherwise (an absent session record does not block by itself)
+    and `blocks` is true for UNKNOWN and NOT_VERIFIED. Not applicable (windowed, unknown or mismatched mode, an export leg with no display block): NOT_APPLICABLE and
+    blocks false, with the fields still read from the log (recorded, not gated). Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it.
+    #>
+    param([AllowNull()]$Display, [AllowNull()][AllowEmptyString()][string]$LogText)
+    $applies = ($null -ne $Display -and [string](Get-DvProp $Display 'requestedMode') -ceq 'fullscreen' -and [string](Get-DvProp $Display 'observedMode') -ceq 'fullscreen')
+    $requestCount = 0
+    $unreadableRequests = 0
+    $requestVerified = $null
+    # Records are matched on the quote-masked record body only (Get-DvLogRecordBodies), anchored at the record start, culture-invariant ($script:DvCi). A record that
+    # starts with the name but is not exactly `gui_smoke.foreground_request requested=1 verified=<0|1>` is unreadable, never a verdict. The record is FOUND
+    # case-insensitively and READ case-sensitively (?-i:), so an upper-case or Kelvin-sign spelling counts as a record and reads as unreadable (UNKNOWN).
+    $recordPattern = $script:DvRecordStart + 'gui_smoke\.foreground_request(?!' + $script:DvNameChar + ')'
+    $wholePattern = $script:DvRecordStart + '(?-i:gui_smoke\.foreground_request requested=1 verified=(?<v>[01]))\z'
+    foreach ($body in (Get-DvLogRecordBodies -LogText $LogText)) {
+        if (-not [regex]::IsMatch($body, $recordPattern, $script:DvCi)) { continue }
+        $requestCount++
+        $m = [regex]::Match($body, $wholePattern, $script:DvCi)
+        if ($m.Success) { $requestVerified = ($m.Groups['v'].Value -ceq '1') }
+        else { $unreadableRequests++; $requestVerified = $null }
+    }
+    $session = $null
+    if (-not [string]::IsNullOrEmpty($LogText)) { $session = (Get-DvSmokeSummaryFields -LogText $LogText).session }
+    $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'foreground'
+    $sessionValue = {
+        param([string]$Key)
+        if ($read.unreadable -or $Key -in @($read.duplicates) -or -not $read.fields.ContainsKey($Key)) { return $null }
+        [string]$read.fields[$Key]
+    }
+    $asCount = { param($Value) if ($null -ne $Value -and $Value -cmatch '^[0-9]{1,9}\z') { [int]$Value } else { $null } }
+    $telemetry = & $sessionValue 'telemetry_enabled'
+    $atBegin = & $sessionValue 'foreground_at_begin'
+    $atGate = & $sessionValue 'foreground_at_gate'
+    $lostCount = & $sessionValue 'foreground_lost_count'
+    $verdict = 'VERIFIED'
+    $reason = $null
+    if ($requestCount -eq 0) { $verdict = 'UNKNOWN'; $reason = 'the run log has no gui_smoke.foreground_request record, so whether the app window was the OS foreground is unknown' }
+    elseif ($unreadableRequests -gt 0) { $verdict = 'UNKNOWN'; $reason = "gui_smoke.foreground_request is unreadable ($unreadableRequests of $requestCount records are not 'requested=1 verified=<0|1>')" }
+    elseif ($requestVerified -ne $true) { $verdict = 'NOT_VERIFIED'; $reason = "gui_smoke.foreground_request verified=0 (last of $requestCount)" }
+    elseif ($read.found) {
+        $where = "for measured session $session"
+        if ($null -eq $telemetry) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground telemetry_enabled is absent, duplicated or unreadable $where" }
+        elseif ($telemetry -ceq '1') {
+            foreach ($want in @(@('foreground_at_begin', $atBegin, '1'), @('foreground_at_gate', $atGate, '1'), @('foreground_lost_count', $lostCount, '0'))) {
+                if ($null -eq $want[1]) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0]) is absent, duplicated or unreadable $where"; break }
+                if ($want[1] -cne $want[2]) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0])=$($want[1]) $where"; break }
+            }
+        }
+    }
+    if (-not $applies) {
+        $why = $(if ($null -eq $Display) { 'the leg has no display block (an export leg)' } else { "requested $([string](Get-DvProp $Display 'requestedMode')), observed $([string](Get-DvProp $Display 'observedMode'))" })
+        $reason = "not a fullscreen leg that ran fullscreen ($why): recorded, not gated" + $(if ($null -ne $reason) { "; the log says $reason" } else { '' })
+        $verdict = 'NOT_APPLICABLE'
+    }
+    [ordered]@{
+        applies = $applies
+        requestLineCount = $requestCount
+        requestVerified = $requestVerified
+        sessionRecordPresent = [bool]$read.found
+        foregroundAtBegin = (& $asCount $atBegin)
+        foregroundAtGate = (& $asCount $atGate)
+        foregroundLostCount = (& $asCount $lostCount)
+        verdict = $verdict
+        reason = $reason
+        blocks = ($verdict -cin @('UNKNOWN', 'NOT_VERIFIED'))
+    }
+}
+
 function Get-DvUnpacedEvidence {
     <#
     .SYNOPSIS
@@ -7383,6 +7463,18 @@ function Test-DvReceiptValid {
                 }
             }
             if ($displayVerdict.blocks) { $invalid.Add("DISPLAY_MODE_NOT_HONOURED: $($displayVerdict.reason); a leg that did not run in the display mode it names is not a valid measurement") }
+            # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1 (e0ae29e4): the foreground verdict re-derived from the HASHED run log and the re-derived display verdict. A PASS/FAIL whose
+            # fullscreen window the log does not prove was the OS foreground is refused whether or not the receipt carries a foreground block (an older receipt has none).
+            $foregroundVerdict = Get-DvForegroundEvidence -Display $displayVerdict -LogText $ev.logText
+            $storedForeground = Get-DvProp $Receipt 'foreground'
+            if ($null -ne $storedForeground) {
+                foreach ($f in @('verdict', 'requestVerified')) {
+                    if (-not (Test-DvJsonEquivalent (Get-DvProp $storedForeground $f) $foregroundVerdict[$f])) { $invalid.Add("FOREGROUND_NOT_FROM_EVIDENCE: foreground.$f is not what the hashed run log derives") }
+                }
+            }
+            if ($outcome -in @('PASS', 'FAIL') -and $foregroundVerdict.blocks) {
+                $invalid.Add("FOREGROUND_NOT_VERIFIED: $($foregroundVerdict.reason); a fullscreen leg whose window was not the OS foreground is not a valid measurement")
+            }
             # CUDA-HEADROOM-1: an unpaced leg the app did not run unpaced is the pace wall, not throughput (Get-DvUnpacedEvidence).
             $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $ev.logText
             if ($unpacedVerdict.blocks) { $invalid.Add("UNPACED_NOT_HONOURED: $($unpacedVerdict.reason); a paced run is no throughput measurement") }
@@ -9056,6 +9148,9 @@ function New-DvReceipt {
         # DUAL-VENUE-DISPLAY-MATRIX-1: the display mode the leg requested, the one the app ran in and the window it presented in (Get-DvDisplayEvidence), next to the scale block.
         # Present on EVERY receipt that names a leg spec (observedMode 'UNKNOWN' until a run log says). A leg that requested a mode the app did not run in is never a PASS/FAIL.
         display = $null
+        # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1: was the app window the OS foreground (Get-DvForegroundEvidence), next to the display block. Filled once a run log is read;
+        # null on an export leg and on a refusal before the run. A fullscreen leg whose log does not prove the foreground is never a PASS/FAIL.
+        foreground = $null
         # LOOK-FULLSCREEN-PARITY-1: the "current look" label the app showed (Get-DvLookLabelEvidence), next to the display block. Informational, never a gate.
         lookLabel = $null
         # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r1: did Look Assist actually run in this leg, and with which flavor? FAIL CLOSED: false / null until Invoke-VenueLeg shows the
@@ -9709,7 +9804,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvForegroundEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText
