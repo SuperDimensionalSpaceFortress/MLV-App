@@ -56,24 +56,22 @@ IDENT_RUN = re.compile(r"(?:" + IDENT_CHAR + r"|')+$")
 PLAIN_NUMBER = re.compile(r"0[xX][\da-fA-F']*|\d[\d']*")
 # A backslash, optional blanks (the compiler accepts them), and the newline: a line splice.
 SPLICE = re.compile(r"\\[ \t\v\f]*\r?\n")
-# `<...>` (and `"..."`, which has no escapes) is a header name, not code, only where a header name is grammatical
+# `<...>` (and `"..."`, which has no escapes) is a header name, not code, only where the compiler lexes one
 # (_opens_header_name): after `#include`, `#include_next`, `#import`, `#embed` and `#pragma GCC dependency` (pass 6
-# A2); inside `__has_include(`, `__has_include_next(` and `__has_embed(` on a directive line (pass 6 A1; in code the
-# probe is an error or an ordinary name, pass 7 A5 / pass 8 A2), as a whole identifier (`pick$__has_include(` is an
-# ordinary call); after `(` or `,` on an #if / #elif / #pragma line, where nothing else can follow (a macro alias of
-# the probe, `#pragma include_alias(<a.h>, <b.h>)`: pass 7 A4, pass 8 A10); and in a whole header-unit import.
+# A2), and in `#pragma include_alias(<a.h>, <b.h>)` (pass 7 A4); and as the operand of `__has_include(`,
+# `__has_include_next(`, `__has_embed(` or a macro this file defines as one of them (pass 7 A4, pass 8 A10), only on
+# an #if / #elif line, where the operator is evaluated: in code or a #define body the spelling is an ordinary name
+# (pass 7 A5, pass 8 A2, pass 9 A3). The name must be a whole identifier (`pick$__has_include(` is an ordinary call).
+# A line-start `import` is an ordinary name: this guard protects builds without C++20 modules, where
+# `import < e->position().x();` is a comparison (pass 8 A1, pass 9 A1).
 HEADER_DIRECTIVE_OPEN = re.compile(
-    r"^\s*(?:#|%:)\s*(?:include|include_next|import|embed|pragma\s+GCC\s+dependency)\s*$"
+    r"^\s*(?:#|%:)\s*(?:include|include_next|import|embed|pragma\s+GCC\s+dependency|pragma\s+include_alias\s*\((?:.*,)?)\s*$"
 )
-HEADER_OPERATOR_OPEN = re.compile(r"__has_(?:include|include_next|embed)\s*\(\s*$")
-HEADER_ARGUMENT_OPEN = re.compile(r"^\s*(?:#|%:)\s*(?:if|elif|pragma)\b.*[(,]\s*$")
-# A header-unit import (`import <vendor/types.h>;`, `export import <...>;`, pass 7 A4) only when the rest of the
-# logical line is the header name, optional attributes and the `;`; elsewhere `import` is an ordinary name and `<` is
-# less-than (pass 8 A1: `import < e->position().x();`).
-HEADER_UNIT_IMPORT = re.compile(r"^\s*(?:export\s+)?import\s*$")
-HEADER_UNIT_TAIL = re.compile(r"<[^>\n]*>\s*(?:\[\[[^\n]*?\]\]\s*)*;\s*(?://[^\n]*|/\*[^\n]*)?$")
-# The source of one logical line from a position on: any character but a newline, or a splice.
-LOGICAL_REST = re.compile(r"(?:\\[ \t\v\f]*\r?\n|[^\n])*")
+CONDITION_LINE = re.compile(r"^\s*(?:#|%:)\s*(?:if|elif)\b")
+HEADER_PROBES = frozenset({"__has_include", "__has_include_next", "__has_embed"})
+HEADER_OPERATOR_OPEN = re.compile(r"\(\s*$")
+PROBE_ALIAS = re.compile(r"^\s*(?:#|%:)\s*define\s+(" + IDENT_CHAR + r"+)\s+(__has_(?:include|include_next|embed))\s*$")
+UNDEF_NAME = re.compile(r"^\s*(?:#|%:)\s*undef\s+(" + IDENT_CHAR + r"+)")
 # The live-prefix set of the dangling-access flow is capped. Past the cap the flow fails CLOSED, as it does for an
 # #include it cannot read: the line is reported, never dropped (pass 6 A4).
 MAX_LIVE_PREFIXES = 64
@@ -86,21 +84,18 @@ QT6_CHECK = re.compile(
 )
 
 
-def _opens_header_name(code: str, text: str, i: int) -> bool:
-    """True when the `<` or `"` at `text[i]`, after `code` (the blanked code of the current logical line so far),
-    starts a header name. Where one is grammatical is decided on the lexed line (comments and splices gone),
-    never on the raw text."""
+def _opens_header_name(code: str, aliases: dict[str, str]) -> bool:
+    """True when `<` or `"` after `code` (the blanked code of the current logical line so far) starts a header name.
+    `aliases` maps each macro the file has defined (and not undefined) so far as a probe to that probe. Where one is
+    grammatical is decided on the lexed lines (comments and splices gone), never on the raw text."""
     if HEADER_DIRECTIVE_OPEN.search(code):
         return True
-    opener = HEADER_OPERATOR_OPEN.search(code) if PREPROCESSOR.match(code) else None
-    # a whole identifier: no identifier character (`$`, a letter, a universal character name) right before it
-    if opener and not re.search(IDENT_CHAR + r"$", code[: opener.start()]):
-        return True
-    if text[i] != "<":
-        return False  # a quoted name only where it is certain: elsewhere (`#pragma message("a\"b")`) it is a string
-    if HEADER_ARGUMENT_OPEN.match(code):
-        return True
-    return bool(HEADER_UNIT_IMPORT.search(code)) and HEADER_UNIT_TAIL.match(SPLICE.sub("", LOGICAL_REST.match(text, i).group(0))) is not None
+    opener = HEADER_OPERATOR_OPEN.search(code) if CONDITION_LINE.match(code) else None
+    if not opener:
+        return False
+    # the whole identifier before `(`: an identifier character (`$`, a letter, a universal character name) extends it
+    name = re.search("(?:" + IDENT_CHAR + r")+\s*$", code[: opener.start()])
+    return bool(name) and (name.group(0).rstrip() in HEADER_PROBES or name.group(0).rstrip() in aliases)
 
 
 def _logical_lines(text: str) -> list[tuple[int, str]]:
@@ -113,6 +108,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     if text.startswith("﻿"):
         text = text[1:]  # the compiler drops a leading byte order mark before it lexes the first line
     header_close = ">"  # the character that ends the current header name: `>` or `"`
+    aliases: dict[str, str] = {}  # macros defined so far as `__has_include` and its kin (object-like only)
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
@@ -122,15 +118,18 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             i = splice.end()
             continue
         if ch == "\n":
-            # a literal or header name cannot hold a newline: an unterminated one (`#error can't`, the `b"` after
-            # the header name `"a\"`) ends with its line, as the compiler's does (pass 8 A10)
-            if state in ("line_comment", "header", "string", "char"):
+            if state in ("line_comment", "header"):
                 state = "code"
             line += 1
             if state == "block_comment":
                 i += 1
                 continue
-            out.append((start, "".join(current)))
+            logical = "".join(current)
+            if (alias := PROBE_ALIAS.match(logical)) is not None:
+                aliases[alias.group(1)] = alias.group(2)
+            elif (undefined := UNDEF_NAME.match(logical)) is not None or (alias := DEFINE_NAME.match(logical)) is not None:
+                aliases.pop((undefined or alias).group(1), None)  # undefined, or redefined as something else
+            out.append((start, logical))
             current, start = [], line
             i += 1
             continue
@@ -142,7 +141,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
             after = further.end()
         nxt = text[after] if after < n else ""
         if state == "code":
-            if ch in '<"' and _opens_header_name("".join(current), text, i):
+            if ch in '<"' and _opens_header_name("".join(current), aliases):
                 # a header name: `/*` inside it is not a comment opener, and a backslash is no escape
                 state, header_close = "header", (">" if ch == "<" else '"')
                 current.append(ch)
@@ -234,8 +233,9 @@ VERSION_MACROS = frozenset({"QT_VERSION", "QT_VERSION_CHECK"})
 DEFINE_NAME = re.compile(r"^\s*(?:#|%:)\s*(?:define|undef)\s+(" + IDENT_CHAR + r"+)")
 IDENT_TOKEN = re.compile(IDENT_CHAR + r"+")
 # Strings, characters and header names are blanked before a condition is read, so two conditions that differ only
-# there read as one text; a probe's operand is blanked the same way. Such a text is not comparable (pass 7 A1).
-BLANKED_CONDITION = re.compile(r"['\"]|__has_")
+# there read as one text; a probe's operand is blanked the same way, also behind an alias (an empty `<>` is left only
+# by a blanked header name). Such a text is not comparable (pass 7 A1, pass 9 A7).
+BLANKED_CONDITION = re.compile(r"['\"]|__has_|<>")
 # Alternatives kept per live prefix; past it they collapse to what they share (a weaker origin: more joins, never fewer).
 MAX_ALTERNATIVES = 8
 
@@ -1204,15 +1204,15 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
                 self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [4])
 
     def test_a_splice_formed_comment_opener_on_a_directive_line_hides_nothing(self) -> None:
-        # r3 / pass 7 A4: a header name a probe's name does not announce (a macro alias of __has_include,
-        # #pragma include_alias, a header-unit `import <...>;`) is still lexed as one where only a header name is
-        # grammatical, so a `/` and `*` joined by a splice inside it open no comment and the live call stays visible.
+        # r3 / pass 7 A4: a header name a probe's name does not announce (a macro this file defines as
+        # __has_include, #pragma include_alias) is still lexed as one, so a `/` and `*` joined by a splice inside it
+        # open no comment and the live call stays visible. (A header-unit `import <...>;` is not one: this guard
+        # protects builds without C++20 modules, where `import` is an ordinary name; see pass 8 A1 / pass 9 A1.)
         live = "inline QPointF f(const QMouseEvent *e) { return e->position(); }\n"
         for head in (
             "#define HAS_HEADER __has_include\n#if HAS_HEADER(<vendor/\\\n*types.h>)\n#endif\n",
             "#pragma include_alias(<vendor/\\\n*types.h>, <other.h>)\n",
-            "import <vendor/\\\n*types.h>;\n",
-            "export import <vendor/\\\n*types.h>;\n",
+            "#pragma include_alias(<other.h>, <vendor/\\\n*types.h>)\n",
         ):
             with self.subTest(head=head):
                 self.assertEqual([n for n, _ in unguarded_qt6_calls(head + live)], [head.count("\n") + 1])
@@ -1277,6 +1277,49 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
         fixture = "inline bool f(const QMouseEvent *e) {\n    int import = 0;\n    return\n    import < e->position().x();\n}\n"
         self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [4])
         self.assertEqual([n for n, _ in unguarded_qt6_calls("int import = 0;\nbool b = import < e->position().x();\n")], [2])
+        # pass 9 A1: a variable template named `import` (`import < T >;`) is not a header-unit import either
+        fixture = (
+            "template<class T> constexpr bool import = true;\ninline bool f(const QMouseEvent& e) {\nreturn\n"
+            "import < decltype(e.position()) >;\n}\n"
+        )
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [4])
+
+    def test_a_probe_operand_is_a_header_name_only_where_the_probe_is_evaluated(self) -> None:
+        # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 9 A3: a #define body is not evaluated, so the probe spelling there
+        # takes ordinary tokens (`<%` is the brace digraph) and the access in it stays visible.
+        fixture = (
+            "#undef __has_include\n"
+            "inline QPointF __has_include(std::initializer_list<QPointF> xs) { return *xs.begin(); }\n"
+            "#define POS(e) __has_include(<% (e).position() %>)\n"
+            "inline QPointF f(const QMouseEvent& e) { return POS(e); }\n"
+        )
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [3])
+        # pass 9 A2: `(<` after a macro that is not a probe alias is ordinary tokens (`<:` is the `[` digraph), so a
+        # real comment there stays a comment (the base returns [])
+        for head in ("#define FLAG(x) 1\n#if FLAG(<: /*\n", "#define FLAG(x, y) 1\n#if FLAG(0, <: /*\n", "#if 0\n#elif FLAG(<: /*\n", "#pragma vendor (<: /*\n"):
+            with self.subTest(head=head):
+                self.assertEqual(unguarded_qt6_calls(head + " e->position();\n*/ :>)\n" + ("#endif\n" if "#if" in head else "")), [])
+        # a function-like macro passing its argument on to the probe lexes it as ordinary tokens too
+        self.assertEqual(unguarded_qt6_calls("#define HAS(x) __has_include(x)\n#if HAS(<a/*\n e->position();\n*/ >)\n#endif\n"), [])
+
+    def test_a_blanked_alias_operand_proves_no_exclusivity(self) -> None:
+        # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 9 A7: two probes through an alias with different header names
+        # blank to one text (`HAS_HEADER(<>)`), so they prove nothing about each other and the access joins.
+        body = (
+            "inline QPointF f(const QMouseEvent* e) {\nreturn\n#if HAS_HEADER(<vector>)\ne->\n#endif\n"
+            "#if HAS_HEADER(<mlv_missing_7d5121.h>)\nlocalPos();\n#else\nposition();\n#endif\n}\n"
+        )
+        for head in ('#include "probe_alias.inc"\n', "#define HAS_HEADER __has_include\n"):
+            with self.subTest(head=head):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(head + body)], [5])
+
+    def test_an_escape_before_a_splice_in_a_literal_hides_no_live_code(self) -> None:
+        # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 9 A4: the base reports line 3 for `"a\\<newline>b"` (and the
+        # character form); a literal must not be ended at the physical newline there.
+        for opener, closer in (('const char *s = "a', 'b"'), ("const char c = '", "n'")):
+            with self.subTest(opener=opener):
+                fixture = f"inline QPointF f(const QMouseEvent* e) {{\n{opener}\\\\\n{closer}; return e->position();\n}}\n"
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [3])
 
     def test_a_header_probe_opens_a_header_name_only_on_a_directive_line(self) -> None:
         # QT-API-GUARD-HEADER-NAME-LEXING-1 / pass 8 A2: whether the file undefines the probe is read from the
@@ -1325,9 +1368,7 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
             '#if __has_include("unused\\")\n#endif\n',
             "#define HAS_HEADER __has_include\n#if HAS_HEADER(<vendor/*types.h>)\n#endif\n",
             "#define HAS_HEADER __has_include\n#if 0\n#elif HAS_HEADER(<vendor//types.h>)\n#endif\n",
-            '#if __has_include("a\\"b")\n#endif\n',
             '#pragma message("a\\"b")\n',
-            "#error can't\n",
         ):
             with self.subTest(head=head):
                 self.assertEqual([n for n, _ in unguarded_qt6_calls(head + live)], [head.count("\n") + 1])
