@@ -49,32 +49,62 @@ def run_lane(cmd, env, timeout=None, **kwargs):
 _PID_REUSE_SLACK_NS = 100_000_000
 
 
-def _process_created_ns(pid):
-    """Creation time of `pid` as Unix nanoseconds, or None when the process is gone or unreadable."""
+def _end_pinned_process(pid, accept, tree=False):
+    """End `pid` only when accept(creation time as Unix ns) is True, reading that time and ending the process on ONE open handle.
+
+    r12 (F8-siblings): Windows never gives a pid to a new process while any handle to the old one is open, so holding the handle from the
+    identity read to the kill leaves no window in which the number can be reused. Never kills blind: a process that cannot be opened, whose
+    times cannot be read, or that has already exited is left alone. True when the kill was issued and the process had not exited."""
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.OpenProcess.restype = wintypes.HANDLE
     k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     k.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    handle = k.OpenProcess(0x1000 | 0x0001, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
     if not handle:
-        return None
+        return False
     try:
         created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
         if not k.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
-            return None
+            return False
         if exited.dwHighDateTime or exited.dwLowDateTime:
-            return None   # already exited (a handle held elsewhere keeps the object readable): nothing left to end
+            return False   # already exited (a handle held elsewhere keeps the object readable): nothing left to end
         filetime = (created.dwHighDateTime << 32) | created.dwLowDateTime
-        return (filetime - 116444736000000000) * 100
+        if not accept((filetime - 116444736000000000) * 100):
+            return False
+        if tree:
+            # taskkill resolves the number while this handle is still open, so the number still names the process accepted above.
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False)
+            return True
+        return bool(k.TerminateProcess(handle, 1))
     finally:
         k.CloseHandle(handle)
 
 
+_UTC_O_TEXT = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,7}))?Z")
+
+
+def _created_ns_from_utc_text(text):
+    """A .NET round-trip ('o') UTC time, as identity() and the receipts write it, as Unix ns at its 100 ns precision; None otherwise."""
+    import calendar
+    m = _UTC_O_TEXT.fullmatch(text) if isinstance(text, str) else None
+    if m is None:
+        return None
+    seconds = calendar.timegm(tuple(int(m.group(i)) for i in range(1, 7)))
+    return seconds * 1_000_000_000 + int((m.group(7) or "").ljust(7, "0")) * 100
+
+
 def _kill_fixture_pid(pid_file, tree=False):
-    """taskkill the process a fixture's pid file names, only if it is that fixture's own process. True when a kill was sent."""
+    """End the process a fixture's pid file names, only if it is that fixture's own process. True when a kill was sent."""
     pid_file = Path(pid_file)
     if not pid_file.exists():
         return False
@@ -82,11 +112,8 @@ def _kill_fixture_pid(pid_file, tree=False):
         pid = int(pid_file.read_text(encoding="utf-8-sig").strip())
     except ValueError:
         return False
-    created = _process_created_ns(pid)
-    if created is None or created > pid_file.stat().st_mtime_ns + _PID_REUSE_SLACK_NS:
-        return False
-    subprocess.run(["taskkill", "/F"] + (["/T"] if tree else []) + ["/PID", str(pid)], capture_output=True, check=False)
-    return True
+    written = pid_file.stat().st_mtime_ns
+    return _end_pinned_process(pid, lambda created: created <= written + _PID_REUSE_SLACK_NS, tree=tree)
 
 
 # PR #105 round 4: Invoke-Lane.ps1 classifies containment.ownerAbsentReason into a
@@ -178,8 +205,11 @@ def wait_absent(item, seconds=10):
 
 
 def stop_exact(item):
-    if identity(item["pid"]) == item["createdUtc"]:
-        subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",f"Stop-Process -Id {int(item['pid'])} -Force"],timeout=PWSH_PROBE_TIMEOUT_SEC,check=False)
+    # r12 (F8-siblings): the identity read and the kill share one pinned handle (_end_pinned_process); an unreadable createdUtc kills nothing.
+    expected = _created_ns_from_utc_text(item.get("createdUtc"))
+    if expected is None or item.get("pid") is None:
+        return
+    _end_pinned_process(item["pid"], lambda created: created == expected)
 
 
 @pytest.fixture
@@ -2574,10 +2604,6 @@ def _pid_alive(pid):
     return r.returncode==0
 
 
-def _stop_pid(pid):
-    subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",f"Stop-Process -Id {int(pid)} -Force -ErrorAction SilentlyContinue"],capture_output=True,timeout=PWSH_PROBE_TIMEOUT_SEC,check=False)
-
-
 def _assert_the_reader_was_gone_before_release(root, q):
     pid=_reader_pid(root)
     try:
@@ -2586,7 +2612,7 @@ def _assert_the_reader_was_gone_before_release(root, q):
         assert not _pid_alive(pid), "a descendant holding the snapshot path outlived the lane"
         assert q.get("imageHoldRelease")=="released",q
     finally:
-        _stop_pid(pid)
+        _kill_fixture_pid(root/"reader.pid")
 
 
 def test_r12_iter1_a1_a_codex_child_alive_when_the_launch_path_throws_is_killed_before_its_holds_are_released(fixture_tree):
@@ -2902,7 +2928,7 @@ def test_r14_b3_b_an_exited_child_with_a_live_descendant_is_explicit_uncertainty
         assert q["codexDirectChildStop"]=="uncertain:already-exited",q
         assert "codex-direct-child-uncertain:already-exited" in q["failure"],q
     finally:
-        _stop_pid(pid)
+        _kill_fixture_pid(hold)
 
 
 @pytest.mark.parametrize("token,mutations",[
@@ -6516,9 +6542,7 @@ def test_pre_assignment_kill_failure_is_recorded_not_swallowed(fixture_tree):
     # ownerPid is guaranteed non-null by this same packet's other remedy.
     owner_pid = containment["ownerPid"]
     assert owner_pid is not None
-    subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",
-                     f"Stop-Process -Id {int(owner_pid)} -Force -ErrorAction SilentlyContinue"],
-                    timeout=PWSH_PROBE_TIMEOUT_SEC, check=False)
+    stop_exact({"pid": owner_pid, "createdUtc": containment.get("ownerCreatedUtc")})   # r12 F8-siblings: identity-checked, pinned
 
 
 def test_pre_assignment_kill_wait_timeout_is_recorded_not_killed(fixture_tree):
@@ -6577,9 +6601,7 @@ def test_pre_assignment_kill_wait_timeout_is_recorded_not_killed(fixture_tree):
     # kill-threw test does.
     owner_pid = containment["ownerPid"]
     assert owner_pid is not None
-    subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",
-                     f"Stop-Process -Id {int(owner_pid)} -Force -ErrorAction SilentlyContinue"],
-                    timeout=PWSH_PROBE_TIMEOUT_SEC, check=False)
+    stop_exact({"pid": owner_pid, "createdUtc": containment.get("ownerCreatedUtc")})   # r12 F8-siblings: identity-checked, pinned
 
 
 def test_kill_outcome_token_set_matches_producer_constants():
@@ -7746,4 +7768,75 @@ def test_r11_f8_fixture_cleanup_kills_only_its_own_process_never_a_reused_pid(tm
         for node in ast.walk(function):
             if isinstance(node, ast.List) and any(isinstance(e, ast.Constant) and e.value == "taskkill" for e in node.elts):
                 callers.add(function.name)
-    assert callers == {"_kill_fixture_pid"}, f"a fixture ends a process by a bare numeric pid outside the identity-checked helper: {callers}"
+    assert callers == {"_end_pinned_process"}, f"a fixture ends a process by a bare numeric pid outside the identity-checked helper: {callers}"
+
+
+def _fixture_kill_sites():
+    """Every function in this file that ends a process by NUMBER: a taskkill argv list, or a Stop-Process -Id f-string."""
+    import ast
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    sites = set()
+    for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(function):
+            if isinstance(node, ast.List) and any(isinstance(e, ast.Constant) and e.value == "taskkill" for e in node.elts):
+                sites.add(function.name)
+            if isinstance(node, ast.JoinedStr) and any(isinstance(e, ast.Constant) and isinstance(e.value, str) and "Stop-Process" in e.value for e in node.values):
+                sites.add(function.name)
+    return sites
+
+
+def test_r12_f8_siblings_every_fixture_kill_reads_identity_and_kills_on_one_pinned_handle(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r12, F8-siblings (r11 OPEN, tests/coordination/test_lane_containment.py:180): r11 fixed one site of
+    # the class "identity read in one step, kill by number in a later step". Its siblings were stop_exact (identity() in one cold pwsh,
+    # Stop-Process -Id in a SECOND cold pwsh, about a second apart), _stop_pid (no identity at all), the two owner-pid cleanups of the
+    # kill-threw / kill-wait-timeout tests (no identity at all), and r11's own _kill_fixture_pid (its creation-time read closed its handle
+    # before taskkill ran). A pid freed and reused between the two steps is killed. Windows never reuses a pid while a handle to its
+    # process is open, so the one route now opens ONE handle, reads the creation time on it, and ends the process while it is still open.
+    assert _fixture_kill_sites() == {"_end_pinned_process"}, \
+        f"a fixture ends a process by number outside the one pinned-handle helper: {sorted(_fixture_kill_sites())}"
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        created = identity(child.pid)
+        assert created and created.endswith("Z"), created
+        last = int(created[-2])
+        one_tick_off = created[:-2] + str((last + 1) % 10) + "Z"
+        for wrong in (one_tick_off, None, "", "not a time", created.replace("Z", "+05:00")):
+            stop_exact({"pid": child.pid, "createdUtc": wrong})
+        time.sleep(0.5)
+        assert child.poll() is None, "a process whose creation time does not match (or cannot be read) was killed"
+        # the accept test runs on the creation time read through the pinned handle; a refusal ends nothing
+        seen = []
+        assert _end_pinned_process(child.pid, lambda ns: seen.append(ns) or False) is False
+        assert len(seen) == 1 and seen[0] == _created_ns_from_utc_text(created), (seen, created)
+        assert child.poll() is None
+        stop_exact({"pid": child.pid, "createdUtc": created})
+        assert child.wait(timeout=20) is not None
+        # (the next line is the only kill left; any process with another creation time would be refused by the same accept test)
+        # the number is free again once Popen reaped it: only a process with THAT creation time could be accepted, and none is left
+        assert _end_pinned_process(child.pid, lambda ns: ns == _created_ns_from_utc_text(created)) is False, "an exited process is never reported as killed"
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_r12_f8_siblings_utc_text_parser_matches_dotnet_round_trip_text_exactly():
+    # Differential against the exact oracle: .NET itself formats each FILETIME as identity() and the receipts do ('o' of a UTC DateTime),
+    # and the parse must give back exactly (filetime - epoch) * 100 ns, every 100 ns tick included. Seeded random points over 1970-2100 plus
+    # the edges (whole seconds, one tick, the last tick of a second, the epoch itself).
+    import random
+    rng = random.Random(20261216)
+    epoch = 116444736000000000
+    top = epoch + 130 * 365 * 86400 * 10_000_000
+    points = [epoch, epoch + 1, epoch + 9_999_999, epoch + 10_000_000, top] + [rng.randrange(epoch, top) for _ in range(300)]
+    points += [p - p % 10_000_000 for p in points[5:25]]
+    script = "@(" + ",".join(str(p) for p in points) + ") | ForEach-Object { [DateTime]::FromFileTimeUtc([int64]$_).ToString('o') }"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+                          capture_output=True, text=True, timeout=PWSH_PROBE_TIMEOUT_SEC * 2)
+    assert done.returncode == 0, done.stderr[-1500:]
+    texts = done.stdout.split()
+    assert len(texts) == len(points), (len(texts), len(points))
+    for filetime, text in zip(points, texts):
+        assert _created_ns_from_utc_text(text) == (filetime - epoch) * 100, (filetime, text)
+    # what the parser refuses (never read as some other time): offsets, local times, junk, empty, non-strings
+    for bad in ("2026-12-16T12:00:00.1234567+00:00", "2026-12-16T12:00:00.1234567", "2026-12-16T12:00:00.12345678Z", "x", "", None, 5):
+        assert _created_ns_from_utc_text(bad) is None, bad
