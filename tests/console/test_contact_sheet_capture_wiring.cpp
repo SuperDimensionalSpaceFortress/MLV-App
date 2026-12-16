@@ -585,25 +585,31 @@ TEST(ContactSheetCaptureWiring, H2_GpuWindowGrabFailureOrSerialMismatchFailsClos
     const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString hookBody = sliceBetween(source,
         QStringLiteral("void MainWindow::noteContactSheetPresentedFrame("),
-        QStringLiteral("void MainWindow::finishPlaybackSmokeTelemetry"));
+        QStringLiteral("bool MainWindow::grabContactSheetFrameImage("));
     ASSERT_FALSE(hookBody.isEmpty());
+    ASSERT_TRUE(hookBody.contains(QStringLiteral("grabContactSheetFrameImage(")));
 
-    ASSERT_TRUE(hookBody.contains(QStringLiteral("bool gpuWindowGrabFailedClosed = false;")));
-    ASSERT_TRUE(hookBody.contains(
-        QStringLiteral("grabbedSerialValid && grabbedSerial != readyFrame.requestSerial")));
+    const QString grabBody = sliceBetween(source,
+        QStringLiteral("bool MainWindow::grabContactSheetFrameImage("),
+        QStringLiteral("void MainWindow::bindContactSheetPaint("));
+    ASSERT_FALSE(grabBody.isEmpty());
+
+    ASSERT_TRUE(grabBody.contains(QStringLiteral("bool gpuWindowGrabFailedClosed = false;")));
+    ASSERT_TRUE(grabBody.contains(
+        QStringLiteral("grabbedSerialValid && expectedSerial != 0 && grabbedSerial != expectedSerial")));
     // Every fallback below the GPU-window readback must be skipped once that leg has failed
     // closed -- a failed/mismatched GPU-window grab must never be silently replaced by a
     // viewport/pixmap grab still labelled playback_path=true.
-    ASSERT_TRUE(hookBody.contains(
+    ASSERT_TRUE(grabBody.contains(
         QStringLiteral("if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()\n"
                         "     && ( GpuDisplayViewport::isTexturePresentationActive( ui->graphicsView )")));
-    ASSERT_TRUE(hookBody.contains(
+    ASSERT_TRUE(grabBody.contains(
         QStringLiteral("if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull() && m_pGraphicsItem )")));
-    ASSERT_TRUE(hookBody.contains(
+    ASSERT_TRUE(grabBody.contains(
         QStringLiteral("if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()\n"
                         "     && ui->graphicsView && ui->graphicsView->viewport() )")));
-    ASSERT_TRUE(hookBody.contains(
-        QStringLiteral("bool frameOk = !gpuWindowGrabFailedClosed\n")));
+    ASSERT_TRUE(grabBody.contains(
+        QStringLiteral("return !gpuWindowGrabFailedClosed && !contactFrameImage.isNull();")));
 }
 
 TEST(ContactSheetCaptureWiring, H3_SidecarPathFieldIsRelativeNeverAbsolute)

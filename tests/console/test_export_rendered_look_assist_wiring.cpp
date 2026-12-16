@@ -138,7 +138,7 @@ TEST(ExportRenderedLookAssistWiring, RenderedLookAssistRunsAfterApplyToMlvAndBef
     // INAPP-BATCH-SPLIT-B-RUNNER-1 r7: the rendered export picks its debayer through the shared receipt engine
     // (test_export_receipt_debayer_wiring.cpp pins the switch there).
     const int debayer = body.indexOf(QStringLiteral("ReceiptGradeApplier::applyDebayer("));
-    const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16("));
+    const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16WithStatus("));
     ASSERT_TRUE(lookAssist >= 0);
     ASSERT_TRUE(applyToMlv >= 0);
     ASSERT_TRUE(debayer >= 0);
@@ -235,7 +235,7 @@ TEST(ExportRenderedLookAssistWiring, RenderedGradeIsPushedToProcessingBeforeTheR
     const QString body = renderedBody();
     const int lookAssist = body.indexOf(kLookAssistCall);
     const int grade = body.indexOf(kGradePush);
-    const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16("));
+    const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16WithStatus("));
     ASSERT_TRUE(lookAssist >= 0);
     ASSERT_TRUE(grade >= 0);
     ASSERT_TRUE(render >= 0);

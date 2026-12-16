@@ -128,9 +128,11 @@ TEST(ExportRenderPipeTimingWiring, EveryLlrawprocNoteIsFollowedByTheGuardedDualI
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral("MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER")));
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral("++g_mlv_render_decode_depth;")));
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral("--g_mlv_render_decode_depth;")));
-    const QString entry = functionBody(source, QStringLiteral("void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)"));
+    const QString entry = functionBody(source, QStringLiteral("int getMlvProcessedFrame16WithStatus(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)"));
     ASSERT_TRUE(entry.contains(QStringLiteral("++g_mlv_render_decode_depth;")));
     ASSERT_TRUE(entry.contains(QStringLiteral("--g_mlv_render_decode_depth;")));
+    const QString legacy = functionBody(source, QStringLiteral("void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)"));
+    ASSERT_TRUE(legacy.contains(QStringLiteral("getMlvProcessedFrame16WithStatus(video, frameIndex, outputFrame, threads)")));
 }
 
 TEST(ExportRenderPipeTimingWiring, StageNamesAreTheJudgesNames)

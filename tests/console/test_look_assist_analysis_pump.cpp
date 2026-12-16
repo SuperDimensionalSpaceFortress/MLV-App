@@ -684,7 +684,7 @@ TEST(ReceiptParityWiring, NoDialogOpensOnTheUnattendedReceiptPath)
     ASSERT_TRUE( scope >= 0 && scope < parity.indexOf( QStringLiteral( "importNewMlv( clipPath );" ) ) );
     const int refused = parity.indexOf( QStringLiteral( "return 5;" ), parity.indexOf( QStringLiteral( "setSliders( ACTIVE_RECEIPT, false );" ) ) );
     ASSERT_TRUE( refused > 0 );
-    ASSERT_TRUE( refused < parity.indexOf( QStringLiteral( "getMlvProcessedFrame16(" ) ) );
+    ASSERT_TRUE( refused < parity.indexOf( QStringLiteral( "getMlvProcessedFrame16WithStatus(" ) ) );
     for( const char *caller : { "int MainWindow::runHeadlessPlaybackProfile(", "int MainWindow::runGuiPlaybackSmoke(" } )
     {
         const QString body = functionBody( source, QString::fromLatin1( caller ) );

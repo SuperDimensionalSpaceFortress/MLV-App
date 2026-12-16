@@ -408,7 +408,7 @@ TEST(Debayered16HonourScaleWiring, ExportNeverNamesTheReducedReconEntries)
     }
     exportBodies.append(readRepoFile(QStringLiteral("platform/qt/SingleFrameExportDialog.cpp")));
     // The two frame-reading export bodies call the export entry, not a playback one.
-    ASSERT_TRUE(exportBodies.at(0).contains(QStringLiteral("getMlvProcessedFrame16(")));
+    ASSERT_TRUE(exportBodies.at(0).contains(QStringLiteral("getMlvProcessedFrame16WithStatus(")));
     for (const QString & body : exportBodies)
     {
         ASSERT_TRUE(body.size() > 0);
