@@ -138,34 +138,53 @@ struct ResidencyModel
 // after that only look up). A call that starts the pass reserves the walk stamps (stampWalk=true, the fix) or, as on 5494a06f,
 // stamps walk builds from the counter (stampWalk=false). Base: the whole walk in one call, then the same draws. preDraws are
 // render lookups made before the sampler completed (both arms). evalMs / missMs: cost of one frame evaluation / one build.
+// staleSetupMs >= 0 (adversary r5 pass on afae30e5, A2): the head's first call finds the cache keyed on another base and its setup
+// took staleSetupMs; dynamic_prewarm::staleBaseAction decides. Drop: that call drops and slices with the setup counted against
+// the budget. Defer: it returns before keying the pass, reserving the walk stamps (reserveAtDeferral=true, the fix) or not
+// (false, the afae30e5 rule), and the next call keys it. The stale entries are modeled as already gone (the head's drop or first
+// render lookup and the base's first walk lookup drop them), so preDraws stay empty there. The stamps go through
+// dynamic_prewarm::WalkStampReservation, as in MainWindow.
 void runInterleavedPass( Slicer::TupleAt curve, int frames, const std::vector<int> &preDraws, const std::vector<int> &draws,
-                         double evalMs, double missMs, bool stampWalk, ResidencyModel &head, ResidencyModel &base )
+                         double evalMs, double missMs, bool stampWalk, ResidencyModel &head, ResidencyModel &base,
+                         double staleSetupMs = -1.0, bool reserveAtDeferral = true )
 {
     for( const int f : preDraws ) head.lookup( curve( f ) );
     for( const int f : preDraws ) base.lookup( curve( f ) );
     {
         Slicer s;
+        dynamic_prewarm::WalkStampReservation start;
         double now = 0.0;
-        uint64_t reserved = 0;
-        const auto slice = [&]() {
-            if( stampWalk && !s.continues( 1u, 1u ) ) reserved = dynamic_prewarm::reserveWalkStamps( head.counter, kMaxTuples );
-            return s.step( 1u, 1u, Site::Draw, true, frames, kMaxTuples, kBudgetMs,
-                           [&]( int f ) { now += evalMs; return curve( f ); },
-                           [&]( const Tuple &t ) {
-                               const bool built = head.lookup( t, stampWalk ? dynamic_prewarm::walkStamp( reserved, s.visitedTuples() ) : 0 );
-                               if( built ) now += missMs;
-                               return built;
-                           },
-                           [&now]() { return now; } ).passComplete;
+        const auto slice = [&]( double setupMs ) {
+            const double callStart = now;
+            now += setupMs;
+            if( stampWalk && !s.continues( 1u, 1u ) ) start.begin( 1u, head.counter, kMaxTuples );
+            return s.stepFrom( callStart, 1u, 1u, Site::Draw, true, frames, kMaxTuples, kBudgetMs,
+                               [&]( int f ) { now += evalMs; return curve( f ); },
+                               [&]( const Tuple &t ) {
+                                   const bool built = head.lookup( t, stampWalk ? dynamic_prewarm::walkStamp( start.stamps(), s.visitedTuples() ) : 0 );
+                                   if( built ) now += missMs;
+                                   return built;
+                               },
+                               [&now]() { return now; } ).passComplete;
         };
-        bool complete = slice();
+        bool complete = false;
+        if( staleSetupMs >= 0.0
+         && dynamic_prewarm::staleBaseAction( true, true, true, staleSetupMs, kBudgetMs ) == dynamic_prewarm::StaleBaseAction::Defer )
+        {
+            now += staleSetupMs;
+            if( stampWalk && reserveAtDeferral ) start.reserveAhead( 1u, head.counter, kMaxTuples );
+        }
+        else
+        {
+            complete = slice( staleSetupMs >= 0.0 ? staleSetupMs : 0.0 );
+        }
         for( const int f : draws )
         {
             head.lookup( curve( f ) );
-            if( !complete ) complete = slice();
+            if( !complete ) complete = slice( 0.0 );
         }
         int guard = 0;
-        while( !complete && guard++ < 100000 ) complete = slice();
+        while( !complete && guard++ < 100000 ) complete = slice( 0.0 );
         ASSERT_TRUE( complete );
     }
     {
@@ -756,6 +775,78 @@ TEST(LookAssistDynamic, PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookup
         }
     }
 
+    // Adversary r5 pass on afae30e5, A2, its literal input: 400 frames, keyframes f:0:(2000+25*f):0 for f=0..254 plus
+    // 256:20:8350:0 (frame 255 interpolates to exposure 10), Fast Processing and normal Play, a populated stale base after a
+    // contrast edit; the stale check reads 6.000 ms at frame 248, then cheap slices (0.01 ms evaluations, 0.5 ms misses) and
+    // normal draws through frame 256. The walk prewarms T[0]..T[247]; the draws add 9 keys past it: one entry goes. The base
+    // walked inside the frame-248 call, before frame 248's render lookup: T[0] goes and frame 248's key stays. With the start
+    // reserved only by the call that keys the pass (afae30e5, control arm), frame 248's lookup ranks below the walk and its key
+    // goes instead. Reserved by the deferring call (the fix), the head holds the base's set.
+    const auto curveA2 = []( int frame ) {
+        Tuple t;
+        t.exposure = frame <= 254 ? 0 : ( frame == 255 ? 10 : 20 );
+        t.temperature = frame <= 254 ? 2000 + 25 * frame : 8350;
+        t.tint = 0;
+        return t;
+    };
+    std::vector<int> drawsA2;
+    for( int f = 248; f <= 256; ++f ) drawsA2.push_back( f );
+    for( int arm = 0; arm < 2; ++arm )
+    {
+        const bool reserveAtDeferral = arm == 1;
+        ResidencyModel head;
+        ResidencyModel base;
+        runInterleavedPass( curveA2, 400, {}, drawsA2, 0.01, 0.5, true, head, base, 6.0, reserveAtDeferral );
+        ASSERT_EQ( 1, base.evictions );
+        ASSERT_FALSE( base.resident( curveA2( 0 ) ) );
+        ASSERT_TRUE( base.resident( curveA2( 248 ) ) );
+        if( !reserveAtDeferral )
+        {
+            // afae30e5 (control): frame 248's key evicted, T[0] kept.
+            ASSERT_TRUE( head.resident( curveA2( 0 ) ) );
+            ASSERT_FALSE( head.resident( curveA2( 248 ) ) );
+        }
+        else
+        {
+            ASSERT_TRUE( base.keys() == head.keys() );
+        }
+    }
+
+    // TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1: the stale check's setup time swept from 0 to 12 ms in 0.25 ms steps (49 points, both
+    // sides of the 6 ms budget) against evaluation costs 0.01/1/5.9/6.5 ms and miss costs 0.5/5/7/12 ms, on the A2 input. Below
+    // the budget the call drops and slices (Drop), at or past it the call defers (Defer). With the start reserved by the
+    // deferring call the head holds the base's set at every point; the afae30e5 rule loses frame 248's key at exactly the
+    // points that defer.
+    const double sweepEval[] = { 0.01, 1.0, 5.9, 6.5 };
+    const double sweepMiss[] = { 0.5, 5.0, 7.0, 12.0 };
+    int sweepPoints = 0;
+    int controlDiverged = 0;
+    for( int step = 0; step <= 48; ++step )
+    {
+        const double setupMs = 0.25 * step;
+        const bool defers = dynamic_prewarm::staleBaseAction( true, true, true, setupMs, kBudgetMs ) == dynamic_prewarm::StaleBaseAction::Defer;
+        ASSERT_EQ( setupMs >= kBudgetMs, defers );
+        for( const double evalMs : sweepEval )
+        {
+            for( const double missMs : sweepMiss )
+            {
+                ResidencyModel head;
+                ResidencyModel base;
+                runInterleavedPass( curveA2, 400, {}, drawsA2, evalMs, missMs, true, head, base, setupMs, true );
+                ASSERT_TRUE( base.keys() == head.keys() );
+                ResidencyModel control;
+                ResidencyModel controlBase;
+                runInterleavedPass( curveA2, 400, {}, drawsA2, evalMs, missMs, true, control, controlBase, setupMs, false );
+                const bool diverged = !( controlBase.keys() == control.keys() );
+                ASSERT_EQ( defers, diverged );
+                if( diverged ) ++controlDiverged;
+                ++sweepPoints;
+            }
+        }
+    }
+    ASSERT_EQ( 49 * 16, sweepPoints );
+    ASSERT_EQ( 25 * 16, controlDiverged ); // 6.00 .. 12.00 ms
+
     // Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): generated curves (150..700 distinct walk tuples over 300..900 frames, so the
     // walk stops at the 248 cap or below it), pre-pass render lookups, a draw sequence with seeks and repeats over a pool of
     // tuples both inside and outside the walk, and evaluation / miss costs on both sides of the 6 ms budget. Once the pass has
@@ -769,6 +860,7 @@ TEST(LookAssistDynamic, PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookup
     const double evalCosts[] = { 0.01, 1.0, 5.9, 6.5 };
     const double missCosts[] = { 0.5, 5.0, 7.0, 12.0 };
     int evictingCases = 0;
+    int deferringCases = 0;
     for( int c = 0; c < 160; ++c )
     {
         const int frames = 300 + static_cast<int>( rnd( 601 ) );
@@ -792,8 +884,11 @@ TEST(LookAssistDynamic, PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookup
         };
         const int extraCount = static_cast<int>( rnd( 120 ) );
         const auto pooled = [&]( int code ) { return code < 0 ? extra( -code - 1 ) : gen( code ); };
+        // Adversary r5 pass on afae30e5, A2: in a third of the cases the first call finds a stale base whose setup took 0..12 ms
+        // (so about half of those defer before the first slice); those start from the dropped cache, with no pre-pass lookups.
+        const double staleSetupMs = rnd( 3 ) == 0 ? 0.25 * static_cast<double>( rnd( 49 ) ) : -1.0;
         std::vector<int> preDraws;
-        const int preCount = static_cast<int>( rnd( 40 ) );
+        const int preCount = staleSetupMs >= 0.0 ? 0 : static_cast<int>( rnd( 40 ) );
         for( int i = 0; i < preCount; ++i ) preDraws.push_back( rnd( 2 ) == 0 && extraCount > 0 ? -1 - static_cast<int>( rnd( static_cast<uint32_t>( extraCount ) ) ) : static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) ) );
         std::vector<int> draws;
         int at = static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) );
@@ -810,8 +905,9 @@ TEST(LookAssistDynamic, PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookup
         const double missMs = missCosts[rnd( 4 )];
         ResidencyModel head;
         ResidencyModel base;
-        runInterleavedPass( pooled, frames, preDraws, draws, evalMs, missMs, true, head, base );
+        runInterleavedPass( pooled, frames, preDraws, draws, evalMs, missMs, true, head, base, staleSetupMs );
         if( base.evictions > 0 ) ++evictingCases;
+        if( staleSetupMs >= kBudgetMs ) ++deferringCases;
         ASSERT_TRUE( base.keys() == head.keys() );
         for( int i = 0; i < 200; ++i )
         {
@@ -822,6 +918,278 @@ TEST(LookAssistDynamic, PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookup
         }
     }
     ASSERT_TRUE( evictingCases >= 40 ); // the sweep exercises eviction, not only the under-capacity case
+    ASSERT_TRUE( deferringCases >= 10 ); // and a deferred first call
+}
+
+TEST(LookAssistDynamic, PrewarmStartReservationKeepsTheFirstDeferringCall)
+{
+    // Adversary r5 pass on afae30e5, A2: the logical start of a pass is the first call that wanted to start it.
+    const auto u = []( unsigned long long v ) { return static_cast<uint64_t>( v ); };
+    uint64_t counter = 10;
+    dynamic_prewarm::WalkStampReservation r;
+    r.begin( 7u, counter, kMaxTuples ); // no deferral: reserved by the keying call
+    ASSERT_EQ( u( 10 ), r.stamps() );
+    ASSERT_EQ( u( 10 + 248 ), counter );
+    ASSERT_FALSE( r.pending() );
+    r.reserveAhead( 8u, counter, kMaxTuples ); // the first deferring call of identity 8
+    ASSERT_EQ( u( 258 ), r.stamps() );
+    ASSERT_EQ( u( 506 ), counter );
+    ASSERT_TRUE( r.pending() );
+    ++counter;                                 // a render lookup in between
+    r.reserveAhead( 8u, counter, kMaxTuples ); // a later deferral of the same identity keeps the first reservation
+    ASSERT_EQ( u( 258 ), r.stamps() );
+    ASSERT_EQ( u( 507 ), counter );
+    r.begin( 8u, counter, kMaxTuples );        // the keying call takes it: the render lookup ranks above the walk
+    ASSERT_EQ( u( 258 ), r.stamps() );
+    ASSERT_EQ( u( 507 ), counter );
+    ASSERT_FALSE( r.pending() );
+    ASSERT_TRUE( dynamic_prewarm::walkStamp( r.stamps(), kMaxTuples ) < u( 507 ) );
+    r.reserveAhead( 9u, counter, kMaxTuples );  // another identity replaces a pending one
+    r.reserveAhead( 10u, counter, kMaxTuples );
+    ASSERT_EQ( u( 755 ), r.stamps() );
+    ASSERT_EQ( u( 1003 ), counter );
+    r.begin( 9u, counter, kMaxTuples );         // pending for 10, not 9: reserved afresh
+    ASSERT_EQ( u( 1003 ), r.stamps() );
+    ASSERT_EQ( u( 1251 ), counter );
+    r.reserveAhead( 11u, counter, kMaxTuples ); // an abandon drops a pending start: the next start reserves afresh
+    r.drop();
+    ASSERT_FALSE( r.pending() );
+    r.begin( 11u, counter, kMaxTuples );
+    ASSERT_EQ( u( 1499 ), r.stamps() );
+    ASSERT_EQ( u( 1747 ), counter );
+
+    // staleBaseAction over its whole input space, the elapsed setup swept from 0 to 12 ms in 0.25 ms steps across the 6 ms
+    // budget: a current cache needs nothing; a disabled base whose generation moved always defers (adversary r5 pass on
+    // afae30e5, A1); an enabled one drops, except while playing once the setup spent the budget (adversary r2 pass 3, A1).
+    for( int step = 0; step <= 48; ++step )
+    {
+        const double elapsedMs = 0.25 * step;
+        for( int bits = 0; bits < 8; ++bits )
+        {
+            const bool stale = ( bits & 1 ) != 0;
+            const bool enabled = ( bits & 2 ) != 0;
+            const bool playing = ( bits & 4 ) != 0;
+            dynamic_prewarm::StaleBaseAction expected = dynamic_prewarm::StaleBaseAction::None;
+            if( stale )
+            {
+                expected = ( !enabled || ( playing && elapsedMs >= kBudgetMs ) ) ? dynamic_prewarm::StaleBaseAction::Defer
+                                                                                : dynamic_prewarm::StaleBaseAction::Drop;
+            }
+            ASSERT_TRUE( expected == dynamic_prewarm::staleBaseAction( stale, enabled, playing, elapsedMs, kBudgetMs ) );
+        }
+    }
+}
+
+TEST(LookAssistDynamic, PrewarmDisabledBaseWalksWhileItsGenerationHoldsAndDefersWhenItMoves)
+{
+    // Adversary r5 pass on afae30e5, A1 and r2 pass 4, A1. A base that is not enabled keys the cache on the preview-invalidation
+    // generation: a frame-changed draw (the sampler's refresh, a seek, the Stop redraw) moves it, an internal playback advance
+    // does not. A model of MainWindow's prewarm call and render lookup with that key: gen stands for
+    // computeDynamicBaseConfigDigest (the curve is fixed, so gen is the pass identity), and both lookups first drop a cache keyed
+    // on another gen, as dynamicOverrideCacheEntry does. prewarm() follows prewarmDynamicGpuConfigCacheForActiveCurve: the
+    // continue-only test, the completed-digest skip, dynamic_prewarm::staleBaseAction, the start reservation, one stepFrom.
+    // gateDisabledBase=true is the afae30e5 rule (a disabled base never walks). baseCall() is the one-shot base.
+    struct GenModel
+    {
+        ResidencyModel cache;
+        uint64_t cacheGen = 0;
+        uint64_t epoch = 1;
+        uint64_t prewarmedGen = 0;
+        Slicer slicer;
+        dynamic_prewarm::WalkStampReservation start;
+        double prewarmMs = 0.0; // GUI time of the prewarm units
+        int prewarmBuilt = 0;
+        int renderBuilt = 0;
+
+        void dropIfStale( uint64_t gen )
+        {
+            if( !cache.entries.empty() && cacheGen != gen )
+            {
+                cache.entries.clear();
+                ++epoch;
+                prewarmedGen = 0;
+            }
+            cacheGen = gen;
+        }
+        void render( const Tuple &t, uint64_t gen )
+        {
+            dropIfStale( gen );
+            if( cache.lookup( t ) ) ++renderBuilt;
+        }
+        void prewarm( const Slicer::TupleAt &curve, int frames, uint64_t gen, bool enabled, bool mayStart, bool playing,
+                      bool gateDisabledBase, double evalMs, double missMs )
+        {
+            if( gateDisabledBase && !enabled )
+            {
+                slicer.reset();
+                start.drop();
+                return;
+            }
+            const bool stale = !cache.entries.empty() && cacheGen != gen;
+            if( ( !mayStart && ( stale || !slicer.continues( gen, epoch ) ) ) || ( prewarmedGen == gen && !cache.entries.empty() ) )
+            {
+                slicer.reset();
+                start.drop();
+                return;
+            }
+            const dynamic_prewarm::StaleBaseAction action = dynamic_prewarm::staleBaseAction( stale, enabled, playing, 0.0, kBudgetMs );
+            if( action == dynamic_prewarm::StaleBaseAction::Defer )
+            {
+                slicer.reset();
+                start.reserveAhead( gen, cache.counter, kMaxTuples );
+                return;
+            }
+            if( action == dynamic_prewarm::StaleBaseAction::Drop )
+            {
+                cache.entries.clear();
+                ++epoch;
+                prewarmedGen = 0;
+            }
+            if( !slicer.continues( gen, epoch ) ) start.begin( gen, cache.counter, kMaxTuples );
+            double now = 0.0;
+            const StepResult r = slicer.stepFrom( 0.0, gen, epoch, Site::Draw, playing, frames, kMaxTuples, kBudgetMs,
+                [&]( int f ) { now += evalMs; return curve( f ); },
+                [&]( const Tuple &t ) {
+                    dropIfStale( gen );
+                    const bool built = cache.lookup( t, dynamic_prewarm::walkStamp( start.stamps(), slicer.visitedTuples() ) );
+                    if( built )
+                    {
+                        ++prewarmBuilt;
+                        now += missMs;
+                    }
+                    return built;
+                },
+                [&now]() { return now; } );
+            prewarmMs += now;
+            if( r.passComplete ) prewarmedGen = gen;
+        }
+        void baseCall( const Slicer::TupleAt &curve, int frames, uint64_t gen )
+        {
+            if( prewarmedGen == gen && !cache.entries.empty() ) return;
+            Slicer s;
+            double now = 0.0;
+            s.step( gen, 1u, Site::Draw, false, frames, kMaxTuples, kBudgetMs, curve,
+                    [&]( const Tuple &t ) { dropIfStale( gen ); return cache.lookup( t ); },
+                    [&now]() { return now; } );
+            prewarmedGen = gen;
+        }
+    };
+    Tuple staticGrade;
+    staticGrade.exposure = -50;
+    staticGrade.temperature = 5000;
+    staticGrade.tint = 0;
+
+    // A1's literal input: 120-frame clip without Dual ISO, curve 0:0:5000:0;40:200:5000:0 (41 quantized tuples), median 20/6
+    // with Fast Processing (a disabled base on the draw-site route), normal Play without edits or seeks. Before sampling, a draw
+    // cached the static grade under generation 100. The sampler completion moves the generation (invalidate) and calls the
+    // prewarm while playing; its refresh draw moves it again; then internal advances keep it over two laps of the clip. The base
+    // walks at the refresh draw and every later draw hits. The afae30e5 gate never walks and builds each of the 41 keys inside
+    // a render lookup (control arm, RED). The fix defers while the generation moves, walks once it holds, and from the second
+    // lap on every render lookup hits, with the base's resident set.
+    const auto curveA1 = []( int frame ) {
+        Tuple t;
+        t.exposure = 5 * std::min( frame, 40 );
+        t.temperature = 5000;
+        t.tint = 0;
+        return t;
+    };
+    for( int arm = 0; arm < 2; ++arm )
+    {
+        const bool gate = arm == 0;
+        GenModel head;
+        GenModel base;
+        head.render( staticGrade, 100 );
+        base.render( staticGrade, 100 );
+        head.prewarm( curveA1, 120, 101, false, true, true, gate, 0.01, 7.0 );
+        base.baseCall( curveA1, 120, 101 );
+        int headLap0 = 0;
+        int baseLap0 = 0;
+        for( int lap = 0; lap < 2; ++lap )
+        {
+            const int headBefore = head.renderBuilt;
+            const int baseBefore = base.renderBuilt;
+            for( int f = 0; f < 120; ++f )
+            {
+                head.prewarm( curveA1, 120, 102, false, true, true, gate, 0.01, 7.0 );
+                base.baseCall( curveA1, 120, 102 );
+                head.render( curveA1( f ), 102 );
+                base.render( curveA1( f ), 102 );
+            }
+            if( lap == 0 )
+            {
+                headLap0 = head.renderBuilt - headBefore;
+                baseLap0 = base.renderBuilt - baseBefore;
+            }
+            else
+            {
+                ASSERT_EQ( 0, head.renderBuilt - headBefore );
+                ASSERT_EQ( 0, base.renderBuilt - baseBefore );
+            }
+        }
+        ASSERT_EQ( 0, baseLap0 );
+        ASSERT_EQ( 41, static_cast<int>( base.cache.entries.size() ) );
+        if( gate )
+        {
+            ASSERT_EQ( 0, head.prewarmBuilt );
+            ASSERT_EQ( static_cast<uint64_t>( 0 ), head.prewarmedGen );
+            ASSERT_EQ( 41, headLap0 );
+        }
+        else
+        {
+            ASSERT_EQ( static_cast<uint64_t>( 102 ), head.prewarmedGen );
+            ASSERT_TRUE( base.cache.keys() == head.cache.keys() );
+            ASSERT_EQ( 1, headLap0 ); // frame 0 of the refresh draw, which deferred; the walk stays ahead of the playhead after it
+            ASSERT_EQ( 40, head.prewarmBuilt );
+        }
+    }
+
+    // r2 pass 4, A1's input as the counter-test (why a disabled base must not walk while its generation moves): 120 frames,
+    // curve 0:0:5000:0;119:100:5000:0, Filter on, Play; every draw is frame-changed, so the generation moves before each one.
+    // Routes: classic (only the sampler completion may start; draws only continue a pass in progress), with and without
+    // render lookups through the cache, and the draw-site route (every draw may start, and looks up). Cache empty or holding a
+    // stale entry at the completion; cheap and costly misses. Over two laps the prewarm spends at most ONE slice of work (the
+    // completion's, none when the cache was stale then): no walk is started for a generation that the next draw moves. Without
+    // the deferral (a disabled base walked like an enabled one) every draw-site draw would spend a slice for nothing.
+    const auto curveR2 = []( int frame ) {
+        Tuple t;
+        const int e = static_cast<int>( std::lround( 100.0 * frame / 119.0 ) );
+        t.exposure = ( ( e + 2 ) / 5 ) * 5;
+        t.temperature = 5000;
+        t.tint = 0;
+        return t;
+    };
+    const double r2Miss[] = { 0.5, 7.0 };
+    for( int route = 0; route < 3; ++route )
+    {
+        const bool drawSiteStarts = route == 2;
+        const bool renderLookups = route != 0;
+        for( int initialStale = 0; initialStale < 2; ++initialStale )
+        {
+            for( const double missMs : r2Miss )
+            {
+                GenModel head;
+                uint64_t gen = 200;
+                if( initialStale ) head.render( staticGrade, gen );
+                ++gen;
+                head.prewarm( curveR2, 120, gen, false, true, true, false, 0.01, missMs );
+                for( int lap = 0; lap < 2; ++lap )
+                {
+                    for( int f = 0; f < 120; ++f )
+                    {
+                        ++gen;
+                        if( drawSiteStarts ) head.prewarm( curveR2, 120, gen, false, true, true, false, 0.01, missMs );
+                        else if( head.slicer.active() ) head.prewarm( curveR2, 120, gen, false, false, true, false, 0.01, missMs );
+                        if( renderLookups ) head.render( curveR2( f ), gen );
+                    }
+                }
+                ASSERT_TRUE( head.prewarmMs <= kBudgetMs + std::max( 0.01, missMs ) + 1e-9 );
+                if( initialStale ) ASSERT_EQ( 0, head.prewarmBuilt );
+                else ASSERT_TRUE( head.prewarmBuilt >= 1 );
+                ASSERT_EQ( static_cast<uint64_t>( 0 ), head.prewarmedGen );
+                ASSERT_FALSE( head.slicer.active() );
+            }
+        }
+    }
 }
 
 TEST(LookAssistDynamic, PrewarmRecordsPastTheBoundAreFoldedNotLost)

@@ -151,6 +151,69 @@ inline bool admitsBuild( size_t size, size_t capacity, uint64_t smallestLastUse,
     return walkStampOrZero == 0 || size < capacity || walkStampOrZero > smallestLastUse;
 }
 
+// When a pass starts (adversary r5 pass on afae30e5, A2). The one-shot base walked inside the FIRST call that wanted to start
+// the pass, so its entries rank below every render lookup made after that call. A start-capable call can return before it keys
+// the pass (StaleBaseAction::Defer below); the stamps are reserved there, at the first such call for the identity, and the call
+// that keys the pass later uses them. Render lookups between the two then rank above the walk, as in the base.
+//   - reserveAhead: a start-capable call for digest returns before keying its pass. The first one reserves; later deferrals of
+//     the same digest keep that reservation (the logical start is the first call); another digest replaces it.
+//   - begin: a call keys a new pass for digest. It takes the stamps reserved ahead for that digest, else reserves now.
+//   - drop: the pass went away before it was keyed (an abandon: the curve, the cache or the clip went away). The next start
+//     reserves afresh.
+// The epoch is not part of the reservation: the deferral that reserves precedes the stale-cache drop that bumps the epoch.
+class WalkStampReservation
+{
+public:
+    void reserveAhead( uint64_t digest, uint64_t &useCounter, size_t maxTuples )
+    {
+        if( m_pending && m_pendingDigest == digest ) return;
+        m_stamps = reserveWalkStamps( useCounter, maxTuples );
+        m_pending = true;
+        m_pendingDigest = digest;
+    }
+    void begin( uint64_t digest, uint64_t &useCounter, size_t maxTuples )
+    {
+        if( !( m_pending && m_pendingDigest == digest ) ) m_stamps = reserveWalkStamps( useCounter, maxTuples );
+        m_pending = false;
+    }
+    void drop( void ) { m_pending = false; }
+    bool pending( void ) const { return m_pending; }
+    // Base of the stamps of the pass in progress (walkStamp( stamps(), walkIndex1 )).
+    uint64_t stamps( void ) const { return m_stamps; }
+
+private:
+    bool m_pending = false;
+    uint64_t m_pendingDigest = 0;
+    uint64_t m_stamps = 0;
+};
+
+// What a start-capable call does with a cache that holds entries of another base (staleBase) before it keys a pass.
+//   None:  the cache is current.
+//   Drop:  drop it now (a unit of the call), then key and walk.
+//   Defer: return before keying, after WalkStampReservation::reserveAhead and the end of any cursor (the drop would bump the
+//          epoch, so no cursor of the old epoch can continue). Two cases:
+//     - A base that is not enabled keys every entry on the preview-invalidation generation (computeDynamicBaseConfigDigest's
+//       fallback), and a stale cache there means that generation moved since the cache was keyed: a frame-changed draw moves
+//       it (adversary r2 pass 4, A1), so a walk keyed now would be dropped by the next such draw. The render lookup drops the
+//       stale entries; the next call whose generation held walks, sliced as for an enabled base (adversary r5 pass on
+//       afae30e5, A1: the generation holds over internal playback advances, and the base's walk then served every draw).
+//     - While playing, the call's setup already spent the budget (adversary r2 pass 3, A1): the drop is a unit and may not
+//       start past the deadline.
+enum class StaleBaseAction
+{
+    None,
+    Drop,
+    Defer
+};
+
+inline StaleBaseAction staleBaseAction( bool staleBase, bool baseEnabled, bool playing, double elapsedMs, double budgetMs )
+{
+    if( !staleBase ) return StaleBaseAction::None;
+    if( !baseEnabled ) return StaleBaseAction::Defer;
+    if( playing && elapsedMs >= budgetMs ) return StaleBaseAction::Defer;
+    return StaleBaseAction::Drop;
+}
+
 class Slicer
 {
 public:

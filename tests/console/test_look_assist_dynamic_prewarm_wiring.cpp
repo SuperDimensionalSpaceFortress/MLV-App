@@ -327,13 +327,18 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         "stepFrom\\(\\s*0\\.0,\\s*curveAndBaseDigest,\\s*m_dynamicGpuConfigCacheEpoch,\\s*site,\\s*playing,"))));
     ASSERT_TRUE(prewarm.contains(QStringLiteral("dynamic_prewarm::kSliceBudgetMs,")));
     ASSERT_TRUE(prewarm.contains(QStringLiteral("logDynamicGpuConfigPrewarmPasses( step.endedPasses );")));
-    // r2 pass 4, A1: a base config that is not enabled keys the cache on the preview-invalidation generation, which every
-    // frame-changed draw moves (timerFrameEvent), so no entry can outlive the next draw: no pass starts or continues there.
-    const QRegularExpressionMatch disabledBase = QRegularExpression(QStringLiteral(
-        "if\\( !baseCfg\\.enabled \\)\\s*\\{\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);\\s*return;\\s*\\}")).match(prewarm);
-    ASSERT_TRUE(disabledBase.hasMatch());
-    ASSERT_TRUE(disabledBase.capturedStart() > prewarm.indexOf(QStringLiteral("gpuPreviewProcessingConfigForCurrentSettings( nullptr );")));
-    ASSERT_TRUE(disabledBase.capturedEnd() < prewarm.indexOf(QStringLiteral("const bool staleBase")));
+    // r2 pass 4, A1 and r5 pass on afae30e5, A1: a base config that is not enabled keys the cache on the preview-invalidation
+    // generation. A frame-changed draw moves it, internal playback advances do not. No blanket gate: a disabled base walks like
+    // an enabled one, and only a cache keyed on an older generation defers the start (dynamic_prewarm::staleBaseAction gets
+    // baseCfg.enabled; its behaviour is pinned in test_look_assist_dynamic_prewarm_slice.cpp).
+    ASSERT_FALSE(prewarm.contains(QRegularExpression(QStringLiteral("if\\(\\s*!baseCfg\\.enabled\\s*\\)"))));
+    ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("baseCfg.enabled"))));
+    const QRegularExpressionMatch staleAction = QRegularExpression(QStringLiteral(
+        "const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction\\(\\s*"
+        "staleBase, baseCfg\\.enabled, playing, prewarmElapsedMs\\(\\), dynamic_prewarm::kSliceBudgetMs \\);")).match(prewarm);
+    ASSERT_TRUE(staleAction.hasMatch());
+    ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool staleBase")));
+    ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool playing = ui->actionPlay->isChecked();")));
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
         "if\\( step\\.passComplete \\)\\s*\\{\\s*m_dynamicGpuConfigCachePrewarmedDigest = "))));
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest"))));
@@ -380,9 +385,21 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(firstClear.hasMatch());
     ASSERT_TRUE(firstClear.capturedStart() > continueOnly);
 
-    // Every early return of the prewarm ends a pass in progress with its done=0 record (r2 pass 1, A4), the continue-only and
-    // disabled-base exits included.
-    ASSERT_EQ(6, static_cast<int>(prewarm.count(QStringLiteral("abandonDynamicGpuConfigPrewarmPass();"))));
+    // Every early return of the prewarm ends a pass in progress with its done=0 record (r2 pass 1, A4), the continue-only exit
+    // included. The deferring exit (r5 pass on afae30e5, A2) ends the cursor too, but keeps the walk stamps it reserves for the
+    // call that keys the pass, so it resets the slicer itself instead of abandonDynamicGpuConfigPrewarmPass (which drops them).
+    ASSERT_EQ(5, static_cast<int>(prewarm.count(QStringLiteral("abandonDynamicGpuConfigPrewarmPass();"))));
+    ASSERT_EQ(6, static_cast<int>(prewarm.count(QStringLiteral("return;"))));
+    const QRegularExpressionMatch deferExit = QRegularExpression(QStringLiteral(
+        "if\\( staleAction == dynamic_prewarm::StaleBaseAction::Defer \\)\\s*\\{\\s*"
+        "logDynamicGpuConfigPrewarmPasses\\( m_dynamicGpuConfigPrewarmSlicer\\.reset\\(\\) \\);\\s*"
+        "m_dynamicGpuConfigPrewarmStart\\.reserveAhead\\( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm \\);\\s*"
+        "return;\\s*\\}")).match(prewarm);
+    ASSERT_TRUE(deferExit.hasMatch());
+    ASSERT_TRUE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h")).contains(QRegularExpression(QStringLiteral(
+        "void abandonDynamicGpuConfigPrewarmPass\\( void \\)\\s*\\{\\s*"
+        "logDynamicGpuConfigPrewarmPasses\\( m_dynamicGpuConfigPrewarmSlicer\\.reset\\(\\) \\);\\s*"
+        "m_dynamicGpuConfigPrewarmStart\\.drop\\(\\);\\s*\\}"))));
 
     // The telemetry line keeps the card's shape. While Play is checked no record is written at all inside the bounded call
     // (r2 pass 3, A2 and pass 4, A2: neither a synchronous append nor a worker holding the sink's mutex may delay the GUI): the
@@ -428,17 +445,21 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_FALSE(header.contains(QStringLiteral("m_dynamicGpuConfigPrewarmDroppedRecords")));
     ASSERT_FALSE(header.contains(QStringLiteral("m_dynamicGpuConfigPrewarmLogPool")));
 
-    // r5 pass on 5494a06f, A1: a call that starts a pass reserves the walk's LRU stamps before the step, and every walk build
-    // goes through the cache with the walk stamp of its tuple; the cache applies the shared stamp and admission rules.
+    // r5 pass on 5494a06f, A1 and on afae30e5, A2: a call that keys a pass takes the walk's LRU stamps before the step (reserved
+    // ahead by the first deferring call of the identity, else now), and every walk build goes through the cache with the walk
+    // stamp of its tuple; the cache applies the shared stamp and admission rules. No other reservation site.
     const QRegularExpressionMatch reserve = QRegularExpression(QStringLiteral(
         "if\\( !m_dynamicGpuConfigPrewarmSlicer\\.continues\\( curveAndBaseDigest, m_dynamicGpuConfigCacheEpoch \\) \\)\\s*\\{\\s*"
-        "m_dynamicGpuConfigPrewarmWalkStamps = dynamic_prewarm::reserveWalkStamps\\( m_dynamicGpuConfigCacheUseCounter, maxPrewarm \\);"))
+        "m_dynamicGpuConfigPrewarmStart\\.begin\\( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm \\);"))
         .match(prewarm);
     ASSERT_TRUE(reserve.hasMatch());
+    ASSERT_TRUE(reserve.capturedStart() > deferExit.capturedEnd());
     ASSERT_TRUE(reserve.capturedEnd() < prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.stepFrom(")));
+    ASSERT_FALSE(source.contains(QStringLiteral("m_dynamicGpuConfigPrewarmWalkStamps")));
+    ASSERT_FALSE(prewarm.contains(QStringLiteral("dynamic_prewarm::reserveWalkStamps(")));
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
         "dynamicOverrideCacheEntry\\( t\\.exposure, t\\.temperature, t\\.tint, &built,\\s*"
-        "dynamic_prewarm::walkStamp\\( m_dynamicGpuConfigPrewarmWalkStamps, m_dynamicGpuConfigPrewarmSlicer\\.visitedTuples\\(\\) \\) \\);"))));
+        "dynamic_prewarm::walkStamp\\( m_dynamicGpuConfigPrewarmStart\\.stamps\\(\\), m_dynamicGpuConfigPrewarmSlicer\\.visitedTuples\\(\\) \\) \\);"))));
     const QString cacheBody = prewarmWiringBody(source,
         QStringLiteral("const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry("),
         QStringLiteral("GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverride("));
@@ -494,7 +515,8 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
 
     // The prewarm drops a stale-base cache before it keys the pass on the epoch, so its first build cannot clear under it; and
     // while playing that drop is a unit of the call: it starts only before the entry-relative deadline (r2 pass 3, A1), else
-    // the call returns without keying anything and the next call drops it.
+    // the call defers (keys nothing; the next call or the render path's first lookup drops it). A disabled base whose
+    // generation moved defers too (r5 pass on afae30e5, A1). The decision is dynamic_prewarm::staleBaseAction.
     const QString source = readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString prewarm = prewarmWiringBody(source, kPrewarmSignature,
         QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
@@ -502,8 +524,8 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
     ASSERT_TRUE(prewarm.contains(QStringLiteral(
         "const bool staleBase = !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen;")));
     const QRegularExpressionMatch gatedDrop = QRegularExpression(QStringLiteral(
-        "if\\( staleBase \\)\\s*\\{\\s*if\\( playing && prewarmElapsedMs\\(\\) >= dynamic_prewarm::kSliceBudgetMs \\)\\s*\\{\\s*"
-        "return;\\s*\\}\\s*m_dynamicGpuConfigCache\\.clear\\(\\);")).match(prewarm);
+        "if\\( staleAction == dynamic_prewarm::StaleBaseAction::Defer \\)\\s*\\{[^{}]*return;\\s*\\}\\s*"
+        "if\\( staleAction == dynamic_prewarm::StaleBaseAction::Drop \\)\\s*\\{\\s*m_dynamicGpuConfigCache\\.clear\\(\\);")).match(prewarm);
     ASSERT_TRUE(gatedDrop.hasMatch());
     const int stepCall = prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.stepFrom("));
     ASSERT_TRUE(stepCall > gatedDrop.capturedEnd());

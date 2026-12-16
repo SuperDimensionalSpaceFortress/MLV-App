@@ -2294,9 +2294,10 @@ private:
     // a clear under a sliced prewarm restarts its cursor. The cursor itself (time-sliced while playing, one pass otherwise):
     uint64_t m_dynamicGpuConfigCacheEpoch = 0;
     dynamic_prewarm::Slicer m_dynamicGpuConfigPrewarmSlicer;
-    // Base of the LRU stamps the pass in progress reserved when it started (dynamic_prewarm::reserveWalkStamps; adversary r5
-    // pass on 5494a06f, A1). walkStamp != 0 marks a prewarm lookup.
-    uint64_t m_dynamicGpuConfigPrewarmWalkStamps = 0;
+    // The LRU stamps of the pass in progress, reserved at its logical start: the first call that wanted to start it, a deferring
+    // call included (dynamic_prewarm::WalkStampReservation; adversary r5 pass on 5494a06f, A1 and on afae30e5, A2). walkStamp != 0
+    // marks a prewarm lookup.
+    dynamic_prewarm::WalkStampReservation m_dynamicGpuConfigPrewarmStart;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
         int exposure, int temperature, int tint, bool *builtOut = nullptr, uint64_t walkStamp = 0 );
     void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
@@ -2306,10 +2307,12 @@ private:
     void flushDynamicGpuConfigPrewarmRecords( void );
     dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred; // bounded; past the bound folded, never dropped (A3)
     // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away,
-    // the lifecycle ends of the cache (clip free, New Session, receipt reset) included.
+    // the lifecycle ends of the cache (clip free, New Session, receipt reset) included. A start reserved ahead by a deferring call
+    // goes too: the next pass starts afresh.
     void abandonDynamicGpuConfigPrewarmPass( void )
     {
         logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
+        m_dynamicGpuConfigPrewarmStart.drop();
     }
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;

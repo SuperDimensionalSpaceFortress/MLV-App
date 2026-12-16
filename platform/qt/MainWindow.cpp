@@ -26779,15 +26779,10 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     }
     const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
     // A base config that is not enabled (classic CPU route, or settings the GPU preview does not support) keys every cache entry
-    // on the preview-invalidation generation (computeDynamicBaseConfigDigest's fallback), and timerFrameEvent moves that generation
-    // before every frame-changed draw, the sampler's own refresh and the Stop redraw included: dynamicOverrideCacheEntry then drops
-    // the whole cache on its first lookup. No prewarmed entry can outlive the next draw there, so no pass starts or continues; the
-    // base walked the whole curve (~900 ms on the GUI thread) only for that draw to discard it (adversary r2 pass 4, A1).
-    if( !baseCfg.enabled )
-    {
-        abandonDynamicGpuConfigPrewarmPass();
-        return;
-    }
+    // on the preview-invalidation generation (computeDynamicBaseConfigDigest's fallback). A frame-changed draw moves it (the
+    // sampler's own refresh and the Stop redraw included; adversary r2 pass 4, A1), internal playback advances do not (adversary
+    // r5 pass on afae30e5, A1). So a disabled base is walked like an enabled one, except that a cache keyed on an older
+    // generation defers the start (dynamic_prewarm::staleBaseAction) instead of dropping it and walking for nothing.
     const uint64_t baseGen = computeDynamicBaseConfigDigest(
         baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
     uint64_t curveAndBaseDigest = baseGen ^ ( static_cast<uint64_t>( m_activeDynamicLookCurve.keyframes.size() ) * 0x9E3779B97F4A7C15ULL );
@@ -26823,28 +26818,36 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // draw requested on Stop finishes the pass in one call even when a forced headless playback policy keeps
     // playbackPolicyActive() true (adversary r2 pass 2, A4).
     const bool playing = ui->actionPlay->isChecked();
+    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
     // Drop entries of a stale base HERE (the same test dynamicOverrideCacheEntry applies on its first lookup), so the epoch the
     // pass is keyed on already reflects it; otherwise the first build of the slice would clear the cache under the new pass and
     // the next slice would restart it for nothing.
     // While playing that drop (it frees up to 256 processing clones) is a unit of this call: it starts only before the deadline
-    // (adversary r2 pass 3, A1). Past it the call returns without keying anything; the next call drops it, or the render path's
-    // first lookup does, as in the base.
-    if( staleBase )
+    // (adversary r2 pass 3, A1). Past it, or for a disabled base whose generation moved (A1 above), the call DEFERS: it returns
+    // without keying anything and the next call, or the render path's first lookup, drops the stale entries, as in the base.
+    // A deferring call is still where the base walked (adversary r5 pass on afae30e5, A2): it ends any cursor (the drop bumps the
+    // epoch, so no cursor of the old epoch can continue) and reserves the walk's LRU stamps now, so a render lookup made before
+    // the call that keys the pass ranks above the walk. Every other early return of this function keys nothing for later.
+    const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction(
+        staleBase, baseCfg.enabled, playing, prewarmElapsedMs(), dynamic_prewarm::kSliceBudgetMs );
+    if( staleAction == dynamic_prewarm::StaleBaseAction::Defer )
     {
-        if( playing && prewarmElapsedMs() >= dynamic_prewarm::kSliceBudgetMs )
-        {
-            return;
-        }
+        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
+        m_dynamicGpuConfigPrewarmStart.reserveAhead( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm );
+        return;
+    }
+    if( staleAction == dynamic_prewarm::StaleBaseAction::Drop )
+    {
         m_dynamicGpuConfigCache.clear();
         ++m_dynamicGpuConfigCacheEpoch;
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
     }
-    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
-    // A call that starts a pass reserves the LRU stamps of its whole walk now (adversary r5 pass on 5494a06f, A1): its entries
-    // rank as the one-shot pass ranked them at this instant, below every render lookup made between the slices.
+    // A call that starts a pass takes the LRU stamps of its whole walk (adversary r5 pass on 5494a06f, A1): reserved ahead by
+    // the first call that deferred this identity, else now. Its entries rank as the one-shot pass ranked them at that instant,
+    // below every render lookup made after it.
     if( !m_dynamicGpuConfigPrewarmSlicer.continues( curveAndBaseDigest, m_dynamicGpuConfigCacheEpoch ) )
     {
-        m_dynamicGpuConfigPrewarmWalkStamps = dynamic_prewarm::reserveWalkStamps( m_dynamicGpuConfigCacheUseCounter, maxPrewarm );
+        m_dynamicGpuConfigPrewarmStart.begin( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm );
     }
     const dynamic_prewarm::StepResult step = m_dynamicGpuConfigPrewarmSlicer.stepFrom(
         0.0,
@@ -26867,7 +26870,7 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
         [this]( const dynamic_prewarm::Tuple &t ) {
             bool built = false;
             dynamicOverrideCacheEntry( t.exposure, t.temperature, t.tint, &built,
-                dynamic_prewarm::walkStamp( m_dynamicGpuConfigPrewarmWalkStamps, m_dynamicGpuConfigPrewarmSlicer.visitedTuples() ) );
+                dynamic_prewarm::walkStamp( m_dynamicGpuConfigPrewarmStart.stamps(), m_dynamicGpuConfigPrewarmSlicer.visitedTuples() ) );
             return built;
         },
         [&prewarmElapsedMs]() { return prewarmElapsedMs(); } );
