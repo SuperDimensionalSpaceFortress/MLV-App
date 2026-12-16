@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import struct
 import tempfile
 import unittest
@@ -1822,6 +1823,7 @@ class SameFrameLegSpecTests(unittest.TestCase):
                 spec = json.loads(path.read_text(encoding="utf-8"))
                 paired = json.loads((DV / "legs" / f"m16-1243-q1-cpu-look-paired-fullscreen-s{scale}.json").read_text(encoding="utf-8"))
                 self.assertEqual(spec["legId"], path.stem)
+                self.assertEqual(spec["scaleFactor"], scale, "r6 (adversary A2): the scale in the name is the scale asked for")
                 expected = dict(paired, legId=path.stem, look=dict(paired["look"], pairedSeekFrames=SIX_FRAMES))
                 self.assertEqual(spec, expected, "legId and look.pairedSeekFrames are the only differences")
                 self.assertIsNone(typed_json_diff(spec, expected), "r6: and no value changed JSON type (true is not 1)")
@@ -1859,6 +1861,8 @@ def typed_json_diff(actual: object, expected: object, path: str = "$") -> str | 
         if len(actual) != len(expected):
             return f"{path}: {len(actual)} items differ from {len(expected)}"
         return next((d for i, (a, e) in enumerate(zip(actual, expected)) if (d := typed_json_diff(a, e, f"{path}[{i}]"))), None)
+    if isinstance(expected, float):   # adversary A6: -0.0 == 0.0 in Python, but they are two JSON texts
+        return None if repr(actual) == repr(expected) else f"{path}: {actual!r} != {expected!r}"
     return None if actual == expected else f"{path}: {actual!r} != {expected!r}"
 
 
@@ -1882,6 +1886,8 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                                 look=dict(source["look"], pairedSeekFrames=frames))
                 self.assertEqual(spec, expected, "legId, card, clipId, look.pairedSeekFrames (and a 59.94 fps clip's conform arm and window) are the only differences")
                 self.assertIsNone(typed_json_diff(spec, expected), "r6 (sol r5 B1): the same differences in JSON type too (true is not 1, 16 is not 16.0)")
+                # r6 (adversary A2): the source is read from disk, so a copy chain moved to scale 4 together passes the comparison above; the instrument is pinned here
+                self.assertEqual((spec["scaleFactor"], spec["displayMode"], spec["backends"]), (2, "fullscreen", ["cpu"]), "the corpus runs the fullscreen scale-2 cpu instrument")
                 # r2 (pass 3 A2): the window is bounded by what the gate counts (every part), not by KNOWN_CLIP_SOURCE's first-part header frames
                 self.assertLessEqual(spec["playSeconds"], clip_seconds(clip), "the window fits the clip (adversary A1)")
                 self.assertIsNone(window_overruns_clip(spec))
@@ -1894,6 +1900,22 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 self.assertEqual(len(frames), spec["look"]["contactSheetFrames"])
                 self.assertEqual(frames, sorted(set(frames)), "strictly ascending")
                 self.assertLess(max(frames), spec["playSeconds"] * fps, "inside the measured pass at the clip's native rate")
+
+    def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
+        """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
+        the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and
+        the three corpus files say scale N in their own name or title: scaleFactor is N, and the display mode is the name's."""
+        q1 = sorted(DV.glob("legs/m16-1243-q1-cpu-look-*-s[0-9].json"))
+        self.assertEqual(len(q1), 10, [p.name for p in q1])
+        for path in q1:
+            with self.subTest(spec=path.name):
+                spec = json.loads(path.read_text(encoding="utf-8"))
+                match = re.fullmatch(r"m16-1243-q1-cpu-look-(?:paired-|sameframe-)?(fullscreen|windowed)-s(\d)", path.stem)
+                self.assertIsNotNone(match, path.name)
+                self.assertIs(type(spec["scaleFactor"]), int)
+                self.assertEqual((spec["scaleFactor"], spec["displayMode"]), (int(match.group(2)), match.group(1)))
+        for rel in GRADE_CORPUS_LEGS:
+            self.assertEqual(json.loads((DV / rel).read_text(encoding="utf-8"))["scaleFactor"], 2, rel)
 
     def corpus_specs(self) -> dict:
         return {rel: json.loads((DV / rel).read_text(encoding="utf-8")) for rel in GRADE_CORPUS_LEGS}
@@ -1957,8 +1979,8 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
         """Differential check (class: type-blind equality): over every pair of documents built from a pool of scalars that Python's == conflates (true, 1,
         1.0, false, 0, 0.0, "1", null) nested in lists and dicts, typed_json_diff is None exactly when json.dumps(sort_keys=True) -- which spells true, 1 and
         1.0 differently -- is the same string."""
-        scalars = [True, False, 1, 0, 1.0, 0.0, "1", "true", None, 16, 16.0]
-        docs = list(scalars) + [[s] for s in scalars] + [{"value": s} for s in scalars] + [[s, t] for s in scalars[:6] for t in scalars[:6]]
+        scalars = [True, False, 1, 0, 1.0, 0.0, -0.0, "1", "true", None, 16, 16.0]
+        docs = list(scalars) + [[s] for s in scalars] + [{"value": s} for s in scalars] + [[s, t] for s in scalars[:7] for t in scalars[:7]]
         docs += [{"criteria": {"acceptance": {"cpu": [{"metric": "m", "op": "eq", "value": s}]}}} for s in scalars]
         docs += [{"a": 1, "b": 2}, {"b": 2, "a": 1}, {"a": 1}, [], {}]
         checked = 0

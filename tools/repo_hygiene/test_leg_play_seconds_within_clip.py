@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import tempfile
+import unicodedata
 import unittest
 from fractions import Fraction
 from pathlib import Path
@@ -167,9 +169,23 @@ def seek_frames_outside_clip(spec: dict) -> str | None:
     return None
 
 
+PLAIN_SPEC_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json\Z")
+
+
+def runner_trimmed_name(name: str) -> str:
+    """r6 (adversary A1): DualVenueRunner.psm1:726 runs .Trim() on the path git ls-tree prints and only then asks EndsWith('.json'), so a blob named
+    `x.json` + U+00A0 (or a space, tab, U+2003, U+3000, ...) IS a spec the runner binds, while a `*.json` glob never lists it. This drops the trailing characters
+    .Trim() drops, and a few more (Unicode separators and control characters), so the inventory errs toward listing a file, never toward missing one."""
+    end = len(name)
+    while end and (name[end - 1].isspace() or unicodedata.category(name[end - 1]) in ("Zs", "Zl", "Zp", "Cc")):
+        end -= 1
+    return name[:end]
+
+
 def leg_spec_files(root: Path = LEGS) -> list[Path]:
-    """Every leg spec FILE under root, nested folders included (a directory named like a spec, legs/published/v1.json/, is not one)."""
-    return sorted(p for p in root.rglob("*.json") if p.is_file())
+    """Every leg spec FILE under root, nested folders included, that the runner reads as a `.json` spec: its name ends with .json once the runner's Trim() has
+    run (a directory named like a spec, legs/published/v1.json/, is not one)."""
+    return sorted(p for p in root.rglob("*") if p.is_file() and runner_trimmed_name(p.name).endswith(".json"))
 
 
 class LegPlaySecondsWithinClipTests(unittest.TestCase):
@@ -342,6 +358,47 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
             (root / "published" / "v1.json" / "leaf.json").write_text("{}", encoding="utf-8")
             (root / "top.json").write_text("{}", encoding="utf-8")
             self.assertEqual([p.relative_to(root).as_posix() for p in leg_spec_files(root)], ["published/v1.json/leaf.json", "top.json"])
+
+    def test_r6_a1_a_spec_whose_name_ends_in_whitespace_after_json_is_listed_because_the_runner_binds_it(self) -> None:
+        """Adversary A1 (pass 5): legs/published/m16-1456-hidden-look.json + U+00A0. DualVenueRunner.psm1:726 Trim()s the path before EndsWith('.json'), so the
+        runner binds the blob; a `*.json` glob never lists it, so the seek, window, schema, native-arm and shipped-list guards never saw it (a 969 seek, a 17 s
+        window and a pace criterion all passed). The inventory lists it, and the guards then flag the A1 input."""
+        hidden = {"legId": "m16-1456-hidden-look", "clipId": "M16-1456", "playSeconds": 16, "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 969]}}
+        for suffix in (" ", " ", "　", "   "):   # a plain space or tab cannot be a Windows file name; the runner's Trim() drops these too
+            with self.subTest(suffix=repr(suffix)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "published").mkdir()
+                (root / "published" / f"hidden.json{suffix}").write_text(json.dumps(hidden), encoding="utf-8")
+                (root / "published" / "notes.txt ").write_text("not a spec", encoding="utf-8")
+                found = leg_spec_files(root)
+                self.assertEqual([p.name for p in found], [f"hidden.json{suffix}"])
+                self.assertIn("969", seek_frames_outside_clip(json.loads(found[0].read_text(encoding="utf-8"))) or "")
+
+    def test_r6_a1_the_runner_trim_oracle_agrees_with_pwsh_for_every_whitespace_the_net_trim_drops(self) -> None:
+        """Differential: for each code point pwsh's String.Trim() drops, the file `x.json<cp>` is a runner-bound spec and is listed; for a code point it keeps
+        (a letter, a digit, a dot, U+200B), it is not. The oracle is pwsh itself, so the Python set can never silently fall short of the runner's."""
+        import shutil
+        import subprocess
+        pwsh = shutil.which("pwsh")
+        if pwsh is None:
+            self.skipTest("pwsh is required")
+        script = ("$out = foreach ($cp in 0..0x2FFF + 0xFEFF) { $s = 'x.json' + [string][char]$cp; if ($s.Trim().EndsWith('.json', [StringComparison]::Ordinal)) { '{0:X}' -f $cp } }\n"
+                  "$out -join ','\n")
+        proc = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        dropped = [int(h, 16) for h in proc.stdout.strip().split(",") if h]
+        self.assertGreater(len(dropped), 20, "pwsh Trim() dropped almost nothing: the probe is broken")
+        for cp in dropped:
+            self.assertTrue(runner_trimmed_name("x.json" + chr(cp)).endswith(".json"), f"U+{cp:04X} is trimmed by the runner but not by runner_trimmed_name")
+
+    def test_r6_a1_every_file_under_legs_is_a_plainly_named_json_spec(self) -> None:
+        """The inventory now sees a trailing-whitespace spec, but ~20 sibling inventories in the evidence tests still glob `*.json`. So the folder itself is
+        held to plain names: no file under legs/ may carry whitespace, a control character or anything else beyond [A-Za-z0-9._-] after the stem, or any
+        suffix but .json, which makes a runner-bound spec the globs cannot see impossible to commit."""
+        names = sorted(p.relative_to(LEGS).as_posix() for p in LEGS.rglob("*") if p.is_file())
+        self.assertGreater(len(names), 100)
+        self.assertEqual([n for n in names if not PLAIN_SPEC_NAME.match(Path(n).name)], [])
+        self.assertEqual([p.relative_to(LEGS).as_posix() for p in leg_spec_files()], names, "every file is a spec the inventory lists")
 
 
 if __name__ == "__main__":
