@@ -2546,7 +2546,7 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         # Invoke-Lane sets $imageHoldRelease = $null before the try; a held image's release outcome is set before the K4 block
         "$imageHoldRelease = $null\n"
         # Invoke-Lane sets $outputDrainTimedOut from the bounded drain long before the K4 block (r6: an open drain is incomplete evidence)
-        f"$outputDrainTimedOut = {'$true' if output_drain_timed_out else '$false'}\n"
+        f"$outputEvidenceIncomplete = {'$true' if output_drain_timed_out else '$false'}\n"
         f"$env:MLV_CODEX_SESSIONS_DIR = '{sessions}'\n"
         "$startedUtc = (Get-Date).ToUniversalTime().AddMinutes(-1)\n"
         "$codexAnswerEvidence = ''\n"
@@ -3041,7 +3041,12 @@ def test_content_filter_r2_pass1_rollout_lookup_is_bounded_and_skipped_when_it_c
     # r2 pass 1 A1's exact clock: session started 12:00:01Z, runner start 12:00:00Z, event written at 11:56Z (mtime)
     clock = tmp_path / "clock"
     started = datetime(2026, 12, 2, 12, 0, 1, tzinfo=timezone.utc)
-    _write_rollout(clock, _content_filter_rollout(started=started)[1])
+    # r6 (adversary A7): the rollout sits in the day folder of its own start (2026\12\02), inside NotBefore's window; the lookup
+    # no longer walks forward to the live date, so a fixture filed under today's folder with a 12-02 session is out of reach
+    _sid, _text = _content_filter_rollout(started=started)
+    _day = clock / "2026" / "12" / "02"
+    _day.mkdir(parents=True)
+    (_day / f"rollout-2026-12-02T12-00-01-{_sid}.jsonl").write_text(_text, encoding="utf-8", newline="")
     for f in clock.rglob("rollout-*.jsonl"):
         t = datetime(2026, 12, 2, 11, 56, 0, tzinfo=timezone.utc).timestamp()
         os.utime(f, (t, t))
@@ -4321,6 +4326,155 @@ def test_nr1_r6_dc06_a_late_start_records_its_unresolved_outcome_identity_and_ki
         assert post["lateKill"] == want, row
 
 
+# ---- NARROWED-1 r6, adversary pass on 4ca971b8 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-r6-4ca971b8) ----
+def test_nr1_r6_adv_a1_the_grace_reads_the_callers_clock_so_a_pause_inside_cleanup_cannot_renew_it(tmp_path):
+    # A1 (blocker): Stop-LaneBoundedChild banked a share from the caller's clock, then started its OWN stopwatch; a caller
+    # suspended between the two spent the banked share again from the new stopwatch (past the caller's bound). Every grace read
+    # now also takes what is left of the caller's bound. (a) the read itself; (b) end to end, a 1800 ms pause at the resume
+    # point of a 2500 ms bound, both kills denied, the child alive: the call ends at the bound, not 2000 ms after the pause.
+    line = _nr1_pwsh(tmp_path, "r6-a1-read.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$g = [Diagnostics.Stopwatch]::StartNew(); $c = [Diagnostics.Stopwatch]::StartNew(); [Threading.Thread]::Sleep(300)\n"
+        "$capped = Get-LaneGraceLeftMs -Stopwatch $g -BudgetMs 2000 -Point 'x' -Clock $c -BoundMs 500\n"
+        "$spent = Get-LaneGraceLeftMs -Stopwatch $g -BudgetMs 2000 -Point 'x' -Clock $c -BoundMs 100\n"
+        "$free = Get-LaneGraceLeftMs -Stopwatch $g -BudgetMs 2000 -Point 'x'\n"
+        "'CAPPED=' + [string](($capped -gt 0) -and ($capped -le 200)) + '|SPENT=' + $spent + '|FREE=' + [string]($free -gt 1500)\n"))
+    assert line == "CAPPED=True|SPENT=0|FREE=True", line
+    line = _nr1_pwsh(tmp_path, "r6-a1-pause.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) throw 'Access is denied' }\n"
+        "$script:LANE_BOUNDED_CHILD_AFTER_ENTRY_HOOK = { [Threading.Thread]::Sleep(1800) }\n"
+        "$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))\n"
+        "foreach ($a in @('-NoProfile', '-Command', 'Start-Sleep 60')) { $psi.ArgumentList.Add($a) }\n"
+        "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true\n"
+        "$p = [Diagnostics.Process]::Start($psi)\n"
+        "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'r6-a1' -Clock $clock -BoundMs 2500 3>$null\n"
+        "$ms = $clock.ElapsedMilliseconds\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = $null; try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|WITHIN=' + [string]($ms -lt 3200) + '|MS=' + $ms\n"))
+    assert line.startswith("OK=False|WITHIN=True|"), line
+
+
+def test_nr1_r6_adv_a2_a_stdin_write_that_completes_after_the_deadline_is_not_delivered_in_time(tmp_path):
+    # A2: the check that let the write start and the write were two steps; a write that completed after the deadline read
+    # as delivered, and the child's answer was waited for. The completed write is checked against the deadline too.
+    late = "{ param($realMs, $point) if ($point -ceq 'stdin-done') { 1e9 } else { $realMs } }"
+    r, ms = _nr1_bounded(tmp_path, "r6-a2", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"], 1, 20000, late)
+    assert r is None, (r, ms)
+    r, ms = _nr1_bounded(tmp_path, "r6-a2-ctl", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"], 1, 20000,
+                         "{ param($realMs, $point) $realMs }")
+    assert r == "ok", (r, ms)
+
+
+def _rollout_with_first_line(sid, mutate):
+    sid, text = _content_filter_rollout()
+    lines = text.splitlines()
+    first = json.loads(lines[0])
+    mutate(first)
+    return sid, "".join(l + "\n" for l in [json.dumps(first)] + lines[1:])
+
+
+def test_nr1_r6_adv_a3_only_a_json_string_of_the_iso_shape_names_the_session_start(tmp_path):
+    # A3: ConvertFrom-Json turns "/Date(ms)/", "...T24:00:00Z" and a "+0000" offset into DateTime values, which skipped the
+    # exact-shape parse. The line's timestamp is read as the JSON string and parsed by shape only.
+    now = datetime.now(timezone.utc)
+    iso = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+    cases = [("control", iso, "provider-content-filter"),
+             ("ms-date", f"/Date({int(now.timestamp() * 1000)})/", None),
+             ("hour-24", now.strftime("%Y-%m-%dT24:00:00Z"), None),
+             ("number", int(now.timestamp()), None)]
+    # ("+0000" is a valid ISO 8601 basic offset naming the right instant: the shape parse accepts it, as it always did)
+    for label, value, want in cases:
+        sid, text = _rollout_with_first_line(REAL_CODEX_CONTENT_FILTER_SID, lambda m, v=value: m["payload"].__setitem__("timestamp", v))
+        root = tmp_path / ("a3-" + label)
+        _write_rollout(root, text, sid=sid)
+        assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root) == want, label
+
+
+def test_nr1_r6_adv_a4_an_invalid_utf8_byte_in_the_rollout_is_no_evidence(tmp_path):
+    # A4: Encoding.UTF8.GetString replaced a raw 0xFF with U+FFFD, so a line with a malformed byte was well-formed JSON and
+    # proved the kind. Both ends of the file are decoded strictly now.
+    sid, text = _content_filter_rollout()
+    day = datetime.now()
+    for label, needle in (("control", None), ("terminal-line", b"This content"), ("first-line", b'"session_id": "')):
+        raw = text.encode("utf-8")
+        if needle is not None:
+            at = raw.index(needle) + (len(needle) if needle.endswith(b'"') else 4)
+            raw = raw[:at] + b"\xff" + raw[at:]
+        d = tmp_path / ("a4-" + label) / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+        d.mkdir(parents=True)
+        (d / f"rollout-{day.strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_bytes(raw)
+        want = "provider-content-filter" if label == "control" else None
+        assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, tmp_path / ("a4-" + label)) == want, label
+
+
+def test_nr1_r6_adv_a5_a_faulted_or_lossy_output_drain_is_incomplete_evidence(tmp_path):
+    # A5: a faulted copy task is IsCompleted, so the drain called it a clean EOF; a stream with an invalid byte was decoded
+    # with replacement characters unflagged. The drain now reports both, and the runner treats either as incomplete evidence.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    m = re.search(r"(?ms)^function Complete-BoundedOutputDrain \{.*?^\}\r?\n", src)
+    assert m, "Complete-BoundedOutputDrain is missing"
+    assert "$outputEvidenceIncomplete = [bool]($outputDrainTimedOut -or $drain.faulted -or $drain.lossy)" in src
+    line = _nr1_pwsh(tmp_path, "r6-a5.ps1", (
+        m.group(0) + "\n"
+        "function Run($errTask, $errBytes) {\n"
+        "  $ob = [IO.MemoryStream]::new(); $eb = [IO.MemoryStream]::new($errBytes, 0, $errBytes.Length)\n"
+        "  $ot = [Threading.Tasks.Task]::CompletedTask\n"
+        "  $d = Complete-BoundedOutputDrain -OutTask $ot -ErrTask $errTask -OutBuf $ob -ErrBuf $eb -OutStream $ob -ErrStream $eb -GraceMs 200\n"
+        "  '{0}/{1}/{2}' -f [int]$d.faulted, [int]$d.lossy, [int]$d.timedOut }\n"
+        "$ok = [Text.Encoding]::ASCII.GetBytes('plain')\n"
+        "$clean = Run ([Threading.Tasks.Task]::CompletedTask) $ok\n"
+        "$bad = Run ([Threading.Tasks.Task]::FromException([IO.IOException]::new('pipe read failed'))) $ok\n"
+        "$lossy = Run ([Threading.Tasks.Task]::CompletedTask) ([byte[]](0x61, 0xFF, 0x62))\n"
+        "$clean + '|' + $bad + '|' + $lossy\n"))
+    assert line == "0/0/0|1/0/0|0/1/0", line
+
+
+def test_nr1_r6_adv_a6_the_receipt_row_is_one_observation_of_the_late_start(tmp_path):
+    # A6: pid, startState and lateKill were read by three getters, so a start that resolved between two reads left pid 0
+    # beside startState resolved. Snapshot is one read; sampled across the release of a held start, pid > 0 iff resolved.
+    line = _nr1_pwsh(tmp_path, "r6-a6.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait') { 1e9 } else { $realMs } }\n"
+        "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null\n"
+        "$script:LANE_BOUNDED_CHILD_START_GATE = $null\n"
+        "$e = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())[0]\n"
+        "$pre = $e.Snapshot\n"
+        "$gate.Set()\n"
+        "$bad = 0; $n = 0; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "do { $s = $e.Snapshot; $n++; if (($s.pid -gt 0) -ne ($s.startState -ceq 'resolved')) { $bad++ } } while ($sw.ElapsedMilliseconds -lt 10000 -and $s.lateKill -ceq 'pending')\n"
+        "$post = $e.Snapshot\n"
+        "if ($null -ne $e.Process) { try { $e.Process.Kill($true) } catch { } }\n"
+        "'PRE=' + $pre.pid + '/' + $pre.startState + '/' + $pre.lateKill + '|POST=' + [string]($post.pid -gt 0) + '/' + $post.startState + '/' + $post.lateKill + '|INCONSISTENT=' + $bad\n"))
+    assert line == "PRE=0/pending/pending|POST=True/resolved/returned|INCONSISTENT=0", line
+
+
+def test_nr1_r6_adv_a7_a_wall_clock_stepped_forward_never_widens_the_day_window(tmp_path):
+    # A7: the lookup's last day was the LIVE date, so a wall clock stepped a year ahead walked the lookup over unrelated
+    # calendar days, where one unreadable folder voided a correct rollout. The window is NotBefore's day -2 .. +3 whatever the
+    # live clock says. Here NotBefore is 6 days back and a junction (a reparse point: the lookup refuses to follow one) sits in
+    # the day folder 4 days after it, outside the window.
+    from datetime import timedelta
+    started = datetime.now(timezone.utc) - timedelta(days=6)
+    sid, text = _content_filter_rollout(started=started)
+    root = tmp_path / "a7-sessions"
+    local = started.astimezone()
+    day = root / local.strftime("%Y") / local.strftime("%m") / local.strftime("%d")
+    day.mkdir(parents=True)
+    (day / f"rollout-{local.strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_text(text, encoding="utf-8", newline="")
+    far = (local + timedelta(days=4))
+    link = root / far.strftime("%Y") / far.strftime("%m") / far.strftime("%d")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "a7-target"
+    target.mkdir()
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    assert made.returncode == 0, made.stdout + made.stderr
+    nb = "(Get-Date).ToUniversalTime().AddDays(-6).AddMinutes(-1)"
+    assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root, not_before=nb) == "provider-content-filter"
+
+
 def test_nr1_r6_h2_a_descendant_holding_only_stderr_is_reported_not_ignored(tmp_path):
     # ROLLOUT-CHILD-STDERR-EOF-1: the root exits 0 with exactly the stdout the lookup expects, while a descendant it started
     # still holds the stderr pipe (stdout is the descendant's own pipe). The stderr drain was discarded, so the call
@@ -4427,8 +4581,8 @@ def test_nr1_r2p2_a6_a_runner_failure_never_reads_the_provider_event():
     line = [l for l in src.splitlines() if l.startswith("$providerEventKind = if ")]
     assert len(line) == 1 and "-not $timedOut -and -not $failure" in line[0], line
     # r6 (sol r5 T-03): and on an output drain that reached EOF; the classifier is told the same
-    assert "-not $outputDrainTimedOut" in line[0], line
-    assert "-OutputIncomplete:$outputDrainTimedOut" in src
+    assert "-not $outputEvidenceIncomplete" in line[0], line
+    assert "-OutputIncomplete:$outputEvidenceIncomplete" in src
 
 
 def test_nr1_r3_a3_a_runner_outcome_decided_after_the_lookup_outranks_the_provider_event(tmp_path):

@@ -882,7 +882,11 @@ function Read-LaneFileEndLines {
         while ($got -lt $headN) { $r = $fs.Read($head, $got, $headN - $got); if ($r -le 0) { break }; $got += $r }
         $nl = [Array]::IndexOf($head, [byte]10, 0, $got)
         if ($nl -lt 0) { return $null }
-        $first = [System.Text.Encoding]::UTF8.GetString($head, 0, $nl).TrimEnd("`r")
+        # NARROWED-1 r6 (adversary A4): STRICT decoding. The lax decoder turned an invalid byte into U+FFFD, so a line with a raw
+        # 0xFF inside a string value was well-formed JSON after the replacement; an invalid sequence now throws, and the lookup's
+        # own handler reads it as no evidence.
+        $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+        $first = $strictUtf8.GetString($head, 0, $nl).TrimEnd("`r")
         $tailStart = [Math]::Max([long]($nl + 1), $len - $Cap)
         $tailN = [int]($len - $tailStart)
         if ($tailN -le 0) { return $null }
@@ -902,6 +906,14 @@ function Read-LaneFileEndLines {
             $startsLine = ($fs.ReadByte() -eq 10)
         }
         if ($i -lt 0 -or ($i -eq 0 -and -not $startsLine)) { return $null }
+        # every COMPLETE line of the window is validated strictly (a window cut inside a multi-byte character is only cut in its
+        # first, partial line, which is skipped here and is never the last line)
+        $validFrom = 0
+        if (-not ($tailStart -eq ($nl + 1) -or ($i -eq 0 -and $startsLine))) {
+            $firstLf = [Array]::IndexOf($tail, [byte]10, 0, $got)
+            $validFrom = if ($firstLf -lt 0) { $got } else { $firstLf + 1 }
+        }
+        [void]$strictUtf8.GetString($tail, $validFrom, $got - $validFrom)
         # NARROWED-1 r6 (sol r5 T-03): the "last line" is the last line of the file only if the file did not grow while it
         # was read. A task_complete followed by an appended task_started is a run that is not over, so a file whose length
         # changed since the sample is incomplete evidence: null, never the earlier terminal-looking line.
@@ -1043,6 +1055,7 @@ $script:LANE_BOUNDED_CHILD_START_GATE = $null
 $script:LANE_BOUNDED_CHILD_OVERRUN_SLACK_MS = 250
 # NARROWED-1 r6 (sol r5 T-03) test seam, in-process only: see Read-LaneFileEndLines. Never read from the environment.
 $script:LANE_ROLLOUT_AFTER_LENGTH_HOOK = $null
+$script:LANE_BOUNDED_CHILD_AFTER_ENTRY_HOOK = $null
 # NARROWED-1 r6 (sol r5 F-02/DC-06) test seam, in-process only: a non-empty string makes the late-start kill continuation raise
 # a Win32Exception with that message in place of Process.Kill (a kill that is denied). Read once, when the start is queued.
 $script:LANE_BOUNDED_CHILD_LATE_KILL_FAULT_MESSAGE = ''
@@ -1107,11 +1120,16 @@ function Register-LaneUnconfirmedChild {
 # NARROWED-1 r2 (adversary pass 2 A2): what is left of a share of the termination grace, in whole milliseconds rounded
 # UP (as the deadline is); 0 when spent. Read through the grace clock seam when a test set one.
 function Get-LaneGraceLeftMs {
-    param([Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Stopwatch, [Parameter(Mandatory)][double]$BudgetMs, [Parameter(Mandatory)][string]$Point)
+    param([Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Stopwatch, [Parameter(Mandatory)][double]$BudgetMs, [Parameter(Mandatory)][string]$Point,
+        # NARROWED-1 r6 (adversary A1): the CALLER's clock and bound. The grace stopwatch starts a moment AFTER the caller read
+        # its own clock, so a caller suspended in between leaves a share the caller's bound no longer allows; every read here
+        # also takes what is left of the caller's bound, so no slice runs past it.
+        [System.Diagnostics.Stopwatch]$Clock = $null, [double]$BoundMs = [double]::NaN)
     $elapsed = $Stopwatch.Elapsed.TotalMilliseconds
     $hook = $script:LANE_BOUNDED_CHILD_GRACE_CLOCK_HOOK
     if ($null -ne $hook) { $elapsed = [double](& $hook $elapsed $Point) }
     $left = $BudgetMs - $elapsed
+    if ($null -ne $Clock -and -not [double]::IsNaN($BoundMs)) { $left = [Math]::Min($left, $BoundMs - $Clock.Elapsed.TotalMilliseconds) }
     if (-not ($left -gt 0)) { return 0 }
     return [int][Math]::Ceiling($left)
 }
@@ -1212,22 +1230,29 @@ function Stop-LaneBoundedChild {
     $grace = [double]$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
     if (-not [double]::IsNaN($GraceMs)) { $grace = [Math]::Max(0.0, [Math]::Min($grace, $GraceMs)) }
     $half = [Math]::Floor($grace / 2)
+    # test seam (adversary A1), in-process only: a scriptblock run where a suspended caller would resume, between the share
+    # read from the caller's clock and the start of the grace stopwatch. Never read from the environment.
+    $entryHook = $script:LANE_BOUNDED_CHILD_AFTER_ENTRY_HOOK
+    if ($null -ne $entryHook) { & $entryHook }
     $gsw = [System.Diagnostics.Stopwatch]::StartNew()
+    # NARROWED-1 r6 (adversary A1): the caller's clock and bound ride along on every grace read below (see Get-LaneGraceLeftMs)
+    $capArgs = @{}
+    if ($null -ne $Clock -and -not [double]::IsNaN($BoundMs)) { $capArgs = @{ Clock = $Clock; BoundMs = $BoundMs } }
     $treeError = $null
     $singleError = $null
     try {
         $kill = Start-LaneBoundedChildKill -Process $Process -Tree $true
-        $treeError = Wait-LaneBoundedChildKill -Kill $kill -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree' }
+        $treeError = Wait-LaneBoundedChildKill -Kill $kill -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree' @capArgs }
     } catch { $treeError = [string]$_.Exception.Message }
     $gone = $false
-    try { $gone = [bool](Invoke-LaneSlicedWait -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree-reap' } -WaitOnce { param($w) $Process.WaitForExit([int]$w) }) } catch { $gone = $false }
+    try { $gone = [bool](Invoke-LaneSlicedWait -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree-reap' @capArgs } -WaitOnce { param($w) $Process.WaitForExit([int]$w) }) } catch { $gone = $false }
     if (-not $gone) {
-        if ((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single') -gt 0) {
+        if ((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single' @capArgs) -gt 0) {
             try {
                 $kill = Start-LaneBoundedChildKill -Process $Process -Tree $false -Stopwatch $gsw -UntilMs $grace
-                $singleError = Wait-LaneBoundedChildKill -Kill $kill -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-wait' }
+                $singleError = Wait-LaneBoundedChildKill -Kill $kill -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-wait' @capArgs }
             } catch { $singleError = [string]$_.Exception.Message }
-            try { $gone = [bool](Invoke-LaneSlicedWait -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-reap' } -WaitOnce { param($w) $Process.WaitForExit([int]$w) }) } catch { $gone = $false }
+            try { $gone = [bool](Invoke-LaneSlicedWait -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-reap' @capArgs } -WaitOnce { param($w) $Process.WaitForExit([int]$w) }) } catch { $gone = $false }
         } else {
             $singleError = ('the {0} ms grace was spent before a second kill could start' -f $grace)
         }
@@ -1326,6 +1351,19 @@ function Invoke-LaneBoundedChild {
                 elseif ($st.IsFaulted -or $st.IsCanceled) { 'faulted' }
                 elseif ($null -eq $st.Result) { 'no-child' }
                 else { 'resolved' } }
+            # NARROWED-1 r6 (adversary A6): the receipt reads pid, startState and lateKill from ONE observation of the start task
+            # (Pid and StartState above each look again, and a start that resolves between two reads left pid 0 beside
+            # startState resolved). pid 0 + pending is "not identified as of that observation".
+            $entry | Add-Member -MemberType ScriptProperty -Name Snapshot -Force -Value {
+                $st = $this.StartTask
+                if (-not $st.IsCompleted) { return [pscustomobject]@{ pid = 0; startState = 'pending'; lateKill = 'pending' } }
+                $startFaulted = [bool]($st.IsFaulted -or $st.IsCanceled)
+                $startedChild = if (-not $startFaulted) { $st.Result } else { $null }
+                $childPid = if ($null -ne $startedChild) { try { [int]$startedChild.Id } catch { 0 } } else { 0 }
+                $startState = if ($startFaulted) { 'faulted' } elseif ($null -eq $startedChild) { 'no-child' } else { 'resolved' }
+                $killLog = @($this.LateKillLog.ToArray())
+                $killState = if ($killLog.Count -gt 0) { [string]$killLog[0] } elseif ($startState -eq 'no-child') { 'none' } else { 'pending' }
+                [pscustomobject]@{ pid = $childPid; startState = $startState; lateKill = $killState } }
             # pending (nothing reported yet) | returned (Kill returned without raising: not a confirmation the child is gone) |
             # error: <message> | none (no child to kill)
             $entry | Add-Member -MemberType ScriptProperty -Name LateKill -Force -Value {
@@ -1363,6 +1401,10 @@ function Invoke-LaneBoundedChild {
             # NARROWED-1 r6 (sol r5 TB-01): spent in slices that re-read the deadline, as every wait below
             $wrote = Invoke-LaneSlicedWait -LeftMs { Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'stdin' } `
                 -WaitOnce { param($w) $in.Wait([int]$w) }
+            # NARROWED-1 r6 (adversary A2): the check that let the write start and the write itself are two steps; a write that
+            # COMPLETED after the deadline is not a request delivered in time. The child is cleaned up at once (it may already
+            # hold the request: that cannot be unsent, but nothing it answers is read) instead of being waited for.
+            if ($wrote -and (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'stdin-done') -gt $TimeoutMs) { $wrote = $false }
         }
         if ($wrote) { $p.StandardInput.Close() }
         $hook = $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK
@@ -1401,8 +1443,13 @@ function Invoke-LaneBoundedChild {
                 -Detail ('the child exited but a descendant still holds its {0} open; the tree cannot be proven gone' -f $heldPipe)
             return $null
         }
-        # a copy that FAILED is not a clean end of the stream: surface it (the catch below cleans up and reads null)
-        if ($out.IsFaulted) { [void]$out.Wait() }
+        # adversary A5: a COMPLETED task is not a clean EOF -- a copy that faulted or was cancelled completed too. Either pipe
+        # failing means the output is a prefix: recorded, and read as no answer.
+        if (-not ($out.IsCompletedSuccessfully -and $errTask.IsCompletedSuccessfully)) {
+            Register-LaneUnconfirmedChild -ProcessId $p.Id -Process $null -Reason 'output-read-failed' `
+                -Detail 'a pipe copy of the exited child faulted or was cancelled; its output is not a complete stream'
+            return $null
+        }
         if ($p.ExitCode -ne 0) { return $null }
         # r5 (adversary A1): the output grace wait above can also carry the call past the deadline
         # NARROWED-1 r1 (sol r5b A2): the result is decoded FIRST and the deadline is checked LAST, on the sub-millisecond
@@ -1502,6 +1549,10 @@ function Find-CodexRolloutProviderEventKind {
         # r2 (adversary pass on c998a5d6 A3): the last folder is one day past the LATER of the live clock's date and
         # NotBefore's own local date, so a clock stepped back during the run still reads the day the run started in
         $lastDay = (Get-Date).Date
+        # NARROWED-1 r6 (adversary A7): a run is hours long, so the live clock may lead NotBefore's local date by two days at
+        # most; a wall clock stepped FORWARD (to a year ahead) widened the loop over unrelated calendar days, where one denied
+        # folder voided a correct rollout and a large step spent the child's deadline on attributes
+        if ($lastDay -gt $nb.ToLocalTime().Date.AddDays(2)) { $lastDay = $nb.ToLocalTime().Date.AddDays(2) }
         if ($nb.ToLocalTime().Date -gt $lastDay) { $lastDay = $nb.ToLocalTime().Date }
         for ($d = $nb.AddDays(-1).ToLocalTime().Date.AddDays(-1); $d -le $lastDay.AddDays(1); $d = $d.AddDays(1)) {
             $dir = [System.IO.Path]::Combine($root, $d.ToString('yyyy', $inv), $d.ToString('MM', $inv), $d.ToString('dd', $inv))
@@ -1530,15 +1581,22 @@ function Find-CodexRolloutProviderEventKind {
         # DateTime (Utc for "Z", Local for an offset; both the same instant, milliseconds kept), which is used as it is; the
         # old [string] cast went through the thread culture and lost the milliseconds and the offset. A string that was
         # not converted must be an ISO 8601 round-trip string (fraction optional; Z, an offset, or none = UTC).
-        $ts = $meta.payload.timestamp
-        if ($ts -is [datetime]) {
-            $startedUtc = if ($ts.Kind -eq [System.DateTimeKind]::Unspecified) { [datetime]::SpecifyKind($ts, [System.DateTimeKind]::Utc) } else { $ts.ToUniversalTime() }
-        } elseif ($ts -is [string]) {
-            $dto = [DateTimeOffset]::MinValue
-            if (-not [DateTimeOffset]::TryParseExact($ts, [string[]]@("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", "yyyy-MM-dd'T'HH:mm:ssK"), $inv,
-                    [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) { return $null }
-            $startedUtc = $dto.UtcDateTime
-        } else { return $null }
+        # NARROWED-1 r6 (adversary A3): the timestamp is read as the JSON STRING the line carries, never through ConvertFrom-Json:
+        # that cmdlet turns "/Date(1797379200000)/", "2026-12-16T24:00:00Z" and "+0000" offsets into DateTime values that then
+        # skipped the exact-shape parse below. Only a JSON string of the accepted ISO 8601 round-trip shape names an instant.
+        $tsText = $null
+        $metaDoc = [System.Text.Json.JsonDocument]::Parse($ends.first)
+        try {
+            $pe = [System.Text.Json.JsonElement]::new()
+            $te = [System.Text.Json.JsonElement]::new()
+            if ($metaDoc.RootElement.TryGetProperty('payload', [ref]$pe) -and $pe.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+                $pe.TryGetProperty('timestamp', [ref]$te) -and $te.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $tsText = $te.GetString() }
+        } finally { $metaDoc.Dispose() }
+        if ($null -eq $tsText) { return $null }
+        $dto = [DateTimeOffset]::MinValue
+        if (-not [DateTimeOffset]::TryParseExact($tsText, [string[]]@("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", "yyyy-MM-dd'T'HH:mm:ssK"), $inv,
+                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) { return $null }
+        $startedUtc = $dto.UtcDateTime
         if ($startedUtc -lt $nb.AddDays(-1)) { return $null }
         # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
         $last = $ends.last | ConvertFrom-Json -NoEnumerate -ErrorAction Stop

@@ -876,9 +876,15 @@ function Complete-BoundedOutputDrain {
         try { [void][System.Threading.Tasks.Task]::WaitAll($both, 2000) } catch { }
     }
     $enc = [System.Text.UTF8Encoding]::new($false)
-    $outText = try { $enc.GetString($OutBuf.ToArray()) } catch { '' }
-    $errText = try { $enc.GetString($ErrBuf.ToArray()) } catch { '' }
-    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen }
+    # NARROWED-1 r6 (adversary A4, A5): the text is what the lane receipts keep, so an invalid byte is still decoded with
+    # replacement characters, but it is FLAGGED (lossy), and so is a copy that ended in a fault or a cancellation (a completed
+    # task is not a clean EOF): neither may prove a NO-ANSWER kind. A faulted read is also a read that did not reach EOF.
+    $strict = [System.Text.UTF8Encoding]::new($false, $true)
+    $lossy = $false
+    $outText = try { $strict.GetString($OutBuf.ToArray()) } catch { $lossy = $true; try { $enc.GetString($OutBuf.ToArray()) } catch { '' } }
+    $errText = try { $strict.GetString($ErrBuf.ToArray()) } catch { $lossy = $true; try { $enc.GetString($ErrBuf.ToArray()) } catch { '' } }
+    $faulted = [bool]($OutTask.IsFaulted -or $OutTask.IsCanceled -or $ErrTask.IsFaulted -or $ErrTask.IsCanceled)
+    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; faulted = $faulted; lossy = $lossy }
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -3198,6 +3204,9 @@ if ($cfg.engine -eq 'claude' -and (Test-Path -LiteralPath $hostDrainPath)) {
     $hostDrain = try { [System.IO.File]::ReadAllText($hostDrainPath) | ConvertFrom-Json } catch { [pscustomobject]@{ unreadable = $true } }
 }
 $outputDrainTimedOut = [bool]($drain.timedOut -or $null -ne $hostDrain)
+# NARROWED-1 r6 (adversary A4, A5): the evidence the classifier may read from is COMPLETE only when both pipes reached a clean EOF
+# (no open drain, no faulted or cancelled copy) and neither stream held an invalid UTF-8 byte.
+$outputEvidenceIncomplete = [bool]($outputDrainTimedOut -or $drain.faulted -or $drain.lossy)
 $outputDrain = [ordered]@{
     graceMs = $OUTPUT_DRAIN_GRACE_MS
     runnerStdoutOpen = [bool]$drain.stdoutOpen; runnerStderrOpen = [bool]$drain.stderrOpen
@@ -3228,8 +3237,8 @@ $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $s
 # NARROWED-1 r6 (sol r5 T-03): nor does a run whose output drain did not reach EOF ($outputDrainTimedOut: a descendant still holds
 # a pipe). The captured stderr is then a prefix of the run's, and the stdout/answer may be one too: a prefix that carries a header,
 # the refusal line and a footer is not terminal evidence, so the NO-ANSWER kind is neither looked up nor read.
-$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut -and -not $failure -and -not $outputDrainTimedOut -and ($null -eq $imageHoldRelease -or [string]$imageHoldRelease -ceq 'released')) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
-$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt -TimedOut:$timedOut -OutputIncomplete:$outputDrainTimedOut -ProviderEventKind $providerEventKind
+$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut -and -not $failure -and -not $outputEvidenceIncomplete -and ($null -eq $imageHoldRelease -or [string]$imageHoldRelease -ceq 'released')) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
+$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt -TimedOut:$timedOut -OutputIncomplete:$outputEvidenceIncomplete -ProviderEventKind $providerEventKind
 # K4-ANSWER-END
 
 $final = ''
@@ -3791,9 +3800,12 @@ try {
             # (pending | resolved | no-child | faulted) and lateKill (pending | returned | error: <text> | none). pid 0 with
             # startState pending means "not identified yet", never "no child"; lateKill returned is not a confirmation of death.
             if ($null -ne $u) {
-                $ssProp = $u.PSObject.Properties['StartState']; $lkProp = $u.PSObject.Properties['LateKill']
-                [ordered]@{ pid = [int]$u.Pid; reason = [string]$u.Reason; detail = [string]$u.Detail; atUtc = ([datetime]$u.AtUtc).ToString('o')
-                    startState = $(if ($null -ne $ssProp) { [string]$ssProp.Value } else { '' }); lateKill = $(if ($null -ne $lkProp) { [string]$lkProp.Value } else { '' }) }
+                # adversary A6: ONE observation (Snapshot) supplies all three, so a start that resolves mid-read cannot leave pid 0
+                # beside startState resolved
+                $snapProp = $u.PSObject.Properties['Snapshot']
+                $snap = if ($null -ne $snapProp) { $snapProp.Value } else { $null }
+                [ordered]@{ pid = $(if ($null -ne $snap) { [int]$snap.pid } else { [int]$u.Pid }); reason = [string]$u.Reason; detail = [string]$u.Detail; atUtc = ([datetime]$u.AtUtc).ToString('o')
+                    startState = $(if ($null -ne $snap) { [string]$snap.startState } else { '' }); lateKill = $(if ($null -ne $snap) { [string]$snap.lateKill } else { '' }) }
             }
         })
     }
