@@ -261,9 +261,9 @@ QCoreApplication * application()
 }
 
 /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1, bd22b3c0:A2): a code the CUDA probe's own check noted.
- * The record says so itself: llrawproc emits what was noted before a probe's check first, as "recon:uncaptured", and the codes
- * its own refused check noted after them under LLRP_GPU_STAGE_PROBE_CREATE. Neither the delivering thread (a probe also drains
- * older notes) nor a note time (a clock can step, and a millisecond holds both) decides it. */
+ * The record says so: llrawproc emits what was kept before the probe's own create first, as "recon:uncaptured" (r5, faf16828:A1:
+ * a backend its check replaced included), then what was noted from that create on, as LLRP_GPU_STAGE_PROBE_CREATE. Neither the
+ * delivering thread nor a note time (a clock can step, and a millisecond holds both) decides it. */
 bool isTheProbesOwnCode(const GpuFieldTelemetry::CudaFault & fault)
 {
     return fault.stage && std::strcmp(fault.stage, LLRP_GPU_STAGE_PROBE_CREATE) == 0;

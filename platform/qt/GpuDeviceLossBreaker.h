@@ -58,8 +58,8 @@ void install();
  *  mutex on this thread just before calling the listener, so the read adds no
  *  new lock order. A loss that arrives before the QCoreApplication exists (the
  *  startup probe, PLAYBACK-BACKEND-SETTING-UI-1) is kept pending until
- *  deliverPendingSessionLoss(). PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: a
- *  code the CUDA probe's own check noted (stage LLRP_GPU_STAGE_PROBE_CREATE) is
+ *  deliverPendingSessionLoss(). PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4/r5: a
+ *  code noted from the CUDA probe's own create on (stage LLRP_GPU_STAGE_PROBE_CREATE) is
  *  booked against the startup key too, on whatever thread it arrives: a probe
  *  processes no clip. Any other code, an older one a probe drained included,
  *  keeps the GL identity and clip captured here. */

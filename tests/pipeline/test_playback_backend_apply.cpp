@@ -50,6 +50,9 @@ extern "C" long llrpGpuReconLockBusySlicesForTesting(void);
 extern "C" unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void);   // r21 (adversary 48141834:A1)
 extern "C" int llrpGpuExportBackendReleasesForTesting(void);              // r22 (adversary 25cc9c1e:A1)
 extern "C" int llrpGpuExportBackendUnavailableForTesting(void);
+extern "C" int llrpSetGpuReconDestroyForTesting(void (*destroy)(void *backend));   // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5
+extern "C" void llrpFakeGpuBackendNoteCudaErrorForTesting(int channel, int cuda_code, const char *name, const char *site);
+extern "C" long llrpFakeGpuBackendCudaErrorsPendingForTesting(int channel, unsigned long long *dropped_total);
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -4090,6 +4093,144 @@ TEST(PlaybackBackendApply, TheRecordNotItsNoteTimeOrThreadDecidesTheStartupKey)
         }
     }
     ASSERT_EQ(2 * (int)noteTimes.size(), points);
+}
+
+// r5 (adversary faf16828:A1): the probe's own codes start at its own create, not at its check. A probe for a backend other than
+// the loaded one releases that backend inside the check, before its create, and the release keeps what the old backend's destroy
+// noted. r4 took the codes noted before the check first, so the replaced backend's destroy code landed in the probe's own share
+// and booked the startup key. The loader now marks each channel's released notes right before the probe's create; what lies
+// before the mark is older ("recon:uncaptured") and only what follows it is the probe's (LLRP_GPU_STAGE_PROBE_CREATE).
+namespace
+{
+char g_replacedBackendSentinel;
+int g_destroyNotesCode = 0;
+
+// Backend A ("replaced-a") is created; the probe's own create (any other name) notes g_createNotesCode and fails.
+void *createAThenFailTheProbe(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    if (backendName && std::strcmp(backendName, "replaced-a") == 0) return &g_replacedBackendSentinel;
+    llrpNoteReleasedCudaErrorForTesting(0, g_createNotesCode);   // what the probe's create:device_count noted
+    return nullptr;
+}
+
+// As igpu_recon_destroy's GL cache reset on a backend that holds a cached GL resource: it notes gl_cache:unregister, which the
+// release keeps (llrawproc keep_released) before the DLL is freed.
+void destroyThatNotesAGlCacheLoss(void *)
+{
+    if (g_destroyNotesCode != 0) llrpNoteReleasedCudaErrorForTesting(0, g_destroyNotesCode);
+}
+
+// Declared after ProbeLossScope, so it is torn down first: the loader reset there destroys nothing through the seam.
+struct DestroySeamScope
+{
+    DestroySeamScope() { llrpSetGpuReconDestroyForTesting(destroyThatNotesAGlCacheLoss); }
+    ~DestroySeamScope()
+    {
+        llrpSetGpuReconDestroyForTesting(nullptr);
+        g_destroyNotesCode = 0;
+    }
+};
+} // namespace
+
+// The adversary's input, literally: the application and a GL surface exist (RTX 3060, driver 610.74), clip A 1920x1080x14u is
+// open, backend A is loaded with a cached GL resource and empty pending queues, and the probe for cuda replaces it. A's destroy
+// notes 719 (gl_cache:unregister) and cuda's create fails with 100. The store holds one clip-A loss at 1759999940000 and the
+// handler's clock reads 1760000000000. The 719 is A's, not the probe's: it books clip A, and the second A loss sets the flag.
+TEST(PlaybackBackendApply, AReplacedBackendsDestroyCodeKeepsTheClipKeyWhenTheProbeFails)
+{
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    DestroySeamScope destroySeam;
+    llrpSetGpuReconCreateForTesting(createAThenFailTheProbe);
+    g_createNotesCode = 100;    // cudaErrorNoDevice: the probe's own create fails, and it is not a device loss
+    g_destroyNotesCode = 719;   // cudaErrorLaunchFailure from A's destroy
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();                                        // 1760000000000
+    seedEarlierLosses({clipLossKey(1920, 1080, 14, false)});    // the A loss at 1759999940000
+    playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);   // clip A, open throughout
+    double ms = 0.0;
+    ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("replaced-a", &ms));   // backend A, loaded
+    ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+    playback_backend::profilingPresetChanged(true);   // the probe for cuda replaces A (A's destroy notes 719), then fails (100)
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_EQ(std::string("[replaced-a][cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(2, (int)keys.size());
+    ASSERT_EQ(clipLossKey(1920, 1080, 14, false), keys.back());
+    ASSERT_EQ(0, countOf(keys, startupLossKey()));
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(std::string("1920x1080x14u"), storedSafeStartClipProfile());
+}
+
+// The inverse on the same replacement: A's destroy notes nothing and the probe's own create notes the 719. It is the probe's:
+// it books the startup key, and with one earlier startup-key loss stored the second sets the flag (no clip named).
+TEST(PlaybackBackendApply, AProbesOwnCodeAfterAReplacementStillBooksTheStartupKey)
+{
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    DestroySeamScope destroySeam;
+    llrpSetGpuReconCreateForTesting(createAThenFailTheProbe);
+    g_createNotesCode = 719;
+    g_destroyNotesCode = 0;
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();
+    seedEarlierLosses({startupLossKey()});
+    playback_backend::applyAtStartup(false, false);
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    double ms = 0.0;
+    ASSERT_EQ(1, llrpGpuPlaybackReconProbeBackend("replaced-a", &ms));
+    playback_backend::profilingPresetChanged(true);
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_EQ(std::string("[replaced-a][cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(2, (int)keys.size());
+    ASSERT_EQ(startupLossKey(), keys.back());
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(std::string("unknown"), storedSafeStartClipProfile());
+}
+
+// r5 (adversary faf16828:A2, siblings llrawproc.c drain :3211 and :3216): the probe's check adds no DLL drain call of its own.
+// r4's pre-take drained both channels of the loaded backend on the probe path with no read of the probe's deadline, so a fresh
+// blocking DLL call could start after it. The only drain left on that path is the release's (keep_released, base behaviour).
+// The in-process fake resolves both drain exports; one code is pending on each channel and a sink is installed. A probe through
+// the guarded check leaves both pending and hands the sink nothing; the teardown drain takes them, as session end does.
+TEST(PlaybackBackendApply, TheProbesCheckMakesNoDrainCallOfItsOwn)
+{
+    Scope scope;
+    const llrpGpuStageTelemetrySink_t previousSink = llrpGetGpuStageTelemetrySinkForTesting();
+    g_sinkCodes.clear();
+    llrpSetGpuStageTelemetrySink(&recordingSink);
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(1);
+    llrpFakeGpuBackendNoteCudaErrorForTesting(0, 2, "cudaErrorMemoryAllocation", "test:render");
+    llrpFakeGpuBackendNoteCudaErrorForTesting(1, 2, "cudaErrorMemoryAllocation", "test:preupload");
+    double ms = 0.0;
+    const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+    const long renderPending = llrpFakeGpuBackendCudaErrorsPendingForTesting(0, nullptr);
+    const long preuploadPending = llrpFakeGpuBackendCudaErrorsPendingForTesting(1, nullptr);
+    const std::vector<int> deliveredByTheProbe = g_sinkCodes;
+    const int teardownEmitted = llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(1000);
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
+    llrpSetGpuStageTelemetrySink(previousSink);
+    g_sinkCodes.clear();
+    ASSERT_EQ(1, available);
+    ASSERT_EQ(1, renderPending);
+    ASSERT_EQ(1, preuploadPending);
+    ASSERT_TRUE(deliveredByTheProbe.empty());
+    ASSERT_EQ(2, teardownEmitted);
 }
 
 // r4 (adversary 02665260:A5, siblings installForTesting and installWithCardInventoryForTesting): a reset and a reinstall start a
