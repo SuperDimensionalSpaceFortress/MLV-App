@@ -477,10 +477,10 @@ public static class VenueLegSpecNative {
     // r4 (A2 sibling): a long path is expanded in its prefixed form and answered unprefixed, as FinalPath answers, so the two still compare
     // r8 (adversary b3929695 A2): a path GIVEN in the prefixed form (\\?\C:\run\gate.log) came back prefixed, because Ext returns such a path as it is, while FinalPath
     // always answers unprefixed, so an ordinary file under no link was REFUSED as reached through one. Both sides are now unprefixed, whatever spelling was given. The NT
-    // spelling \??\ names the same object as \\?\, but GetLongPathNameW expands nothing behind it, so it is asked in the \\?\ spelling.
+    // spelling \??\ names the same object as \\?\, but GetLongPathNameW expands nothing behind it, so it is asked in the \\?\ spelling. r9: that respelling goes in Ext's
+    // argument (Ext passes either prefix through as given, so the string is the same), so every raw kernel32 path is still an Ext( result (r3 A2's contract).
     static string LongPath(string path) {
-        string native = Ext(path);
-        if (native.StartsWith(@"\??\", StringComparison.Ordinal)) { native = @"\\?\" + native.Substring(4); }
+        string native = Ext(path.StartsWith(@"\??\", StringComparison.Ordinal) ? @"\\?\" + path.Substring(4) : path);
         StringBuilder sb = new StringBuilder(1024);
         uint n = GetLongPathNameW(native, sb, (uint)sb.Capacity);
         if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetLongPathNameW(native, sb, (uint)sb.Capacity); }
