@@ -69,7 +69,7 @@
 # or the first one carried an owner-only detail token; the rest are NOT_RUN VENUE_UNHEALTHY_STREAK. 8 replaces 0 or 7 (it stops the chain, 7 does not); codes 2-6 above are kept.
 # -UnhealthyStreakStop 0 switches off the COUNT rule only: the owner-only first-occurrence stop applies whatever N is.
 # -QuietScript / -LegScript / -ClaimDir / -NowUtc / -SupplementaryAgentShare / -TestSupplementaryCapSec (a bound under 60 s for the supplementary child) / -TestSpecReadDelaySec (a spec read that
-# stalls) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
+# stalls, at most 600 s: every value it takes reaches both the leg-set planner's read and the -LegSpec route's) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
 # PLAN PREFLIGHT (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1; EVERY-FRAME-VISUAL-LEG-SPEC-1 r3 adversary A1/A5/A6/A8 and r1 A2). Before CHAIN_START, a probe or a claim, every planned spec
 # is judged by VenueLegSpecPreflight.psm1, the ONE preflight the lease batch calls too: its bytes are read with the bounded read (what is left before -DeadlineUtc less 2 s, under a
 # 120 s cap); the leg's own refusals (Get-VenueLegSpecRefusal: schema, backend, shape, visual-capture pair, scale, display, card, legId) are a usage refusal (exit 2, `CHAIN_USAGE
@@ -108,7 +108,7 @@ param(
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(60, 14400)][int]$SupplementaryMaxSec = 1800,
     [Parameter(ParameterSetName = 'Chain')][string]$SupplementaryAgentShare = '',
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 600)][int]$TestSupplementaryCapSec = 0,
-    [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 3600.0)][double]$TestSpecReadDelaySec = 0,
+    [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 600.0)][double]$TestSpecReadDelaySec = 0,   # (r5, VENUE-LEGSET-PLANNER-BOUNDED-READ-1 adversary 55a889bf A6: the planner's seam ceiling, 600000 ms)
     [Parameter(ParameterSetName = 'Chain')][string]$ChainLog = '',
     [Parameter(ParameterSetName = 'Chain')][switch]$PreferQuietWindows,
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 50)][int]$UnhealthyStreakStop = 3,

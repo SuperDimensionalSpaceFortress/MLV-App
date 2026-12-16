@@ -3144,11 +3144,20 @@ function Close-DvLegSetPlanGate {
     [void](Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $Reason)
 }
 
+function Format-DvLegSetPlanLine {
+    # r5 (adversary 55a889bf A11): a typed planner line is ONE line: every control character and line or paragraph separator in it (an LF in a caller's path, a CR, a NEL, U+2028)
+    # becomes one space, so no text interpolated into it (a path, a step naming a path, an error message) can split it
+    # (the parameter's name is used nowhere else in this file: attr3_publish_write_scan.ps1 follows a variable's assignments file-wide by name)
+    param([AllowNull()][AllowEmptyString()][string]$PlanLineText)
+    [string]$PlanLineText -replace '[\p{Cc}\p{Zl}\p{Zp}]+', ' '
+}
+
 function Get-DvLegSetPlanGateRefusal {
     # the ONE typed line of a closed gate: DVE_LEGSET_READ_DEADLINE (the caller's deadline path) or DVE_LEGSET_READ_TIMEOUT (the cap, with the deadline still further off)
+    # (r5, adversary 55a889bf A11: one line whatever the path or the step holds: Format-DvLegSetPlanLine)
     param([Parameter(Mandatory)][hashtable]$Gate)
-    if ((Get-DvLegSetPlanGateReason -Gate $Gate) -ceq 'TIMEOUT') { return "DVE_LEGSET_READ_TIMEOUT the leg set '$($Gate['legSet'])' could not be planned within $($Gate['capSec']) s ($($Gate['step']) did not answer in time)" }
-    "DVE_LEGSET_READ_DEADLINE the leg set '$($Gate['legSet'])' was not planned before its deadline $(([datetime]$Gate['deadline']).ToString('o')) less $($script:LegSetPlanReadReserveSec) s ($($Gate['step']) was not started or not answered in time)"
+    if ((Get-DvLegSetPlanGateReason -Gate $Gate) -ceq 'TIMEOUT') { return (Format-DvLegSetPlanLine "DVE_LEGSET_READ_TIMEOUT the leg set '$($Gate['legSet'])' could not be planned within $($Gate['capSec']) s ($($Gate['step']) did not answer in time)") }
+    Format-DvLegSetPlanLine "DVE_LEGSET_READ_DEADLINE the leg set '$($Gate['legSet'])' was not planned before its deadline $(([datetime]$Gate['deadline']).ToString('o')) less $($script:LegSetPlanReadReserveSec) s ($($Gate['step']) was not started or not answered in time)"
 }
 
 function Assert-DvLegSetPlanGate {
@@ -3176,7 +3185,16 @@ function Assert-DvLegSetPlanGate {
         $tree = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$Gate['legSet']))).TrimEnd('\') + '\'
         $target = [string]$seam[$pair[1]]
         if ([string]::IsNullOrWhiteSpace($target) -or -not [IO.Path]::GetFullPath($target).StartsWith($tree, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "DVE_LEGSET_USAGE the offline seam $($pair[1]) is not a file of the planned set's tree '$tree'"
+            throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam $($pair[1]) is not a file of the planned set's tree '$tree'")
+        }
+        # r5 (adversary 55a889bf A7, 57dd17e4 A10): the prefix is lexical, so the PHYSICAL path is checked too: no folder from the tree down to the target's parent may be a link
+        # or junction (one leads out of the tree), and the target is a file, never a folder (moving legs\ aside is no file vanishing)
+        $seamFull = [IO.Path]::GetFullPath($target)
+        if ([IO.Directory]::Exists($seamFull)) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam $($pair[1]) is a folder, not a file of the planned set's tree '$tree'") }
+        for ($seamDir = [IO.Path]::GetDirectoryName($seamFull); $null -ne $seamDir -and $seamDir.Length -gt $tree.TrimEnd('\').Length; $seamDir = [IO.Path]::GetDirectoryName($seamDir)) {
+            if ([IO.Directory]::Exists($seamDir) -and ([IO.File]::GetAttributes($seamDir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam $($pair[1]) passes through the link or junction '$seamDir', which may lead out of the planned set's tree '$tree'")
+            }
         }
         if ($pair[0] -ceq 'linkStep' -and [string]::IsNullOrWhiteSpace([string]$seam['linkTo'])) { throw 'DVE_LEGSET_USAGE the offline seam linkTo names no link target' }
         # (r2 fix 3, adversary 57dd17e4 A11: the link target must be a path at all, a NUL say is none, checked before the spec is deleted)
@@ -3189,7 +3207,11 @@ function Assert-DvLegSetPlanGate {
     # in its own worker runspace, so a test can no longer replace a module function in the caller's copy of the module to make that interleaving exact.)
     if ($seam['linkStep'] -and [string]$seam['linkStep'] -ceq $StepId -and -not $Gate['linkDone']) {
         $Gate['linkDone'] = $true
-        [IO.File]::Delete([string]$seam['linkPath']); $null = [IO.File]::CreateSymbolicLink([string]$seam['linkPath'], [string]$seam['linkTo'])
+        # r5 (adversary 55a889bf A7): the link is made FIRST under a fresh name beside linkPath and then moved over it (MoveFileEx, replace), so a host that may not create a
+        # symbolic link fails before linkPath is touched: the fixture is never left deleted
+        $linkFresh = [string]$seam['linkPath'] + '.' + [guid]::NewGuid().ToString('N') + '.link'
+        $null = [IO.File]::CreateSymbolicLink($linkFresh, [string]$seam['linkTo'])
+        [IO.File]::Move($linkFresh, [string]$seam['linkPath'], $true)
     }
 }
 
@@ -3208,13 +3230,13 @@ function ConvertTo-DvLegSetPlanError {
     #>
     param([Parameter(Mandatory)]$ErrorRecord, [Parameter(Mandatory)][hashtable]$Gate)
     $msg = [string]$ErrorRecord.Exception.Message
-    if ($msg -cmatch '^DVE_LEGSET_') { return $msg }
+    if ($msg -cmatch '^DVE_LEGSET_') { return (Format-DvLegSetPlanLine $msg) }   # (r5, adversary 55a889bf A11: one line)
     $io = $false
     for ($e = $ErrorRecord.Exception; $null -ne $e; $e = $e.InnerException) {
         if ($e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e -is [Management.Automation.ItemNotFoundException]) { $io = $true; break }
     }
     if (-not $io -and $ErrorRecord.CategoryInfo -and [string]$ErrorRecord.CategoryInfo.Category -in @('ObjectNotFound', 'ReadError', 'PermissionDenied', 'ResourceUnavailable')) { $io = $true }
-    if ($io) { return "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: $($Gate['step']) failed ($($msg -replace '\s+', ' '))" }
+    if ($io) { return (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: $($Gate['step']) failed ($($msg -replace '\s+', ' '))") }
     $msg
 }
 
@@ -3257,7 +3279,7 @@ function Import-DvLegSetPlanHost {
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
     if (-not $hostReadTask.IsCompletedSuccessfully) {
         $hostReadError = $(if ($null -ne $hostReadTask.Exception -and $null -ne $hostReadTask.Exception.InnerException) { [string]$hostReadTask.Exception.InnerException.Message } else { [string]$hostReadTask.Status })
-        throw "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($hostReadError -replace '\s+', ' '))"
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($hostReadError -replace '\s+', ' '))")
     }
     try {
         # (the import is a statement of its own line: tools/repo_hygiene/venue_fixture_modules.py derives every fixture's module closure from such lines; the path is joined by
@@ -3266,7 +3288,7 @@ function Import-DvLegSetPlanHost {
     } catch {
         # (r4, adversary 55a889bf A1: a failure seen after the end is the gate's refusal too)
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
-        throw "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($_.Exception.Message -replace '\s+', ' '))"
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($_.Exception.Message -replace '\s+', ' '))")
     }
     $script:LegSetPlanHostLoaded = $true
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
@@ -3311,6 +3333,18 @@ function Read-DvLegSetPlanFileBytes {
         }
         , $ms.ToArray()
     } finally { $fs.Dispose() }
+}
+
+function Test-DvLegSetPlanShape {
+    # r5 (adversary 55a889bf A8): $true only for the shape Get-DvLegSetPlanCore returns: legSet, card and clipId strings, repeats an [int], and cells and plan arrays (an empty
+    # one included). Member presence alone took plan = 42 and cells = $null as a plan. (The parameter's name is used nowhere else in this file.)
+    param([AllowNull()]$PlanShapeSeen)
+    if ($null -eq $PlanShapeSeen) { return $false }
+    $shapeProps = $PlanShapeSeen.PSObject.Properties
+    foreach ($shapeName in @('legSet', 'card', 'clipId')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [string]) { return $false } }
+    if ($null -eq $shapeProps['repeats'] -or $shapeProps['repeats'].Value -isnot [int]) { return $false }
+    foreach ($shapeName in @('cells', 'plan')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [object[]]) { return $false } }
+    $true
 }
 
 function Get-DvLegSetPlan {
@@ -3366,7 +3400,7 @@ function Get-DvLegSetPlan {
         if ($why -or ($state -cne 'BeforeOpen' -and $state -cne 'Opening')) { break }
         [Threading.Thread]::Sleep([Math]::Min(5, (Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $gate))))
     }
-    if (-not $why -and $state -cne 'Opened') { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker runspace did not open (state $state)" }
+    if (-not $why -and $state -cne 'Opened') { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker runspace did not open (state $state)") }
     if (-not $why) {
         Start-DvLegSetPlanHostWorker -Worker $worker
         while ($true) {
@@ -3383,8 +3417,10 @@ function Get-DvLegSetPlan {
     # r2 fix 2 (adversary 111b87c7 A8): only the worker's own envelope is an answer: ONE object carrying plan and error, exactly one of them set. Anything else (a bare 42 from a
     # module replaced under its path, an envelope with neither) is the typed unreadable below, never a strict-mode member error
     # (r2 fix 3, adversary 57dd17e4 A8: and its members are what the worker answers: a plan is the planner's object (its plan and cells members), an error is one non-empty string)
+    # (r5, adversary 55a889bf A8: a plan is the planner's WHOLE object: legSet, card and clipId strings, repeats a whole number, plan and cells lists; plan = 42 or cells = $null
+    # inside an envelope was taken as a plan)
     $shapeOk = ($null -ne $res -and @($answer.out).Count -eq 1 -and $null -ne $res.PSObject.Properties['plan'] -and $null -ne $res.PSObject.Properties['error'] -and
-        (($null -ne $res.plan -and $null -ne $res.plan.PSObject.Properties['plan'] -and $null -ne $res.plan.PSObject.Properties['cells'] -and $null -eq $res.error) -or
+        (($null -ne $res.plan -and $null -eq $res.error -and (Test-DvLegSetPlanShape -PlanShapeSeen $res.plan)) -or
          ($null -eq $res.plan -and $res.error -is [string] -and $res.error.Length -gt 0)))
     # adversary dde0f984 A4 / dfb7ac4f A4: the gate is asked once more AFTER the answer was collected and the worker disposed, as the LAST step before the answer (or its error) is
     # given back, so an answer collected after the end is never used. (A caller suspended between this check and its own next statement is past any check a function can make.)
@@ -3395,10 +3431,11 @@ function Get-DvLegSetPlan {
         if ($null -eq $answer) { Stop-DvLegSetPlanHostWorker -Worker $worker }
         throw (Get-DvLegSetPlanGateRefusal -Gate $gate)
     }
-    if ($answer.error) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: $($answer.error)" }
-    if ($null -eq $res) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered nothing" }
-    if (-not $shapeOk) { throw "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered something that is not its plan-or-error envelope" }
-    if ($res.error) { throw [string]$res.error }
+    # (r5, adversary 55a889bf A11: every line thrown from here is one line, Format-DvLegSetPlanLine)
+    if ($answer.error) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: $($answer.error)") }
+    if ($null -eq $res) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered nothing") }
+    if (-not $shapeOk) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered something that is not its plan-or-error envelope") }
+    if ($res.error) { throw (Format-DvLegSetPlanLine ([string]$res.error)) }
     $res.plan
 }
 

@@ -152,9 +152,11 @@ ROUTE_DELETE_ALLOWED = {
         "VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the leg-set planner's OFFLINE test seam (a file gone mid-plan). It runs only when Get-DvLegSetPlan is handed "
         "-TestSeam @{ vanishStep; vanishPath }, and every route that plans a set (Invoke-VenueChain.ps1, Invoke-VenueLeaseBatch.ps1, Invoke-VenueLeg.ps1) hands "
         "-TestSeam $null explicitly, which outranks any $PSDefaultParameterValues entry (r2, test_legset_planner_r2_a9_...); the planner moves only a test fixture's file.",
-    ("DualVenueRunner.psm1", "[IO.File]::Delete([string]$seam['linkPath']); $null = [IO.File]::CreateSymbolicLink([string]$seam['linkPath'], [string]$seam['linkTo'])"):
+    ("DualVenueRunner.psm1", "[IO.File]::Move($linkFresh, [string]$seam['linkPath'], $true)"):
         "VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the same offline seam (a link flipped in between the walk and the read), reached only through -TestSeam "
-        "@{ linkStep; linkPath; linkTo }, which no route can bind (every route passes -TestSeam $null); it replaces only a test fixture's spec file.",
+        "@{ linkStep; linkPath; linkTo }, which no route can bind (every route passes -TestSeam $null); it replaces only a test fixture's spec file. "
+        "r5 (adversary 55a889bf A7): the link is made first under a fresh name and moved over the file (was a delete, then the create), and both seams "
+        "refuse a folder target and any path through a link or junction below the planned set's tree.",
     ("um-run.ps1", "Move-Item -LiteralPath $jobFile -Destination $retractedTmp -ErrorAction Stop"):
         "retraction: renames this submission's own job script (inbox\\<id>.job.ps1) aside, no -Force; a job script is never footage.",
     ("um-run.ps1", "Remove-Item -LiteralPath $retractedTmp -Force -ErrorAction Stop"):

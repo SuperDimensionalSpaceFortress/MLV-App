@@ -7893,6 +7893,101 @@ exit 0
                 self.assertAlmostEqual(float(row["left"]), max(0.0, -float(row["k"])), places=3)
                 self.assertEqual(row["after"], "DEADLINE" if row["k"] >= 0 else "", row)
 
+    # r5 (adversary pass 7 minors, 55a889bf A6, A7, A8, A11 and 57dd17e4 A10): each row below is RED on a5297ff59.
+    R5_LINE_BREAK_CODES = (10, 13, 11, 12, 28, 29, 30, 133, 8232, 8233, 0, 9)   # LF CR VT FF FS GS RS NEL LS PS NUL TAB
+
+    def test_legset_planner_r5_a11_every_typed_planner_line_is_one_line_property(self) -> None:
+        """RED on a5297ff59 (adversary 55a889bf A11: a leg-set path holding an LF was interpolated verbatim, so the closed gate's DVE_LEGSET_READ_DEADLINE was two lines).
+        Property over every line-breaking or control code: Python's str.splitlines() is the oracle for 'one line', and no Cc/Zl/Zp character may survive, for the public
+        refusal, the TIMEOUT refusal, the unreadable line of a file system error and a DVE_LEGSET_ line carried through the error converter."""
+        import unicodedata
+        codes = ",".join(str(c) for c in self.R5_LINE_BREAK_CODES)
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"$rows = foreach ($c in @({codes})) {{ $p = 'x' + [char]$c + 'y'\n"
+                  "  try { $null = Get-DvLegSetPlan -LegSetPath $p -NotAfterUtc ([datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)); $m = 'planned' } catch { $m = [string]$_.Exception.Message }\n"
+                  "  $more = & (Get-Module DualVenueRunner) { param($c) $g = New-DvLegSetPlanGate -NotAfterUtc $null -CapSec 1 -LegSetPath ('a' + [char]$c + 'b') -Seam @{}\n"
+                  "    $g['step'] = 'the read of ''q' + [char]$c + 'r'''; [void](Set-DvLegSetPlanGateClosed -Gate $g -Reason 'TIMEOUT')\n"
+                  "    $io = [Management.Automation.ErrorRecord]::new([IO.IOException]::new('disk' + [char]$c + 'gone'), 'x', 'ReadError', $null)\n"
+                  "    $dve = [Management.Automation.ErrorRecord]::new([Exception]::new('DVE_LEGSET_USAGE a' + [char]$c + 'b'), 'x', 'InvalidArgument', $null)\n"
+                  "    @((Get-DvLegSetPlanGateRefusal -Gate $g), (ConvertTo-DvLegSetPlanError -ErrorRecord $io -Gate $g), (ConvertTo-DvLegSetPlanError -ErrorRecord $dve -Gate $g)) } $c\n"
+                  "  [ordered]@{ c = $c; lines = @($m) + @($more) } }\n"
+                  "ConvertTo-Json -InputObject @($rows) -Compress -Depth 4 -EscapeHandling EscapeNonAscii")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        got = json.loads(proc.stdout) if proc.stdout.strip().startswith("[") else []
+        self.assertEqual([r["c"] for r in got], list(self.R5_LINE_BREAK_CODES), proc.stdout + proc.stderr)
+        prefixes = ("DVE_LEGSET_READ_DEADLINE ", "DVE_LEGSET_READ_TIMEOUT ", "DVE_LEGSET_UNREADABLE ", "DVE_LEGSET_USAGE ")
+        for row in got:
+            for line, prefix in zip(row["lines"], prefixes):
+                with self.subTest(code=row["c"], prefix=prefix):
+                    self.assertTrue(line.startswith(prefix), line)
+                    self.assertEqual(len(line.splitlines()), 1, repr(line))
+                    self.assertFalse([ch for ch in line if unicodedata.category(ch) in ("Cc", "Zl", "Zp")], repr(line))
+
+    def test_legset_planner_r5_a8_a_plan_missing_the_planners_shape_is_unreadable(self) -> None:
+        """RED on a5297ff59 (adversary 55a889bf A8: member presence alone was checked, so plan = 42 with cells = $null inside an envelope came back as a plan)."""
+        full = "legSet = 's'; card = 'c'; clipId = 'k'; repeats = 1; cells = @(1); plan = @(1)"
+        for inner in ("plan = 42; cells = $null", full.replace("cells = @(1)", "cells = $null"), full.replace("repeats = 1", "repeats = '1'"), full.replace("card = 'c'; ", "")):
+            with self.subTest(inner):
+                self.make_harness()
+                dv = self.mutated_runner([])
+                mod = str(dv / "DualVenueRunner.psm1").replace("'", "''")
+                body = "function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) [pscustomobject]@{ plan = [pscustomobject]@{ " + inner + " }; error = $null } }"
+                script = (f"Import-Module '{mod}' -Force\n[IO.File]::WriteAllText('{mod}', '{body.replace(chr(39), chr(39) * 2)}')\n"
+                          f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60; 'planned ' + [string]$p.plan }} catch {{ $_.Exception.Message }}")
+                proc = run_pwsh(["-Command", script], timeout=180)
+                self.assertTrue(proc.stdout.strip().startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+        # (the control: the planner's own whole shape is still a plan)
+        self.make_harness()
+        dv = self.mutated_runner([])
+        _, msg, _ = self.planner_outcome(dv, "-ReadCapSec 60")
+        self.assertTrue(msg.startswith("planned 6 "), msg)
+
+    def test_legset_planner_r5_a7_a_mutation_seam_never_passes_through_a_junction_or_moves_a_folder(self) -> None:
+        """RED on a5297ff59 (adversary 55a889bf A7 / 57dd17e4 A10: the tree check was a lexical prefix, so vanishPath under a junction inside the tree renamed a file OUTSIDE
+        it, and vanishPath = legs moved the whole legs folder aside)."""
+        dv = self.mutated_runner([])
+        outside = self.tmp / "outside-of-tree"
+        outside.mkdir()
+        notes = outside / "notes.txt"
+        notes.write_text("keep me", encoding="utf-8")
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(dv / "redirect"), str(outside)], capture_output=True, text=True)
+        self.assertEqual(mk.returncode, 0, mk.stdout + mk.stderr)
+        for path in (dv / "redirect" / "notes.txt", dv / "legs"):
+            for seam in (f"@{{ vanishStep = 'set-exists'; vanishPath = '{str(path).replace(chr(39), chr(39) * 2)}' }}",
+                         f"@{{ linkStep = 'set-exists'; linkPath = '{str(path).replace(chr(39), chr(39) * 2)}'; linkTo = '{str(notes).replace(chr(39), chr(39) * 2)}' }}"):
+                with self.subTest(path=str(path), seam=seam):
+                    proc, msg, _ = self.planner_outcome(dv, f"-ReadCapSec 30 -TestSeam {seam}")
+                    self.assertTrue(msg.startswith("DVE_LEGSET_USAGE "), proc.stdout + proc.stderr)
+                    self.assertTrue(notes.exists() and not notes.is_symlink(), "the seam touched a file outside the planned set's tree")
+                    self.assertFalse((outside / "notes.txt.vanished").exists())
+                    self.assertTrue((dv / "legs" / self.LEGSET_FIRST_SPEC).exists(), "the seam moved the legs folder")
+
+    def test_legset_planner_r5_a7_a_link_flip_makes_the_link_before_it_replaces_the_file(self) -> None:
+        """RED on a5297ff59 (adversary 55a889bf A7, second half: linkPath was DELETED before CreateSymbolicLink ran, so a host without the symlink right lost the fixture).
+        The source order is the property (a host that has the right cannot fail the create): the link is made under a fresh name, then moved over linkPath, and linkPath is
+        never deleted. The flip still works where links can be made (the r11 link-flip rows)."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        body = text[text.index("function Assert-DvLegSetPlanGate {"):]
+        body = "\n".join(l for l in body[:body.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("[IO.File]::Delete([string]$seam['linkPath'])", body)
+        self.assertLess(body.index("CreateSymbolicLink($linkFresh"), body.index("[IO.File]::Move($linkFresh, [string]$seam['linkPath'], $true)"))
+
+    def test_legset_planner_r5_a6_every_chain_read_delay_reaches_the_planner(self) -> None:
+        """RED on a5297ff59 (adversary 55a889bf A6 / 57dd17e4 A9: the chain took -TestSpecReadDelaySec up to 3600 s, the planner's -ReadDelayMs binder refused anything over
+        600000 ms, so 600.001 s was a CHAIN_USAGE exit 2 before any deadline check). Property over the binders: every value the chain's range admits, rounded to ms as the chain
+        forwards it, is inside the planner's -ReadDelayMs range and its seam ceiling."""
+        import re
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        lo, hi = (float(x) for x in re.search(r"ValidateRange\(([0-9.]+), ([0-9.]+)\)\]\[double\]\$TestSpecReadDelaySec", chain).groups())
+        plo, phi = (int(x) for x in re.search(r"ValidateRange\((\d+), (\d+)\)\]\[int\]\$ReadDelayMs", runner).groups())
+        ceiling = int(re.search(r"\$n -le (\d+)\)\)", runner).group(1))
+        self.assertIn("-ReadDelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0))", chain)
+        for sec in (lo, hi, hi - 0.0004, hi / 2):
+            ms = round(sec * 1000.0)
+            with self.subTest(sec=sec):
+                self.assertTrue(plo <= ms <= phi and ms <= ceiling, (sec, ms, plo, phi, ceiling))
+
     def test_legset_planner_r2c_a8_an_envelope_whose_members_are_not_a_plan_or_an_error_line_is_unreadable(self) -> None:
         """RED on 57dd17e4 (adversary 57dd17e4 A8: plan = 42 passed the envelope check and came back as the plan; error = 42 threw the untyped text 42)."""
         for body in ("function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) [pscustomobject]@{ plan = 42; error = $null } }",
@@ -25841,7 +25936,9 @@ class DriftLegSpecTests(unittest.TestCase):
             shutil.copytree(DV, root)
             stock = json.loads((DV / "legs" / "m16-1243-speed.json").read_text(encoding="utf-8"))
             target = root / "legs" / "capture-compat.json"
-            target.write_text(json.dumps(dict(stock, playSeconds=30), indent=2), encoding="utf-8")
+            # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r5 (adversary 57dd17e4 A15): the ORIGINAL file's legId matches its own leaf (capture-compat), so its pre-flip bytes PLAN (the
+            # control below) and only the flipped-in twin's bytes (legId m16-1243-speed) are refused: the refusal proves which bytes were judged
+            target.write_text(json.dumps(dict(stock, playSeconds=30, legId="capture-compat"), indent=2), encoding="utf-8")
             outside = Path(tmp) / "outside"
             outside.mkdir()
             twin = outside / "m16-1243-speed-visual-fullscreen.json"
@@ -25858,6 +25955,10 @@ class DriftLegSpecTests(unittest.TestCase):
             # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r1: the planner now runs in its own worker runspace (a fresh copy of the module), so the module-scope override of
             # Test-DvPathHasLinkBelow in THIS session no longer reaches it. The same interleaving (an ordinary file at the walk, a symlink to the twin at the read) is made exact
             # by the planner's own offline seam: linkStep flips the link in just before the spec read, after the walk passed.
+            control = run_pwsh(["-Command", f"Import-Module '{root / 'DualVenueRunner.psm1'}' -Force\n"
+                                f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{root / 'legsets' / 'one.json'}'; 'planned ' + @($p.plan).Count }} catch {{ $_.Exception.Message }}"])
+            self.assertTrue(control.stdout.strip().startswith("planned ") and not control.stdout.strip().startswith("planned 0"),
+                            "control: the original (pre-flip) bytes must plan, or the refusal below cannot tell which bytes were judged: " + control.stdout + control.stderr)
             proc = run_pwsh(["-Command", f"Import-Module '{root / 'DualVenueRunner.psm1'}' -Force\n"
                              f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{root / 'legsets' / 'one.json'}' -TestSeam @{{ linkStep = 'spec-read'; linkPath = '{target}'; linkTo = '{twin}' }}; "
                              "$r = [ordered]@{ planned = @($p.plan).Count; why = ''; sha = [string]$p.plan[0].specSha256 } }\n"
