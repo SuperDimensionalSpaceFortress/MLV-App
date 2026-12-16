@@ -249,6 +249,8 @@ Set-StrictMode -Version Latest
 $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits = 0L; constantVisits = 0L }
 # r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
 $script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+# r5 (pass 7 A1): Get-LiteralTextSummary's per-node memo.
+$script:literalTextMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r9: Get-VariableParameterSpellings reads a command's own parameter set with module auto-loading off; the modules that hold the
 # cmdlets with variable parameters of their own (Tee-Object, Invoke-WebRequest, ...) are loaded here so those resolve.
 Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management -ErrorAction SilentlyContinue
@@ -1815,7 +1817,12 @@ function New-PrefixLengthIndex($Prefixes) {
 function Get-PrefixTrieKey([string]$Text, [int]$At) {
     # The code point of $Text at $At (a surrogate pair is one), upper-cased invariantly; its Length is how far it advances in $Text.
     $width = if ([char]::IsHighSurrogate($Text[$At]) -and $At + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$At + 1])) { 2 } else { 1 }
-    return $Text.Substring($At, $width).ToUpperInvariant()
+    # r5 (pass 7 A8): the upper-cased form is the key only when OrdinalIgnoreCase itself calls the two equal; U+017F (long s) upper-cases
+    # to 'S' but OrdinalIgnoreCase keeps them apart, so it stays its own key and the trie matches exactly what the old set matched.
+    $original = $Text.Substring($At, $width)
+    $upper = $original.ToUpperInvariant()
+    if ([string]::Equals($original, $upper, [StringComparison]::OrdinalIgnoreCase)) { return $upper }
+    return $original
 }
 
 function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
@@ -1831,7 +1838,14 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
     foreach ($original in $Names) {
         if (-not $seen.Add($original) -or [string]::IsNullOrEmpty($original)) { continue }
         $dash = $original.IndexOf('-')
-        $start = if ($dash -ge 0) { $dash + 1 } else { 0 }
+        # r5 (pass 7 A7): a -Prefix is put before the noun of a Verb-Noun command, but before the WHOLE name of a dashless one, and a
+        # prefix may itself hold a dash (`-Prefix 'Review-'` makes Review-ReadFixture of the dashless alias ReadFixture). So a dashed name
+        # is peeled after its first dash AND from its start; the peel limit counts both walks together.
+        $reachedTotal = 0
+        $starts = @(if ($dash -ge 0) { $dash + 1; 0 } else { 0 })
+        # Each walk counts its own unpeeled offset 0, which names no new command; the limit is on the names the peels reach.
+        $allowance = $script:prefixPeelLimit + $starts.Count - 1
+        foreach ($start in $starts) {
         $head = $original.Substring(0, $start)
         $reached = [System.Collections.Generic.HashSet[int]]::new()
         $pending = [System.Collections.Generic.Queue[int]]::new()
@@ -1839,10 +1853,11 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
         while ($pending.Count -gt 0) {
             $offset = $pending.Dequeue()
             if (-not $reached.Add($offset)) { continue }
+            $reachedTotal++
             if ($offset -gt 0) { [void]$seen.Add(($head + $original.Substring($start + $offset)).ToLowerInvariant()) }
             # The limit is per ORIGINAL name, the unit Get-CommandPrefixes checks, so names that each stay under it are never cut short
             # because several of them were peeled in one call.
-            if ($reached.Count -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
+            if ($reachedTotal -gt $allowance) { $script:prefixPeelOverflow = $true; return @($seen) }
             $rest = $original.Length - $start - $offset
             # r5 (pass 6 A3): one trie walk from this offset; every prefix that ends strictly before the end of the name is a peel. The
             # walk stops at the first character no prefix continues with, so it costs at most min(rest, longest prefix) steps.
@@ -1858,6 +1873,7 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
                 $depth += $key.Length
                 if ($node.end) { $pending.Enqueue($offset + $depth) }
             }
+        }
         }
     }
     return @($seen)
@@ -1911,9 +1927,28 @@ function Get-ItemPathOperands($Command, [string[]]$ItemNames) {
     $cmdletOf = @{ 'get-item' = 'Get-Item'; 'gi' = 'Get-Item'; 'get-childitem' = 'Get-ChildItem'; 'gci' = 'Get-ChildItem'; 'ls' = 'Get-ChildItem'; 'dir' = 'Get-ChildItem'
                    'get-content' = 'Get-Content'; 'gc' = 'Get-Content'; 'cat' = 'Get-Content'; 'type' = 'Get-Content'; 'get-itemproperty' = 'Get-ItemProperty'; 'gp' = 'Get-ItemProperty'
                    'get-itempropertyvalue' = 'Get-ItemPropertyValue'; 'gpv' = 'Get-ItemPropertyValue' }
-    $all = @(foreach ($element in @($Command.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } })
+    # r5 (pass 7 A3): a value piped in (`('fun' + 'ction:X') | Get-Item`) binds to -Path / -LiteralPath by pipeline, so the expression of the
+    # element before this command is an operand on every return below. A command before it is a run-time-built value (the declared limit).
+    $piped = @()
+    if ($Command.Parent -is [System.Management.Automation.Language.PipelineAst]) {
+        $position = $Command.Parent.PipelineElements.IndexOf($Command)
+        if ($position -gt 0 -and $Command.Parent.PipelineElements[$position - 1] -is [System.Management.Automation.Language.CommandExpressionAst]) { $piped = @($Command.Parent.PipelineElements[$position - 1].Expression) }
+    }
+    $all = @(@(foreach ($element in @($Command.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } }) + $piped)
     $cmdlets = @($ItemNames | ForEach-Object { $cmdletOf[$_] } | Where-Object { $_ } | Select-Object -Unique)
     if ($cmdlets.Count -ne 1) { return $all }
+    # r5 (pass 7 A4): only a STOCK item reader is narrowed to its path operands. A function the tree or a -ModulePath module defines
+    # under an item name (`function Get-Content { ... Get-Item -LiteralPath $Delimiter }`), or a function: drive write that is or may be
+    # one, runs instead of the cmdlet and may read any operand, so every operand is read.
+    $top = Get-TreeTop $Command
+    $defined = Get-DefinedFunctionNameSet $top
+    foreach ($itemName in $ItemNames) {
+        if ($defined.Contains($itemName) -or @($moduleFunctions | Where-Object { (Get-BareCommandName $_) -eq $itemName }).Count -gt 0) { return $all }
+    }
+    foreach ($tree in @(@($top) + @($script:prefixModuleAsts))) {
+        $writes = Get-ProviderFunctionWrites $tree
+        if ($writes.Contains('*') -or @($ItemNames | Where-Object { $writes.Contains($_) }).Count -gt 0) { return $all }
+    }
     # r5 (pass 6 A5): a resolved name that is not an item name is allowed when it is only an alias the tree defines (`Set-Alias Read-Fixture
     # Get-Content`): it runs its target, which Resolve-CommandNames already followed into $ItemNames. Such a name is no function of the
     # tree or of a -ModulePath module and no session command of its own (an alias defined after the call, or in a branch, would leave
@@ -1922,7 +1957,6 @@ function Get-ItemPathOperands($Command, [string[]]$ItemNames) {
     $others = @(Get-ResolvedCommandNames $Command | Where-Object { $ItemNames -notcontains $_ })
     if ($others.Count -gt 0) {
         if ($context.problem -or @($context.wildcard).Count -gt 0) { return $all }
-        $defined = Get-DefinedFunctionNameSet (Get-TreeTop $Command)
         foreach ($other in $others) {
             if (-not $context.map.ContainsKey($other) -or $defined.Contains($other) -or
                 @($moduleFunctions | Where-Object { (Get-BareCommandName $_) -eq $other }).Count -gt 0) { return $all }
@@ -1932,7 +1966,7 @@ function Get-ItemPathOperands($Command, [string[]]$ItemNames) {
     }
     $bound = Get-BoundOperands $Command $cmdlets[0]
     if ($bound.problem) { return $all }
-    return @(foreach ($key in @('Path', 'LiteralPath')) { if ($bound.named.ContainsKey($key)) { $bound.named[$key] } })
+    return @(@(foreach ($key in @('Path', 'LiteralPath')) { if ($bound.named.ContainsKey($key)) { $bound.named[$key] } }) + $piped)
 }
 
 function Get-DefinedFunctionNameSet($Root) {
@@ -2086,7 +2120,9 @@ function Get-RouteCandidates($Root) {
             # the general list every carrier's proof reads.
             if ($candidate -and $script:sessionMemberNames -inotcontains ([string]$n.Value).Trim() -and ([string]$n.Value) -match $script:variableRoute) {
                 $tail = Get-ProviderLeaf $Matches[1]
-                if ($tail -cmatch '^[A-Za-z0-9_]+$') { $bucketKeys = @($tail) }
+                # r5 (pass 7 A9): any printable-ASCII tail with no wildcard ('*', '?', '[', ']', '`') and none of the characters
+                # Test-VariableTailReaches reads as computed ('$', '(', '\', '/') is a plain -like equality ('unrelated-00' included).
+                if ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[*?\[\]`$(\\/]') { $bucketKeys = @($tail) }
             }
         }
         elseif ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) {
@@ -2304,6 +2340,10 @@ function Get-FormatLengthBound([string]$Format, $Arguments) {
                     $width += $precision
                 }
                 $width += 64 + 2 * $m.Groups[3].Value.Length
+                # r5 (pass 7 A2): a number under a specifier is printed from its value, not its source text: `{0:F0}` on 1e300 is 301
+                # digits, N adds a separator per three digits and % two more digits. A double has at most 309 integer digits, so a number
+                # adds room for 309 digits, 103 separators, a sign and a percent shift on top of its own text.
+                if ($argument.kind -eq 'number') { $width += 512 }
             }
             if ($m.Groups[2].Success) {
                 $alignment = 0L
@@ -2477,12 +2517,16 @@ function Get-EngineRuntimeSite($Node, $Root) {
                 # A set that binds neither -ScriptBlock nor -FilePath lacks its mandatory code parameter: the binder cannot select it.
                 if (-not $setNamed.ContainsKey('ScriptBlock') -and -not $setNamed.ContainsKey('FilePath')) { continue }
                 $block = if ($setNamed.ContainsKey('ScriptBlock')) { $setNamed['ScriptBlock'] } else { $setNamed['FilePath'] }
-                if ((Get-UnwrappedOperand $block) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+                # r5 (pass 7 A6): a [string] cast on the way (`Start-Job ([string]{.\Fixture.ps1})`) makes the block TEXT, which binds as a
+                # -FilePath or is converted back to code at run time: only a block with no cast on the way is a literal.
+                $blockCast = $false
+                if ((Get-UnwrappedOperand $block ([ref]$blockCast)) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $blockCast) {
                     return "runtime code ($label with a script block or file path that is not a script block literal)"
                 }
                 if ($setNamed.ContainsKey('ScriptBlock')) { $sawLiteralBlock = $true }
                 # r2 pass 4 A13: -InitializationScript runs too; anything but a literal block there is runtime code.
-                if ($setNamed.ContainsKey('InitializationScript') -and (Get-UnwrappedOperand $setNamed['InitializationScript']) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+                $initCast = $false
+                if ($setNamed.ContainsKey('InitializationScript') -and ((Get-UnwrappedOperand $setNamed['InitializationScript'] ([ref]$initCast)) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $initCast)) {
                     return "runtime code ($label with an -InitializationScript that is not a script block literal)"
                 }
             }
@@ -2499,6 +2543,19 @@ function Get-EngineRuntimeSite($Node, $Root) {
         while ($parent -is [System.Management.Automation.Language.AttributedExpressionAst]) { $parent = $parent.Parent }
         $isTarget = $parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals((Get-AssignmentTarget $parent.Left), $inner)
         if (-not $isTarget) { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
+        # r5 (pass 7 A5): a typed target converts EVERY value later stored in it (`[scriptblock]$b = 'Write-Output 7'`, or a second plain
+        # `$b = '...'`), so each assignment to that variable must store a script block literal with a plain '='.
+        if ($inner -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            foreach ($assignment in @(Get-AssignmentsTo (Get-TreeTop $Node) (Get-VariableName $inner).name)) {
+                $castOnTheWay = $false
+                $stored = Get-UnwrappedOperand $assignment.Right ([ref]$castOnTheWay)
+                if ($assignment.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or $castOnTheWay -or
+                    $stored -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+                    return "runtime code (a value stored in the [$($Node.Type.TypeName.FullName)] variable $($inner.Extent.Text) that is not a script block literal)"
+                }
+            }
+        }
+        else { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
     }
     if ($Node -is [System.Management.Automation.Language.BinaryExpressionAst] -and [string]$Node.Operator -eq 'As') {
         $typeOperand = Get-UnwrappedOperand $Node.Right
@@ -2584,7 +2641,15 @@ function Get-ModuleInertShape($Command, $Root) {
                 # r5 (pass 6 A5 sibling): a command that can only READ an item is read by its bound -Path / -LiteralPath operands
                 # (Get-ItemPathOperands, which reads every operand when the binding is not readable), as Get-EngineOrigin reads it.
                 $operands = if ($itemWrites.Count -eq 0) { @(Get-ItemPathOperands $x $itemReads) }
-                            else { @(foreach ($element in @($x.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } }) }
+                            else {
+                                # r5 (pass 7 A3 sibling): a value piped into the write is an operand too.
+                                $pipedIn = @()
+                                if ($x.Parent -is [System.Management.Automation.Language.PipelineAst]) {
+                                    $at = $x.Parent.PipelineElements.IndexOf($x)
+                                    if ($at -gt 0 -and $x.Parent.PipelineElements[$at - 1] -is [System.Management.Automation.Language.CommandExpressionAst]) { $pipedIn = @($x.Parent.PipelineElements[$at - 1].Expression) }
+                                }
+                                @(@(foreach ($element in @($x.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } }) + $pipedIn)
+                            }
                 foreach ($operand in $operands) {
                     if ($null -ne $operand -and (Test-EngineDriveOperand $operand $Root)) { return "the & operator on it with a script block that runs $name on a function:, alias: or variable: path" }
                 }
@@ -2823,6 +2888,40 @@ function Get-EngineValueEscape($Root) {
     return $reason
 }
 
+function Get-LiteralTextSummary($Ast) {
+    # r5 (pass 7 A1): for an expression built only from literals, @{ hit; match; head; tail } -- whether its text holds 'PSDefault' or
+    # 'ParameterValues', and its first and last 15 characters -- WITHOUT building the text, memoized per node, so every '+' node of a long
+    # chain is summarized once (a hit across a '+' is found in the left tail joined to the right head). $null when it holds a variable,
+    # a command or a script block (a run-time-built value, the declared limit).
+    $memoized = $null
+    if ($script:literalTextMemo.TryGetValue($Ast, [ref]$memoized)) { return $memoized }
+    $summary = $null
+    $inner = Get-UnwrappedOperand $Ast
+    if ($inner -is [System.Management.Automation.Language.BinaryExpressionAst] -and $inner.Operator -eq [System.Management.Automation.Language.TokenKind]::Plus) {
+        $left = Get-LiteralTextSummary $inner.Left
+        $right = if ($null -ne $left) { Get-LiteralTextSummary $inner.Right } else { $null }
+        if ($null -ne $left -and $null -ne $right) {
+            $seam = $left.tail + $right.head
+            $hit = $left.hit -or $right.hit -or ($seam -match '(?i)PSDefault|ParameterValues')
+            $match = if ($left.hit) { $left.match } elseif ($right.hit) { $right.match } elseif ($hit) { $Matches[0] } else { '' }
+            $joinedHead = $left.head + $right.head
+            $summary = @{ hit = $hit; match = $match; head = $joinedHead.Substring(0, [Math]::Min(15, $joinedHead.Length))
+                          tail = $seam.Substring([Math]::Max(0, $seam.Length - 15)) }
+            if ($left.head.Length -ge 15) { $summary.head = $left.head }
+            if ($right.tail.Length -ge 15) { $summary.tail = $right.tail }
+        }
+    }
+    elseif (Test-BuiltFromLiteralsOnly $Ast) {
+        $text = Get-ConstantString $Ast
+        if ($null -eq $text) { $text = -join @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value }) }
+        $hit = $text -match '(?i)PSDefault|ParameterValues'
+        $summary = @{ hit = $hit; match = $(if ($hit) { $Matches[0] } else { '' }); head = $text.Substring(0, [Math]::Min(15, $text.Length))
+                      tail = $text.Substring([Math]::Max(0, $text.Length - 15)) }
+    }
+    $script:literalTextMemo[$Ast] = $summary
+    return $summary
+}
+
 function Get-DefaultParameterValuesReference($Root) {
     # $null when nothing in $Root can read or change $PSDefaultParameterValues, otherwise @{ Ast; Reason }. A default it holds binds a
     # parameter the call does not name ('Get-AttrCudaEmbeddedFunctionSource:ModulePath', '*:ModulePath', 'Join-Path:AdditionalChildPath',
@@ -2837,7 +2936,15 @@ function Get-DefaultParameterValuesReference($Root) {
         # 'PSDef'+'aultPara'+'meterValues'), whether it is an operand or a member name.
         if ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) {
             $folded = Get-ConstantString $n
-            if ($null -ne $folded -and $folded -match '(?i)PSDefault|ParameterValues') { return [pscustomobject]@{ Ast = $n; Reason = "a name built from literals that folds to '$folded'" } }
+            # r5 (pass 7 A1): a fold past the length limit has no value, but its text is still fixed by the source; a '+' built only from
+            # literals is read by its joined literal fragments (in source order), so a 4103-character `'xx..x' + 'PS' + 'Default'` keeps
+            # the base's refusal.
+            if ($null -eq $folded) {
+                $summary = Get-LiteralTextSummary $n
+                if ($null -ne $summary -and $summary.hit) { return [pscustomobject]@{ Ast = $n; Reason = "a name built from literals, past the fold limit, whose text holds '$($summary.match)'" } }
+                continue
+            }
+            if ($null -ne $folded -and $folded -match '(?i)PSDefault|ParameterValues') { return [pscustomobject]@{ Ast = $n; Reason = "a name built from literals that folds to '$(if ($folded.Length -gt 80) { $folded.Substring(0, 80) + '...' } else { $folded })'" } }
             continue
         }
         if ($n -is [System.Management.Automation.Language.MemberExpressionAst]) {

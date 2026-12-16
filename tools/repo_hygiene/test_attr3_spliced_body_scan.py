@@ -2970,6 +2970,47 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
             with self.subTest(row=label):
                 self.assertEqual(self.call_tokens(result, f"a5-{label}.ps1"), want, describe(result["splicedViolations"]))
 
+    def test_r5_p7_a1_to_a8_each_verbatim_input_gets_its_sound_verdict(self) -> None:
+        """r5 adversary pass 7 (on 37acf328), verbatim inputs. Refused: A1 a defaults marker folded past the 4096-character limit (and
+        its 4095-4097 controls), A3 a function: path piped into Get-Item / Get-ChildItem, A4 a tree function named Get-Content that reads
+        its -Delimiter, A5 text stored in a [scriptblock] variable, A6 a [string]-cast block handed to Start-Job, A7 a dashless imported
+        alias renamed by a dashed -Prefix into Get-Module. Bound: A2 a numeric format on a C:\\Windows path, the A5 literal-block control,
+        and A8 a long-s prefix (OrdinalIgnoreCase keeps U+017F apart from S, so Get-SModule is not Get-Module)."""
+        rows = {
+            "a1-4103": ("$marker = '" + "x" * 4094 + "PS' + 'Default'\n", ["unproven-binding"]),
+            **{f"a1-{n + 9}": ("$marker = '" + "x" * n + "PS' + 'Default'\n", ["unproven-binding"]) for n in (4086, 4087, 4088)},
+            "a2": ("Get-Item -LiteralPath ('C:\\Windows\\" + "{0:F0}" * 16 + "' -f 1e300) -ErrorAction SilentlyContinue | Out-Null\n", []),
+            "a3-item": ("function ReviewLocalProbe { 7 }\n('fun' + 'ction:ReviewLocalProbe') | Get-Item\n", ["unproven-binding"]),
+            "a3-childitem": ("function ReviewLocalProbe { 7 }\n('fun' + 'ction:ReviewLocalProbe') | Get-ChildItem\n", ["unproven-binding"]),
+            "a4": ("function LocalProbe { 7 }\nfunction Get-Content { param($LiteralPath, $Delimiter) Microsoft.PowerShell.Management\\Get-Item -LiteralPath $Delimiter }\n"
+                   "Get-Content -LiteralPath ignored -Delimiter 'function:LocalProbe'\n", ["unproven-binding"]),
+            "a5-text": ("[scriptblock]$b = 'Write-Output 7'\n", ["unproven-binding"]),
+            "a5-second-store": ("[scriptblock]$b = { Write-Output 7 }\n$b = 'Write-Output 8'\n", ["unproven-binding"]),
+            "a5-literal": ("[scriptblock]$b = { Write-Output 7 }\n", []),
+            "a6": ("Start-Job ([string]{.\\Fixture.ps1})\n", ["unproven-binding"]),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-r5p7-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (body, _) in rows.items():
+                (td / f"p7-{label}.ps1").write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"p7-{label}.ps1" for label in rows])
+            (td / "Aliases.psm1").write_text("Set-Alias ReadFixture Get-Module\nExport-ModuleMember -Alias ReadFixture\n", encoding="utf-8")
+            (td / "p7-a7.ps1").write_text(f"Import-Module '{td / 'Aliases.psm1'}' -Prefix 'Review-'\nReview-ReadFixture\n"
+                                          "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            a7 = run_scan(modules=[td / "Extractor.psm1", td / "Aliases.psm1"], splice_sources=[td / "p7-a7.ps1"])
+            (td / "P.psm1").write_text("function Get-Module { 7 }\nExport-ModuleMember -Function Get-Module\n", encoding="utf-8")
+            (td / "p7-a8.ps1").write_text(f"Import-Module '{td / 'P.psm1'}' -Prefix '\u017f'\nfunction Get-SModule {{ 9 }}\n$v = Get-SModule\n"
+                                          "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            a8 = run_scan(modules=[td / "Extractor.psm1", td / "P.psm1"], splice_sources=[td / "p7-a8.ps1"])
+        for label, (_, want) in rows.items():
+            with self.subTest(row=label):
+                self.assertEqual(self.call_tokens(result, f"p7-{label}.ps1"), want, describe(result["splicedViolations"]))
+        with self.subTest(row="a7"):
+            self.assertEqual(self.call_tokens(a7, "p7-a7.ps1"), ["unproven-binding"], describe(a7["splicedViolations"]))
+        with self.subTest(row="a8"):
+            self.assertEqual(self.call_tokens(a8, "p7-a8.ps1"), [], describe(a8["splicedViolations"]))
+
     def test_the_data_member_allowlist_and_the_header_block_are_pinned(self) -> None:
         text = SCANNER.read_text(encoding="ascii")
         members = ", ".join(f"'{m}'" for m in ENGINE_DATA_MEMBERS)
