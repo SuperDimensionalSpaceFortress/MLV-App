@@ -43,8 +43,8 @@ PARKED_NOTE_WIDTHS entry that fits) and docs/roadmap.md keeps the heading with o
 parked backlog. The tier is the single file's (render()), so docs/roadmap.md above that heading is the single file's text. `--check`
 then compares both files. Without --parked-out, an existing <out stem>-parked<out suffix> beside --out is used as the parked file
 (a split pair stays split); with none, the output is the single file it always was (the hub's untracked live copy). --out and
---parked-out must be distinct files on one volume, and neither may be the --card-queue file (exit 2). Both files are written or
-neither is.
+--parked-out must be distinct files with a relative path between them, and neither may be the --card-queue file (exit 2). Both
+files are written in place, or a failed write restores the old bytes and says which file, if any, it could not restore.
 
 Usage:
     py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md --parked-out docs/roadmap-parked.md
@@ -596,7 +596,17 @@ def render_split(data: dict, parked_link: str = "roadmap-parked.md", main_link: 
     """(main text, parked text) for --parked-out; the links are relative paths. The tier is render()'s (r2 A1): the main file is the
     single file's text up to the "Parked with reason" heading plus one pointer line, and the parked file is that tier's section, every
     line of it, under its own header and generated_from line, with the notes cut to the widest PARKED_NOTE_WIDTHS entry that fits."""
+    def main_fits(text: str) -> bool:
+        return _budget_size(_main_text(_split_at_parked(text)[0], parked_link)) <= ROADMAP_BUDGET_BYTES
+
     tier = _choose(data, lambda text: _budget_size(text) <= ROADMAP_BUDGET_BYTES)
+    if not main_fits(tier()):
+        # (r2 pass 2 A4) the pointer line can cost more than the section it replaces (no parks, no scope notes), so a single file a few
+        # bytes under budget gave a main file over it. Only then is the first tier whose MAIN file fits taken instead; in every other
+        # case the tier is render()'s, so the main file matches the single file above the parked heading.
+        smaller = _choose(data, main_fits)
+        if main_fits(smaller()):
+            tier = smaller
     main = _main_text(_split_at_parked(tier())[0], parked_link)
     for width in PARKED_NOTE_WIDTHS:
         section = _split_at_parked(tier(note_max=width))[1]
@@ -624,36 +634,38 @@ def _same_file(a: Path, b: Path) -> bool:
 
 
 def _write_all(files: list) -> None:
-    """Write every (path, text) or change none of them (r2 A6). Each text is staged in a new file beside its target, and the old bytes
-    of every target are read, before any target changes; the targets are then replaced in order, and when a later replace fails the
-    earlier targets get their old bytes back (or are removed when they did not exist), so a failure never leaves the new main file with
-    an old parked file. One board writer renders the pair; two concurrent renders into one pair are not serialized."""
-    staged, done = [], []
+    """Write every (path, text) in place, or leave every file as it was (r2 A6; pass 2 A1-A3, A6, A8). In place, as the single-file
+    write always was: no staging file (no name to collide with, no longer path), and a hard or symbolic link keeps pointing at the
+    written file. The old bytes of every target are read before any write. When a later write fails, or the run is interrupted, every
+    file already touched gets its old bytes back (removed when it did not exist); when that restore fails too, the message names each
+    file left changed. A reader during the write can see one new file and one old one: one board writer renders the pair, and the parity
+    test compares the two generated_from lines of the committed pair."""
+    names = ", ".join(str(p) for p, _ in files)
+    try:
+        old = [path.read_bytes() if path.exists() else None for path, _ in files]
+    except OSError as exc:
+        _die("could not read %s before writing (%s); no output file was changed" % (names, exc))
+    touched = []
     try:
         for path, text in files:
-            tmp = path.with_name(".%s.render-%d.tmp" % (path.name, os.getpid()))
-            staged.append(tmp)
-            tmp.write_bytes(text.encode("utf-8"))
-        old = [path.read_bytes() if path.exists() else None for path, _ in files]
-        try:
-            for (path, _), tmp, before in zip(files, staged, old):
-                os.replace(tmp, path)
-                done.append((path, before))
-        except OSError:
-            for path, before in reversed(done):
+            touched.append(path)   # before the write: a write that failed halfway is restored too
+            path.write_bytes(text.encode("utf-8"))
+    except BaseException as exc:
+        changed = []
+        for path, before in reversed(list(zip(touched, old))):
+            try:
                 if before is None:
-                    path.unlink()
+                    if path.exists():
+                        path.unlink()
                 else:
                     path.write_bytes(before)
-            raise
-    except OSError as exc:
-        _die("could not write %s (%s); no output file was changed" % (", ".join(str(p) for p, _ in files), exc))
-    finally:
-        for tmp in staged:
-            try:
-                tmp.unlink()
             except OSError:
-                pass
+                changed.append(str(path))
+        if not isinstance(exc, OSError):
+            raise
+        if changed:
+            _die("could not write %s (%s), and restoring the old bytes failed: CHANGED %s" % (names, exc, ", ".join(changed)))
+        _die("could not write %s (%s); no output file was changed" % (names, exc))
 
 
 def _stale(path: Path, text: str) -> str:
@@ -884,6 +896,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.out is None:
         ap.error("--out is required unless --drain-line")
+    for flag, value in (("--out", args.out), ("--parked-out", args.parked_out)):
+        if value is not None and not value.name:   # (r2 pass 2 A7) "--out=" is Path("."): a folder, not a file
+            ap.error("%s must name a file" % flag)
     if _same_file(args.out, args.card_queue):   # (r2 A5 sibling, pre-existing) the render would overwrite the queue it was read from
         ap.error("--out must name a different file than --card-queue")
     parked_out = args.parked_out
@@ -902,6 +917,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--out and --parked-out need a relative link between them (same volume): %s, %s" % (args.out, parked_out))
         main_text, parked_text = render_split(data, *links)
         files = [(args.out, main_text), (parked_out, parked_text)]
+        if _budget_size(main_text) > ROADMAP_BUDGET_BYTES:
+            print("render_roadmap: warning: %s is over its %d-byte budget in every tier" % (args.out, ROADMAP_BUDGET_BYTES), file=sys.stderr)
         if _budget_size(parked_text) > PARKED_BUDGET_BYTES:
             print("render_roadmap: warning: %s is over its %d-byte budget at the narrowest note width %d; the note cut dropped "
                   "no line" % (parked_out, PARKED_BUDGET_BYTES, PARKED_NOTE_WIDTHS[-1]), file=sys.stderr)

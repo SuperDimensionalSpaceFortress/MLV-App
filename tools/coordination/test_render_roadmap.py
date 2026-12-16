@@ -2010,20 +2010,90 @@ class ParkedSplitTests(unittest.TestCase):
         newer["generated_utc"] = "2026-12-16T15:00:00Z"
         (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
         before = (out.read_bytes(), parked.read_bytes())
-        real_replace, calls = os.replace, []
+        for failure in (PermissionError("denied (test)"), KeyboardInterrupt()):   # (pass 2 A3) an interrupt is restored too
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(Path, "write_bytes", self.failing_write(parked, failure)):
+                    if isinstance(failure, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.cli_again_code(out, parked)
+                    else:
+                        code, err = self.cli_again_code(out, parked)
+                        self.assertEqual(code, 2)
+                        self.assertIn("no output file was changed", err)
+                self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"])
 
-        def replace_failing_second(src, dst):
-            calls.append(dst)
-            if len(calls) == 2:
+    @staticmethod
+    def failing_write(target: Path, failure: BaseException, restore_fails: Path = None):
+        """A Path.write_bytes that raises `failure` on the first write to `target` (and on every write to `restore_fails`)."""
+        real, state = Path.write_bytes, {"failed": False}
+
+        def write_bytes(self_path, data):
+            if self_path == restore_fails:
+                raise PermissionError("restore denied (test)")
+            if self_path == target and not state["failed"]:
+                state["failed"] = True
+                raise failure
+            return real(self_path, data)
+        return write_bytes
+
+    def test_a2_pass2_a_failed_restore_names_the_file_left_changed(self) -> None:
+        """r2 pass 2 A2: when the restore of the main file fails too, the message must not say nothing changed."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        newer = self.board(152)
+        newer["generated_utc"] = "2026-12-16T15:00:00Z"
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        real, calls = Path.write_bytes, []
+
+        def write_bytes(self_path, data):
+            calls.append(self_path)
+            if self_path == parked or (self_path == out and len(calls) > 1):   # parked fails, then the restore of main fails
                 raise PermissionError("denied (test)")
-            return real_replace(src, dst)
+            return real(self_path, data)
 
-        with mock.patch.object(render_roadmap.os, "replace", replace_failing_second):
+        with mock.patch.object(Path, "write_bytes", write_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
-        self.assertIn("no output file was changed", err)
-        self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
-        self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"], "no temp file left")
+        self.assertNotIn("no output file was changed", err)
+        self.assertIn(str(out), err.split("CHANGED ", 1)[1])   # the parked restore fails here too, so both are named
+
+    def test_a6_pass2_a_linked_output_is_written_through_the_link(self) -> None:
+        """r2 pass 2 A6: the single-file write updated the file behind a hard link; a replace would have cut the link."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        published, out = Path(tmp.name) / "published.md", Path(tmp.name) / "roadmap.md"
+        published.write_bytes(b"old\n")
+        os.link(published, out)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out)]), 0)
+        self.assertEqual(published.read_bytes(), render_roadmap.render(load_fixture()).encode("utf-8"))
+
+    def test_a7_pass2_an_empty_output_name_is_a_typed_refusal(self) -> None:
+        """r2 pass 2 A7: '--out=' is Path('.'), and with_name() raised ValueError (a traceback, exit 1)."""
+        for argv in (["--out="], ["--out=", "--check"], ["--out", "x.md", "--parked-out="]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    render_roadmap.main(["--card-queue", str(FIXTURE), *argv])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("must name a file", err.getvalue())
+
+    def test_a4_pass2_a_single_file_that_fits_gives_a_main_file_that_fits(self) -> None:
+        """r2 pass 2 A4: the pointer line costs more than an empty parked section, so a single file a few bytes under budget gave a main
+        file over it. Swept across the budget edge: open product rows with long chains, no parks, no scope notes."""
+        edge_seen = 0
+        for n in range(60, 90):
+            rows = [row("CARD-%03d-%s" % (i, "A" * 95), "queued", "2026-11-01", priority=1, order_chain={"chain": "X" * 90, "index": 1})
+                    for i in range(n)]
+            data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T15:09:35Z", "rows": rows}
+            single = render_roadmap._budget_size(render_roadmap.render(data))
+            main = render_roadmap._budget_size(render_roadmap.render_split(data)[0])
+            if single <= ROADMAP_BUDGET_BYTES:
+                with self.subTest(open_rows=n, single=single):
+                    self.assertLessEqual(main, ROADMAP_BUDGET_BYTES)
+                edge_seen += single > ROADMAP_BUDGET_BYTES - 200
+        self.assertGreater(edge_seen, 0, "the sweep must reach a single file within 200 bytes of the budget")
 
     def cli_again_code(self, out: Path, parked: Path, *extra: str) -> tuple:
         """cli_again, with a SystemExit (a _die or argparse refusal) read as its exit code: (exit code, stderr)."""
