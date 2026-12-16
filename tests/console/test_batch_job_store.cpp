@@ -1145,8 +1145,8 @@ TEST(BatchWorkerPool, AnUnprovenTreeAsksNoFurtherNameAndADecidedNameIsNotAskedTw
     ASSERT_TRUE(BatchWorkerPool::pendingRetry(gone, &askMember, &g, neverSpent));
     ASSERT_TRUE(!BatchWorkerPool::shouldAskName(gone, 4104, false));
     ASSERT_TRUE(BatchWorkerPool::shouldAskName(gone, 4108, false));
-    ASSERT_TRUE(BatchWorkerPool::pendingRetry(gone, &askMember, &g, neverSpent)); /* a new probe starts a new record */
-    ASSERT_TRUE(BatchWorkerPool::shouldAskName(gone, 4104, false));
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(gone, &askMember, &g, neverSpent));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(gone, 4104, false)); /* r5 (adversary d1a4e189 A1): the record lasts */
 }
 
 /* r3, adversary 247cfe7d A3 (the json's input): job J is paused (stop). Its first kill census, after a successful freeze,
@@ -1468,8 +1468,91 @@ TEST(BatchWorkerPool, ALostJobRecordThatCannotBeMadeNeverThrowsAndRefusesEveryJo
     ASSERT_TRUE(BatchWorkerPool::recordLostJob(ok, okUnrecorded, QStringLiteral("Shot-1"), &BatchWorkerPool::appendLostJob));
     ASSERT_TRUE(!okUnrecorded);
     ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(ok, false, QStringLiteral("Shot-1")));
-    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(ok, false, QStringLiteral("shot-1")));
     ASSERT_TRUE(BatchWorkerPool::mayStartAgain(ok, false, QStringLiteral("shot-2")));
+}
+
+/* r5, adversary d1a4e189 A3 (the json's input): the accepted queue job GPU-PROOF-CPU loses its tree; a later verification
+ * of a different job needs the fixed proof stage gpu-proof-cpu. The id guard compares exactly, so the unrelated proof
+ * stage is not refused (the alias and fresh-id routes of 9ed5ad9f A5 are owed a guard keyed by output). */
+TEST(BatchWorkerPool, ALostUserJobNeverRefusesAProofStageThatDiffersInCase)
+{
+    QStringList lost;
+    lost << QStringLiteral("GPU-PROOF-CPU") << QStringLiteral("GPU-PROOF-GPU");
+    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, false, QStringLiteral("gpu-proof-cpu")));
+    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, false, QStringLiteral("gpu-proof-gpu")));
+    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(lost, false, QStringLiteral("GPU-PROOF-CPU")));
+}
+
+namespace {
+struct GuardedStep
+{
+    int ran = 0;
+    bool doThrow = false;
+};
+void guardedStep(void *context)
+{
+    GuardedStep *s = static_cast<GuardedStep *>(context);
+    ++s->ran;
+    if (s->doThrow) throw std::bad_alloc();
+}
+}
+
+/* r5, adversary d1a4e189 A2 (the json's input): the first unconfirmed release of Shot-1; the loss append and the line's
+ * formatting succeed, and the directly connected BatchManager slot throws bad_alloc on its first QHash allocation. The
+ * step is run guarded, so nothing leaves it and jobFinished still follows. */
+TEST(BatchWorkerPool, AThrowingLossLogStepNeverSkipsWhatFollows)
+{
+    GuardedStep ok;
+    ASSERT_TRUE(BatchWorkerPool::runGuarded(&guardedStep, &ok));
+    ASSERT_EQ(1, ok.ran);
+    GuardedStep bad;
+    bad.doThrow = true;
+    bool threw = false;
+    bool completed = true;
+    try { completed = BatchWorkerPool::runGuarded(&guardedStep, &bad); }
+    catch (...) { threw = true; }
+    ASSERT_TRUE(!threw);
+    ASSERT_TRUE(!completed);
+    ASSERT_EQ(1, bad.ran);
+}
+
+/* r5, adversary d1a4e189 A1 (the json's input): the port gives NEW_PROCESS(4104), 31 distinct names 4108..4228, then a
+ * second NEW_PROCESS(4104). The first 4104 is decided gone (87); before the next probe an unrelated process reuses 4104
+ * and denies every open. The decision record lasts for the tree, and a full record defers no name past the probe, so the
+ * duplicate is never asked in any later probe and nothing is lost. Boundary sibling: the 256th packet is a duplicate at
+ * 95 ms of 100: only asks count toward the batch, so it does not end it. */
+TEST(BatchWorkerPool, ADecidedNameStaysDecidedAcrossProbesAndAFullRecordDefersNoName)
+{
+    BatchWorkerPool::PendingNames p;
+    ASSERT_TRUE(BatchWorkerPool::noteDecided(p, 4104));
+    for (int i = 1; i < BatchWorkerPool::PendingNames::capacity; ++i)
+        ASSERT_TRUE(BatchWorkerPool::noteDecided(p, 4104 + 4 * i));
+    ASSERT_EQ((int)BatchWorkerPool::PendingNames::capacity, p.decidedCount);
+    ASSERT_TRUE(BatchWorkerPool::mayReadName(p)); /* a full record leaves nothing on the port */
+    MemberAsks m;
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(p, &askMember, &m, neverSpent)); /* the next probe */
+    ASSERT_EQ(0, m.asks);
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(p, 4104, false));
+    ASSERT_TRUE(!BatchWorkerPool::skippedNameHoldsProbe(p, 4104));
+    ASSERT_TRUE(BatchWorkerPool::shouldAskName(p, 9000, false)); /* a new name is asked, unrecorded */
+    ASSERT_TRUE(!BatchWorkerPool::noteDecided(p, 9000));
+
+    BatchWorkerPool::PendingNames full;
+    for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(full, 8000 + 4 * i));
+    ASSERT_TRUE(!BatchWorkerPool::mayReadName(full)); /* an undecided name could not be kept: left on the port */
+
+    const int asksCap = BatchWorkerPool::maxAsksPerCall, readsCap = BatchWorkerPool::maxReadsPerCall;
+    int points = 0;
+    for (int asks : { 0, 1, asksCap - 1, asksCap })
+        for (int reads : { 0, 255, 256, 257, readsCap - 1, readsCap })
+        {
+            if (asks > reads) continue;
+            ASSERT_EQ(asks >= asksCap || reads >= readsCap, BatchWorkerPool::batchOver(asks, reads));
+            ++points;
+        }
+    ASSERT_TRUE(!BatchWorkerPool::batchOver(0, 256)); /* the 256th packet a duplicate: the batch goes on */
+    ASSERT_TRUE(points > 0);
 }
 
 /* r5, adversary 9ed5ad9f A6 start() sibling (the json's input): the job and the port are created, then the attribute

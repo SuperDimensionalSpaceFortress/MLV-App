@@ -108,6 +108,23 @@ void deleteWinAttributeList( void *attributes )
 } // namespace
 #endif
 
+namespace {
+/* r5 (adversary d1a4e189 A2): the unconfirmed-release log line, emitted through BatchWorkerPool::runGuarded */
+struct LossLog
+{
+    BatchWorkerPool *pool;
+    const QString *jobId;
+    qint64 heldMs;
+};
+
+void emitLossLog( void *context )
+{
+    const LossLog *log = static_cast<const LossLog *>( context );
+    emit log->pool->jobLog( *log->jobId, QStringLiteral("batch: the job's process tree could not be confirmed gone after %1 ms; "
+                                                      "its slot is given back unconfirmed").arg( log->heldMs ) );
+}
+} // namespace
+
 BatchWorkerPool::BatchWorkerPool( QObject *parent )
     : QObject( parent )
     , m_program( QCoreApplication::applicationFilePath() )
@@ -376,7 +393,9 @@ bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide
         if( unproven ) *unproven = true;
         return false;
     }
-    pending.decidedCount = 0; /* r3 (adversary 247cfe7d A5): a new probe, a new record of the names decided in it */
+    /* r3 (adversary 247cfe7d A5) recorded the names decided in a probe. r5 (adversary d1a4e189 A1): the record lasts for
+     * the tree, never reset per probe. Every probe runs after the kill's freeze, so a pid decided gone names no member
+     * later; a duplicate read in a later probe, its pid since reused outside the job, is not asked (and denied) again. */
     int i = 0;
     while( i < pending.count )
     {
@@ -485,8 +504,35 @@ bool BatchWorkerPool::mayStartAgain( const QStringList &lostJobIds, bool unrecor
 {
     /* r5 (adversary 9ed5ad9f A6): a loss that could not be recorded cannot be told apart from any job, so none starts */
     if( unrecorded ) return false;
-    /* r5 (adversary 9ed5ad9f A5 alias): Windows storage ignores case, so the store's ids do too (BatchJobStore::sameJobId) */
-    return !lostJobIds.contains( jobId, Qt::CaseInsensitive ); /* r4 (adversary 6d317a6a A1) */
+    /* r5 (adversary d1a4e189 A3): an exact compare. A case-insensitive one took a user job GPU-PROOF-CPU for the fixed proof
+     * stage gpu-proof-cpu; the alias and fresh-id routes (9ed5ad9f A5) need a guard keyed by output, not by id. */
+    return !lostJobIds.contains( jobId ); /* r4 (adversary 6d317a6a A1) */
+}
+
+bool BatchWorkerPool::runGuarded( void ( *step )( void *context ), void *context )
+{
+    /* r5 (adversary d1a4e189 A2): a step on the loss path (the log line and its directly connected slots) never skips
+     * what follows it (jobFinished) */
+    try
+    {
+        step( context );
+        return true;
+    }
+    catch( ... )
+    {
+        return false;
+    }
+}
+
+bool BatchWorkerPool::mayReadName( const PendingNames &pending )
+{
+    /* r5 (adversary d1a4e189 A1): only a full pending list leaves names on the port (one undecided could not be kept) */
+    return countsValid( pending ) && pending.count < PendingNames::capacity;
+}
+
+bool BatchWorkerPool::batchOver( int asks, int reads )
+{
+    return asks >= maxAsksPerCall || reads >= maxReadsPerCall; /* r5 (adversary d1a4e189 A1) */
 }
 
 bool BatchWorkerPool::skippedNameHoldsProbe( const PendingNames &pending, quint32 pid )
@@ -642,12 +688,16 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
     bool pendingClear = pendingRetry( child.pending, &decideMember, &context, spent, &child.unproven );
     if( !child.port || spent() ) return pendingClear && !spent();
     HANDLE port = static_cast<HANDLE>( child.port );
-    for( int n = 0; n < 256; ++n )
+    int asks = 0;
+    for( int reads = 0; ; ++reads )
     {
         if( spent() ) return false;
-        if( child.pending.count >= PendingNames::capacity ) return false; /* left on the port until there is room */
-        /* r4 (adversary 6d317a6a A3): nor is a name read while no direct decision could be recorded */
-        if( child.pending.decidedCount >= PendingNames::capacity ) return false;
+        /* r5 (adversary d1a4e189 A1): the batch bounds the asks; a duplicate or other message costs none, so one at the
+         * boundary never ends the batch. A total bound keeps the UI thread's work per call finite. */
+        if( batchOver( asks, reads ) ) return false;
+        /* left on the port until there is room. r5 (adversary d1a4e189 A1): a full decision record no longer defers a
+         * name across a probe; the name is asked, unrecorded (mayReadName). */
+        if( !mayReadName( child.pending ) ) return false;
         DWORD message = 0;
         ULONG_PTR key = 0;
         LPOVERLAPPED overlapped = nullptr;
@@ -667,6 +717,7 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
             if( skippedNameHoldsProbe( child.pending, pid ) ) pendingClear = false;
             continue;
         }
+        ++asks;
         if( addMember( child, pid, spent ) == MemberCheck::Undecided )
         {
             if( spent() ) return false; /* r3 A2: the name is kept below only when the ask was not cut short */
@@ -674,10 +725,9 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
             pendingClear = false;
             continue;
         }
-        noteDecided( child.pending, pid ); /* r4 (adversary 6d317a6a A3): room was checked above, so it is recorded */
+        noteDecided( child.pending, pid ); /* r4 (adversary 6d317a6a A3); r5: a full record leaves it unrecorded */
         ++child.membersSeen;
     }
-    return false;
 #else
     Q_UNUSED( child );
     Q_UNUSED( spent );
@@ -1092,17 +1142,10 @@ void BatchWorkerPool::settle( const QString &jobId )
         m_treeLost = true; /* every later stopAndWaitAll reports false, so shutdown keeps its scratch folders */
         /* r4 (adversary 6d317a6a A1): never started again by this pool */
         recordLostJob( m_lostJobIds, m_lostUnrecorded, jobId, &appendLostJob );
-        QString line;
-        try /* r5 (adversary 9ed5ad9f A6): the record is gone already; an allocation here never skips jobFinished */
-        {
-            line = QStringLiteral("batch: the job's process tree could not be confirmed gone after %1 ms; its slot "
-                                  "is given back unconfirmed").arg( heldMs );
-        }
-        catch( ... )
-        {
-            line.clear();
-        }
-        if( !line.isEmpty() ) emit jobLog( jobId, line );
+        /* r5 (adversary 9ed5ad9f A6, d1a4e189 A2): the record is gone already; neither the line's allocation nor a slot
+         * connected to jobLog that throws skips jobFinished below */
+        LossLog log = { this, &jobId, heldMs };
+        runGuarded( &emitLossLog, &log );
     }
     if( child.process )
     {

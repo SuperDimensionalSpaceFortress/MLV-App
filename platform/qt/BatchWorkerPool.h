@@ -144,8 +144,8 @@ public:
     static void finishedReport( SettleStep step, int exitCode, bool normalExit, bool stopping, int *reportExit,
                                 bool *reportStopped );
     /* r4 (adversary 6d317a6a A1): a job whose tree was given back unconfirmed is not started again by this pool, so a
-     * resume never writes beside what may still run of the earlier run. r5 (adversary 9ed5ad9f A5/A6): ids compare
-     * without case, as the store's do, and a loss that could not be recorded refuses every job (public for tests). */
+     * resume never writes beside what may still run of the earlier run. r5 (adversary 9ed5ad9f A6): a loss that could not
+     * be recorded refuses every job. Ids compare exactly (d1a4e189 A3); a guard keyed by output is owed (public for tests). */
     static bool mayStartAgain( const QStringList &lostJobIds, bool unrecorded, const QString &jobId );
     /* r4 (adversary 6d317a6a A3): records a name the port decided directly (held or gone) in this probe, so a duplicate is
      * not asked again in it; false once the record is full, and the caller then leaves the rest on the port for the next
@@ -168,6 +168,18 @@ public:
     static bool recordLostJob( QStringList &lostJobIds, bool &unrecorded, const QString &jobId,
                                void ( *append )( QStringList &lostJobIds, const QString &jobId ) );
     static void appendLostJob( QStringList &lostJobIds, const QString &jobId );
+    /* r5 (adversary d1a4e189 A2): runs one step of the loss path; whatever it throws (an allocation, or a slot connected
+     * to a signal it emits) stays here, so the steps after it still run. Returns whether it completed (public for tests). */
+    static bool runGuarded( void ( *step )( void *context ), void *context );
+    /* r5 (adversary d1a4e189 A1): whether readNews may take one more name off the port. Only a full pending list (an
+     * undecided name could not be kept) leaves names there; a full decision record does not, since deferring a name past
+     * the probe would let its pid be reused before it is read (public for tests). */
+    static bool mayReadName( const PendingNames &pending );
+    /* r5 (adversary d1a4e189 A1): whether one readNews call has done its share. It counts asks (each an OpenProcess)
+     * toward maxAsksPerCall; a duplicate or another message costs no ask, so one at the boundary never ends the batch.
+     * maxReadsPerCall bounds the reads in all (public for tests). */
+    enum { maxAsksPerCall = 256, maxReadsPerCall = 4096 };
+    static bool batchOver( int asks, int reads );
     /* r5 (adversary 9ed5ad9f A6, start() sibling): the job, port and attribute list start() acquires before the child
      * owns them. Whatever is still held when it goes out of scope (an early return or an exception) is released with
      * closeHandle and deleteList; handOver() gives them to the child (public for tests, with counting closers). */
