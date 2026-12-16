@@ -97,7 +97,7 @@ def main():
     app, root = args.exe.resolve(), args.out.resolve()
     require(re.fullmatch('[0-9a-f]{40}', args.source), 'full source SHA required')
     require(digest(args.clip) == CLIP, 'requires tracked fixture')
-    require(shutil.disk_usage(root.parent).free > 24 * 1024**3, 'projected disk floor')
+    require(shutil.disk_usage(root.parent).free >= 24 * 1024**3, 'projected disk floor')
     require((app.parent / 'platforms/qwindows.dll').is_file(), 'missing Windows platform plugin')
     root.mkdir()
     staged_clip = root / 'input.MLV'
