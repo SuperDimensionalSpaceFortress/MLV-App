@@ -876,9 +876,15 @@ function Complete-BoundedOutputDrain {
         try { [void][System.Threading.Tasks.Task]::WaitAll($both, 2000) } catch { }
     }
     $enc = [System.Text.UTF8Encoding]::new($false)
-    $outText = try { $enc.GetString($OutBuf.ToArray()) } catch { '' }
-    $errText = try { $enc.GetString($ErrBuf.ToArray()) } catch { '' }
-    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen }
+    # NARROWED-1 r6 (adversary A4, A5): the text is what the lane receipts keep, so an invalid byte is still decoded with
+    # replacement characters, but it is FLAGGED (lossy), and so is a copy that ended in a fault or a cancellation (a completed
+    # task is not a clean EOF): neither may prove a NO-ANSWER kind. A faulted read is also a read that did not reach EOF.
+    $strict = [System.Text.UTF8Encoding]::new($false, $true)
+    $lossy = $false
+    $outText = try { $strict.GetString($OutBuf.ToArray()) } catch { $lossy = $true; try { $enc.GetString($OutBuf.ToArray()) } catch { '' } }
+    $errText = try { $strict.GetString($ErrBuf.ToArray()) } catch { $lossy = $true; try { $enc.GetString($ErrBuf.ToArray()) } catch { '' } }
+    $faulted = [bool]($OutTask.IsFaulted -or $OutTask.IsCanceled -or $ErrTask.IsFaulted -or $ErrTask.IsCanceled)
+    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; faulted = $faulted; lossy = $lossy }
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -2335,6 +2341,8 @@ $scratchDir = $null
 # A PROVIDER REFUSAL is a third outcome beside ran/threw: the child exited cleanly and
 # the provider did no work. Detected from raw output after harvest; see lane-provider-refusal.ps1.
 $providerRefusal = $null
+# NARROWED-1 r3: the provider-event kind that produced $providerRefusal, if any; the finally reads it on every path.
+$providerEventKind = $null
 # Set at the top of the try; initialised here so the finally's receipt never reads an unset variable.
 $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
@@ -3196,6 +3204,9 @@ if ($cfg.engine -eq 'claude' -and (Test-Path -LiteralPath $hostDrainPath)) {
     $hostDrain = try { [System.IO.File]::ReadAllText($hostDrainPath) | ConvertFrom-Json } catch { [pscustomobject]@{ unreadable = $true } }
 }
 $outputDrainTimedOut = [bool]($drain.timedOut -or $null -ne $hostDrain)
+# NARROWED-1 r6 (adversary A4, A5): the evidence the classifier may read from is COMPLETE only when both pipes reached a clean EOF
+# (no open drain, no faulted or cancelled copy) and neither stream held an invalid UTF-8 byte.
+$outputEvidenceIncomplete = [bool]($outputDrainTimedOut -or $drain.faulted -or $drain.lossy)
 $outputDrain = [ordered]@{
     graceMs = $OUTPUT_DRAIN_GRACE_MS
     runnerStdoutOpen = [bool]$drain.stdoutOpen; runnerStderrOpen = [bool]$drain.stderrOpen
@@ -3216,7 +3227,18 @@ if ($cfg.engine -eq 'codex') {
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
-$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt
+# PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r2 (adversary A1): a NO-ANSWER kind (the content filter) is proven by a provider
+# EVENT of this run -- the codex session rollout named by the stderr header's session id and started after $startedUtc --
+# never by stderr text, which tool output can forge. A timed-out run is never read (the runner, not the provider, ended it).
+# r2 pass 1 (adversary A2): an answered run, or a stderr naming no NO-ANSWER kind, never touches the sessions dir.
+# NARROWED-1 r2 (adversary pass on c998a5d6 A6): nor does a run whose runner failure is already decided ($failure, e.g. an
+# unverifiable image snapshot): a provider event would turn that failed receipt into refused/125.
+# NARROWED-1 r3 (r2 A3): nor does a run whose image hold release is uncertain (the finally types that as a failure).
+# NARROWED-1 r6 (sol r5 T-03): nor does a run whose output drain did not reach EOF ($outputDrainTimedOut: a descendant still holds
+# a pipe). The captured stderr is then a prefix of the run's, and the stdout/answer may be one too: a prefix that carries a header,
+# the refusal line and a footer is not terminal evidence, so the NO-ANSWER kind is neither looked up nor read.
+$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut -and -not $failure -and -not $outputEvidenceIncomplete -and ($null -eq $imageHoldRelease -or [string]$imageHoldRelease -ceq 'released')) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
+$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt -TimedOut:$timedOut -OutputIncomplete:$outputEvidenceIncomplete -ProviderEventKind $providerEventKind
 # K4-ANSWER-END
 
 $final = ''
@@ -3537,6 +3559,13 @@ if ([string]$codexDirectChildStop -like 'uncertain:*') {
     $stopProblem = "codex-direct-child-${codexDirectChildStop}: the codex child or a descendant may have outlived this lane"
     $failure = if ($failure) { "$failure | $stopProblem" } else { $stopProblem }
 }
+# NARROWED-1 r3 (r2 A3, pass on e1ec1c42 A1): the runner's own outcome can be decided AFTER the provider-event lookup (the
+# uncertain image release above, a throw in the answer fallback write, a TimeoutException in the catch). A refusal proven only
+# by the provider event then yields: the receipt is failed or timed out, and the exit follows it, never 125. Every $failure
+# and $timedOut assignment of this script precedes this statement.
+# NARROWED-1-OUTCOME-OUTRANKS-EVENT-BEGIN
+if ($null -ne $providerRefusal -and $null -ne $providerEventKind -and ($null -ne $failure -or $timedOut)) { $providerRefusal = $null }
+# NARROWED-1-OUTCOME-OUTRANKS-EVENT-END
 # Cleanup must precede all receipt construction and I/O, including exceptional
 # startup paths. Failure to write evidence cannot keep a provider running.
 if ($jobHandle -ne [IntPtr]::Zero) {
@@ -3759,6 +3788,31 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
     }
 }
 $workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
+# NARROWED-1 r1 (adversary pass 2 A1): the unconfirmed refusal-lookup children are read ONCE, here, by List.ToArray()
+# under a try. @($list) inside the receipt literal throws "Argument types do not match" on some pwsh builds, which lost
+# the whole receipt; a read failure now records itself instead of the list.
+# NARROWED-1-UNCONFIRMED-BEGIN
+$refusalLookupUnconfirmed = @()
+try {
+    if ($null -ne $script:LANE_BOUNDED_CHILD_UNCONFIRMED) {
+        $refusalLookupUnconfirmed = @(foreach ($u in $script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray()) {
+            # NARROWED-1 r6 (sol r5 F-02/DC-06): a start that overran also carries what is known of it at THIS read: startState
+            # (pending | resolved | no-child | faulted) and lateKill (pending | returned | error: <text> | none). pid 0 with
+            # startState pending means "not identified yet", never "no child"; lateKill returned is not a confirmation of death.
+            if ($null -ne $u) {
+                # adversary A6: ONE observation (Snapshot) supplies all three, so a start that resolves mid-read cannot leave pid 0
+                # beside startState resolved
+                $snapProp = $u.PSObject.Properties['Snapshot']
+                $snap = if ($null -ne $snapProp) { $snapProp.Value } else { $null }
+                [ordered]@{ pid = $(if ($null -ne $snap) { [int]$snap.pid } else { [int]$u.Pid }); reason = [string]$u.Reason; detail = [string]$u.Detail; atUtc = ([datetime]$u.AtUtc).ToString('o')
+                    startState = $(if ($null -ne $snap) { [string]$snap.startState } else { '' }); lateKill = $(if ($null -ne $snap) { [string]$snap.lateKill } else { '' }) }
+            }
+        })
+    }
+} catch {
+    $refusalLookupUnconfirmed = @([ordered]@{ pid = 0; reason = 'unconfirmed-list-unreadable'; detail = [string]$_.Exception.Message; atUtc = '' })
+}
+# NARROWED-1-UNCONFIRMED-END
 $receipt = [ordered]@{
     schema       = 'mlv-app/fleet-lane-receipt/v1'
     # SAME KEY AT EVERY STAGE. A reader checks `state` once - reserved, complete or
@@ -3835,6 +3889,9 @@ $receipt = [ordered]@{
     # `complete` is false in that case even though `failure` is null -- the lane script did not
     # fail, the provider declined, and a reader must never mistake that for a verdict.
     providerRefusal = $providerRefusal
+    # NARROWED-1 r1 (adversary A6): a refusal-lookup child whose termination was not confirmed is named here (pid, reason,
+    # detail), so it stays inspectable after this runner exits and drops the last Process handle; empty when none.
+    refusalLookupUnconfirmed = $refusalLookupUnconfirmed
     containment  = $containment
     scratch      = $scratchDisposition
     bulkScratch  = $bulkScratch
