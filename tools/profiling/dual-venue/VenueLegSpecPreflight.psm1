@@ -73,6 +73,7 @@ public static class VenueLegSpecNative {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                System.Threading.Interlocked.Increment(ref TestSpecOpens);
                 b.Check("the open answered after the bound");   // r4 pass 7 A3: an open that returned late starts no identity query
                 // r4 (hosted ubuntu shards on a5eb9774/90f63156, test_dual_venue_paired_seek.BatchPreflightParityTests): the identity is a kernel32 query, so off Windows (the
                 // lease batch's preflight is unit-tested on Linux) the read answers its bytes with NO identity instead of failing every read as "not a JSON object"
@@ -105,6 +106,11 @@ public static class VenueLegSpecNative {
     // r8 (adversary d91632bc A1): offline test seam only, 0 in production: the next judgement on a pool thread (a read's or a census's worker) pauses this long INSIDE
     // the gate, once, so test_venue_chain_runner.py can hold the gate the way a descheduled worker would
     public static int TestJudgePauseMs;
+    // r9 (adversary 1da91301 A1): offline test seams only (0 in production; the counter is never read there): TestAfterJudgePauseMs pauses the next live judgement on a
+    // pool thread after its last give-up check (Bound.PauseAfterLiveJudgement), and TestSpecOpens counts the spec opens ReadWithin's worker made, so the test sees an open
+    // that started after its caller gave up
+    public static int TestAfterJudgePauseMs;
+    public static int TestSpecOpens;
     public static int BoundLeftMs(long capMs, long elapsedMs, long notAfterTicks, long nowTicks, long monoEnd, long monoNow, long monoFrequency, out bool wallSeen) {
         wallSeen = notAfterTicks > 0 && nowTicks >= notAfterTicks;
         if (wallSeen || elapsedMs >= capMs || (monoEnd > 0 && monoNow >= monoEnd)) { return 0; }
@@ -158,13 +164,23 @@ public static class VenueLegSpecNative {
                     left = Judge(out wall);
                     if (abandoned) { return 0; }
                     if (left <= 0) { byWall = wall; expired = true; }
+                    if (left > 0) { PauseAfterLiveJudgement(); }
                     return left;
                 } finally { System.Threading.Monitor.Exit(gate); }
             }
             if (expired || abandoned) { return 0; }
             left = Judge(out wall);
             if (left <= 0) { abandonedWall = wall; abandoned = true; }
+            if (left > 0) { PauseAfterLiveJudgement(); }
             return left;
+        }
+        // r9 (adversary 1da91301 A1): offline test seam only, 0 in production: the next LIVE judgement on a pool thread (a read's or a census's worker) pauses this long
+        // after its last give-up check and before it answers, once, so test_venue_chain_runner.py can deschedule a worker exactly where the adversary did
+        static void PauseAfterLiveJudgement() {
+            if (TestAfterJudgePauseMs > 0 && System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
+                int pause = System.Threading.Interlocked.Exchange(ref TestAfterJudgePauseMs, 0);
+                if (pause > 0) { System.Threading.Thread.Sleep(pause); }
+            }
         }
         public bool Over() {
             if (expired || abandoned) { return true; }
@@ -444,6 +460,12 @@ public static class VenueLegSpecNative {
     }
 }
 '@
+}
+
+function Get-VenueLegSpecNativeType {
+    # r9 (adversary 1da91301 A3): the native type THIS module reads through; callers and tests reach its members here, never by a literal type name
+    Initialize-VenueLegSpecNative
+    [type]'VenueLegSpecNative'
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -1264,4 +1286,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueGeneratorContractSha256, Get-VenueGeneratorShaArgs, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueGeneratorContractPaths, Get-VenueContractPathReparse
+Export-ModuleMember -Function Get-VenueLegSpecNativeType, Get-VenueLegSpecReadBoundSec,Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueGeneratorContractSha256, Get-VenueGeneratorShaArgs, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueGeneratorContractPaths, Get-VenueContractPathReparse

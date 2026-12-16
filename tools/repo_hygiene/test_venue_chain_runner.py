@@ -2586,6 +2586,80 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                     self.assertEqual(rc, 2, "a read whose worker was paused past the bound was not a timeout")
                     self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
 
+    def test_vpgvp1_r9_1da91301_a1_a_worker_paused_after_its_last_give_up_check_opens_nothing(self) -> None:
+        """adversary pass 1da91301 A1 (introduced): a worker that passed the give-up check after its judgement (JudgeAndLatch's `if (abandoned)`), then was descheduled
+        until its caller had given up and returned TIMEOUT, still answered its saved live remainder, passed Check and OPENED the spec. A live judgement is now answered
+        only when no end was latched meanwhile (Over() reads the sticky give-up again after the judgement returns), so that worker opens nothing. The pause is the native
+        offline seam TestAfterJudgePauseMs (one pause on the pool thread, after the last give-up check, before the answer; 0 in production) and TestSpecOpens counts the
+        worker's opens. Swept: the pause 0, 150, 400, 900 ms x the bound 50 and 200 ms (wall end 10 s away, as the adversary's input): the caller answers within its bound
+        plus two 50 ms slices plus 400 ms of process slack; a pause at least 150 ms past the bound is TIMEOUT (the cap's) with NO open; no pause reads the file once."""
+        p = self.case / "r9-1da91301-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, bound) for bound in (50, 200) for pause in (0, 150, 400, 900)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {bound})" for pause, bound in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSpecOpens = 0; $T::TestAfterJudgePauseMs = [int]$row[0]; "
+                "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                f"$rc = $T::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$ms = $sw.Elapsed.TotalMilliseconds; $T::TestAfterJudgePauseMs = 0; [Threading.Thread]::Sleep([int]$row[0] + 400); "
+                "$o.Add(@($rc, $ms, $w, $T::TestSpecOpens)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, bound), (rc, ms, wall, opens) in zip(rows, got):
+            with self.subTest(pause_ms=pause, bound_ms=bound):
+                self.assertLess(ms, bound + 2 * 50 + 400, f"the caller was held {ms:.0f} ms by a worker paused after its judgement")
+                if pause >= bound + 150:
+                    self.assertEqual(rc, 2, "a read whose worker was paused past the bound was not a timeout")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+                    self.assertEqual(opens, 0, "the worker opened the spec after its caller had given up and returned TIMEOUT")
+                elif pause == 0:
+                    self.assertEqual((rc, opens), (0, 1), "an unpaused read did not read the file once")
+
+    R9_A3_STALE_TYPE_PS = r"""
+param([string]$Src, [string]$Mod, [string]$Spec, [string]$Dir, [string]$Out)
+$ErrorActionPreference = 'Stop'
+# an OLDER build of the native type, compiled in this process before the reviewed module is imported (a long-lived host that imported the base module first)
+Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) { bytes = null; error = "stale"; return 1; } }'
+Import-Module $Mod -DisableNameChecking
+$res = [ordered]@{}
+$try = { param($name, $sb) $res[$name] = try { [string](& $sb) } catch { 'THROW ' + ($_.Exception.Message -replace '\s+', ' ') } }
+& $try 'read' { (Read-VenueLegSpecBytesWithin -Path $Spec -BoundSec 5).state }
+& $try 'census' { (Get-VenueChainOutputRefusal -SpecPaths @($Spec) -OutputFiles @((Join-Path $Dir 'chain.log')) -BoundSec 5).state }
+& $try 'write' { (Write-VenueChainOutput -Path (Join-Path $Dir 'w.txt') -Text 'x').state }
+& $try 'open' { $r = Open-VenueChainOutput -Path (Join-Path $Dir 'o.txt'); if ($r.stream) { $r.stream.Dispose() }; $r.state }
+& $try 'pin' { $r = Lock-VenueChainOutputName -Path (Join-Path $Dir 'p.txt'); if ($r.pin) { $r.pin.Dispose() }; $r.state }
+# the lease batch's reader body, lifted alone as its claim-guard worker receives it (it reads through the process-wide native type the module compiled)
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Read-SpecBytesWithin' }, $true)
+. ([scriptblock]::Create($f.Extent.Text))
+& $try 'batch' { (Read-SpecBytesWithin $Spec 5.0).state }
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Compress -InputObject $res))
+"""
+
+    def test_vpgvp1_r9_1da91301_a3_an_older_native_type_in_the_process_is_never_used(self) -> None:
+        """adversary pass 1da91301 A3 (introduced): Initialize-VenueLegSpecNative keyed on the type NAME only, so a process that had compiled an older VenueLegSpecNative
+        kept it and the reviewed module's nine-argument ReadWithin (the chain's read) and the batch's eight-argument one threw. The type is now named by a digest of its
+        own source (a namespace), so a module only ever reads through the type compiled from ITS source, and the batch's lifted reader finds the type the module compiled
+        (not a name). Swept over every native entry: the read, the census, the checked write, the held open, the name pin and the batch's lifted reader, each in a
+        process that first compiled a stale VenueLegSpecNative: every one answers as the reviewed module does (OK / WRITTEN / OPEN / PINNED), none throws."""
+        spec = self.case / "r9-a3-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        outdir = self.case / "r9-a3-out"
+        outdir.mkdir()
+        script = self.case / "r9-a3.ps1"
+        script.write_text(self.R9_A3_STALE_TYPE_PS, encoding="utf-8")
+        out = self.case / "r9-a3-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-Spec", str(spec), "-Dir", str(outdir), "-Out", str(out)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        want = {"read": "OK", "census": "OK", "write": "WRITTEN", "open": "OPEN", "pin": "PINNED" if sys.platform == "win32" else "NOPIN", "batch": "OK"}
+        for k, v in want.items():
+            with self.subTest(entry=k):
+                self.assertEqual(got.get(k), v, f"{k} read through a stale native type: {got.get(k)}")
+
     R8_A2_SWEEP_PS = r"""
 param([string]$Src, [string]$Mod, [string]$Spec, [string]$Rows, [string]$Out)
 $ErrorActionPreference = 'Stop'
