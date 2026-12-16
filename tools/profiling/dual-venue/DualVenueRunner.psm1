@@ -3091,7 +3091,10 @@ function Get-DvLegSetPlanGateLook {
     # (r2 fix 2, adversary 111b87c7 A5: the elapsed time keeps its fraction; ElapsedMilliseconds truncated 999.75 ms to 999 and granted 1 ms with 0.25 ms left)
     $lookSteadyMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
     $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
-    if ($lookCapSeen -and $lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) { $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate }
+    # r5 (adversary f4231a8c A3): the wall is read AGAIN after the stopwatch whenever the first wall read was short of the end, not only when the cap was seen: a thread
+    # paused between the first wall read (7999 ms of an 8000 ms end) and the stopwatch read (10010 ms) judged the gate open on the stale wall read. The wall read that
+    # decides is now the LAST read of the look.
+    if ($lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) { $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate }
     $lookEndSeen = ($lookEndTicks -gt 0 -and $lookWallTicks -ge $lookEndTicks)
     # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
     $lookWhy = $(if ($lookEndSeen -and $lookCapSeen) { $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
@@ -3109,6 +3112,9 @@ function Get-DvLegSetPlanGateLeftMs {
     if (Get-DvLegSetPlanGateReason -Gate $Gate) { return 0.0 }
     $leftLook = Get-DvLegSetPlanGateLook -Gate $Gate
     if ($leftLook.why) { [void](Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $leftLook.why); return 0.0 }
+    # r5 (adversary f4231a8c A5): another observer may have latched the gate WHILE this look ran (this thread paused after its empty latch read, the worker latched DEADLINE,
+    # the wall clock stepped back): the latch is read again after the look, and a latched gate grants no room
+    if (Get-DvLegSetPlanGateReason -Gate $Gate) { return 0.0 }
     $leftLook.leftMs
 }
 
@@ -3124,7 +3130,8 @@ function Test-DvLegSetPlanGate {
     $latchedReason = Get-DvLegSetPlanGateReason -Gate $Gate
     if ($latchedReason) { return $latchedReason }
     $why = Get-DvLegSetPlanGateClosedReason -Gate $Gate
-    if (-not $why) { return '' }
+    # r5 (adversary f4231a8c A5): a look that saw both ends ahead is not the answer when another observer latched the gate while it ran: the latch is read again
+    if (-not $why) { return [string](Get-DvLegSetPlanGateReason -Gate $Gate) }
     Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $why
 }
 
@@ -3268,15 +3275,21 @@ function Import-DvLegSetPlanHost {
     # is abandoned (a thread-pool thread never holds the process exit). hostLoadDelayMs is the offline seam that holds that read. Only a host file that was read in full within
     # the bound is then imported.
     $hostReadCall = [Delegate]::CreateDelegate([Func[byte[]]], (Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1'), [IO.File].GetMethod('ReadAllBytes', [type[]]@([string])))
-    $hostReadTask = [Threading.Tasks.Task[byte[]]]::Factory.StartNew($hostReadCall)
+    # r5 (adversary f4231a8c A2): the read task carries a cancellation token that is cancelled on EVERY way out of this wait, so a read still QUEUED on the thread pool when the
+    # gate refused (queued at 50 ms, dispatched at 1500 ms with a 1 s cap) never runs: a task cancelled before it starts never calls its delegate. (A read already running is a
+    # read-only step admitted before the end: dfb7ac4f-A2, DISTINGUISHED.)
+    $hostReadCancel = [Threading.CancellationTokenSource]::new()
+    $hostReadTask = [Threading.Tasks.Task[byte[]]]::Factory.StartNew($hostReadCall, $hostReadCancel.Token)
     $hostReadHoldMs = [int]$Gate['seam']['hostLoadDelayMs']
     $hostReadDone = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($hostReadTask, $(if ($hostReadHoldMs -gt 0) { [Threading.Tasks.Task]::Delay($hostReadHoldMs) } else { [Threading.Tasks.Task]::CompletedTask })))
-    while (-not $hostReadDone.IsCompleted) {
+    try {
+        while (-not $hostReadDone.IsCompleted) {
+            if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+            try { [void]$hostReadDone.Wait((Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate))) } catch { }   # (a faulted read ends the wait; it is typed below)
+        }
+        # the gate is asked BEFORE either answer is used: a read that failed (or answered) after the end is the gate's refusal, never DVE_LEGSET_UNREADABLE or a load
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
-        try { [void]$hostReadDone.Wait((Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate))) } catch { }   # (a faulted read ends the wait; it is typed below)
-    }
-    # the gate is asked BEFORE either answer is used: a read that failed (or answered) after the end is the gate's refusal, never DVE_LEGSET_UNREADABLE or a load
-    if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    } finally { $hostReadCancel.Cancel() }
     if (-not $hostReadTask.IsCompletedSuccessfully) {
         $hostReadError = $(if ($null -ne $hostReadTask.Exception -and $null -ne $hostReadTask.Exception.InnerException) { [string]$hostReadTask.Exception.InnerException.Message } else { [string]$hostReadTask.Status })
         throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($hostReadError -replace '\s+', ' '))")
@@ -3344,6 +3357,30 @@ function Test-DvLegSetPlanShape {
     foreach ($shapeName in @('legSet', 'card', 'clipId')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [string]) { return $false } }
     if ($null -eq $shapeProps['repeats'] -or $shapeProps['repeats'].Value -isnot [int]) { return $false }
     foreach ($shapeName in @('cells', 'plan')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [object[]]) { return $false } }
+    # r5 fix 2 (adversary f4231a8c A7): and only a plan the core COULD return: a non-empty legSet, repeats in [1, 20], at least one cell (the core refuses a set with none), a
+    # walk of exactly cells x repeats entries numbered 1..n, and every cell and entry carrying the core's members with their types (strings non-empty, a 64-hex specSha256,
+    # an [int] scaleFactor). repeats = 0 with empty lists, or a cell of 42 or $null, was accepted as a plan of no legs.
+    $shapeRepeats = [int]$shapeProps['repeats'].Value
+    $shapeCells = [object[]]$shapeProps['cells'].Value; $shapeWalk = [object[]]$shapeProps['plan'].Value
+    if ([string]::IsNullOrEmpty([string]$shapeProps['legSet'].Value) -or $shapeRepeats -lt 1 -or $shapeRepeats -gt 20 -or $shapeCells.Length -lt 1 -or
+        $shapeWalk.Length -ne ($shapeCells.Length * $shapeRepeats)) { return $false }
+    $shapeEntries = @($shapeCells | ForEach-Object { [pscustomobject]@{ entry = $_; walk = $false } }) + @($shapeWalk | ForEach-Object { [pscustomobject]@{ entry = $_; walk = $true } })
+    $shapeSeq = 0
+    foreach ($shapeOne in $shapeEntries) {
+        $shapeItem = $shapeOne.entry
+        if ($shapeItem -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+        $shapeItemProps = $shapeItem.PSObject.Properties
+        foreach ($shapeName in @('cellId', 'legId', 'specPath', 'specSha256', 'backend', 'displayMode', 'plannedLegType')) {
+            # (displayMode is the spec's own string when present, so the core can carry an empty one; every other member is never empty there)
+            if ($null -eq $shapeItemProps[$shapeName] -or $shapeItemProps[$shapeName].Value -isnot [string] -or ($shapeItemProps[$shapeName].Value.Length -eq 0 -and $shapeName -cne 'displayMode')) { return $false }
+        }
+        if ($shapeItemProps['specSha256'].Value -cnotmatch '^[0-9a-f]{64}$' -or $null -eq $shapeItemProps['scaleFactor'] -or $shapeItemProps['scaleFactor'].Value -isnot [int]) { return $false }
+        if ($shapeOne.walk) {
+            $shapeSeq++
+            if ($null -eq $shapeItemProps['seq'] -or $shapeItemProps['seq'].Value -isnot [int] -or $shapeItemProps['seq'].Value -ne $shapeSeq) { return $false }
+            if ($null -eq $shapeItemProps['repeat'] -or $shapeItemProps['repeat'].Value -isnot [int] -or $shapeItemProps['repeat'].Value -lt 1 -or $shapeItemProps['repeat'].Value -gt $shapeRepeats) { return $false }
+        }
+    }
     $true
 }
 
@@ -3400,7 +3437,13 @@ function Get-DvLegSetPlan {
         if ($why -or ($state -cne 'BeforeOpen' -and $state -cne 'Opening')) { break }
         [Threading.Thread]::Sleep([Math]::Min(5, (Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $gate))))
     }
-    if (-not $why -and $state -cne 'Opened') { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker runspace did not open (state $state)") }
+    # r5 (adversary f4231a8c A6): the open's result is judged against the gate as it is NOW, not as the last poll saw it: a runspace seen Broken (or Opened) after the end is the
+    # gate's refusal, and the pipeline is never started then. A worker that did not open is stopped and counted before the typed line, as an abandoned one is.
+    if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }
+    if (-not $why -and $state -cne 'Opened') {
+        Stop-DvLegSetPlanHostWorker -Worker $worker
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker runspace did not open (state $state)")
+    }
     if (-not $why) {
         Start-DvLegSetPlanHostWorker -Worker $worker
         while ($true) {

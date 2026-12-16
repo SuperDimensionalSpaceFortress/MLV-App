@@ -19,7 +19,7 @@ $g = $A.Gate
 $latch = $g['closed']
 if ($latch.IsEmpty) {
     $wall = [DateTime]::UtcNow.Ticks; $steady = [double]$g['sw'].Elapsed.TotalMilliseconds; $capSeen = ($steady -ge [double]$g['capMs'])
-    if ($capSeen -and $g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) { $wall = [DateTime]::UtcNow.Ticks }
+    if ($g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) { $wall = [DateTime]::UtcNow.Ticks }   # (r5, adversary f4231a8c A3: always re-read after the stopwatch)
     $endSeen = ($g['endTicks'] -gt 0 -and $wall -ge $g['endTicks'])
     $why = $(if ($endSeen -and $capSeen) { $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) } elseif ($endSeen) { 'DEADLINE' } elseif ($capSeen) { 'TIMEOUT' } else { '' })
     if ($why) { $latch.Push($why) }

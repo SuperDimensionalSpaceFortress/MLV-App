@@ -7988,6 +7988,83 @@ exit 0
             with self.subTest(sec=sec):
                 self.assertTrue(plo <= ms <= phi and ms <= ceiling, (sec, ms, plo, phi, ceiling))
 
+    # r5 fix 2 (adversary pass 8, f4231a8c A2, A3, A5, A6, A7): each row below is RED on f4231a8cf.
+    def test_legset_planner_r5b_a3_the_deciding_wall_read_is_the_last_read_of_a_look_sweep(self) -> None:
+        """TIMING_SWEEP. RED on f4231a8cf (adversary f4231a8c A3: the wall was re-read after the stopwatch only when the cap was seen, so a look whose first wall read was
+        1 ms short of an 8 s end and whose stopwatch read came at 10010 ms, cap 120 s, judged the gate open). Swept: the first wall read {-1, -0.25} ms from the end and the
+        re-read {-10, -1, -0.25, 0, 0.25, 1, 2010} ms from it (fake wall), the stopwatch at 10010 ms with the cap 120 s ahead: DEADLINE iff the re-read is at or past the end."""
+        firsts = [-1.0, -0.25]
+        seconds = [-10.0, -1.0, -0.25, 0.0, 0.25, 1.0, 2010.0]
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R4_FAKE_WALL +
+                  "  $end = [DateTime]::UtcNow.AddDays(1).Ticks\n"
+                  "  $rows = foreach ($a in @(" + ", ".join(repr(x) for x in firsts) + ")) { foreach ($b in @(" + ", ".join(repr(x) for x in seconds) + ")) {\n"
+                  "    $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddDays(2)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "    $g['endTicks'] = $end; $g['endMsAtEntry'] = 8000.0; $g['sw'] = [pscustomobject]@{ Elapsed = [TimeSpan]::FromMilliseconds(10010) }\n"
+                  "    $g['wallClock'] = New-R4FakeWall @(([long]$end + [long]($a * 10000)), ([long]$end + [long]($b * 10000)))\n"
+                  "    [ordered]@{ a = $a; b = $b; why = (Test-DvLegSetPlanGate -Gate $g) } } }\n"
+                  "  ConvertTo-Json -InputObject @($rows) -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("[") else []
+        self.assertEqual(len(got), len(firsts) * len(seconds), proc.stdout + proc.stderr)
+        for row in got:
+            with self.subTest(first=row["a"], second=row["b"]):
+                self.assertEqual(row["why"], "DEADLINE" if float(row["b"]) >= 0 else "", row)
+
+    def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
+        """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
+        granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n"
+                  "  function New-R5Gate { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "    $f = [pscustomobject]@{ g = $g; e = [long]$g['endTicks'] }\n"
+                  "    $f | Add-Member -MemberType ScriptProperty -Name Ticks -Value { $this.g['closed'].Push('DEADLINE'); [long]($this.e - 600000000) }\n"
+                  "    $g['wallClock'] = $f; $g }\n"
+                  "  [ordered]@{ left = (Get-DvLegSetPlanGateLeftMs -Gate (New-R5Gate)); why = (Test-DvLegSetPlanGate -Gate (New-R5Gate)) } | ConvertTo-Json -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("{") else {}
+        self.assertEqual(float(got.get("left", -1)), 0.0, proc.stdout + proc.stderr)
+        self.assertEqual(got.get("why"), "DEADLINE", got)
+
+    def test_legset_planner_r5b_a6_a_runspace_open_seen_after_the_end_is_the_gates_refusal(self) -> None:
+        """RED on f4231a8cf (adversary f4231a8c A6: the open poll saw the gate open, then saw Broken after the end, and threw DVE_LEGSET_UNREADABLE with no final gate check
+        and no worker accounting: the chain's exit 2 with no CHAIN_RESULT). The copy's state reader answers Opening once, then Broken 3 s later; the end is 2 s away."""
+        dv = self.mutated_runner([("DvLegSetPlanHost.psm1", "    [string]$Worker.rs.RunspaceStateInfo.State\n",
+                                   "    if (-not $script:r5Seen) { $script:r5Seen = $true; return 'Opening' }; [Threading.Thread]::Sleep(3000); 'Broken'\n")])
+        proc, got = self.run_planner_timed(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(4)) -ReadCapSec 60")
+        self.assertTrue(str(got.get("msg", "")).startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertEqual(int(got.get("abandoned", -1)), 1, "the worker that never opened was not accounted for")
+
+    def test_legset_planner_r5b_a2_a_queued_host_read_is_cancelled_on_every_way_out(self) -> None:
+        """RED on f4231a8cf (adversary f4231a8c A2: the host read was a thread-pool task with no gate check and no cancellation, so one still queued when the gate refused ran
+        later and opened the host file after the planner had answered TIMEOUT). The task now carries a token cancelled in a finally around the whole wait: a task cancelled
+        before it starts never calls its delegate (.NET's StartNew contract), so the source order is the property."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        body = text[text.index("function Import-DvLegSetPlanHost {"):]
+        body = "\n".join(l for l in body[:body.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("::Factory.StartNew($hostReadCall, $hostReadCancel.Token)", body)
+        start, wait, cancel = body.index("StartNew($hostReadCall"), body.index("while (-not $hostReadDone.IsCompleted)"), body.index("} finally { $hostReadCancel.Cancel() }")
+        self.assertLess(start, body.index("try {", start))
+        self.assertLess(body.index("try {", start), wait)
+        self.assertLess(wait, cancel)
+        self.assertLess(cancel, body.index("if (-not $hostReadTask.IsCompletedSuccessfully)"))
+
+    def test_legset_planner_r5b_a7_only_a_plan_the_core_could_return_crosses_the_worker_boundary(self) -> None:
+        """RED on f4231a8cf (adversary f4231a8c A7: repeats = [int]0 with empty cells and plan passed the shallow type check, so -PlanOnly printed LEGS=0 and exited 0; a cell
+        of 42 or $null passed too)."""
+        head = "legSet = 'display-matrix'; card = 'DUAL-VENUE-DISPLAY-MATRIX-1'; clipId = 'M16-1243'; "
+        for inner in (head + "repeats = [int]0; cells = @(); plan = @()", head + "repeats = [int]1; cells = @(42); plan = @(42)",
+                      head + "repeats = [int]1; cells = @($null); plan = @($null)"):
+            with self.subTest(inner):
+                self.make_harness()
+                dv = self.mutated_runner([])
+                mod = str(dv / "DualVenueRunner.psm1").replace("'", "''")
+                body = "function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) [pscustomobject]@{ plan = [pscustomobject]@{ " + inner + " }; error = $null } }"
+                script = (f"Import-Module '{mod}' -Force\n[IO.File]::WriteAllText('{mod}', '{body.replace(chr(39), chr(39) * 2)}')\n"
+                          f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60; 'planned ' + @($p.plan).Count }} catch {{ $_.Exception.Message }}")
+                proc = run_pwsh(["-Command", script], timeout=180)
+                self.assertTrue(proc.stdout.strip().startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+
     def test_legset_planner_r2c_a8_an_envelope_whose_members_are_not_a_plan_or_an_error_line_is_unreadable(self) -> None:
         """RED on 57dd17e4 (adversary 57dd17e4 A8: plan = 42 passed the envelope check and came back as the plan; error = 42 threw the untyped text 42)."""
         for body in ("function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) [pscustomobject]@{ plan = 42; error = $null } }",
