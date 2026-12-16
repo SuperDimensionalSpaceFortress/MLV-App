@@ -98,6 +98,77 @@ def ps_json(script: str):
     return json.loads(ps(f"ConvertTo-Json -Depth 6 -Compress -InputObject $({script})"))
 
 
+# CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 r3 (adversary pass 3 A3): a QUIET record is the runner's own log line `<UTC stamp>Z QUIET leg=...` (L), never a line that only
+# carries the words (a `NOTE QUIET leg=` line, a quoted message)
+# (pass 4 A4: with a whole leg field after it, so an incomplete `QUIET leg=` prefix is no record either)
+# r4 (adversary pass 5 A4): the runner stamps its lines with [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') (L, LogBest) in the CURRENT culture, where ':' is that culture's time
+# separator (fi-FI writes 00.00.07) and the year is that culture's calendar's. STAMP reads every culture's stamp (test_r4_a4 pins it against every culture .NET knows), never ':' only.
+# (r4 fix 2, adversary pass 7 A8: a calendar year can take five digits, th-TH from Gregorian 9457)
+STAMP = r"\d{4,}-\d{2}-\d{2}T\d{2}[^\d\s]\d{2}[^\d\s]\d{2}Z"
+STAMP_RE = re.compile(STAMP)
+# (r4, pass 5 A7: and the record carries its batch field, so `QUIET leg=a ` with nothing after it is no record)
+QUIET_LINE_RE = re.compile(r"(?m)^" + STAMP + r" QUIET leg=(?P<leg>\S+) batch=(?P<batch>\d+)(?: [^\r\n]*)?(?=\r?$)")
+
+
+def quiet_lines(log: str, leg: str = "") -> list[str]:
+    """The runner's QUIET records in log order (of one leg, when `leg` is given: the record's OWN leg field, never a `leg=` later in its text; pass 4 A4). Lines are the same
+    ones the anchored search of the stall-marker check sees (\\n-separated, never str.splitlines' other separators)."""
+    return [m.group(0) for m in QUIET_LINE_RE.finditer(log) if not leg or m.group(1) == leg]
+
+
+def log_lines(log: str) -> list[str]:
+    """The log's lines in the framing every record reader here uses (r4, adversary pass 5 A8): split on \\n only (a trailing \\r dropped), never str.splitlines, which also splits on
+    U+2028 and the other Unicode separators and so finds a record inside another line's text."""
+    return [line[:-1] if line.endswith("\r") else line for line in log.split("\n")]
+
+
+def stamp_digits(line: str) -> str:
+    """The 14 digits of a line's leading runner stamp (yyyyMMddHHmmss in the writer's calendar), whatever its culture's time separator (r4, pass 5 A4). Two stamps of one writer compare
+    in time order as strings."""
+    m = STAMP_RE.match(line)
+    if m is None:
+        raise AssertionError(f"not a stamped runner line: {line!r}")
+    return re.sub(r"\D", "", m.group(0))[-14:]
+
+
+def stamp_seconds_of_day(line: str) -> int:
+    """The time of day of a line's runner stamp in seconds (the calendar's date is left out: it is not the Gregorian date in every culture)."""
+    d = stamp_digits(line)
+    return int(d[8:10]) * 3600 + int(d[10:12]) * 60 + int(d[12:14])
+
+
+def signed_time_of_day_gap(first: str, second: str) -> int:
+    """Seconds from `first`'s stamp to `second`'s. Two stamps whose digits read as Gregorian dates (every culture but a few lunar calendars, whose month lengths differ) are subtracted
+    whole (r4 fix 2, adversary pass 7 A10: a forward step of a day is 86415 s, never 15); otherwise on the time of day into (-43200, 43200] (midnight crossed forward, a step back
+    negative)."""
+    from datetime import datetime
+    try:
+        a, b = (datetime.strptime(stamp_digits(x), "%Y%m%d%H%M%S") for x in (first, second))
+        return int((b - a).total_seconds())
+    except ValueError:
+        d = (stamp_seconds_of_day(second) - stamp_seconds_of_day(first)) % 86400
+        return d - 86400 if d > 43200 else d
+
+
+def int_field(row: dict, key: str = "thermalWaitSec") -> int:
+    """A receipt's whole-second field as the int it must be (r3, adversary pass 3 A5): a JSON true is an int to Python (True >= 1, False == 0), so a bare comparison reads it as
+    a wait of one second, or of none."""
+    v = row[key]
+    if type(v) is not int:
+        raise AssertionError(f"{key} is not an int: {v!r} in {row}")
+    return v
+
+
+FIXTURE_FAKE_VARS = frozenset({"FAKE_EVENTS", "FAKE_SHARE", "FAKE_CLAIM_PATH", "FAKE_LEG_ROOT", "FAKE_CAPS_EVENTS"})
+
+
+def fixture_env(e: dict, given: dict) -> dict:
+    """The runner's environment with only the fake knobs this case set (r4, adversary pass 5 A10): batch_cmd starts from os.environ, so a FAKE_PROBE_SLEEP (or any FAKE_*) left in
+    the caller's shell reached the fake probe and changed the fixture's schedule (a 5 s re-probe the cap was never sized for)."""
+    keep = FIXTURE_FAKE_VARS | {k.upper() for k in given}
+    return {k: v for k, v in e.items() if not k.upper().startswith("FAKE_") or k.upper() in keep}
+
+
 def unmounted_drive_path() -> str:
     """A path on a drive letter that is not mounted on this machine (Join-Path on it throws DriveNotFoundException)."""
     import os
@@ -387,7 +458,9 @@ class ThermalGateModuleTests(unittest.TestCase):
                     "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + runner + "', [ref]$null, [ref]$null); "
                     ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-QuietProbe' }, $true).Extent.Text)); "
                     "foreach ($a in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$ThermalDispatchGraceSec' }, $true))) { . ([scriptblock]::Create($a.Extent.Text)) }; "
-                    f"$script:elReads = 0; function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {{ $script:elReads++; if ($script:elReads -eq 1) {{ {first} }} else {{ {later} }} }}; "
+                    # (the stub is a clock 0.5 s short of each whole second, so it answers -Ceiling as the runner's helper does: a read without it is one second less, and a
+                    # dispatch check that lost its -Ceiling admits the held probe here; r3, adversary pass 3 A6 sibling)
+                    f"$script:elReads = 0; function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {{ $script:elReads++; $(if ($script:elReads -eq 1) {{ {first} }} else {{ {later} }}) - $(if ($Ceiling) {{ 0 }} else {{ 1 }}) }}; "
                     "function Test-RunDirWrite { $true }; function L { }; function Get-ProbeLaunchVerdict($m) { [pscustomobject]@{ verdict = $null; maxWait = 60 } }; "
                     f"$RunDir = '{run_dir}'; $QuietScript = '{runner}'; $Venue = 'bachelor'; $ThresholdPercent = 15; $RecheckSec = 1; "
                     "$ThermalWaitCapSec = 10; $ThermalPollSec = 1; $deadline = [DateTime]::UtcNow.AddHours(1); "
@@ -982,10 +1055,12 @@ class ThermalGateRunnerTests(unittest.TestCase):
 
     def run_batch(self, specs, *extra: str, **env: str) -> subprocess.CompletedProcess:
         args, e = self.batch_cmd(specs, *(() if "-ThermalPollSec" in extra else ("-ThermalPollSec", "1")), *extra, **env)
-        return subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        return subprocess.run(args, capture_output=True, text=True, timeout=600, env=fixture_env(e, env))
 
     def log(self) -> str:
-        return (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        # r4 fix 1 (adversary pass 6 A8): no newline translation, so a bare \r never becomes a record boundary the runner did not write
+        with open(self.run_dir / "batch.log", encoding="utf-8", newline="") as f:
+            return f.read()
 
     def test_wait_then_cool_then_run_records_wait_sec(self) -> None:
         r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "120", FAKE_HEAT="9,9,0")
@@ -995,8 +1070,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual((row["status"], row["counted"], row["heatAtProbe"], row["heatAtLaunch"], row["thermalSkips"]), ("RAN", True, "hot", "clear", 0), row)
-        self.assertGreaterEqual(row["thermalWaitSec"], 2, row)
-        self.assertEqual(row["thermalWaitOvershootSec"], 0, "a wait that ends inside the cap records no overshoot")
+        self.assertGreaterEqual(int_field(row), 2, row)
+        self.assertEqual(int_field(row, "thermalWaitOvershootSec"), 0, "a wait that ends inside the cap records no overshoot")
         self.assertEqual((b["thermalWaits"], b["thermalSkips"]), (2, 0))
         self.assertEqual(self.log().count(" THERMAL_WAIT leg=01-fx-a-spec "), 2)
         self.assertIn("heat=hot (throttled 9/60, mean 60.0 C)", self.log())
@@ -1009,15 +1084,13 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         self.assertEqual((b["legs"][0]["status"], b["thermalWaits"]), ("RAN", 1), b)
-        lines = self.log().splitlines()
+        lines = log_lines(self.log())   # r4 (pass 5 A8): the readers' \n framing, never splitlines
         at = [i for i, l in enumerate(lines) if " THERMAL_WAIT leg=01-fx-a-spec " in l]
         self.assertEqual(len(at), 1, lines)
-        nxt = next(l for l in lines[at[0] + 1:] if " QUIET leg=01-fx-a-spec " in l)
-        from datetime import datetime
-
-        def ts(line: str) -> datetime:
-            return datetime.fromisoformat(line.split(" ", 1)[0].replace("Z", "+00:00"))
-        gap = (ts(nxt) - ts(lines[at[0]])).total_seconds()
+        nxt = next(l for l in lines[at[0] + 1:] if l in quiet_lines(l, "01-fx-a-spec"))
+        # r4 (pass 5 A4): the stamps are the runner's culture's (separator and calendar), so the gap is taken on their time of day (a gap under half a day either way; r4 fix 1,
+        # pass 6 A4: a wall clock that stepped back gives a negative gap, as the date-based one did, never 86399)
+        gap = signed_time_of_day_gap(lines[at[0]], nxt)
         self.assertLess(gap, 20, f"the poll sleep ran past the agent's idle allowance: {gap:.0f} s\n{lines[at[0]]}\n{nxt}")
 
     def test_cap_skip_requeues_the_hot_leg_and_runs_the_next_one_first(self) -> None:
@@ -1030,7 +1103,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(len(skip), 1, b["legs"])
         self.assertEqual((skip[0]["requeued"], skip[0]["outcome"], skip[0]["counted"], skip[0]["heatAtProbe"]), (True, "NOT_RUN", False, "hot"))
         # adversary r1 A9: the skip never waits past the cap (a re-probe that could not end inside it is not started)
-        self.assertLessEqual(skip[0]["thermalWaitSec"], 2 + 8, skip[0])
+        self.assertLessEqual(int_field(skip[0]), 2 + 8, skip[0])
         ran = [l for l in b["legs"] if l["status"] == "RAN"]
         self.assertEqual([l["heatAtLaunch"] for l in ran], ["clear", "clear"])
         # adversary r1 A6: the re-queued fx-a's first reading is taken again after its new predecessor (fx-b), not kept from before the skip
@@ -1069,8 +1142,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
-        self.assertGreater(row["thermalWaitSec"], 11, "the slow probe really ended past the cap (else this test proves nothing)")
-        self.assertEqual(row["thermalWaitOvershootSec"], row["thermalWaitSec"] - 11, row)
+        self.assertGreater(int_field(row), 11, "the slow probe really ended past the cap (else this test proves nothing)")
+        self.assertEqual(int_field(row, "thermalWaitOvershootSec"), row["thermalWaitSec"] - 11, row)
         # soft budget = cap + ONE probe: the overshoot is no more than the slow probe (7 s + stub start-up), never a second one
         self.assertLessEqual(row["thermalWaitOvershootSec"], 7 + 7, row)
         self.assertIn(f"overshootSec={row['thermalWaitOvershootSec']}", self.log())
@@ -1082,8 +1155,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual((row["status"], row["heatAtLaunch"]), ("RAN", "clear"), row)
-        self.assertGreater(row["thermalWaitSec"], 11, row)
-        self.assertEqual(row["thermalWaitOvershootSec"], row["thermalWaitSec"] - 11, row)
+        self.assertGreater(int_field(row), 11, row)
+        self.assertEqual(int_field(row, "thermalWaitOvershootSec"), row["thermalWaitSec"] - 11, row)
 
     def test_adversary_r2b_a1_a_hot_cooldown_probe_during_a_thermal_wait_is_held_to_the_cap(self) -> None:
         # first probe QUIET and hot (the thermal wait starts), every later probe COOLDOWN_UNMET and hot: these used to retry in the lease with no limit, past the cap,
@@ -1096,7 +1169,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
-        self.assertGreater(row["thermalWaitSec"], 0, row)
+        self.assertGreater(int_field(row), 0, row)
         self.assertLess(len([x for x in self.kinds() if x.startswith("QUIET")]), 10, "the probes stop at the cap")
 
     def test_adversary_r2b2_a1_busy_probes_that_read_clear_cannot_run_the_wait_past_the_cap(self) -> None:
@@ -1134,7 +1207,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
-        self.assertLess(row["thermalWaitSec"], 4 + 10, f"the busy sleep must be bounded by the cap (cap + one probe), not ClaimPollSec: {row}")
+        self.assertLess(int_field(row), 4 + 10, f"the busy sleep must be bounded by the cap (cap + one probe), not ClaimPollSec: {row}")
         self.assertLess(len([x for x in self.kinds() if x.startswith("QUIET")]), 10)
 
     def test_dot_b2_a_first_probe_longer_than_the_cap_still_gets_a_cooling_attempt(self) -> None:
@@ -1145,7 +1218,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual((row["status"], row["heatAtProbe"], row["heatAtLaunch"], b["thermalWaits"], b["thermalSkips"]), ("RAN", "hot", "clear", 1, 0), row)
-        self.assertGreaterEqual(row["thermalWaitSec"], 1, row)
+        self.assertGreaterEqual(int_field(row), 1, row)
 
     def test_r6p2_a2_every_launched_row_keeps_the_heat_read_before_its_wait(self) -> None:
         # adversary r6 A2 on dd425d1d: a leg that waited hot, cooled, launched and then failed (LEG_FAILED), or was re-tried (RETRY), recorded no heatAtProbe, so the history fell back to
@@ -1191,7 +1264,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
         r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="NA")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
-        self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtProbe"], b["legs"][0]["thermalWaitSec"], b["thermalWaits"], b["legs"][0]["counted"]), ("RAN", "unknown", 0, 0, True))
+        self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtProbe"], int_field(b["legs"][0]), b["thermalWaits"], b["legs"][0]["counted"]), ("RAN", "unknown", 0, 0, True))
 
     def test_cap_zero_turns_the_gate_off(self) -> None:
         r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="9")
@@ -1224,45 +1297,291 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
 
     def run_batch(self, specs, *extra: str, **env: str) -> subprocess.CompletedProcess:
         args, e = self.batch_cmd(specs, *(() if "-ThermalPollSec" in extra else ("-ThermalPollSec", "1")), *extra, **env)
-        return subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        return subprocess.run(args, capture_output=True, text=True, timeout=600, env=fixture_env(e, env))
 
     def log(self) -> str:
-        return (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        # r4 fix 1 (adversary pass 6 A8): no newline translation, so a bare \r never becomes a record boundary the runner did not write
+        with open(self.run_dir / "batch.log", encoding="utf-8", newline="") as f:
+            return f.read()
 
     # BACHELOR-THERMAL-GATE-WAIT-1 r4 (adversary r3 pass 2 A1, Dot c5946322 on 528221bd): the probe budget was decided BEFORE the THERMAL_WAIT / RETRY_IN_LEASE log line and the
     # sleep, and the next iteration never rejected an expired thermal deadline, so a log append that stalled (a UNC RunDir) or a wakeup that came late started another probe past
-    # the deadline. Dot's numbers (elapsed 100, cap 180, sleep 30, a 200 s stall) are scaled here (first hot reading at 0 s, cap 2, a 3 s stall): the runner copy under
-    # test has the stall injected as a Start-Sleep at the exact site, so the delay is in the runner and the test stays cheap.
+    # the deadline. Dot's numbers (elapsed 100, cap 180, sleep 30, a 200 s stall) are scaled here (first hot reading at 0 s, a cap of STALL_CAP, a stall that holds until the wait is
+    # past the admission): the runner copy under test has the stall injected at the exact site, so the delay is in the runner and the test stays cheap.
     LOG_THERMAL_WAIT = 'L "THERMAL_WAIT leg=$($leg.name)'
     LOG_RETRY = 'L "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=$($q.verdict)'
 
+    def _gate_witness_patch(self) -> tuple[str, str]:
+        wf = tvlb.psq(self.case / self.GATE_WITNESS_FILE)
+        return (self.GATE_ANCHOR, f"try {{ [IO.File]::AppendAllText('{wf}', \"GATE step=$($gs.step) wait=$([int]$gs.waitSec) slowest=$([int]$th.slowProbeSec) "
+                                  f"expired=$([bool]$expiredBeforeProbe) dl=$(if ($deadline -is [DateTime]) {{ [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) }} else {{ 86400 }})\" "
+                                  f"+ [Environment]::NewLine) }} catch {{ }}; " + self.GATE_ANCHOR)
+
     def _expired_wait_run(self, patch: tuple[str, str], cap: str = "2", **env: str) -> tuple[subprocess.CompletedProcess, dict]:
-        self._mirror_with_bad_sidecar(runner_patches=(patch,))
+        self._mirror_with_bad_sidecar(runner_patches=(patch, self._gate_witness_patch()))
         r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", cap, "-ThermalPollSec", "1", "-ClaimPollSec", "1", "-ThermalRequeueMax", "0", **env)
         [b] = self.batches()
         return r, b
 
-    def _assert_typed_skip_without_another_probe(self, r: subprocess.CompletedProcess, b: dict, quiet_before: int = 1, marker: bool = True, cap: str = "2") -> None:
+    # CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 (hosted run 41309920278, job 124857946164): a stall injected INSIDE the wait (the probe function of a re-probe, the THERMAL_WAIT /
+    # RETRY_IN_LEASE log, the poll sleep) only runs when the first thermal gate said WAIT (the probe-function site also needs the loop to reach a re-probe). A runner that spends the cap
+    # between the first reading and the first gate (a loaded host: the QUIET log, the share reads) skips the leg there with waitSec == cap and no re-probe: the stall never ran, the
+    # QUIET count of 1 holds vacuously, and only the wall-clock comparison below noticed (`2 not greater than 2`). So the stall is (a) sized by the runner's own admission rule (it holds
+    # while Get-VenueThermalProbeBudget, with the leg's own elapsed ceiling and slowest re-probe, still says mayDispatchNow: the test and the runner share ONE rule, never a second
+    # `> cap + 1` copy that a slow re-probe makes wrong), (b) not injected without a first hot reading (a stall before it is not wait time, and a BUSY first probe has no clock to
+    # hold on) and bounded (STALL_HOLD_BOUND holds, so no input can spin it to the subprocess timeout), (c) named AFTER it has held, in its own marker file and the runner log (r3
+    # below): the helper asserts exactly one anchored marker before it compares any clock, and (d) run on a cap with headroom over a slow first gate.
+    # r3 (adversary pass 3 A1, A2; hub ruling 20261216T0243Z): a hold COUNT cannot say what spent the admission (a host pause between the predicate read and the sleep, or after an
+    # on-time poll return, looks the same), and a site that requires a hold fails on a correct typed skip when the host had already spent the admission (A2: a 6 s pause before the
+    # probe-function site). So the marker carries two reads of the SAME admission predicate taken in the runner's own process around the FINAL injected sleep (before=<mayDispatchNow
+    # immediately before it>, after=<mayDispatchNow immediately after it>) and the elapsed ceilings they were read on, and it types what spent the admission:
+    #   iterations >= 1, before=True, after=False: the injected sleep crossed it (spentBy=stall);
+    #   iterations == 0, before=none, after=False: it was already spent when the site was reached (spentBy=arrival: the host's delay, before the site).
+    # Both are a real test of what follows the site: the marker proves the site ran inside the wait with the admission spent, so a further probe is the runner's defect either way. The
+    # helper restates the admission rule on the logged ceilings, so a marker whose reads contradict its own ceilings fails. The marker also goes to its own file (r1 A4), so a failed
+    # log append cannot drop it (and a file the stall could not write leaves the log copy, pass 4 A7).
+    # r3 fix 2 (adversary pass 4 A1): a pause right after the final sleep returned (before the after read) also looked like the stall's work. The stall now reads the monotonic counter
+    # with each elapsed read (bracketMs = the time between the before read and the after read): spentBy=stall needs a bracket no longer than the 200 ms sleep plus STALL_SLACK_MS; a
+    # longer bracket is spentBy=host (the host's delay sat between the two reads), still a correct skip. What no in-process read can see is a pause inside the slack.
+    # r3 fix 2 (pass 4 A2): host delay can also make the runner refuse UPSTREAM of the site (the loop-top admission, a poll sleep replanned to 0, a gate SKIP), so the site never
+    # runs and no marker exists. The typed skip is still checked (exit 7, no leg, the row, no further probe) and the test is then SKIPPED as PRECONDITION_UNMET: never red on a
+    # loaded host, and never green on a stall that did not run.
+    STALL_MARKER = "TEST_STALL_INJECTED"
+    STALL_CAP = "6"
+    STALL_HOLD_BOUND = 100
+    STALL_SLEEP_MS = 200
+    STALL_SLACK_MS = 150
+    # r4 (adversary pass 5 A2): a 200 ms Start-Sleep never returns earlier than one Windows timer tick (15.6 ms) before its time, so a bracket below 200 - 16 ms bracketed no sleep
+    STALL_EARLY_MS = 16
+    STALL_MARKER_FILE = "stall-marker.txt"
+    STALL_CLOCK = "[Diagnostics.Stopwatch]::GetTimestamp()"
+    # the runner's log line is `<UTC stamp>Z <message>` (L), so the marker is the whole message of its own line, never a substring of another one
+    STALL_MARKER_RE = re.compile(r"(?m)^" + STAMP + r" (" + STALL_MARKER + r" iterations=(\d+) before=(True|False|none) after=(True|False) elBefore=(-1|\d+) "
+                                 r"elAfter=(\d+) cap=(\d+) slowest=(\d+) bracketMs=(-1|\d+))\r?$")
+    # pass 4 A8: the expiry is the runner's own skip record (`LEG <name> THERMAL_HOT_SKIPPED ... expiredBeforeProbe=1 ...`), never the words anywhere in the log.
+    # r4 (adversary pass 5 A5): the record is read field by field in the runner's order (Invoke-VenueLeaseBatch.ps1 `L "LEG $($leg.name) THERMAL_HOT_SKIPPED ...`): its leg, the wait and
+    # cap it skipped on, and expiredBeforeProbe=1 as the whole field right after softBudget=cap+oneProbe (never inside the heat text or another field)
+    # (pass 6 A3: and its batch, which must be the receipt row's)
+    # (r4 fix 2, adversary pass 7 A6: the heat field is `heat=hot (<the probe's heat text>)`, a parenthesis-free text, so no field sequence inside it is read as the record's own)
+    SKIP_RECORD_RE = re.compile(r"(?m)^" + STAMP + r" LEG (?P<leg>\S+) THERMAL_HOT_SKIPPED batch=(?P<batch>\d+) heat=hot \([^()\r\n]*\) waitSec=(?P<wait>\d+) capSec=(?P<cap>\d+) "
+                                r"overshootSec=\d+ softBudget=cap\+oneProbe(?P<exp> expiredBeforeProbe=1)? skips=\d+ requeued=(?:True|False) ")
+    # r4 fix 1 (adversary pass 6 A2): the runner copy under test writes the inputs of its LAST thermal gate (the one that skipped) to a test-owned file, read from the runner's own
+    # variables right before the WAIT->SKIP turn: the wait the gate saw, the slowest re-probe, and whether the loop top or the dispatch check found the admission expired. A refusal
+    # upstream of the stall site is checked against these, never against a substitute slowest.
+    GATE_ANCHOR = "if ($gs.step -ceq 'WAIT' -and (-not $gb.mayStartProbe -or $expiredBeforeProbe)) {"
+    GATE_WITNESS_FILE = "gate-witness.txt"
+    # (r4 fix 2, adversary pass 7 A3: and the whole seconds left before -DeadlineUtc, read at the gate: the dispatch check also refuses with under one second left, a correct expiry
+    # that no thermal arithmetic explains)
+    GATE_WITNESS_RE = re.compile(r"(?m)^GATE step=(WAIT|SKIP|RUN) wait=(\d+) slowest=(\d+) expired=(True|False) dl=(-?\d+)\r?$")
+
+    @staticmethod
+    def skip_record_line(leg: str, wait: int, cap: int, expired: bool = True, stamp: str = "2026-12-16T00:00:09Z") -> str:
+        """A THERMAL_HOT_SKIPPED record in the runner's exact shape (for the unit rows)."""
+        return (f"{stamp} LEG {leg} THERMAL_HOT_SKIPPED batch=1 heat=hot (throttled 9/60, mean 60.0 C) waitSec={wait} capSec={cap} overshootSec={max(0, wait - cap)} "
+                f"softBudget=cap+oneProbe{' expiredBeforeProbe=1' if expired else ''} skips=1 requeued=False (not run: never run and discarded)")
+
+    @classmethod
+    def _stall(cls, thermal_state: str, marker_file: str | Path, clock: str | None = None) -> str:
+        """PowerShell run at the injection site: while the leg's thermal wait has a first hot reading, hold in 200 ms sleeps while the runner's own dispatch admission
+        (Get-VenueThermalProbeBudget on the elapsed ceiling and the slowest re-probe) still says mayDispatchNow, at most STALL_HOLD_BOUND times. The final sleep is bracketed by (before,
+        after) and by the milliseconds between the two reads (bracketMs; pass 4 A1: the after read is the first statement after the sleep).
+        r4 (adversary pass 5 A2): each elapsed read and its bracket end are ONE monotonic timestamp (the runner's Get-ThermalElapsedSec is Get-VenueThermalElapsedSec on the leg's
+        firstHotTs and a timestamp it takes itself; the stall passes its own), so no pause can sit between what the bracket measures and what the reads say. `clock` is the timestamp
+        source (the runner's Stopwatch; the sweep's fake clock substitutes only that expression). The marker goes to `marker_file` first, then to the log (best effort: a log append
+        that fails must not end the batch BATCH_ERROR before the stall); the file's stamp is the runner's own format (L), so its time and the log's compare in one calendar."""
+        ts = clock or cls.STALL_CLOCK
+
+        def el(t: str) -> str:
+            return f"(Get-VenueThermalElapsedSec -FirstHotTimestamp {thermal_state}.firstHotTs -NowTimestamp {t} -Ceiling)"
+        adm = (f"(Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $testStallEA "
+               f"-SlowestReprobeSec {thermal_state}.slowProbeSec -WantSleepSec 1).mayDispatchNow")
+        return (f"if ($null -ne {thermal_state}.firstHotUtc) {{ $testStallN = 0; $testStallB = 'none'; $testStallEB = -1; $testStallMs = -1; $testStallT0 = {ts}; "
+                f"$testStallEA = {el('$testStallT0')}; $testStallA = {adm}; "
+                f"while ($testStallA -and $testStallN -lt {cls.STALL_HOLD_BOUND}) {{ $testStallB = $testStallA; $testStallEB = $testStallEA; Start-Sleep -Milliseconds {cls.STALL_SLEEP_MS}; "
+                f"$testStallT1 = {ts}; $testStallEA = {el('$testStallT1')}; $testStallA = {adm}; $testStallN++; "
+                f"$testStallMs = [long][Math]::Floor(($testStallT1 - $testStallT0) * 1000.0 / [Diagnostics.Stopwatch]::Frequency); $testStallT0 = $testStallT1 }}; "
+                f'$testStallLine = "{cls.STALL_MARKER} iterations=$testStallN before=$testStallB after=$testStallA elBefore=$testStallEB elAfter=$testStallEA '
+                f'cap=$ThermalWaitCapSec slowest=$({thermal_state}.slowProbeSec) bracketMs=$testStallMs"; '
+                f"try {{ [IO.File]::AppendAllText('{tvlb.psq(marker_file)}', [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') + ' ' + $testStallLine + [Environment]::NewLine) }} catch {{ }}; "
+                f"LogBest $testStallLine }}; ")
+
+    def _marker_file(self) -> Path:
+        return self.case / self.STALL_MARKER_FILE
+
+    @staticmethod
+    def _admits(cap: int, el: int, slowest: int, grace: int = 1) -> bool:
+        """Get-VenueThermalProbeBudget's mayDispatchNow restated (cap >= 1 and cap - elapsed - slowest + grace >= 0): the helper checks the marker's reads against its own ceilings."""
+        return cap >= 1 and cap - el - slowest + grace >= 0
+
+    def _check_stall_marker(self, log: str, row: dict, marker_text: str, cap: str | int | None = None, stdout: str = "") -> str:
+        """The precondition: the stall ran exactly once inside the wait and ended with the admission spent. `marker_text` (the stall's own file) is the evidence, or the log's copy when
+        the file holds none (pass 4 A7: a file the stall could not write); the log's copy, when the best-effort append landed, must be the same line and follow the first QUIET record.
+        `cap`, when given, is the run's cap, which the marker's must be (pass 4 A3). Returns what spent the admission: 'stall', 'host' or 'arrival' (the parsed marker in
+        self._stall_fields)."""
+        in_log = list(self.STALL_MARKER_RE.finditer(log))
+        # (r4 fix 1, adversary pass 6 A5: the runner's stdout carries every log line it wrote, and LogBest's line when the append failed: the third copy, read when the other two are gone)
+        # r4 fix 2 (adversary pass 7 A2): "exactly once" holds across EVERY copy: each copy carries at most one marker, and all the copies carry the same one (a second invocation whose
+        # file and log appends failed still shows on stdout)
+        chans = (("file", list(self.STALL_MARKER_RE.finditer(marker_text))), ("log", in_log), ("stdout", list(self.STALL_MARKER_RE.finditer(stdout))))
+        for name, ms in chans:
+            self.assertLessEqual(len(ms), 1, f"the injected stall never ran exactly once: its {name} copy holds {len(ms)} markers. {row}")
+        found = [ms[0] for _, ms in chans if ms]
+        self.assertGreater(len(found), 0, "the injected stall never ran inside the wait (the first gate had already spent the cap, or the loop never reached a re-probe): this test would pass "
+                           "vacuously. " + repr(marker_text) + " " + str(row))
+        self.assertEqual(len({m.group(1) for m in found}), 1, "the log's marker is not the stall's one marker (the copies disagree): " + repr([m.group(1) for m in found]))
+        msg, n, before, after, el_b, el_a, m_cap, slowest, bracket = found[0].groups()
+        n, el_b, el_a, m_cap, slowest, bracket = int(n), int(el_b), int(el_a), int(m_cap), int(slowest), int(bracket)
+        self._stall_fields = {"iterations": n, "elBefore": el_b, "elAfter": el_a, "cap": m_cap, "slowest": slowest, "bracketMs": bracket}
+        if cap is not None:
+            self.assertEqual(m_cap, int(cap), "the marker is not this run's (its cap is not the run's): " + msg)
+        # r4 (adversary pass 5 A6): no marker of a completed hold counts more holds than the bound allows
+        self.assertLessEqual(n, self.STALL_HOLD_BOUND, "the marker counts more holds than the stall's bound: " + msg)
+        # pass 4 A5: the bound fails only when the hold ended there with the admission still open
+        self.assertEqual(after, "False", ("the injected stall hit its bound without the admission being spent: the hold never ended: " if n >= self.STALL_HOLD_BOUND
+                                          else "the stall ended with the dispatch admission still open: ") + msg)
+        self.assertFalse(self._admits(m_cap, el_a, slowest), "the marker's after read contradicts its own ceiling (the admission is open there): " + msg)
+        if n >= 1:
+            self.assertEqual(before, "True", "the final injected sleep did not start with the admission open: " + msg)
+            self.assertTrue(el_b >= 0 and self._admits(m_cap, el_b, slowest), "the marker's before read contradicts its own ceiling (the admission is spent there): " + msg)
+            self.assertLessEqual(el_b, el_a, msg)
+            self.assertGreaterEqual(bracket, 0, "a sleep ran, so its bracket was measured: " + msg)
+            # r4 fix 1 (adversary pass 6 A7): the two ceilings are read on the bracket's own two timestamps, so they differ by at most the ceiling of the bracket (under bracketMs + 1 ms)
+            self.assertLessEqual(el_a - el_b, -(-(bracket + 1) // 1000), "the ceilings moved further than the time between their reads: " + msg)
+            # r4 (adversary pass 5 A2): the bracket is the time between the two elapsed reads, which hold a 200 ms sleep: a shorter one measured something else
+            self.assertGreaterEqual(bracket, self.STALL_SLEEP_MS - self.STALL_EARLY_MS, "the bracket is shorter than the sleep it brackets: " + msg)
+            # pass 4 A1: the injected sleep crossed the admission only if nothing but the sleep (and the slack) sat between the two reads; a longer bracket is the host's delay
+            spent_by = "stall" if bracket <= self.STALL_SLEEP_MS + self.STALL_SLACK_MS else "host"
+        else:
+            spent_by = "arrival"   # the host had spent the admission before the site (adversary pass 3 A2): a correct typed skip, never a false red
+            self.assertEqual((before, el_b, bracket), ("none", -1, -1), "no sleep ran, so there is no before read: " + msg)
+        # r4 (adversary pass 5 A7): the first hot reading has evidence whichever copy of the marker is used: the runner's QUIET record, or the receipt row's own heatAtProbe=hot.
+        # r4 fix 1 (adversary pass 6 A4, A5): wall-clock stamps never order the copies (the clock can step back between them), and the QUIET record is best effort (LogBest): the stall
+        # site itself runs only with a first hot reading set ($th.firstHotUtc), so the log ORDER is checked when both records are in the log, and the receipt row stands in when the
+        # QUIET append failed
+        # (r4 fix 2, adversary pass 7 A1: the QUIET record may have reached stdout only, when its disk append failed)
+        first_quiet = QUIET_LINE_RE.search(log)
+        self.assertTrue(first_quiet is not None or QUIET_LINE_RE.search(stdout) is not None or row.get("heatAtProbe") == "hot",
+                        f"no first hot reading was logged, and the receipt row does not carry one: {row}")
+        if in_log and first_quiet is not None:   # a failed best-effort append (counted as logWriteFailures) leaves the other copies (r1 A4)
+            self.assertLess(first_quiet.start(), in_log[0].start(), "the stall ran before the first hot reading, where it is not wait time")
+        return spent_by
+
+    def _read_marker_file(self) -> str:
+        """The stall's own marker file, or '' when there is none or it cannot be read (pass 4 A7: never an untyped FileNotFoundError between a check and a read)."""
+        try:
+            with open(self._marker_file(), encoding="utf-8", newline="") as f:   # (r4 fix 2, pass 7 A5: no newline translation, as the log)
+                return f.read()
+        except OSError:
+            return ""
+
+    def _assert_typed_skip_without_another_probe(self, r: subprocess.CompletedProcess, b: dict, quiet_before: int = 1, marker: bool = True, cap: str = "2", stalled: bool = True,
+                                                 past_cap: bool = True) -> None:
+        # past_cap: the wait the receipt records is above the cap. It is not where a RE-probe already ran (the busy-retry site): the runner's admission is cap - elapsed - slowest re-probe,
+        # so a re-probe that took 3 s ends the wait at cap - 3 + 1, and the marker (after=False on that same rule) is the proof the wait reached the expiry there.
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         self.assertEqual([x for x in self.kinds() if x.startswith("LEG:")], [], "a leg whose wait expired is never launched")
         [row] = b["legs"]
-        self.assertEqual((row["status"], row["outcome"], row["counted"]), ("THERMAL_HOT_SKIPPED", "NOT_RUN", False), row)
-        self.assertGreater(row["thermalWaitSec"], int(cap), "the injected stall really carried the wait past the cap (else this test proves nothing)")
-        self.assertEqual(len([x for x in self.kinds() if x.startswith("QUIET")]), quiet_before, f"runner delay must never buy another probe: {self.kinds()}")
+        self.assertEqual((row["status"], row["outcome"]), ("THERMAL_HOT_SKIPPED", "NOT_RUN"), row)
+        self.assertIs(row["counted"], False, f"counted is the JSON false, never a 0 (r4 fix 2, adversary pass 7 A12): {row}")
+        wait = int_field(row)
+        probes = len([x for x in self.kinds() if x.startswith("QUIET")])
+        log, out = self.log(), r.stdout or ""
+        if stalled:
+            text = self._read_marker_file()
+            if self.STALL_MARKER not in text and self.STALL_MARKER not in log and self.STALL_MARKER not in out:
+                # pass 4 A2: host delay made the runner refuse upstream of the site (no marker anywhere). The typed skip and the refusal's own evidence are checked (r4 below); the site's
+                # own proof cannot be made here
+                self._assert_upstream_refusal(log, row, wait, int(cap), probes, quiet_before, out)
+                self.skipTest(f"PRECONDITION_UNMET the injected stall site was never reached (host delay spent the admission upstream); typed skip verified: waitSec={wait} probes={probes} {row}")
+        self.assertEqual(probes, quiet_before, f"runner delay must never buy another probe: {self.kinds()}")
+        if stalled:
+            self._check_stall_marker(log, row, text, cap, out)
+            # pass 4 A3: the receipt's wait is read after the site on the same monotonic wait, so it is never below the marker's last elapsed reading (a floor of it)
+            self.assertGreaterEqual(wait, self._stall_fields["elAfter"] - 1, f"the receipt's wait is older than the stall's last reading: {self._stall_fields} {row}")
+        if past_cap:
+            self.assertGreater(wait, int(cap), "the injected stall really carried the wait past the cap (else this test proves nothing)")
+        else:
+            self.assertGreater(wait, 0, row)
         if marker:
-            self.assertIn("expiredBeforeProbe=1", self.log())
+            rec = self._skip_record(log, row, out)
+            self.assertIsNotNone(rec.group("exp"), "the skip record does not say the admission expired before the probe: " + rec.group(0))
+            self.assertEqual((int(rec.group("wait")), int(rec.group("cap"))), (wait, int(cap)), "the skip record is not the receipt's (its wait or cap differs): " + rec.group(0))
+            # (r4 fix 2, adversary pass 7 A7: where the log holds both, the skip follows the marker: the expiry it records is the one the stall reached)
+            in_log = list(self.STALL_MARKER_RE.finditer(log))
+            if stalled and in_log and rec.string is log:
+                self.assertLess(in_log[0].start(), rec.start(), "the skip record precedes the stall's marker: it is not the skip the stall led to")
+
+    def _skip_record(self, log: str, row: dict, stdout: str = "") -> re.Match:
+        """The leg's one THERMAL_HOT_SKIPPED record of the receipt row's batch (r4, adversary pass 5 A5, pass 6 A3): the leg is the first QUIET record's of that batch (pass 7 A7), and
+        the record's own leg and batch fields must be it and the row's. The log is read first and the runner's stdout (every line it wrote) when the log lacks it (pass 7 A1)."""
+        batch = int_field(row, "batch")
+        first = next((q for src in (log, stdout) for q in QUIET_LINE_RE.finditer(src) if int(q.group("batch")) == batch), None)
+        if first is None:
+            q = QUIET_LINE_RE.search(log) or QUIET_LINE_RE.search(stdout)
+            self.assertIsNotNone(q, "no first hot reading was logged")
+            self.fail(f"the skip record does not say the admission expired before the probe: no one THERMAL_HOT_SKIPPED record of leg {q.group('leg')} batch {batch} (no QUIET of that batch)")
+        for src in (log, stdout):
+            recs = [m for m in self.SKIP_RECORD_RE.finditer(src) if m.group("leg") == first.group("leg") and int(m.group("batch")) == batch]
+            if recs:
+                self.assertEqual(len(recs), 1, f"more than one THERMAL_HOT_SKIPPED record of leg {first.group('leg')} batch {batch}: {[m.group(0) for m in recs]}")
+                return recs[0]
+        self.fail(f"the skip record does not say the admission expired before the probe: no one THERMAL_HOT_SKIPPED record of leg {first.group('leg')} batch {batch} in {log[-1500:]!r}")
+
+    def _gate_witness(self) -> tuple[str, int, int, bool, int]:
+        """The runner's last thermal gate inputs (step, wait, slowest re-probe, expiredBeforeProbe, whole seconds left before -DeadlineUtc), from the test-owned witness file (r4 fix 1,
+        adversary pass 6 A2; fix 2, pass 7 A3)."""
+        try:
+            with open(self.case / self.GATE_WITNESS_FILE, encoding="utf-8", newline="") as f:
+                text = f.read()
+        except OSError:
+            text = ""
+        rows = list(self.GATE_WITNESS_RE.finditer(text))
+        self.assertGreater(len(rows), 0, f"the runner's gate wrote no witness (its inputs cannot be checked): {text!r}")
+        step, wait, slowest, expired, dl = rows[-1].groups()
+        return step, int(wait), int(slowest), expired == "True", int(dl)
+
+    def _assert_upstream_refusal(self, log: str, row: dict, wait: int, cap: int, probes: int, quiet_before: int, stdout: str = "") -> None:
+        """r4 (adversary pass 5 A1, A3): what a refusal upstream of the site must show before the test may skip PRECONDITION_UNMET.
+        A1: the refusal can come before the probe the site follows (the busy-retry site follows a re-probe; a loop-top refusal ends the wait after the first), so it shows FEWER probes
+        than the site's, never more, and at least the first.
+        A3: the refusal followed a first hot reading and spent its fit: the leg's own skip record is the receipt's (same batch, wait, cap), the wait is at least a second (a wait of 0
+        is a WAIT turned SKIP at the first gate: a regression, never host delay).
+        r4 fix 1 (adversary pass 6 A2): the rest is checked on the runner's OWN gate inputs (the witness: never a tag alone, never a substitute slowest). The witness is the receipt's
+        (same wait, same expiry as the record) and either the gate's rule had no re-probe left (cap - wait - slowest < 1), or the loop top / dispatch check found the admission
+        expired, which it does only on a ceiling elapsed E with cap - E - slowest + 1 < 0; the gate's wait is the floor of a later elapsed, so wait >= E - 1 >= cap - slowest + 1.
+        r4 fix 2 (adversary pass 7 A3, A4): the witness's step is the gate's own (WAIT turned SKIP, or SKIP at the cap: wait >= cap; never RUN), a lone first probe is no re-probe
+        (slowest 0), and an expiry with under one second left before -DeadlineUtc (the dispatch check's other refusal, dl < 1 at the later gate) needs no thermal arithmetic and no
+        wait (it can come at elapsed 0)."""
+        self.assertTrue(1 <= probes <= quiet_before, f"runner delay must never buy another probe: {self.kinds()}")
+        rec = self._skip_record(log, row, stdout)
+        self.assertEqual((int(rec.group("wait")), int(rec.group("cap"))), (wait, cap), "the skip record is not the receipt's (its wait or cap differs): " + rec.group(0))
+        step, w_wait, slowest, expired, dl = self._gate_witness()
+        self.assertEqual((w_wait, expired), (wait, rec.group("exp") is not None), f"the gate witness is not the skip's (wait, expiry): {rec.group(0)}")
+        self.assertTrue(step == "WAIT" or (step == "SKIP" and wait >= cap), f"the gate witness's step {step} (wait {wait}, cap {cap}) is no thermal skip")
+        if probes == 1:
+            self.assertEqual(slowest, 0, f"only the first probe ran, which is no re-probe: the gate's slowest re-probe must be 0, not {slowest}")
+        if expired and dl < 1:
+            return   # the batch deadline refused the dispatch: a correct typed skip whatever the thermal wait
+        self.assertGreaterEqual(wait, 1, f"an upstream refusal follows a first hot reading and the wait it started; a wait of 0 is a first-gate WAIT turned SKIP: {row}")
+        if expired:
+            self.assertGreaterEqual(wait, cap - slowest + 1, f"an expiry is recorded, but the gate's wait {wait} could never have followed an expired admission (cap {cap}, slowest {slowest})")
+        else:
+            self.assertLess(cap - wait - slowest, 1, f"the gate skipped with a re-probe still fitting the cap (cap {cap} - wait {wait} - slowest {slowest}) and no expiry recorded: {rec.group(0)}")
 
     def test_adversary_r4_a2_a_stalled_quiet_log_after_the_first_hot_reading_counts_against_the_cap(self) -> None:
         # the first hot reading is when its probe RETURNED, not when the runner got around to stamping it after the QUIET log line: a 6 s stall there (cap 4) used to be
         # left out of the wait (waitSec 0), so another sleep and another probe were allowed; now the cap is already spent and the leg is skipped with that one probe
         r, b = self._expired_wait_run(('LogBest "QUIET leg=$($leg.name) batch=$batchNo phase=in-lease', 'Start-Sleep -Seconds 3; LogBest "QUIET leg=$($leg.name) batch=$batchNo phase=in-lease'), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b, marker=False)
+        # (the stall sits before the gate by construction: the cap is spent whatever the host's speed, so it needs no stall marker)
+        self._assert_typed_skip_without_another_probe(r, b, marker=False, stalled=False)
 
     def test_adversary_r4p2_a2_a_stall_inside_the_probe_function_before_its_dispatch_starts_no_further_probe(self) -> None:
-        # the admission at the loop top passes (elapsed 1 of 4), then the probe function's own Test-Path of the probe script stalls 6 s (a share): the deadline is checked
-        # again as the last statement before the process starts
-        r, b = self._expired_wait_run(("if (-not (Test-Path -LiteralPath $QuietScript -PathType Leaf)) {", "Start-Sleep -Seconds 3; if (-not (Test-Path -LiteralPath $QuietScript -PathType Leaf)) {"), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b)
+        # the admission at the loop top passes (elapsed 1 of 6), then the probe function's own Test-Path of the probe script stalls (a share) past the cap: the deadline is checked
+        # again as the last statement before the process starts. The stall is only in a RE-probe ($ThermalState is set only during a thermal wait), never in the first probe.
+        # A host pause before the site that already spent the admission is a correct skip too (spentBy=arrival, adversary pass 3 A2): the check after the site is still what refuses.
+        anchor = "if (-not (Test-Path -LiteralPath $QuietScript -PathType Leaf)) {"
+        r, b = self._expired_wait_run((anchor, "if ($null -ne $ThermalState) { " + self._stall("$ThermalState", self._marker_file()) + "}; " + anchor), self.STALL_CAP, FAKE_HEAT="9")
+        self._assert_typed_skip_without_another_probe(r, b, cap=self.STALL_CAP)
 
     def test_adversary_r4p2_a1_the_sleep_is_planned_on_the_floored_elapsed_time_and_only_the_admission_reads_the_ceiling(self) -> None:
         # a cap of 1 s: a first hot reading 0.1 s old is 1 s by the ceiling, which left no sleep at all (an immediate re-probe with no cooling); the sleep sites plan on the floor
@@ -1292,10 +1611,11 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # hot twice (a wait of 1-2 s), then clear: the leg launches, which ends the thermal wait, and returns VENUE_NOT_QUIESCENT; the retry log stalls past the old deadline.
         # A1: the retry's probe used to inherit the finished wait (firstHotUtc kept): dispatched with no admission and a quiet wait clamped to 0 (maxWaitSec=0).
         # A5: the retry's fresh gate used to overwrite the leg's thermalWaitSec with 0, so the final receipt lost the wait it had come after.
-        self._mirror_with_bad_sidecar(runner_patches=(('LogBest "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=LEG_NOT_QUIESCENT', 'Start-Sleep -Seconds 6; LogBest "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=LEG_NOT_QUIESCENT'),))
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "4", "-ThermalPollSec", "1", "-ThermalRequeueMax", "0", FAKE_HEAT="9,9,0", FAKE_LEG_OUTCOMES="VENUE_NOT_QUIESCENT,PASS")
+        # (cap 10 and a 12 s stall, not 4 and 6: two re-probes must fit the cap, and a loaded host's probe takes up to 3 s: 10 - (1 + 3) - 3 >= 1; CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 r2 class sweep)
+        self._mirror_with_bad_sidecar(runner_patches=(('LogBest "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=LEG_NOT_QUIESCENT', 'Start-Sleep -Seconds 12; LogBest "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=LEG_NOT_QUIESCENT'),))
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "10", "-ThermalPollSec", "1", "-ThermalRequeueMax", "0", FAKE_HEAT="9,9,0", FAKE_LEG_OUTCOMES="VENUE_NOT_QUIESCENT,PASS")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        quiet = [l for l in self.log().splitlines() if " QUIET leg=" in l]
+        quiet = quiet_lines(self.log())
         self.assertEqual(len(quiet), 4, quiet)
         self.assertNotIn("maxWaitSec=0 ", quiet[3], "the retry probe still belongs to the finished thermal wait: " + quiet[3])
         self.assertEqual([x.split(":")[0] for x in self.kinds() if x.startswith("LEG")], ["LEG", "LEG"], self.kinds())
@@ -1303,9 +1623,9 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         retry = [l for l in b["legs"] if l["status"] == "RETRY"]
         ran = [l for l in b["legs"] if l["status"] == "RAN"]
         self.assertEqual((len(retry), len(ran)), (1, 1), b["legs"])
-        self.assertGreaterEqual(retry[0]["thermalWaitSec"], 1, retry[0])
-        self.assertGreaterEqual(ran[0]["thermalWaitSec"], retry[0]["thermalWaitSec"], "the final row keeps the wait the retry came after: " + str(ran[0]))
-        self.assertEqual(ran[0]["thermalWaitOvershootSec"], 0, ran[0])
+        self.assertGreaterEqual(int_field(retry[0]), 1, retry[0])
+        self.assertGreaterEqual(int_field(ran[0]), retry[0]["thermalWaitSec"], "the final row keeps the wait the retry came after: " + str(ran[0]))
+        self.assertEqual(int_field(ran[0], "thermalWaitOvershootSec"), 0, ran[0])
 
     def test_adversary_r4_a3_the_dispatch_check_reads_the_ceiling_of_the_elapsed_time_so_the_grace_is_at_most_one_second(self) -> None:
         got = ps_json(
@@ -1318,18 +1638,24 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self.assertEqual(got, ["182|False", "181|True", "181|True", "182|False", "0|True", 181, 0], got)
 
     def test_adversary_r3p2_a1_dot_a_log_append_that_stalls_past_the_deadline_starts_no_further_probe(self) -> None:
-        r, b = self._expired_wait_run((self.LOG_THERMAL_WAIT, "Start-Sleep -Seconds 3; " + self.LOG_THERMAL_WAIT), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b)
+        r, b = self._expired_wait_run((self.LOG_THERMAL_WAIT, self._stall("$th", self._marker_file()) + self.LOG_THERMAL_WAIT), self.STALL_CAP, FAKE_HEAT="9")
+        self._assert_typed_skip_without_another_probe(r, b, cap=self.STALL_CAP)
 
     def test_adversary_r3p2_a1_dot_a_sleep_that_wakes_late_past_the_deadline_starts_no_further_probe(self) -> None:
-        r, b = self._expired_wait_run(("Start-Sleep -Seconds $sleep", "Start-Sleep -Seconds ($sleep + 3)"), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b)
+        # the poll sleep returns late: the stall follows it and holds until the wait is past the admission. A poll sleep that itself woke past the admission (a descheduled host) leaves
+        # nothing to hold (spentBy=arrival), a correct skip like every site's; the marker still has to appear once, inside the wait, with the admission spent.
+        # r4 fix 1 (adversary pass 6 A1): the site follows the sleep STATEMENT, not the sleep inside it: a log append that already spent the plan leaves a sleep of 0 (no Start-Sleep),
+        # and the site must still run there (else the loop top's admission, with its grace, could correctly start a second probe the site never saw)
+        poll = "if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }"
+        r, b = self._expired_wait_run((poll, poll + "; " + self._stall("$th", self._marker_file())), self.STALL_CAP, FAKE_HEAT="9")
+        self._assert_typed_skip_without_another_probe(r, b, cap=self.STALL_CAP)
 
     def test_adversary_r3p2_a1_dot_the_busy_retry_path_log_stall_starts_no_further_probe(self) -> None:
         # first probe QUIET and hot, every later probe GATE_BUSY: the RETRY_IN_LEASE log stalls past the deadline
-        # (cap 4, stall 6: at cap 2 the wait ends at the budget check before the busy branch is reached)
-        r, b = self._expired_wait_run((self.LOG_RETRY, "Start-Sleep -Seconds 6; " + self.LOG_RETRY), "4", FAKE_HEAT="9,NA", FAKE_QUIET_MODES="QUIET,BUSY")
-        self._assert_typed_skip_without_another_probe(r, b, quiet_before=2, cap="4")
+        # (at cap 2 the wait ends at the budget check before the busy branch is reached. This site follows a measured re-probe, and the wait ends at cap - slowest re-probe, so the cap
+        # here is 10, not STALL_CAP: a loaded host whose probe takes 3 s still leaves the busy branch reachable (10 - (1 + 3) - 3 >= 1))
+        r, b = self._expired_wait_run((self.LOG_RETRY, self._stall("$th", self._marker_file()) + self.LOG_RETRY), "10", FAKE_HEAT="9,NA", FAKE_QUIET_MODES="QUIET,BUSY")
+        self._assert_typed_skip_without_another_probe(r, b, quiet_before=2, cap="10", past_cap=False)   # a re-probe ran: its duration is part of the runner's admission
 
     def test_adversary_r3p2_a1_the_admission_check_is_part_of_the_one_budget_function_and_keeps_the_first_cooling_attempt(self) -> None:
         got = ps_json(
@@ -1391,13 +1717,507 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self.assertLessEqual(waits[1], 10 - 4, f"the re-probe's quiet wait outlives the cap: {waits}")
         [b] = self.batches()
         self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtLaunch"]), ("RAN", "clear"), b["legs"])
-        self.assertIn(f"maxWaitSec={waits[1]} ", [l for l in self.log().splitlines() if " QUIET leg=" in l][1], "the QUIET line names the wait the probe was given")
+        self.assertIn(f"maxWaitSec={waits[1]} ", quiet_lines(self.log())[1], "the QUIET line names the wait the probe was given")
 
     def test_r6_a2_a_stalled_probe_evidence_write_after_the_first_hot_reading_counts_against_the_cap(self) -> None:
         # adversary r5 A2 on 09f9f657 (a UNC RunDir whose captured-output Set-Content stalls 200 s, cap 180, -ThermalRequeueMax 0): the first hot reading was stamped after that write,
         # so the stall was left out of the wait (waitSec 0) and bought another sleep and probe. It is stamped when the child's result is observed, before any evidence write.
         r, b = self._expired_wait_run(("Set-Content -LiteralPath $out -Value $captured", "Start-Sleep -Seconds 3; Set-Content -LiteralPath $out -Value $captured"), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b, marker=False)
+        self._assert_typed_skip_without_another_probe(r, b, marker=False, stalled=False)   # the write follows the child's result, before the gate: no stall marker needed
+
+    # CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 r2 (adversary pass 2 on 879e7fd3 A1, A5): the hold is the runner's own admission rule, swept on a fake clock. The injected stall
+    # text itself (self._stall) runs in PowerShell with Start-Sleep and Get-ThermalElapsedSec replaced by a millisecond counter, so every (cap, slowest re-probe, elapsed at the site)
+    # is exact and instant, and every marker field is compared with an independent restatement of the rule (cap - ceil(elapsed) - slowest + grace >= 0).
+    # r3 (adversary pass 3 A6): the fake clock answers -Ceiling as the runner's helper does (a read without it is the floor), so a stall text that lost -Ceiling fails the sweep.
+    # $script:pauseMs models a host pause adjacent to the FIRST injected sleep (adversary pass 3 A1's schedule): it is added to that sleep's clock step.
+    # r4 (adversary pass 5 A2): the fake clock is ONE millisecond counter read as Stopwatch ticks (Get-FakeStallTs, the stall's only substituted expression), so the elapsed reads (the
+    # real Get-VenueThermalElapsedSec on the leg's firstHotTs, -Ceiling honoured by the module itself) and the bracket come from the same timestamps, and the oracle checks bracketMs too
+    HOLD_CLOCK = "(Get-FakeStallTs)"
+    HOLD_DRIVER = (
+        "$script:clkMs = 0L; $script:freeze = $false; $script:sleeps = 0; $script:pauseMs = 0L; $script:marks = [System.Collections.Generic.List[string]]::new(); "
+        "function Start-Sleep { param([int]$Milliseconds = 0) $script:sleeps++; if ($script:sleeps -gt 5000) { throw 'SPIN: the hold never ended' }; "
+        "if (-not $script:freeze) { $script:clkMs += $Milliseconds + $script:pauseMs; $script:pauseMs = 0L } }; "
+        "function Get-FakeStallTs { [long]$script:clkMs * [long]([Diagnostics.Stopwatch]::Frequency / 1000) }; "
+        "function LogBest([string]$Message) { $script:marks.Add($Message) }; "
+        "$ThermalDispatchGraceSec = 1; "
+        "function Invoke-Hold($stall, $mf, $cap, $slow, $startMs, $hot, $freeze, $pause = 0) { $script:clkMs = [long]$startMs; $script:freeze = [bool]$freeze; $script:sleeps = 0; "
+        "$script:pauseMs = [long]$pause; $script:marks.Clear(); $ThermalWaitCapSec = $cap; if (Test-Path -LiteralPath $mf) { Remove-Item -LiteralPath $mf }; "
+        "$th = @{ firstHotUtc = $(if ($hot) { [DateTime]::UtcNow } else { $null }); firstHotTs = 0L; slowProbeSec = $slow }; & $stall; "
+        "$file = @(if (Test-Path -LiteralPath $mf) { [IO.File]::ReadAllLines($mf) }); "
+        "[pscustomobject]@{ cap = $cap; slow = $slow; startMs = $startMs; hot = [bool]$hot; sleeps = $script:sleeps; marks = @($script:marks); file = $file } }; "
+    )
+
+    @classmethod
+    def _hold_oracle(cls, cap: int, slow: int, start_ms: int, grace: int = 1, pause_ms: int = 0) -> dict:
+        """The stall restated in integer milliseconds (no float edge): it sleeps 200 ms while the admission on ceil(elapsed) holds, and logs the reads around the final sleep."""
+        def ceil(ms: int) -> int:
+            return -(-ms // 1000)
+        ms, n, before, el_b, bracket = start_ms, 0, "none", -1, -1
+        el_a = ceil(ms)
+        a = cls._admits(cap, el_a, slow, grace)
+        while a and n < cls.STALL_HOLD_BOUND:
+            bracket = cls.STALL_SLEEP_MS + (pause_ms if n == 0 else 0)   # r4 (pass 5 A2): the time between the two elapsed reads, on the same clock
+            ms += bracket
+            n, before, el_b = n + 1, "True", el_a
+            el_a = ceil(ms)
+            a = cls._admits(cap, el_a, slow, grace)
+        msg = f"{cls.STALL_MARKER} iterations={n} before={before} after={a} elBefore={el_b} elAfter={el_a} cap={cap} slowest={slow} bracketMs={bracket}"
+        return {"sleeps": n, "msg": msg, "line": f"2026-12-16T00:00:07Z {msg}"}
+
+    def _holds(self, cases: str, stall: str | None = None) -> list[dict]:
+        """Runs the stall text on the fake clock (the stall's own text with only its timestamp source swapped for the fake counter); each row's marks and file lines are whole, the
+        bracket included (r4, pass 5 A2: never stripped before the oracle compare)."""
+        mf = self.case / "hold-marker.txt"
+        # (pass 4 A6: the outer literal escapes every quote character PowerShell reads as one, as the inner one does)
+        stall = tvlb.psq(stall if stall is not None else self._stall("$th", mf, self.HOLD_CLOCK))
+        got = ps_json(self.HOLD_DRIVER + f"$mf = '{tvlb.psq(mf)}'; $stall = [scriptblock]::Create('{stall}'); @({cases})")
+        rows = got if isinstance(got, list) else [got]   # a one-row subexpression is unrolled to its object
+        for row in rows:
+            row["file"] = row["file"] if isinstance(row["file"], list) else [row["file"]]
+        return rows
+
+    SWEEP = "foreach ($cap in 2, 6, 10) { foreach ($slow in 0..3) { foreach ($t in 0..([int](($cap + 4) * 4))) { Invoke-Hold $stall $mf $cap $slow ([long]($t * 250)) $true $false } } }"
+    MARKER_LINE_RE = re.compile(r"^" + STAMP + r" (.*)$")
+
+    def _file_msgs(self, row: dict) -> list[str]:
+        """The marker file's lines, each in the runner's log-line shape, as their messages."""
+        file = row["file"] if isinstance(row["file"], list) else [row["file"]]
+        out = []
+        for line in file:
+            m = self.MARKER_LINE_RE.match(line)
+            self.assertIsNotNone(m, f"the marker file line is not a stamped log line: {line!r}")
+            out.append(m.group(1))
+        return out
+
+    def test_r2_a1_the_injected_stall_holds_on_the_runners_admission_rule_across_cap_slow_reprobe_and_elapsed(self) -> None:
+        # TIMING-BOUND SWEEP: cap 2, 6, 10 x slowest re-probe 0..3 s x elapsed at the site 0 .. cap + 4 s in 250 ms steps (the hold sleeps 200 ms a time), on a fake clock.
+        # r3: every point's marker (log and file) is the oracle's to the field (iterations, the before / after reads and their ceilings), and the helper types it
+        got = self._holds(self.SWEEP)
+        self.assertEqual(len(got), sum((cap + 4) * 4 + 1 for cap in (2, 6, 10)) * 4)
+        kinds = set()
+        for row in got:
+            want = self._hold_oracle(row["cap"], row["slow"], row["startMs"])
+            self.assertEqual((row["sleeps"], row["marks"], self._file_msgs(row)), (want["sleeps"], [want["msg"]], [want["msg"]]), row)
+            kinds.add(self._check_stall_marker(self._marker_log(want["line"]), row, want["line"] + "\r\n", row["cap"]))
+        self.assertEqual(kinds, {"stall", "arrival"}, "the sweep reaches both: the injected sleep spent the admission, and it was spent on arrival")
+        # the adversary's schedule (pass 2 A1): cap 6, a 2 s re-probe, the site reached at 6.25 s. The admission (6 - 7 - 2 + 1 = -2) is spent, so nothing is held
+        [spent] = self._holds("Invoke-Hold $stall $mf 6 2 6250 $true $false")
+        self.assertEqual((spent["sleeps"], spent["marks"]), (0, [f"{self.STALL_MARKER} iterations=0 before=none after=False elBefore=-1 elAfter=7 cap=6 slowest=2 bracketMs=-1"]), spent)
+        # a slower re-probe makes the same site hold less, never more: the hold count never grows with the slowest re-probe
+        by_slow = {r["slow"]: r["sleeps"] for r in self._holds("foreach ($s in 0..3) { Invoke-Hold $stall $mf 6 $s 3000 $true $false }")}
+        self.assertEqual(by_slow, {0: 21, 1: 16, 2: 11, 3: 6}, by_slow)   # ceil(elapsed) <= cap + 1 - slowest, from 3.0 s in 0.2 s holds
+
+    def test_r3_a6_a_stall_text_that_lost_its_ceiling_fails_the_sweep(self) -> None:
+        # adversary pass 3 A6: the fake clock ignored -Ceiling, so a stall reading the floor passed the sweep. Its point (cap 6, slowest 2, the site at 5.25 s): the floor (5)
+        # admits, so the mutated stall holds 4 times after the real admission (ceiling 6) was spent; the oracle holds none.
+        mf = self.case / "hold-marker.txt"
+        stall = self._stall("$th", mf, self.HOLD_CLOCK)
+        mutated = stall.replace(" -Ceiling)", ")")
+        self.assertEqual(stall.count(" -Ceiling)"), 2, stall)
+        self.assertNotIn("-Ceiling", mutated)
+        [point] = self._holds("Invoke-Hold $stall $mf 6 2 5250 $true $false", mutated)
+        self.assertEqual((point["sleeps"], self._hold_oracle(6, 2, 5250)["sleeps"]), (4, 0), point)
+        rows = self._holds(self.SWEEP, mutated)
+        wrong = [r for r in rows if r["marks"] != [self._hold_oracle(r["cap"], r["slow"], r["startMs"])["msg"]]]
+        self.assertGreater(len(wrong), 0, "the sweep does not see a stall that reads the floor")
+
+    def test_r2_a5_the_injected_stall_never_spins_without_a_first_hot_reading_or_on_a_frozen_clock(self) -> None:
+        # a BUSY first probe has no first hot reading, so the leg's elapsed time is a constant 0 and the admission is never spent: the stall is skipped there (no hold, no marker)...
+        [unhot] = self._holds("Invoke-Hold $stall $mf 6 0 0 $false $false")
+        self.assertEqual((unhot["sleeps"], unhot["marks"], unhot["file"]), (0, [], []), unhot)
+        # ...and a clock that never advances ends at the bound (a loud marker the helper rejects), never at the 600 s subprocess timeout
+        [frozen] = self._holds("Invoke-Hold $stall $mf 6 0 0 $true $true")
+        # (the frozen clock never advances, so the bracket of each hold is 0 ms: the bound check fails first)
+        want = f"{self.STALL_MARKER} iterations={self.STALL_HOLD_BOUND} before=True after=True elBefore=0 elAfter=0 cap=6 slowest=0 bracketMs=0"
+        self.assertEqual((frozen["sleeps"], frozen["marks"], self._file_msgs(frozen)), (self.STALL_HOLD_BOUND, [want], [want]), frozen)
+        with self.assertRaisesRegex(AssertionError, "hit its bound"):
+            self._check_stall_marker(self._marker_log("2026-12-16T00:00:07Z " + want), {}, "2026-12-16T00:00:07Z " + want)
+        # pass 4 A5: the 100th hold that DID spend the admission (cap 19, from 0.1 s: ceiling 21 after it) is no bound failure
+        [last] = self._holds("Invoke-Hold $stall $mf 19 0 100 $true $false")
+        want = self._hold_oracle(19, 0, 100)
+        self.assertEqual((last["sleeps"], last["marks"]), (self.STALL_HOLD_BOUND, [want["msg"]]), last)
+        self.assertEqual(self._check_stall_marker(self._marker_log(want["line"]), {}, want["line"], 19), "stall")
+
+    MARKER_LOG = "2026-12-16T00:00:01Z QUIET leg=a batch=1 phase=in-lease maxWaitSec=9\r\n{marker}\r\n2026-12-16T00:00:07Z THERMAL_HOT_SKIPPED leg=a\r\n"
+    STALL_LINE = "2026-12-16T00:00:07Z " + STALL_MARKER + " iterations=3 before=True after=False elBefore=7 elAfter=8 cap=6 slowest=0 bracketMs=201"
+    ARRIVAL_LINE = "2026-12-16T00:00:07Z " + STALL_MARKER + " iterations=0 before=none after=False elBefore=-1 elAfter=8 cap=6 slowest=0 bracketMs=-1"
+
+    def _marker_log(self, marker: str) -> str:
+        return self.MARKER_LOG.replace("{marker}", marker)
+
+    def test_r3_a1_the_marker_brackets_the_final_injected_sleep_with_two_reads_of_the_admission(self) -> None:
+        # adversary pass 3 A1: the marker carries the admission read immediately before the final injected sleep and immediately after it, with their ceilings, and the helper
+        # restates the rule on those ceilings. A hold that ended with the admission open, a before read that was already spent, and reads that contradict their own ceilings fail.
+        self.assertEqual(self._check_stall_marker(self._marker_log(self.STALL_LINE), {}, self.STALL_LINE), "stall")
+        for bad, why in (("iterations=3 before=True after=True elBefore=7 elAfter=7 cap=6 slowest=0 bracketMs=200", "still open"),
+                         ("iterations=3 before=False after=False elBefore=7 elAfter=8 cap=6 slowest=0 bracketMs=200", "did not start with the admission open"),
+                         ("iterations=3 before=True after=False elBefore=8 elAfter=8 cap=6 slowest=0 bracketMs=200", "before read contradicts"),
+                         ("iterations=3 before=True after=False elBefore=6 elAfter=7 cap=6 slowest=0 bracketMs=200", "after read contradicts"),
+                         ("iterations=0 before=none after=False elBefore=-1 elAfter=7 cap=6 slowest=0 bracketMs=-1", "after read contradicts"),
+                         ("iterations=0 before=True after=False elBefore=7 elAfter=8 cap=6 slowest=0 bracketMs=-1", "no before read"),
+                         ("iterations=0 before=none after=False elBefore=-1 elAfter=8 cap=6 slowest=0 bracketMs=5", "no before read"),
+                         ("iterations=3 before=True after=False elBefore=7 elAfter=8 cap=6 slowest=0 bracketMs=-1", "bracket was measured"),
+                         ("iterations=3 before=True after=False elBefore=4 elAfter=5 cap=6 slowest=2 bracketMs=200", "after read contradicts")):
+            line = f"2026-12-16T00:00:07Z {self.STALL_MARKER} {bad}"
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, why):
+                self._check_stall_marker(self._marker_log(line), {}, line)
+        # pass 4 A1, its input: the 28th sleep starts at 6.800 s (ceiling 7, open) and returns at 7.000 s (still open: 6 - 7 + 1 = 0), then a 250 ms pause before the after read
+        # (7.250 s, ceiling 8). The bracket (450 ms) is longer than the sleep plus the slack, so the expiry is the host's, not the stall's, and the run is still a correct skip
+        host = f"2026-12-16T00:00:07Z {self.STALL_MARKER} iterations=28 before=True after=False elBefore=7 elAfter=8 cap=6 slowest=0 bracketMs=450"
+        self.assertEqual(self._check_stall_marker(self._marker_log(host), {}, host, 6), "host")
+        edge = host.replace("bracketMs=450", f"bracketMs={self.STALL_SLEEP_MS + self.STALL_SLACK_MS}")
+        self.assertEqual(self._check_stall_marker(self._marker_log(edge), {}, edge, 6), "stall")
+        self.assertEqual(self._check_stall_marker(self._marker_log(edge.replace("bracketMs=350", "bracketMs=351")), {}, edge.replace("bracketMs=350", "bracketMs=351")), "host")
+        # the stall measures the bracket in the runner's process on the clock its elapsed reads use (r4, pass 5 A2): the fake clock's pause lands in the bracket, which types it host
+        [paused] = self._holds("Invoke-Hold $stall $mf 6 0 1450 $true $false 5750")
+        want = self._hold_oracle(6, 0, 1450, pause_ms=5750)
+        self.assertEqual((paused["sleeps"], paused["marks"], want["msg"]),
+                         (1, [want["msg"]], f"{self.STALL_MARKER} iterations=1 before=True after=False elBefore=2 elAfter=8 cap=6 slowest=0 bracketMs=5950"))
+        self.assertEqual(self._check_stall_marker(self._marker_log(want["line"]), {}, want["line"], 6), "host")
+        # the after timestamp is the first statement after the sleep, and the after elapsed read is taken ON it (one timestamp, never a second clock read)
+        after_sleep = self._stall("$th", self.case / "x.txt").split(f"Start-Sleep -Milliseconds {self.STALL_SLEEP_MS}; ", 1)[1]
+        self.assertTrue(after_sleep.startswith("$testStallT1 = [Diagnostics.Stopwatch]::GetTimestamp(); "
+                                               "$testStallEA = (Get-VenueThermalElapsedSec -FirstHotTimestamp $th.firstHotTs -NowTimestamp $testStallT1 -Ceiling); "),
+                        "the after read is the first statement after the sleep: " + after_sleep[:160])
+
+    def test_r3_a2_a_correct_skip_whose_admission_was_spent_on_arrival_passes_at_every_site(self) -> None:
+        # adversary pass 3 A2: a host pause before the site (6 s before the probe-function injection) leaves nothing to hold; that is a correct typed skip, never a false red
+        self.assertEqual(self._check_stall_marker(self._marker_log(self.ARRIVAL_LINE), {}, self.ARRIVAL_LINE), "arrival")
+        [arrived] = self._holds("Invoke-Hold $stall $mf 6 0 7400 $true $false")
+        self.assertEqual((arrived["sleeps"], self._file_msgs(arrived)), (0, [f"{self.STALL_MARKER} iterations=0 before=none after=False elBefore=-1 elAfter=8 cap=6 slowest=0 bracketMs=-1"]), arrived)
+        self.assertNotIn("min_holds", self._assert_typed_skip_without_another_probe.__code__.co_varnames, "no site may require a hold")
+
+    def test_r2_a3_the_stall_marker_is_one_whole_log_line(self) -> None:
+        tail = " before=True after=False elBefore=7 elAfter=8 cap=6 slowest=0 bracketMs=200"
+        for bad in (f"2026-12-16T00:00:07Z X{self.STALL_MARKER} iterations=1{tail}", f"2026-12-16T00:00:07Z {self.STALL_MARKER} iterations=1{tail}garbage",
+                    f"2026-12-16T00:00:07Z NOTE {self.STALL_MARKER} iterations=1{tail}", f"{self.STALL_MARKER} iterations=1{tail}", f"2026-12-16T00:00:07Z {self.STALL_MARKER} iterations={tail}",
+                    f"2026-12-16T00:00:07Z {self.STALL_MARKER} iterations=1"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "never ran"):
+                self._check_stall_marker(self._marker_log(bad), {}, bad)
+        good = self.STALL_LINE
+        with self.assertRaisesRegex(AssertionError, "never ran"):
+            self._check_stall_marker(self._marker_log(good), {}, good + "\r\n" + good)   # twice is not once
+        with self.assertRaisesRegex(AssertionError, "before the first hot reading"):
+            self._check_stall_marker(good + "\r\n2026-12-16T00:00:08Z QUIET leg=a batch=1 phase=in-lease\r\n", {}, good)
+        with self.assertRaisesRegex(AssertionError, "not the stall's one marker"):
+            self._check_stall_marker(self._marker_log(self.ARRIVAL_LINE), {}, good)
+        self.assertEqual(self._check_stall_marker(self._marker_log(good), {}, good), "stall")
+
+    def test_r3_a3_the_first_quiet_record_is_the_runners_own_log_line(self) -> None:
+        # adversary pass 3 A3, its input: a NOTE line carrying the words `QUIET leg=` before the marker is no QUIET record; the first real one follows the marker
+        log = ("2026-12-16T00:00:01Z NOTE QUIET leg=fx-a\n" + self.STALL_LINE + "\n2026-12-16T00:00:03Z QUIET leg=fx-a batch=1 phase=in-lease\n")
+        with self.assertRaisesRegex(AssertionError, "before the first hot reading"):
+            self._check_stall_marker(log, {}, self.STALL_LINE)
+        self.assertEqual(quiet_lines(log), ["2026-12-16T00:00:03Z QUIET leg=fx-a batch=1 phase=in-lease"])
+        self.assertEqual(quiet_lines(log, "fx-a"), quiet_lines(log))
+        self.assertEqual(quiet_lines(log, "fx"), [], "a leg name is matched whole")
+        # pass 4 A4: another leg's record names this leg only in its trailing text, and an incomplete prefix is no record
+        other = "2026-12-16T00:00:01Z QUIET leg=a batch=1 phase=in-lease reason=quoted QUIET leg=a-10 tail\n2026-12-16T00:00:02Z QUIET leg=\n"
+        self.assertEqual(quiet_lines(other, "a-10"), [])
+        with self.assertRaisesRegex(AssertionError, "no first hot reading"):
+            self._check_stall_marker("2026-12-16T00:00:01Z QUIET leg=\n" + self.STALL_LINE + "\n", {}, self.STALL_LINE)
+        self.assertEqual(quiet_lines("2026-12-16T00:00:01Z note " + "2026-12-16T00:00:02Z QUIET leg=a batch=1\n"), [], "one line separator, the anchored search's")
+
+    def test_r3_r1a4_the_marker_survives_a_log_append_that_dropped_it(self) -> None:
+        # r1 A4: the log append is best effort (LogBest); a failed append (LogBest drops the line) leaves the marker in its own file, and the helper reads it from there
+        mf = self.case / "hold-marker.txt"
+        got = self._holds("Invoke-Hold $stall $mf 6 0 3000 $true $false", self._stall("$th", mf, self.HOLD_CLOCK).replace("LogBest $testStallLine", "$null = $testStallLine"))
+        [row] = got
+        self.assertEqual(row["marks"], [], "the log got no marker")
+        [msg] = self._file_msgs(row)
+        want = self._hold_oracle(6, 0, 3000)
+        self.assertEqual(msg, want["msg"])
+        no_marker_log = "2026-12-16T00:00:01Z QUIET leg=a batch=1 phase=in-lease\r\n2026-12-16T00:00:07Z THERMAL_HOT_SKIPPED leg=a\r\n"
+        self.assertEqual(self._check_stall_marker(no_marker_log, {}, want["line"]), "stall")
+        # pass 4 A7: and the other way round: a marker file the stall could not write (empty, read-only) leaves the log's copy as the evidence
+        self.assertEqual(self._check_stall_marker(self._marker_log(want["line"]), {}, ""), "stall")
+
+    def test_r3_a5_a_json_true_is_never_a_recorded_wait(self) -> None:
+        # adversary pass 3 A5: the busy-retry site's branch (past_cap=False) read a JSON true as a one-second wait
+        for bad in (True, False, 1.0, "3", None):
+            with self.subTest(v=bad), self.assertRaisesRegex(AssertionError, "not an int"):
+                int_field({"thermalWaitSec": bad})
+        self.assertEqual(int_field({"thermalWaitSec": 3}), 3)
+        line = f"2026-12-16T00:00:07Z {self.STALL_MARKER} iterations=2 before=True after=False elBefore=8 elAfter=9 cap=10 slowest=3 bracketMs=203"
+        self._marker_file().write_text(line + "\n", encoding="utf-8")
+        skip = self.skip_record_line("a", 9, 10, stamp="2026-12-16T00:00:08Z") + "\n"
+        self.log = lambda: "2026-12-16T00:00:01Z QUIET leg=a batch=1\n" + line + "\n" + skip
+        self.kinds = lambda: ["QUIET:a", "QUIET:a"]
+        r = subprocess.CompletedProcess([], 7, "", "")
+
+        def b(wait):
+            return {"legs": [{"batch": 1, "status": "THERMAL_HOT_SKIPPED", "outcome": "NOT_RUN", "counted": False, "thermalWaitSec": wait}]}
+        for wait, why in ((True, "not an int"), (1.0, "not an int"), (5, "older than the stall's last reading"), (9, None)):
+            with self.subTest(wait=wait):
+                if why is None:
+                    self._assert_typed_skip_without_another_probe(r, b(wait), quiet_before=2, cap="10", past_cap=False)
+                else:
+                    with self.assertRaisesRegex(AssertionError, why):
+                        self._assert_typed_skip_without_another_probe(r, b(wait), quiet_before=2, cap="10", past_cap=False)
+        # pass 4 A3: the marker must be this run's (its cap is the run's)
+        with self.assertRaisesRegex(AssertionError, "its cap is not the run's"):
+            self._assert_typed_skip_without_another_probe(r, b(9), quiet_before=2, cap="6", past_cap=False)
+        # pass 4 A8: expiredBeforeProbe=1 counts only on the runner's own skip record, never in a note elsewhere in the log
+        self.log = lambda: "2026-12-16T00:00:01Z QUIET leg=a batch=1\n" + line + "\n2026-12-16T00:00:08Z NOTE expiredBeforeProbe=10\n" + skip.replace(" expiredBeforeProbe=1", "")
+        with self.assertRaisesRegex(AssertionError, "admission expired before the probe"):
+            self._assert_typed_skip_without_another_probe(r, b(9), quiet_before=2, cap="10", past_cap=False)
+
+    def test_r3_pass4_a2_a_site_the_runner_never_reached_skips_typed_never_red(self) -> None:
+        # adversary pass 4 A2: host delay made the runner refuse UPSTREAM of the site (a loop-top refusal, a poll sleep replanned to 0, a gate SKIP): no marker at all. The typed
+        # skip is still checked and the test is skipped PRECONDITION_UNMET, never red; a wrong skip (a launched leg, another probe) still fails before that
+        self.log = lambda: "2026-12-16T00:00:01Z QUIET leg=a batch=1\n" + self.skip_record_line("a", 8, 6) + "\n"
+        self.kinds = lambda: ["QUIET:a"]
+        (self.case / self.GATE_WITNESS_FILE).write_text("GATE step=WAIT wait=8 slowest=0 expired=True dl=200\n", encoding="utf-8")
+        r = subprocess.CompletedProcess([], 7, "", "")
+        row = {"batch": 1, "status": "THERMAL_HOT_SKIPPED", "outcome": "NOT_RUN", "counted": False, "thermalWaitSec": 8}
+        with self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
+            self._assert_typed_skip_without_another_probe(r, {"legs": [row]}, cap="6")
+        self.kinds = lambda: ["QUIET:a", "QUIET:a"]
+        with self.assertRaisesRegex(AssertionError, "never buy another probe"):
+            self._assert_typed_skip_without_another_probe(r, {"legs": [row]}, cap="6")
+        self.kinds = lambda: ["QUIET:a", "LEG:a"]
+        with self.assertRaisesRegex(AssertionError, "never launched"):
+            self._assert_typed_skip_without_another_probe(r, {"legs": [row]}, cap="6")
+
+    # CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 r4 (adversary pass 5 on fda51c79, adversary-fda51c79.json): each finding's own input, as a unit row
+    def _r4_unit(self, log: str, kinds: list[str], marker: str = "", witness: str = "", stdout: str = "") -> subprocess.CompletedProcess:
+        self.log = lambda: log
+        self.kinds = lambda: kinds
+        for path, text in ((self._marker_file(), marker), (self.case / self.GATE_WITNESS_FILE, witness)):
+            if text:
+                path.write_text(text + "\n", encoding="utf-8")
+            elif path.exists():
+                path.unlink()
+        return subprocess.CompletedProcess([], 7, stdout, "")
+
+    @staticmethod
+    def _r4_row(wait, batch=1, **extra) -> dict:
+        return {"legs": [{"batch": batch, "status": "THERMAL_HOT_SKIPPED", "outcome": "NOT_RUN", "counted": False, "thermalWaitSec": wait, **extra}]}
+
+    @staticmethod
+    def _witness(wait: int, slowest: int, expired: bool, step: str = "WAIT", dl: int = 200) -> str:
+        return f"GATE step={step} wait={wait} slowest={slowest} expired={expired} dl={dl}"
+
+    def test_r4_a1_a_busy_retry_site_refused_at_the_loop_top_after_the_first_probe_skips_typed(self) -> None:
+        # pass 5 A1, its input: cap 10, QUIET then BUSY; the loop top refuses the re-probe at elapsed 12 (10 - 12 - 0 + 1 < 0), so the busy-retry site (which follows the re-probe) is
+        # never reached: one QUIET, exit 7, waitSec 12, expiredBeforeProbe=1, no marker. That is a correct upstream refusal: typed skip, never `1 != 2`
+        r = self._r4_unit("2026-12-16T00:00:01Z QUIET leg=a batch=1 phase=in-lease\n" + self.skip_record_line("a", 12, 10) + "\n", ["QUIET:a"], witness=self._witness(12, 0, True))
+        with self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(12), quiet_before=2, cap="10", past_cap=False)
+        # fewer probes than the site's, never more, and never none
+        for kinds in (["QUIET:a", "QUIET:a", "QUIET:a"], []):
+            self.kinds = lambda k=kinds: k
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(AssertionError, "never buy another probe"):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(12), quiet_before=2, cap="10", past_cap=False)
+
+    def test_r4_a3_an_upstream_refusal_shows_its_own_evidence_before_it_may_skip(self) -> None:
+        q = "2026-12-16T00:00:01Z QUIET leg=a batch=1 phase=in-lease\n"
+        # pass 5 A3, its input: cap 6, one QUIET, waitSec 0, no expiry: a first-gate WAIT turned SKIP at elapsed 0 (six seconds of fit left) is a regression, never PRECONDITION_UNMET
+        # (r4 fix 1: each row carries the runner's gate witness: wait, slowest re-probe, expiry)
+        for wait, cap, kinds, rec, slowest, why in (
+                (0, 6, ["QUIET:a"], self.skip_record_line("a", 0, 6, expired=False), 0, "a wait of 0"),
+                (0, 6, ["QUIET:a"], self.skip_record_line("a", 0, 6), 0, "a wait of 0"),
+                # the gate's rule still had a re-probe: 6 - 2 - 0 >= 1, and 10 - 4 - 5 = 1
+                (2, 6, ["QUIET:a"], self.skip_record_line("a", 2, 6, expired=False), 0, "re-probe still fitting"),
+                (4, 10, ["QUIET:a", "QUIET:a"], self.skip_record_line("a", 4, 10, expired=False), 5, "re-probe still fitting"),
+                # pass 6 A2, its inputs: an expiry tag on wait 1 of cap 6 (the real fit is 4), and a re-probe of 1 s at wait 5 of cap 10 with no expiry (the real fit is 4)
+                (1, 6, ["QUIET:a"], self.skip_record_line("a", 1, 6), 0, "could never have followed an expired admission"),
+                (5, 10, ["QUIET:a", "QUIET:a"], self.skip_record_line("a", 5, 10, expired=False), 1, "re-probe still fitting"),
+                # the record is the receipt's, and the leg's own
+                (8, 6, ["QUIET:a"], self.skip_record_line("a", 7, 6), 0, "not the receipt's"),
+                (8, 6, ["QUIET:a"], self.skip_record_line("a", 8, 10), 0, "not the receipt's"),
+                (8, 6, ["QUIET:a"], self.skip_record_line("a-10", 8, 6), 0, "no one THERMAL_HOT_SKIPPED record of leg a"),
+                (8, 6, ["QUIET:a"], "", 0, "no one THERMAL_HOT_SKIPPED record")):
+            r = self._r4_unit(q + rec + "\n", kinds, witness=self._witness(wait, slowest, "expiredBeforeProbe=1" in rec))
+            with self.subTest(wait=wait, cap=cap, kinds=kinds, rec=rec), self.assertRaisesRegex(AssertionError, why):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(wait), quiet_before=len(kinds), cap=str(cap), past_cap=False)
+        # and the refusals a correct runner makes all skip typed: the loop-top / dispatch expiry (8 >= 6 - 0 + 1), the gate at the cap (6 - 6 - 0 < 1), a spent fit after a re-probe
+        # (10 - 5 - 6 < 1)
+        for wait, cap, kinds, rec, slowest in ((8, 6, ["QUIET:a"], self.skip_record_line("a", 8, 6), 0), (6, 6, ["QUIET:a"], self.skip_record_line("a", 6, 6, expired=False), 0),
+                                               (5, 10, ["QUIET:a", "QUIET:a"], self.skip_record_line("a", 5, 10, expired=False), 6)):
+            r = self._r4_unit(q + rec + "\n", kinds, witness=self._witness(wait, slowest, "expiredBeforeProbe=1" in rec))
+            with self.subTest(ok=rec), self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(wait), quiet_before=len(kinds), cap=str(cap), past_cap=False)
+        # the witness is the skip's: its wait and its expiry must be the record's, and a run without one cannot skip
+        rec = self.skip_record_line("a", 8, 6)
+        for witness, why in ((self._witness(7, 0, True), "not the skip's"), (self._witness(8, 0, False), "not the skip's"), ("", "wrote no witness")):
+            r = self._r4_unit(q + rec + "\n", ["QUIET:a"], witness=witness)
+            with self.subTest(witness=witness), self.assertRaisesRegex(AssertionError, why):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(8), cap="6")
+
+    def test_r4_a2_the_bracket_is_the_time_between_the_two_elapsed_reads_on_one_clock(self) -> None:
+        # pass 5 A2, its input: cap 6, slowest 0, the site's first elapsed read at 1.001 s (ceiling 2, open), a 6.050 s host pause before the sleep, the after read at 7.251 s. The pause
+        # is inside the bracket (6250 ms), so the expiry is typed host, never stall
+        [p] = self._holds("Invoke-Hold $stall $mf 6 0 1001 $true $false 6050")
+        want = self._hold_oracle(6, 0, 1001, pause_ms=6050)
+        self.assertEqual((p["marks"], self._file_msgs(p), want["msg"]), ([want["msg"]], [want["msg"]],
+                         f"{self.STALL_MARKER} iterations=1 before=True after=False elBefore=2 elAfter=8 cap=6 slowest=0 bracketMs=6250"), p)
+        self.assertEqual(self._check_stall_marker(self._marker_log(want["line"]), {}, want["line"], 6), "host")
+        # a bracket shorter than the sleep it brackets measured something else (a constant, another interval): the helper refuses it
+        for ms in (0, self.STALL_SLEEP_MS - self.STALL_EARLY_MS - 1):
+            bad = self.STALL_LINE.replace("bracketMs=201", f"bracketMs={ms}")
+            with self.subTest(ms=ms), self.assertRaisesRegex(AssertionError, "shorter than the sleep"):
+                self._check_stall_marker(self._marker_log(bad), {}, bad)
+        ok = self.STALL_LINE.replace("bracketMs=201", f"bracketMs={self.STALL_SLEEP_MS - self.STALL_EARLY_MS}")
+        self.assertEqual(self._check_stall_marker(self._marker_log(ok), {}, ok), "stall")
+        # the adversary's mutation: the bracket arithmetic replaced by a constant 0 on held iterations. The sweep's oracle now compares the bracket, so it sees it
+        stall = self._stall("$th", self.case / "hold-marker.txt", self.HOLD_CLOCK)
+        calc = "$testStallMs = [long][Math]::Floor(($testStallT1 - $testStallT0) * 1000.0 / [Diagnostics.Stopwatch]::Frequency)"
+        self.assertEqual(stall.count(calc), 1, stall)
+        rows = self._holds("foreach ($t in 0..12) { Invoke-Hold $stall $mf 6 0 ([long]($t * 250)) $true $false }", stall.replace(calc, "$testStallMs = 0"))
+        wrong = [r for r in rows if r["marks"] != [self._hold_oracle(r["cap"], r["slow"], r["startMs"])["msg"]]]
+        self.assertGreater(len(wrong), 0, "the sweep does not see a bracket that is not measured")
+        # the fake clock substitutes ONLY the timestamp source: the stall text the runner tests inject is the same text with the Stopwatch read
+        self.assertEqual(stall.replace(self.HOLD_CLOCK, self.STALL_CLOCK), self._stall("$th", self.case / "hold-marker.txt"))
+        self.assertEqual(stall.count(self.HOLD_CLOCK), 2, stall)
+
+    def test_r4_a4_every_cultures_runner_stamp_is_read_by_every_record_reader(self) -> None:
+        # pass 5 A4 (fi-FI writes 2026-12-16T00.00.07Z): the stamp format is the runner's own (L and LogBest) and the stall marker file's; .NET formats it in EVERY culture it knows
+        # (the oracle), and every reader here must read each one (the time separator and the calendar are the culture's)
+        fmt = "yyyy-MM-ddTHH:mm:ssZ"
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn(f"$line = \"$([DateTime]::UtcNow.ToString('{fmt}')) $Message\"", runner, "the runner's L stamp format is the one swept here")
+        self.assertIn(f"[DateTime]::UtcNow.ToString('{fmt}') + ' ' + $testStallLine", self._stall("$th", self.case / "x.txt"), "the marker file is stamped as the runner stamps")
+        got = ps_json("$t = [Threading.Thread]::CurrentThread; $orig = $t.CurrentCulture; $seen = @{}; $out = [System.Collections.Generic.List[object]]::new(); "
+                      "$a = [DateTime]::new(2026, 12, 16, 0, 0, 7, [DateTimeKind]::Utc); $z = [DateTime]::new(2026, 12, 16, 23, 59, 58, [DateTimeKind]::Utc); "
+                      "foreach ($c in [Globalization.CultureInfo]::GetCultures([Globalization.CultureTypes]::AllCultures)) { $t.CurrentCulture = $c; "
+                      f"$s = $a.ToString('{fmt}'); $u = $a.AddSeconds(2).ToString('{fmt}'); $v = $z.ToString('{fmt}'); "
+                      "if (-not $seen.ContainsKey($s + $v)) { $seen[$s + $v] = 1; $out.Add([pscustomobject]@{ c = $c.Name; s = $s; u = $u; v = $v }) } }; "
+                      "$t.CurrentCulture = $orig; ,$out")
+        got = got if isinstance(got, list) else [got]
+        # r4 fix 1 (adversary pass 6 A6): a runtime with invariant globalization (DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1) exposes one culture and one stamp; that is swept as it is,
+        # and the dot separator is pinned by its literal row (fi-FI's own stamps, as .NET writes them with ICU) whatever the runtime exposes
+        self.assertGreaterEqual(len(got), 1, got)
+        got.append({"c": "literal-fi-FI", "s": "2026-12-16T00.00.07Z", "u": "2026-12-16T00.00.09Z", "v": "2026-12-16T23.59.58Z"})
+        msg = self.STALL_LINE.split(" ", 1)[1]
+        for g in got:
+            s, u, v = g["s"], g["u"], g["v"]
+            with self.subTest(culture=g["c"], stamp=s):
+                self.assertEqual(quiet_lines(f"{s} QUIET leg=a batch=1 phase=in-lease maxWaitSec=9\n"), [f"{s} QUIET leg=a batch=1 phase=in-lease maxWaitSec=9"])
+                self.assertEqual(len(list(self.STALL_MARKER_RE.finditer(f"{s} {msg}\r\n"))), 1)
+                self.assertIsNotNone(self.MARKER_LINE_RE.match(f"{s} {msg}"))
+                self.assertIsNotNone(self.SKIP_RECORD_RE.search(self.skip_record_line("a", 8, 6, stamp=s)))
+                self.assertEqual((stamp_seconds_of_day(s), stamp_seconds_of_day(u), stamp_seconds_of_day(v)), (7, 9, 86398))
+                self.assertLess(stamp_digits(s), stamp_digits(u), "one writer's stamps compare in time order")
+                # the whole check on that culture's lines: the log copy and the file-only copy
+                line = f"{u} {msg}"
+                log = f"{s} QUIET leg=a batch=1 phase=in-lease\r\n{line}\r\n"
+                self.assertEqual(self._check_stall_marker(log, {}, line, 6), "stall")
+                self.assertEqual(self._check_stall_marker(log.replace(line, ""), {}, line, 6), "stall")
+
+    def test_r4_a5_a6_a7_a8_a10_the_record_readers_take_whole_fields_bounded_counts_and_one_framing(self) -> None:
+        line = f"2026-12-16T00:00:07Z {self.STALL_MARKER} iterations=2 before=True after=False elBefore=8 elAfter=9 cap=10 slowest=3 bracketMs=203"
+        q = "2026-12-16T00:00:01Z QUIET leg=a batch=1 phase=in-lease\n"
+        # A5, its inputs: another leg's record (a-10), and the field inside the heat text, are not this leg's expiry
+        for rec, why in ((self.skip_record_line("a-10", 9, 10), "no one THERMAL_HOT_SKIPPED record of leg a"),
+                         (self.skip_record_line("a", 9, 10, expired=False).replace("heat=hot (", "heat=hot (expiredBeforeProbe=1 trailing "), "admission expired before the probe")):
+            r = self._r4_unit(q + line + "\n" + rec + "\n", ["QUIET:a", "QUIET:a"], line)
+            with self.subTest(rec=rec), self.assertRaisesRegex(AssertionError, why):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(9), quiet_before=2, cap="10", past_cap=False)
+        r = self._r4_unit(q + line + "\n" + self.skip_record_line("a", 9, 10) + "\n", ["QUIET:a", "QUIET:a"], line)
+        self._assert_typed_skip_without_another_probe(r, self._r4_row(9), quiet_before=2, cap="10", past_cap=False)
+        # A6, its input: iterations=101 with the admission spent is more holds than the bound allows
+        bad = self.STALL_LINE.replace("iterations=3", f"iterations={self.STALL_HOLD_BOUND + 1}")
+        with self.assertRaisesRegex(AssertionError, "more holds than the stall's bound"):
+            self._check_stall_marker(self._marker_log(bad), {}, bad)
+        # A7, its inputs: a file-only marker with no QUIET record in the log, an incomplete QUIET, and a file-only marker stamped before the first QUIET
+        with self.assertRaisesRegex(AssertionError, "no first hot reading"):
+            self._check_stall_marker(self.skip_record_line("a", 8, 6) + "\n", {}, self.STALL_LINE)
+        self.assertEqual(quiet_lines("2026-12-16T00:00:01Z QUIET leg=a \n"), [])
+        with self.assertRaisesRegex(AssertionError, "no first hot reading"):
+            self._check_stall_marker("2026-12-16T00:00:01Z QUIET leg=a \n" + self.STALL_LINE + "\n", {}, self.STALL_LINE)
+        # (pass 6 A4, its input, supersedes pass 5 A7's chronology row: the wall clock steps back 9 s, so a valid file-only marker stamped 00:00:08 follows a QUIET stamped 00:00:10.
+        # Wall stamps never order the copies; the site runs only with a first hot reading set)
+        self.assertEqual(self._check_stall_marker("2026-12-16T00:00:10Z QUIET leg=a batch=1 phase=in-lease\n", {}, self.STALL_LINE.replace("00:00:07Z", "00:00:08Z")), "stall")
+        self.assertEqual(signed_time_of_day_gap("2026-12-16T00:00:10Z THERMAL_WAIT", "2026-12-16T00:00:09Z QUIET"), -1)
+        self.assertEqual(signed_time_of_day_gap("2026-12-16T23:59:59Z THERMAL_WAIT", "2026-12-17T00:00:04Z QUIET"), 5)
+        # A8, its input: a U+2028 inside one LF-framed line is no line break for the record readers
+        text = "2026-12-16T00:00:01Z NOTE 2026-12-16T00:00:02Z QUIET leg=01-fx-a-spec batch=1 phase=in-lease\r\nx"
+        self.assertEqual(log_lines(text), ["2026-12-16T00:00:01Z NOTE 2026-12-16T00:00:02Z QUIET leg=01-fx-a-spec batch=1 phase=in-lease", "x"])
+        self.assertEqual([l for l in log_lines(text) if l in quiet_lines(l, "01-fx-a-spec")], [])
+        self.assertEqual(quiet_lines(text), [])
+        # pass 6 A3, its input: the only skip record of the leg is another batch's (batch=2 for a batch-1 receipt): no evidence for this receipt
+        other = self.skip_record_line("a", 9, 10).replace(" batch=1 ", " batch=2 ")
+        r = self._r4_unit(q + line + "\n" + other + "\n", ["QUIET:a", "QUIET:a"], line)
+        with self.assertRaisesRegex(AssertionError, "no one THERMAL_HOT_SKIPPED record of leg a batch 1"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(9), quiet_before=2, cap="10", past_cap=False)
+        # (a batch-2 receipt takes the batch-2 record, after a batch-2 first QUIET: pass 7 A7)
+        r = self._r4_unit(q.replace("batch=1", "batch=2") + line + "\n" + other + "\n", ["QUIET:a", "QUIET:a"], line)
+        self._assert_typed_skip_without_another_probe(r, self._r4_row(9, batch=2), quiet_before=2, cap="10", past_cap=False)
+        # pass 6 A5, its inputs: (1) the first QUIET append failed (no QUIET record), the marker and the skip are logged, the receipt row has heatAtProbe=hot: a pass;
+        # (2) the marker file and the marker's log append both failed: the stdout copy (L / LogBest write every line there) is the evidence, never PRECONDITION_UNMET
+        skip = self.skip_record_line("a", 9, 10) + "\n"
+        self._r4_unit(line + "\n" + skip, ["QUIET:a", "QUIET:a"], line)
+        with self.assertRaisesRegex(AssertionError, "no first hot reading"):   # (no QUIET record and no receipt heat: the leg is not even named)
+            self._check_stall_marker(self.log(), {}, line, 10)
+        self.assertEqual(self._check_stall_marker(line + "\n", {"heatAtProbe": "hot"}, "", 10), "stall")
+        r = self._r4_unit(q + skip, ["QUIET:a", "QUIET:a"], stdout=q + line + "\r\n" + skip)
+        self._assert_typed_skip_without_another_probe(r, self._r4_row(9, heatAtProbe="hot"), quiet_before=2, cap="10", past_cap=False)
+        # pass 6 A7 (minor), its input: two ceilings 100 s apart cannot be read 201 ms apart
+        jump = self.STALL_LINE.replace("elBefore=7 elAfter=8", "elBefore=0 elAfter=100")
+        with self.assertRaisesRegex(AssertionError, "moved further than the time between their reads"):
+            self._check_stall_marker(self._marker_log(jump), {}, jump)
+        # pass 6 A8 (minor), its input: records separated by bare carriage returns are one line to the runner's \n framing, so no record is read from it
+        self.run_dir = self.case / "cr-run"
+        self.run_dir.mkdir()
+        (self.run_dir / "batch.log").write_bytes((q.rstrip("\n") + "\r" + line + "\r" + skip.rstrip("\n")).encode("utf-8"))
+        del self.log
+        self.assertEqual((quiet_lines(self.log()), list(self.STALL_MARKER_RE.finditer(self.log()))), ([], []), self.log())
+        # A10: a FAKE_* knob left in the caller's environment never reaches the fixture; the case's own knobs and the runner fakes' paths do
+        e = {"FAKE_PROBE_SLEEP": "0,5,0", "fake_heat": "9", "FAKE_EVENTS": "x", "PATH": "p", "FAKE_QUIET_MODES": "QUIET"}
+        self.assertEqual(fixture_env(e, {"FAKE_QUIET_MODES": "QUIET"}), {"FAKE_EVENTS": "x", "PATH": "p", "FAKE_QUIET_MODES": "QUIET"})
+
+    def test_r4_pass7_provenance_across_every_copy_and_the_gates_own_step_slowest_and_deadline(self) -> None:
+        # CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 r4 fix 2 (adversary pass 7 on cb5ef926, adversary-cb5ef926.json): each input as a unit row
+        leg = "01-fx-a-spec"
+        q = f"2026-12-16T00:00:01Z QUIET leg={leg} batch=1 phase=in-lease\n"
+        skip = self.skip_record_line(leg, 7, 6) + "\n"
+        line = self.STALL_LINE.replace("bracketMs=201", "bracketMs=201")
+        # A1: the first QUIET reached stdout only (its disk append failed); the marker and the skip are on disk: a pass, never "no first hot reading"
+        r = self._r4_unit(line + "\n" + skip, ["QUIET:QUIET"], line, stdout=q)
+        self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        # A2: a second invocation (an arrival marker) visible on stdout only: the stall did not run exactly once
+        r = self._r4_unit(q + line + "\n" + skip, ["QUIET:QUIET"], line, stdout=q + line + "\n" + self.ARRIVAL_LINE + "\n" + skip)
+        with self.assertRaisesRegex(AssertionError, "never ran exactly once: its stdout copy holds 2"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        r = self._r4_unit(q + line + "\n" + skip, ["QUIET:QUIET"], line, stdout=self.ARRIVAL_LINE + "\n")
+        with self.assertRaisesRegex(AssertionError, "copies disagree"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        # A3: the dispatch check refused under one second before -DeadlineUtc at floor elapsed 1 (cap 10, busy-retry site): a correct typed skip, never "wait >= 11"
+        r = self._r4_unit(q + self.skip_record_line(leg, 1, 10) + "\n", ["QUIET:QUIET"], witness=self._witness(1, 0, True, dl=0))
+        with self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(1), quiet_before=2, cap="10", past_cap=False)
+        # (and with time left before the deadline the same evidence is no expiry the gate's wait could follow)
+        r = self._r4_unit(q + self.skip_record_line(leg, 1, 10) + "\n", ["QUIET:QUIET"], witness=self._witness(1, 0, True, dl=5))
+        with self.assertRaisesRegex(AssertionError, "could never have followed an expired admission"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(1), quiet_before=2, cap="10", past_cap=False)
+        # A4: a first probe charged to the slowest re-probe (slowest 5 after one probe), and a RUN step, are no thermal skip
+        for wait, rec, witness, why in ((1, self.skip_record_line(leg, 1, 6, expired=False), self._witness(1, 5, False), "must be 0, not 5"),
+                                        (7, self.skip_record_line(leg, 7, 6), self._witness(7, 0, True, step="RUN"), "is no thermal skip"),
+                                        (5, self.skip_record_line(leg, 5, 6, expired=False), self._witness(5, 0, False, step="SKIP"), "is no thermal skip")):
+            r = self._r4_unit(q + rec + "\n", ["QUIET:QUIET"], witness=witness)
+            with self.subTest(witness=witness), self.assertRaisesRegex(AssertionError, why):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(wait), cap="6")
+        r = self._r4_unit(q + self.skip_record_line(leg, 6, 6, expired=False) + "\n", ["QUIET:QUIET"], witness=self._witness(6, 0, False, step="SKIP"))
+        with self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(6), cap="6", past_cap=False)
+        # minors: A6 a field sequence inside the heat text is not the record's; A7 the QUIET of another batch names no leg for this receipt, and a skip before the marker is not
+        # the stall's; A8 a five-digit calendar year is a stamp; A10 a forward step of a day is a day; A12 counted=0 is no JSON false
+        inner = skip.replace("heat=hot (throttled 9/60, mean 60.0 C)", "heat=hot (prefix waitSec=7 capSec=6 overshootSec=1 softBudget=cap+oneProbe expiredBeforeProbe=1 skips=1 "
+                                                                       "requeued=False embedded)").replace(" expiredBeforeProbe=1 skips=1 requeued=False (not", " skips=1 requeued=False (not")
+        for log, why in ((q + line + "\n" + inner, "does not say the admission expired"), (q.replace("batch=1", "batch=2") + line + "\n" + skip, "no one THERMAL_HOT_SKIPPED record"),
+                         (q + skip + line + "\n", "precedes the stall's marker")):
+            r = self._r4_unit(log, ["QUIET:QUIET"], line)
+            with self.subTest(log=log), self.assertRaisesRegex(AssertionError, why):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        self.assertEqual(quiet_lines("10000-12-16T00:00:07Z QUIET leg=a batch=1 phase=in-lease\n"), ["10000-12-16T00:00:07Z QUIET leg=a batch=1 phase=in-lease"])
+        self.assertEqual(signed_time_of_day_gap("2026-12-16T00:00:00Z THERMAL_WAIT", "2026-12-17T00:00:15Z QUIET"), 86415)
+        r = self._r4_unit(q + line + "\n" + skip, ["QUIET:QUIET"], line)
+        b = self._r4_row(7)
+        b["legs"][0]["counted"] = 0
+        with self.assertRaisesRegex(AssertionError, "never a 0"):
+            self._assert_typed_skip_without_another_probe(r, b, cap="6")
+        self._assert_typed_skip_without_another_probe(r, self._r4_row(7), cap="6")
 
 
 @requires_windows_pwsh
