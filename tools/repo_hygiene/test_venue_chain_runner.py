@@ -1900,9 +1900,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120)
         self.assertIn("STATE=OK", r.stdout, r.stdout + r.stderr)
         cmd = stub + (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
-                      f"$f = & (Get-Module VenueLegSpecPreflight) {{ param($q) ConvertTo-VenueLexicalFullPath $q }} '{spec}'; \"FULL=$f\"")
+                      f"$f = & (Get-Module VenueLegSpecPreflight) {{ param($q) ConvertTo-VenueLexicalFullPath $q }} '{spec}'; \"FULL=$f\"; "
+                      f"\"GFP=$([IO.Path]::GetFullPath('{spec}'))\"")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120, env=self.env())
-        self.assertIn(f"FULL={spec}", r.stdout, r.stdout + r.stderr)
+        # r8 (hosted CI on 004fa920): the fallback IS GetFullPath, which expands an 8.3 name, so the hosted runner's temp dir (C:\Users\RUNNER~1\...) came back as
+        # C:\Users\runneradmin\...; the row compared it with the raw spelling. It now pins the fallback to GetFullPath's own answer and to the same file.
+        lines = {l.split("=", 1)[0]: l.split("=", 1)[1] for l in r.stdout.splitlines() if l.startswith(("FULL=", "GFP="))}
+        self.assertEqual(sorted(lines), ["FULL", "GFP"], r.stdout + r.stderr)
+        self.assertEqual(lines["FULL"], lines["GFP"], "under a type with no FullPath the helper no longer answers GetFullPath")
+        self.assertTrue(os.path.samefile(lines["FULL"], spec), r.stdout)
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
