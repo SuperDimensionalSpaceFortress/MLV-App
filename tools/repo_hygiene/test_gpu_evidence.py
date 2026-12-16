@@ -685,17 +685,27 @@ Add-Content "$PSScriptRoot/calls" $Id
             # Reconciliation with an existing date-only action cannot prove a slot reservation.
             next(req.parent.glob('*.sent')).unlink()
             pending = hub / 'pending-actions.json'
-            rows = json.loads(pending.read_text(encoding='utf-8-sig'))
-            self.assertEqual(Path(rows[0]['run']).name, 'Invoke-GpuBenchDispatch.ps1')
-            self.assertIn(gate.digest(req), rows[0]['runArgs'])
-            rows[0].pop('whenSlotFree')
-            rows[0]['notBeforeUtc'] = '2099-01-01T00:00:00Z'
-            gate.publish(pending, rows)
-            refused = subprocess.run(command, capture_output=True, timeout=30)
-            self.assertNotEqual(refused.returncode, 0)
-            self.assertFalse(list(req.parent.glob('*.sent')))
+            orig_rows = json.loads(pending.read_text(encoding='utf-8-sig'))
+            self.assertEqual(Path(orig_rows[0]['run']).name, 'Invoke-GpuBenchDispatch.ps1')
+            self.assertIn(gate.digest(req), orig_rows[0]['runArgs'])
+            for mut in (
+                dict(whenSlotFree=None, notBeforeUtc='2099-01-01T00:00:00Z'),
+                dict(runArgs=orig_rows[0]['runArgs'].replace(gate.digest(req), '0' * 64)),
+                dict(run=str(Path(orig_rows[0]['run']).with_name('dispatch-perf-lane.ps1'))),
+                dict(status='completed'),
+            ):
+                rows = [dict(orig_rows[0])]
+                for k, v in mut.items():
+                    if v is None:
+                        rows[0].pop(k, None)
+                    else:
+                        rows[0][k] = v
+                gate.publish(pending, rows)
+                refused = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertFalse(list(req.parent.glob('*.sent')))
             self.assertEqual(len((hub / 'calls').read_text().splitlines()), 1)
-            self.assertEqual(len(list((fake / '.claude-state/fleet-runs').glob('lane-*/producer-prompt.md'))), 1)
+            self.assertEqual(len((list((fake / '.claude-state/fleet-runs').glob('lane-*/producer-prompt.md')))), 1)
 
     def test_parent_r5_hardening_a2_a4_a6_a11_a12(self):
         from tools.factory import gpu_fixture
@@ -979,21 +989,65 @@ Add-Content "$PSScriptRoot/calls" $Id
                                              image=dict(sha256=row['display_hash'], width=1920, height=1536)))))
             with self.assertRaisesRegex(ValueError, 'preview screenshot file mismatch'):
                 gate.check_modules(proot, binding, plan, row)
-            # Valid IDAT+IEND PNG but missing gpu_summary for no-readback
+            # Valid IDAT+IEND PNG (2x2 RGB8) but missing gpu_summary for no-readback
             import zlib
             def _png_chunk(ctype, data):
                 return struct.pack('>I4s', len(data), ctype) + data + struct.pack('>I', zlib.crc32(ctype + data) & 0xFFFFFFFF)
-            ihdr = struct.pack('>IIBBBBB', 1920, 1536, 8, 2, 0, 0, 0)
-            idat = zlib.compress(b'\x00' * (1920 * 3 + 1) * 1536, 1)
+            ihdr = struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0)
+            idat = zlib.compress(b'\x00' * 14, 1)
             real_png = b'\x89PNG\r\n\x1a\n' + _png_chunk(b'IHDR', ihdr) + _png_chunk(b'IDAT', idat) + _png_chunk(b'IEND', b'')
             png_path.write_bytes(real_png)
-            row['display_hash'] = hashlib.sha256(real_png).hexdigest()
+            row = dict(row, actual_scale=2, display_width=2, display_height=2, display_hash=hashlib.sha256(real_png).hexdigest())
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
-                                             image=dict(sha256=row['display_hash'], width=1920, height=1536)))))
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'missing preview gpu_summary'):
+                gate.check_modules(proot, binding, plan, row)
+            # Conflicting gpu_summary alias, cpu fallback, no-readback readback, and creationTimeUtc mismatch
+            good_proc = dict(proc, creationTimeUtc='2026-11-19T07:00:00Z')
+            good_mod = dict(binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
+                            binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z',
+                            processCreationTimeUtc='2026-11-19T07:00:00Z')
+            good_gpu = dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+                            gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3)
+            gate.publish(proot / 'preview-2-no-readback.modules.json', good_mod)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=good_proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, scale=2),
+                gpu_summary=dict(cpu_frames=3, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=0),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'preview used cpu fallback'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=good_proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, scale=2),
+                gpu_summary=dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+                                 gpu_texture_readback_frames=3, gpu_texture_no_readback_frames=0),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'preview no-readback used readback'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=good_proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, scale=2),
+                gpu_summary=good_gpu,
+                log=dict(gpuSummary=dict(cpu_frames=3, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+                                         gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=0)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'conflicting preview gpu_summary'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=dict(proc, creationTimeUtc='2026-11-19T06:00:00Z'), inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, scale=2),
+                gpu_summary=good_gpu,
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'process creation identity mismatch'):
                 gate.check_modules(proot, binding, plan, row)
             # Boolean pid rejected
             gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
@@ -1002,10 +1056,9 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=dict(proc, id=True), inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
-                gpu_summary=dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
-                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3),
+                gpu_summary=good_gpu,
                 screenshot=dict(capture=dict(outputPath=str(png_path),
-                                             image=dict(sha256=row['display_hash'], width=1920, height=1536)))))
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
                 gate.check_modules(proot, binding, plan, row)
             # Naive timestamp rejected
@@ -1014,14 +1067,40 @@ Add-Content "$PSScriptRoot/calls" $Id
                 binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01'))
             with self.assertRaisesRegex(ValueError, 'naive timestamp'):
                 gate.check_modules(proot, binding, plan, row)
-            # 2. Busy status with occupied preview dir returns reconcile
+            # 2. Busy status with occupied preview dir or fixture profile returns reconcile; bool attempt rejected
             bdir = root / 'busy-preview'
             bdir.mkdir()
             bplan = dict(source=SHA, host='bachelor', attempt=1, cases=['preview'])
             gate.publish(bdir / 'result.json', dict(bplan, status='busy', running=False))
             (bdir / 'preview-2-no-readback.modules.json').write_text('{}')
             self.assertEqual(gate.assess(bplan, bdir), ('reconcile', 'occupied request directory'))
-            # 3. Truncated 1920x1536 uncompressed DNG rejected by read_tags
+            (bdir / 'preview-2-no-readback.modules.json').unlink()
+            (bdir / 'mean-uncompressed-saved-cuda.json').write_text('{}')
+            self.assertEqual(gate.assess(bplan, bdir), ('reconcile', 'occupied request directory'))
+            gate.publish(bdir / 'result.json', dict(bplan, attempt=True, status='busy', running=False))
+            with self.assertRaisesRegex(ValueError, 'wrong request'):
+                gate.assess(bplan, bdir)
+            # venue-baseline buildManifestSha256 and startedUtc mismatches
+            vdir = root / 'vbase'
+            vdir.mkdir()
+            gate.publish(vdir / 'result.json', dict(bplan, status='busy', running=False,
+                                                    startedAtUtc='2026-12-15T05:00:00Z', buildManifestSha256='a' * 64))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='AGENT_BUSY', exitCode=20, buildManifestSha256='b' * 64, chains=[]))
+            self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'venue baseline build mismatch'))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='AGENT_BUSY', exitCode=20, startedUtc='2026-12-15T04:00:00Z', chains=[]))
+            self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'stale venue baseline timestamp'))
+            # check_bench_admission & work folder mismatch
+            adm = root / SHA / 'bachelor/1'
+            adm.mkdir(parents=True)
+            req_p = adm / 'request.json'
+            gate.publish(req_p, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh']))
+            with self.assertRaisesRegex(ValueError, 'wrong bench request'):
+                gate.check_bench_admission(req_p, gate.digest(req_p), f'GPU-BENCH-{SHA[:12].upper()}-BACHELOR-1')
+            # 3. Truncated 1920x1536 uncompressed DNG and compression mismatch rejected by read_tags
             dng = root / 'trunc1920.dng'
             entries = [(256, 4, 1, 1920), (257, 4, 1, 1536), (258, 3, 1, 16), (259, 3, 1, 1),
                        (273, 4, 1, 200), (279, 4, 1, 1), (50718, 5, 2, 120), (50728, 5, 3, 136), (50730, 10, 1, 160)]
@@ -1034,9 +1113,15 @@ Add-Content "$PSScriptRoot/calls" $Id
             dng.write_bytes(buf)
             with self.assertRaisesRegex(ValueError, 'truncated DNG image strip'):
                 read_tags(dng)
-            # 4. DEVICE NVIDIA-compatible and stage > seq*1000 rejected
+            struct.pack_into('<I', buf, 10 + 12 * 3 + 8, 7)
+            dng.write_bytes(buf)
+            with self.assertRaisesRegex(ValueError, 'unexpected DNG compression'):
+                read_tags(dng, expected_compression=1)
+            # 4. DEVICE NVIDIA-compatible, stage > seq*1000, and MLVApp.exe pin mismatch rejected
             log, pins = trial_log()
             with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):
                 verify_export(log.replace('DEVICE NVIDIA test ', 'DEVICE NVIDIA-compatible '), pins)
             with self.assertRaisesRegex(ValueError, 'stage timing'):
                 verify_export(log.replace(' 1,2,3,4,5,6\n', ' 3000,2,3,4,5,6\n'), pins)
+            with self.assertRaisesRegex(ValueError, 'MLVApp.exe'):
+                verify_export(log, dict(pins, **{'MLVApp.exe': '0' * 64}))

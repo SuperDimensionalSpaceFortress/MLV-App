@@ -38,7 +38,7 @@ def _read_u32_array(buf, kind, n, offset):
     return [struct.unpack_from(fmt, buf, offset + j * width)[0] for j in range(n)]
 
 
-def read_tags(path):
+def read_tags(path, expected_compression=None):
     """Read the numeric IFD entries directly from a little-endian CinemaDNG."""
     file_size = path.stat().st_size
     with path.open('rb') as f:
@@ -97,8 +97,10 @@ def read_tags(path):
                 and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
                 'truncated DNG image strip')
     any_img_tag = any(x is not None for x in (img_width, img_height, img_bps, img_comp))
-    if any_img_tag:
+    if any_img_tag or expected_compression is not None:
         require(img_width and img_height and img_bps in (8, 16) and img_comp is not None, 'incomplete DNG image geometry')
+    if expected_compression is not None:
+        require(img_comp == expected_compression, 'unexpected DNG compression')
     if img_comp == 1:
         intervals = sorted((off, off + cnt) for off, cnt in zip(strip_offsets, strip_counts))
         covered = 0

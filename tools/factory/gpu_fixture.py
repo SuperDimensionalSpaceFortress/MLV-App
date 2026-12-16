@@ -81,7 +81,8 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha
     require(len(files) == 16, 'missing DNG')
     tags = []
     if mode in ('saved', 'resume', 'fresh'):
-        tags = [read_tags(f) for f in files]
+        expected_comp = 1 if codec == 'uncompressed' else 7
+        tags = [read_tags(f, expected_compression=expected_comp) for f in files]
         check_tags(tags, mode)
     return dict(name=name, seconds=elapsed, profile=digest(profile), sidecar=digest(sidecar),
                 hashes=[digest(f) for f in files], levels=levels, tags=tags, log=digest(log))
