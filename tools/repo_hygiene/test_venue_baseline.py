@@ -703,6 +703,19 @@ class VenueBaselineTests(unittest.TestCase):
                 self.assertEqual(self.chain_calls(), [])
                 self.assertFalse(outside.exists())   # neither the leaf nor its parent was created
 
+    def test_lease_batch_receipt_root_1_adv_a1_a_marker_that_is_an_ordinary_file_is_not_a_directory_ancestor(self) -> None:
+        # adversary pass 2 A2: the locality helper walks THROUGH an existing ordinary file named `.claude-state` and certifies the path below it, so the parent certificate alone admitted
+        # `<dir>\.claude-state` (a FILE) as the "directory" above the trend file; the append would then fail below a file. An existing ancestor that is a regular file is refused.
+        holder = self.case / "file-marker"
+        holder.mkdir()
+        (holder / ".claude-state").write_text("old trend\n", encoding="utf-8")
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = str(holder / ".claude-state" / "child" / "trend.jsonl")
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+        self.assertNotIn("BASELINE_PLAN", p.stdout)
+        self.assertEqual((holder / ".claude-state").read_text(encoding="utf-8"), "old trend\n")
+
     def test_lease_batch_receipt_root_1_adv_a1_a_trend_file_under_a_marker_directory_still_plans(self) -> None:
         # the guard of the test above must not over-refuse: a file whose PARENT chain holds a `.claude-state` directory is the supported shape (the default), a name that merely CONTAINS the marker is not it
         for label, spelling in {
