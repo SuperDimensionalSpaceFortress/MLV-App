@@ -54,8 +54,10 @@ def read_tags(path):
     for i in range(count):
         tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
         if tag == 273:
+            require(strip_offsets is None, 'duplicate DNG strip offsets')
             strip_offsets = _read_u32_array(buf, kind, n, offset)
         elif tag == 279:
+            require(strip_counts is None, 'duplicate DNG strip counts')
             strip_counts = _read_u32_array(buf, kind, n, offset)
         elif tag in layout:
             require(tag not in tags and (kind, n) == layout[tag], 'DNG tag layout')
