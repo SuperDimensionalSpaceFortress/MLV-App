@@ -3273,21 +3273,66 @@ function Register-ImportAppliedIdentity {
 # delete resolved the name at delete time, so a junction retargeted meanwhile sent it to another folder where an absent file read as 'deleted'. Returns
 # @{ Deleted; Path (where it still is, '' when deleted); Why }. A backup that cannot be opened (held by another process, missing) or that resolves elsewhere is NOT deleted.
 function Remove-ImportBackupByHandle {
-    param([string]$Path, [string]$ExpectDir)
+    param([string]$Path, [string]$ExpectDir, [string]$ExpectHash, [datetime]$ExpectTime)
     $s = $null
     try {
         $rights = [Security.AccessControl.FileSystemRights]::Read -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::Synchronize
         $s = [System.IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), [IO.FileMode]::Open, $rights, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $null)
     } catch { return @{ Deleted = $false; Path = $Path; Why = "it could not be opened to remove it: $($_.Exception.Message)" } }
     $final = Get-HandleFinalPath $s.SafeFileHandle
-    $finalDir = $(if ($final) { [IO.Path]::GetDirectoryName($final) } else { '' })
-    if (-not $final -or -not $ExpectDir -or -not [string]::Equals($finalDir, $ExpectDir, [StringComparison]::OrdinalIgnoreCase)) {
+    # r1 adversary pass 2 A5: compared without the native '\\?\' prefix (a long backup name keeps it while a shorter host path does not; the folder is the same)
+    if (-not $final -or -not (Test-ImportSameFolder ([IO.Path]::GetDirectoryName($final)) $ExpectDir)) {
         $s.Dispose()
         return @{ Deleted = $false; Path = $Path; Why = "its name resolves to '$final', not to the host file's folder '$ExpectDir'" }
+    }
+    # r1 adversary pass 2 A6: only the backup this run made is deleted: the bytes and the last-write time read through THIS handle (FileShare.None: what is judged is what
+    # is deleted) must be the expected ones. A different file put under the backup's name is kept and named.
+    try { $got = Read-ImportHeldBytes $s; $gotTime = [IO.File]::GetLastWriteTimeUtc($s.SafeFileHandle) } catch { $s.Dispose(); return @{ Deleted = $false; Path = $final; Why = "it could not be read back to prove it is the backup: $($_.Exception.Message)" } }
+    if ((Get-ImportBytesHash $got) -cne $ExpectHash -or $gotTime -ne $ExpectTime) {
+        $s.Dispose()
+        return @{ Deleted = $false; Path = $final; Why = 'the file under the backup''s name is no longer the backup this run made (bytes or time differ); it was kept' }
     }
     $why = Remove-OwnedFileByHandle $s
     if ($why) { return @{ Deleted = $false; Path = $final; Why = $why } }
     return @{ Deleted = $true; Path = ''; Why = '' }
+}
+
+# r1 adversary pass 2 A5: two folder paths as the file system reported them name the same folder (the native '\\?\' / '\\?\UNC\' prefix is not part of the comparison)
+function ConvertTo-ImportPathKey([string]$Path) {
+    if (-not $Path) { return '' }
+    if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $Path.Substring(8) }
+    if ($Path.StartsWith('\\?\')) { return $Path.Substring(4) }
+    return $Path
+}
+function Test-ImportSameFolder([string]$A, [string]$B) {
+    $ka = ConvertTo-ImportPathKey $A; $kb = ConvertTo-ImportPathKey $B
+    return ([bool]$ka -and [bool]$kb -and [string]::Equals($ka, $kb, [StringComparison]::OrdinalIgnoreCase))
+}
+
+# r1 adversary pass 2 A3: writes through this handle stop moving the file's last-write time (SetFileTime with 0xFFFFFFFF in the last-write member), so a time read back
+# later through the handle that differs from the one read before the writes was set by ANOTHER handle (an attributes-only open, which no share mode refuses). '' or why not.
+function Stop-ImportHandleWriteTimeUpdates {
+    param($Handle)
+    try {
+        if (-not ('MlvImportFileTime' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class MlvImportFileTime {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileTime(SafeFileHandle hFile, IntPtr creation, IntPtr lastAccess, ref long lastWrite);
+    public static void FreezeLastWrite(SafeFileHandle handle) {
+        long freeze = -1;
+        if (!SetFileTime(handle, IntPtr.Zero, IntPtr.Zero, ref freeze)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+    }
+}
+'@
+        }
+        [MlvImportFileTime]::FreezeLastWrite($Handle)
+        return ''
+    } catch { return $_.Exception.Message }
 }
 
 # r14 A5: replace the content of a host file this run holds locked (FileShare.None) WITHOUT truncating it first:
@@ -3349,7 +3394,7 @@ function Set-ImportFileContentAtomic {
     if ((Get-ImportBytesHash $was) -ceq (Get-ImportBytesHash $JudgedBytes) -and $wasTime -eq $judgedTime) {
         # r15 (pass 12 A6): the backup's removal is proven; one that cannot be removed fails typed with its path, never silently kept. r1 adversary A4 sibling: removed
         # through a handle whose final path is in the host file's folder (Remove-ImportBackupByHandle), never by a path a retargeted junction could send elsewhere.
-        $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $swapDir
+        $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $swapDir -ExpectHash (Get-ImportBytesHash $JudgedBytes) -ExpectTime $judgedTime
         if (-not $rm.Deleted) { throw "IMPORT_ROLLBACK_BACKUP_NOT_DELETED $($rm.Path) (the previous host file of $Dest could not be removed: $($rm.Why))" }
         return 'replaced'
     }
@@ -3368,6 +3413,16 @@ function Set-ImportFileContentAtomic {
         # whose final path lies in this same folder, and the restore counts only when $Dest still names this held file.
         $heldFinal = Get-HandleFinalPath $h.SafeFileHandle
         $heldDir = $(if ($heldFinal) { [IO.Path]::GetDirectoryName($heldFinal) } else { '' })
+        $heldKey = ConvertTo-ImportPathKey $heldFinal
+        # r1 adversary pass 2 A2: the held file must be the file THIS run's swap put at the host path (its final path, read while the host file was held before the swap).
+        # A host path retargeted since then (a junction) can reach another file that happens to carry the same bytes and time; nothing is written to it.
+        if (-not $heldKey -or -not [string]::Equals($heldKey, (ConvertTo-ImportPathKey $swapFinal), [StringComparison]::OrdinalIgnoreCase)) {
+            throw "IMPORT_REPLACE_UNVERIFIED $Dest (an interleaved save is kept at $bak; the host path now reaches '$heldFinal', not the file this run swapped at '$swapFinal'; nothing was written)"
+        }
+        # r1 adversary pass 2 A3: from here, writes through $h never move the host file's last-write time, so any other time read through $h was set by another handle.
+        $freezeWhy = Stop-ImportHandleWriteTimeUpdates $h.SafeFileHandle
+        if ($freezeWhy) { throw "IMPORT_REPLACE_UNVERIFIED $Dest (an interleaved save is kept at $bak; the held host file's last-write time could not be pinned for the restore: $freezeWhy; nothing was written)" }
+        $wasHash = Get-ImportBytesHash $was
         # r15 pass 13 A4: BEFORE anything is written, prove under the lock that the host path still holds this run's file (bytes AND time). When it does not, a save landed
         # after the swap: it is the newest and stays live; the interleaved save in $bak is older and superseded (removed, proven). Nothing is written.
         # r1 adversary A3: the proof is made twice, the second time right before the write (after the seams). The hold refuses every content change, but a handle opened for
@@ -3383,12 +3438,13 @@ function Set-ImportFileContentAtomic {
             $curTime = [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle)
             if ((Get-ImportBytesHash $cur) -cne $ourHash -or $curTime -ne $ourTime) {
                 $h.Dispose(); $h = $null
-                $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir
+                $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir -ExpectHash $wasHash -ExpectTime $wasTime
                 $bakNote = $(if ($rm.Deleted) { 'the older interleaved save it superseded was removed' } else { "the older interleaved save could NOT be removed and is at $($rm.Path) ($($rm.Why))" })
                 throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a save landed after the swap and is kept live; $bakNote)"
             }
         }
         # the restore, through the held handle: the bytes, the length, a flush to disk, the interleaved save's own last-write time; then read back through the same handle
+        $touchedTime = $null
         try {
             [void]$h.Seek(0, [IO.SeekOrigin]::Begin)
             $wHalf = [int][Math]::Floor($was.Length / 2)
@@ -3397,36 +3453,73 @@ function Set-ImportFileContentAtomic {
             $h.Write($was, $wHalf, $was.Length - $wHalf)
             $h.SetLength($was.Length)
             $h.Flush($true)
+            # r1 adversary pass 2 A3: the time is pinned for this handle, so it is still this run's time unless another handle set it while the bytes were written
+            $preSetTime = [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle)
+            if ($preSetTime -ne $ourTime) { $touchedTime = $preSetTime; throw "the host file's last-write time was set to $($preSetTime.ToString('o')) by another handle while the restore held it" }
             [IO.File]::SetLastWriteTimeUtc($h.SafeFileHandle, $wasTime)
             $back = Read-ImportHeldBytes $h
             $backTime = [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle)
-            $wasHash = Get-ImportBytesHash $was; $backHash = Get-ImportBytesHash $back
-            if ($backHash -cne $wasHash -or $backTime -ne $wasTime) { throw "the host file read back as SHA-256 $backHash at $($backTime.ToString('o')), not the interleaved save's SHA-256 $wasHash at $($wasTime.ToString('o'))" }
+            $backHash = Get-ImportBytesHash $back
+            if ($backHash -cne $wasHash) { throw "the host file read back as SHA-256 $backHash, not the interleaved save's SHA-256 $wasHash" }
         } catch {
             $restoreWhy = $_.Exception.Message
             # r1 adversary A1: a restore that fails part-way must not leave a partial write live (its new last-write time would make a later /XO import keep it). This run's
-            # file (the bytes and time proven above) is written back through the SAME handle, still held, and read back; the interleaved save stays whole in $bak.
-            $undoNote = ''
+            # file (the bytes proven above, and its time, or the time another handle set on it) is written back through the SAME handle, still held, and read back; the
+            # interleaved save stays whole in $bak.
+            $undoTime = $(if ($null -ne $touchedTime) { [datetime]$touchedTime } else { $ourTime })
+            $undoOk = $false; $undoNote = ''
             try {
+                if ($script:ImportRestoreUndoFaultHook) { & $script:ImportRestoreUndoFaultHook $Dest }
                 [void]$h.Seek(0, [IO.SeekOrigin]::Begin)
                 $h.Write($cur, 0, $cur.Length)
                 $h.SetLength($cur.Length)
                 $h.Flush($true)
-                [IO.File]::SetLastWriteTimeUtc($h.SafeFileHandle, $ourTime)
+                [IO.File]::SetLastWriteTimeUtc($h.SafeFileHandle, $undoTime)
                 $undoBack = Read-ImportHeldBytes $h
-                if ((Get-ImportBytesHash $undoBack) -cne $ourHash -or [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle) -ne $ourTime) { throw 'it read back as a different file' }
+                if ((Get-ImportBytesHash $undoBack) -cne $ourHash -or [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle) -ne $undoTime) { throw 'it read back as a different file' }
+                $undoOk = $true
                 $undoNote = "; the host file holds this run's import copy again, whole"
-            } catch { $undoNote = "; the host file may hold a PARTIAL write (putting this run's import copy back failed too: $($_.Exception.Message))" }
+            } catch {
+                # r1 adversary pass 2 A1: both writes failed, so the host file may be partial. Its last-write time is set (a metadata call, which can still work when data
+                # writes fail) to 1980-01-01T00:00:00Z, older than any bundle file, so the next /XO import replaces it instead of keeping it.
+                $undoWhy = $_.Exception.Message
+                $partialTime = [DateTime]::new(1980, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+                $sentNote = $(try { [IO.File]::SetLastWriteTimeUtc($h.SafeFileHandle, $partialTime); 'its last-write time was set to 1980-01-01T00:00:00Z so the next import replaces it' } catch { "its last-write time could not be set back either: $($_.Exception.Message)" })
+                $undoNote = "; the host file may hold a PARTIAL write (putting this run's import copy back failed too: $undoWhy; $sentNote)"
+            }
+            if ($undoOk -and $null -ne $touchedTime) {
+                # the file another handle re-timed is newer by the identity rule: it is live again (this run's bytes, that time), and the older interleaved save is superseded
+                $h.Dispose(); $h = $null
+                $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir -ExpectHash $wasHash -ExpectTime $wasTime
+                $bakNote = $(if ($rm.Deleted) { 'the older interleaved save it superseded was removed' } else { "the older interleaved save could NOT be removed and is at $($rm.Path) ($($rm.Why))" })
+                throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (the host file's last-write time was changed by another handle while the restore held it; that file is kept live; $bakNote)"
+            }
             throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save is kept at $bak; restoring it through the held host file failed: $restoreWhy$undoNote)"
         }
-        # r1 adversary A4: $Dest must still name the file just restored (a retargeted junction would leave the restore in a folder the host path no longer reaches)
+        if ($backTime -ne $wasTime) {
+            # r1 adversary pass 2 A3: another handle set the time after the restore set it. The live file holds the interleaved save's bytes, whole, with that newer time: it is
+            # kept live as it is, and the backup (the same bytes) is removed.
+            $h.Dispose(); $h = $null
+            $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir -ExpectHash $wasHash -ExpectTime $wasTime
+            $bakNote = $(if ($rm.Deleted) { 'its backup was removed' } else { "its backup could NOT be removed and is at $($rm.Path) ($($rm.Why))" })
+            throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (the interleaved save was restored, then another handle set its last-write time to $($backTime.ToString('o')); that file is kept live; $bakNote)"
+        }
+        # r1 adversary A4 / pass 2 A4: $Dest must still name the file just restored (a retargeted junction would leave the restore in a folder the host path no longer
+        # reaches), proven before the backup is removed AND again after it, while the host file is still held: success is reported only from a check made after the last change.
         $nowId = Get-PathIdentity $Dest
         $nowFinal = $(if ($nowId) { "$($nowId.Final)" } else { '' })
-        if (-not $heldFinal -or -not [string]::Equals($nowFinal, $heldFinal, [StringComparison]::OrdinalIgnoreCase)) {
+        if (-not [string]::Equals((ConvertTo-ImportPathKey $nowFinal), $heldKey, [StringComparison]::OrdinalIgnoreCase)) {
             throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save is kept at $bak; the host path no longer names the file the restore held: it was restored at '$heldFinal' and the host path resolves to '$nowFinal')"
         }
+        if ($script:ImportRollbackBeforeCleanupHook) { & $script:ImportRollbackBeforeCleanupHook $Dest }
+        $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir -ExpectHash $wasHash -ExpectTime $wasTime
+        $nowId2 = Get-PathIdentity $Dest
+        $nowFinal2 = $(if ($nowId2) { "$($nowId2.Final)" } else { '' })
+        if (-not [string]::Equals((ConvertTo-ImportPathKey $nowFinal2), $heldKey, [StringComparison]::OrdinalIgnoreCase)) {
+            $where = $(if ($rm.Deleted) { "its backup was removed, so the restored file at '$heldFinal' is its only copy" } else { "it is also kept at $($rm.Path)" })
+            throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save was restored and verified at '$heldFinal', but the host path now resolves to '$nowFinal2'; $where)"
+        }
         $h.Dispose(); $h = $null
-        $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir
         if (-not $rm.Deleted) { throw "IMPORT_ROLLBACK_BACKUP_NOT_DELETED $($rm.Path) (the interleaved save of $Dest was restored; its backup copy could not be removed: $($rm.Why))" }
         return 'changed'
     } catch {
@@ -3741,6 +3834,10 @@ $script:ImportBeforeRollbackHook = $null
 $script:ImportBeforeAsideRestoreHook = $null
 $script:ImportBeforeUndoHook = $null
 $script:ImportRestoreWriteFaultHook = $null
+# r1 adversary pass 2 test seams (always $null in a real run): ImportRestoreUndoFaultHook runs before the write that puts this run's file back after a failed restore (a throw
+# stands for that write failing too); ImportRollbackBeforeCleanupHook runs after the host path is proven to name the restored file and before the backup is removed.
+$script:ImportRestoreUndoFaultHook = $null
+$script:ImportRollbackBeforeCleanupHook = $null
 
 # r12 A3: the settings.json profile rewrite (VIRTUAL-TEN profile -> this profile) as ONE locked read-judge-write on the host file, the same discipline as
 # Copy-ImportFileLocked: the file is opened exclusively (FileShare.None), read, judged by Test-CredentialText, and written back through the SAME handle. It used to be
