@@ -98,6 +98,18 @@ public static class VenueLegSpecNative {
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     static bool MonoPast(long monoEnd) { return monoEnd > 0 && System.Diagnostics.Stopwatch.GetTimestamp() >= monoEnd; }
+    // r8 (adversary b1654656 A4): the ONE judgement of a bound from one reading of each clock, a pure function (the offline sweep in test_venue_chain_runner.py calls it).
+    // 0 = over: a remainder is spent (the cap's elapsed ms, the wall-clock ticks to notAfterTicks, the monotonic timestamps to monoEnd; an end <= 0 is none). wallSeen = the
+    // wall-clock end is spent, judged on the RAW ticks (a positive sub-millisecond remainder is NOT spent; the old truncating division called it spent and a cap-bound
+    // timeout was labelled the deadline's). A live bound answers its least remainder in ms ROUNDED UP, so it is never 0 while no end has passed.
+    public static int BoundLeftMs(long capMs, long elapsedMs, long notAfterTicks, long nowTicks, long monoEnd, long monoNow, long monoFrequency, out bool wallSeen) {
+        wallSeen = notAfterTicks > 0 && nowTicks >= notAfterTicks;
+        if (wallSeen || elapsedMs >= capMs || (monoEnd > 0 && monoNow >= monoEnd)) { return 0; }
+        long left = capMs - elapsedMs;
+        if (notAfterTicks > 0) { long t = notAfterTicks - nowTicks; left = Math.Min(left, t / TimeSpan.TicksPerMillisecond + (t % TimeSpan.TicksPerMillisecond != 0 ? 1 : 0)); }
+        if (monoEnd > 0) { left = Math.Min(left, (long)Math.Min((double)long.MaxValue, Math.Ceiling((monoEnd - monoNow) * 1000.0 / monoFrequency))); }
+        return (int)Math.Max(1L, Math.Min((long)int.MaxValue, left));
+    }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5), plus (r4 pass 6 A2)
     // an optional absolute end on the monotonic clock, fixed by the caller
     sealed class Bound {
@@ -112,34 +124,36 @@ public static class VenueLegSpecNative {
         readonly object gate = new object();
         // r6 (adversary ea5dccb5 A1): wallSeen is the wall-clock reading that EXPIRED the bound, passed in by the check that made it; never a second reading here, which a
         // wall clock corrected between the two could answer differently (a read the wall end stopped labelled by the cap)
-        void Expire(bool wallSeen) { lock (gate) { if (!expired) { byWall = wallSeen; expired = true; } } }
         public Bound(int timeoutMs, long notAfterTicks) : this(timeoutMs, notAfterTicks, 0L) { }
         public Bound(int timeoutMs, long notAfterTicks, long monoEndTimestamp) { capMs = timeoutMs; notAfter = notAfterTicks; monoEnd = monoEndTimestamp; }
+        // r8 (adversary b1654656 A4, 7a343f58 A5): ONE reading of each clock, judged by BoundLeftMs (exact remainders, the wall end recorded only when ITS remainder is
+        // spent), and ALWAYS taken under the gate by the caller, together with the latch it may set: a waiter's reading can no longer land between the worker's reading and
+        // its latch (the worker saw the wall end pass, the waiter latched the cap's), so the end recorded is the end that a reading under the gate saw first.
+        int Judge(out bool wall) {
+            return BoundLeftMs(capMs, sw.ElapsedMilliseconds, notAfter, DateTime.UtcNow.Ticks, monoEnd, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out wall);
+        }
         public bool Over() {
-            if (expired) { return true; }
-            bool wall = Past(notAfter);
-            if (sw.ElapsedMilliseconds >= capMs || wall || MonoPast(monoEnd)) { Expire(wall); return true; }
-            return false;
+            lock (gate) {
+                if (expired) { return true; }
+                bool wall;
+                if (Judge(out wall) <= 0) { byWall = wall; expired = true; }
+                return expired;
+            }
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
-        public int LeftMs() { bool wallSeen; return LeftMs(out wallSeen); }
-        // wallSeen: the wall-clock end is what left no time (its one reading here)
-        public int LeftMs(out bool wallSeen) {
-            wallSeen = false;
-            long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { long wallLeft = (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond; wallSeen = wallLeft <= 0; left = Math.Min(left, wallLeft); }
-            if (monoEnd > 0) { left = Math.Min(left, (long)((monoEnd - System.Diagnostics.Stopwatch.GetTimestamp()) * 1000.0 / System.Diagnostics.Stopwatch.Frequency)); }
-            return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
-        }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
-        // monotonic cap. The wait is now sliced and LeftMs (both clocks) is recomputed before every slice, so it ends within one slice of either end. A faulted task still
-        // throws its AggregateException to the caller, as Task.Wait did.
+        // monotonic cap. The wait is now sliced and the bound (both clocks) is judged again before every slice, so it ends within one slice of either end. A faulted task
+        // still throws its AggregateException to the caller, as Task.Wait did.
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                bool wallSeen = false;
-                int left = expired ? 0 : LeftMs(out wallSeen);
-                if (left <= 0) { Expire(wallSeen); return false; }
+                int left;
+                lock (gate) {
+                    if (expired) { return false; }
+                    bool wall;
+                    left = Judge(out wall);
+                    if (left <= 0) { byWall = wall; expired = true; return false; }
+                }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -730,17 +744,23 @@ function Get-VenueGeneratorContractSet {
     $granted = @{ elEnd = [double]::PositiveInfinity; byDl = $false }
     $room = {
         $ts = [Diagnostics.Stopwatch]::GetTimestamp()
-        $el = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
+        $el0 = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
         $wall = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow })
-        $capLeft = $cap - $el
+        # r8 (adversary b1654656 A1): the monotonic clock is read AGAIN after the wall clock, and expiry is judged on that later reading. A caller suspended between its
+        # first monotonic reading and its wall reading (the wall clock stepped back meanwhile) was judged unexpired on the early reading and granted a fresh room from
+        # the stepped wall clock after its granted room had run out. A fresh room is mapped onto the monotonic clock from the EARLIER reading ($el0: the wall clock was
+        # read at or after it), so it never ends later than the wall end it was read from; what is left is counted from the later one.
+        $el = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
+        $capEnd = $cap
         # r6 (3c75e363 A2): the caller's absolute monotonic end is part of the bound (not the deadline), read against the same timestamp
-        if ($MonoEndTimestamp -gt 0) { $capLeft = [Math]::Min([double]$capLeft, ($MonoEndTimestamp - $ts) / [double][Diagnostics.Stopwatch]::Frequency) }
-        $dlLeft = $(if ($null -ne $dl) { ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
-        $left = [Math]::Min($capLeft, $dlLeft)
-        $byDl = ($dlLeft -le $capLeft)
+        if ($MonoEndTimestamp -gt 0) { $capEnd = [Math]::Min([double]$capEnd, $el0 + ($MonoEndTimestamp - $ts) / [double][Diagnostics.Stopwatch]::Frequency) }
+        $dlEnd = $(if ($null -ne $dl) { $el0 + ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
+        $byDl = ($dlEnd -le $capEnd)
         # r7 (51bb0120 A3): a room that ran out stays out, labelled by the limit that ended it; a live one is re-judged and becomes the room granted
-        if ($el -ge $granted.elEnd) { $left = $granted.elEnd - $el; $byDl = [bool]$granted.byDl } else { $granted.elEnd = $el + $left; $granted.byDl = $byDl }
-        $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $left) * [Diagnostics.Stopwatch]::Frequency) })
+        if ($el -ge $granted.elEnd) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
+        $left = $end - $el
+        # the read's monotonic end, from the timestamp taken before $el0 (so never later than the room)
+        $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $end - $el0) * [Diagnostics.Stopwatch]::Frequency) })
         if ($MonoEndTimestamp -gt 0 -and $monoEnd -gt $MonoEndTimestamp) { $monoEnd = $MonoEndTimestamp }
         @{ left = $left; byDl = $byDl; wall = $wall; monoEnd = $monoEnd }
     }

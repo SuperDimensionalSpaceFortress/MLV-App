@@ -1404,7 +1404,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
-        self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
+        # r8 (adversary b1654656 A4): the cap is judged by BoundLeftMs on the Stopwatch's elapsed ms (elapsedMs >= capMs), read in Judge
+        self.assertIn("BoundLeftMs(capMs, sw.ElapsedMilliseconds,", bound)
+        self.assertIn("elapsedMs >= capMs", text[text.index("public static int BoundLeftMs("):text.index("sealed class Bound {")])
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         # r6 (adversary 3c75e363 A4): the re-test also answers which end stopped the read
         self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ byWall = b\.ByWall; return 2; \}")
@@ -1423,7 +1425,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*bool wallSeen = false;\s*int left = expired \? 0 : LeftMs\(out wallSeen\);\s*if \(left <= 0\) \{ Expire\(wallSeen\); return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        # r8 (adversary b1654656 A4, 7a343f58 A5): the slice's bound is judged (both clocks, one reading each) and latched under the gate before every slice
+        self.assertRegex(wait_for, r"while \(true\) \{\s*int left;\s*lock \(gate\) \{\s*if \(expired\) \{ return false; \}\s*bool wall;\s*left = Judge\(out wall\);\s*"
+                                   r"if \(left <= 0\) \{ byWall = wall; expired = true; return false; \}\s*\}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1475,13 +1479,12 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r6 (fast-suites on ee00c85c): r4 (e18544ba) added the caller's monotonic end to the same sticky check
         # r6 (adversary 3c75e363 A4): expiry goes through Expire(), which also records whether the wall-clock end had passed; still sticky
         # r6 (adversary ea5dccb5 A1): the reading that expired the bound is the one recorded (passed in), never a second wall-clock reading inside Expire
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*bool wall = Past\(notAfter\);\s*"
-                                r"if \(sw\.ElapsedMilliseconds >= capMs \|\| wall \|\| MonoPast\(monoEnd\)\) \{ Expire\(wall\); return true; \}")
-        self.assertIn("void Expire(bool wallSeen) { lock (gate) { if (!expired) { byWall = wallSeen; expired = true; } } }", bound)
-        expire = bound[bound.index("void Expire(bool wallSeen)"):]
-        self.assertNotIn("Past(", expire[:expire.index("\n")], "Expire must not read the wall clock again")
-        self.assertRegex(bound, r"long wallLeft = \(notAfter - DateTime\.UtcNow\.Ticks\) / TimeSpan\.TicksPerMillisecond; wallSeen = wallLeft <= 0;")
-        self.assertRegex(bound, r"if \(left <= 0\) \{ Expire\(wallSeen\); return false; \}")   # r6 (3c75e363 A4, ea5dccb5 A1): through Expire, still sticky
+        # r8 (adversary b1654656 A4, 7a343f58 A5): the reading that expires the bound is taken AND latched under the gate, once (Judge: one reading of each clock), and
+        # the wall end is recorded only when ITS remainder is spent (BoundLeftMs, swept by test_vpgvp1_r8_b1654656_a4_7a343f58_a5_...); still sticky
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*lock \(gate\) \{\s*if \(expired\) \{ return true; \}\s*bool wall;\s*"
+                                r"if \(Judge\(out wall\) <= 0\) \{ byWall = wall; expired = true; \}\s*return expired;")
+        self.assertRegex(bound, r"if \(left <= 0\) \{ byWall = wall; expired = true; return false; \}")
+        self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 1, "the bound reads the wall clock in one place (Judge)")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
         """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
@@ -2497,10 +2500,13 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         freqs = (10_000_000, 3_000_000)
         now, mono0 = 638_000_000_000_000_000, 5_000_000_000
         rows = [(rc, rw, rm, f) for f in freqs for rc in caps for rw in walls for rm in monos]
-        body = ("$o = [Collections.Generic.List[object]]::new(); foreach ($row in @(" + ", ".join(
-                    f"@({cap}, {cap - rc}, {0 if rw is None else now + rw}, {now}, {0 if rm is None else mono0 + rm}, {mono0}, {f})" for rc, rw, rm, f in rows) + ")) { "
-                "$w = $false; $l = [VenueLegSpecNative]::BoundLeftMs([long]$row[0], [long]$row[1], [long]$row[2], [long]$row[3], [long]$row[4], [long]$row[5], [long]$row[6], [ref]$w); "
-                "$o.Add(@($l, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        # the axes go to pwsh and the rows are built there in the same order (an inlined row list passed the Windows command-line limit)
+        ps_list = lambda xs: "@(" + ", ".join("$null" if x is None else str(x) for x in xs) + ")"
+        body = ("$o = [Collections.Generic.List[object]]::new(); "
+                f"foreach ($f in {ps_list(freqs)}) {{ foreach ($rc in {ps_list(caps)}) {{ foreach ($rw in {ps_list(walls)}) {{ foreach ($rm in {ps_list(monos)}) {{ "
+                f"$na = $(if ($null -eq $rw) {{ [long]0 }} else {{ [long]{now} + [long]$rw }}); $me = $(if ($null -eq $rm) {{ [long]0 }} else {{ [long]{mono0} + [long]$rm }}); "
+                f"$w = $false; $l = [VenueLegSpecNative]::BoundLeftMs([long]{cap}, [long]({cap} - [long]$rc), $na, [long]{now}, $me, [long]{mono0}, [long]$f, [ref]$w); "
+                "$o.Add(@($l, $w)) } } } }; ConvertTo-Json -InputObject @($o) -Compress")
         got = self.preflight(body)
         self.assertEqual(len(got), len(rows))
         for (rc, rw, rm, f), (left, wall) in zip(rows, got):
