@@ -3092,6 +3092,7 @@ def cdng_total_profile(build_id: str = BUILD_ID, zero: bool = False, set_rows: d
 CONTAINMENT = "EXPORT_STAGE_CONTAINMENT_MISMATCH"
 SUM_MISMATCH = "EXPORT_STAGE_SUM_MISMATCH"
 RECORD_INVALID = "EXPORT_RECORD_INVALID"
+SUM_UNDERIVABLE = "EXPORT_STAGE_SUM_UNDERIVABLE"
 # (name, cdng_total_profile arguments, the typed reason, text the problem must name). Dot I5 (#838 ask 6967301971): ONLY llrawproc_ms changes (40 -> 900) beside producer frames of 62 / 63 / 64 ms.
 TOTAL_CONTAINMENT_BAD = (
     ("dot_i5_only_the_total_changes_40_to_900", dict(set_rows={"llrawproc_ms": 900.0}), CONTAINMENT, "llrawproc"),
@@ -3132,11 +3133,21 @@ TOTAL_CONTAINMENT_BAD = (
     ("other_omitted_worker_total_below_the_present_children", dict(drop=("llrawproc_other_ms",), per_frame={7: {"llrawproc_total_ms": 10.0}}), SUM_MISMATCH, "llrawproc_total_ms"),
     # a second child omitted too: the lower bound is still of what is present
     ("two_children_omitted_the_rest_past_the_total", dict(drop=("llrawproc_other_ms", "llrawproc_dark_frame_ms"), per_frame={7: {"llrawproc_dual_iso_ms": 100.0}}), SUM_MISMATCH, "frame_index 7"),
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 (opus r1 H2 / fable r1 H1, the typed absence rule): dng.c writes the seven timed children and llrawproc_other_ms beside EVERY llrawproc_ms bracket
+    # (export_profile_note_llrawproc_breakdown after each EXPORT_PROFILE_LLRAWPROC stage end; export_profile_stage_set sets the mask bit at 0 too), so on a frame that carries llrawproc_ms an
+    # ABSENT sum member is no stage the app skipped: "the bracket is longer than its children" cannot be judged, and is never taken as passed. Each row read PASS on a2469c5c.
+    ("other_absent_the_sum_cannot_be_derived", dict(drop=("llrawproc_other_ms",)), SUM_UNDERIVABLE, "llrawproc_other_ms"),
+    # (the bracket 3x the seven children (108 ms beside 36) on EVERY frame, inside a 200 ms producer frame, with the remainder omitted: the systematic gap the tenth rule exists to refuse)
+    ("other_absent_every_frame_bracket_three_times_its_children", dict(drop=("llrawproc_other_ms",), set_rows={"llrawproc_ms": 108.0, "producer_frame_ms": 200.0}), SUM_UNDERIVABLE,
+     "llrawproc_other_ms"),
+    # (a timed child omitted instead: 35 ms of children + 4 ms other beside a 78 ms bracket on every frame)
+    ("one_timed_child_absent_every_frame_bracket_twice_its_children", dict(drop=("llrawproc_chroma_smooth_ms",), set_rows={"llrawproc_ms": 78.0, "producer_frame_ms": 200.0}), SUM_UNDERIVABLE,
+     "llrawproc_chroma_smooth_ms"),
 )
 TOTAL_CONTAINMENT_CONTROLS = (
     ("normal", dict(), {}),
+    # (no llrawproc_ms on any frame: outside the typed absence rule, whose basis is the bracket)
     ("total_absent_children_present", dict(drop=("llrawproc_ms",)), {}),
-    ("other_absent_the_sum_cannot_be_derived", dict(drop=("llrawproc_other_ms",)), {}),
     ("one_frame_total_inside_both_parents", dict(per_frame={7: {"llrawproc_ms": 60.0, "llrawproc_other_ms": 24.0}}), {}),
     # a bracket longer than its children on ONE frame (60 ms beside 40 ms of children) is bracket entry/exit time the worker's clock does not see: a systematic-gap rule (more than a tenth
     # of the frames), which one frame does not meet. r2 (opus H3 / fable H4 boundary): 3 of 30 frames is exactly a tenth and is accepted; 4 of 30 is refused (bad case below)
@@ -3161,8 +3172,11 @@ TOTAL_CONTAINMENT_CONTROLS = (
      dict(zero=True, set_rows={"producer_frame_ms": 4.5, "llrawproc_ms": 1.0, "llrawproc_dual_iso_ms": 1.0}, per_frame={0: {"producer_frame_ms": 4.500009}}),
      dict(batch=batch_log(30, elapsed=0.1))),
     # r2 B2 controls: the lower bound only judges what is PRESENT: children inside the bracket and the worker total with the remainder omitted stay valid
-    ("other_omitted_worker_total_agrees_with_the_present_children", dict(drop=("llrawproc_other_ms",), set_rows={"llrawproc_total_ms": 40.0}), {}),
-    ("other_omitted_present_children_just_inside_the_tolerance", dict(zero=True, drop=("llrawproc_other_ms",), set_rows={"producer_frame_ms": 120.0, "llrawproc_ms": 106.0, "llrawproc_dual_iso_ms": 100.0}), {}),
+    # (EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 forced companion: these two omitted llrawproc_other_ms BESIDE llrawproc_ms, which the typed absence rule now refuses, so their fixtures carry the
+    # member (other 4 ms = the 40 ms worker total less 36 ms of children; other 0 at zero=True); the lower bound alone is kept by the control after them, with no bracket on any frame)
+    ("other_carried_worker_total_agrees_with_the_children", dict(set_rows={"llrawproc_total_ms": 40.0}), {}),
+    ("other_carried_children_just_inside_the_tolerance", dict(zero=True, set_rows={"producer_frame_ms": 120.0, "llrawproc_ms": 106.0, "llrawproc_dual_iso_ms": 100.0}), {}),
+    ("bracket_and_other_absent_worker_total_holds_the_present_children", dict(drop=("llrawproc_other_ms", "llrawproc_ms"), set_rows={"llrawproc_total_ms": 40.0}), {}),
     # r2 B3 (sol r1 INV-5): 29 frames at the documented 5 % + 1 ms tolerance (producer 40, bracket 43, children 43) and one frame a hair inside it: the means (40.0000093, 43.0000098) sit AT the
     # tolerance; rounded to 6 places before the gate (40.000009 -> 43.00000945 < 43.00001) they read INVALID on 29b664c2
     ("every_frame_at_the_tolerance_the_rounded_means_must_not_reject",
@@ -3874,6 +3888,45 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                 got = self.validate(r, spec, evidence_dir=str(work))
                 self.assertEqual(got["status"], "INVALID", got)
                 self.assertTrue(any(code in x for x in got["reasons"]), got)
+
+    def test_r1_an_absent_llrawproc_sum_member_beside_the_bracket_is_typed_at_write_and_in_the_receipt_rederivation(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 (opus r1 H2 / fable r1 H1): the typed absence rule through the WRITER (Invoke-VenueLeg, the leg's shipped criteria) and the receipt
+        VALIDATOR (a good receipt whose hashed export-profile.json is rewritten, every claim updated to match): each R1 row is INVALID EXPORT_STAGE_SUM_UNDERIVABLE, never PASS.
+        The bracket-absent control still writes PASS and verifies."""
+        spec = self.export_spec(maxframes=30)
+        bad = [b for b in TOTAL_CONTAINMENT_BAD if b[2] == SUM_UNDERIVABLE]
+        self.assertEqual(len(bad), 3)
+        self.write_export_artifacts(30, profile_text=cdng_total_profile(self.sha, drop=("llrawproc_ms", "llrawproc_other_ms")))
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        self.assertEqual(self.validate(receipt, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        for name, kw, code, needle in bad:
+            with self.subTest(case=name, via="writer"):
+                self.write_export_artifacts(30, profile_text=cdng_total_profile(self.sha, **kw))
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(code, receipt["outcomeDetail"])
+                self.assertIn(needle, receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "PASS", good["outcomeDetail"])
+        evdir = Path(good["evidence"]["localEvidenceDir"])
+        for name, kw, code, needle in bad:
+            with self.subTest(case=name, via="validator"):
+                work = self.tmp / f"ev-r1-{name}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(evdir, work)
+                raw = cdng_total_profile(self.sha, **kw).encode("utf-8")
+                (work / "export" / "export-profile.json").write_bytes(raw)
+                r = json.loads(json.dumps(good))
+                r["export"]["files"]["export-profile.json"] = hashlib.sha256(raw).hexdigest()
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertTrue(any(code in x and needle in x for x in got["reasons"]), got)
 
     def test_a_profile_missing_on_a_captured_run_is_invalid(self) -> None:
         spec = self.export_spec(maxframes=30)
