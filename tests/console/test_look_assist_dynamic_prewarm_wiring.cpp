@@ -326,7 +326,7 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
         "stepFrom\\(\\s*0\\.0,\\s*curveAndBaseDigest,\\s*m_dynamicGpuConfigCacheEpoch,\\s*site,\\s*playing,"))));
     ASSERT_TRUE(prewarm.contains(QStringLiteral("dynamic_prewarm::kSliceBudgetMs,")));
-    ASSERT_TRUE(prewarm.contains(QStringLiteral("logDynamicGpuConfigPrewarmPasses( step.endedPasses, true );")));
+    ASSERT_TRUE(prewarm.contains(QStringLiteral("logDynamicGpuConfigPrewarmPasses( step.endedPasses );")));
     // r2 pass 4, A1: a base config that is not enabled keys the cache on the preview-invalidation generation, which every
     // frame-changed draw moves (timerFrameEvent), so no entry can outlive the next draw: no pass starts or continues there.
     const QRegularExpressionMatch disabledBase = QRegularExpression(QStringLiteral(
@@ -421,7 +421,7 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(logBody.indexOf(QStringLiteral("flushDynamicGpuConfigPrewarmRecords();")) > deferBranch.capturedEnd());
     // The paused draw writes whatever waited (Stop on a route whose draws no longer call the prewarm).
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "if\\( !ui->actionPlay->isChecked\\(\\) && !m_dynamicGpuConfigPrewarmDeferredRecords\\.empty\\(\\) \\)\\s*\\{\\s*"
+        "if\\( !ui->actionPlay->isChecked\\(\\) && !m_dynamicGpuConfigPrewarmDeferred\\.empty\\(\\) \\)\\s*\\{\\s*"
         "flushDynamicGpuConfigPrewarmRecords\\(\\);"))));
     const QString header = readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred;")));
