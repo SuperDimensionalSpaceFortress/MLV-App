@@ -7142,6 +7142,19 @@ function Test-DvExportReceiptValid {
     [pscustomobject]@{ valid = ($status -in @('VERIFIED', 'VERIFIED_OFFLINE_TEST')); status = $status; reasons = $reasons; unbound = $Unbound; evidenceDir = $dir; legType = 'export' }
 }
 
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 fix 1 (adversary A1 on 29866a79): Test-DvReceiptValid's evidence I/O guard is held while its body runs. Module-private, so no caller
+# can switch the guard off; initialised here because this module runs Set-StrictMode -Version Latest.
+$script:DvReceiptValidGuardHeld = $false
+
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 fix 1 (adversary A4 on 29866a79): the first quoted absolute path (drive or UNC) in a .NET I/O message, read from the RAW message so
+# a double space survives, and closed only by a quote that ends the quoted span (followed by whitespace, punctuation or the end), so an apostrophe inside the path
+# (C:\evidence\owner's clip\...) does not cut it. '(validator)' when the message quotes no path. The validator's guard and Write-DvReceipt's catch share it.
+function Get-DvQuotedPathInMessage([string]$Message) {
+    $m = [regex]::Match([string]$Message, '''((?:[A-Za-z]:\\|\\\\).+?)''(?=[\s.,:;)"]|$)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return '(validator)'
+}
+
 function Test-DvReceiptValid {
     <#
     .SYNOPSIS
@@ -7176,8 +7189,7 @@ function Test-DvReceiptValid {
     # its duplicate finding even when the readability check then sets DISPLAY_PATH_TEXT_UNREADABLE. (b) The scan yields no facts (a comment, a trailing comma, depth past 64,
     # a non-object root, a walk that threw): the marker follows the parsed object alone. In every unreadable case the receipt is INVALID with DISPLAY_PATH_TEXT_UNREADABLE. The file readers
     # (Invoke-VenueBaseline, New-VenueSheetPair, New-VenueFlavorPair) and Write-DvReceipt pass it; a caller that omits it is judged on the parsed object, as before.
-    # -EvidenceIoUnguarded (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4): private, the guard's own re-entry below; no caller passes it.
-    param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '', [switch]$EvidenceIoUnguarded)
+    param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
     # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7): an evidence read that throws must never escape the validator. Every read below (summary.json, the manifest, the
     # result, the log, um-run.json, export/<name>, the paired stills and Get-DvPairedSeekVerdict's re-read of them, the contact frames, the sheet, ...) runs under this ONE
     # guard: an I/O failure (a file held with FileShare.None, one removed after Test-Path, access denied) ends the call as a typed INCOMPLETE verdict, EVIDENCE_UNREADABLE.
@@ -7185,8 +7197,11 @@ function Test-DvReceiptValid {
     # the leg UNRESOLVED (CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5). The validator's own DVE_TAIL_VISUAL_UNREADABLE throw is typed the same way (its pinned text and the
     # writer's tag are unchanged). Any other throw (a defect, an injected failure) is not an unreadable file and still escapes.
     # PowerShell wraps a .NET method's exception (MethodInvocationException), so the guard walks the chain rather than trusting a typed catch clause.
-    if (-not $EvidenceIoUnguarded) {
-        try { return (Test-DvReceiptValid @PSBoundParameters -EvidenceIoUnguarded) }
+    # r4 fix 1 (adversary A1 on 29866a79): the re-entry state is MODULE-PRIVATE ($script:DvReceiptValidGuardHeld), never a parameter a caller could pass to switch the
+    # guard off, and the finally releases it whatever the inner call did (a call after an escaping throw is guarded again).
+    if (-not $script:DvReceiptValidGuardHeld) {
+        $script:DvReceiptValidGuardHeld = $true
+        try { return (Test-DvReceiptValid @PSBoundParameters) }
         catch {
             $ioError = $null
             for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [System.IO.IOException] -or $e -is [System.UnauthorizedAccessException]) { $ioError = $e; break } }
@@ -7194,13 +7209,14 @@ function Test-DvReceiptValid {
             $ioType = $(if ($null -ne $ioError) { $ioError.GetType().Name } elseif (([string]$_.Exception.Message).StartsWith('DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence ', [StringComparison]::Ordinal)) { 'DVE_TAIL_VISUAL_UNREADABLE' } else { $null })
             if ($null -eq $ioType) { throw }
             $ioReason = ([string]$_.Exception.Message) -replace '\s+', ' '
-            $ioWhere = $(if ($ioReason -match "'((?:[A-Za-z]:\\|\\\\)[^']+)'") { $Matches[1] } else { '(validator)' })
+            $ioWhere = Get-DvQuotedPathInMessage ([string]$_.Exception.Message)   # r4 fix 1 (A4): from the RAW message, before whitespace is collapsed
             $ioRoot = $(if ($EvidenceDir) { $EvidenceDir } else { [string](Get-DvProp (Get-DvProp $Receipt 'evidence') 'localEvidenceDir') })
             $ioRoot = $(if ($ioRoot) { $ioRoot.TrimEnd('\', '/') } else { '' })
             $ioShown = $(if ($ioRoot -and $ioWhere.StartsWith($ioRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $ioWhere.Substring($ioRoot.Length + 1) } else { $ioWhere })
             return [pscustomobject]@{ valid = $false; status = 'INCOMPLETE'; reasons = @("EVIDENCE_UNREADABLE: $ioShown could not be read ($ioType)"); unbound = @()
                 evidenceUnreadable = [pscustomobject]@{ path = $ioWhere; reason = $ioReason } }
         }
+        finally { $script:DvReceiptValidGuardHeld = $false }
     }
     $incomplete = [System.Collections.Generic.List[string]]::new()
     $invalid = [System.Collections.Generic.List[string]]::new()
@@ -9225,7 +9241,7 @@ function Write-DvReceipt {
         try { $validity = Test-DvReceiptValid -Receipt $Receipt -RepoRoot $RepoRoot -AllowOfflineTestMode:$OfflineTestMode -OfflineLegSpecBytes $(if ($OfflineTestMode) { $LegSpecBytes } else { $null }) -ReceiptText $receiptText }
         catch {
             $reason = ([string]$_.Exception.Message) -replace '\s+', ' '
-            $where = $(if ($reason -match "'((?:[A-Za-z]:\\|\\\\)[^']+)'") { $Matches[1] } else { '(validator)' })
+            $where = Get-DvQuotedPathInMessage ([string]$_.Exception.Message)   # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 fix 1 (A4 sibling): the RAW message, apostrophes kept
             throw [System.Management.Automation.RuntimeException]::new("DVE_EVIDENCE_VALIDATION_IO|$where|$reason")
         }
         # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4): the validator now TYPES an unreadable evidence file (INCOMPLETE, EVIDENCE_UNREADABLE) instead of throwing; the writer
