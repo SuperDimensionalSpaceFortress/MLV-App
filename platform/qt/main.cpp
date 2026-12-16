@@ -2002,6 +2002,15 @@ static int runGuiPlaybackSmoke(QApplication &app)
         }
         options.previewEvidencePath = QFileInfo(parser.value(previewEvidenceOpt)).absoluteFilePath();
         options.previewEvidencePhase = parser.value(previewEvidencePhaseOpt);
+        // r7 pass 2 (adversary fc79fa4d A7): the phase value is an argument check too, so it is refused here, before
+        // the on-disk compare, with the session's own token (MainWindow::openPreviewEvidenceSession keeps its check)
+        if (options.previewEvidencePhase != QStringLiteral("cold")
+            && options.previewEvidencePhase != QStringLiteral("no-readback"))
+        {
+            err << "[GUI-SMOKE] ERROR: --preview-evidence-phase must be cold or no-readback: PHASE_UNSUPPORTED phase="
+                << options.previewEvidencePhase << "\n";
+            return 2;
+        }
     }
     // r3 (sol B1): a string is not an identity. A junction, symlink or subst alias of the in-pass directory
     // passes the string check above, so the directories are compared on disk. Only proven distinct, non-nested

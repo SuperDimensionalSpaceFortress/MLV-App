@@ -11596,13 +11596,25 @@ static QString previewEvidenceIndexBindingRefusal( mlvObject_t *clip )
     const uint64_t indexFrames = static_cast<uint64_t>( getMlvFrames( clip ) );
     if( indexFrames > 0 && !clip->video_index )
         return QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (the clip has frames and no video index)" );
+    // r7 pass 2 (adversary fc79fa4d A5): the bytes the decoder READS at frame_offset (getMlvRawFrameUint16Direct): an
+    // encoded frame reads its frame_size, an uncompressed one the packed size its RAWI gives
+    const bool encodedFrames = ( clip->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
+                            || ( clip->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_JPEG2K );
+    size_t packedFrameBytes = 0;
+    size_t packedFrameCapacity = 0;
+    if( !encodedFrames
+     && !mlvRawFrameInputCapacity( clip->RAWI.xRes, clip->RAWI.yRes, clip->RAWI.raw_info.bits_per_pixel, 0,
+                                   &packedFrameBytes, &packedFrameCapacity ) )
+        return QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (the clip's RAWI gives no packed frame size)" );
     for( uint64_t i = 0; i < indexFrames; ++i )
     {
         const frame_index_t &entry = clip->video_index[i];
         if( entry.frame_size == 0 ) continue;   // a placeholder: decodes as a DATA failure, never shown as a frame
         uint8_t vidfHeader[32];
         const bool headerRead = getMlvVideoFrameHeaderBytes( clip, i, vidfHeader ) == 0;
-        const char *why = preview_evidence::vidfBindingRefusal( entry.frame_number, entry.frame_size,
+        const uint64_t decodeReadBytes = encodedFrames ? static_cast<uint64_t>( entry.frame_size )
+                                                       : static_cast<uint64_t>( packedFrameBytes );
+        const char *why = preview_evidence::vidfBindingRefusal( entry.frame_number, decodeReadBytes,
                                                                 entry.frame_offset, entry.block_offset,
                                                                 headerRead ? vidfHeader : nullptr );
         if( why )
@@ -11650,13 +11662,16 @@ bool MainWindow::finishPreviewEvidenceSession()
             evidenceStretchX, evidenceStretchY );
         const bool evidenceSizeMoved = evidenceSizeNow.width() != writer.clipDisplayWidth()
                                     || evidenceSizeNow.height() != writer.clipDisplayHeight();
-        if( stretchRefusal || evidenceSizeMoved )
+        if( stretchRefusal || evidenceSizeMoved || m_previewEvidenceStretchChanged )
         {
             writer.abandon( stretchRefusal
                 ? QStringLiteral( "PREVIEW_EVIDENCE_" ) + QString::fromLatin1( stretchRefusal )
-                : QStringLiteral( "PREVIEW_EVIDENCE_STRETCH_NOT_CLIP (the display size moved from %1x%2 to %3x%4 during the session)" )
+                : evidenceSizeMoved
+                ? QStringLiteral( "PREVIEW_EVIDENCE_STRETCH_NOT_CLIP (the display size moved from %1x%2 to %3x%4 during the session)" )
                       .arg( writer.clipDisplayWidth() ).arg( writer.clipDisplayHeight() )
-                      .arg( evidenceSizeNow.width() ).arg( evidenceSizeNow.height() ) );
+                      .arg( evidenceSizeNow.width() ).arg( evidenceSizeNow.height() )
+                // r7 pass 2 (adversary fc79fa4d A6): changed and restored before the end
+                : QStringLiteral( "PREVIEW_EVIDENCE_STRETCH_NOT_CLIP (the stretch changed during the session)" ) );
             qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
             return false;
         }
@@ -12726,6 +12741,9 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         // before the measured Play (finishPreviewEvidenceSession reads only this verdict and its generation)
         m_previewEvidenceIndexRefusal = previewEvidenceIndexBindingRefusal( m_pMlvObject );
         m_previewEvidenceIndexCheckedGeneration = static_cast<quint64>( m_clipLifecycleBarrier.generation() );
+        // r7 pass 2 (adversary fc79fa4d A6): from here on, any stretch change is latched (finishPreviewEvidenceSession)
+        m_previewEvidenceStretchChanged = false;
+        m_previewEvidenceStretchArmed = true;
     }
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old
@@ -43142,6 +43160,16 @@ void MainWindow::notePreviewEvidencePresentation( uint64_t displayFrame,
                                                   int gpuPlaybackPipelineStatus )
 {
     preview_evidence::Writer &writer = preview_evidence::global();
+    // r7 pass 2 (adversary fc79fa4d A6): a presentation while the GUI stretch gives another size than the one every
+    // digest is taken at latches the session (finishPreviewEvidenceSession refuses it, even if the stretch comes back)
+    if( m_previewEvidenceStretchArmed && m_pMlvObject )
+    {
+        const QSize stretchSizeNow = mainWindowGpuTexturePresentDisplaySize(
+            static_cast<int>( getMlvWidth( m_pMlvObject ) ), static_cast<int>( getMlvHeight( m_pMlvObject ) ),
+            getHorizontalStretchFactor( false ), getVerticalStretchFactor( false ) );
+        if( stretchSizeNow.width() != writer.clipDisplayWidth() || stretchSizeNow.height() != writer.clipDisplayHeight() )
+            m_previewEvidenceStretchChanged = true;
+    }
     preview_evidence::Presentation p;
     p.serial = static_cast<quint64>( readyFrame.requestSerial );
     // the clip loaded when this serial was REQUESTED, never the live one: a stale present after a switch keeps its own
@@ -45909,6 +45937,7 @@ void MainWindow::on_actionPreviewTableModeBottom_triggered()
 void MainWindow::on_comboBoxHStretch_currentIndexChanged(int index)
 {
     Q_UNUSED( index );
+    if( m_previewEvidenceStretchArmed ) m_previewEvidenceStretchChanged = true;   // r7 pass 2 (adversary fc79fa4d A6)
     m_pGradientElement->setStrechFactorX( getHorizontalStretchFactor(false) );
     if( !m_inOpeningProcess && !m_setSliders ) on_horizontalSliderVignetteRadius_valueChanged( ui->horizontalSliderVignetteRadius->value() );
     resultingResolution();
@@ -45920,6 +45949,7 @@ void MainWindow::on_comboBoxHStretch_currentIndexChanged(int index)
 void MainWindow::on_comboBoxVStretch_currentIndexChanged(int index)
 {
     Q_UNUSED( index );
+    if( m_previewEvidenceStretchArmed ) m_previewEvidenceStretchChanged = true;   // r7 pass 2 (adversary fc79fa4d A6)
     m_pGradientElement->setStrechFactorY( getVerticalStretchFactor(false) );
     if( !m_inOpeningProcess && !m_setSliders ) on_horizontalSliderVignetteRadius_valueChanged( ui->horizontalSliderVignetteRadius->value() );
     resultingResolution();

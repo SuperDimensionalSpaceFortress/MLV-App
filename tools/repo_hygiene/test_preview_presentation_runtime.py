@@ -692,6 +692,22 @@ class AppWiringContractTests(unittest.TestCase):
             self.assertNotEqual(main_cpp.index(needle), -1)
         self.assertLess(frames, prepare)
 
+    # r7 pass 2 (adversary fc79fa4d A7): the phase VALUE is an argument check too (COLD, or any other spelling, used to
+    # reach the on-disk seek-dir compare and be refused only by MainWindow), so it is refused before that compare.
+    def test_r7_p2_a7_an_unsupported_phase_value_is_refused_before_the_on_disk_compare(self):
+        main_cpp = (ROOT / "platform" / "qt" / "main.cpp").read_text(encoding="utf-8")
+        prepare = main_cpp.index(
+            "output_dir_identity::prepareSeparateDirectories(options.contactSheetSeekDir, options.contactSheetDir)")
+        check = main_cpp.index('if (options.previewEvidencePhase != QStringLiteral("cold")')
+        self.assertLess(main_cpp.index("options.previewEvidencePhase = parser.value(previewEvidencePhaseOpt);"), check)
+        self.assertLess(check, prepare)
+        block = main_cpp[check:check + 400]
+        self.assertIn('&& options.previewEvidencePhase != QStringLiteral("no-readback"))', block)
+        self.assertIn("PHASE_UNSUPPORTED phase=", block)
+        self.assertIn("return 2;", block)
+        # the session keeps its own check, with the same two values
+        self.assertIn('if( phase != QStringLiteral( "cold" ) && phase != QStringLiteral( "no-readback" ) )', self.MAIN)
+
     # r6 (adversary 8b07f68d A17): a backend-info answer stamped after the bound is dropped, whenever the GUI thread
     # looks. The verdict is a pure function; this builds the fake-clock sweep and runs it (no sleeps).
     def test_r6_a17_backend_info_deadline_sweep(self):
@@ -785,6 +801,32 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn((3, 1, 0, 3, 0, 1920, 1080, (5760, 1080), (1920, 360)), bad)
         self.assertIn((0, 0, 1, 0, 0, 1920, 1080, (2400, 1080), (1920, 1080)), bad)
 
+    # r7 pass 2 (adversary fc79fa4d A6): a stretch changed during the session and restored before its end passed both
+    # end checks. Once the phase's display size is set, every stretch change (either combo, or a presentation whose GUI
+    # stretch gives another size) is latched, and the latch alone refuses publication.
+    def test_r7_p2_a6_a_stretch_changed_and_restored_during_the_session_is_refused(self):
+        for combo in ("on_comboBoxHStretch_currentIndexChanged", "on_comboBoxVStretch_currentIndexChanged"):
+            body = _function_body(self.MAIN, f"void MainWindow::{combo}(int index)")
+            self.assertIn("if( m_previewEvidenceStretchArmed ) m_previewEvidenceStretchChanged = true;", body, combo)
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        size = smoke.index("preview_evidence::global().setClipDisplaySize(")
+        reset = smoke.index("m_previewEvidenceStretchChanged = false;")
+        arm = smoke.index("m_previewEvidenceStretchArmed = true;")
+        self.assertLess(size, reset)
+        self.assertLess(reset, arm)
+        self.assertLess(arm, smoke.index("programmaticPlay( \"gui-smoke-measured\""))
+        note = _function_body(self.MAIN, "void MainWindow::notePreviewEvidencePresentation(")
+        at = note.index("if( m_previewEvidenceStretchArmed && m_pMlvObject )")
+        self.assertIn("stretchSizeNow.width() != writer.clipDisplayWidth()", note[at:at + 600])
+        self.assertIn("m_previewEvidenceStretchChanged = true;", note[at:at + 700])
+        self.assertLess(at, note.index("preview_evidence::Presentation p;"))
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        self.assertIn("if( stretchRefusal || evidenceSizeMoved || m_previewEvidenceStretchChanged )", finish)
+        self.assertIn("PREVIEW_EVIDENCE_STRETCH_NOT_CLIP (the stretch changed during the session)", finish)
+        header = (ROOT / "platform" / "qt" / "MainWindow.h").read_text(encoding="utf-8")
+        self.assertIn("bool m_previewEvidenceStretchArmed = false;", header)
+        self.assertIn("bool m_previewEvidenceStretchChanged = false;", header)
+
     def test_r7_a16_the_publish_path_refuses_a_stretch_that_is_not_the_clips(self):
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         at = finish.index("preview_evidence::stretchRefusal(")
@@ -810,6 +852,7 @@ class AppWiringContractTests(unittest.TestCase):
     # recomputes each from the bytes. --no-gate is the rule before r7 (the loaded index trusted as it is).
     @staticmethod
     def _a4_oracle(fn: int, fs: int, fo: int, bo: int, header: bytes | None) -> bool:
+        # fs is the decoder's read length at fo (r7 pass 2, adversary fc79fa4d A5)
         import struct
         if header is None or header[:4] != b"VIDF":
             return False
@@ -849,6 +892,8 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertTrue(all(c[6] for c in cases if c[0] == 0))
         self.assertFalse(any(c[6] for c in cases if c[0] != 0))
         self.assertIn("ADVERSARY_A4 ok=0", out)
+        # r7 pass 2 (adversary fc79fa4d A5): the decoder's read, not the index size, must fit the block
+        self.assertIn("ADVERSARY_A5 short_block_ok=0 whole_block_ok=1", out)
 
     def test_r7_a4_the_rule_before_r7_admits_an_index_number_the_vidf_does_not_hold(self):
         cases, out = self._a4_cases("--no-gate")
@@ -865,8 +910,15 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("for( uint64_t i = 0; i < indexFrames; ++i )", loop)
         self.assertIn("if( entry.frame_size == 0 ) continue;", loop)
         self.assertIn("getMlvVideoFrameHeaderBytes( clip, i, vidfHeader ) == 0", loop)
-        self.assertIn("entry.frame_number, entry.frame_size,", scan[at:at + 200])
+        self.assertIn("entry.frame_number, decodeReadBytes,", scan[at:at + 200])
         self.assertIn("entry.frame_offset, entry.block_offset,", scan[at:at + 300])
+        # r7 pass 2 (adversary fc79fa4d A5): the decoder's read length (getMlvRawFrameUint16Direct): frame_size for an
+        # encoded clip, the RAWI packed size for an uncompressed one
+        self.assertIn("const uint64_t decodeReadBytes = encodedFrames ? static_cast<uint64_t>( entry.frame_size )", scan)
+        self.assertIn("mlvRawFrameInputCapacity( clip->RAWI.xRes, clip->RAWI.yRes, clip->RAWI.raw_info.bits_per_pixel, 0,",
+                      scan)
+        video_c = (ROOT / "src" / "mlv" / "video_mlv.c").read_text(encoding="utf-8")
+        self.assertIn("|| fread(raw_frame, packed_frame_size, 1, file) != 1)", video_c)
         self.assertIn("return QStringLiteral( \"PREVIEW_EVIDENCE_INDEX_UNBOUND index=%1", scan)
         # it runs at the measured phase's set-up, on the loaded clip, stamped with the clip's lifecycle generation
         smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
@@ -962,7 +1014,8 @@ class AppWiringContractTests(unittest.TestCase):
 
     # r5 (adversary 8b07f68d A5): the runner's evidence-path guard, EXECUTED. Every file the runner itself writes is an
     # owned output, and two spellings of one file (a junction or symlink on the way) compare equal.
-    def _runner_guard(self, output: str, evidence: str, window: str = "", crop: str = "") -> str:
+    def _runner_guard(self, output: str, evidence: str, window: str = "", crop: str = "", root: str = "",
+                      trace: str = "", cwd: str | None = None) -> str:
         import shutil
         pwsh = shutil.which("pwsh")
         if not pwsh:
@@ -978,10 +1031,12 @@ class AppWiringContractTests(unittest.TestCase):
                   "$CaptureScreenshot = $false; $screenshotPath = $null\n"
                   f"$windowScreenshotPath = {q(window) if window else '$null'}\n"
                   f"$fpsStatusCropPath = {q(crop) if crop else '$null'}\n"
+                  f"$root = {q(root) if root else q(str(ROOT))}\n"
+                  f"$TracePath = {q(trace)}\n"
                   f"$AdditionalArgs = @('--preview-evidence', {q(evidence)})\n"
                   "try {\n" + block + "'ADMITTED' } catch { 'REFUSED ' + $_.Exception.Message }\n")
         proc = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
-                              text=True, timeout=120)
+                              text=True, timeout=120, cwd=cwd)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc.stdout.strip()
 
@@ -1046,6 +1101,33 @@ class AppWiringContractTests(unittest.TestCase):
         for got in (via_evidence, via_output, run_log, existing):
             self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
         self.assertEqual(distinct, "ADMITTED")
+
+    # r7 (adversary fc79fa4d A2): the app runs in the repo root ($root, the launch's WorkingDirectory) and makes a
+    # relative --preview-evidence absolute there (main.cpp), so the guard resolves it there too, never in the caller's
+    # directory; both the separate and the = spelling.
+    def test_r7_a2_a_relative_evidence_path_is_resolved_where_the_app_runs(self):
+        with tempfile.TemporaryDirectory() as t:
+            repo, caller = Path(t) / "repo", Path(t) / "caller"
+            repo.mkdir()
+            caller.mkdir()
+            shared = self._runner_guard(str(repo / "result.json"), "result.json", root=str(repo), cwd=str(caller))
+            nested = self._runner_guard(str(repo / "out" / "result.json"), "out/../out/result.json", root=str(repo),
+                                        cwd=str(caller))
+            elsewhere = self._runner_guard(str(caller / "result.json"), "result.json", root=str(repo), cwd=str(caller))
+        for got in (shared, nested):
+            self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+        self.assertEqual(elsewhere, "ADMITTED")
+        runner = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        self.assertIn("$startInfo.WorkingDirectory = $root", runner)
+
+    # r7 (adversary fc79fa4d A3): -TracePath is a file the runner writes (the hash trace), so it is an owned output too.
+    def test_r7_a3_the_trace_path_is_an_owned_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            trace = Path(t) / "evidence.jsonl"
+            got = self._runner_guard(str(Path(t) / "result.json"), str(trace), trace=str(trace))
+            other = self._runner_guard(str(Path(t) / "result.json"), str(trace), trace=str(Path(t) / "trace.jsonl"))
+        self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+        self.assertEqual(other, "ADMITTED")
 
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)

@@ -94,6 +94,20 @@ int main(int argc, char **argv)
         const bool ok = noGate || preview_evidence::vidfBindingRefusal( 101u, 4096u, 1000u + 32u, 1000u, header ) == nullptr;
         std::printf( "ADVERSARY_A4 ok=%d\n", ok ? 1 : 0 );
     }
+    // r7 pass 2 (adversary fc79fa4d A5): an uncompressed 64x64 14-bit frame whose block holds frame_size 4096 while the
+    // decoder reads the 7168 packed bytes RAWI gives; the read is what must fit, so it is refused, and a block that
+    // holds all 7168 bytes is admitted
+    {
+        unsigned char header[32];
+        std::memset( header, 0, sizeof( header ) );
+        std::memcpy( header, "VIDF", 4 );
+        putU32( header, 4, 4128u );
+        putU32( header, 16, 100u );
+        const bool shortBlock = noGate || preview_evidence::vidfBindingRefusal( 100u, 7168u, 4128u, 4096u, header ) == nullptr;
+        putU32( header, 4, 32u + 7168u );
+        const bool wholeBlock = noGate || preview_evidence::vidfBindingRefusal( 100u, 7168u, 4128u, 4096u, header ) == nullptr;
+        std::printf( "ADVERSARY_A5 short_block_ok=%d whole_block_ok=%d\n", shortBlock ? 1 : 0, wholeBlock ? 1 : 0 );
+    }
     std::printf( "ORACLE_CASES cases=%d\n", cases );
     return 0;
 }

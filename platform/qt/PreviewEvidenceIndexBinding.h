@@ -30,7 +30,10 @@ inline std::uint32_t vidfU32At(const unsigned char *header, int at)
 // nullptr when the entry is bound to the VIDF at its block_offset; otherwise the reason. header is the 32 bytes read
 // there, or nullptr when the read failed. An entry with no data (frame_size 0, a placeholder of the resilient walk)
 // decodes as a DATA failure and is never shown as a frame, so the caller skips it.
-inline const char *vidfBindingRefusal(std::uint32_t frameNumber, std::uint32_t frameSize, std::uint64_t frameOffset,
+// r7 pass 2 (adversary fc79fa4d A5): decodeReadBytes is what the decoder READS at frame_offset, not the index's
+// frame_size: an LJ92 / JPEG2K frame reads frame_size bytes, an uncompressed one the packed size its RAWI gives
+// (getMlvRawFrameUint16Direct, mlvRawFrameInputCapacity). The whole read must lie inside the VIDF block.
+inline const char *vidfBindingRefusal(std::uint32_t frameNumber, std::uint64_t decodeReadBytes, std::uint64_t frameOffset,
                                       std::uint64_t blockOffset, const unsigned char *header)
 {
     if( !header ) return "the VIDF header at block_offset could not be read";
@@ -38,12 +41,12 @@ inline const char *vidfBindingRefusal(std::uint32_t frameNumber, std::uint32_t f
     if( vidfU32At( header, 16 ) != frameNumber ) return "frame_number is not the VIDF's frameNumber";
     const std::uint64_t blockSize = vidfU32At( header, 4 );
     const std::uint64_t frameSpace = vidfU32At( header, 28 );
-    // all sums below are of 32-bit values and one 64-bit offset, so they cannot wrap unless blockOffset is near 2^64
+    // the sums below are of 32-bit values and one 64-bit offset, so they cannot wrap unless blockOffset is near 2^64
     if( blockOffset > UINT64_MAX - kVidfHeaderBytes - frameSpace ) return "block_offset is past any file";
     if( frameOffset != blockOffset + kVidfHeaderBytes + frameSpace )
         return "frame_offset is not the payload of the VIDF at block_offset";
-    if( kVidfHeaderBytes + frameSpace + static_cast<std::uint64_t>( frameSize ) > blockSize )
-        return "frame_size runs past the VIDF block";
+    if( decodeReadBytes > blockSize || kVidfHeaderBytes + frameSpace > blockSize - decodeReadBytes )
+        return "the decoder's read runs past the VIDF block";
     return nullptr;
 }
 

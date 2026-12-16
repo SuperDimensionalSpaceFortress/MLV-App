@@ -1704,6 +1704,8 @@ if ($AdditionalArgs.Count -gt 0) {
     # -Output, and the window screenshot and FPS status crop whenever they are planned.
     $runnerOwnedOutputs += "$outputPath.run.log"
     $runnerOwnedOutputs += @($windowScreenshotPath, $fpsStatusCropPath)
+    # r7 (adversary fc79fa4d A3): the hash trace the runner appends to (-TracePath, AppendAllText: the process directory)
+    if (-not [string]::IsNullOrWhiteSpace($TracePath)) { $runnerOwnedOutputs += [IO.Path]::GetFullPath($TracePath) }
     # r5 (adversary 8b07f68d A5): two spellings of one file compare equal. Each existing junction or symlink on the path
     # is replaced by its target (at most 64 hops) before the compare, so an alias directory cannot hide a shared file.
     $resolvePreviewEvidencePath = {
@@ -1728,7 +1730,10 @@ if ($AdditionalArgs.Count -gt 0) {
         throw "PREVIEW_EVIDENCE_OUTPUT_PATH_UNRESOLVED: $Path has more than 64 links on its way"
     }
     foreach ($evidencePath in $previewEvidencePaths) {
-        $evidenceFull = & $resolvePreviewEvidencePath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($evidencePath))
+        # r7 (adversary fc79fa4d A2): the app runs in $root (the launch's WorkingDirectory) and makes a relative path
+        # absolute there (main.cpp), so a relative evidence path is resolved against $root, never the caller's directory
+        $evidenceAbsolute = if ([IO.Path]::IsPathFullyQualified($evidencePath)) { $evidencePath } else { [IO.Path]::GetFullPath($evidencePath, [string]$root) }
+        $evidenceFull = & $resolvePreviewEvidencePath $evidenceAbsolute
         foreach ($owned in $runnerOwnedOutputs) {
             if ([string]::IsNullOrWhiteSpace([string]$owned)) { continue }
             if ([string]::Equals($evidenceFull, (& $resolvePreviewEvidencePath ([string]$owned)), [StringComparison]::OrdinalIgnoreCase)) {
