@@ -103,10 +103,11 @@ def ps_json(script: str):
 # (pass 4 A4: with a whole leg field after it, so an incomplete `QUIET leg=` prefix is no record either)
 # r4 (adversary pass 5 A4): the runner stamps its lines with [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') (L, LogBest) in the CURRENT culture, where ':' is that culture's time
 # separator (fi-FI writes 00.00.07) and the year is that culture's calendar's. STAMP reads every culture's stamp (test_r4_a4 pins it against every culture .NET knows), never ':' only.
-STAMP = r"\d{4}-\d{2}-\d{2}T\d{2}[^\d\s]\d{2}[^\d\s]\d{2}Z"
+# (r4 fix 2, adversary pass 7 A8: a calendar year can take five digits, th-TH from Gregorian 9457)
+STAMP = r"\d{4,}-\d{2}-\d{2}T\d{2}[^\d\s]\d{2}[^\d\s]\d{2}Z"
 STAMP_RE = re.compile(STAMP)
 # (r4, pass 5 A7: and the record carries its batch field, so `QUIET leg=a ` with nothing after it is no record)
-QUIET_LINE_RE = re.compile(r"(?m)^" + STAMP + r" QUIET leg=(\S+) batch=\d+(?: [^\r\n]*)?(?=\r?$)")
+QUIET_LINE_RE = re.compile(r"(?m)^" + STAMP + r" QUIET leg=(?P<leg>\S+) batch=(?P<batch>\d+)(?: [^\r\n]*)?(?=\r?$)")
 
 
 def quiet_lines(log: str, leg: str = "") -> list[str]:
@@ -127,7 +128,7 @@ def stamp_digits(line: str) -> str:
     m = STAMP_RE.match(line)
     if m is None:
         raise AssertionError(f"not a stamped runner line: {line!r}")
-    return re.sub(r"\D", "", m.group(0))
+    return re.sub(r"\D", "", m.group(0))[-14:]
 
 
 def stamp_seconds_of_day(line: str) -> int:
@@ -137,9 +138,16 @@ def stamp_seconds_of_day(line: str) -> int:
 
 
 def signed_time_of_day_gap(first: str, second: str) -> int:
-    """Seconds from `first`'s stamp to `second`'s, taken on the time of day into (-43200, 43200]: midnight is crossed forward, and a wall clock that stepped back reads negative."""
-    d = (stamp_seconds_of_day(second) - stamp_seconds_of_day(first)) % 86400
-    return d - 86400 if d > 43200 else d
+    """Seconds from `first`'s stamp to `second`'s. Two stamps whose digits read as Gregorian dates (every culture but a few lunar calendars, whose month lengths differ) are subtracted
+    whole (r4 fix 2, adversary pass 7 A10: a forward step of a day is 86415 s, never 15); otherwise on the time of day into (-43200, 43200] (midnight crossed forward, a step back
+    negative)."""
+    from datetime import datetime
+    try:
+        a, b = (datetime.strptime(stamp_digits(x), "%Y%m%d%H%M%S") for x in (first, second))
+        return int((b - a).total_seconds())
+    except ValueError:
+        d = (stamp_seconds_of_day(second) - stamp_seconds_of_day(first)) % 86400
+        return d - 86400 if d > 43200 else d
 
 
 def int_field(row: dict, key: str = "thermalWaitSec") -> int:
@@ -1306,7 +1314,8 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
     def _gate_witness_patch(self) -> tuple[str, str]:
         wf = tvlb.psq(self.case / self.GATE_WITNESS_FILE)
         return (self.GATE_ANCHOR, f"try {{ [IO.File]::AppendAllText('{wf}', \"GATE step=$($gs.step) wait=$([int]$gs.waitSec) slowest=$([int]$th.slowProbeSec) "
-                                  f"expired=$([bool]$expiredBeforeProbe)\" + [Environment]::NewLine) }} catch {{ }}; " + self.GATE_ANCHOR)
+                                  f"expired=$([bool]$expiredBeforeProbe) dl=$(if ($deadline -is [DateTime]) {{ [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) }} else {{ 86400 }})\" "
+                                  f"+ [Environment]::NewLine) }} catch {{ }}; " + self.GATE_ANCHOR)
 
     def _expired_wait_run(self, patch: tuple[str, str], cap: str = "2", **env: str) -> tuple[subprocess.CompletedProcess, dict]:
         self._mirror_with_bad_sidecar(runner_patches=(patch, self._gate_witness_patch()))
@@ -1353,14 +1362,17 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
     # r4 (adversary pass 5 A5): the record is read field by field in the runner's order (Invoke-VenueLeaseBatch.ps1 `L "LEG $($leg.name) THERMAL_HOT_SKIPPED ...`): its leg, the wait and
     # cap it skipped on, and expiredBeforeProbe=1 as the whole field right after softBudget=cap+oneProbe (never inside the heat text or another field)
     # (pass 6 A3: and its batch, which must be the receipt row's)
-    SKIP_RECORD_RE = re.compile(r"(?m)^" + STAMP + r" LEG (?P<leg>\S+) THERMAL_HOT_SKIPPED batch=(?P<batch>\d+) heat=[^\r\n]*? waitSec=(?P<wait>\d+) capSec=(?P<cap>\d+) overshootSec=\d+ "
-                                r"softBudget=cap\+oneProbe(?P<exp> expiredBeforeProbe=1)? skips=\d+ requeued=(?:True|False) ")
+    # (r4 fix 2, adversary pass 7 A6: the heat field is `heat=hot (<the probe's heat text>)`, a parenthesis-free text, so no field sequence inside it is read as the record's own)
+    SKIP_RECORD_RE = re.compile(r"(?m)^" + STAMP + r" LEG (?P<leg>\S+) THERMAL_HOT_SKIPPED batch=(?P<batch>\d+) heat=hot \([^()\r\n]*\) waitSec=(?P<wait>\d+) capSec=(?P<cap>\d+) "
+                                r"overshootSec=\d+ softBudget=cap\+oneProbe(?P<exp> expiredBeforeProbe=1)? skips=\d+ requeued=(?:True|False) ")
     # r4 fix 1 (adversary pass 6 A2): the runner copy under test writes the inputs of its LAST thermal gate (the one that skipped) to a test-owned file, read from the runner's own
     # variables right before the WAIT->SKIP turn: the wait the gate saw, the slowest re-probe, and whether the loop top or the dispatch check found the admission expired. A refusal
     # upstream of the stall site is checked against these, never against a substitute slowest.
     GATE_ANCHOR = "if ($gs.step -ceq 'WAIT' -and (-not $gb.mayStartProbe -or $expiredBeforeProbe)) {"
     GATE_WITNESS_FILE = "gate-witness.txt"
-    GATE_WITNESS_RE = re.compile(r"(?m)^GATE step=(WAIT|SKIP|RUN) wait=(\d+) slowest=(\d+) expired=(True|False)\r?$")
+    # (r4 fix 2, adversary pass 7 A3: and the whole seconds left before -DeadlineUtc, read at the gate: the dispatch check also refuses with under one second left, a correct expiry
+    # that no thermal arithmetic explains)
+    GATE_WITNESS_RE = re.compile(r"(?m)^GATE step=(WAIT|SKIP|RUN) wait=(\d+) slowest=(\d+) expired=(True|False) dl=(-?\d+)\r?$")
 
     @staticmethod
     def skip_record_line(leg: str, wait: int, cap: int, expired: bool = True, stamp: str = "2026-12-16T00:00:09Z") -> str:
@@ -1408,9 +1420,15 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self._stall_fields)."""
         in_log = list(self.STALL_MARKER_RE.finditer(log))
         # (r4 fix 1, adversary pass 6 A5: the runner's stdout carries every log line it wrote, and LogBest's line when the append failed: the third copy, read when the other two are gone)
-        found = list(self.STALL_MARKER_RE.finditer(marker_text)) or in_log or list(self.STALL_MARKER_RE.finditer(stdout))
-        self.assertEqual(len(found), 1, "the injected stall never ran inside the wait (the first gate had already spent the cap, or the loop never reached a re-probe): this test would pass vacuously. "
-                         + repr(marker_text) + " " + str(row))
+        # r4 fix 2 (adversary pass 7 A2): "exactly once" holds across EVERY copy: each copy carries at most one marker, and all the copies carry the same one (a second invocation whose
+        # file and log appends failed still shows on stdout)
+        chans = (("file", list(self.STALL_MARKER_RE.finditer(marker_text))), ("log", in_log), ("stdout", list(self.STALL_MARKER_RE.finditer(stdout))))
+        for name, ms in chans:
+            self.assertLessEqual(len(ms), 1, f"the injected stall never ran exactly once: its {name} copy holds {len(ms)} markers. {row}")
+        found = [ms[0] for _, ms in chans if ms]
+        self.assertGreater(len(found), 0, "the injected stall never ran inside the wait (the first gate had already spent the cap, or the loop never reached a re-probe): this test would pass "
+                           "vacuously. " + repr(marker_text) + " " + str(row))
+        self.assertEqual(len({m.group(1) for m in found}), 1, "the log's marker is not the stall's one marker (the copies disagree): " + repr([m.group(1) for m in found]))
         msg, n, before, after, el_b, el_a, m_cap, slowest, bracket = found[0].groups()
         n, el_b, el_a, m_cap, slowest, bracket = int(n), int(el_b), int(el_a), int(m_cap), int(slowest), int(bracket)
         self._stall_fields = {"iterations": n, "elBefore": el_b, "elAfter": el_a, "cap": m_cap, "slowest": slowest, "bracketMs": bracket}
@@ -1440,18 +1458,19 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # r4 fix 1 (adversary pass 6 A4, A5): wall-clock stamps never order the copies (the clock can step back between them), and the QUIET record is best effort (LogBest): the stall
         # site itself runs only with a first hot reading set ($th.firstHotUtc), so the log ORDER is checked when both records are in the log, and the receipt row stands in when the
         # QUIET append failed
+        # (r4 fix 2, adversary pass 7 A1: the QUIET record may have reached stdout only, when its disk append failed)
         first_quiet = QUIET_LINE_RE.search(log)
-        self.assertTrue(first_quiet is not None or row.get("heatAtProbe") == "hot", f"no first hot reading was logged, and the receipt row does not carry one: {row}")
-        if in_log:   # a failed best-effort append (counted as logWriteFailures) leaves the file as the only copy (r1 A4)
-            self.assertEqual([m.group(1) for m in in_log], [msg], "the log's marker is not the stall's one marker")
-            if first_quiet is not None:
-                self.assertLess(first_quiet.start(), in_log[0].start(), "the stall ran before the first hot reading, where it is not wait time")
+        self.assertTrue(first_quiet is not None or QUIET_LINE_RE.search(stdout) is not None or row.get("heatAtProbe") == "hot",
+                        f"no first hot reading was logged, and the receipt row does not carry one: {row}")
+        if in_log and first_quiet is not None:   # a failed best-effort append (counted as logWriteFailures) leaves the other copies (r1 A4)
+            self.assertLess(first_quiet.start(), in_log[0].start(), "the stall ran before the first hot reading, where it is not wait time")
         return spent_by
 
     def _read_marker_file(self) -> str:
         """The stall's own marker file, or '' when there is none or it cannot be read (pass 4 A7: never an untyped FileNotFoundError between a check and a read)."""
         try:
-            return self._marker_file().read_text(encoding="utf-8")
+            with open(self._marker_file(), encoding="utf-8", newline="") as f:   # (r4 fix 2, pass 7 A5: no newline translation, as the log)
+                return f.read()
         except OSError:
             return ""
 
@@ -1462,15 +1481,17 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         self.assertEqual([x for x in self.kinds() if x.startswith("LEG:")], [], "a leg whose wait expired is never launched")
         [row] = b["legs"]
-        self.assertEqual((row["status"], row["outcome"], row["counted"]), ("THERMAL_HOT_SKIPPED", "NOT_RUN", False), row)
+        self.assertEqual((row["status"], row["outcome"]), ("THERMAL_HOT_SKIPPED", "NOT_RUN"), row)
+        self.assertIs(row["counted"], False, f"counted is the JSON false, never a 0 (r4 fix 2, adversary pass 7 A12): {row}")
         wait = int_field(row)
         probes = len([x for x in self.kinds() if x.startswith("QUIET")])
+        log, out = self.log(), r.stdout or ""
         if stalled:
-            log, text, out = self.log(), self._read_marker_file(), r.stdout or ""
+            text = self._read_marker_file()
             if self.STALL_MARKER not in text and self.STALL_MARKER not in log and self.STALL_MARKER not in out:
                 # pass 4 A2: host delay made the runner refuse upstream of the site (no marker anywhere). The typed skip and the refusal's own evidence are checked (r4 below); the site's
                 # own proof cannot be made here
-                self._assert_upstream_refusal(log, row, wait, int(cap), probes, quiet_before)
+                self._assert_upstream_refusal(log, row, wait, int(cap), probes, quiet_before, out)
                 self.skipTest(f"PRECONDITION_UNMET the injected stall site was never reached (host delay spent the admission upstream); typed skip verified: waitSec={wait} probes={probes} {row}")
         self.assertEqual(probes, quiet_before, f"runner delay must never buy another probe: {self.kinds()}")
         if stalled:
@@ -1482,33 +1503,44 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         else:
             self.assertGreater(wait, 0, row)
         if marker:
-            rec = self._skip_record(self.log(), row)
+            rec = self._skip_record(log, row, out)
             self.assertIsNotNone(rec.group("exp"), "the skip record does not say the admission expired before the probe: " + rec.group(0))
             self.assertEqual((int(rec.group("wait")), int(rec.group("cap"))), (wait, int(cap)), "the skip record is not the receipt's (its wait or cap differs): " + rec.group(0))
+            # (r4 fix 2, adversary pass 7 A7: where the log holds both, the skip follows the marker: the expiry it records is the one the stall reached)
+            in_log = list(self.STALL_MARKER_RE.finditer(log))
+            if stalled and in_log and rec.string is log:
+                self.assertLess(in_log[0].start(), rec.start(), "the skip record precedes the stall's marker: it is not the skip the stall led to")
 
-    def _skip_record(self, log: str, row: dict) -> re.Match:
-        """The leg's one THERMAL_HOT_SKIPPED record of the receipt row's batch (r4, adversary pass 5 A5, pass 6 A3): the leg is the first QUIET record's, and the record's own leg
-        and batch fields must be it and the row's."""
-        first = QUIET_LINE_RE.search(log)
-        self.assertIsNotNone(first, "no first hot reading was logged")
+    def _skip_record(self, log: str, row: dict, stdout: str = "") -> re.Match:
+        """The leg's one THERMAL_HOT_SKIPPED record of the receipt row's batch (r4, adversary pass 5 A5, pass 6 A3): the leg is the first QUIET record's of that batch (pass 7 A7), and
+        the record's own leg and batch fields must be it and the row's. The log is read first and the runner's stdout (every line it wrote) when the log lacks it (pass 7 A1)."""
         batch = int_field(row, "batch")
-        recs = [m for m in self.SKIP_RECORD_RE.finditer(log) if m.group("leg") == first.group(1) and int(m.group("batch")) == batch]
-        self.assertEqual(len(recs), 1, f"the skip record does not say the admission expired before the probe: no one THERMAL_HOT_SKIPPED record of leg {first.group(1)} batch {batch} "
-                                       f"in {log[-1500:]!r}")
-        return recs[0]
+        first = next((q for src in (log, stdout) for q in QUIET_LINE_RE.finditer(src) if int(q.group("batch")) == batch), None)
+        if first is None:
+            q = QUIET_LINE_RE.search(log) or QUIET_LINE_RE.search(stdout)
+            self.assertIsNotNone(q, "no first hot reading was logged")
+            self.fail(f"the skip record does not say the admission expired before the probe: no one THERMAL_HOT_SKIPPED record of leg {q.group('leg')} batch {batch} (no QUIET of that batch)")
+        for src in (log, stdout):
+            recs = [m for m in self.SKIP_RECORD_RE.finditer(src) if m.group("leg") == first.group("leg") and int(m.group("batch")) == batch]
+            if recs:
+                self.assertEqual(len(recs), 1, f"more than one THERMAL_HOT_SKIPPED record of leg {first.group('leg')} batch {batch}: {[m.group(0) for m in recs]}")
+                return recs[0]
+        self.fail(f"the skip record does not say the admission expired before the probe: no one THERMAL_HOT_SKIPPED record of leg {first.group('leg')} batch {batch} in {log[-1500:]!r}")
 
-    def _gate_witness(self) -> tuple[str, int, int, bool]:
-        """The runner's last thermal gate inputs (step, wait, slowest re-probe, expiredBeforeProbe), from the test-owned witness file (r4 fix 1, adversary pass 6 A2)."""
+    def _gate_witness(self) -> tuple[str, int, int, bool, int]:
+        """The runner's last thermal gate inputs (step, wait, slowest re-probe, expiredBeforeProbe, whole seconds left before -DeadlineUtc), from the test-owned witness file (r4 fix 1,
+        adversary pass 6 A2; fix 2, pass 7 A3)."""
         try:
-            text = (self.case / self.GATE_WITNESS_FILE).read_text(encoding="utf-8")
+            with open(self.case / self.GATE_WITNESS_FILE, encoding="utf-8", newline="") as f:
+                text = f.read()
         except OSError:
             text = ""
         rows = list(self.GATE_WITNESS_RE.finditer(text))
         self.assertGreater(len(rows), 0, f"the runner's gate wrote no witness (its inputs cannot be checked): {text!r}")
-        step, wait, slowest, expired = rows[-1].groups()
-        return step, int(wait), int(slowest), expired == "True"
+        step, wait, slowest, expired, dl = rows[-1].groups()
+        return step, int(wait), int(slowest), expired == "True", int(dl)
 
-    def _assert_upstream_refusal(self, log: str, row: dict, wait: int, cap: int, probes: int, quiet_before: int) -> None:
+    def _assert_upstream_refusal(self, log: str, row: dict, wait: int, cap: int, probes: int, quiet_before: int, stdout: str = "") -> None:
         """r4 (adversary pass 5 A1, A3): what a refusal upstream of the site must show before the test may skip PRECONDITION_UNMET.
         A1: the refusal can come before the probe the site follows (the busy-retry site follows a re-probe; a loop-top refusal ends the wait after the first), so it shows FEWER probes
         than the site's, never more, and at least the first.
@@ -1516,13 +1548,21 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         is a WAIT turned SKIP at the first gate: a regression, never host delay).
         r4 fix 1 (adversary pass 6 A2): the rest is checked on the runner's OWN gate inputs (the witness: never a tag alone, never a substitute slowest). The witness is the receipt's
         (same wait, same expiry as the record) and either the gate's rule had no re-probe left (cap - wait - slowest < 1), or the loop top / dispatch check found the admission
-        expired, which it does only on a ceiling elapsed E with cap - E - slowest + 1 < 0; the gate's wait is the floor of a later elapsed, so wait >= E - 1 >= cap - slowest + 1."""
+        expired, which it does only on a ceiling elapsed E with cap - E - slowest + 1 < 0; the gate's wait is the floor of a later elapsed, so wait >= E - 1 >= cap - slowest + 1.
+        r4 fix 2 (adversary pass 7 A3, A4): the witness's step is the gate's own (WAIT turned SKIP, or SKIP at the cap: wait >= cap; never RUN), a lone first probe is no re-probe
+        (slowest 0), and an expiry with under one second left before -DeadlineUtc (the dispatch check's other refusal, dl < 1 at the later gate) needs no thermal arithmetic and no
+        wait (it can come at elapsed 0)."""
         self.assertTrue(1 <= probes <= quiet_before, f"runner delay must never buy another probe: {self.kinds()}")
-        rec = self._skip_record(log, row)
+        rec = self._skip_record(log, row, stdout)
         self.assertEqual((int(rec.group("wait")), int(rec.group("cap"))), (wait, cap), "the skip record is not the receipt's (its wait or cap differs): " + rec.group(0))
-        self.assertGreaterEqual(wait, 1, f"an upstream refusal follows a first hot reading and the wait it started; a wait of 0 is a first-gate WAIT turned SKIP: {row}")
-        step, w_wait, slowest, expired = self._gate_witness()
+        step, w_wait, slowest, expired, dl = self._gate_witness()
         self.assertEqual((w_wait, expired), (wait, rec.group("exp") is not None), f"the gate witness is not the skip's (wait, expiry): {rec.group(0)}")
+        self.assertTrue(step == "WAIT" or (step == "SKIP" and wait >= cap), f"the gate witness's step {step} (wait {wait}, cap {cap}) is no thermal skip")
+        if probes == 1:
+            self.assertEqual(slowest, 0, f"only the first probe ran, which is no re-probe: the gate's slowest re-probe must be 0, not {slowest}")
+        if expired and dl < 1:
+            return   # the batch deadline refused the dispatch: a correct typed skip whatever the thermal wait
+        self.assertGreaterEqual(wait, 1, f"an upstream refusal follows a first hot reading and the wait it started; a wait of 0 is a first-gate WAIT turned SKIP: {row}")
         if expired:
             self.assertGreaterEqual(wait, cap - slowest + 1, f"an expiry is recorded, but the gate's wait {wait} could never have followed an expired admission (cap {cap}, slowest {slowest})")
         else:
@@ -1927,7 +1967,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # skip is still checked and the test is skipped PRECONDITION_UNMET, never red; a wrong skip (a launched leg, another probe) still fails before that
         self.log = lambda: "2026-12-16T00:00:01Z QUIET leg=a batch=1\n" + self.skip_record_line("a", 8, 6) + "\n"
         self.kinds = lambda: ["QUIET:a"]
-        (self.case / self.GATE_WITNESS_FILE).write_text("GATE step=WAIT wait=8 slowest=0 expired=True\n", encoding="utf-8")
+        (self.case / self.GATE_WITNESS_FILE).write_text("GATE step=WAIT wait=8 slowest=0 expired=True dl=200\n", encoding="utf-8")
         r = subprocess.CompletedProcess([], 7, "", "")
         row = {"batch": 1, "status": "THERMAL_HOT_SKIPPED", "outcome": "NOT_RUN", "counted": False, "thermalWaitSec": 8}
         with self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
@@ -1955,8 +1995,8 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         return {"legs": [{"batch": batch, "status": "THERMAL_HOT_SKIPPED", "outcome": "NOT_RUN", "counted": False, "thermalWaitSec": wait, **extra}]}
 
     @staticmethod
-    def _witness(wait: int, slowest: int, expired: bool) -> str:
-        return f"GATE step=WAIT wait={wait} slowest={slowest} expired={expired}"
+    def _witness(wait: int, slowest: int, expired: bool, step: str = "WAIT", dl: int = 200) -> str:
+        return f"GATE step={step} wait={wait} slowest={slowest} expired={expired} dl={dl}"
 
     def test_r4_a1_a_busy_retry_site_refused_at_the_loop_top_after_the_first_probe_skips_typed(self) -> None:
         # pass 5 A1, its input: cap 10, QUIET then BUSY; the loop top refuses the re-probe at elapsed 12 (10 - 12 - 0 + 1 < 0), so the busy-retry site (which follows the re-probe) is
@@ -2101,6 +2141,8 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         r = self._r4_unit(q + line + "\n" + other + "\n", ["QUIET:a", "QUIET:a"], line)
         with self.assertRaisesRegex(AssertionError, "no one THERMAL_HOT_SKIPPED record of leg a batch 1"):
             self._assert_typed_skip_without_another_probe(r, self._r4_row(9), quiet_before=2, cap="10", past_cap=False)
+        # (a batch-2 receipt takes the batch-2 record, after a batch-2 first QUIET: pass 7 A7)
+        r = self._r4_unit(q.replace("batch=1", "batch=2") + line + "\n" + other + "\n", ["QUIET:a", "QUIET:a"], line)
         self._assert_typed_skip_without_another_probe(r, self._r4_row(9, batch=2), quiet_before=2, cap="10", past_cap=False)
         # pass 6 A5, its inputs: (1) the first QUIET append failed (no QUIET record), the marker and the skip are logged, the receipt row has heatAtProbe=hot: a pass;
         # (2) the marker file and the marker's log append both failed: the stdout copy (L / LogBest write every line there) is the evidence, never PRECONDITION_UNMET
@@ -2124,6 +2166,58 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # A10: a FAKE_* knob left in the caller's environment never reaches the fixture; the case's own knobs and the runner fakes' paths do
         e = {"FAKE_PROBE_SLEEP": "0,5,0", "fake_heat": "9", "FAKE_EVENTS": "x", "PATH": "p", "FAKE_QUIET_MODES": "QUIET"}
         self.assertEqual(fixture_env(e, {"FAKE_QUIET_MODES": "QUIET"}), {"FAKE_EVENTS": "x", "PATH": "p", "FAKE_QUIET_MODES": "QUIET"})
+
+    def test_r4_pass7_provenance_across_every_copy_and_the_gates_own_step_slowest_and_deadline(self) -> None:
+        # CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 r4 fix 2 (adversary pass 7 on cb5ef926, adversary-cb5ef926.json): each input as a unit row
+        leg = "01-fx-a-spec"
+        q = f"2026-12-16T00:00:01Z QUIET leg={leg} batch=1 phase=in-lease\n"
+        skip = self.skip_record_line(leg, 7, 6) + "\n"
+        line = self.STALL_LINE.replace("bracketMs=201", "bracketMs=201")
+        # A1: the first QUIET reached stdout only (its disk append failed); the marker and the skip are on disk: a pass, never "no first hot reading"
+        r = self._r4_unit(line + "\n" + skip, ["QUIET:QUIET"], line, stdout=q)
+        self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        # A2: a second invocation (an arrival marker) visible on stdout only: the stall did not run exactly once
+        r = self._r4_unit(q + line + "\n" + skip, ["QUIET:QUIET"], line, stdout=q + line + "\n" + self.ARRIVAL_LINE + "\n" + skip)
+        with self.assertRaisesRegex(AssertionError, "never ran exactly once: its stdout copy holds 2"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        r = self._r4_unit(q + line + "\n" + skip, ["QUIET:QUIET"], line, stdout=self.ARRIVAL_LINE + "\n")
+        with self.assertRaisesRegex(AssertionError, "copies disagree"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        # A3: the dispatch check refused under one second before -DeadlineUtc at floor elapsed 1 (cap 10, busy-retry site): a correct typed skip, never "wait >= 11"
+        r = self._r4_unit(q + self.skip_record_line(leg, 1, 10) + "\n", ["QUIET:QUIET"], witness=self._witness(1, 0, True, dl=0))
+        with self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(1), quiet_before=2, cap="10", past_cap=False)
+        # (and with time left before the deadline the same evidence is no expiry the gate's wait could follow)
+        r = self._r4_unit(q + self.skip_record_line(leg, 1, 10) + "\n", ["QUIET:QUIET"], witness=self._witness(1, 0, True, dl=5))
+        with self.assertRaisesRegex(AssertionError, "could never have followed an expired admission"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(1), quiet_before=2, cap="10", past_cap=False)
+        # A4: a first probe charged to the slowest re-probe (slowest 5 after one probe), and a RUN step, are no thermal skip
+        for wait, rec, witness, why in ((1, self.skip_record_line(leg, 1, 6, expired=False), self._witness(1, 5, False), "must be 0, not 5"),
+                                        (7, self.skip_record_line(leg, 7, 6), self._witness(7, 0, True, step="RUN"), "is no thermal skip"),
+                                        (5, self.skip_record_line(leg, 5, 6, expired=False), self._witness(5, 0, False, step="SKIP"), "is no thermal skip")):
+            r = self._r4_unit(q + rec + "\n", ["QUIET:QUIET"], witness=witness)
+            with self.subTest(witness=witness), self.assertRaisesRegex(AssertionError, why):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(wait), cap="6")
+        r = self._r4_unit(q + self.skip_record_line(leg, 6, 6, expired=False) + "\n", ["QUIET:QUIET"], witness=self._witness(6, 0, False, step="SKIP"))
+        with self.assertRaisesRegex(unittest.SkipTest, "PRECONDITION_UNMET"):
+            self._assert_typed_skip_without_another_probe(r, self._r4_row(6), cap="6", past_cap=False)
+        # minors: A6 a field sequence inside the heat text is not the record's; A7 the QUIET of another batch names no leg for this receipt, and a skip before the marker is not
+        # the stall's; A8 a five-digit calendar year is a stamp; A10 a forward step of a day is a day; A12 counted=0 is no JSON false
+        inner = skip.replace("heat=hot (throttled 9/60, mean 60.0 C)", "heat=hot (prefix waitSec=7 capSec=6 overshootSec=1 softBudget=cap+oneProbe expiredBeforeProbe=1 skips=1 "
+                                                                       "requeued=False embedded)").replace(" expiredBeforeProbe=1 skips=1 requeued=False (not", " skips=1 requeued=False (not")
+        for log, why in ((q + line + "\n" + inner, "does not say the admission expired"), (q.replace("batch=1", "batch=2") + line + "\n" + skip, "no one THERMAL_HOT_SKIPPED record"),
+                         (q + skip + line + "\n", "precedes the stall's marker")):
+            r = self._r4_unit(log, ["QUIET:QUIET"], line)
+            with self.subTest(log=log), self.assertRaisesRegex(AssertionError, why):
+                self._assert_typed_skip_without_another_probe(r, self._r4_row(7, heatAtProbe="hot"), cap="6")
+        self.assertEqual(quiet_lines("10000-12-16T00:00:07Z QUIET leg=a batch=1 phase=in-lease\n"), ["10000-12-16T00:00:07Z QUIET leg=a batch=1 phase=in-lease"])
+        self.assertEqual(signed_time_of_day_gap("2026-12-16T00:00:00Z THERMAL_WAIT", "2026-12-17T00:00:15Z QUIET"), 86415)
+        r = self._r4_unit(q + line + "\n" + skip, ["QUIET:QUIET"], line)
+        b = self._r4_row(7)
+        b["legs"][0]["counted"] = 0
+        with self.assertRaisesRegex(AssertionError, "never a 0"):
+            self._assert_typed_skip_without_another_probe(r, b, cap="6")
+        self._assert_typed_skip_without_another_probe(r, self._r4_row(7), cap="6")
 
 
 @requires_windows_pwsh
