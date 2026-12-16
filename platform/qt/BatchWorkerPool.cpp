@@ -119,7 +119,7 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
                                            [&child]( const std::function<bool()> &spent ) {
                                                const bool active = treeAlive( child );
                                                if( active && !spent() ) trackMembers( child, spent );
-                                               return !spent() && treeGone( child.censusLost, active, child.members );
+                                               return !spent() && treeGone( child.censusLost, active, child.members, spent );
                                            },
                                            []( int ms ) { QThread::msleep( static_cast<unsigned long>( ms ) ); } );
         closeTree( child );
@@ -148,8 +148,10 @@ void BatchWorkerPool::killTree( Child &child, const std::function<bool()> &spent
     /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: a handle to every listed process of the tree is taken while each
      * still runs, so the slot can wait for each to be signaled (treeSettled). r7 (adversary 1159b71c A2): a kill census
      * that did not end whole may have left a member out, so the tree is never confirmed gone (treeGone). The kill
-     * itself is never skipped. */
-    if( !trackMembers( child, spent ) ) child.censusLost = true;
+     * itself is never skipped. r8 (adversary f75cc0e5 A2): only a kill census before any whole one can lose the tree. */
+    const bool whole = trackMembers( child, spent );
+    child.censusLost = killCensusLatch( child.censusLost, child.killCensusWhole, whole );
+    if( whole ) child.killCensusWhole = true;
     /* 0xf291 is the exit code QProcess::kill uses, which QProcess reports as a crash exit */
     if( child.job ) TerminateJobObject( static_cast<HANDLE>( child.job ), 0xf291 );
 #else
@@ -278,20 +280,40 @@ BatchWorkerPool::PidCheck BatchWorkerPool::pidCheck( bool opened, unsigned long 
     return inJob ? PidCheck::Held : PidCheck::Other;
 }
 
-bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
+bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole )
 {
-    return !censusLost && treeSettled( jobHasActiveProcesses, memberHandles ); /* r7 (adversary 1159b71c A2) */
+    Q_UNUSED( earlierWhole );
+    return censusLost || !thisWhole; /* r8 RED: the r7 latch, any kill census that is not whole */
 }
 
-bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
+bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+                                const std::function<bool()> &spent )
+{
+    return !censusLost && treeSettled( jobHasActiveProcesses, memberHandles, spent ); /* r7 (adversary 1159b71c A2) */
+}
+
+bool BatchWorkerPool::membersSignaled( int count, const std::function<bool( int i )> &signaled,
+                                       const std::function<bool()> &spent )
+{
+    Q_UNUSED( spent ); /* r8 RED: the r7 loop, no deadline check between waits */
+    for( int i = 0; i < count; ++i )
+        if( !signaled( i ) ) return false; /* fail closed */
+    return true;
+}
+
+bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+                                   const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN
     if( jobHasActiveProcesses ) return false;
-    for( void *h : memberHandles )
-        if( WaitForSingleObject( static_cast<HANDLE>( h ), 0 ) != WAIT_OBJECT_0 ) return false; /* fail closed */
-    return true;
+    return membersSignaled( memberHandles.size(),
+                            [&memberHandles]( int i ) {
+                                return WaitForSingleObject( static_cast<HANDLE>( memberHandles[i] ), 0 ) == WAIT_OBJECT_0;
+                            },
+                            spent );
 #else
     Q_UNUSED( memberHandles );
+    Q_UNUSED( spent );
     return !jobHasActiveProcesses;
 #endif
 }
@@ -327,6 +349,7 @@ void BatchWorkerPool::closeTree( Child &child )
     child.members.clear();
     child.memberPids.clear();
     child.censusLost = false;
+    child.killCensusWhole = false;
     child.job = nullptr;
     child.pid = 0;
 }
@@ -622,7 +645,7 @@ void BatchWorkerPool::settle( const QString &jobId )
      * ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then. */
     const bool active = treeAlive( it.value() );
     if( active ) trackMembers( it.value(), []() { return false; } );
-    if( !treeGone( it.value().censusLost, active, it.value().members ) ) /* r7 (adversary 1159b71c A2) */
+    if( !treeGone( it.value().censusLost, active, it.value().members, []() { return false; } ) ) /* r7 (adversary 1159b71c A2) */
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;

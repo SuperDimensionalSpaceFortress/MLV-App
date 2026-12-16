@@ -56,12 +56,23 @@ public:
      * jobHasActiveProcesses is treeAlive(); memberHandles are SYNCHRONIZE handles (Windows) of the tree's processes,
      * taken by the census (trackMembers). The kernel lowers a job's ActiveProcesses before an exiting process object
      * is signaled, so settled = no active process AND every handle signaled (Windows); elsewhere only the first
-     * (public for tests). */
-    static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
+     * (public for tests). r8 (adversary f75cc0e5 A3): no handle wait starts once spent() (membersSignaled). */
+    static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+                             const std::function<bool()> &spent );
+    /* r8 (adversary f75cc0e5 A3): whether count members are all signaled, signaled(i) being member i's zero-time wait.
+     * Stops at the first one that is not; no wait starts once spent(), and the answer is then false (public for tests). */
+    static bool membersSignaled( int count, const std::function<bool( int i )> &signaled, const std::function<bool()> &spent );
     /* r7 (adversary 1159b71c A2): the release rule. A tree whose kill census did not end whole (censusLost) is never
      * gone: a member it left out may still run. It is held, like a tree whose accounting cannot be read (treeAlive), and
      * stopAndWaitAll reports it not exited. Otherwise treeSettled decides (public for tests). */
-    static bool treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
+    static bool treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+                          const std::function<bool()> &spent );
+    /* r8 (adversary f75cc0e5 A2): the kill-census latch. Returns the tree's censusLost after one more kill census that
+     * ended whole or not (thisWhole), given censusLost so far and whether an earlier kill census of the tree ended whole
+     * (earlierWhole). Only a kill census taken before any whole one loses the tree: a later one (finish()'s, after
+     * stop()'s whole census and the kill) re-lists a tree already held and killed, like a settle() census, whose result
+     * never latched either; a member only it could have seen is residual r1 (public for tests). */
+    static bool killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole );
     /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
      * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold
@@ -148,6 +159,7 @@ private:
         QVector<void*> members;
         QVector<quint32> memberPids;
         bool censusLost = false; /* r7 (adversary 1159b71c A2): a kill census did not end whole; never confirmed gone */
+        bool killCensusWhole = false; /* r8 (adversary f75cc0e5 A2): a kill census of this tree ended whole */
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
@@ -158,8 +170,9 @@ private:
      * settle()/stopAndWaitAll probe while the job still counts an active process, trackMembers takes a census of the
      * job (JobObjectBasicProcessIdList) and holds a SYNCHRONIZE handle to each listed pid that OpenProcess opens and
      * IsProcessInJob confirms. The slot is given back only when the job counts no active process AND every held handle
-     * is signaled, and every kill census ended whole (treeGone); stopAndWaitAll does the same inside its one waitMs per
-     * child, and starts no census step once that wait is spent (takeCensus).
+     * is signaled, and the first kill census ended whole (treeGone, killCensusLatch); stopAndWaitAll does the same inside
+     * its one waitMs per child, and starts no census step and no handle wait once that wait is spent (takeCensus,
+     * membersSignaled).
      * ACCEPTED RESIDUALS (documented, not defects of this rule; card BATCH-WORKER-POOL-HANDLE-MEMBERSHIP-1 closes them by
      * knowing members by handle from creation):
      *  (r1) a tree member created after the last census, which can leave the active count unseen by any census;

@@ -791,12 +791,15 @@ TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
     sleeper.handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(sleeper.process.processId()));
     ASSERT_TRUE(sleeper.handle != nullptr);
 
-    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle));
-    ASSERT_TRUE(!BatchWorkerPool::treeSettled(true, QVector<void*>()));
+    const auto never = []() { return false; };
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle, never));
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(true, QVector<void*>(), never));
 
     sleeper.process.kill();
     ASSERT_TRUE(sleeper.process.waitForFinished(30000));
-    ASSERT_TRUE(BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle));
+    ASSERT_TRUE(BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle, never));
+    /* r8 (adversary f75cc0e5 A3): a spent wait starts no handle wait, so even a signaled handle is not confirmed */
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle, []() { return true; }));
     CloseHandle(sleeper.handle);
     sleeper.handle = nullptr;
 }
@@ -905,9 +908,9 @@ TEST(BatchWorkerPool, ACensusThatNeverEndsWholeNeverConfirmsTheTree)
     ASSERT_TRUE(!whole);
     ASSERT_EQ((int)BatchWorkerPool::censusReads, reads);
     ASSERT_TRUE(!held.contains(9000u));
-    ASSERT_TRUE(!BatchWorkerPool::treeGone(true, false, QVector<void*>()));
-    ASSERT_TRUE(BatchWorkerPool::treeGone(false, false, QVector<void*>()));
-    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, true, QVector<void*>()));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(true, false, QVector<void*>(), never));
+    ASSERT_TRUE(BatchWorkerPool::treeGone(false, false, QVector<void*>(), never));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, true, QVector<void*>(), never));
 
     held.clear();
     ASSERT_TRUE(!BatchWorkerPool::takeCensus(
@@ -1036,6 +1039,82 @@ TEST(BatchWorkerPool, AnUndecidedOrCutShortPidCheckLeavesTheCensusNotWhole)
         },
         spent));
     ASSERT_EQ(0, membershipChecks);
+}
+
+/* r8, adversary f75cc0e5 A2 (the json's input): concurrency 1, a paused worker with one encoder is stopped. stop()'s kill
+ * census is whole (both handles held), the kill lands and both handles signal; only finish()'s redundant kill census
+ * fails, once (ERROR_NOT_ENOUGH_MEMORY). That later census re-lists a tree already held and killed, so the tree is not
+ * lost and its slot is given back. Property over every sequence of 1 to 5 kill census outcomes (whole or not), folded
+ * as killTree folds them: the tree is lost exactly when its first kill census did not end whole (the oracle), so a
+ * census that was not whole before any whole one still loses it (r7, adversary 1159b71c A2). */
+TEST(BatchWorkerPool, ALaterKillCensusThatFailsDoesNotLoseATreeAWholeOneHeld)
+{
+    const auto never = []() { return false; };
+    bool lost = BatchWorkerPool::killCensusLatch(false, false, true); /* stop(): whole */
+    lost = BatchWorkerPool::killCensusLatch(lost, true, false);      /* finish(): out of memory */
+    ASSERT_TRUE(!lost);
+    ASSERT_TRUE(BatchWorkerPool::treeGone(lost, false, QVector<void*>(), never));
+
+    int sequences = 0;
+    for (int length = 1; length <= 5; ++length)
+        for (int bits = 0; bits < (1 << length); ++bits)
+        {
+            bool sequenceLost = false;
+            bool earlierWhole = false;
+            for (int k = 0; k < length; ++k)
+            {
+                const bool thisWhole = ((bits >> k) & 1) != 0;
+                sequenceLost = BatchWorkerPool::killCensusLatch(sequenceLost, earlierWhole, thisWhole);
+                if (thisWhole) earlierWhole = true;
+            }
+            ASSERT_EQ((bits & 1) == 0, sequenceLost);
+            ++sequences;
+        }
+    ASSERT_EQ(2 + 4 + 8 + 16 + 32, sequences);
+}
+
+/* r8, adversary f75cc0e5 A3 (the json's input, the handle-wait sibling): stopAndWaitAll(3000), the tree probe's first
+ * zero-time handle wait starts at 2999 ms and returns signaled at 3025 ms with another handle queued. The wait is spent,
+ * so the second handle wait never starts and the members are not confirmed signaled. TB-01 sweep, through waitForTree
+ * with its own sleeps: a probe of n member waits (n = 1, 2, 4) whose first wait starts at every ms from 2900 to 3100 in
+ * 5 ms steps, each wait taking 0, 1, 10, 25, 50 or 100 ms, with every handle signaled or the last one not: no handle
+ * wait ever starts at or after the 3000 ms deadline, and the tree counts as gone exactly when every handle answered
+ * signaled before it. */
+TEST(BatchWorkerPool, NoHandleWaitStartsOnceTheSharedWaitIsSpent)
+{
+    qint64 now = 2999;
+    int waits = 0;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    ASSERT_TRUE(!BatchWorkerPool::membersSignaled(2, [&](int) { ++waits; now = 3025; return true; }, spent));
+    ASSERT_EQ(1, waits);
+
+    const auto clock = [&]() { return now; };
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int waitMs : { 0, 1, 10, 25, 50, 100 })
+            for (int n : { 1, 2, 4 })
+                for (bool lastSignaled : { true, false })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    const bool gone = BatchWorkerPool::waitForTree(
+                        3000, clock,
+                        [&](const std::function<bool()> &probeSpent) {
+                            return BatchWorkerPool::membersSignaled(
+                                n,
+                                [&](int i) {
+                                    if (now >= 3000) ++lateStarts;
+                                    now += waitMs; /* WaitForSingleObject(h, 0) */
+                                    return lastSignaled || i < n - 1;
+                                },
+                                probeSpent);
+                        },
+                        [&](int ms) { now += ms; });
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(lastSignaled && start + n * waitMs < 3000, gone);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 6 * 3 * 2, points);
 }
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
