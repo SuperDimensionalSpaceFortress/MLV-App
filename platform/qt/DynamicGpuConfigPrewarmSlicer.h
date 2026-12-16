@@ -9,7 +9,9 @@
 // frames and builds entries until the budget has elapsed since the CALLER's entry (its setup counts), always finishes the unit in
 // progress and never starts a frame evaluation or entry build past that deadline, the first unit of a call included (a tuple
 // evaluated past it is built first by the next call). A call whose setup alone spent the budget does no unit and leaves the pass
-// keyed at its cursor; the next call with cheaper setup, or the not-playing call, continues it. When not playing one call does the
+// keyed at its cursor; the next call with cheaper setup, or the not-playing call, continues it. Completing the pass (freeing the
+// visited set, handing over the record) is a unit as well: a walk that ended past the deadline is completed by the next call
+// (adversary r7 pass on 675a9352, A2). When not playing one call does the
 // whole pass, as before. The walk order, and so the set and order of tuples the walk visits, is the same in both modes. A change
 // of pass identity (curve+base digest, or cache epoch) abandons the pass and restarts from frame 0.
 //
@@ -26,8 +28,8 @@ namespace dynamic_prewarm
 {
 
 // Budget per call while playing, from the caller's entry. A call can overrun it by at most the one unit of work in progress (one
-// frame evaluation or one entry build), or by its own setup when that alone spent it: no unit starts past it, cache-hit frames and
-// the first unit of the call included.
+// frame evaluation, one entry build or the completion of the pass), or by its own setup when that alone spent it: no unit starts
+// past it, cache-hit frames and the first unit of the call included.
 static constexpr double kSliceBudgetMs = 6.0;
 
 struct Tuple
@@ -98,6 +100,9 @@ struct DeferredRecords
     {
         if( records.size() < kMaxRecords )
         {
+            // The whole bound at once: an add after a completing slice's last clock sample is a copy, never a reallocation
+            // (adversary r7 pass on 675a9352, A2).
+            if( records.capacity() < kMaxRecords ) records.reserve( kMaxRecords );
             records.push_back( pass );
             return;
         }
@@ -195,9 +200,13 @@ private:
 //          whole pass runs in the call, as in the base (adversary r6 pass on 56c638c9, A1). Two cases:
 //     - A base that is not enabled keys every entry on the preview-invalidation generation (computeDynamicBaseConfigDigest's
 //       fallback), and a stale cache there means that generation moved since the cache was keyed: a frame-changed draw moves
-//       it (adversary r2 pass 4, A1), so a walk keyed now would be dropped by the next such draw. The render lookup drops the
-//       stale entries; the next call whose generation held walks, sliced as for an enabled base (adversary r5 pass on
-//       afae30e5, A1: the generation holds over internal playback advances, and the base's walk then served every draw).
+//       it (adversary r2 pass 4, A1), so a walk keyed now would be dropped by the next such draw. The first call at a new
+//       generation defers; a render lookup drops the stale entries, and the next call whose generation held walks, sliced as
+//       for an enabled base (adversary r5 pass on afae30e5, A1: the generation holds over internal playback advances, and the
+//       base's walk then served every draw). generationHeld says a start was already deferred for this very identity (the
+//       generation is part of it), so the generation held since that call: the cache is then dropped here, as an enabled base's
+//       is, and the pass walks. No render lookup is needed for that (adversary r7 pass on 675a9352, A4: with
+//       MLVAPP_NO_LOOK_ASSIST the render path never looks the curve up, so the stale entries stayed and every call deferred).
 //     - The call's setup already spent the budget (adversary r2 pass 3, A1): the drop is a unit and may not start past the
 //       deadline.
 enum class StaleBaseAction
@@ -207,11 +216,13 @@ enum class StaleBaseAction
     Defer
 };
 
-inline StaleBaseAction staleBaseAction( bool staleBase, bool baseEnabled, bool playing, double elapsedMs, double budgetMs )
+inline StaleBaseAction staleBaseAction( bool staleBase, bool baseEnabled, bool playing, double elapsedMs, double budgetMs,
+                                        bool generationHeld )
 {
     if( !staleBase ) return StaleBaseAction::None;
     if( !playing ) return StaleBaseAction::Drop;
-    if( !baseEnabled || elapsedMs >= budgetMs ) return StaleBaseAction::Defer;
+    if( elapsedMs >= budgetMs ) return StaleBaseAction::Defer;
+    if( !baseEnabled && !generationHeld ) return StaleBaseAction::Defer;
     return StaleBaseAction::Drop;
 }
 
@@ -253,6 +264,9 @@ public:
                          const Clock &clock )
     {
         StepResult result;
+        // At most an abandoned pass, an ended deferred start and the completed pass: allocated here, before any unit, so no
+        // allocation follows the call's last clock sample (adversary r7 pass on 675a9352, A2).
+        result.endedPasses.reserve( 3 );
         if( m_active && ( m_digest != digest || m_epoch != epoch ) )
         {
             abandonInto( result.endedPasses );
@@ -265,6 +279,7 @@ public:
             m_nextFrame = 0;
             m_seen.clear();
             m_hasPending = false;
+            m_completionPending = false;
             m_stats = PassStats();
             m_stats.site = site;
             if( m_deferred && m_deferredDigest == digest )
@@ -340,6 +355,26 @@ public:
             ++unitsThisSlice;
             if( build( t ) ) ++m_stats.built;
         }
+        m_stats.tuples = static_cast<int>( m_seen.size() );
+        // Completing the pass is a unit too (adversary r7 pass on 675a9352, A2): it frees the visited set (up to maxTuples keys)
+        // and hands the record to the caller, which then stores the prewarmed digest and queues the record (an append into
+        // storage DeferredRecords reserved ahead). While playing it starts only before the deadline, like a build: a walk that
+        // ended past it leaves the completion to the next call, which does it before anything else (its setup counted, as for
+        // any unit). That call did a unit, so it is a slice of the pass. The slice time is sampled after the completion, so the
+        // record holds it.
+        bool completes = !stoppedByBudget;
+        if( completes && pastBudget() )
+        {
+            completes = false;
+            stoppedByBudget = true;
+            m_completionPending = true;
+        }
+        if( completes )
+        {
+            if( m_completionPending ) ++unitsThisSlice;
+            m_completionPending = false;
+            m_seen.clear();
+        }
         const double sliceMs = clock() - sliceStart;
         // A call whose setup spent the budget did no unit but still held the GUI thread for that setup: it is a slice of the pass
         // (its time is in total_ms and max_slice_ms). A call with nothing to walk is not.
@@ -350,15 +385,13 @@ public:
             m_stats.maxSliceMs = std::max( m_stats.maxSliceMs, sliceMs );
             if( playing ) m_stats.playing = true;
         }
-        m_stats.tuples = static_cast<int>( m_seen.size() );
 
-        if( !stoppedByBudget )
+        if( completes )
         {
             m_stats.done = true;
             result.passComplete = true;
             result.endedPasses.push_back( m_stats );
             m_active = false;
-            m_seen.clear();
         }
         return result;
     }
@@ -425,6 +458,7 @@ private:
         m_seen.clear();
         m_nextFrame = 0;
         m_hasPending = false;
+        m_completionPending = false;
     }
     void endDeferredInto( std::vector<PassStats> &ended )
     {
@@ -438,6 +472,7 @@ private:
     PassStats m_deferredStats; // its site, deferring calls and their time
     bool m_active = false;
     bool m_hasPending = false; // evaluated past the budget, not built yet: the next call builds it first
+    bool m_completionPending = false; // the walk ended past the budget: the next call completes the pass (a unit)
     Tuple m_pending;
     int m_pendingFrame = 0;    // the frame the pending tuple was evaluated for
     uint64_t m_digest = 0;

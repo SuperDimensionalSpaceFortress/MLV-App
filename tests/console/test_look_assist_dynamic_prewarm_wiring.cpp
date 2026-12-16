@@ -333,15 +333,20 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     // baseCfg.enabled; its behaviour is pinned in test_look_assist_dynamic_prewarm_slice.cpp).
     ASSERT_FALSE(prewarm.contains(QRegularExpression(QStringLiteral("if\\(\\s*!baseCfg\\.enabled\\s*\\)"))));
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("baseCfg.enabled"))));
+    // r7 pass on 675a9352, A4: the generation held when a start was already deferred for this identity (keysDeferredStart),
+    // and staleBaseAction then drops and walks without waiting for a render lookup.
     const QRegularExpressionMatch staleAction = QRegularExpression(QStringLiteral(
         "const double setupMs = prewarmElapsedMs\\(\\);\\s*"
         "const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction\\(\\s*"
-        "staleBase, baseCfg\\.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs \\);")).match(prewarm);
+        "staleBase, baseCfg\\.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs, keysDeferredStart \\);")).match(prewarm);
     ASSERT_TRUE(staleAction.hasMatch());
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool staleBase")));
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool playing = ui->actionPlay->isChecked();")));
+    ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool keysDeferredStart")));
+    // r7 pass on 675a9352, A2: the digest store, then the record's append, after the slice's completion unit.
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
-        "if\\( step\\.passComplete \\)\\s*\\{\\s*m_dynamicGpuConfigCachePrewarmedDigest = "))));
+        "if\\( step\\.passComplete \\)\\s*\\{\\s*m_dynamicGpuConfigCachePrewarmedDigest = [^;]*;\\s*\\}\\s*"
+        "logDynamicGpuConfigPrewarmPasses\\( step\\.endedPasses \\);"))));
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest"))));
     ASSERT_FALSE(prewarm.contains(QStringLiteral("for( int f = 0;")));
 

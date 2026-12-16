@@ -8984,7 +8984,11 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     }
     // CPU-S1-FS-PLAY-FREEZE-940MS-1: a pass already in progress (started by the sampler completion lambda while playing) resumes
     // on EVERY draw, whatever the route or play state: classic CPU draws skip the block above, and the paused draw requested on
-    // Stop finishes the pass in one call (not playing), as the base did in the lambda. This site only CONTINUES that pass
+    // Stop finishes the pass in one call (not playing), as the base did in the lambda, when the pass is still the same identity
+    // (an enabled base). A base that is not enabled is keyed on the preview-invalidation generation, which Stop itself moves
+    // (on_actionPlay_toggled -> invalidatePlaybackPrepForDisplayChange -> invalidateGpuPreviewProcessingConfigCache): that pass
+    // is ended here, and the first paused render lookup drops its entries, exactly as it drops the base's completed walk after
+    // Stop (adversary r7 pass on 675a9352, A1: finishing it would build entries that lookup drops). This site only CONTINUES that pass
     // (mayStartPass=false): when the curve, base or cache epoch moved (a seek moves the classic-route fallback digest) it ends the
     // pass instead of dropping the cache and restarting from frame 0, which the base never did on a draw (adversary r2 pass 3, A3).
     // A start deferred by a start-capable call (stale base) is carried on here too (adversary r6 pass on ddc974af, A1).
@@ -26784,7 +26788,8 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // on the preview-invalidation generation (computeDynamicBaseConfigDigest's fallback). A frame-changed draw moves it (the
     // sampler's own refresh and the Stop redraw included; adversary r2 pass 4, A1), internal playback advances do not (adversary
     // r5 pass on afae30e5, A1). So a disabled base is walked like an enabled one, except that while playing a cache keyed on an
-    // older generation defers the start (dynamic_prewarm::staleBaseAction) instead of dropping it and walking for nothing.
+    // older generation defers the start (dynamic_prewarm::staleBaseAction) instead of dropping it and walking for nothing; the
+    // next call at the same generation drops it and walks (adversary r7 pass on 675a9352, A4).
     const uint64_t baseGen = computeDynamicBaseConfigDigest(
         baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
     uint64_t curveAndBaseDigest = baseGen ^ ( static_cast<uint64_t>( m_activeDynamicLookCurve.keyframes.size() ) * 0x9E3779B97F4A7C15ULL );
@@ -26840,8 +26845,10 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // is no deferral: the whole pass runs here, as in the base (pass on 56c638c9, A1). Every other early return of this
     // function keys nothing for later.
     const double setupMs = prewarmElapsedMs();
+    // keysDeferredStart: a start was already deferred for this identity, so a disabled base's generation held since that call
+    // and its stale cache is dropped here and walked, render lookup or not (adversary r7 pass on 675a9352, A4).
     const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction(
-        staleBase, baseCfg.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs );
+        staleBase, baseCfg.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs, keysDeferredStart );
     if( staleAction == dynamic_prewarm::StaleBaseAction::Defer )
     {
         logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.deferStart( curveAndBaseDigest, site, playing ) );
@@ -26887,11 +26894,13 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
             return built;
         },
         [&prewarmElapsedMs]() { return prewarmElapsedMs(); } );
-    logDynamicGpuConfigPrewarmPasses( step.endedPasses );
+    // The completion was a unit the slice admitted and timed (adversary r7 pass on 675a9352, A2); after it only this store and
+    // the record's append (a copy into storage reserved ahead while playing) remain.
     if( step.passComplete )
     {
         m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
     }
+    logDynamicGpuConfigPrewarmPasses( step.endedPasses );
 }
 
 void MainWindow::startDynamicLookAssistSamplingForReceipt(

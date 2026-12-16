@@ -1,0 +1,159 @@
+// CPU-S1-FS-PLAY-FREEZE-940MS-1 r7 (adversary r7 pass on 675a9352, A2): completing a pass is a unit of the slice. It frees the
+// visited set (up to the tuple cap) and hands the record over; while playing it may start only before the deadline, like a frame
+// evaluation or an entry build. A walk that ended past the deadline is completed by the next call, which counts as a slice.
+// This file uses only the Slicer API the 675a9352 header already had (step, stepFrom, active, StepResult, PassStats), so it
+// compiles against that header too: there it fails (the RED in the r7 run dir).
+#include "../common/minitest.h"
+
+#include "DynamicGpuConfigPrewarmSlicer.h"
+
+#include <cstdint>
+#include <vector>
+
+using dynamic_prewarm::PassStats;
+using dynamic_prewarm::Site;
+using dynamic_prewarm::Slicer;
+using dynamic_prewarm::StepResult;
+using dynamic_prewarm::Tuple;
+
+namespace
+{
+
+constexpr double kCompletionBudgetMs = 6.0;
+
+Tuple distinctTuple( int index )
+{
+    Tuple t;
+    t.exposure = index * 5;
+    t.temperature = 5000;
+    t.tint = 0;
+    return t;
+}
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmCompletionPastTheDeadlineWaitsForTheNextCall)
+{
+    // A2's literal input: playing, 248 distinct tuples (the cap), the first 247 builds free, the last build admitted at
+    // 5.999 ms (the call's setup spent 5.999 ms of the 6 ms budget) and taking 1.000 ms. The walk ends at 6.999 ms. 675a9352
+    // completed the pass there anyway (freeing 248 keys and handing over the record after its last sample); the fix leaves the
+    // completion to the next call.
+    const size_t cap = 248;
+    const int frames = 248;
+    Slicer slicer;
+    double nowMs = 5.999; // the caller's entry was at 0
+    int builds = 0;
+    const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+    const Slicer::TupleAt tupleAt = []( int frame ) { return distinctTuple( frame ); };
+    const Slicer::Build build = [&nowMs, &builds]( const Tuple & ) {
+        ++builds;
+        if( builds == 248 ) nowMs += 1.0;
+        return true;
+    };
+    const StepResult first = slicer.stepFrom( 0.0, 0xA2A2u, 1u, Site::Draw, true, frames, cap, kCompletionBudgetMs, tupleAt,
+                                              build, clock );
+    ASSERT_EQ( 248, builds );
+    ASSERT_FALSE( first.passComplete );
+    ASSERT_TRUE( first.endedPasses.empty() );
+    ASSERT_TRUE( slicer.active() );
+    // The next call (cheap setup) completes the pass first: no build, one more slice, the record whole.
+    const double secondStart = nowMs;
+    const StepResult second = slicer.stepFrom( secondStart, 0xA2A2u, 1u, Site::Draw, true, frames, cap, kCompletionBudgetMs,
+                                               tupleAt, build, clock );
+    ASSERT_EQ( 248, builds );
+    ASSERT_TRUE( second.passComplete );
+    ASSERT_FALSE( slicer.active() );
+    ASSERT_EQ( static_cast<size_t>( 1 ), second.endedPasses.size() );
+    const PassStats &rec = second.endedPasses[0];
+    ASSERT_TRUE( rec.done );
+    ASSERT_TRUE( rec.playing );
+    ASSERT_EQ( 248, rec.tuples );
+    ASSERT_EQ( 248, rec.built );
+    ASSERT_EQ( 2, rec.slices );
+    ASSERT_NEAR( 6.999, rec.totalMs, 1e-9 );
+    ASSERT_NEAR( 6.999, rec.maxSliceMs, 1e-9 );
+    // Not playing, the same walk completes in its one call, as before.
+    Slicer paused;
+    nowMs = 5.999;
+    builds = 0;
+    const StepResult whole = paused.stepFrom( 0.0, 0xA2A3u, 1u, Site::Draw, false, frames, cap, kCompletionBudgetMs, tupleAt,
+                                              build, clock );
+    ASSERT_TRUE( whole.passComplete );
+    ASSERT_EQ( 1, whole.endedPasses[0].slices );
+}
+
+TEST(LookAssistDynamic, PrewarmCompletionStartsBeforeTheDeadlineAcrossTheSetupBuildAndEvaluationSweep)
+{
+    // TIMING-BOUND sweep (fake clock, no real sleeps). Inputs: the first call's setup from 0 to 8 ms in 0.25 ms steps (33
+    // points across the 6 ms deadline; later calls have none), a build of 0.25, 1, 1.75, 4 or 7 ms (7 is past the whole budget),
+    // a frame evaluation of 0 or 0.01 ms, and 1, 3 or 8 distinct tuples (each on two frames). 990 points. Playing, every call:
+    //   - a call that completes the pass ended its walk before the deadline (the completion unit started inside the budget);
+    //     the fake clock does not advance during the completion, so that is the clock at return;
+    //   - a call returns within max(setup, budget + its largest unit) of its entry;
+    //   - every call is a slice of the pass (a completion-only call did a unit), and the built tuples are the walk's, in order.
+    // The 675a9352 header completes in the call whose walk ended past the deadline: the first property fails there.
+    const double builds[] = { 0.25, 1.0, 1.75, 4.0, 7.0 };
+    const double evals[] = { 0.0, 0.01 };
+    const int tupleCounts[] = { 1, 3, 8 };
+    int points = 0;
+    int completionsPastDeadline = 0;
+    for( int setupStep = 0; setupStep <= 32; ++setupStep )
+    {
+        const double setupMs = 0.25 * setupStep;
+        for( const double buildMs : builds )
+        {
+            for( const double evalMs : evals )
+            {
+                for( const int tuples : tupleCounts )
+                {
+                    ++points;
+                    const int frames = 2 * tuples;
+                    Slicer slicer;
+                    double nowMs = 0.0;
+                    std::vector<int> built;
+                    const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+                    const Slicer::TupleAt tupleAt = [&nowMs, evalMs]( int frame ) {
+                        nowMs += evalMs;
+                        return distinctTuple( frame / 2 );
+                    };
+                    const Slicer::Build build = [&nowMs, &built, buildMs]( const Tuple &t ) {
+                        nowMs += buildMs;
+                        built.push_back( t.exposure / 5 );
+                        return true;
+                    };
+                    int calls = 0;
+                    bool complete = false;
+                    std::vector<PassStats> ended;
+                    while( !complete && calls < 1000 )
+                    {
+                        const double callStart = nowMs;
+                        const double callSetup = calls == 0 ? setupMs : 0.0;
+                        nowMs += callSetup;
+                        const StepResult r = slicer.stepFrom( callStart, 0xC0DEu, 1u, Site::Draw, true, frames, 256u,
+                                                              kCompletionBudgetMs, tupleAt, build, clock );
+                        const double callMs = nowMs - callStart;
+                        const double largestUnit = buildMs > evalMs ? buildMs : evalMs;
+                        const double bound = callSetup >= kCompletionBudgetMs ? callSetup : kCompletionBudgetMs + largestUnit;
+                        ASSERT_TRUE( callMs <= bound + 1e-9 );
+                        if( r.passComplete && callMs >= kCompletionBudgetMs ) ++completionsPastDeadline;
+                        complete = r.passComplete;
+                        ended.insert( ended.end(), r.endedPasses.begin(), r.endedPasses.end() );
+                        ++calls;
+                    }
+                    ASSERT_TRUE( complete );
+                    ASSERT_EQ( static_cast<size_t>( 1 ), ended.size() );
+                    ASSERT_TRUE( ended[0].done );
+                    ASSERT_EQ( calls, ended[0].slices );
+                    ASSERT_EQ( tuples, ended[0].tuples );
+                    ASSERT_EQ( static_cast<size_t>( tuples ), built.size() );
+                    for( int i = 0; i < tuples; ++i )
+                    {
+                        ASSERT_EQ( i, built[static_cast<size_t>( i )] );
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_EQ( 990, points );
+    ASSERT_EQ( 0, completionsPastDeadline );
+}
