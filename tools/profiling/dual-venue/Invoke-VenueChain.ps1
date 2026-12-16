@@ -136,6 +136,34 @@ $PSNativeCommandUseErrorActionPreference = $false
 # r3 (adversary pass 8 A1-A3 on 4b65f4f9): the parameter part is a WILDCARD ('*:NoSupp*'), the command part may be an ALIAS of this script ('VC:NoSupplementary'), and
 # a script-block default can set Disabled while it binds, so the refusal reads neither the command part nor Disabled: an entry whose parameter pattern matches any
 # parameter of this script, or an alias of one, is refused (fail closed). PowerShell's common parameters (-ErrorAction, -Verbose, ...) are not this script's to refuse.
+# r5 (adversary pass 9 A1 on f9f3ea3a): a script-block default runs WHILE the binder applies it, so it can empty the table it came from
+# ('Invoke-VenueChain.ps1:NoSupplementary' = { Clear-Variable -Name PSDefaultParameterValues -Scope Global; $true }) and the scan below then reads nothing although
+# -NoSupplementary is bound. The binder's OWN record of what it bound from defaults (BoundDefaultParameters of the parameter binder of THIS script's command processor,
+# proved by its Command being $PSCmdlet; names resolved from aliases) is read first, before any command runs: a name in it that is not a common parameter is refused, and a
+# record that cannot be read is refused too (fail closed: an unread record is never "no default").
+$dBound = $null
+try {
+    $dBf = [Reflection.BindingFlags]'Instance,NonPublic,Public'
+    $dCtx = [System.Management.Automation.EngineIntrinsics].GetField('_context', $dBf).GetValue($ExecutionContext)
+    $dProc = $dCtx.GetType().GetProperty('CurrentCommandProcessor', $dBf).GetValue($dCtx)
+    if ([object]::ReferenceEquals($dProc.GetType().GetProperty('Command', $dBf).GetValue($dProc), $PSCmdlet)) {
+        $dCtl = $dProc.GetType().GetProperty('CmdletParameterBinderController', $dBf).GetValue($dProc)
+        $dRaw = $dCtl.GetType().GetProperty('BoundDefaultParameters', $dBf).GetValue($dCtl)
+        if ($null -ne $dRaw) { $dBound = [string[]]@($dRaw) }
+    }
+} catch { $dBound = $null }
+if ($null -eq $dBound) {
+    [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT_UNVERIFIABLE the binder's record of the parameters bound from `$PSDefaultParameterValues could not be read on PowerShell $($PSVersionTable.PSVersion), so a caller default cannot be ruled out; no probe or claim is taken")
+    exit 2
+}
+$dBoundCommon = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($cp in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$dBoundCommon.Add([string]$cp) }
+foreach ($dName in $dBound) {
+    if (-not $dBoundCommon.Contains($dName)) {
+        [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT a caller's `$PSDefaultParameterValues entry bound this script's -$dName (the binder's own record; the entry may have removed itself); pass it explicitly and remove the entry; no probe or claim is taken")
+        exit 2
+    }
+}
 if ($null -ne $PSDefaultParameterValues) {
     $dCommon = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($cp in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$dCommon.Add([string]$cp) }

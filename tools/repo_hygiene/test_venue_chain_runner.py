@@ -3304,6 +3304,102 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual([l.split()[-1] for l in blog.read_text(encoding="utf-8").splitlines()], ["[cpu]", "[cpu]"])
         self.assertTrue(all("c­pu" not in l for l in log), log)
 
+    def test_r5_p9_a2_an_explicit_backend_plans_the_canonical_cell_whatever_spelling_the_spec_lists_first(self) -> None:
+        """r5 (adversary pass 9 A2 on f9f3ea3a): the set planner kept the FIRST spelling of a backend across its specs (a case-insensitive -notin) and then selected cells with
+        -ceq, so a spec listing ["CPU", "cpu"] made only a CPU cell and the chain's canonical -Backend cpu (also -Backend CPU, canonicalised) found none: CHAIN_USAGE, exit 2.
+        An explicit backend now selects the specs that list it by the receipt's own membership rule (Test-DvLegSpecBackend) and the cell carries that backend."""
+        for i, (backends, sel) in enumerate(((["CPU", "cpu"], "CPU"), (["CPU", "cpu"], "cpu"), (["cpu", "CPU"], "CPU"), (["Cpu", "c­pu"], "cpu"))):
+            with self.subTest(backends=backends, sel=sel):
+                d = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1).parent
+                (d / "legs").mkdir()
+                (d / "legsets").mkdir()
+                spec = {**json.loads(self.specs[0].read_text(encoding="utf-8")), "legId": "edge-cpu", "backends": backends, "clipId": "M16-1243"}
+                (d / "legs" / "edge-cpu.json").write_text(json.dumps(spec), encoding="utf-8")
+                (d / "legsets" / "edge-set.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": "edge-set", "card": spec["card"], "clipId": "M16-1243",
+                                                                        "legs": ["legs/edge-cpu.json"]}), encoding="utf-8")
+                blog = self.case / f"p9a2-backend-{i}.log"
+                rd = self.case / f"lane-P9A2-{i}"
+                args = self.chain_args(rd, [self.specs[0]], "-Backend", sel, runner=d / RUNNER.name)
+                j = args.index("-LegSpec")
+                args[j:j + 2] = ["-LegSet", "edge-set"]
+                r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(FAKE_LEG_BACKEND_LOG=str(blog)), stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([v for _, v, _ in self.starts()], ["bachelor", "ultra-magnus"], r.stdout + r.stderr)
+                self.assertEqual([l.split()[-1] for l in blog.read_text(encoding="utf-8").splitlines()], ["[cpu]", "[cpu]"])
+                self.leg_log.unlink(missing_ok=True)
+
+    def test_r5_p9_a2_the_set_planner_selects_an_explicit_backend_by_the_receipt_membership_rule(self) -> None:
+        """r5 (adversary pass 9 A2, class sweep, rule 4): a differential over generated backend lists (every ordered list of one or two of cpu, CPU, Cpu, c<U+00AD>pu, cuda, CUDA)
+        and both canonical selections, against an exact oracle of the receipt membership rule (a member equals the selection once U+00AD, the one ignorable character in the
+        set, is dropped; letter case counts): Get-DvLegSetPlan -Backend <sel> plans exactly one cell, carrying <sel>, when the oracle says the spec lists it, and refuses
+        DVE_LEGSET_INVALID otherwise. Every caller with an explicit backend (the chain, the lease batch, Invoke-VenueLeg) reaches the plan through this one function."""
+        spellings = ["cpu", "CPU", "Cpu", "c­pu", "cuda", "CUDA"]
+        lists = [[a] for a in spellings] + [[a, b] for a in spellings for b in spellings]
+        base = Path(tempfile.mkdtemp(prefix="p9a2-planner-", dir=self.case))
+        (base / "legs").mkdir()
+        (base / "legsets").mkdir()
+        cases = []
+        for k, bl in enumerate(lists):
+            leg = f"case-{k}"
+            spec = {**json.loads(self.specs[0].read_text(encoding="utf-8")), "legId": leg, "backends": bl, "clipId": "M16-1243"}
+            (base / "legs" / f"{leg}.json").write_text(json.dumps(spec), encoding="utf-8")
+            (base / "legsets" / f"set-{k}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": f"set-{k}", "card": spec["card"], "clipId": "M16-1243",
+                                                                        "legs": [f"legs/{leg}.json"]}), encoding="utf-8")
+            for sel in ("cpu", "cuda"):
+                cases.append({"k": k, "sel": sel, "set": str(base / "legsets" / f"set-{k}.json")})
+        (base / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+                  f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"$out = foreach ($c in @([IO.File]::ReadAllText('{base / 'cases.json'}') | ConvertFrom-Json)) {{\n"
+                  "    try { $p = Get-DvLegSetPlan -LegSetPath $c.set -Backend $c.sel; [pscustomobject]@{ k = $c.k; sel = $c.sel; backends = @($p.plan | ForEach-Object { [string]$_.backend }); err = '' } }\n"
+                  "    catch { [pscustomobject]@{ k = $c.k; sel = $c.sel; backends = @(); err = $_.Exception.Message } }\n"
+                  "}\n"
+                  "ConvertTo-Json -InputObject @($out) -Compress -Depth 4")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got), len(cases))
+        wrong = []
+        for g in got:
+            listed = any(e.replace("­", "") == g["sel"] for e in lists[g["k"]])
+            if listed and (g["backends"] != [g["sel"]] or g["err"]):
+                wrong.append((lists[g["k"]], g["sel"], g["backends"], g["err"][:80]))
+            if not listed and (g["backends"] or "DVE_LEGSET_INVALID" not in g["err"]):
+                wrong.append((lists[g["k"]], g["sel"], g["backends"], g["err"][:80]))
+        self.assertEqual(wrong, [])
+        self.assertGreater(sum(1 for g in got if g["backends"]), 30)
+
+    def test_r5_p9_a1_a_self_erasing_script_block_default_is_still_refused(self) -> None:
+        """r5 (adversary pass 9 A1 on f9f3ea3a): a script-block default runs while the binder applies it, so
+        'Invoke-VenueChain.ps1:NoSupplementary' = { Clear-Variable -Name PSDefaultParameterValues -Scope Global; $true } bound -NoSupplementary and left an empty table
+        for the scan to read: the offer was silently off. The refusal reads the binder's own record of the parameters it bound from defaults first (and refuses when that
+        record cannot be read). Control: a self-erasing default for a common parameter ('*:Verbose') is not this script's to refuse, and the chain runs."""
+        def q(s: str) -> str:
+            return s if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", s) else "'" + s.replace("'", "''") + "'"
+        rows = (("'Invoke-VenueChain.ps1:NoSupplementary'] = { Clear-Variable -Name PSDefaultParameterValues -Scope Global; $true }", True),
+                ("'*:SupplementaryMaxSec'] = { $global:PSDefaultParameterValues.Clear(); 14400 }", True),
+                ("'Invoke-VenueChain.ps1:UnhealthyStreakStop'] = { Set-Variable -Name PSDefaultParameterValues -Scope Global -Value @{}; 0 }", True),
+                # (the control names the script and clears without a cmdlet: '*:Verbose' with Clear-Variable in it applies to Clear-Variable too and recurses)
+                ("'Invoke-VenueChain.ps1:Verbose'] = { $global:PSDefaultParameterValues.Clear(); $false }", False))
+        for i, (default, refused) in enumerate(rows):
+            with self.subTest(default=default):
+                rd = self.case / f"lane-P9A1-{i}"
+                args = self.chain_args(rd, [self.specs[0]], "-Backend", "cpu")
+                cmd = f"$PSDefaultParameterValues[{default}; & " + " ".join(q(a) for a in args[5:]) + "; exit $LASTEXITCODE"
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                if refused:
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("CHAIN_USAGE CALLER_DEFAULT", r.stderr)
+                    self.assertEqual(self.starts(), [])
+                    self.assertEqual(self.quiet_calls(), [])
+                else:
+                    self.assertNotIn("CALLER_DEFAULT", r.stdout + r.stderr)
+                    self.assertEqual([v for _, v, _ in self.starts()][:1], ["bachelor"], r.stdout + r.stderr)
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
         The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""

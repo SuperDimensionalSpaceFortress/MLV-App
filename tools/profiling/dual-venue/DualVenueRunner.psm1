@@ -3093,13 +3093,20 @@ function Get-DvLegSetPlan {
         }
         $specs.Add([pscustomobject]@{ path = $full; spec = $spec; sha256 = $specSha256; plannedLegType = $specPlannedLegType })
     }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r5 (adversary pass 9 A2 on f9f3ea3a): with no backend the cells are made for the FIRST spelling of each backend across the specs (a
+    # case-insensitive -notin), so a spec listing ["CPU", "cpu"] made only a CPU cell, and the canonical cpu the chain and the lease batch pass found none (exit 2). An
+    # explicit backend is now its own one cell backend, and a spec has a cell for it exactly when it lists it by the receipt's membership rule (Test-DvLegSpecBackend), so
+    # the plan, the offer and the receipt validator agree on which specs list it.
+    $explicit = -not [string]::IsNullOrEmpty($Backend)
     $backends = [System.Collections.Generic.List[string]]::new()
-    foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } }
+    if ($explicit) { $backends.Add($Backend) }
+    else { foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } } }
     $cells = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
     foreach ($b in $backends) {
         foreach ($s in $specs) {
-            if ($b -notin @($s.spec.backends)) { continue }
+            if ($explicit) { if (-not (Test-DvLegSpecBackend -Spec $s.spec -Backend $b)) { continue } }
+            elseif ($b -notin @($s.spec.backends)) { continue }
             $mode = $(if ($null -ne (Get-DvProp $s.spec 'displayMode')) { [string]$s.spec.displayMode } else { 'fullscreen' })
             # EXPORT-VENUE-LEG-1: an export leg plays nothing and has no display mode; its cell is its format, so both formats of one clip are two cells
             $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
