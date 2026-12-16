@@ -46,6 +46,13 @@ then compares both files. Without --parked-out, an existing <out stem>-parked<ou
 --parked-out must be distinct files with a relative path between them, and neither may be the --card-queue file (exit 2). Both
 files are written in place, or a failed write restores the old bytes and says which file, if any, it could not restore.
 
+Single-writer contract (hub ruling, HUB-TICK 20261216T1900Z): ONE renderer process writes a docs/roadmap.md + docs/roadmap-parked.md
+pair at a time (the hub tick, or a lane in its own worktree). There is no lock. A second writer interleaving its reads and writes with
+this run's (finishing between this run's rollback compare and its restore, or landing its main file between this run's two read-backs)
+is outside the contract and not defended against. What does bound a broken pair: the pointer line carries the sha256 of the parked
+text, so --check and the hosted parity test refuse any pair that was not rendered together; and neither output is ever written when it
+is the --card-queue file, checked again right before each write and each restore.
+
 Usage:
     py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md --parked-out docs/roadmap-parked.md
     py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md --parked-out docs/roadmap-parked.md --check
@@ -676,6 +683,16 @@ def _name_problem(path: Path) -> str:
     return ""
 
 
+def _prefix_problem(resolved: Path) -> str:
+    """'' unless the RESOLVED path still carries a Windows extended-length drive or UNC prefix (r3 pass 6 A4). _resolve drops it
+    wherever the plain spelling names the same file, so one that stays means Win32 reads the name as another file (a '.' or ' ' at the
+    end of a name, a device name): no roadmap's name, and os.path.relpath would read the two forms as two volumes."""
+    text = str(resolved)
+    if text.startswith("\\\\?\\UNC\\") or (text.startswith("\\\\?\\") and text[5:6] == ":"):
+        return "is a name Win32 reads as another file without its \\\\?\\ prefix (a '.' or ' ' at a name's end, or a device name)"
+    return ""
+
+
 def _target_problem(resolved: Path) -> str:
     """'' when the RESOLVED output is absent or a regular file, else why it is not one (pass 4 A10): a device (NUL, /dev/null) or a FIFO
     keeps no rendered bytes, and a FIFO with no reader blocks the first read."""
@@ -720,15 +737,28 @@ def _this_run_wrote(target: Path, data: bytes) -> bool:
 
 
 class _Collision(OSError):
-    """Two outputs turned out to be one file only once the first was written (an 8.3 alias, a case-insensitive name; pass 4 A3)."""
+    """Two outputs turned out to be one file only once the first was written (an 8.3 alias, a case-insensitive name; pass 4 A3), or an
+    output turned out to be the queue file (a hard link made after main()'s checks; r3 pass 6 A1)."""
 
 
-def _write_all(files: list) -> None:
+def _is_queue(target: Path, queue: "Path | None") -> bool:
+    """True when the RESOLVED output `target` is now the queue file on disk (r3 pass 6 A1): checked right before each write and each
+    restore, because main()'s identity checks ran before the backups and the first write."""
+    if queue is None:
+        return False
+    try:
+        return os.path.samefile(target, queue)
+    except OSError:   # either one absent or unreadable: no file on disk is both
+        return False
+
+
+def _write_all(files: list, queue: "Path | None" = None) -> None:
     """Write every (shown path, resolved path, text) in place, or leave every file as it was (r2 A6; pass 2 A1-A3, A6, A8; r3 A4-A7;
     pass 4 A2, A3, A6, A7). In place, as the single-file write always was: no staging file, and a hard or symbolic link keeps pointing at
     the written file. The paths are main()'s resolved ones, so the old bytes, the write and the restore act on the file behind a link: a
     dangling link's new target is removed on failure and the link itself is never unlinked. Before each write the file is checked against
-    the outputs already written (an alias that only exists once they do). When a write fails, or the run is interrupted, every file the
+    the outputs already written (an alias that only exists once they do) and against the `queue` file (resolved; r3 pass 6 A1), and a
+    restore never writes into the queue either. When a write fails, or the run is interrupted, every file the
     run attempted is compared with its old bytes and restored where it differs (removed when it did not exist). The message names the
     files whose bytes still differ (CHANGED) and those that cannot be read back (UNVERIFIED). SIGINT is held while restoring, so a second
     interrupt neither skips a restore nor the message; it is re-raised after them. After a clean write both files are read back: a writer
@@ -742,7 +772,7 @@ def _write_all(files: list) -> None:
     except (ValueError, OSError, AttributeError):   # not the main thread: nothing to hold
         held = None
     try:
-        _write_held(files, deferred)
+        _write_held(files, deferred, queue)
     finally:
         if held is not None:
             signal.signal(signal.SIGINT, held)
@@ -751,7 +781,7 @@ def _write_all(files: list) -> None:
         raise deferred[0]
 
 
-def _write_held(files: list, deferred: list) -> None:
+def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> None:
     """_write_all's body, run while SIGINT is held (`deferred` collects the held interrupts)."""
     names = ", ".join(str(shown) for shown, _r, _t in files)
     targets = [(resolved, text.encode("utf-8")) for _shown, resolved, text in files]
@@ -773,6 +803,8 @@ def _write_held(files: list, deferred: list) -> None:
                     alias = False
                 if alias:
                     raise _Collision("%s and %s are one file" % (files[i - 1][0], files[i][0]))
+            if _is_queue(target, queue):   # (r3 pass 6 A1) a hard link to the queue made after main()'s checks
+                raise _Collision("%s is the --card-queue file %s" % (files[i][0], queue))
             attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
             target.write_bytes(data)
     except BaseException as exc:
@@ -781,8 +813,8 @@ def _write_held(files: list, deferred: list) -> None:
         for i in reversed(range(attempted)):
             try:
                 target, before = targets[i][0], old[i]
-                if _compare(target, before) != "same" and not _this_run_wrote(target, targets[i][1]):
-                    foreign.append(str(files[i][0]))   # another writer's bytes: never overwritten with this run's backup
+                if _compare(target, before) != "same" and (_is_queue(target, queue) or not _this_run_wrote(target, targets[i][1])):
+                    foreign.append(str(files[i][0]))   # another writer's bytes, or now the queue (A1): never overwritten with a backup
                     continue
                 if _compare(target, before) != "same":
                     if before is None:
@@ -1081,6 +1113,8 @@ def main(argv: list[str] | None = None) -> int:
         resolved = _resolve(value)
         if _name_problem(resolved):   # (pass 5 A6) a link with a plain name can resolve to a name with no link text
             ap.error("%s must name a plain file: %s resolves to %r, which %s" % (flag, value, str(resolved), _name_problem(resolved)))
+        if _prefix_problem(resolved):   # (r3 pass 6 A4) before relpath, which read the kept prefix as another volume
+            ap.error("%s must name a plain file: %r %s" % (flag, str(resolved), _prefix_problem(resolved)))
         if _target_problem(resolved):
             ap.error("%s must name a regular file: %s %s" % (flag, value, _target_problem(resolved)))
         return resolved
@@ -1126,7 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
         for p in problems:
             print(p, file=sys.stderr)
         return 1 if problems else 0
-    _write_all(files)
+    _write_all(files, queue_r)
     return 0
 
 

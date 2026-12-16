@@ -2635,6 +2635,96 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertIn("written in full or restored", err.getvalue())
         self.assertIs(signal.getsignal(signal.SIGINT), handler_before)
 
+    def link_to_queue(self, name: Path) -> None:
+        """A second process puts a hard link to the queue at `name` (r3 pass 6 A1)."""
+        if name.exists():
+            os.remove(name)
+        try:
+            os.link(name.parent / "q.json", name)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no hard link here: %s" % exc)
+
+    def test_r4_a1_an_output_linked_to_the_queue_after_the_checks_is_never_written(self) -> None:
+        """r3 pass 6 A1: the alias check before each write compared the target only with the outputs already written. A hard link from an
+        output name to the queue, made after main()'s identity checks (or after the backups), got the Markdown and the queue was lost.
+        Every write first compares its target with the queue too; the outputs already written are rolled back."""
+        real_split, real_render, real_write = render_roadmap.render_split, render_roadmap.render, Path.write_bytes
+        for when in ("after the checks", "after the backups", "single file"):
+            with self.subTest(when=when):
+                root = self.tmp_root()
+                out, parked, q = root / "roadmap.md", root / "roadmap-parked.md", root / "q.json"
+                queue_before = q.read_bytes()
+
+                def split(*args, **kwargs):
+                    self.link_to_queue(parked)
+                    return real_split(*args, **kwargs)
+
+                def render(*args, **kwargs):
+                    self.link_to_queue(out)
+                    return real_render(*args, **kwargs)
+
+                def write_bytes(self_path, data):
+                    if self_path == out:   # main's write: the backups were taken, parked is next
+                        self.link_to_queue(parked)
+                    return real_write(self_path, data)
+                if when == "after the checks":
+                    with mock.patch.object(render_roadmap, "render_split", split):
+                        code, err = self.cli_again_code(out, parked)
+                elif when == "after the backups":
+                    with mock.patch.object(Path, "write_bytes", write_bytes):
+                        code, err = self.cli_again_code(out, parked)
+                else:
+                    with mock.patch.object(render_roadmap, "render", render):
+                        code, err = self.bare(out)
+                self.assertEqual(code, 2, err)
+                self.assertEqual(q.read_bytes(), queue_before, "the queue keeps its bytes")
+                self.assertIn("is the --card-queue file", err)
+                if when != "single file":
+                    self.assertFalse(out.exists(), "the main file written first is rolled back")
+
+    def test_r4_a1_sibling_the_rollback_never_restores_into_the_queue(self) -> None:
+        """r3 pass 6 A1 sibling (rollback at :794): main is replaced by a hard link to the queue, and the queue cut to zero bytes (a
+        prefix of every render), before the rollback. Restoring main's old bytes would write them into the queue."""
+        root = self.tmp_root()
+        out, parked, q = root / "roadmap.md", root / "roadmap-parked.md", root / "q.json"
+        out.write_bytes(b"OLD-M\n")
+        real_write = Path.write_bytes
+
+        def write_bytes(self_path, data):
+            if self_path == parked:
+                self.link_to_queue(out)
+                real_write(q, b"")
+                raise PermissionError("denied (test)")
+            return real_write(self_path, data)
+        with mock.patch.object(Path, "write_bytes", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(q.read_bytes(), b"", "the queue is never restored into")
+        self.assertIn("left as another writer wrote them (not restored): %s" % out, err)
+
+    def test_r4_a4_a_name_win32_reads_as_another_file_is_a_typed_refusal(self) -> None:
+        """r3 pass 6 A4: an extended-prefix output whose plain spelling is another file (a '.' or ' ' at a name's end) kept its prefix,
+        and the relative link to the plain main file was refused as 'another volume'. Such a name is refused for what it is; a prefix
+        that changes nothing is dropped, so its link works."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        root = self.tmp_root()
+        for tail in ("parking.md.", "parking.md ", "hop.\\parking.md"):
+            for flag in ("--parked-out", "--out"):
+                with self.subTest(tail=tail, flag=flag):
+                    bad = "\\\\?\\" + str(root / tail)
+                    argv = (["--out", str(root / "roadmap.md"), "--parked-out", bad] if flag == "--parked-out"
+                            else ["--out", bad, "--parked-out", str(root / "roadmap-parked.md")])
+                    err = self.refused(root, *argv, "--check")
+                    self.assertIn("%s must name a plain file" % flag, err)
+                    self.assertIn("Win32 reads as another file", err)
+                    self.assertNotIn("same volume", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+        out, parked = root / "roadmap.md", "\\\\?\\" + str(root / "parking.md")
+        self.assertEqual(self.cli_again_code(out, Path(parked))[0], 0)
+        self.assertIn("Listed in [parking.md](parking.md)", out.read_text(encoding="utf-8"))
+        self.assertEqual(self.cli_again_code(out, Path(parked), "--check")[0], 0)
+
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()
         (root / "q.json").write_text(json.dumps(dict(self.EMPTY, rows=[row("OPEN-A", "queued", "2026-09-01", priority=True)])),
