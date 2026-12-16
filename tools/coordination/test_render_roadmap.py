@@ -12,6 +12,7 @@ import copy
 import importlib.util
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -1810,6 +1811,152 @@ class R4BudgetTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(render_roadmap._budget_size(text), self.crlf_size(text))
 
+
+PARKED_LINE_RX = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9._-]*) \(P\d+[,)]", re.MULTILINE)
+
+
+class ParkedSplitTests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-SPLIT-1: the parked backlog grows every day and every product/playback park is listed, so the single
+    tracked file went over its 20000-byte budget (25487 B from the live queue on 2026-12-16). With --parked-out the "Parked with
+    reason" section is its own rendered file: the main file stays within budget however many rows are parked, and every row stays
+    discoverable (open rows in the main table, parked rows in the parked file); --check fails when either file drifts."""
+
+    GENERATED = "2026-12-16T14:00:00Z"
+    OLD = "2026-09-01T00:00:00Z"   # outside the 7-day window, so parked rows move no drain count
+
+    def board(self, parked_n: int, note_len: int = 140, open_n: int = 30, owner_parked_n: int = 0) -> dict:
+        rows = [row("OPEN-PRODUCT-CARD-%03d" % i, "queued", self.OLD) for i in range(open_n)]
+        rows += [row("PARKED-PRODUCT-CARD-WITH-A-LONG-ID-%04d" % i, "parked", self.OLD,
+                     notes=("parked because " + "x" * note_len)[:note_len]) for i in range(parked_n)]
+        rows += [row("OWNER-ASK-%02d" % i, "parked", self.OLD, origin="owner", notes="owed " + "y" * 90) for i in range(owner_parked_n)]
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": self.GENERATED, "rows": rows, "scope_notes": [SCOPE_NOTE]}
+
+    def run_main(self, data: dict, *extra: str) -> tuple:
+        """main() with --out roadmap.md --parked-out roadmap-parked.md in a temp dir: (exit code, main path, parked path, stderr)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        q, out, parked = Path(tmp.name) / "q.json", Path(tmp.name) / "roadmap.md", Path(tmp.name) / "roadmap-parked.md"
+        q.write_text(json.dumps(data), encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(q), "--out", str(out), "--parked-out", str(parked), *extra])
+            except SystemExit as exc:   # argparse refuses an unknown flag with SystemExit(2)
+                code = exc.code
+        return code, out, parked, err.getvalue()
+
+    def cli_again(self, out: Path, parked: Path, *extra: str) -> tuple:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked), *extra])
+        return code, err.getvalue()
+
+    def assert_every_row_discoverable(self, data: dict, main_text: str, parked_text: str) -> None:
+        open_cards = sorted(r["card"] for r in data["rows"] if r["state"] not in render_roadmap.CLOSED_STATES)
+        parked_cards = sorted(r["card"] for r in data["rows"] if r["state"] == "parked" and r.get("origin") != "owner")
+        self.assertEqual(sorted(table_cards(main_text)), open_cards)
+        self.assertEqual(sorted(PARKED_LINE_RX.findall(parked_text.split("\n## Parked with reason\n")[1])), parked_cards)
+        self.assertEqual(PARKED_LINE_RX.findall(main_text.split("\n## Parked with reason\n")[1]), [], "no parked line stays in the main file")
+
+    def test_red_a_growing_parked_backlog_keeps_the_tracked_roadmap_within_budget(self) -> None:
+        data = self.board(150)
+        # the single file the renderer wrote before this card is over budget on parked product rows alone
+        self.assertGreater(render_roadmap._budget_size(render_roadmap.render(data)), ROADMAP_BUDGET_BYTES)
+        code, out, parked, err = self.run_main(data)
+        self.assertEqual(code, 0, err)
+        main_text, parked_text = out.read_bytes().decode("utf-8"), parked.read_bytes().decode("utf-8")
+        self.assertLessEqual(render_roadmap._budget_size(main_text), ROADMAP_BUDGET_BYTES)
+        self.assertLessEqual(render_roadmap._budget_size(parked_text), render_roadmap.PARKED_BUDGET_BYTES)
+        self.assert_every_row_discoverable(data, main_text, parked_text)
+        self.assertIn("Listed in [roadmap-parked.md](roadmap-parked.md)", main_text)
+        self.assertIn("[roadmap.md](roadmap.md)", parked_text)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+
+    def test_the_main_file_does_not_grow_with_the_parked_backlog(self) -> None:
+        small, _ = render_roadmap.render_split(self.board(10))
+        large, _ = render_roadmap.render_split(self.board(1000))
+        self.assertEqual(small, large)
+        self.assertLessEqual(render_roadmap._budget_size(large), ROADMAP_BUDGET_BYTES)
+
+    def test_parked_notes_shrink_to_the_widest_width_that_fits_and_no_row_is_dropped(self) -> None:
+        for parked_n, width in ((60, 140), (150, 100), (250, 30)):
+            with self.subTest(parked_n=parked_n):
+                data = self.board(parked_n)
+                main_text, parked_text = render_roadmap.render_split(data)
+                self.assertIn("Park notes are cut to %d characters" % width, parked_text)
+                self.assertLessEqual(render_roadmap._budget_size(parked_text), render_roadmap.PARKED_BUDGET_BYTES)
+                self.assert_every_row_discoverable(data, main_text, parked_text)
+
+    def test_past_the_narrowest_width_every_row_is_kept_and_the_overrun_is_reported(self) -> None:
+        data = self.board(600)
+        code, out, parked, err = self.run_main(data)
+        self.assertEqual(code, 0, err)
+        parked_text = parked.read_bytes().decode("utf-8")
+        self.assertGreater(render_roadmap._budget_size(parked_text), render_roadmap.PARKED_BUDGET_BYTES)
+        self.assertIn("over its 25000-byte budget", err)
+        self.assert_every_row_discoverable(data, out.read_bytes().decode("utf-8"), parked_text)
+
+    def test_the_split_is_the_single_render_cut_in_two_when_that_fits(self) -> None:
+        single = render_roadmap.render(load_fixture())
+        main_text, parked_text = render_roadmap.render_split(load_fixture())
+        head, section = single.split("\n## Parked with reason\n")
+        self.assertTrue(main_text.startswith(head + "\n## Parked with reason\n\n"))
+        self.assertTrue(parked_text.endswith("\n## Parked with reason\n" + section))
+        self.assertEqual(len(GENERATED_FROM_LINE_RX.findall(parked_text)), 1)
+        self.assertIn("generated_from: 2026-10-23T12:00:00Z\n", parked_text)
+
+    def test_the_tier_is_chosen_by_the_main_file_so_owner_asks_stay_listed(self) -> None:
+        data = self.board(150, owner_parked_n=render_roadmap.OWNER_LIST_MAX)
+        self.assertNotIn("OWNER-ASK-00", render_roadmap.render(data))   # the single file had to collapse the owner list
+        main_text, _ = render_roadmap.render_split(data)
+        owed = main_text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        for i in range(render_roadmap.OWNER_LIST_MAX):
+            self.assertIn("OWNER-ASK-%02d" % i, owed)
+
+    def test_check_fails_when_either_file_drifts_or_is_missing(self) -> None:
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+        for path in (out, parked):   # a CRLF checkout of either file is not drift
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+        good = parked.read_bytes()
+        dropped = b"".join(l for l in good.splitlines(keepends=True) if b"CARD-WITH-A-LONG-ID-0007 " not in l)
+        self.assertLess(len(dropped), len(good))
+        parked.write_bytes(dropped)   # one parked row removed by hand
+        code, err = self.cli_again(out, parked, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("roadmap-parked.md is stale", err)
+        parked.unlink()
+        code, err = self.cli_again(out, parked, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("is missing", err)
+        self.assertFalse(parked.exists(), "--check writes nothing")
+        self.assertEqual(self.cli_again(out, parked)[0], 0)
+        out.write_bytes(out.read_bytes() + b"extra\n")
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 1)
+
+    def test_a_single_file_check_on_a_split_roadmap_is_stale_not_silent(self) -> None:
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--check"]), 1)
+
+    def test_parked_out_must_differ_from_out(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name) / "roadmap.md"
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out), "--parked-out", str(out)])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(out.exists())
+
+    def test_the_renderer_and_the_parity_test_share_the_parked_budget(self) -> None:
+        self.assertEqual(render_roadmap.PARKED_BUDGET_BYTES, _parity.PARKED_BUDGET_BYTES)
+
+
+GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)
 
 
 if __name__ == "__main__":

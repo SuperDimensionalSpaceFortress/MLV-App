@@ -45,6 +45,11 @@ ROADMAP_ROW_RX = re.compile(r"^\|[ \t]*\d+[ \t]*\|[ \t]*([^\s|]+)[ \t]*\|[ \t]*(
 GENERATED_FROM_RX = re.compile(r"^generated_from: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", re.MULTILINE)
 # docs/22 working tier is 25000 soft; the rendered roadmap grows with the open backlog.
 ROADMAP_BUDGET_BYTES = 20000
+# ROADMAP-RENDER-PARKED-SPLIT-1: the "Parked with reason" section is rendered to its own file (render_roadmap.py --parked-out), held to
+# the docs/22 working-tier soft cap; the renderer cuts park notes to fit it and never drops a row.
+PARKED_PATH = REPO_ROOT / "docs" / "roadmap-parked.md"
+PARKED_BUDGET_BYTES = 25000
+PARKED_LINK = "[roadmap-parked.md](roadmap-parked.md)"
 
 
 def _roadmap_rows() -> list[tuple[str, str]]:
@@ -87,6 +92,25 @@ class RoadmapQueueParityTests(unittest.TestCase):
         self.assertIn("tools/coordination/render_roadmap.py", text)
         for heading in ("## Open product and playback cards", "## Drain", "## Parked with reason"):
             self.assertIn(heading, text)
+
+    def test_parked_file_size_budget(self) -> None:
+        self.assertLessEqual(
+            PARKED_PATH.stat().st_size,
+            PARKED_BUDGET_BYTES,
+            "docs/roadmap-parked.md is over budget even at the renderer's narrowest note width; the parked backlog needs a new split",
+        )
+
+    def test_parked_section_is_its_own_file_rendered_in_the_same_run(self) -> None:
+        """The roadmap points at the parked file, and both carry the same generated_from line, so a one-sided re-render is caught."""
+        text = ROADMAP_PATH.read_text(encoding="utf-8")
+        parked = PARKED_PATH.read_text(encoding="utf-8")
+        self.assertIn(PARKED_LINK, text.split("## Parked with reason", 1)[1])
+        self.assertEqual(GENERATED_FROM_RX.findall(parked), GENERATED_FROM_RX.findall(text))
+        self.assertIn("tools/coordination/render_roadmap.py", parked)
+        self.assertEqual(parked.count("\n## Parked with reason\n"), 1)
+        self.assertIn("gitignored", parked)
+        self.assertNotRegex(text.split("## Parked with reason", 1)[1], r"(?m)^- [A-Za-z0-9][A-Za-z0-9._-]* \(P\d+",
+                            "a parked row is left in docs/roadmap.md: render with --parked-out docs/roadmap-parked.md")
 
     def test_roadmap_states_macos_compilation_is_not_deferred(self) -> None:
         """sol r1 blocker on #670: the rendered roadmap must say compilation is NOT deferred."""

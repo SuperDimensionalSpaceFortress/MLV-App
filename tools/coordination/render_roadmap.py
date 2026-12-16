@@ -37,9 +37,16 @@ ask of product or playback kind is listed under "Parked with reason" with its re
 of another kind is tooling churn and is counted on a single line there. Any other
 `resolution` value is bad input (exit 2).
 
+Split (ROADMAP-RENDER-PARKED-SPLIT-1): the tracked roadmap is rendered with `--parked-out docs/roadmap-parked.md`. The "Parked with
+reason" section then goes to that file (own header, own generated_from line, own PARKED_BUDGET_BYTES budget, notes cut to the widest
+PARKED_NOTE_WIDTHS entry that fits) and docs/roadmap.md keeps the heading with one pointer line, so its size does not grow with the
+parked backlog. The tier is chosen by the main file's size. `--check` then compares both files. Without --parked-out the output is
+the single file it always was (the hub's untracked live copy).
+
 Usage:
-    py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md
-    py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md --check
+    py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md --parked-out docs/roadmap-parked.md
+    py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md --parked-out docs/roadmap-parked.md --check
+    py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out <single-file.md>
     py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --drain-line
 
 Exit: 0 ok / written, 1 `--check` and the file differs (or is missing), 2 bad input.
@@ -70,6 +77,7 @@ import calendar
 from datetime import date, datetime, timedelta
 from fractions import Fraction   # exact instants: a rational number has no precision context to round in
 import math
+import os
 from pathlib import Path
 
 SCHEMA = "mlv-app/card-queue/v1"
@@ -327,17 +335,24 @@ def render(data: dict) -> str:
     """The roadmap text. Each owner list starts at OWNER_LIST_MAX rows and all of them shrink, one row at a time, while the file is
     over ROADMAP_BUDGET_BYTES (_budget_size); product and playback rows are never dropped (a file over budget at cap 0 is over on
     product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
+    return _choose(data, lambda text: _budget_size(text) <= ROADMAP_BUDGET_BYTES)()
+
+
+def _choose(data: dict, fits) -> "object":
+    """The first render tier whose text `fits`, as a callable `tier(note_max=NOTE_MAX) -> text` (ROADMAP-RENDER-PARKED-SPLIT-1). render()
+    is this chain with the whole-text budget measure, unchanged; render_split() runs the same chain measuring the main file only.
+    note_max only cuts the notes of the "Parked with reason" lines, so it never changes the text above that heading."""
     for cap in range(OWNER_LIST_MAX, -1, -1):
-        text = _render(data, cap)
-        if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
-            return text
+        tier = lambda note_max=NOTE_MAX, cap=cap: _render(data, cap, note_max=note_max)
+        if fits(tier()):
+            return tier
+    collapsed_tier = lambda note_max=NOTE_MAX: _render(data, 0, collapsed=True, note_max=note_max)
     # (r3 A1 on 6c9167ce, hub ruling: FIX) cap 0 is still over budget, yet its count lines, the "(incl. N ...)" suffix and the
     # owner rows' drain counts still cost bytes. Collapse: render the board as the base did (product/playback rows only, an owner
     # ask of another kind not counted) and replace ALL owner output with OWNER_COLLAPSED_LINE, no longer than the placeholder it
     # replaces. Owner asks then add zero bytes to what the board renders without them; product rows are still never dropped.
-    collapsed = _render(data, 0, collapsed=True)
-    if _budget_size(collapsed) <= ROADMAP_BUDGET_BYTES:
-        return collapsed
+    if fits(collapsed_tier()):
+        return collapsed_tier
     # (r4 pass 2 A1, r7 A1) the owner section, the owner-aware header and the UTC-instant day reading all cost bytes the base never spent:
     # a product-only board that fit the budget at base (19999 CRLF bytes) was 20143, then 20001 with a closed owner ask, then 20001 with
     # an offset merged_utc. So the base's own algorithm is tried next: the file is the base's, byte for byte, for every input whose base file fit
@@ -356,20 +371,21 @@ def render(data: dict) -> str:
     owner_free = dict(data, rows=[r for r in data["rows"] if r.get("origin") != OWNER or r["state"] not in CLOSED_STATES])
     base_available = False
     for candidate, omit_lines in ((data, False), (owner_free, False), (data, True)):
-        text = _render_base(candidate, omit_resolved_owner_lines=omit_lines)
+        tier = lambda note_max=NOTE_MAX, c=candidate, o=omit_lines: _render_base(c, omit_resolved_owner_lines=o, note_max=note_max)
+        text = tier()
         if text is None:
             continue
         base_available = True
-        if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
-            return text
+        if fits(text):
+            return tier
     if not base_available:
         _die("this board is over the %d-byte budget in every owner-aware tier, and its generated_utc %r reads as a day whose %d-day window "
              "starts before 0001-01-01 as written, so the base file it would otherwise fall back to cannot be rendered" % (
                  ROADMAP_BUDGET_BYTES, data["generated_utc"], WINDOW_DAYS))
-    return collapsed
+    return collapsed_tier
 
 
-def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | None":
+def _render_base(data: dict, omit_resolved_owner_lines: bool = False, note_max: int = NOTE_MAX) -> "str | None":
     """fork/master's render, verbatim apart from the helpers it inlined: no origin, resolution or owner section, days read as stamp[:10]
     (not as UTC instants), the base header. A last render tier. (r13) With omit_resolved_owner_lines the rows are still counted as master
     counts them but a resolved owner park gets no line and no placeholder is added, so that text is never larger than master's file: a board
@@ -438,7 +454,7 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | 
         if resolved_owner and omit_resolved_owner_lines:
             continue
         label = ", owner ask, %s" % _resolution(r) if resolved_owner else ""
-        out.append("- %s (P%s%s): %s" % (r["card"], r["priority"], label, _note(r)))
+        out.append("- %s (P%s%s): %s" % (r["card"], r["priority"], label, _note(r, note_max)))
     if not parked:   # (r13) tests the rows, not the lines written: an omitted resolved park gets no placeholder, which can be longer than its line
         out.append("- (none parked)")
     return "\n".join(out) + "\n"
@@ -448,7 +464,7 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | 
 OWNER_COLLAPSED_LINE = "- (see card-queue.json)"
 
 
-def _render(data: dict, cap: int, collapsed: bool = False) -> str:
+def _render(data: dict, cap: int, collapsed: bool = False, note_max: int = NOTE_MAX) -> str:
     open_rows, parked, days, landed, queued = _stats(data, collapsed)
     if collapsed:   # (r3 A1) no parked owner ask is listed anywhere: OWNER_COLLAPSED_LINE stands for all of them
         parked = [r for r in parked if r.get("origin") != OWNER]
@@ -514,9 +530,9 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
             if r["kind"] in KINDS:
                 closed_product_seen += 1
                 if closed_product_seen <= cap:
-                    out.append("- %s (P%s, owner ask, %s): %s" % (r["card"], r["priority"], _resolution(r), _note(r)))
+                    out.append("- %s (P%s, owner ask, %s): %s" % (r["card"], r["priority"], _resolution(r), _note(r, note_max)))
             continue
-        out.append("- %s (P%s): %s" % (r["card"], r["priority"], _note(r)))
+        out.append("- %s (P%s): %s" % (r["card"], r["priority"], _note(r, note_max)))
     if closed_product_seen > cap:
         out.append("- ... and %d more owner asks closed with a resolution (card-queue.json)" % (closed_product_seen - cap))
     if closed_other:
@@ -526,6 +542,74 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
     if not other_parked:
         out.append("- (none parked)")
     return "\n".join(out) + "\n"
+
+
+# ROADMAP-RENDER-PARKED-SPLIT-1: the parked backlog grows every day and every product/playback park is listed (never dropped), so a
+# single tracked file outgrew ROADMAP_BUDGET_BYTES (25487 B on 2026-12-16). With --parked-out the "Parked with reason" section is written
+# to its own file and the main file keeps the heading and one pointer line, so the main file's size no longer depends on the parked count.
+# The parked file has its own budget (docs/22 working-tier soft cap); its notes are cut to the widest PARKED_NOTE_WIDTHS entry that fits.
+# Past the narrowest width every row is still written and the file is over budget: the parity test turns red, nothing is dropped.
+PARKED_HEADING = "## Parked with reason"
+PARKED_BUDGET_BYTES = 25000
+PARKED_NOTE_WIDTHS = (NOTE_MAX, 100, 60, 30)
+PARKED_HEADER = """\
+# MLV-App parked product cards
+
+Rendered by `tools/coordination/render_roadmap.py` from the board's `card-queue.json`
+(gitignored, absent from hosted checkouts) in the same run as [%(main)s](%(main)s),
+whose "Parked with reason" section this is. Do not edit by hand: re-render both files.
+Park notes are cut to %(width)d characters so this file stays within %(budget)d bytes.
+"""
+
+
+def _split_at_parked(text: str) -> tuple:
+    """(everything before the "Parked with reason" heading, the section from that heading to the end). Every tier writes the
+    heading exactly once as its own line; anything else is a renderer defect, refused rather than split at a guess."""
+    marker = "\n" + PARKED_HEADING + "\n"
+    if text.count(marker) != 1:
+        _die("internal: the rendered roadmap holds %d %r heading lines, want exactly 1" % (text.count(marker), PARKED_HEADING))
+    i = text.index(marker) + 1
+    return text[:i], text[i:]
+
+
+def _main_text(head: str, parked_link: str) -> str:
+    return "%s%s\n\nListed in [%s](%s), rendered from the same `card-queue.json` snapshot in the same run.\n" % (
+        head, PARKED_HEADING, parked_link, parked_link)
+
+
+def render_split(data: dict, parked_link: str = "roadmap-parked.md", main_link: str = "roadmap.md") -> tuple:
+    """(main text, parked text) for --parked-out. The tier is chosen by the main file's size alone (the same chain as render()); the
+    parked file is that tier's "Parked with reason" section, every line of it, under its own header and generated_from line."""
+    def main_fits(text: str) -> bool:
+        return _budget_size(_main_text(_split_at_parked(text)[0], parked_link)) <= ROADMAP_BUDGET_BYTES
+
+    tier = _choose(data, main_fits)
+    main = _main_text(_split_at_parked(tier())[0], parked_link)
+    for width in PARKED_NOTE_WIDTHS:
+        section = _split_at_parked(tier(note_max=width))[1]
+        parked = "%s\ngenerated_from: %s\n\n%s" % (
+            PARKED_HEADER % {"main": main_link, "width": width, "budget": PARKED_BUDGET_BYTES}, data["generated_utc"], section)
+        if _budget_size(parked) <= PARKED_BUDGET_BYTES:
+            break
+    return main, parked
+
+
+def _link(target: Path, from_file: Path) -> str:
+    """The relative markdown link from from_file to target (forward slashes)."""
+    return os.path.relpath(os.path.abspath(target), os.path.dirname(os.path.abspath(from_file))).replace(os.sep, "/")
+
+
+def _stale(path: Path, text: str) -> str:
+    """'' when `path` holds `text` (LF or CRLF), else the stderr line saying why it does not."""
+    try:
+        on_disk = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    except OSError:
+        return "render_roadmap: %s is missing" % path
+    except UnicodeDecodeError:   # (r4 advisory A3) bytes that are not UTF-8 differ from the render: a comparison status, not a traceback
+        return "render_roadmap: %s is stale (not valid UTF-8); re-run without --check" % path
+    if on_disk != text:
+        return "render_roadmap: %s is stale; re-run without --check" % path
+    return ""
 
 
 def _stamp_problem(value: object) -> str:
@@ -728,7 +812,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render docs/roadmap.md from card-queue.json.")
     ap.add_argument("--card-queue", required=True, type=Path, help="board-local card-queue.json")
     ap.add_argument("--out", type=Path, help="the roadmap file to write or check (required unless --drain-line)")
-    ap.add_argument("--check", action="store_true", help="exit 1 when --out differs; write nothing")
+    ap.add_argument("--parked-out", type=Path,
+                    help="write the 'Parked with reason' section to this file and a pointer to it in --out "
+                         "(the tracked docs/roadmap.md is rendered with --parked-out docs/roadmap-parked.md)")
+    ap.add_argument("--check", action="store_true", help="exit 1 when --out (or --parked-out) differs; write nothing")
     ap.add_argument("--drain-line", action="store_true",
                     help="print the one-line drain summary for the board snapshot; write nothing")
     args = ap.parse_args(argv)
@@ -739,21 +826,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.out is None:
         ap.error("--out is required unless --drain-line")
-    text = render(data)
+    if args.parked_out is not None:
+        if os.path.normcase(os.path.abspath(args.parked_out)) == os.path.normcase(os.path.abspath(args.out)):
+            ap.error("--parked-out must name a different file than --out")
+        main_text, parked_text = render_split(data, _link(args.parked_out, args.out), _link(args.out, args.parked_out))
+        files = [(args.out, main_text), (args.parked_out, parked_text)]
+        if _budget_size(parked_text) > PARKED_BUDGET_BYTES:
+            print("render_roadmap: warning: %s is over its %d-byte budget at the narrowest note width %d; every row is kept" % (
+                args.parked_out, PARKED_BUDGET_BYTES, PARKED_NOTE_WIDTHS[-1]), file=sys.stderr)
+    else:
+        files = [(args.out, render(data))]
     if args.check:
-        try:
-            on_disk = args.out.read_bytes().decode("utf-8").replace("\r\n", "\n")
-        except OSError:
-            print("render_roadmap: %s is missing" % args.out, file=sys.stderr)
-            return 1
-        except UnicodeDecodeError:   # (r4 advisory A3) bytes that are not UTF-8 differ from the render: a comparison status, not a traceback
-            print("render_roadmap: %s is stale (not valid UTF-8); re-run without --check" % args.out, file=sys.stderr)
-            return 1
-        if on_disk != text:
-            print("render_roadmap: %s is stale; re-run without --check" % args.out, file=sys.stderr)
-            return 1
-        return 0
-    args.out.write_bytes(text.encode("utf-8"))
+        problems = [p for p in (_stale(path, text) for path, text in files) if p]
+        for p in problems:
+            print(p, file=sys.stderr)
+        return 1 if problems else 0
+    for path, text in files:
+        path.write_bytes(text.encode("utf-8"))
     return 0
 
 
