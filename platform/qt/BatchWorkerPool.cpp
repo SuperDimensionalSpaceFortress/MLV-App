@@ -262,9 +262,32 @@ bool BatchWorkerPool::pendingAdd( PendingNames &pending, quint32 pid )
     return true;
 }
 
-bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide )( void *context, quint32 pid ), void *context,
-                                    const std::function<bool()> &spent )
+bool BatchWorkerPool::killCensusHolds( bool frozen, bool censusComplete )
 {
+    Q_UNUSED( frozen );
+    Q_UNUSED( censusComplete );
+    return true;
+}
+
+bool BatchWorkerPool::shouldAskName( const PendingNames &pending, quint32 pid, bool unproven )
+{
+    Q_UNUSED( pending );
+    Q_UNUSED( pid );
+    Q_UNUSED( unproven );
+    return true;
+}
+
+bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+                                   const std::function<bool()> &spent )
+{
+    Q_UNUSED( spent );
+    return treeSettled( jobHasActiveProcesses, memberHandles );
+}
+
+bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide )( void *context, quint32 pid ), void *context,
+                                    const std::function<bool()> &spent, bool *unproven )
+{
+    Q_UNUSED( unproven );
     /* Adversary b44b6d63 A2: each kept name is asked once per probe, and one still undecided after maxAttempts asks is
      * dropped, so a pid that a process outside the job now holds keeps the slot for a bounded number of probes only. */
     int i = 0;

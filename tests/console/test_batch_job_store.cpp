@@ -992,6 +992,131 @@ TEST(BatchWorkerPool, NoProbeStepStartsOnceTheSharedWaitIsSpent)
     ASSERT_EQ(41 * 6, points);
 }
 
+/* r3, adversary bd5845f5 A1 (the json's input): worker 4100 finished, encoder 4104's name stays undecided for all 50
+ * probes, ActiveProcesses=0, the port is empty and every held handle is signaled. Dropping the name ends the asks (the
+ * bound b44b6d63 A2 asked for) but it is no evidence that 4104 is gone, so the drop leaves the tree unproven, and an
+ * unproven tree is never confirmed (settledNow). A decided name leaves nothing unproven. A2 sibling: an ask that ends
+ * after the wait is spent counts no attempt. */
+static bool g_spendOnAsk = false;
+static BatchWorkerPool::MemberCheck askThenSpend(void *context, quint32)
+{
+    ++static_cast<MemberAsks *>(context)->asks;
+    g_spendOnAsk = true;
+    return BatchWorkerPool::MemberCheck::Undecided;
+}
+
+TEST(BatchWorkerPool, AnExhaustedNameLeavesTheTreeUnproven)
+{
+    typedef BatchWorkerPool::MemberCheck M;
+    const int maxAttempts = BatchWorkerPool::PendingNames::maxAttempts;
+    BatchWorkerPool::PendingNames pending;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4104));
+    MemberAsks m;
+    bool unproven = false;
+    for (int probe = 1; probe < maxAttempts; ++probe)
+    {
+        ASSERT_TRUE(!BatchWorkerPool::pendingRetry(pending, &askMember, &m, neverSpent, &unproven));
+        ASSERT_TRUE(!unproven);
+    }
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(pending, &askMember, &m, neverSpent, &unproven));
+    ASSERT_EQ(maxAttempts, m.asks);
+    ASSERT_TRUE(unproven);
+
+    for (M answer : { M::Gone, M::Held })
+    {
+        BatchWorkerPool::PendingNames decided;
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(decided, 4104));
+        MemberAsks d;
+        d.answer = answer;
+        bool decidedUnproven = false;
+        ASSERT_TRUE(BatchWorkerPool::pendingRetry(decided, &askMember, &d, neverSpent, &decidedUnproven));
+        ASSERT_TRUE(!decidedUnproven);
+    }
+
+    BatchWorkerPool::PendingNames late;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(late, 4104));
+    MemberAsks l;
+    g_spendOnAsk = false;
+    bool lateUnproven = false;
+    ASSERT_TRUE(!BatchWorkerPool::pendingRetry(late, &askThenSpend, &l, []() { return g_spendOnAsk; }, &lateUnproven));
+    ASSERT_EQ(1, l.asks);
+    ASSERT_EQ(1, late.count);
+    ASSERT_EQ(0, late.attempts[0]);
+    ASSERT_TRUE(!lateUnproven);
+}
+
+/* r3, adversary bd5845f5 A3 (the json's input): the freeze's limit update returns FALSE, so encoder 4104 can join after
+ * the census that saw only worker 4100. A4 (the json's input): the census lists worker 4100 and 33 undecidable
+ * descendants 8000..8128, and the 33rd finds the pending list full. A2 sibling: the kill census inside stopAndWaitAll is
+ * cut short by the spent wait. In each case the census does not cover the tree, so it backs no settlement. */
+TEST(BatchWorkerPool, AKillCensusThatIsNotFrozenOrNotWholeProvesNothing)
+{
+    ASSERT_TRUE(BatchWorkerPool::killCensusHolds(true, true));
+    ASSERT_TRUE(!BatchWorkerPool::killCensusHolds(false, true));
+    ASSERT_TRUE(!BatchWorkerPool::killCensusHolds(true, false));
+    ASSERT_TRUE(!BatchWorkerPool::killCensusHolds(false, false));
+
+    BatchWorkerPool::PendingNames full;
+    for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(full, 8000 + 4 * i));
+    ASSERT_TRUE(!BatchWorkerPool::pendingAdd(full, 8128)); /* refused: the caller marks the census incomplete */
+}
+
+/* r3, adversary bd5845f5 A5 (the json's input): a kill census fills all 32 pending entries including 4104, and
+ * NEW_PROCESS(4104) heads the unread port. A kept name is asked by pendingRetry once per probe and never again by the
+ * port or the census in the same probe, so a duplicate cannot re-enter it at attempt 0; once the tree is unproven (an
+ * exhausted name), no name is asked or kept again. */
+TEST(BatchWorkerPool, AKeptOrUnprovenNameIsNotAskedAgainInTheSameProbe)
+{
+    BatchWorkerPool::PendingNames pending;
+    for (int i = 0; i < BatchWorkerPool::PendingNames::capacity - 1; ++i)
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 8000 + 4 * i));
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4104));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(pending, 4104, false));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(pending, 8000, false));
+    ASSERT_TRUE(BatchWorkerPool::shouldAskName(pending, 9999, false));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(BatchWorkerPool::PendingNames(), 4104, true));
+}
+
+/* r3, adversary bd5845f5 A2 (the json's input names the first of two handle waits): no handle poll starts once the
+ * wait is spent. TB-01 sweep over the spend point: with n handles (n = 1, 2, 4, all signaled, Windows events) and the
+ * wait spent from the k-th spent() check on (k = 0..5), at most one check sees it spent and the tree is settled exactly
+ * when the wait outlasts all n polls (k >= n). Elsewhere the handles are not polled and only k = 0 refuses. */
+TEST(BatchWorkerPool, NoHandlePollStartsOnceTheWaitIsSpent)
+{
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>(), alwaysSpent));
+    ASSERT_TRUE(BatchWorkerPool::treeSettled(false, QVector<void*>(), neverSpent));
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(true, QVector<void*>(), neverSpent));
+#ifdef Q_OS_WIN
+    int points = 0;
+    for (int n : { 1, 2, 4 })
+    {
+        QVector<void*> handles;
+        for (int i = 0; i < n; ++i)
+        {
+            HANDLE e = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+            ASSERT_TRUE(e != nullptr);
+            handles.append(e);
+        }
+        for (int k = 0; k <= 5; ++k)
+        {
+            int checks = 0;
+            int spentSeen = 0;
+            const bool settled = BatchWorkerPool::treeSettled(false, handles, [&]() {
+                const bool s = checks++ >= k;
+                if (s) ++spentSeen;
+                return s;
+            });
+            ASSERT_TRUE(spentSeen <= 1);
+            ASSERT_EQ(k >= n, settled);
+            ++points;
+        }
+        for (void *h : handles) CloseHandle(static_cast<HANDLE>(h));
+    }
+    ASSERT_EQ(18, points);
+#endif
+}
+
 /* Adversary e242d87f A1 (the json's input): NEW_PROCESS(4100) was read, NEW_PROCESS(4104) never arrived (Windows does not
  * promise a job's port messages), and both processes have since exited: ActiveProcesses=0, TotalProcesses=2, one name
  * seen. A2 (the json's input): a nested job names 4104 twice and its encoder 4108 never, so three names are seen for

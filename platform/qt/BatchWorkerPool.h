@@ -90,7 +90,17 @@ public:
     /* Asks decide once for each kept pid, until spent(): a decided one leaves the list, an undecided one counts an attempt
      * and leaves after maxAttempts. Returns whether the list is empty (public for tests). */
     static bool pendingRetry( PendingNames &pending, MemberCheck ( *decide )( void *context, quint32 pid ), void *context,
-                              const std::function<bool()> &spent );
+                              const std::function<bool()> &spent, bool *unproven = nullptr );
+    /* r3 (adversary bd5845f5 A1/A3/A4, A2 kill-census sibling): whether the kill census can back a settlement. It can only
+     * when the job was frozen first and every pid it listed was held, decided or kept, before the wait was spent. When it
+     * cannot, the tree is unproven: it is never confirmed gone (public for tests). */
+    static bool killCensusHolds( bool frozen, bool censusComplete );
+    /* r3 (adversary bd5845f5 A5): whether a named pid is asked now. A kept name is asked once per probe by pendingRetry
+     * only; an unproven tree asks nothing more (public for tests). */
+    static bool shouldAskName( const PendingNames &pending, quint32 pid, bool unproven );
+    /* r3 (adversary bd5845f5 A2): treeSettled that starts no handle poll once spent() (public for tests). */
+    static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+                             const std::function<bool()> &spent );
     /* What an OpenProcess failure (Windows error code) says of a named pid. ERROR_INVALID_PARAMETER: no such process, gone.
      * ERROR_ACCESS_DENIED: every member runs as this user, so a pid that the job's census (when it could be read,
      * censusKnown) does not list is a process of someone else's: gone from this job. Anything else: undecided (public for
