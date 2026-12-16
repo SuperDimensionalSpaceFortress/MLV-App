@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2221,8 +2222,8 @@ class ParkedSplitTests(unittest.TestCase):
         def realpath(p, *a, **k):
             return str(root / "target.md") if Path(p).name in ("a.md", "b.md") else real(p, *a, **k)
         with mock.patch.object(render_roadmap.os.path, "realpath", realpath):
-            self.assertTrue(render_roadmap._same_file(root / "a.md", root / "b.md"))
-        self.assertFalse(render_roadmap._same_file(root / "a.md", root / "b.md"))
+            self.assertTrue(render_roadmap._same_file(render_roadmap._resolve(root / "a.md"), render_roadmap._resolve(root / "b.md")))
+        self.assertFalse(render_roadmap._same_file(render_roadmap._resolve(root / "a.md"), render_roadmap._resolve(root / "b.md")))
 
     def test_r3_a3_a10_a_stream_or_control_character_name_is_refused(self) -> None:
         """r3 A3: roadmap.md::$DATA is roadmap.md on NTFS under a spelling no identity check reads. A control character would break the
@@ -2256,15 +2257,15 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(parked.read_bytes(), b"old parked\n")
 
     def interrupted(self, out: Path, parked: Path, restore_failure: BaseException) -> tuple:
-        """The parked write stores b'partial' then raises KeyboardInterrupt; the parked restore raises restore_failure; the main restore
-        succeeds. (raised exception, stderr)."""
+        """The parked write stores the first 7 bytes of its text (a write cut off) then raises KeyboardInterrupt; the parked restore raises
+        restore_failure; the main restore succeeds. (raised exception, stderr)."""
         real, state = Path.write_bytes, {"parked": 0}
 
         def write_bytes(self_path, data):
             if self_path == parked:
                 state["parked"] += 1
                 if state["parked"] == 1:
-                    real(self_path, b"partial")
+                    real(self_path, data[:7])
                     raise KeyboardInterrupt()
                 raise restore_failure
             return real(self_path, data)
@@ -2285,7 +2286,7 @@ class ParkedSplitTests(unittest.TestCase):
                 (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
                 old_main = out.read_bytes()
                 _exc, err = self.interrupted(out, parked, restore_failure)
-                self.assertEqual(parked.read_bytes(), b"partial")
+                self.assertEqual(parked.read_bytes(), b"# MLV-A")
                 self.assertEqual(out.read_bytes(), old_main, "main is restored after the second failure")
                 self.assertEqual(err.split("CHANGED ", 1)[1].strip(), str(parked))
 
@@ -2378,6 +2379,203 @@ class ParkedSplitTests(unittest.TestCase):
         main_text, _parked = render_roadmap.render_split(self.EMPTY, "road`map-parked.md")
         pointer = main_text.split(PARKED_HEADING_LINE, 1)[1]
         self.assertEqual(pointer.count("`") - pointer.count("\\`"), 2, "only the `card-queue.json` code span is left unescaped")
+
+    def test_r3_p4_a1_a_bare_out_follows_the_main_file_s_own_pointer(self) -> None:
+        """r3 pass 4 A1: a bare --out on a split main whose companion was deleted, or rendered under another name, wrote the single file
+        (inline parks, 25687 B). The main file's pointer names its companion, so the pair stays split either way."""
+        for companion in ("roadmap-parked.md", "separate.md"):
+            with self.subTest(companion=companion):
+                code, out, parked, err = self.run_main(self.board(150))
+                self.assertEqual(code, 0, err)
+                target = out.parent / companion
+                if companion == "roadmap-parked.md":
+                    parked.unlink()
+                else:
+                    self.assertEqual(self.cli_again(out, target)[0], 0)
+                    parked.unlink()
+                code, err = self.bare(out)
+                self.assertEqual(code, 0, err)
+                main_text = out.read_bytes().decode("utf-8")
+                self.assertLessEqual(render_roadmap._budget_size(main_text), ROADMAP_BUDGET_BYTES)
+                self.assertIn("Listed in [%s](%s)" % (companion, companion), main_text)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), sorted(["q.json", "roadmap.md", companion]))
+                self.assertEqual(self.bare(out, "--check")[0], 0)
+
+    def test_r3_p4_a2_a_link_changed_after_the_check_cannot_redirect_the_write(self) -> None:
+        """r3 pass 4 A2: the outputs were resolved again at write time, so a parked link switched to the queue after the identity check
+        overwrote the queue. Each output is resolved once; the write goes to the file that was checked."""
+        root = self.tmp_root()
+        out, parked, indep, q = root / "roadmap.md", root / "roadmap-parked.md", root / "indep.md", root / "q.json"
+        indep.write_bytes(b"OLD-P\n")
+        try:
+            os.symlink(indep, parked)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        queue_before = q.read_bytes()
+        real_resolve, calls = render_roadmap._resolve, []
+
+        def resolve(path):
+            result = real_resolve(path)
+            calls.append(path)
+            if Path(path) == parked:   # a second process switches the link once the renderer has looked at it
+                os.remove(parked)
+                os.symlink(q, parked)
+            return result
+        with mock.patch.object(render_roadmap, "_resolve", resolve):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(q.read_bytes(), queue_before)
+        self.assertIn(b"# MLV-App parked product cards", indep.read_bytes())
+
+    def test_r3_p4_a3_an_alias_that_appears_with_the_first_write_is_refused_and_rolled_back(self) -> None:
+        """r3 pass 4 A3: two absent names one file only once the first exists (an 8.3 alias, a case-insensitive name); the second write
+        replaced the first. Before each write the target is checked against the files already written; the first is rolled back."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap-long.md", root / "ROADMA~1.MD"
+        real_samefile = os.path.samefile
+
+        def samefile(a, b):
+            if {Path(a).name, Path(b).name} == {out.name, parked.name}:
+                return out.exists()
+            return real_samefile(a, b)
+        with mock.patch.object(render_roadmap.os.path, "samefile", samefile):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("are one file", err)
+        self.assertIn("no output file was changed", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r3_p4_a5_the_rollback_never_erases_another_writer_s_pair(self) -> None:
+        """r3 pass 4 A5: writer A wrote main; writer B then wrote and verified both files; A's parked open failed before changing a byte.
+        A's rollback compared B's files with A's backup and overwrote both. A file holding bytes this run did not write is left as is."""
+        a, b = self.two_queues()
+        b["rows"][1]["card"] = "PARK-B"
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(a), encoding="utf-8")
+        b_main, b_parked = (t.encode("utf-8") for t in render_roadmap.render_split(b))
+        real = Path.write_bytes
+
+        def write_bytes(self_path, data):
+            if self_path == parked and b"PARK-A" in data:   # A's parked write: B has finished first, then A's open is refused
+                real(out, b_main)
+                real(parked, b_parked)
+                raise PermissionError("sharing violation (test)")
+            return real(self_path, data)
+        with mock.patch.object(Path, "write_bytes", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), (b_main, b_parked))
+        self.assertIn("left as another writer wrote them (not restored): %s, %s" % (parked, out), err)
+
+    def test_r3_p4_a6_absent_unreadable_and_changed_are_told_apart(self) -> None:
+        """r3 pass 4 A6: a created file whose metadata then read 'access denied' looked absent (lexists), so it was left behind under 'no
+        output file was changed'; and a byte-identical file that could not be read back was reported CHANGED."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        real_write, real_read = Path.write_bytes, Path.read_bytes
+
+        def write_bytes(self_path, data):   # case 1: main is created; the parked write is refused
+            if self_path == parked:
+                raise PermissionError("denied (test)")
+            return real_write(self_path, data)
+
+        def read_bytes(self_path):
+            if self_path == out and out.exists():   # once created, the main file cannot be read
+                raise PermissionError("read denied (test)")
+            return real_read(self_path)
+        with mock.patch.object(Path, "write_bytes", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("could not write", err)
+        self.assertIn("(denied (test)); no output file was changed", err)
+        self.assertFalse(out.exists(), "the created main file is removed")
+        parked.write_bytes(b"old-p\n")   # case 2: parked exists; every write and read of it is refused
+
+        def read_bytes2(self_path):
+            if self_path == parked and calls["reads"] > 0:
+                raise PermissionError("read denied (test)")
+            calls["reads"] += self_path == parked
+            return real_read(self_path)
+        calls = {"reads": 0}
+        with mock.patch.object(Path, "write_bytes", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes2):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertNotIn("CHANGED", err)
+        self.assertIn("UNVERIFIED (cannot be read back) %s" % parked, err)
+        self.assertEqual(parked.read_bytes(), b"old-p\n")
+
+    def test_r3_p4_a7_a_second_sigint_during_the_restore_is_held(self) -> None:
+        """r3 pass 4 A7: a second interrupt delivered at the first restore step escaped before any restore or message. SIGINT is held
+        while restoring: every file is restored, the message is printed, then the interrupt is raised."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
+        old_main, old_parked = out.read_bytes(), parked.read_bytes()
+        real, state = Path.write_bytes, {"parked": 0}
+
+        def write_bytes(self_path, data):
+            if self_path == parked:
+                state["parked"] += 1
+                if state["parked"] == 1:
+                    real(self_path, data[:7])   # a write cut off
+                    raise KeyboardInterrupt()
+                signal.raise_signal(signal.SIGINT)   # the second Ctrl+C, during the first restore
+            return real(self_path, data)
+        err, handler_before = io.StringIO(), signal.getsignal(signal.SIGINT)
+        with mock.patch.object(Path, "write_bytes", write_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(state["parked"], 2, "the second interrupt arrived during the parked restore")
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), (old_main, old_parked))
+        self.assertIn("no output file was changed", err.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGINT), handler_before)
+
+    def test_r3_p4_a8_links_are_computed_between_the_resolved_files(self) -> None:
+        """r3 pass 4 A8: abspath folded 'hop/..' before following the link 'hop', so both links named the wrong folder; and on Windows an
+        extended-length spelling of the same volume was refused as another volume."""
+        root = self.tmp_root()
+        (root / "other" / "child").mkdir(parents=True)
+        out = root / "roadmap.md"
+        try:
+            os.symlink(root / "other" / "child", root / "hop", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        spelled = root / "hop" / ".." / "parking.md"
+        actual = Path(os.path.realpath(spelled))   # POSIX: other/parking.md (the link first); Windows reads '..' lexically: parking.md
+        code, err = self.cli_again_code(out, spelled)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(actual.is_file())
+        dest = re.search(r"Listed in \[[^\]]*\]\(([^)]*)\)", out.read_bytes().decode("utf-8")).group(1)
+        self.assertEqual(os.path.normcase(os.path.realpath(root / dest)), os.path.normcase(str(actual)), "the pointer leads to the file")
+        back = re.search(r"in the same run as \[[^\]]*\]\(([^)]*)\)", actual.read_bytes().decode("utf-8")).group(1)
+        self.assertEqual(os.path.normcase(os.path.realpath(actual.parent / back)), os.path.normcase(str(out)), "the link back leads to main")
+        if os.name != "nt":
+            self.assertEqual(dest, "other/parking.md")
+        if os.name == "nt":
+            code, err = self.cli_again_code(out, Path("\\\\?\\" + str(root / "parked.md")))
+            self.assertEqual(code, 0, err)
+            self.assertIn("Listed in [parked.md](parked.md)", out.read_bytes().decode("utf-8"))
+
+    def test_r3_p4_a9_a_name_that_is_not_utf8_is_refused(self) -> None:
+        """r3 pass 4 A9: a POSIX byte name (p\\xff.md, read as a lone surrogate) passed the name check and quote() raised."""
+        root = self.tmp_root()
+        self.assertEqual(render_roadmap._name_problem(Path("p\udcff.md")), "is not valid UTF-8")
+        for argv in (["--out", str(root / "roadmap.md"), "--parked-out", str(root / "p\udcff.md")],
+                     ["--out", str(root / "p\udcff.md"), "--parked-out", str(root / "roadmap.md")]):
+            with self.subTest(argv=argv[1][-8:] + argv[3][-8:]):
+                self.assertIn("is not valid UTF-8", self.refused(root, *argv))
+
+    def test_r3_p4_a10_a_device_or_folder_output_is_refused(self) -> None:
+        """r3 pass 4 A10: NUL, /dev/null or a FIFO keeps no rendered bytes (a FIFO with no reader blocks). Only an absent output or a
+        regular file is written; a folder is refused too."""
+        root = self.tmp_root()
+        (root / "folder.md").mkdir()
+        outputs = [root / "folder.md"] + ([Path("NUL")] if os.name == "nt" else [Path("/dev/null")])
+        for bad in outputs:
+            for argv in (["--out", str(root / "roadmap.md"), "--parked-out", str(bad)], ["--out", str(bad)]):
+                with self.subTest(argv=argv):
+                    self.assertIn("must name a regular file", self.refused(root, *argv))
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["folder.md", "q.json"])
 
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()

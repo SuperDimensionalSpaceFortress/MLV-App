@@ -76,6 +76,7 @@ import argparse
 import hashlib
 import json
 import re
+import signal
 import sys
 import calendar
 from datetime import date, datetime, timedelta
@@ -83,7 +84,7 @@ from fractions import Fraction   # exact instants: a rational number has no prec
 import math
 import os
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 SCHEMA = "mlv-app/card-queue/v1"
 KINDS = ("product", "playback")
@@ -619,21 +620,33 @@ def render_split(data: dict, parked_link: str = "roadmap-parked.md", main_link: 
     return _main_text(_split_at_parked(tier())[0], parked_link, parked), parked
 
 
+def _resolve(path: Path) -> Path:
+    """The file `path` names, resolved ONCE (r3 A3, A4; pass 4 A2, A8): every symbolic link and 8.3 alias in it resolved, an absent tail
+    kept as written, a Windows extended-length prefix dropped where the plain form says the same. main() checks identities on these
+    paths and _write_all writes these same paths, so a link changed between the check and the write cannot redirect a write."""
+    text = os.path.realpath(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\") and text[5:6] == ":":
+        text = text[4:]
+    return Path(text)
+
+
 def _link(target: Path, from_file: Path) -> str:
-    """The relative path from from_file's folder to target (forward slashes). ValueError when there is none (another volume)."""
-    return os.path.relpath(os.path.abspath(target), os.path.dirname(os.path.abspath(from_file))).replace(os.sep, "/")
+    """The relative path from from_file's folder to target (forward slashes), both RESOLVED (_resolve; pass 4 A8: abspath folded
+    'hop/..' before the link 'hop' was followed, so the link named the wrong folder). ValueError when there is none (another volume)."""
+    return os.path.relpath(str(target), os.path.dirname(str(from_file))).replace(os.sep, "/")
 
 
 def _identity(path: Path) -> str:
-    """The file a path names, as far as it can be known before it exists (r3 A3): every symbolic link and 8.3 alias in it resolved, an
-    absent tail kept as written, case-folded on Windows. Two links to one ABSENT target resolve to the same string here, where
-    os.path.samefile raises."""
-    return os.path.normcase(os.path.realpath(path))
+    """The identity of a RESOLVED path (_resolve): case-folded on Windows. Two links to one ABSENT target resolve to the same string,
+    where os.path.samefile raises (r3 A3)."""
+    return os.path.normcase(str(path))
 
 
 def _same_file(a: Path, b: Path) -> bool:
-    """True when a and b name one file: the same resolved path (_identity: one spelling, a symlink, an 8.3 alias, present or absent) or,
-    when both exist, one file on disk (a hard link; r2 A5)."""
+    """True when the RESOLVED paths a and b name one file: the same identity (one spelling, a symlink, an 8.3 alias, present or absent)
+    or, when both exist, one file on disk (a hard link; r2 A5)."""
     if _identity(a) == _identity(b):
         return True
     try:
@@ -643,88 +656,179 @@ def _same_file(a: Path, b: Path) -> bool:
 
 
 def _name_problem(path: Path) -> str:
-    """'' when `path` is a plain file name the renderer may write, else why not (r3 A3, A10). A ':' past the drive names an NTFS stream
-    (roadmap.md::$DATA is roadmap.md itself, under a spelling no identity check reads), and a control character breaks the pointer line;
-    neither is a file name a roadmap needs."""
+    """'' when `path` is a plain file name the renderer may write, else why not (r3 A3, A10; pass 4 A9). A ':' past the drive names an
+    NTFS stream (roadmap.md::$DATA is roadmap.md itself, under a spelling no identity check reads), a control character breaks the
+    pointer line, and a name that is not UTF-8 (a POSIX byte name read as a lone surrogate) has no link text; none is a roadmap's name."""
     rest = str(path)[len(path.drive):]
     if ":" in rest:
         return "holds ':' (an NTFS stream name)"
     if any(ord(c) < 32 or c == "\x7f" for c in str(path)):
         return "holds a control character"
+    try:
+        str(path).encode("utf-8")
+    except UnicodeEncodeError:
+        return "is not valid UTF-8"
     return ""
 
 
-def _differs(target: Path, before: "bytes | None") -> bool:
-    """True unless `target` holds exactly `before` (absent when before is None). Unreadable counts as differing: a file whose bytes
-    cannot be read back is never reported unchanged."""
+def _target_problem(resolved: Path) -> str:
+    """'' when the RESOLVED output is absent or a regular file, else why it is not one (pass 4 A10): a device (NUL, /dev/null) or a FIFO
+    keeps no rendered bytes, and a FIFO with no reader blocks the first read."""
+    if str(resolved).startswith("\\\\.\\"):
+        return "is a device"
+    if os.path.lexists(resolved) and not os.path.isfile(resolved):
+        return "is not a regular file"
+    return ""
+
+
+def _compare(target: Path, before: "bytes | None") -> str:
+    """'same' when `target` holds exactly `before` (is absent when before is None), 'differs' when it observably does not, 'unknown' when
+    it cannot be read (pass 4 A6: an unreadable file is neither reported unchanged nor CHANGED). Absence is read from lstat, which tells
+    'not there' (FileNotFoundError) from 'cannot look' (any other error), where os.path.lexists reads both as absent."""
+    if before is None:
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            return "same"
+        except OSError:
+            return "unknown"
+        return "differs"
     try:
-        if before is None:
-            return os.path.lexists(target)
-        return target.read_bytes() != before
+        now = target.read_bytes()
+    except FileNotFoundError:
+        return "same" if before is None else "differs"
+    except OSError:
+        return "unknown"
+    return "same" if now == before else "differs"
+
+
+def _this_run_wrote(target: Path, data: bytes) -> bool:
+    """True when `target` holds this run's bytes or a prefix of them (a write cut off; an open that truncated), or cannot be read; False
+    when it is absent or holds bytes this run did not write, which another writer put there (pass 4 A5): those are left as they are."""
+    try:
+        now = target.read_bytes()
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
+    return data.startswith(now)
+
+
+class _Collision(OSError):
+    """Two outputs turned out to be one file only once the first was written (an 8.3 alias, a case-insensitive name; pass 4 A3)."""
 
 
 def _write_all(files: list) -> None:
-    """Write every (path, text) in place, or leave every file as it was (r2 A6; pass 2 A1-A3, A6, A8; r3 A4-A7). In place, as the
-    single-file write always was: no staging file (no name to collide with, no longer path), and a hard or symbolic link keeps pointing
-    at the written file. Every path is resolved first (r3 A4), so the old bytes, the write and the restore all act on the file behind a
-    link: a dangling link's new target is removed on failure and the link itself is never unlinked. When a later write fails, or the run
-    is interrupted, every file the run attempted gets its old bytes back if its bytes differ (removed when it did not exist); the message
-    names exactly the files whose bytes still differ afterwards, read back (r3 A6), and an interrupt, even a second one during the
-    restore, is re-raised only after every restore and that message (r3 A5). After a clean write both files are read back (r3 A7): a
-    concurrent writer that changed either one makes this run exit 2, and the digest in the main file's pointer (parked_digest) lets the
-    parity test and --check refuse any pair that was not written together."""
-    names = ", ".join(str(p) for p, _ in files)
-    targets = [(Path(os.path.realpath(path)), text.encode("utf-8")) for path, text in files]
-    try:
-        old = [target.read_bytes() if target.exists() else None for target, _ in targets]
-    except OSError as exc:
-        _die("could not read %s before writing (%s); no output file was changed" % (names, exc))
+    """Write every (shown path, resolved path, text) in place, or leave every file as it was (r2 A6; pass 2 A1-A3, A6, A8; r3 A4-A7;
+    pass 4 A2, A3, A6, A7). In place, as the single-file write always was: no staging file, and a hard or symbolic link keeps pointing at
+    the written file. The paths are main()'s resolved ones, so the old bytes, the write and the restore act on the file behind a link: a
+    dangling link's new target is removed on failure and the link itself is never unlinked. Before each write the file is checked against
+    the outputs already written (an alias that only exists once they do). When a write fails, or the run is interrupted, every file the
+    run attempted is compared with its old bytes and restored where it differs (removed when it did not exist). The message names the
+    files whose bytes still differ (CHANGED) and those that cannot be read back (UNVERIFIED). SIGINT is held while restoring, so a second
+    interrupt neither skips a restore nor the message; it is re-raised after them. After a clean write both files are read back: a writer
+    that changed either one makes this run exit 2. One board writer renders the pair (the hub); the digest in the main file's pointer
+    (parked_digest) is what lets the parity test and --check refuse any committed pair that was not written together."""
+    names = ", ".join(str(shown) for shown, _r, _t in files)
+    targets = [(resolved, text.encode("utf-8")) for _shown, resolved, text in files]
+    old = []
+    for target, _data in targets:
+        try:
+            old.append(target.read_bytes())
+        except FileNotFoundError:
+            old.append(None)
+        except OSError as exc:
+            _die("could not read %s before writing (%s); no output file was changed" % (names, exc))
     attempted = 0
     try:
-        for target, data in targets:
-            attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened reads back unchanged
+        for i, (target, data) in enumerate(targets):
+            for earlier, _d in targets[:i]:
+                try:
+                    alias = os.path.samefile(earlier, target)
+                except OSError:
+                    alias = False
+                if alias:
+                    raise _Collision("%s and %s are one file" % (files[i - 1][0], files[i][0]))
+            attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
             target.write_bytes(data)
     except BaseException as exc:
-        interrupts = [] if isinstance(exc, OSError) else [exc]
-        changed = []
-        for i in reversed(range(attempted)):
-            (target, _data), before = targets[i], old[i]
-            try:
-                if _differs(target, before):
-                    if before is None:
-                        target.unlink()
-                    else:
-                        target.write_bytes(before)
-            except BaseException as again:   # an OSError, or a second interrupt: the other files are still restored
-                if not isinstance(again, OSError):
+        deferred = []
+        try:
+            held = signal.signal(signal.SIGINT, lambda _signum, _frame: deferred.append(KeyboardInterrupt()))
+        except (ValueError, OSError, AttributeError):   # not the main thread: nothing to hold
+            held = None
+        try:
+            interrupts = [] if isinstance(exc, OSError) else [exc]
+            changed, unverified, foreign = [], [], []
+            for i in reversed(range(attempted)):
+                try:
+                    target, before = targets[i][0], old[i]
+                    if _compare(target, before) != "same" and not _this_run_wrote(target, targets[i][1]):
+                        foreign.append(str(files[i][0]))   # another writer's bytes: never overwritten with this run's backup
+                        continue
+                    if _compare(target, before) != "same":
+                        if before is None:
+                            try:
+                                target.unlink()
+                            except FileNotFoundError:
+                                pass
+                        else:
+                            target.write_bytes(before)
+                except BaseException as again:   # an OSError, or an interrupt the handler did not hold: the others are still restored
+                    if not isinstance(again, OSError):
+                        interrupts.append(again)
+                try:
+                    state = _compare(targets[i][0], old[i])
+                except BaseException as again:
                     interrupts.append(again)
-            try:
-                still = _differs(target, before)
-            except BaseException as again:
-                interrupts.append(again)
-                still = True
-            if still:
-                changed.append(str(files[i][0]))
-        why = str(exc) or type(exc).__name__   # a bare KeyboardInterrupt has no text
-        if changed:
-            message = "could not write %s (%s), and restoring the old bytes failed: CHANGED %s" % (names, why, ", ".join(changed))
-        else:
-            message = "could not write %s (%s); no output file was changed" % (names, why)
+                    state = "unknown"
+                if state == "differs":
+                    changed.append(str(files[i][0]))
+                elif state == "unknown":
+                    unverified.append(str(files[i][0]))
+            why = str(exc) or type(exc).__name__   # a bare KeyboardInterrupt has no text
+            if changed or unverified:
+                left = (["CHANGED " + ", ".join(changed)] if changed else []) + (
+                    ["UNVERIFIED (cannot be read back) " + ", ".join(unverified)] if unverified else [])
+                message = "could not write %s (%s), and restoring the old bytes failed: %s" % (names, why, "; ".join(left))
+            else:
+                message = "could not write %s (%s); no output file was changed" % (names, why)
+            if foreign:
+                message += "; left as another writer wrote them (not restored): %s" % ", ".join(foreign)
+            interrupts += deferred
+            if interrupts:
+                print("render_roadmap: " + message, file=sys.stderr)
+        finally:
+            if held is not None:
+                signal.signal(signal.SIGINT, held)
         if interrupts:
-            print("render_roadmap: " + message, file=sys.stderr)
             raise interrupts[0]
         _die(message)
-    for (target, data), (path, _text) in zip(targets, files):
-        if _differs(target, data):
-            _die("%s changed after this run wrote it (another writer?), so the pair on disk may not be one render; re-run" % path)
+    for (target, data), (shown, _r, _t) in zip(targets, files):
+        if _compare(target, data) != "same":
+            _die("%s changed after this run wrote it (another writer?), so the pair on disk may not be one render; re-run" % shown)
 
 
-def _stale(path: Path, text: str) -> str:
-    """'' when `path` holds `text` (LF or CRLF), else the stderr line saying why it does not."""
+def _pointed_companion(main_resolved: Path) -> "Path | None":
+    """The parked file an existing split main file points at (pass 4 A1), resolved against its folder, or None when the file is absent,
+    unreadable or holds no pointer line."""
     try:
-        on_disk = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        text = main_resolved.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = POINTER_DEST_RX.search(text)
+    return main_resolved.parent / unquote(m.group(1)) if m else None
+
+
+# the pointer line _main_text writes, read back for its destination (percent-encoded: no space, '(' or ')' in it)
+POINTER_DEST_RX = re.compile(r"\n## Parked with reason\n\nListed in \[(?:[^\]\\\n]|\\.)*\]\(([^()\s]+)\), rendered from the same "
+                             r"`card-queue\.json` snapshot in the same run \(sha256 [0-9a-f]{64}\)\.\n")
+
+
+def _stale(path: Path, read_from: Path, text: str) -> str:
+    """'' when `read_from` (the resolved `path`) holds `text` (LF or CRLF), else the stderr line saying why it does not."""
+    try:
+        on_disk = read_from.read_bytes().decode("utf-8").replace("\r\n", "\n")
     except OSError:
         return "render_roadmap: %s is missing" % path
     except UnicodeDecodeError:   # (r4 advisory A3) bytes that are not UTF-8 differ from the render: a comparison status, not a traceback
@@ -949,29 +1053,41 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.out is None:
         ap.error("--out is required unless --drain-line")
-    for flag, value in (("--out", args.out), ("--parked-out", args.parked_out)):
-        if value is not None and not value.name:   # (r2 pass 2 A7) "--out=" is Path("."): a folder, not a file
+    def checked(flag: str, value: Path) -> Path:
+        """value resolved once (pass 4 A2), after its name and its target are checked (r3 A3; pass 4 A9, A10)."""
+        if not value.name:   # (r2 pass 2 A7) "--out=" is Path("."): a folder, not a file
             ap.error("%s must name a file" % flag)
-        if value is not None and _name_problem(value):   # (r3 A3) an NTFS stream spelling of another output passes no identity check
+        if _name_problem(value):   # (r3 A3) an NTFS stream spelling of another output passes no identity check
             ap.error("%s must name a plain file: %r %s" % (flag, str(value), _name_problem(value)))
-    if _same_file(args.out, args.card_queue):   # (r2 A5 sibling, pre-existing) the render would overwrite the queue it was read from
+        resolved = _resolve(value)
+        if _target_problem(resolved):
+            ap.error("%s must name a regular file: %s %s" % (flag, value, _target_problem(resolved)))
+        return resolved
+
+    out_r = checked("--out", args.out)
+    queue_r = _resolve(args.card_queue)
+    if _same_file(out_r, queue_r):   # (r2 A5 sibling, pre-existing) the render would overwrite the queue it was read from
         ap.error("--out must name a different file than --card-queue")
     parked_out = args.parked_out
     if parked_out is None:   # (r2 A2) a bare --out on a split pair (the old single-file command) re-renders the pair, never un-splits it
+        # (pass 4 A1) the main file's own pointer names its companion, wherever it is and whether or not it still exists; a main file with
+        # no pointer falls back to <out stem>-parked<out suffix> when that exists
+        parked_out = _pointed_companion(out_r)
         companion = args.out.with_name(args.out.stem + "-parked" + args.out.suffix)
-        if companion.is_file() and not _name_problem(companion):
+        if parked_out is None and companion.is_file():
             parked_out = companion
     if parked_out is not None:
-        if _same_file(parked_out, args.out):
+        parked_r = checked("--parked-out", parked_out)
+        if _same_file(parked_r, out_r):
             ap.error("--parked-out must name a different file than --out")
-        if _same_file(parked_out, args.card_queue):
+        if _same_file(parked_r, queue_r):
             ap.error("--parked-out must name a different file than --card-queue")
         try:
-            links = (_link(parked_out, args.out), _link(args.out, parked_out))
+            links = (_link(parked_r, out_r), _link(out_r, parked_r))
         except ValueError:   # (r2 A7) os.path.relpath across two volumes
             ap.error("--out and --parked-out need a relative link between them (same volume): %s, %s" % (args.out, parked_out))
         main_text, parked_text = render_split(data, *links)
-        files = [(args.out, main_text), (parked_out, parked_text)]
+        files = [(args.out, out_r, main_text), (parked_out, parked_r, parked_text)]
         if _budget_size(main_text) > ROADMAP_BUDGET_BYTES:
             # (r3 A1, A2) never written: the hosted parity test refuses it, and a smaller tier could drop an open owner row the single
             # file (the drift detector's render) lists. The pointer costs more than a short parked section, or the open table alone is over.
@@ -981,9 +1097,9 @@ def main(argv: list[str] | None = None) -> int:
             print("render_roadmap: warning: %s is over its %d-byte budget at the narrowest note width %d; the note cut dropped "
                   "no line" % (parked_out, PARKED_BUDGET_BYTES, PARKED_NOTE_WIDTHS[-1]), file=sys.stderr)
     else:
-        files = [(args.out, render(data))]
+        files = [(args.out, out_r, render(data))]
     if args.check:
-        problems = [p for p in (_stale(path, text) for path, text in files) if p]
+        problems = [p for p in (_stale(*f) for f in files) if p]
         if len(files) == 2 and not problems and _stale(*files[0]):   # (r3 A7) main read again after parked: both reads saw one pair
             problems.append("render_roadmap: %s changed during the check (another writer?); re-run --check" % files[0][0])
         for p in problems:
