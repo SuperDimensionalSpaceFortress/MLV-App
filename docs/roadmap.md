@@ -110,4 +110,4 @@ does not drain (queued >= landed)
 
 ## Parked with reason
 
-Listed in [roadmap-parked.md](roadmap-parked.md), rendered from the same `card-queue.json` snapshot in the same run.
+Listed in [roadmap-parked.md](roadmap-parked.md), rendered from the same `card-queue.json` snapshot in the same run (sha256 56e27cdbf0e53838755927ec7a48ee143df4de1c0d3e16969c8effd59564b98a).

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -33,6 +34,10 @@ _spec.loader.exec_module(render_roadmap)
 
 def load_fixture() -> dict:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+# (ROADMAP-RENDER-PARKED-SPLIT-1 r3 A8) the parked heading as its physical line: a scope note may hold the same words mid-line
+PARKED_HEADING_LINE = "\n## Parked with reason\n"
 
 
 def row(card: str, state: str, stamp: str, kind: str = "product", priority: int = 3, **extra) -> dict:
@@ -97,7 +102,7 @@ class OpenTableTests(unittest.TestCase):
 class ParkedSectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = render_roadmap.render(load_fixture())
-        self.section = self.text.split("## Parked with reason")[1]
+        self.section = self.text.split(PARKED_HEADING_LINE)[1]
 
     def test_lists_only_parked_product_rows(self) -> None:
         self.assertIn("PARKED-E", self.section)
@@ -115,7 +120,7 @@ class ParkedSectionTests(unittest.TestCase):
     def test_a_short_note_is_kept_whole_and_an_empty_one_says_so(self) -> None:
         data = load_fixture()
         data["rows"].append(row("PARKED-SHORT", "parked", "2026-10-02T00:00:00Z", notes="line one\nline two"))
-        section = render_roadmap.render(data).split("## Parked with reason")[1]
+        section = render_roadmap.render(data).split(PARKED_HEADING_LINE)[1]
         self.assertIn("line one line two", section)
         self.assertIn("(no note)", section)
 
@@ -160,7 +165,7 @@ class ScopeNoteTests(unittest.TestCase):
         open_part, rest = text.split("## Drain")
         self.assertIn(SCOPE_NOTE_LINE, open_part)
         self.assertLess(open_part.index(SCOPE_NOTE_LINE), open_part.index("| P | card |"))
-        self.assertIn(SCOPE_NOTE_LINE, rest.split("## Parked with reason")[1])
+        self.assertIn(SCOPE_NOTE_LINE, rest.split(PARKED_HEADING_LINE)[1])
 
     def test_note_text_is_data_so_the_not_deferred_clause_survives_verbatim(self) -> None:
         text = render_roadmap.render(self.with_notes(SCOPE_NOTE))
@@ -575,7 +580,7 @@ class OwnerAskTests(unittest.TestCase):
     def test_parked_owner_asks_section_lists_reason_and_age(self) -> None:
         text = render_roadmap.render(self.owner_board())
         self.assertIn("## Parked owner asks", text)
-        section = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        section = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
         self.assertIn("- OWNER-UNC-PARKED (P3, unclassified): parked 10 d (since 2026-10-13): INTAKE-GUARD 2026-10-13", section)
         # the park age counts from pinned_utc when the row has one (the hub's -Set park), else from source_ledger_stamp
         self.assertIn("- OWNER-PROD-PARKED (P6, product): parked 3 d (since 2026-10-20): throughput swarm 3", section)
@@ -589,7 +594,7 @@ class OwnerAskTests(unittest.TestCase):
         self.assertNotIn("x" * 98, line)
 
     def test_an_owner_ask_is_not_listed_twice(self) -> None:
-        reason = render_roadmap.render(self.owner_board()).split("## Parked with reason")[1]
+        reason = render_roadmap.render(self.owner_board()).split(PARKED_HEADING_LINE)[1]
         self.assertNotIn("OWNER-UNC-PARKED", reason)
         self.assertNotIn("OWNER-PROD-PARKED", reason)
         self.assertIn("PARKED-E", reason)
@@ -606,8 +611,8 @@ class OwnerAskTests(unittest.TestCase):
                 notes="design r1 says no", resolution="no_go"),
         ]
         text = render_roadmap.render(data)
-        asks = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
-        reason = text.split("## Parked with reason")[1]
+        asks = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
+        reason = text.split(PARKED_HEADING_LINE)[1]
         for card in ("OWNER-DONE-PARKED", "OWNER-SUPERSEDED-PARKED", "OWNER-PRODUCT-NOGO"):
             self.assertNotIn(card, asks)
         # a resolved owner ask of another kind is tooling churn like any other: counted on one line, not listed one by one
@@ -622,7 +627,7 @@ class OwnerAskTests(unittest.TestCase):
                 "rows": [row("OWNER-1", "parked", stamp, kind="product", origin="owner", notes=notes, **extra)]}
 
     def owed(self, data: dict) -> str:
-        return render_roadmap.render(data).split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        return render_roadmap.render(data).split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
 
     def test_a1_an_unfinished_ask_naming_done_or_a_closed_card_stays_owed(self) -> None:
         for notes in ("waits for #123 to be done", "not DONE yet; waits for #123", "until it has shipped",
@@ -745,7 +750,7 @@ class R2AdversaryTests(unittest.TestCase):
         return row(card, "parked", extra.pop("stamp", "2026-10-20T00:00:00Z"), origin="owner", notes=notes, **extra)
 
     def owed(self, data: dict) -> str:
-        return render_roadmap.render(data).split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        return render_roadmap.render(data).split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
 
     def load_code(self, data: dict) -> tuple[int, str]:
         p = Path(self.tmp.name) / "q.json"
@@ -820,7 +825,7 @@ class R2AdversaryTests(unittest.TestCase):
     def test_a3_112_parked_owner_rows_with_100_char_notes_fit_the_budget(self) -> None:
         text = render_roadmap.render(self.adversary_a3_board())
         self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
-        owed = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        owed = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
         self.assertEqual(sum(1 for l in owed.splitlines() if l.startswith("- OWNER-")), render_roadmap.OWNER_LIST_MAX)
         self.assertIn("- ... and %d more owner asks parked (card-queue.json)" % (112 - render_roadmap.OWNER_LIST_MAX), owed)
 
@@ -1064,7 +1069,7 @@ class R3Tests(unittest.TestCase):
     def test_a1_the_collapsed_owner_line_is_no_longer_than_the_placeholder(self) -> None:
         self.assertLessEqual(len(render_roadmap.OWNER_COLLAPSED_LINE), len("- (no owner ask is parked)"))
         text = render_roadmap.render(self.a1_board(row("OWNER-1", "parked", self.STAMP, kind="hub-tooling", origin="owner")))
-        owed = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        owed = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
         self.assertEqual([l for l in owed.splitlines() if l], [render_roadmap.OWNER_COLLAPSED_LINE])
 
     def test_a1_a_board_that_fits_still_lists_its_owner_asks(self) -> None:
@@ -1814,7 +1819,7 @@ class R4BudgetTests(unittest.TestCase):
                 self.assertEqual(render_roadmap._budget_size(text), self.crlf_size(text))
 
 
-PARKED_LINE_RX = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9._-]*) \(P\d+[,)]", re.MULTILINE)
+PARKED_LINE_RX = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9._-]*) \(P-?\d+[,)]", re.MULTILINE)   # (r3 A8) P-1 is a priority too
 
 
 class ParkedSplitTests(unittest.TestCase):
@@ -1839,7 +1844,8 @@ class ParkedSplitTests(unittest.TestCase):
         """main() with --out roadmap.md --parked-out roadmap-parked.md in a temp dir: (exit code, main path, parked path, stderr)."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        q, out, parked = Path(tmp.name) / "q.json", Path(tmp.name) / "roadmap.md", Path(tmp.name) / "roadmap-parked.md"
+        root = Path(os.path.realpath(tmp.name))   # (r3 A4) the renderer writes through resolved paths; the write mocks compare these
+        q, out, parked = root / "q.json", root / "roadmap.md", root / "roadmap-parked.md"
         q.write_text(json.dumps(data), encoding="utf-8")
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -1879,7 +1885,9 @@ class ParkedSplitTests(unittest.TestCase):
 
     def test_the_main_file_does_not_grow_with_the_parked_backlog(self) -> None:
         """Once the parked backlog pushes the single file past its budget the tier stops changing, so the main file is constant."""
-        mains = [render_roadmap.render_split(self.board(n, owner_open_n=10))[0] for n in (150, 1000, 3000)]
+        # (r3 A9) the pointer's digest names each parked file; everything else, and the size, is constant
+        mains = [re.sub(r"sha256 [0-9a-f]{64}", "sha256 <digest>", render_roadmap.render_split(self.board(n, owner_open_n=10))[0])
+                 for n in (150, 1000, 3000)]
         self.assertEqual(mains[0], mains[1])
         self.assertEqual(mains[1], mains[2])
         for n in (0, 10, 60, 150, 1000):
@@ -2056,7 +2064,8 @@ class ParkedSplitTests(unittest.TestCase):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertNotIn("no output file was changed", err)
-        self.assertIn(str(out), err.split("CHANGED ", 1)[1])   # the parked restore fails here too, so both are named
+        # (r3 A6) the parked write failed before it changed a byte, so only the main file is named
+        self.assertEqual(err.split("CHANGED ", 1)[1].strip(), str(out))
 
     def test_a6_pass2_a_linked_output_is_written_through_the_link(self) -> None:
         """r2 pass 2 A6: the single-file write updated the file behind a hard link; a replace would have cut the link."""
@@ -2079,21 +2088,55 @@ class ParkedSplitTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("must name a file", err.getvalue())
 
-    def test_a4_pass2_a_single_file_that_fits_gives_a_main_file_that_fits(self) -> None:
-        """r2 pass 2 A4: the pointer line costs more than an empty parked section, so a single file a few bytes under budget gave a main
-        file over it. Swept across the budget edge: open product rows with long chains, no parks, no scope notes."""
-        edge_seen = 0
-        for n in range(60, 90):
-            rows = [row("CARD-%03d-%s" % (i, "A" * 95), "queued", "2026-11-01", priority=1, order_chain={"chain": "X" * 90, "index": 1})
-                    for i in range(n)]
-            data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T15:09:35Z", "rows": rows}
-            single = render_roadmap._budget_size(render_roadmap.render(data))
-            main = render_roadmap._budget_size(render_roadmap.render_split(data)[0])
-            if single <= ROADMAP_BUDGET_BYTES:
-                with self.subTest(open_rows=n, single=single):
-                    self.assertLessEqual(main, ROADMAP_BUDGET_BYTES)
-                edge_seen += single > ROADMAP_BUDGET_BYTES - 200
-        self.assertGreater(edge_seen, 0, "the sweep must reach a single file within 200 bytes of the budget")
+    @staticmethod
+    def edge_board(n: int, last_chain: str, with_owner: bool) -> dict:
+        """n open product rows with long chains, no parks, no scope notes (r2 pass 2 A4); the last chain empty is A1's accepted board,
+        and one open owner ask of another kind appended is A2's board."""
+        rows = [row("CARD-%03d-%s" % (i, "A" * 95), "queued", "2026-11-01", priority=1,
+                    order_chain={"chain": last_chain if i == n - 1 else "X" * 90, "index": 1}) for i in range(n)]
+        if with_owner:
+            rows.append({"card": "OWNER-1", "kind": "hub-tooling", "origin": "owner", "state": "queued", "priority": 1,
+                         "source_ledger_stamp": "2026-11-01"})
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T15:09:35Z", "rows": rows}
+
+    def edge_boards(self) -> list:
+        return [self.edge_board(n, c, o) for n in range(60, 90) for c in ("X" * 90, "") for o in (False, True)]
+
+    def test_r3_a1_a2_the_main_file_is_render_s_tier_and_never_written_over_budget(self) -> None:
+        """r3 A1, A2: at the budget edge the r2 fallback picked another tier, which still gave a main file over budget (A1: one empty
+        chain) or dropped an open owner row the single file lists (A2: the drift detector then reads an added card). Now the main file is
+        always render()'s tier above the parked heading, and a main file over budget is refused (exit 2) with nothing written. Swept over
+        every edge board: both outcomes must be seen, and in each the open table equals the single file's."""
+        outcomes = {0: 0, 2: 0}
+        for i, data in enumerate(self.edge_boards()):
+            single = render_roadmap.render(data)
+            main_text, _parked = render_roadmap.render_split(data)
+            with self.subTest(board=i):
+                self.assertEqual(main_text.split(PARKED_HEADING_LINE)[0], single.split(PARKED_HEADING_LINE)[0])
+                self.assertEqual(sorted(table_cards(main_text)), sorted(table_cards(single)))
+                code, out, parked, err = self.run_main(data)
+                outcomes[code] = outcomes.get(code, 0) + 1
+                if render_roadmap._budget_size(main_text) <= ROADMAP_BUDGET_BYTES:
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(out.read_bytes().decode("utf-8"), main_text)
+                else:
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("over its 20000-byte budget", err)
+                    self.assertIn("no output file was changed", err)
+                    self.assertFalse(out.exists() or parked.exists())
+        self.assertGreater(outcomes[0], 0)
+        self.assertGreater(outcomes[2], 0, "the sweep must reach a board whose main file is over budget")
+        # A1's exact board: a single file that fits, whose main file is over in every tier
+        a1 = self.edge_board(74, "", False)
+        self.assertLessEqual(render_roadmap._budget_size(render_roadmap.render(a1)), ROADMAP_BUDGET_BYTES)
+        self.assertEqual(self.run_main(a1)[0], 2)
+
+    def test_r3_a2_the_owner_row_the_single_file_lists_is_never_dropped_from_the_main_file(self) -> None:
+        """r3 A2's exact board: 73 product rows, the last with an empty chain, plus OWNER-1 of another kind."""
+        board = self.edge_board(73, "", True)
+        single = render_roadmap.render(board)
+        self.assertIn("OWNER-1", table_cards(single))
+        self.assertIn("OWNER-1", table_cards(render_roadmap.render_split(board)[0]))
 
     def cli_again_code(self, out: Path, parked: Path, *extra: str) -> tuple:
         """cli_again, with a SystemExit (a _die or argparse refusal) read as its exit code: (exit code, stderr)."""
@@ -2141,6 +2184,206 @@ class ParkedSplitTests(unittest.TestCase):
 
     def test_the_renderer_and_the_parity_test_share_the_parked_budget(self) -> None:
         self.assertEqual(render_roadmap.PARKED_BUDGET_BYTES, _parity.PARKED_BUDGET_BYTES)
+
+    EMPTY = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T14:00:00Z", "rows": []}
+
+    def tmp_root(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name))
+        (root / "q.json").write_text(json.dumps(self.EMPTY), encoding="utf-8")
+        return root
+
+    def refused(self, root: Path, *argv: str) -> str:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            render_roadmap.main(["--card-queue", str(root / "q.json"), *argv])
+        self.assertEqual(raised.exception.code, 2, err.getvalue())
+        return err.getvalue()
+
+    def test_r3_a3_two_links_to_one_absent_file_are_one_output(self) -> None:
+        """r3 A3: two symlinks to the same ABSENT target passed (samefile raises before the target exists); both writes hit one file."""
+        root = self.tmp_root()
+        try:
+            os.symlink(root / "target.md", root / "roadmap.md")
+            os.symlink(root / "target.md", root / "roadmap-parked.md")
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        err = self.refused(root, "--out", str(root / "roadmap.md"), "--parked-out", str(root / "roadmap-parked.md"))
+        self.assertIn("--parked-out must name a different file than --out", err)
+        self.assertFalse((root / "target.md").exists())
+
+    def test_r3_a3_identity_is_the_resolved_path_on_every_host(self) -> None:
+        """r3 A3 without symlink rights: the identity is os.path.realpath's, so two spellings it resolves to one absent file are one."""
+        root = self.tmp_root()
+        real = os.path.realpath
+
+        def realpath(p, *a, **k):
+            return str(root / "target.md") if Path(p).name in ("a.md", "b.md") else real(p, *a, **k)
+        with mock.patch.object(render_roadmap.os.path, "realpath", realpath):
+            self.assertTrue(render_roadmap._same_file(root / "a.md", root / "b.md"))
+        self.assertFalse(render_roadmap._same_file(root / "a.md", root / "b.md"))
+
+    def test_r3_a3_a10_a_stream_or_control_character_name_is_refused(self) -> None:
+        """r3 A3: roadmap.md::$DATA is roadmap.md on NTFS under a spelling no identity check reads. A control character would break the
+        pointer line (A10 sibling). Both refuse (exit 2) and write nothing; a drive letter is still a drive."""
+        root = self.tmp_root()
+        for argv in (["--out", str(root / "roadmap.md"), "--parked-out", str(root / "roadmap.md::$DATA")],
+                     ["--out", str(root / "roadmap.md:alt"), "--parked-out", str(root / "p.md")],
+                     ["--out", str(root / "road\nmap.md"), "--parked-out", str(root / "p.md")],
+                     ["--out", str(root / "roadmap.md"), "--parked-out", str(root / "p\x1b.md")]):
+            with self.subTest(argv=argv):
+                self.assertIn("must name a plain file", self.refused(root, *argv))
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+        self.assertEqual(render_roadmap._name_problem(Path("C:/x/roadmap.md")), "")
+
+    def test_r3_a4_a_dangling_link_output_is_restored_as_a_link(self) -> None:
+        """r3 A4: a dangling symlink output was backed up as absent, and a failed parked write then unlinked the LINK and left the new
+        target. Now the write acts on the resolved target: the failure removes target.md and the link is still there, still dangling."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        try:
+            os.symlink(root / "target.md", out)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        parked.write_bytes(b"old parked\n")
+        with mock.patch.object(Path, "write_bytes", self.failing_write(parked, PermissionError("denied (test)"))):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2, err)
+        self.assertIn("no output file was changed", err)
+        self.assertTrue(out.is_symlink())
+        self.assertFalse((root / "target.md").exists())
+        self.assertEqual(parked.read_bytes(), b"old parked\n")
+
+    def interrupted(self, out: Path, parked: Path, restore_failure: BaseException) -> tuple:
+        """The parked write stores b'partial' then raises KeyboardInterrupt; the parked restore raises restore_failure; the main restore
+        succeeds. (raised exception, stderr)."""
+        real, state = Path.write_bytes, {"parked": 0}
+
+        def write_bytes(self_path, data):
+            if self_path == parked:
+                state["parked"] += 1
+                if state["parked"] == 1:
+                    real(self_path, b"partial")
+                    raise KeyboardInterrupt()
+                raise restore_failure
+            return real(self_path, data)
+        err = io.StringIO()
+        with mock.patch.object(Path, "write_bytes", write_bytes), contextlib.redirect_stderr(err), \
+                self.assertRaises(KeyboardInterrupt) as raised:
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        return raised.exception, err.getvalue()
+
+    def test_r3_a5_an_interrupt_still_reports_the_file_left_changed_and_restores_the_rest(self) -> None:
+        """r3 A5: the interrupt was re-raised before the CHANGED diagnostic, and a second interrupt during the restore skipped the other
+        files. Both restore failures (an OSError, a second KeyboardInterrupt) now name the parked file, restore main, then re-raise."""
+        for restore_failure in (PermissionError("restore denied (test)"), KeyboardInterrupt()):
+            with self.subTest(restore_failure=type(restore_failure).__name__):
+                code, out, parked, err = self.run_main(self.board(10))
+                self.assertEqual(code, 0, err)
+                newer = self.board(12)
+                (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+                old_main = out.read_bytes()
+                _exc, err = self.interrupted(out, parked, restore_failure)
+                self.assertEqual(parked.read_bytes(), b"partial")
+                self.assertEqual(out.read_bytes(), old_main, "main is restored after the second failure")
+                self.assertEqual(err.split("CHANGED ", 1)[1].strip(), str(parked))
+
+    def test_r3_a6_a_file_whose_open_failed_is_not_reported_changed(self) -> None:
+        """r3 A6: parked was marked touched before its open, so an unchanged parked file (read-only, every write refused before it
+        truncated) was reported CHANGED. Now only files whose bytes still differ, read back, are named."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
+        before = (out.read_bytes(), parked.read_bytes())
+        real = Path.write_bytes
+
+        def write_bytes(self_path, data):
+            if self_path == parked:
+                raise PermissionError("read-only (test)")
+            return real(self_path, data)
+        with mock.patch.object(Path, "write_bytes", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("no output file was changed", err)
+        self.assertNotIn("CHANGED", err)
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+
+    def two_queues(self) -> tuple:
+        """r3 A7's queues A and B (one generated_utc): A has OPEN-A queued and PARK-A parked, B has OPEN-B queued and PARK-A parked."""
+        def q(open_card, park_card):
+            return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T14:00:00Z",
+                    "rows": [row(open_card, "queued", "2026-09-01", priority=1), row(park_card, "parked", "2026-09-01", priority=1)]}
+        return q("OPEN-A", "PARK-A"), q("OPEN-B", "PARK-A")
+
+    def test_r3_a7_a_writer_whose_pair_another_writer_changed_exits_2(self) -> None:
+        """r3 A7: two writers interleaved left a pair from neither, and both exited 0. Each writer now reads its pair back: one whose main
+        file another writer replaced after it was written exits 2."""
+        a, b = self.two_queues()
+        code, out, parked, err = self.run_main(a)
+        self.assertEqual(code, 0, err)
+        b_main = render_roadmap.render_split(b)[0].encode("utf-8")
+        real = Path.write_bytes
+
+        def write_bytes(self_path, data):
+            real(self_path, data)
+            if self_path == parked:   # the other writer's main lands after this run's parked write
+                real(out, b_main)
+        with mock.patch.object(Path, "write_bytes", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("changed after this run wrote it", err)
+
+    def test_r3_a7_check_reads_one_pair(self) -> None:
+        """r3 A7: --check read main from one pair and parked from the next; B's parked bytes equal A's, so both reads matched A. The main
+        file is read again after the parked file, and a change between the reads is a failed check."""
+        a, b = self.two_queues()
+        code, out, parked, err = self.run_main(a)
+        self.assertEqual(code, 0, err)
+        b_main, b_parked = (t.encode("utf-8") for t in render_roadmap.render_split(b))
+        self.assertEqual(b_parked, parked.read_bytes(), "the A7 shape: B's parked file is A's, byte for byte")
+        real_read, state = Path.read_bytes, {"done": False}
+
+        def read_bytes(self_path):
+            if self_path == parked and not state["done"]:   # writer B finishes both writes between the checker's two reads
+                state["done"] = True
+                out.write_bytes(b_main)
+                parked.write_bytes(b_parked)
+            return real_read(self_path)
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            code, err = self.cli_again(out, parked, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("changed during the check", err)
+
+    def test_r3_a9_the_pointer_carries_the_parked_file_digest(self) -> None:
+        """r3 A9: the same-run proof was the generated_from text only (whole seconds). The pointer now carries the sha256 of the parked
+        text, so a pair mixed from two same-second renders names other bytes; the CRLF checkout of the parked file has the same digest."""
+        a, b = self.two_queues()
+        main_a, parked_a = render_roadmap.render_split(a)
+        b["rows"][1]["card"] = "PARK-B"
+        _main_b, parked_b = render_roadmap.render_split(b)
+        self.assertIn("(sha256 %s)." % hashlib.sha256(parked_a.encode("utf-8")).hexdigest(), main_a)
+        self.assertNotIn(render_roadmap.parked_digest(parked_b), main_a)
+        self.assertEqual(render_roadmap.parked_digest(parked_a.replace("\n", "\r\n")), render_roadmap.parked_digest(parked_a))
+        tail = main_a.split(PARKED_HEADING_LINE, 1)[1]
+        self.assertIsNotNone(_parity.POINTER_RX.fullmatch(tail), tail)
+        _parity.RoadmapQueueParityTests().assert_split_pair(main_a, parked_a)
+        with self.assertRaises(AssertionError):
+            _parity.RoadmapQueueParityTests().assert_split_pair(main_a, parked_b)
+
+    def test_r3_a10_a_backtick_or_angle_bracket_in_a_name_is_escaped_in_the_label(self) -> None:
+        """r3 A10: a backtick in the parked file name opened a code span that swallowed the link's closing bracket and destination."""
+        self.assertEqual(render_roadmap._md_link("road`map-parked.md"), "[road\\`map-parked.md](road%60map-parked.md)")
+        self.assertEqual(render_roadmap._md_link("a<b>.md"), "[a\\<b>.md](a%3Cb%3E.md)")
+        main_text, _parked = render_roadmap.render_split(self.EMPTY, "road`map-parked.md")
+        pointer = main_text.split(PARKED_HEADING_LINE, 1)[1]
+        self.assertEqual(pointer.count("`") - pointer.count("\\`"), 2, "only the `card-queue.json` code span is left unescaped")
+
+    def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
+        root = self.tmp_root()
+        (root / "q.json").write_text(json.dumps(dict(self.EMPTY, rows=[row("OPEN-A", "queued", "2026-09-01", priority=True)])),
+                                     encoding="utf-8")
+        self.assertIn("non-integer priority", self.refused(root, "--out", str(root / "roadmap.md")))
 
 
 GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)

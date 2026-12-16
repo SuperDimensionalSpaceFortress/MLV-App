@@ -25,6 +25,7 @@ isolation instead.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -50,6 +51,10 @@ ROADMAP_BUDGET_BYTES = 20000
 PARKED_PATH = REPO_ROOT / "docs" / "roadmap-parked.md"
 PARKED_BUDGET_BYTES = 25000
 PARKED_LINK = "[roadmap-parked.md](roadmap-parked.md)"
+PARKED_HEADING_LINE = "\n## Parked with reason\n"
+# (r3 A8, A9) the whole parked section of docs/roadmap.md: one pointer line carrying the sha256 of docs/roadmap-parked.md's LF text
+POINTER_RX = re.compile(r"\nListed in " + re.escape(PARKED_LINK) + r", rendered from the same `card-queue\.json` snapshot in the same "
+                        r"run \(sha256 ([0-9a-f]{64})\)\.\n")
 
 
 def _roadmap_rows() -> list[tuple[str, str]]:
@@ -101,16 +106,42 @@ class RoadmapQueueParityTests(unittest.TestCase):
         )
 
     def test_parked_section_is_its_own_file_rendered_in_the_same_run(self) -> None:
-        """The roadmap points at the parked file, and both carry the same generated_from line, so a one-sided re-render is caught."""
-        text = ROADMAP_PATH.read_text(encoding="utf-8")
-        parked = PARKED_PATH.read_text(encoding="utf-8")
-        self.assertIn(PARKED_LINK, text.split("## Parked with reason", 1)[1])
-        self.assertEqual(GENERATED_FROM_RX.findall(parked), GENERATED_FROM_RX.findall(text))
-        self.assertIn("tools/coordination/render_roadmap.py", parked)
-        self.assertEqual(parked.count("\n## Parked with reason\n"), 1)
-        self.assertIn("gitignored", parked)
-        self.assertNotRegex(text.split("## Parked with reason", 1)[1], r"(?m)^- [A-Za-z0-9][A-Za-z0-9._-]* \(P\d+",
+        """The roadmap points at the parked file and carries the sha256 of its text, so a one-sided re-render, or a pair mixed from two
+        renders with the same generated_from second, is caught (ROADMAP-RENDER-PARKED-SPLIT-1 r3 A9)."""
+        self.assert_split_pair(ROADMAP_PATH.read_text(encoding="utf-8"), PARKED_PATH.read_text(encoding="utf-8"))
+
+    def assert_split_pair(self, text: str, parked: str) -> None:
+        """(r3 A8) The heading is located as its physical line, never as a substring (a scope note may hold the words), and the main
+        file's parked section is exactly the pointer line: no row, signed priority or not, can stay behind it."""
+        self.assertEqual(text.count(PARKED_HEADING_LINE), 1, "docs/roadmap.md must hold the parked heading line exactly once")
+        tail = text.split(PARKED_HEADING_LINE, 1)[1]
+        self.assertNotRegex(tail, r"(?m)^- [A-Za-z0-9][A-Za-z0-9._-]* \(P-?\d+",
                             "a parked row is left in docs/roadmap.md: render with --parked-out docs/roadmap-parked.md")
+        pointer = POINTER_RX.fullmatch(tail)
+        self.assertIsNotNone(pointer, "the parked section of docs/roadmap.md must be the one pointer line, got %r" % tail[:300])
+        self.assertEqual(pointer.group(1), hashlib.sha256(parked.encode("utf-8")).hexdigest(),
+                         "docs/roadmap-parked.md is not the file rendered with docs/roadmap.md: re-render both")
+        self.assertEqual(GENERATED_FROM_RX.findall(parked), GENERATED_FROM_RX.findall(text))
+        self.assertEqual(len(GENERATED_FROM_RX.findall(parked)), 1)
+        self.assertIn("tools/coordination/render_roadmap.py", parked)
+        self.assertEqual(parked.count(PARKED_HEADING_LINE), 1)
+        self.assertIn("gitignored", parked)
+
+    def test_r3_the_pair_check_reads_the_physical_heading_and_the_digest(self) -> None:
+        """r3 A8, A9: in-memory pairs the committed files never hold."""
+        parked = "# MLV-App parked product cards\n\ngitignored tools/coordination/render_roadmap.py\n\ngenerated_from: 2026-12-16T14:00:00Z\n\n" \
+                 "## Parked with reason\n\n- PARK-1 (P1): owed\n"
+        main = ("generated_from: 2026-12-16T14:00:00Z\n\n**Scope.** ## Parked with reason\n\n## Drain\n\n## Parked with reason\n\nListed in "
+                "%s, rendered from the same `card-queue.json` snapshot in the same run (sha256 %s).\n" % (
+                    PARKED_LINK, hashlib.sha256(parked.encode("utf-8")).hexdigest()))
+        self.assert_split_pair(main, parked)   # a scope note holding the heading words is not the heading
+        other = parked.replace("PARK-1", "PARK-2")   # same generated_from second, other rows
+        with self.assertRaises(AssertionError):
+            self.assert_split_pair(main, other)
+        with self.assertRaises(AssertionError):   # a row with a signed priority left behind the pointer
+            self.assert_split_pair(main + "- OWNER-1 (P-1, owner ask, done): shipped\n", parked)
+        with self.assertRaises(AssertionError):
+            self.assert_split_pair(main.replace("## Parked with reason\n\nListed", "## Parked with reasons\n\nListed"), parked)
 
     def test_roadmap_states_macos_compilation_is_not_deferred(self) -> None:
         """sol r1 blocker on #670: the rendered roadmap must say compilation is NOT deferred."""
