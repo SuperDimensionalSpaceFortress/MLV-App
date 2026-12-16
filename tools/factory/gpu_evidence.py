@@ -109,8 +109,8 @@ def fixture(folder, binding, attempt=None):
         profile_raw = _read_verified(profile, row['profile'])
         log_raw = _read_verified(log, row['log'])
         receipt_raw = _read_verified(receipt, row['sidecar'])
-        require(receipt_raw.decode('utf-8') == recipe_for(mode, method == 'mean'), 'changed evidence')
-        text = log_raw.decode('utf-8')
+        require(receipt_raw.decode('utf-8').replace('\r\n', '\n') == recipe_for(mode, method == 'mean'), 'changed evidence')
+        text = log_raw.decode('utf-8').replace('\r\n', '\n')
         require(f"disoAveraging={int(method == 'mean')} " in text and
                 'DONE input exported=16 skipped=0' in text and
                 f" la={int(mode != 'off')}" in row['levels'], 'wrong mode')
