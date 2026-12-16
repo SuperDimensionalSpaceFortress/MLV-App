@@ -452,32 +452,90 @@ class GeneratorTests(_GeneratorCase):
                 self.refused(proc, "REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE")
                 self.assertFalse(out.exists())
 
-    def test_bytes_that_are_not_the_committed_blob_are_refused_before_they_are_hashed_read_or_validated(self) -> None:
-        # adversary A3 on cc0944cb: the spec's bytes were written to a temp file, hashed there, and re-read from that pathname (by PowerShell, then again by
-        # Python), so other bytes than the committed blob could supply the hash, the values or the validation. The generator now reads each blob ONCE into memory
-        # and proves those bytes ARE the committed blob (git's own object id over them) before it uses them. A git replace ref is the deterministic stand-in for
-        # "the bytes read are not the blob the commit names": git cat-file returns the replacement while the commit's tree still names the original.
+    def test_replace_refs_never_change_the_bytes_the_job_is_built_from(self) -> None:
+        # adversary A3 on cc0944cb (bytes read are not the committed blob) and A4 on dfa94523 (a replace ref on the TOOLING COMMIT itself made git resolve another
+        # tree, whose spec blob then passed the blob proof while the job recorded the original commit). The generator runs git with replace objects off
+        # (GIT_NO_REPLACE_OBJECTS=1, inherited by every git it starts), so a blob or commit replace ref never changes what is read: the job is built from the
+        # committed bytes of the commit it records. The blob proof itself (one read, proven by git's object id) is pinned by the differential test below.
         clone = self.tmp / "replace-repo"
         self.clone_fixture_repo(clone, self.head)
-        for label, rel, code in (("spec", "tools/gates/output-budget.json", "REFERENCE_FRAME_GATE_SPEC_UNRESOLVED"),
-                                 ("capture", "tools/profiling/capture-reference-frame.ps1", "REFERENCE_FRAME_BUNDLE_BLOB_MISMATCH")):
+        spec_rel, capture_rel = "tools/gates/output-budget.json", "tools/profiling/capture-reference-frame.ps1"
+        # the committed blobs (a working-tree copy can differ by line endings)
+        committed_spec = _git("show", f"{self.head}:{spec_rel}")
+        committed_capture = _git("show", f"{self.head}:{capture_rel}")
+        # the commit-replace case's alternate: a valid spec (one extra space), so the replacement commit would emit if git honoured it
+        alternate = self.tmp / "replace-alternate"
+        self.clone_fixture_repo(alternate, self.head)
+        (alternate / spec_rel).write_bytes(committed_spec.replace(b'"profiles"', b' "profiles"', 1))
+        subprocess.run(["git", "-C", str(alternate), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-a", "-m", "alternate"], check=True)
+        alt_commit = _git("rev-parse", "HEAD", cwd=alternate).decode().strip()
+        subprocess.run(["git", "-C", str(clone), "fetch", "-q", str(alternate), alt_commit], check=True)
+
+        def blob_replace(rel: str, stand_in: bytes):
+            original = _git("rev-parse", f"HEAD:{rel}", cwd=clone).decode().strip()
+            replacement = subprocess.run(["git", "-C", str(clone), "hash-object", "-w", "--stdin"], input=stand_in, capture_output=True, check=True).stdout.decode().strip()
+            return original, replacement
+        cases = (("spec-blob",) + blob_replace(spec_rel, committed_spec.replace(b'"profiles"', b' "profiles"', 1)),
+                 ("capture-blob",) + blob_replace(capture_rel, committed_capture.replace(b"\n", b"\n ", 1)),
+                 ("adversary-A4-tools-commit", self.head, alt_commit))
+        for label, original, replacement in cases:
             with self.subTest(label=label):
-                original = _git("rev-parse", f"HEAD:{rel}", cwd=clone).decode().strip()
-                data = (clone / rel).read_bytes()
-                stand_in = data.replace(b"\n", b"\n ", 1) if label == "capture" else data.replace(b'"profiles"', b' "profiles"', 1)
-                self.assertNotEqual(stand_in, data)
-                replacement = subprocess.run(["git", "-C", str(clone), "hash-object", "-w", "--stdin"], input=stand_in, capture_output=True, check=True).stdout.decode().strip()
                 subprocess.run(["git", "-C", str(clone), "replace", "-f", original, replacement], check=True)
                 try:
-                    self.assertEqual(subprocess.run(["git", "-C", str(clone), "cat-file", "blob", original], capture_output=True, check=True).stdout, stand_in,
-                                     "git did not honour the replace ref: this fixture no longer stands in for other bytes")
                     out = self.tmp / f"replace-{label}.job.ps1"
                     proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
-                                 "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
-                    self.refused(proc, code)
-                    self.assertFalse(out.exists())
+                                 "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID,
+                                 "-RepoRoot", str(clone), "-OutFile", str(out)])
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    job = out.read_text(encoding="utf-8")
+                    self.assertIn(f"$GateSpecSha256 = '{hashlib.sha256(committed_spec).hexdigest()}'", job, "the job was built from a replacement spec")
+                    self.assertEqual(self.bundle(job)["capture-reference-frame.ps1"][0], hashlib.sha256(committed_capture).hexdigest(), "the job bundles a replacement capture")
                 finally:
                     subprocess.run(["git", "-C", str(clone), "replace", "-d", original], check=True)
+
+    def test_an_ambient_git_trace_never_reaches_a_file_through_the_generator(self) -> None:
+        # adversary A8 on dfa94523 (pre-existing, same class as A4: the ambient git environment steering the generator's git): GIT_TRACE* names a file git appends
+        # to, which could be the tracked consent file. The generator removes every GIT_TRACE* variable from its own environment before it runs git.
+        trace = self.tmp / "git-trace-target.txt"
+        out = self.tmp / "gittrace.job.ps1"
+        env = {**os.environ, "GIT_TRACE": str(trace), "GIT_TRACE2_EVENT": str(trace), "GIT_TRACE_SETUP": str(trace)}
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(trace.exists(), "a git started by the generator wrote the ambient GIT_TRACE target")
+
+    def test_the_validator_gets_the_same_bytes_whatever_the_callers_output_encoding(self) -> None:
+        # adversary A3 on dfa94523, its own input: with $OutputEncoding = [Text.Encoding]::Unicode in the calling session, the base64 piped to the validator went
+        # out as UTF-16 and the valid committed spec was refused. The bytes are written to the validator's stdin as bytes, whatever the session's encoding.
+        out = self.tmp / "outputencoding.job.ps1"
+        command = (f"$OutputEncoding = [Text.Encoding]::Unicode; & {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} "
+                   f"-ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile {_q(str(out))}; exit $LASTEXITCODE")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+
+    def test_a_change_to_the_job_s_own_code_changes_its_identity(self) -> None:
+        # adversary A2 on dfa94523, its class: r3 started passing -PresentedFrames -1 and -DisableLookAssist:$false explicitly, so a job emitted before r3 (whose
+        # capture used the script's default) and one emitted after it, with the same pins, captured differently under ONE identity, work tree and outbox. The
+        # identity now carries a digest of the job's own code (the template and every fragment and embedded function in it), so any change to what the job does
+        # is a new identity.
+        clone = self.tmp / "jobcode-repo"
+        self.clone_fixture_repo(clone, self.head)
+        generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
+        generator.write_bytes(GENERATOR.read_bytes())   # the generator under test, beside the modules it loads
+        ids = []
+        for label in ("as-is", "template-changed"):
+            if label == "template-changed":
+                text = generator.read_text(encoding="utf-8")
+                anchor = "$captureCommand += \" -PlaybackProcessing '$PlaybackProcessing' -PresentedFrames $PresentedFrames\""
+                self.assertEqual(text.count(anchor), 1, "mutation anchor vanished")
+                generator.write_text(text.replace(anchor, anchor.replace("-PresentedFrames $PresentedFrames", "-PresentedFrames 0")), encoding="utf-8")
+            out = self.tmp / f"jobcode-{label}.job.ps1"
+            proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(generator),
+                         "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            ids.append(self.identity_sha(out.read_text(encoding="utf-8")))
+        self.assertNotEqual(ids[0], ids[1], "two generators whose jobs run different code gave their jobs one identity")
 
     def test_the_canonical_validator_reads_the_committed_bytes_from_memory_and_never_from_a_path(self) -> None:
         # adversary A3 on cc0944cb (the reopen) and A6 (the import's bytecode write): the validator is handed the in-memory bytes on stdin, never a pathname,
@@ -2556,6 +2614,19 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                   ("cmdlet-binding-with-arguments", text.replace("[CmdletBinding()]", "[CmdletBinding(SupportsShouldProcess = $true)]"), False, 120, "subset"),
                   # a parsable script whose dynamicparam block can add parameters the check never sees (the body moves into an end block)
                   ("dynamic-param-block", text.replace("[hashtable]$ExtraEnv = @{}\n)\n", "[hashtable]$ExtraEnv = @{}\n)\ndynamicparam { }\nend {\n", 1) + "\n}\n", False, 120, "subset")]
+        # adversary A1 on dfa94523, its own inputs, and the rest of its class: binding builds EVERY parameter's metadata and converts every unbound default, so a
+        # duplicated attribute, an attribute whose constructor throws, a type that does not resolve, a default that is code or does not convert stops it as well
+        cases += [("adversary-A1-duplicate-parameter-attribute", text.replace("[int]$Seconds = 30,", "[Parameter()][Parameter(Mandatory=$true)][int]$Seconds = 30,"), False, 120, "subset"),
+                  ("adversary-A1-inverted-range-on-an-unpassed-parameter", text.replace("[int]$SettleMs = 3000,", "[ValidateRange(20,10)][int]$SettleMs = 3000,"), False, 120, "subset"),
+                  ("adversary-A1-unresolvable-type-on-an-unpassed-parameter", text.replace("[int]$SettleMs = 3000,", "[NoSuchTypeHere]$SettleMs = 3000,"), False, 120, "subset"),
+                  ("duplicate-validate-set", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('', 'auto', 'receipt', 'subset')][ValidateSet('subset')]"), False, 120, "subset"),
+                  ("inverted-range-on-a-passed-parameter", text.replace("[ValidateRange(0, 2147483647)]", "[ValidateRange(2147483647, 0)]"), False, 120, "subset"),
+                  ("default-is-code", text.replace("[int]$SettleMs = 3000,", "[int]$SettleMs = (Get-Random),"), False, 120, "subset"),
+                  ("default-does-not-convert", text.replace("[int]$SettleMs = 3000,", "[int]$SettleMs = 'abc',"), False, 120, "subset"),
+                  ("default-expandable-string", text.replace("[string]$DropFrameMode = 'off',", "[string]$DropFrameMode = \"$env:X\","), False, 120, "subset"),
+                  ("validate-set-on-an-unpassed-parameter-without-its-default", text.replace("[ValidateSet('off','on','persisted')]", "[ValidateSet('on','persisted')]"), True, 120, "subset"),
+                  ("untyped-unpassed-parameter-with-a-constant-default", text.replace("[int]$SettleMs = 3000,", "$SettleMs = 3000,"), True, 120, "subset"),
+                  ("negative-constant-default", text.replace("[int]$SettleMs = 3000,", "[int]$SettleMs = -5,"), True, 120, "subset")]
         # adversary A2 on cc0944cb: the job now passes -PlaybackProcessing even when the profile's mode is '' (it no longer leaves it to the default), so the
         # set must admit '' then, and a mandatory -PlaybackProcessing cannot bind ''
         cases += [("set-without-the-empty-mode-when-none-is-passed", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('auto', 'receipt', 'subset')]"), False, 120, ""),
@@ -2608,7 +2679,7 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii"), "startFrame": start, "processing": processing,
                      "seconds": 30, "presentedFrames": -1, "commit": "0123456789abcdef0123456789abcdef01234567", "profile": "wb_locked"}
                     for _, body, _, start, processing in cases]
-        results = _run_generator_functions(self.tmp, "Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
+        results = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
         self.assertEqual(len(results), len(cases))
         for (label, _, expected, _, _), got in zip(cases, results):
             with self.subTest(case=label):

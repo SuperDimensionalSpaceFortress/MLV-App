@@ -159,6 +159,15 @@ $ErrorActionPreference = 'Stop'
 # $PSNativeCommandUseErrorActionPreference = $true would make a non-zero exit THROW first (with Stop above), so a refusal became an untyped error (adversary A4
 # on cc0944cb). Pinned off for this script's own scope.
 $PSNativeCommandUseErrorActionPreference = $false
+# THE AMBIENT GIT ENVIRONMENT NEVER STEERS WHAT IS READ (adversary A4 on dfa94523; A8, the same class). Every git this generator starts -- directly, through
+# AttrCudaArtifacts.psm1 and DualVenueRunner.psm1, and through the Python clip resolver -- inherits this process's environment. Replace objects are turned off
+# (a replace ref on the tooling commit made git read another tree, whose spec then passed the blob proof under the recorded commit; a blob replace made
+# cat-file return other bytes), and every GIT_TRACE* target is removed (git appends its trace to whatever file one names, the tracked consent file included).
+# This sets the generator's own process environment; it is run as its own pwsh process (Usage), so no caller session is changed.
+[Environment]::SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1')
+foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
+    if ($gitVariable.StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, $null) }
+}
 
 foreach ($seam in 'ConsentPath', 'VenueTablePath') {
     if ($PSBoundParameters.ContainsKey($seam) -and -not $OfflineTestMode) {
@@ -334,7 +343,10 @@ $gateSpec = Read-ReferenceFrameGateSpec -Bytes $specBytes -ProfileId $GateProfil
 if (-not $gateSpec.ok) { Stop-Refused ([string]$gateSpec.code) }
 $pythonCommand = @(Resolve-ReferenceFramePython)
 $pythonArgs = @($pythonCommand | Select-Object -Skip 1)
-[void]([Convert]::ToBase64String($specBytes) | & $pythonCommand[0] @pythonArgs '-I' '-B' '-c' "import sys, base64; sys.path.insert(0, sys.argv[1]); import output_budget as o; d = base64.b64decode(sys.stdin.read().strip(), validate=True); B = type('B', (), {'read_bytes': lambda s: d, '__str__': lambda s: 'committed spec'}); o.validate_spec(o.load_json(B()))" $canonicalGatesDir 2>&1)
+# PowerShell encodes text piped to a native command with $OutputEncoding, which the calling session can set to anything (adversary A3 on dfa94523: UTF-16 made the
+# valid spec unreadable). Base64 is ASCII, so the pipe is pinned to ASCII here, in this script's scope, and Python reads the raw stdin bytes.
+$OutputEncoding = [Text.ASCIIEncoding]::new()
+[void]([Convert]::ToBase64String($specBytes) | & $pythonCommand[0] @pythonArgs '-I' '-B' '-c' "import sys, base64; sys.path.insert(0, sys.argv[1]); import output_budget as o; d = base64.b64decode(sys.stdin.buffer.read().strip(), validate=True); B = type('B', (), {'read_bytes': lambda s: d, '__str__': lambda s: 'committed spec'}); o.validate_spec(o.load_json(B()))" $canonicalGatesDir 2>&1)
 if ($LASTEXITCODE -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
 
 $gateStartFrame = [int]$gateSpec.startFrame
@@ -392,8 +404,30 @@ function ConvertTo-ReferenceFramePsLiteral([string]$Value) { "'" + $Value.Replac
 #  - each of the eleven: declared exactly once, with exactly one type constraint, of the type the job hands it; besides it only [Parameter()] whose one
 #    named argument may be Mandatory (not when the job's value is ''), [ValidateRange(<int>, <int>)] holding the job's value (the int arguments), and
 #    [ValidateSet('<string>', ...)] holding the job's value exactly (-Commit, -ProfileId, -PlaybackProcessing); the three venue paths admit no validation;
-#  - every other parameter: no [Parameter] attribute (a mandatory one the job never passes stops binding; a parameter set can make it ambiguous). Its other
-#    attributes and its default shape only a value the job never hands it, which the bundle digest in the job's identity pins.
+#  - every other parameter (adversary A1 on dfa94523: binding builds its metadata and converts its default too): at most one type constraint, resolving to a
+#    plain value type; a default that is a constant (a number, a string with no expansion, $true / $false / $null, @{}) converting to that type; and no
+#    attribute but a well-formed ValidateSet / ValidateRange (no [Parameter]: a mandatory one the job never passes stops binding). Its value otherwise is
+#    the capture script's own, which the bundle digest in the job's identity pins;
+#  - on every parameter: at most one attribute of each kind (two [Parameter] attributes stop the binding), and a ValidateRange whose bounds are in order.
+# The value of a constant default expression, or ok = $false for anything PowerShell would have to RUN: a number (signed), a string with no expansion,
+# $true / $false / $null, or an empty hashtable.
+function Get-ReferenceFrameConstantValue($Expression) {
+    if ($Expression -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $Expression -is [System.Management.Automation.Language.ConstantExpressionAst]) {
+        return [pscustomobject]@{ ok = $true; value = $Expression.Value }
+    }
+    if ($Expression -is [System.Management.Automation.Language.UnaryExpressionAst] -and $Expression.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -and
+        $Expression.Child -is [System.Management.Automation.Language.ConstantExpressionAst] -and $Expression.Child -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and
+        ($Expression.Child.Value -is [int] -or $Expression.Child.Value -is [long] -or $Expression.Child.Value -is [double])) {
+        return [pscustomobject]@{ ok = $true; value = (-$Expression.Child.Value) }
+    }
+    if ($Expression -is [System.Management.Automation.Language.VariableExpressionAst]) {
+        foreach ($constant in @(@('true', $true), @('false', $false), @('null', $null))) {
+            if ([string]::Equals($Expression.VariablePath.UserPath, [string]$constant[0], [StringComparison]::OrdinalIgnoreCase)) { return [pscustomobject]@{ ok = $true; value = $constant[1] } }
+        }
+    }
+    if ($Expression -is [System.Management.Automation.Language.HashtableAst] -and @($Expression.KeyValuePairs).Count -eq 0) { return [pscustomobject]@{ ok = $true; value = @{} } }
+    return [pscustomobject]@{ ok = $false; value = $null }
+}
 function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [string]$PlaybackProcessing, [int]$Seconds, [int]$PresentedFrames, [string]$Commit, [string]$ProfileId) {
     $parseTokens = $null
     $parseErrors = $null
@@ -423,15 +457,48 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
         $typeConstraints = @($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
         $attributes = @($parameter.Attributes | Where-Object { $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] })
         if ($null -ne $needed -and ($typeConstraints.Count -ne 1 -or $parameter.StaticType -ne $needed[1])) { return $false }
+        # adversary A1 on dfa94523: binding builds EVERY parameter's metadata and converts every unbound default, so a parameter the job never passes can stop it
+        # too. Its type must resolve (to a plain value type), and its default must be a constant that converts to that type (a default is code PowerShell runs).
+        if ($null -eq $needed) {
+            if ($typeConstraints.Count -gt 1) { return $false }
+            $declaredType = $null
+            if ($typeConstraints.Count -eq 1) {
+                $declaredType = $typeConstraints[0].TypeName.GetReflectionType()
+                if (@(@([string], [int], [long], [double], [bool], [switch], [hashtable], [string[]], [int[]]) | Where-Object { $_ -eq $declaredType }).Count -eq 0) { return $false }
+            }
+            if ($null -ne $parameter.DefaultValue) {
+                $default = Get-ReferenceFrameConstantValue $parameter.DefaultValue
+                if (-not $default.ok) { return $false }
+                if ($null -ne $declaredType) {
+                    try { [void][System.Management.Automation.LanguagePrimitives]::ConvertTo($default.value, $declaredType) } catch { return $false }
+                }
+            }
+        }
+        $kinds = [System.Collections.Generic.List[type]]::new()
         foreach ($attribute in $attributes) {
             if ($attribute -isnot [System.Management.Automation.Language.AttributeAst]) { return $false }
             $kind = $attribute.TypeName.GetReflectionAttributeType()
             if ($null -eq $kind -or $kind -eq [System.Management.Automation.AliasAttribute]) { return $false }
+            # one attribute of each kind (adversary A1 on dfa94523: two [Parameter] attributes in one set stop the binding)
+            if ($kinds.Contains($kind)) { return $false }
+            $kinds.Add($kind)
+            $arguments = @($attribute.PositionalArguments)
             if ($null -eq $needed) {
-                if ($kind -eq [System.Management.Automation.ParameterAttribute]) { return $false }
+                # a parameter the job never passes: its validation never runs (PowerShell does not validate a default), but the attribute is still CONSTRUCTED,
+                # so only a well-formed ValidateSet / ValidateRange is admitted, and no [Parameter] (a mandatory one the job never passes stops binding)
+                if (@($attribute.NamedArguments).Count -ne 0) { return $false }
+                if ($kind -eq [System.Management.Automation.ValidateSetAttribute]) {
+                    if ($arguments.Count -eq 0) { return $false }
+                    foreach ($member in $arguments) { if ($member -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return $false } }
+                } elseif ($kind -eq [System.Management.Automation.ValidateRangeAttribute]) {
+                    if ($arguments.Count -ne 2) { return $false }
+                    foreach ($bound in $arguments) { if ($bound -isnot [System.Management.Automation.Language.ConstantExpressionAst] -or $bound.Value -isnot [int]) { return $false } }
+                    if ($arguments[0].Value -gt $arguments[1].Value) { return $false }
+                } else {
+                    return $false
+                }
                 continue
             }
-            $arguments = @($attribute.PositionalArguments)
             $value = $needed[2]
             if ($kind -eq [System.Management.Automation.ParameterAttribute]) {
                 if ($arguments.Count -ne 0) { return $false }
@@ -448,7 +515,7 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
             if ($kind -eq [System.Management.Automation.ValidateRangeAttribute] -and $needed[1] -eq [int]) {
                 if ($arguments.Count -ne 2) { return $false }
                 foreach ($bound in $arguments) { if ($bound -isnot [System.Management.Automation.Language.ConstantExpressionAst] -or $bound.Value -isnot [int]) { return $false } }
-                if ([int]$value -lt $arguments[0].Value -or [int]$value -gt $arguments[1].Value) { return $false }
+                if ($arguments[0].Value -gt $arguments[1].Value -or [int]$value -lt $arguments[0].Value -or [int]$value -gt $arguments[1].Value) { return $false }
             } elseif ($kind -eq [System.Management.Automation.ValidateSetAttribute] -and $needed[1] -eq [string] -and $null -ne $value) {
                 if ($arguments.Count -eq 0) { return $false }
                 foreach ($member in $arguments) { if ($member -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return $false } }
@@ -524,10 +591,10 @@ $identityLines = @(
 # GPU playback recon is in the identity for both values, so an 'on' job can never share a work tree or an outbox with an 'off' one, and an 'off' job that sets the recon
 # off for its app (REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1) never shares one with an 'off' job emitted before it, which let an ambient value through.
 $identityLines += "gpuPlaybackRecon=$GpuPlaybackRecon"
-$identityText = $identityLines -join "`n"
-$jobIdentitySha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityText))).ToLowerInvariant()
-$jobId = "reference-frame-$($SourceCommit.Substring(0,12))-$ClipId-$($jobIdentitySha256.Substring(0,12))"
-[void](Assert-AttrCudaSafeArtifactName -Name $jobId)
+# The job's OWN CODE is part of its identity too (adversary A2 on dfa94523): the configuration alone does not say what the job does with it (r3 began passing
+# -PresentedFrames -1 and -DisableLookAssist:$false where an earlier job left them to the capture script's default, so two jobs with the same configuration
+# captured differently). The digest (jobCode=, added below, once the template and every fragment are built) covers the template, every token fragment and the
+# embedded functions, so a change to what the job does is a new identity, work tree and outbox.
 
 $embeddedFunctions = Get-AttrCudaEmbeddedFunctionSource -Name @(
     'Assert-AttrCudaSafeArtifactName',
@@ -1155,6 +1222,16 @@ if ($captureRc -ne 0) {
 Write-Output "RESULT=REFERENCE_FRAME_CAPTURE_OK CLIP=$ClipId PROFILE=$GateProfileId CANDIDATE_SHA256=$candidateSha256 ARTIFACTS=$Pub"
 exit 0
 '@
+
+# the job's own code (above, where the identity lines are built): each part length-prefixed, so no two different splits of the code join to one text
+$jobCodeParts = @($template, $reconDeclaration, $captureExtraEnv, $reconResultParameter, $reconEvidenceCheck, $reconResultEvidence, $reconPublish, $reconStage, $reconRelease,
+                  $reconObjectRoot, $embeddedFunctions)
+$jobCodeText = (@($jobCodeParts | ForEach-Object { "$(([string]$_).Length):$([string]$_)" }) -join "`n")
+$identityLines += "jobCode=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($jobCodeText))).ToLowerInvariant())"
+$identityText = $identityLines -join "`n"
+$jobIdentitySha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityText))).ToLowerInvariant()
+$jobId = "reference-frame-$($SourceCommit.Substring(0,12))-$ClipId-$($jobIdentitySha256.Substring(0,12))"
+[void](Assert-AttrCudaSafeArtifactName -Name $jobId)
 
 $jobDir = Split-Path -Parent ([IO.Path]::GetFullPath($OutFile))
 if (-not (Test-Path -LiteralPath $jobDir)) { [void](New-Item -ItemType Directory -Path $jobDir -Force) }
