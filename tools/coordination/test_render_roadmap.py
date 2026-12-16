@@ -1947,9 +1947,12 @@ class ParkedSplitTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         out = Path(tmp.name) / "roadmap.md"
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
             render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out), "--parked-out", str(out)])
         self.assertEqual(raised.exception.code, 2)
+        # the refusal names the reason (an unknown --parked-out flag also exits 2, so the code alone proves nothing)
+        self.assertIn("--parked-out must name a different file than --out", err.getvalue())
         self.assertFalse(out.exists())
 
     def test_the_renderer_and_the_parity_test_share_the_parked_budget(self) -> None:
