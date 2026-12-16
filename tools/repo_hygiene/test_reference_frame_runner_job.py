@@ -504,6 +504,49 @@ class GeneratorTests(_GeneratorCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(trace.exists(), "a git started by the generator wrote the ambient GIT_TRACE target")
 
+    def test_a_git_trace_target_named_by_git_config_stays_off_whatever_the_ambient_trace_variables_say(self) -> None:
+        # adversary A2 on ecf8ffd5, its own input, and its class: Trace2 falls back to the system and global config ([trace2] eventTarget / normalTarget /
+        # perfTarget) when its variable is unset, so REMOVING an explicit GIT_TRACE2_EVENT=0 (the r3 fix) turned the config's target on. The generator now
+        # sets every trace variable to '0', which overrides any config target, instead of removing it.
+        for label, ambient in (("adversary-A2-explicit-zero", {"GIT_TRACE2_EVENT": "0"}),
+                               ("explicit-zeros", {"GIT_TRACE": "0", "GIT_TRACE2": "0", "GIT_TRACE2_PERF": "0"}),
+                               ("config-only", {})):
+            with self.subTest(label=label):
+                trace = self.tmp / f"git-config-trace-{label}.txt"
+                config = self.tmp / f"git-config-trace-{label}.gitconfig"
+                target = str(trace).replace("\\", "/")
+                config.write_text(f"[trace2]\n\teventTarget = {target}\n\tnormalTarget = {target}\n\tperfTarget = {target}\n", encoding="utf-8")
+                env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_TRACE")}
+                env.update({"GIT_CONFIG_GLOBAL": str(config), **ambient})
+                out = self.tmp / f"gitconfigtrace-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(trace.exists(), "a git started by the generator wrote the trace target its config names")
+
+    def test_an_inherited_git_repository_variable_never_redirects_what_the_generator_reads(self) -> None:
+        # adversary pass-7 A5 on ecf8ffd5 (advisory, the same class as A2: the ambient git environment steering the generator's git): an inherited GIT_DIR sent
+        # the default HEAD lookup, and every blob read after it, to another repository, and the job recorded that repository's commit as the tooling commit.
+        # The generator removes git's repository-locating variables (git rev-parse --local-env-vars) from its own environment before it runs git.
+        alternate = self.tmp / "gitdir-alternate"
+        self.clone_fixture_repo(alternate, self.head)
+        (alternate / "tools" / "gitdir-alternate-marker.txt").write_text("alternate\n", encoding="ascii")
+        subprocess.run(["git", "-C", str(alternate), "add", "tools/gitdir-alternate-marker.txt"], check=True)
+        subprocess.run(["git", "-C", str(alternate), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "alternate"], check=True)
+        alt_commit = _git("rev-parse", "HEAD", cwd=alternate).decode().strip()
+        self.assertNotEqual(alt_commit, self.head)
+        for label, ambient in (("adversary-A5-git-dir", {"GIT_DIR": str(alternate / ".git")}),
+                               ("git-dir-and-work-tree", {"GIT_DIR": str(alternate / ".git"), "GIT_WORK_TREE": str(alternate)})):
+            with self.subTest(label=label):
+                out = self.tmp / f"gitdir-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)],
+                            env={**os.environ, **ambient})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                job = out.read_text(encoding="utf-8")
+                self.assertIn(f"$ToolsCommit = '{self.head}'", job, "an inherited git variable redirected the default tooling commit")
+                self.assertNotIn(alt_commit, job)
+
     def test_the_validator_gets_the_same_bytes_whatever_the_callers_output_encoding(self) -> None:
         # adversary A3 on dfa94523, its own input: with $OutputEncoding = [Text.Encoding]::Unicode in the calling session, the base64 piped to the validator went
         # out as UTF-16 and the valid committed spec was refused. The bytes are written to the validator's stdin as bytes, whatever the session's encoding.
@@ -826,7 +869,12 @@ class GeneratorTests(_GeneratorCase):
                      "        $extraEnvPairs = @(\"MLVAPP_GPU_PLAYBACK_RECON = '0'\", \"MLVAPP_GPU_EXPORT = '0'\")\n"
                      "        if ($QualityMode -ne '') { $extraEnvPairs = @(\"MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'\") + $extraEnvPairs }\n"
                      "        $captureCommand += \" -ExtraEnv @{ $($extraEnvPairs -join '; ') }\"\n"
-                     "        # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)\n"
+                     "        # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)\n",
+                     # r4 (adversary A1 on ecf8ffd5): every other inherited MLVAPP_* variable is removed from the job's process before the two switches are set
+                     "        foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {\n"
+                     "            if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, "
+                     "'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {\n"
+                     "                [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)\n            }\n        }\n"
                      "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
                      "$candidateInvalidMarker = $null\n$candidateQuarantined = $null\nif ($viewsChanged -and (Test-Path -LiteralPath $candidatePath -PathType Leaf)) {\n",
@@ -1219,8 +1267,9 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         if env_probe is not None:
             # a wrapper in front of the stand-in that records the MLVAPP_GPU_PLAYBACK_RECON* and MLVAPP_GPU_EXPORT* environment the app would have been launched with
             probe = app_dir / "env-probe.cmd"
+            # r4 (adversary A1 on ecf8ffd5): and every other MLVAPP_* variable, so a test can see what else of the venue's environment reached the app
             probe.write_text(f'@echo off\r\nset MLVAPP_GPU_PLAYBACK_RECON> "{env_probe}" 2>nul\r\nset MLVAPP_GPU_EXPORT>> "{env_probe}" 2>nul\r\n'
-                             f'call "{fake}" %*\r\nexit /b %errorlevel%\r\n', encoding="ascii")
+                             f'set MLVAPP_>> "{env_probe}" 2>nul\r\ncall "{fake}" %*\r\nexit /b %errorlevel%\r\n', encoding="ascii")
             fake = probe
         self.assertEqual(job.count("-Exe '$exePath'"), 1, "the capture's -Exe anchor moved: this fixture is stale")
         job = job.replace("-Exe '$exePath'", f"-Exe '{fake}'")
@@ -1837,6 +1886,33 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "off")
 
+    def test_an_off_job_removes_every_inherited_app_variable_before_the_capture_launches(self) -> None:
+        # adversary A1 on ecf8ffd5, its own input, and its class: the app reads more of its environment than the two recon switches. An inherited
+        # MLVAPP_AUTOMATION_SETTINGS_DIR points it at a settings store whose preset ([PerformanceProfiling] CudaPlaybackProfilingEnabled=true) it applies after
+        # launch, over the '0'; an inherited quality mode or scale factor (pass-3 A5, pass-4 A6) changes the frame; and a knob added to the app tomorrow is
+        # ambient too. The off job removes EVERY inherited MLVAPP_* variable from its own process (except the hub's CI-fixture guard, which only the capture
+        # script reads) before it sets the two switches off and launches the capture.
+        probe = self.tmp / "recon-off-scrub-env.txt"
+        preset = self.tmp / "BenchFixture-preset"
+        preset.mkdir(exist_ok=True)
+        (preset / "MLVApp.ini").write_text("[PerformanceProfiling]\nCudaPlaybackProfilingEnabled=true\n", encoding="ascii")
+        ambient = {"MLVAPP_AUTOMATION_SETTINGS_DIR": str(preset), "MLVAPP_PLAYBACK_SCALE_FACTOR": "2", "MLVAPP_PLAYBACK_QUALITY_MODE": "ambientsentinel",
+                   "MLVAPP_SOME_FUTURE_KNOB": "ambient-sentinel", **self.AMBIENT_RECON_ON}
+        ran, pub, *_ = self.run_stand_in_capture("reconoff-scrub", env_probe=probe, inherited_env=ambient)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        env = self.probed_env(probe)
+        leaked = {key: value for key, value in env.items() if key.upper() in {k.upper() for k in ambient} and ambient.get(key) == value}
+        self.assertEqual(leaked, {}, f"an 'off' job let the venue's ambient MLVAPP_* environment reach the app: {env}")
+        # REMOVED, not set empty (PowerShell hands $null to a .NET string parameter as '', which leaves an empty variable behind)
+        for removed in ("MLVAPP_AUTOMATION_SETTINGS_DIR", "MLVAPP_PLAYBACK_SCALE_FACTOR", "MLVAPP_SOME_FUTURE_KNOB"):
+            self.assertNotIn(removed, env, f"an inherited {removed} reached the app (even empty): {env}")
+        for companion in ("MLVAPP_GPU_PLAYBACK_RECON_BACKEND", "MLVAPP_GPU_EXPORT_TRUSTED", "MLVAPP_GPU_EXPORT_BACKEND"):
+            self.assertNotIn(companion, env, f"an inherited recon companion reached the app: {env}")
+        self.assertEqual((env.get("MLVAPP_GPU_PLAYBACK_RECON"), env.get("MLVAPP_GPU_EXPORT")), ("0", "0"), env)
+        self.assertEqual(env.get("MLVAPP_HUB_PLAYBACK_CI_FIXTURE"), "CI_FIXTURE_ONLY", "the hub's CI-fixture guard was removed with the ambient variables")
+        result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "off")
+
     def test_every_value_the_job_records_reaches_the_capture_whatever_the_capture_scripts_defaults(self) -> None:
         # adversary A2 on cc0944cb, its own inputs: the job OMITTED -DisableLookAssist when the profile said false and -PresentedFrames when it was -1 (auto), so a
         # capture script's default ([switch]$DisableLookAssist = $true, [int]$PresentedFrames = 0) decided what the app ran while result.json recorded the job's
@@ -2394,6 +2470,26 @@ foreach ($case in @([IO.File]::ReadAllText($InputPath) | ConvertFrom-Json)) {
         $results.Add([ordered]@{ ok = [bool]$r.ok; code = [string]$r.code; startFrame = $r.startFrame; processing = $r.processing; qualityMode = $r.qualityMode; disableLookAssist = $r.disableLookAssist })
     } elseif ($Call -ceq 'Get-ReferenceFrameGitBlobId') {
         $results.Add([ordered]@{ id = [string](Get-ReferenceFrameGitBlobId -Bytes $bytes) })
+    } elseif ($Call -ceq 'ListVariableNames') {
+        # every variable a fresh runspace knows, for the binding oracle's name half
+        $fresh = [powershell]::Create()
+        try { $names = @($fresh.AddCommand('Get-Variable').Invoke() | ForEach-Object { [string]$_.Name }) } finally { $fresh.Dispose() }
+        $results.Add([ordered]@{ names = $names })
+    } elseif ($Call -ceq 'BindOracle') {
+        # the exact oracle: the script is INVOKED with the job's eleven arguments, and it bound iff its body ran. Each runs in a runspace of its own (a
+        # parameter named $MyInvocation breaks the caller's own error handling when it runs in the caller's runspace).
+        $oracleScript = Join-Path ([IO.Path]::GetDirectoryName($OutputPath)) "bind-oracle-$($results.Count).ps1"
+        [IO.File]::WriteAllBytes($oracleScript, $bytes)
+        $bound = $false
+        $oracle = [powershell]::Create()
+        try {
+            [void]$oracle.AddCommand($oracleScript).AddParameters(@{ Exe = 'x'; Clip = 'x'; OutDir = 'x'; Commit = [string]$case.commit; ProfileId = [string]$case.profile
+                Seconds = [int]$case.seconds; StartFrame = [int]$case.startFrame; PresentedFrames = [int]$case.presentedFrames; DisableLookAssist = $true
+                PlaybackProcessing = [string]$case.processing; ExtraEnv = @{ A = '0' } })
+            $out = $oracle.Invoke()
+            $bound = (-not $oracle.HadErrors) -and (@($out | ForEach-Object { [string]$_ }) -contains 'BOUND')
+        } catch { $bound = $false } finally { $oracle.Dispose() }
+        $results.Add([ordered]@{ bound = [bool]$bound })
     } else {
         $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameCaptureParameters -Text ([Text.Encoding]::UTF8.GetString($bytes)) -StartFrame ([int]$case.startFrame) -PlaybackProcessing ([string]$case.processing) `
             -Seconds ([int]$case.seconds) -PresentedFrames ([int]$case.presentedFrames) -Commit ([string]$case.commit) -ProfileId ([string]$case.profile)) })
@@ -2627,6 +2723,38 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                   ("validate-set-on-an-unpassed-parameter-without-its-default", text.replace("[ValidateSet('off','on','persisted')]", "[ValidateSet('on','persisted')]"), True, 120, "subset"),
                   ("untyped-unpassed-parameter-with-a-constant-default", text.replace("[int]$SettleMs = 3000,", "$SettleMs = 3000,"), True, 120, "subset"),
                   ("negative-constant-default", text.replace("[int]$SettleMs = 3000,", "[int]$SettleMs = -5,"), True, 120, "subset")]
+        # adversary A3 on ecf8ffd5, its own input, and its class: a default is judged by what BINDING accepts for its type, not by a general conversion
+        # ([bool]'false' converts to $true, while binding raises ParameterArgumentTransformationError)
+        added = "[int]$SettleMs = 3000,"
+        cases += [(label, text.replace(added, added + "\n    " + declaration + ","), expected, 120, "subset") for label, declaration, expected in (
+                  ("adversary-A3-bool-from-a-string", "[bool]$CaptureDiagnostics = 'false'", False),
+                  ("bool-from-a-boolean", "[bool]$CaptureDiagnostics = $false", True),
+                  ("switch-from-a-string", "[switch]$Quiet = 'no'", False),
+                  ("int-from-a-numeric-string", "[int]$Budget = '3000'", False),
+                  ("int-from-an-overflowing-number", "[int]$Budget = 3000000000", False),
+                  ("long-from-a-number", "[long]$Budget = 3000000000", True),
+                  ("double-from-a-number", "[double]$Ratio = 1.5", True),
+                  ("string-from-a-number", "[string]$Label = 5", False),
+                  ("string-array-from-a-string", "[string[]]$Labels = 'a'", True),
+                  ("typed-null-default", "[int]$Budget = $null", False),
+                  ("hashtable-from-a-string", "[hashtable]$More = 'x'", False),
+                  ("untyped-string-default", "$Label = 'false'", True))]
+        # adversary A4 on ecf8ffd5, its own inputs, and its class: a parameter named like a read-only or automatic variable stops binding (VariableNotWritable)
+        cases += [(label, text.replace(added, added + "\n    " + declaration + ","), expected, 120, "subset") for label, declaration, expected in (
+                  ("adversary-A4-pid", "[int]$PID = 7", False),
+                  ("adversary-A4-host", "[string]$Host = 'fixture'", False),
+                  ("adversary-A4-psversiontable", "[string]$PSVersionTable = 'fixture'", False),
+                  ("pid-in-another-case", "[int]$pid = 7", False),
+                  ("automatic-args", "[string]$args = ''", False),
+                  ("automatic-input", "[string]$input = ''", False),
+                  ("automatic-psitem", "[string]$PSItem = ''", False),
+                  ("automatic-myinvocation", "[string]$MyInvocation = ''", False),
+                  ("automatic-psboundparameters", "[string]$PSBoundParameters = ''", False),
+                  ("automatic-execution-context", "[string]$ExecutionContext = ''", False),
+                  ("automatic-psscriptroot", "[string]$PSScriptRoot = ''", False),
+                  ("automatic-lastexitcode", "[int]$LASTEXITCODE = 0", False),
+                  ("braced-name", "[string]${Odd Name} = ''", False),
+                  ("ordinary-new-name", "[int]$Budget = 7", True))]
         # adversary A2 on cc0944cb: the job now passes -PlaybackProcessing even when the profile's mode is '' (it no longer leaves it to the default), so the
         # set must admit '' then, and a mandatory -PlaybackProcessing cannot bind ''
         cases += [("set-without-the-empty-mode-when-none-is-passed", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('auto', 'receipt', 'subset')]"), False, 120, ""),
@@ -2684,6 +2812,37 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         for (label, _, expected, _, _), got in zip(cases, results):
             with self.subTest(case=label):
                 self.assertIs(got["ok"], expected)
+
+    # The job's eleven arguments, as the oracle script declares them (the extra parameter under test goes after them)
+    ORACLE_HEAD = ("[CmdletBinding()]\nparam(\n    [Parameter(Mandatory = $true)][string]$Exe,\n    [Parameter(Mandatory = $true)][string]$Clip,\n"
+                   "    [Parameter(Mandatory = $true)][string]$OutDir,\n    [string]$Commit = '',\n    [string]$ProfileId = '',\n    [int]$Seconds = 30,\n"
+                   "    [int]$StartFrame = 0,\n    [int]$PresentedFrames = -1,\n    [switch]$DisableLookAssist,\n    [string]$PlaybackProcessing = '',\n"
+                   "    [hashtable]$ExtraEnv = @{},\n")
+
+    def test_the_check_never_admits_a_declaration_powershell_binding_refuses(self) -> None:
+        # Differential (FIX-ROUND-CLASS-SWEEP-1 item 4) for adversary A3 and A4 on ecf8ffd5: the exact oracle is PowerShell's own parameter binding. Every
+        # generated (type, default) pair and every variable name a fresh runspace knows (plus the automatic variables) is declared after the job's eleven
+        # arguments in a small script, which is then INVOKED with the job's arguments. The check may refuse a script that binds (it is conservative), but it
+        # must never admit one whose binding fails.
+        types = ["", "[string]", "[string[]]", "[int]", "[long]", "[double]", "[int[]]", "[bool]", "[switch]", "[hashtable]"]
+        defaults = ["'false'", "'true'", "'abc'", "'5'", "''", "5", "-5", "0", "1", "3000000000", "-3000000000", "1.5", "$true", "$false", "$null", "@{}"]
+        extras = [f"{type_}$Extra = {default}" for type_ in types for default in defaults]
+        names = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "ListVariableNames", [{"b64": ""}])[0]["names"]
+        self.assertIn("PID", names, "the fresh runspace listed no variables: the name half of this oracle is vacuous")
+        extras += ["[string]${" + name.replace("}", "`}") + "} = ''" for name in names + ["args", "input", "this", "_", "PSItem", "MyInvocation", "PSBoundParameters",
+                   "PSScriptRoot", "PSCommandPath", "ExecutionContext", "Error", "Matches", "LASTEXITCODE", "PSCmdlet", "foreach", "switch", "Event", "Sender"]]
+        payloads = [{"b64": base64.b64encode((self.ORACLE_HEAD + "    " + extra + "\n)\n'BOUND'\n").encode("utf-8")).decode("ascii"), "startFrame": 120,
+                     "processing": "subset", "seconds": 30, "presentedFrames": -1, "commit": "0123456789abcdef0123456789abcdef01234567", "profile": "wb_locked"}
+                    for extra in extras]
+        checked = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
+        bound = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "BindOracle", payloads)
+        self.assertEqual((len(checked), len(bound)), (len(extras), len(extras)))
+        admitted_but_unbindable = [extra for extra, c, b in zip(extras, checked, bound) if c["ok"] and not b["bound"]]
+        self.maxDiff = None
+        self.assertEqual(admitted_but_unbindable, [], "the check admits declarations PowerShell's binding refuses")
+        # not vacuous: the check admits the ordinary declarations, and binding refuses some of the generated ones
+        self.assertGreaterEqual(sum(1 for c in checked if c["ok"]), 20, "the check admits almost nothing: the soundness half proves little")
+        self.assertGreater(sum(1 for b in bound if not b["bound"]), 0, "binding refused nothing: the oracle cannot tell the check's mistakes")
 
 
 # HUB-VM-NO-LOCAL-PLAYBACK-1: CaptureScriptGateProfileArgumentTests runs the real capture script against a stand-in exe that is never launched.

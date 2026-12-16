@@ -162,11 +162,26 @@ $PSNativeCommandUseErrorActionPreference = $false
 # THE AMBIENT GIT ENVIRONMENT NEVER STEERS WHAT IS READ (adversary A4 on dfa94523; A8, the same class). Every git this generator starts -- directly, through
 # AttrCudaArtifacts.psm1 and DualVenueRunner.psm1, and through the Python clip resolver -- inherits this process's environment. Replace objects are turned off
 # (a replace ref on the tooling commit made git read another tree, whose spec then passed the blob proof under the recorded commit; a blob replace made
-# cat-file return other bytes), and every GIT_TRACE* target is removed (git appends its trace to whatever file one names, the tracked consent file included).
+# cat-file return other bytes), and every trace is turned OFF (git appends its trace to whatever file one names, the tracked consent file included).
+# A trace is set to '0', never removed (adversary A2 on ecf8ffd5): Trace2 falls back to the system and global config ([trace2] eventTarget / normalTarget /
+# perfTarget) when its variable is unset, so removing an explicit GIT_TRACE2_EVENT=0 turned the config's target on; '0' overrides any config target.
+# git's repository-locating variables (its own list, git rev-parse --local-env-vars, plus the config-count pairs and the namespace) are removed (adversary
+# pass-7 A5 on ecf8ffd5, the same class): an inherited GIT_DIR sent the default HEAD lookup, and every blob read after it, to another repository.
 # This sets the generator's own process environment; it is run as its own pwsh process (Usage), so no caller session is changed.
 [Environment]::SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1')
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
-    if ($gitVariable.StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, $null) }
+    if ($gitVariable.StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, '0') }
+    if ($gitVariable.StartsWith('GIT_CONFIG_KEY_', [StringComparison]::OrdinalIgnoreCase) -or $gitVariable.StartsWith('GIT_CONFIG_VALUE_', [StringComparison]::OrdinalIgnoreCase)) {
+        [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value)
+    }
+}
+foreach ($gitVariable in @('GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')) { [Environment]::SetEnvironmentVariable($gitVariable, '0') }
+foreach ($gitVariable in @('GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_OBJECT_DIRECTORY', 'GIT_DIR', 'GIT_WORK_TREE',
+                           'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_INDEX_FILE', 'GIT_REPLACE_REF_BASE', 'GIT_PREFIX', 'GIT_SHALLOW_FILE', 'GIT_COMMON_DIR',
+                           'GIT_INTERNAL_SUPER_PREFIX', 'GIT_NAMESPACE')) {
+    # [NullString]::Value, never $null: PowerShell hands $null to a .NET string parameter as '', which SETS the variable empty (an empty GIT_DIR is
+    # "not a git repository") instead of removing it
+    [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value)
 }
 
 foreach ($seam in 'ConsentPath', 'VenueTablePath') {
@@ -446,6 +461,25 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
     $common = @('Verbose', 'Debug', 'ErrorAction', 'WarningAction', 'InformationAction', 'ProgressAction', 'ErrorVariable', 'WarningVariable', 'InformationVariable',
                 'OutVariable', 'OutBuffer', 'PipelineVariable', 'WhatIf', 'Confirm', 'vb', 'db', 'ea', 'wa', 'infa', 'proga', 'ev', 'wv', 'iv', 'ov', 'ob', 'pv', 'wi', 'cf')
     $declared = @($scriptAst.ParamBlock.Parameters)
+    # adversary A4 on ecf8ffd5: a parameter named like a read-only, constant or automatic variable ($PID, $Host, $PSVersionTable, $args, $MyInvocation, ...)
+    # stops binding (VariableNotWritable). Refused: every read-only or constant variable of a FRESH runspace (read here, not from this session, whose own
+    # variables may differ), the automatic variables PowerShell sets per scope, and any name that is not a plain identifier. A runspace that lists no $PID
+    # could not be read, and refuses everything.
+    $fresh = [powershell]::Create()
+    try {
+        $reservedNames = @($fresh.AddCommand('Get-Variable').Invoke() | Where-Object {
+            ($_.Options -band ([System.Management.Automation.ScopedItemOptions]::ReadOnly -bor [System.Management.Automation.ScopedItemOptions]::Constant)) -ne 0 } | ForEach-Object { [string]$_.Name })
+    } catch { $reservedNames = @() } finally { $fresh.Dispose() }
+    if (@($reservedNames | Where-Object { [string]::Equals($_, 'PID', [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return $false }
+    $reservedNames += @('args', 'input', 'this', '_', 'PSItem', 'MyInvocation', 'PSBoundParameters', 'PSScriptRoot', 'PSCommandPath', 'ExecutionContext', 'Error',
+                        'Matches', 'LASTEXITCODE', 'PSCmdlet', 'foreach', 'switch', 'StackTrace', 'Event', 'EventArgs', 'EventSubscriber', 'Sender', 'PSDebugContext',
+                        'PSSenderInfo', 'Host', 'PID', 'PSVersionTable', 'PSHOME', 'HOME', 'ShellId', 'PSEdition', 'IsWindows', 'IsLinux', 'IsMacOS', 'IsCoreCLR',
+                        'true', 'false', 'null', 'NestedPromptLevel', 'PWD', 'PROFILE', 'PSCulture', 'PSUICulture', 'ConsoleFileName')
+    foreach ($parameter in $declared) {
+        $parameterName = [string]$parameter.Name.VariablePath.UserPath
+        if ($parameterName -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*\z') { return $false }
+        if (@($reservedNames | Where-Object { [string]::Equals($_, $parameterName, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) { return $false }
+    }
     foreach ($needed in $passed) {
         if (@($declared | Where-Object { [string]::Equals($_.Name.VariablePath.UserPath, [string]$needed[0], [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return $false }
     }
@@ -470,7 +504,19 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
                 $default = Get-ReferenceFrameConstantValue $parameter.DefaultValue
                 if (-not $default.ok) { return $false }
                 if ($null -ne $declaredType) {
-                    try { [void][System.Management.Automation.LanguagePrimitives]::ConvertTo($default.value, $declaredType) } catch { return $false }
+                    # adversary A3 on ecf8ffd5: a default is judged by the kind of value BINDING accepts for the type, from an exact table, never by a general
+                    # conversion ([bool]'false' converts to $true, while binding raises ParameterArgumentTransformationError): a string only to [string] /
+                    # [string[]], $true / $false only to [bool] / [switch], a number (int, long, double) only to [int] / [long] / [double] / [int[]] and only
+                    # when it fits, @{} only to [hashtable], and $null to no typed parameter. The differential test against binding itself pins the table.
+                    $defaultValue = $default.value
+                    if ($null -eq $defaultValue) { return $false }
+                    $defaultIsNumber = $defaultValue -is [int] -or $defaultValue -is [long] -or $defaultValue -is [double]
+                    $defaultFits = if ($declaredType -eq [string] -or $declaredType -eq [string[]]) { $defaultValue -is [string] }
+                                   elseif ($declaredType -eq [bool] -or $declaredType -eq [switch]) { $defaultValue -is [bool] }
+                                   elseif ($declaredType -eq [hashtable]) { $defaultValue -is [hashtable] }
+                                   else { $defaultIsNumber }
+                    if (-not $defaultFits) { return $false }
+                    try { [void][System.Management.Automation.LanguagePrimitives]::ConvertTo($defaultValue, $declaredType) } catch { return $false }
                 }
             }
         }
@@ -664,6 +710,14 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         if ($QualityMode -ne '') { $extraEnvPairs = @("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'") + $extraEnvPairs }
         $captureCommand += " -ExtraEnv @{ $($extraEnvPairs -join '; ') }"
         # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)
+        # Every OTHER inherited MLVAPP_* variable is removed from this process first (adversary A1 on ecf8ffd5): the app reads more of its environment than
+        # the two switches (MLVAPP_AUTOMATION_SETTINGS_DIR points it at a settings store whose CUDA preset it applies after launch, over the '0'; a quality mode
+        # or scale factor changes the frame; a knob added tomorrow is ambient too). Only the hub's CI-fixture guard, which the capture script reads, is kept.
+        foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
+            if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, 'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {
+                [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)
+            }
+        }
         $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
         $env:MLVAPP_GPU_EXPORT = '0'
 '@.TrimEnd()
