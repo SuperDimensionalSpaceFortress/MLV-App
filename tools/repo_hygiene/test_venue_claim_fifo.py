@@ -2187,13 +2187,60 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         time.sleep(1.0)
         return p
 
-    def ps(self, script: str, module: Path | None = None, timeout: float | None = 120) -> dict:
+    @staticmethod
+    def import_line(module: Path, sha256: str | None = None) -> str:
+        """The Import-Module line of a scenario; with sha256 the file is hashed first and refused unless it is exactly those bytes (adversary c6d64879 A4)."""
+        check = f"if ((Get-FileHash -LiteralPath '{module}' -Algorithm SHA256).Hash -cne '{sha256.upper()}') {{ throw 'FIFO_RACE_MODULE {module} is not the copy that was checked' }}\n" if sha256 else ""
+        return f"{check}Import-Module '{module}' -Force -DisableNameChecking\n"
+
+    def scenario(self, script: str, module: Path | None = None, sha256: str | None = None) -> Path:
         f = self.case / f"scenario-{len(list(self.case.glob('scenario-*.ps1')))}.ps1"
-        f.write_text(f"$ErrorActionPreference = 'Stop'\nImport-Module '{module or MODULE}' -Force -DisableNameChecking\n$d = '{self.claims}'\n{script}\n", encoding="utf-8")
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=timeout)
+        f.write_text(f"$ErrorActionPreference = 'Stop'\n{self.import_line(module or MODULE, sha256)}$d = '{self.claims}'\n{script}\n", encoding="utf-8")
+        return f
+
+    def ps(self, script: str, module: Path | None = None, timeout: float = 120) -> dict:
+        f = self.scenario(script, module)
+        try:   # adversary c6d64879 A3 (sibling): every run has an outer bound, and a run past it is a test FAILURE (subprocess.run kills the child on the timeout)
+            r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"scenario {f.name} did not end within {timeout} s:\n{exc.stdout}\n{exc.stderr}")
         if r.returncode != 0:
             raise AssertionError(f"scenario failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
         return json.loads([l for l in r.stdout.splitlines() if l.strip()][-1])
+
+    # adversary c6d64879 A3: a child that makes no progress at all (stuck in one synchronous call, where none of its own 60 s bounds is ever reached) is a test FAILURE. The bound is
+    # on PROGRESS, never on the run as a whole (a slow host is slow, not wrong: 7fb8af94 A1, 50bcab4e A3), and it is four of the child's own per-step bounds, so a valid step's own
+    # 60 s bound always fires first. Swept with a fake clock in test_the_stall_watch_fails_a_child_with_no_progress_for_its_bound_whatever_the_probe_and_nap_cost.
+    STALL_BOUND = 240.0
+
+    @classmethod
+    def stall_watch(cls, progress, clock, sleep, alive, bound: float) -> bool:
+        """True when the child STALLED: no change of progress() seen within `bound` of the last change seen (or of the start); False when the child ended first. Each window is a
+        hang_wait, so no look starts at or past the bound and a change first seen at or past it is a stall."""
+        last, t0 = progress(), clock()
+        while True:
+            hit, late = cls.hang_wait(lambda: progress() != last, clock, sleep, alive, bound=bound, t0=t0)
+            if late:
+                return True
+            if not hit:
+                return False
+            last, t0 = progress(), clock()
+
+    def ps_watched(self, script: str, module: Path, sha256: str, progress) -> dict:
+        """ps() for a run with no fixed length: the child runs while it makes progress (progress() changes), and STALL_BOUND without progress fails the test and tears it down."""
+        f = self.scenario(script, module, sha256)
+        out_path, err_path = f.with_suffix(".out.txt"), f.with_suffix(".err.txt")
+        with open(out_path, "w", encoding="utf-8") as out, open(err_path, "w", encoding="utf-8") as err:
+            p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], stdout=out, stderr=err)
+        self._children.append(p)
+        if self.stall_watch(progress, time.monotonic, time.sleep, lambda: p.poll() is None, self.STALL_BOUND):
+            self.tearDown()   # every child of this case: the stuck one and the process it races
+            self.fail(f"scenario {f.name} made no progress for {self.STALL_BOUND} s (stuck):\n{self.read_log(out_path)}\n{self.read_log(err_path)}")
+        p.wait()
+        stdout = self.read_log(out_path)
+        if p.returncode != 0:
+            raise AssertionError(f"scenario failed ({p.returncode}):\n{stdout}\n{self.read_log(err_path)}")
+        return json.loads([l for l in stdout.splitlines() if l.strip()][-1])
 
     def start_batch(self, name: str, claim_poll: int, specs: str = "", extra: tuple = (), cooldown: str = "0", runner: Path | None = None, deadline_sec: float = 200.0, deadline_utc: datetime | None = None, **env: str) -> subprocess.Popen:
         run_dir, share = self.case / f"run-{name}", self.case / f"share-{name}"
@@ -2410,11 +2457,12 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         r = self.ps(self.BUSY_HOLDER)
         self.assertEqual((r["b1"], r["b1Granted"]), ("TAKEN", True), "an unreadable ticket's phase is unknown: it is not ready, so it cannot block")
 
-    # The race test's 60 s HANG bound, in its two shapes: the PowerShell wait (every hold and the publish wait) and the python updater-ready wait. Each looks for its signal FIRST
-    # and reads the clock AFTER the look, so a signal first SEEN at or past the bound fails however long one look or one poll sleep takes (adversary d4e4e272 A1 and its sibling);
-    # and it reads the clock again after every poll sleep, so no look STARTS at or past the bound (adversary a5b270cc A1: a 3 s oversleep from 59.2 s started a look at 62.2 s).
-    HANG_WAIT = ("while ($true) {{ $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen) {{ break }}; Start-Sleep -Milliseconds 5; "
-                 "if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }} }}")
+    # The race test's 60 s HANG bound, in its two shapes: the PowerShell wait (every hold and the publish wait) and the python updater-ready wait. Each reads the clock BEFORE every
+    # look, so no look STARTS at or past the bound, the first one included (adversary c6d64879 A1: the wait entered at 62 s, after a 62 s marker write, looked once before its
+    # first deadline check; a5b270cc A1: a 3 s oversleep from 59.2 s started a look at 62.2 s); and it reads the clock again AFTER the look, so a signal first SEEN at or past the
+    # bound fails however long one look takes (adversary d4e4e272 A1 and its sibling).
+    HANG_WAIT = ("while ($true) {{ if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; "
+                 "if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}")
     HANG_BOUND = 60.0
     SWEEP_PROBE = (0.01, 0.68, 5.0)   # what one look costs (a loaded host or a slow share can stall one Test-Path / exists() for seconds)
     SWEEP_NAP = (0.1, 0.75, 3.0)      # what one poll sleep really takes (5 ms / 100 ms asked; a loaded host oversleeps)
@@ -2422,6 +2470,9 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
     # adversary a5b270cc A2: the grid's looks never end inside (60, 60.01), so a cutoff moved to 60.01 passed it. These rows put ONE look at an exact time (probe = that time, the
     # first look ends there): (look ends at, signal lands at, passes). A look ending at 60.005 s that sees a signal from 60.002 s must fail at any cutoff above 60 s.
     SWEEP_EDGE = ((59.999, 59.999, True), (59.9999, 59.0, True), (60.0, 60.0, False), (60.0, 59.5, False), (60.005, 60.002, False), (60.0001, 60.0001, False))
+    # adversary c6d64879 A1: the time the wait is ENTERED (what the marker write before it, or the process start before the python wait, already cost). The signal is already there
+    # at entry (the worst case: any look would see it). Entered at or past the bound: no look at all, and it fails; entered before: one look, which passes iff it ends before the bound.
+    SWEEP_ENTER = (0.0, 30.0, 59.0, 59.9, 59.99, 59.999, 60.0, 60.0001, 60.01, 60.1, 61.0, 62.0, 120.0)
 
     @staticmethod
     def read_log(path: Path) -> str:
@@ -2433,25 +2484,36 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
 
     @staticmethod
     def hang_wait(seen, clock, sleep, alive=lambda: True, bound: float = 60.0, t0: float | None = None) -> tuple[bool, bool]:
-        """(seen, late): look for the signal, THEN read the clock; stop on a sighting, at the bound, or when the process it waits on is gone. The clock is read again after
-        every poll sleep, so no look starts at or past the bound. t0: when the clock started (read BEFORE the signal's writer was started; adversary a5b270cc A5)."""
+        """(seen, late): read the clock, THEN look for the signal, THEN read the clock again; stop on a sighting, at the bound, or when the process it waits on is gone. No look
+        starts at or past the bound, the first one included (adversary c6d64879 A1), and a signal first seen at or past it is late. t0: when the clock started (read BEFORE the
+        signal's writer was started; adversary a5b270cc A5)."""
         t0 = clock() if t0 is None else t0
         while True:
+            if clock() - t0 >= bound:
+                return False, True
             hit = seen()
             late = clock() - t0 >= bound
             if late or hit or not alive():
                 return hit, late
             sleep(0.1)
-            if clock() - t0 >= bound:
-                return False, True
+
+    def hang_sweep_points(self) -> list:
+        """(enter, probe, nap, appear) for every point the sweep runs, in order: the grid (entered at 0), the SWEEP_EDGE rows (entered at 0; the nap there is 3 s, so a second look
+        would start past the bound and is itself a failure), then the SWEEP_ENTER rows (signal already there at entry)."""
+        grid = [(0.0, p, n, a) for p in self.SWEEP_PROBE for n in self.SWEEP_NAP for a in self.SWEEP_APPEAR]
+        edge = [(0.0, look_at, 3.0, appear) for look_at, appear, _ in self.SWEEP_EDGE]
+        enter = [(e, p, n, e) for p in self.SWEEP_PROBE for n in self.SWEEP_NAP for e in self.SWEEP_ENTER]
+        return grid + edge + enter
 
     def check_hang_sweep(self, shape: str, results: list) -> None:
-        # results: (probe, nap, appear, passed, looks, late_start). Per point: a signal landing at or past the bound fails; one landing a look and a nap before it passes; no look
-        # starts at or past the bound; the loop looks at most bound / (probe + nap) + 2 times. The SWEEP_EDGE rows follow, each with its exact expected outcome.
-        grid = len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(self.SWEEP_APPEAR)
-        self.assertEqual(len(results), grid + len(self.SWEEP_EDGE), f"{shape}: the sweep did not run every point")
+        # results: (enter, probe, nap, appear, passed, looks, late_start), one per hang_sweep_points() point and in that order (adversary c6d64879 A6: the points are matched one
+        # for one, so a repeated point never stands in for the grid). Grid: a signal landing at or past the bound fails; one landing a look and a nap before it passes; no look
+        # starts at or past the bound; at most bound / (probe + nap) + 2 looks. SWEEP_EDGE and SWEEP_ENTER rows: each its exact expected outcome and look count.
+        points = self.hang_sweep_points()
+        self.assertEqual([tuple(r[:4]) for r in results], points, f"{shape}: the sweep did not run exactly its points")
+        grid, n_edge = len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(self.SWEEP_APPEAR), len(self.SWEEP_EDGE)
         bad = []
-        for probe, nap, appear, passed, looks, late_start in results[:grid]:
+        for enter, probe, nap, appear, passed, looks, late_start in results[:grid]:
             if appear >= self.HANG_BOUND and passed:
                 bad.append(("landed at/after the bound and passed", probe, nap, appear))
             if appear + probe + nap < self.HANG_BOUND - 1e-6 and not passed:
@@ -2460,18 +2522,21 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
                 bad.append(("a look started at/after the bound", probe, nap, appear))
             if looks > self.HANG_BOUND / (probe + nap) + 2:
                 bad.append(("did not end at the bound", probe, nap, appear, looks))
-        for (look_at, appear, want), (probe, nap, got_appear, passed, looks, late_start) in zip(self.SWEEP_EDGE, results[grid:]):
-            if (probe, got_appear) != (look_at, appear) or passed != want or looks != 1 or late_start:
+        for (look_at, appear, want), (enter, probe, nap, got_appear, passed, looks, late_start) in zip(self.SWEEP_EDGE, results[grid:grid + n_edge]):
+            if passed != want or looks != 1 or late_start:
                 bad.append(("edge row", look_at, appear, "want", want, "got", passed, looks, late_start))
+        for enter, probe, nap, appear, passed, looks, late_start in results[grid + n_edge:]:
+            want = (False, 0) if enter >= self.HANG_BOUND else (enter + probe < self.HANG_BOUND, 1)
+            if (passed, looks) != want or late_start:
+                bad.append(("entry row", enter, probe, nap, "want (passed, looks)", want, "got", passed, looks, late_start))
         self.assertEqual(bad, [], f"{shape}: the 60 s hang bound is wrong at {len(bad)} of {len(results)} points")
 
     def test_every_race_hang_bound_fails_a_signal_first_seen_at_or_past_60_s_whatever_the_probe_and_nap_cost(self) -> None:
-        # TIMING-BOUND-SWEEP (r4): both shapes, driven by a fake clock (no real sleep), over every (look cost, poll-sleep cost, landing time) point of the SWEEP_* grids, then
-        # the SWEEP_EDGE rows (one look ending at an exact time; the nap there is 3 s, so a second look would start past the bound and is itself a failure).
-        points = [(p, n, a) for p in self.SWEEP_PROBE for n in self.SWEEP_NAP for a in self.SWEEP_APPEAR] + [(look_at, 3.0, appear) for look_at, appear, _ in self.SWEEP_EDGE]
+        # TIMING-BOUND-SWEEP (r4, r5): both shapes, driven by a fake clock (no real sleep), over every hang_sweep_points() point: entry time x look cost x poll-sleep cost x landing time.
+        points = self.hang_sweep_points()
         results = []
-        for probe, nap, appear in points:
-            now, looks, late_start = [0.0], [0], [False]
+        for enter, probe, nap, appear in points:
+            now, looks, late_start = [enter], [0], [False]
             def seen(probe=probe, appear=appear, now=now, looks=looks, late_start=late_start) -> bool:
                 late_start[0] = late_start[0] or now[0] >= self.HANG_BOUND
                 now[0] += probe
@@ -2479,14 +2544,16 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
                 return now[0] >= appear
             def oversleep(_sec: float, nap=nap, now=now) -> None:
                 now[0] += nap
-            hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep)
-            results.append((probe, nap, appear, hit and not late, looks[0], late_start[0]))
+            hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep, t0=0.0)
+            results.append((enter, probe, nap, appear, hit and not late, looks[0], late_start[0]))
         self.check_hang_sweep("python updater-ready wait", results)
-        # adversary a5b270cc A5: the updater is started at t=0 and writes ready at 61 s, and the parent resumes only at 62 s: with the clock taken before the start it is late
-        self.assertEqual(self.hang_wait(lambda: True, lambda: 62.0, lambda _s: None, t0=0.0), (True, True), "a ready written past the bound passes when the clock starts after it")
+        # adversary a5b270cc A5 / c6d64879 A1: the updater is started at t=0 and writes ready at 61 s, and the parent resumes only at 62 s: late, and with no look at all
+        probes = []
+        self.assertEqual(self.hang_wait(lambda: probes.append(1) or True, lambda: 62.0, lambda _s: None, t0=0.0), (False, True), "a wait entered past the bound did not fail")
+        self.assertEqual(probes, [], "a wait entered past the bound still looked for its signal")
         # the PowerShell wait exactly as the holds use it, with Test-Path, Start-Sleep and the stopwatch faked in one process
         loop = self.HANG_WAIT.format(path="'sig'", late="return 'LATE'")
-        rows = ", ".join(f"@({p!r}, {n!r}, {a!r})" for p, n, a in points)   # an array of arrays (the comma operator, never flattened)
+        rows = ", ".join(f"@({e!r}, {p!r}, {n!r}, {a!r})" for e, p, n, a in points)   # an array of arrays (the comma operator, never flattened)
         r = self.ps(f"""
 function Test-Path {{ param([string]$LiteralPath) if ($global:Now -ge 60) {{ $global:LateStart = $true }}; $global:Now += $global:Probe; $global:Looks++; $global:Now -ge $global:Appear }}
 function Start-Sleep {{ param([int]$Milliseconds) $global:Now += $global:Nap }}
@@ -2497,13 +2564,125 @@ function Invoke-HangWait {{
 }}
 $out = [System.Collections.Generic.List[object]]::new()
 foreach ($pt in @({rows})) {{
-    $global:Now = 0.0; $global:Looks = 0; $global:LateStart = $false; $global:Probe = [double]$pt[0]; $global:Nap = [double]$pt[1]; $global:Appear = [double]$pt[2]
+    $global:Now = [double]$pt[0]; $global:Looks = 0; $global:LateStart = $false; $global:Probe = [double]$pt[1]; $global:Nap = [double]$pt[2]; $global:Appear = [double]$pt[3]
     $res = @(Invoke-HangWait)
-    $out.Add([pscustomobject]@{{ probe = $pt[0]; nap = $pt[1]; appear = $pt[2]; passed = ($res.Count -eq 1 -and $res[0] -ceq 'SEEN'); looks = $global:Looks; lateStart = $global:LateStart }})
+    $out.Add([pscustomobject]@{{ enter = $pt[0]; probe = $pt[1]; nap = $pt[2]; appear = $pt[3]; passed = ($res.Count -eq 1 -and $res[0] -ceq 'SEEN'); looks = $global:Looks; lateStart = $global:LateStart }})
 }}
 [pscustomobject]@{{ rows = @($out) }} | ConvertTo-Json -Compress -Depth 4
 """)
-        self.check_hang_sweep("PowerShell hold wait", [(x["probe"], x["nap"], x["appear"], x["passed"], x["looks"], x["lateStart"]) for x in r["rows"]])
+        self.check_hang_sweep("PowerShell hold wait", [(x["enter"], x["probe"], x["nap"], x["appear"], x["passed"], x["looks"], x["lateStart"]) for x in r["rows"]])
+
+    # adversary c6d64879 A2: the writer's code, comments dropped, EXACTLY (case and spelling included): its only write is to its own private CreateNew temp, flushed to disk
+    # (Flush($true)), then ONE replace-existing rename over the live path (MoveFileEx: a reader sees the whole old ticket or the whole new one; not [IO.File]::Replace, ReplaceFileW is
+    # not atomic for a concurrent open). A list of refused spellings was beaten twice (a5b270cc A3, c6d64879 A2), so nothing but these lines passes; a change to the shipped
+    # writer is a change this race test must be re-reviewed for.
+    WRITER_CODE = (
+        "param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes, [Diagnostics.Stopwatch]$Clock = $null, [ValidateRange(0.0, 3600.0)][double]$BudgetSec = 0)",
+        "$tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
+        "try {",
+        "if ($BudgetSec -gt 0 -and $null -ne $Clock -and $Clock.Elapsed.TotalSeconds -ge $BudgetSec) { throw 'TICKET_BUDGET the budget ended before the temp write: nothing was written' }",
+        "$fs = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)",
+        "try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }",
+        "if ($BudgetSec -gt 0 -and $null -ne $Clock -and $Clock.Elapsed.TotalSeconds -ge $BudgetSec) { throw 'TICKET_BUDGET the budget ended before the rename: nothing was published' }",
+        "[IO.File]::Move($tmp, $Path, $true)",
+        "} finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }",
+    )
+    # The heartbeat's one read of the ticket, whitespace dropped and lower-cased: the only open, the only FileMode and the only FileAccess in Update-VenueTicket.
+    UPDATER_READ_OPEN = "[io.file]::open($ticket.path,[io.filemode]::open,[io.fileaccess]::read,([io.fileshare]::read-bor[io.fileshare]::delete))"
+
+    def pin_ticket_writers(self, src: str) -> None:
+        """The publish of an older ticket's rewrite is pinned STRUCTURALLY (the held race rounds cannot stop inside the rename itself): Write-VenueTicketAtomic is exactly
+        WRITER_CODE, and Update-VenueTicket writes the ticket ONLY through it. The heartbeat is checked whitespace-free and lower-cased (PowerShell names are case-insensitive), so
+        no spelling or case of a write gets past: no 'write' at all but the one writer call (a write-capable open, an enum given as 'Write', .Write, WriteAllBytes, StreamWriter),
+        no open but its one read, and no truncation, rename, copy, item or content cmdlet, or indirection."""
+        import re
+        def body(name: str) -> list[str]:   # the function's code lines, comments and comment blocks dropped (no '#' sits inside a string in these two functions)
+            m = re.search(rf"^function {name} \{{\n.*?^\}}\n", src, re.S | re.M)
+            self.assertIsNotNone(m, f"{name} not found in {MODULE}")
+            code = re.sub(r"<#.*?#>", "", m.group(0), flags=re.S)
+            return [ln for ln in (re.sub(r"(^|\s)#.*$", "", ln).rstrip() for ln in code.splitlines()[1:-1]) if ln.strip()]
+        writer = [ln.strip() for ln in body("Write-VenueTicketAtomic")]
+        self.assertEqual(tuple(writer), self.WRITER_CODE, "the ticket writer is not the one rename-over of its flushed private temp that this race test was reviewed for")
+        u = re.sub(r"\s+", "", "\n".join(body("Update-VenueTicket"))).lower()
+        call = "write-venueticketatomic-path$ticket.path-bytes("
+        self.assertEqual((u.count("write"), u.count(call)), (1, 1), "the heartbeat writes other than by exactly one Write-VenueTicketAtomic of its own ticket")
+        self.assertEqual(u.count(self.UPDATER_READ_OPEN), 1, "the heartbeat's read of the ticket changed")
+        for token, n in (("open", 2), ("filemode]", 1), ("fileaccess]", 1), ("::new(", 2)):   # every one inside the read open, or the reader's [IO.StreamReader] / [Text.UTF8Encoding]
+            self.assertEqual(u.count(token), n, f"the heartbeat opens or builds something besides its one read of the ticket ({token})")
+        self.assertEqual(u.count("[io.streamreader]::new(") + u.count("[text.utf8encoding]::new("), 2, "the heartbeat builds a stream other than its reader")
+        for bad in ("truncate", "setlength", "append", "::move(", "::replace(", "::copy(", "::create", "-item", "-content", "out-file", "filestream", "fileinfo", "new-object",
+                    "invoke-", "iex", "psboundparameters", "executioncontext", "get-variable", "scriptblock", "&$", ".invoke("):
+            self.assertNotIn(bad, u, f"the heartbeat writes the ticket outside the atomic writer ({bad})")
+
+    def test_the_writer_pin_refuses_every_in_place_write_of_the_live_ticket_in_any_spelling(self) -> None:
+        # adversary c6d64879 A2 (and a5b270cc A3): each of these writes the LIVE ticket before (or beside) the one rename, or publishes an unflushed temp; the pin must refuse
+        # every one, and accept the shipped module. In memory: the pin is what the race test checks before it builds its copy.
+        src = MODULE.read_text(encoding="utf-8")
+        self.pin_ticket_writers(src)
+        move, publish = "        [IO.File]::Move($tmp, $Path, $true)", "            try { Write-VenueTicketAtomic -Path $Ticket.path"
+        mutants = {
+            "writer: in-place FileStream Truncate of the live path, by a substring of the temp's name":
+                (move, "        $live = [IO.FileStream]::new($tmp.Substring(0, $tmp.Length - 37), [IO.FileMode]::Truncate, [IO.FileAccess]::Write, [IO.FileShare]::Read); "
+                       "$live.Write($Bytes, 0, $Bytes.Length); $live.Flush(); $live.Dispose()\n"),
+            "writer: WriteAllBytes by $PSBoundParameters['Path']": (move, "        [IO.File]::WriteAllBytes($PSBoundParameters['Path'], $Bytes)\n"),
+            "writer: lower-case spelling of the same rename": None,
+            "writer: Flush($false)": None,
+            "updater: $Ticket.path opened with lower-case [io.fileaccess]::write": (publish, "            $live = [io.filestream]::new($Ticket.path, [io.filemode]::truncate, [io.fileaccess]::write); $live.Dispose()\n"),
+            "updater: File.Open with enum names given as strings": (publish, "            [IO.File]::Open($Ticket.path, 'Truncate', 'Write').Dispose()\n"),
+            "updater: File.Open with numeric enums": (publish, "            [IO.File]::Open($Ticket.path, 5, 2).Dispose()\n"),
+            "updater: WriteAllBytes in another case": (publish, "            [io.file]::WRITEALLBYTES($ticket.PATH, [byte[]]@())\n"),
+            "updater: Set-Content": (publish, "            Set-Content -LiteralPath $Ticket.path -Value ''\n"),
+        }
+        for name, edit in mutants.items():
+            with self.subTest(name):
+                if name == "writer: Flush($false)":
+                    flush = "try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) }"
+                    self.assertEqual(src.count(flush), 1, "mutant anchor moved: the writer's flush")
+                    mut = src.replace(flush, flush.replace("Flush($true)", "Flush($false)"))
+                elif name == "writer: lower-case spelling of the same rename":
+                    mut = src.replace(move, move.lower())
+                else:
+                    anchor, insert = edit
+                    self.assertEqual(src.count(anchor), 1, f"mutant anchor moved: {anchor!r}")
+                    mut = src.replace(anchor, insert + anchor)
+                self.assertNotEqual(mut, src)
+                with self.assertRaises(AssertionError, msg=f"the writer pin accepted: {name}"):
+                    self.pin_ticket_writers(mut)
+
+    def test_the_stall_watch_fails_a_child_with_no_progress_for_its_bound_whatever_the_probe_and_nap_cost(self) -> None:
+        # TIMING-BOUND-SWEEP (r5, adversary c6d64879 A3): stall_watch with a fake clock, over (gap without progress) x look cost x poll-sleep cost, in two shapes: the gap runs from the
+        # start (a child stuck before its first progress, the A3 input) or follows progress seen 10 s in. The child ends 1 s after the last progress. Per point: a gap that fits with
+        # one look and one nap to spare inside the bound never stalls; a gap of the bound or more (plus that slack when it follows progress) always stalls, never before the bound
+        # has run from the last progress and at most three looks and naps after it; and the looks stay bounded.
+        bound = self.STALL_BOUND
+        gaps = (0.5, 60.0, 120.0, bound - 10, bound - 5.68, bound - 1, bound - 0.01, bound, bound + 0.01, bound + 1, bound + 5.68, bound + 10, 2 * bound)
+        bad, n = [], 0
+        for lead in (0.0, 10.0):
+            for probe in self.SWEEP_PROBE:
+                for nap in self.SWEEP_NAP:
+                    for gap in gaps:
+                        events = ([lead] if lead else []) + [lead + gap]
+                        end = events[-1] + 1.0
+                        now, looks = [0.0], [0]
+                        def progress(events=events, now=now, looks=looks, probe=probe) -> int:
+                            now[0] += probe
+                            looks[0] += 1
+                            return sum(1 for e in events if e <= now[0])
+                        def nap_(_sec: float, now=now, nap=nap) -> None:
+                            now[0] += nap
+                        stalled = self.stall_watch(progress, lambda now=now: now[0], nap_, lambda now=now, end=end: now[0] < end, bound)
+                        n += 1
+                        slack = probe if lead == 0.0 else 2 * probe + nap   # the window opens after the watch's own first read (one look), or at the re-read after the sighting
+                        if gap + probe + nap < bound - 1e-6 and stalled:
+                            bad.append(("stalled although progress came in time", lead, probe, nap, gap))
+                        if gap >= bound + slack and not stalled:
+                            bad.append(("no stall although no progress for the bound", lead, probe, nap, gap))
+                        if stalled and not (lead + bound <= now[0] <= lead + bound + 3 * (probe + nap) + 1e-6):   # the window opens at the last progress SEEN, at most a look and a nap after it
+                            bad.append(("the stall was called at the wrong time", lead, probe, nap, gap, now[0]))
+                        if looks[0] > (end + bound) / (probe + nap) + 4:
+                            bad.append(("looked without bound", lead, probe, nap, gap, looks[0]))
+        self.assertEqual(n, 2 * len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(gaps))
+        self.assertEqual(len(bad), 0, f"the stall watch is wrong at {len(bad)} of {n} points: {bad}")
 
     def test_an_older_ready_ticket_being_heartbeat_rewritten_is_never_overtaken_by_a_younger_waiter(self) -> None:
         # Grok CoS G4 (#878, 678e5fad): Update-VenueTicket rewrote the ticket IN PLACE (open ReadWrite + FileShare.Read, SetLength(0), Write), so a younger waiter that read the older
@@ -2524,37 +2703,9 @@ foreach ($pt in @({rows})) {{
         # r3: the held rounds cannot stop INSIDE the rename itself, so the publish step is pinned STRUCTURALLY instead (below): the old free phase of unheld requests counted requests
         # and rewrites outside the opaque calls, which proves no overlap (adversary d4e4e272 A1, A2), so it is gone.
         rounds = 10
-        import re
-        src = MODULE.read_text(encoding="utf-8")
-        def body(name: str) -> list[str]:   # the function's code lines, comments and comment blocks dropped (no '#' sits inside a string in these two functions)
-            m = re.search(rf"^function {name} \{{\n.*?^\}}\n", src, re.S | re.M)
-            self.assertIsNotNone(m, f"{name} not found in {MODULE}")
-            code = re.sub(r"<#.*?#>", "", m.group(0), flags=re.S)
-            return [ln for ln in (re.sub(r"(^|\s)#.*$", "", ln).rstrip() for ln in code.splitlines()[1:-1]) if ln.strip()]
-        # The publish is ONE replace-existing rename of a temp that was fully written and flushed (MoveFileEx: a reader sees the whole old ticket or the whole new one). Nothing else in the
-        # writer names the live path (PowerShell variables are case-insensitive, so $path is $Path), and the heartbeat writes the ticket ONLY through that writer: no write-capable open,
-        # truncation, in-place or non-atomic replace (ReplaceFileW is not atomic for a concurrent open) of the ticket anywhere in Update-VenueTicket.
-        writer = body("Write-VenueTicketAtomic")
-        on_path = [ln.strip() for ln in writer if re.search(r"\$path\b", ln, re.I)]
-        self.assertEqual(on_path[1:], ["$tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'", "[IO.File]::Move($tmp, $Path, $true)"],
-                         f"the writer touches the live ticket path other than by one rename-over of its temp: {on_path}")
-        self.assertTrue(on_path[0].startswith("param("), f"the first use of $Path is not the param block: {on_path}")
-        self.assertEqual(sum(ln.count("[IO.File]::Move(") for ln in writer), 1, "the writer publishes more than once")
-        # adversary a5b270cc A3: nor by ANOTHER spelling of the live path ($PSBoundParameters['Path'], a variable lookup, an expression string) or a write API other than the temp's
-        # own CreateNew open: every word 'path' that is not part of a cmdlet or parameter name (Test-Path, -LiteralPath) sits on the three lines above, there is no indirection,
-        # and the only open is of $tmp.
-        loose = [ln.strip() for ln in writer if re.search(r"(?<![-\w])path\b", ln, re.I)]
-        self.assertEqual(loose, on_path, f"the writer reaches the live path by another spelling: {loose}")
-        writer_text = "\n".join(writer).lower()
-        for bad in ("PSBoundParameters", "Get-Variable", "$args", "Invoke-Expression", "iex ", "ExecutionContext", "MyInvocation", "WriteAll", "AppendAll", "OpenWrite", "SetLength",
-                    "Set-Content", "Out-File", "Add-Content", "New-Item", "StreamWriter", "::Replace(", "::Copy(", "::Create(", "Copy-Item", "Move-Item"):
-            self.assertIsNone(re.search(rf"(?<![\w-]){re.escape(bad.lower())}", writer_text), f"the writer writes outside its temp ({bad})")   # whole token: Remove-Item is not Move-Item
-        opens = [ln.strip() for ln in writer if "::open(" in ln.lower()]
-        self.assertTrue(opens and all("[IO.File]::Open($tmp, [IO.FileMode]::CreateNew," in ln for ln in opens), f"the writer opens something other than its own new temp: {opens}")
-        updater_fn = "\n".join(body("Update-VenueTicket"))
-        self.assertEqual(updater_fn.count("Write-VenueTicketAtomic "), 1, "the heartbeat does not publish through the atomic writer exactly once")
-        for bad in ("FileAccess]::Write", "FileAccess]::ReadWrite", "SetLength", "WriteAll", "Set-Content", "Out-File", "Add-Content", "::Replace(", "::Copy(", "::Move(", "Copy-Item", "Move-Item", "OpenOrCreate", "FileMode]::Create"):
-            self.assertNotIn(bad, updater_fn, f"the heartbeat writes the ticket outside the atomic writer ({bad})")
+        import hashlib
+        src = MODULE.read_text(encoding="utf-8")   # adversary c6d64879 A4: read ONCE; the pin checks these bytes and the children run a copy made from them (hash-checked at import)
+        self.pin_ticket_writers(src)
         sig, ready, done = self.case / "sig", self.case / "updater-ready.txt", self.case / "updater-done.txt"
         stop, updater_log = self.case / "waiter-stop.txt", self.case / "updater-out.txt"
         sig.mkdir()
@@ -2591,7 +2742,7 @@ foreach ($pt in @({rows})) {{
             "    " + wait.format(path='(Join-Path $sig "w$k.done")', late="$global:FifoRaceError = \"round ${k}: the waiter's request did not return within 60 s (w$k.done)\"; return") + "\n"
             "    $global:FifoRacePending = $k\n"
             "}\n\n")
-        text = MODULE.read_text(encoding="utf-8")
+        text = src   # the bytes the pin checked (adversary c6d64879 A4: never a second read of the module, which could be other bytes)
         seams = (("function Write-VenueTicketAtomic {\n", hold, ""), ("        [IO.File]::Move($tmp, $Path, $true)", "        Wait-FifoRaceHold 'updater'\n", "        Wait-FifoRaceHold 'published'\n"),
                  ("    $removed = [System.Collections.Generic.List[object]]::new()\n    Remove-VenueOrphanTicketTemps -Venue $Venue -ClaimDir $ClaimDir", "    Wait-FifoRaceHold 'waiter'\n", ""),
                  ("        [string]$ClaimDir = '', [int]$OwnerPid = $PID)\n    $path = Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir\n", "", "    Wait-FifoRaceHold 'attempt'\n"))
@@ -2601,10 +2752,12 @@ foreach ($pt in @({rows})) {{
             j = text.index("\n", i + len(anchor) - 1) + 1
             text = text[:i] + before + text[i:j] + after + text[j:]
         copy = copy_with_siblings(MODULE, self.case / "held" / "dv", text)
+        self.assertEqual(copy.read_text(encoding="utf-8"), text, "the copy the children import is not the checked source with its seams")
+        copy_sha = hashlib.sha256(copy.read_bytes()).hexdigest()   # both children refuse to import a copy that is not these bytes
         updater = self.case / "updater.ps1"
         updater.write_text(   # the updater process OWNS the older ticket (a ticket whose owner pid is dead is reaped as stale), so it runs until the waiter's stop file (tearDown kills it otherwise)
             "$ErrorActionPreference = 'Stop'\n"
-            f"Import-Module '{copy}' -Force -DisableNameChecking\n"
+            + self.import_line(copy, copy_sha) +
             "$global:FifoRaceRole = 'updater'; $global:FifoRaceNext = 1; $global:FifoRaceError = ''; $global:FifoRaceHeld = [System.Collections.Generic.List[int]]::new()\n"
             f"$A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir '{self.claims}' -StaleAfterSec 600\n"
             f"[IO.File]::WriteAllText('{ready}', '1')\n"
@@ -2624,8 +2777,8 @@ foreach ($pt in @({rows})) {{
         if not (seen and not late):   # adversary a5b270cc A7: the log is read only on the failure path, and an unreadable log never replaces the failure
             self.fail(f"the updater process did not start within 60 s (seen={seen}):\n{self.read_log(updater_log)}")
         pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
-        try:
-            r = self.ps(f"""
+        try:   # adversary c6d64879 A3: the waiter runs while it makes progress (a new file in sig\: its own try marker, or a hold's signal); STALL_BOUND without one fails the test
+            r = self.ps_watched(f"""
 $global:FifoRaceRole = 'waiter'
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
 $rows = [System.Collections.Generic.List[object]]::new(); $tries = 0
@@ -2633,6 +2786,7 @@ function Get-Line($r) {{ @($r.queue | ForEach-Object {{ if ($null -ne $_.ticket)
 for ($k = 1; $k -le {rounds}; $k++) {{
   while ($true) {{
     $tries++
+    [IO.File]::WriteAllText('{sig}\\t' + $tries + '.try', '')   # progress for the parent's stall watch
     if ($tries -gt {4 * rounds}) {{ throw "FIFO_RACE_HOLD round $k was never reached: $tries requests returned before the hold (TICKET_PHASE_BUSY)" }}
     $global:FifoRaceRound = $k; $global:FifoRaceHeld = 0; $global:FifoRaceAttempts = 0
     $r = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
@@ -2649,13 +2803,20 @@ for ($k = 1; $k -le {rounds}; $k++) {{
 }}
 [IO.File]::WriteAllText('{stop}', '1')
 [pscustomobject]@{{ rows = @($rows); tries = $tries }} | ConvertTo-Json -Compress -Depth 4
-""", module=copy, timeout=None)
+""", module=copy, sha256=copy_sha, progress=lambda: len(list(sig.iterdir())))
         except AssertionError as e:   # adversary 50bcab4e A8: a waiter that failed because the updater died is reported with the updater's own output
             raise AssertionError(f"{e}\nupdater output:\n{self.read_log(updater_log)}") from None
-        p.wait(timeout=120)
-        if not done.exists():
-            self.fail(f"the updater ended without its result:\n{self.read_log(updater_log)}")
-        u = json.loads(done.read_text(encoding="utf-8"))
+        # the updater ends at the stop file once its current heartbeat returns (no hold is armed past the last round): a hang bound of the swept shape, never a bare wait
+        ended, late = self.hang_wait(lambda: p.poll() is not None, time.monotonic, time.sleep)
+        if late or not ended:
+            self.tearDown()
+            self.fail(f"the updater did not end within {self.HANG_BOUND} s of the waiter's stop file:\n{self.read_log(updater_log)}")
+        try:   # adversary c6d64879 A7: an updater that failed is reported with its exit code and its own output, never as a bare JSONDecodeError
+            if p.returncode != 0:
+                raise ValueError(f"exit code {p.returncode}")
+            u = json.loads(done.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:   # json.JSONDecodeError is a ValueError
+            self.fail(f"the updater ended without its result ({exc}):\n{self.read_log(updater_log)}")
         self.assertEqual(u["error"], "", f"the race was not exercised: {u}")
         held = [row for row in r["rows"] if row["held"]]
         self.assertEqual([row["k"] for row in held], list(range(1, rounds + 1)), f"the race was not exercised: not every round's request ran inside a held rewrite ({r})")
