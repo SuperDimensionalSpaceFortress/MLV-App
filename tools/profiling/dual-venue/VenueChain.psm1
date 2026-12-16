@@ -950,7 +950,9 @@ function Get-VenueSupplementarySpecSkip {
     foreach ($c in @($block.Value)) {
         $m = $c.PSObject.Properties['metric']; $o = $c.PSObject.Properties['op']; $v = $c.PSObject.Properties['value']
         $mIsString = ($null -ne $m -and ($m.Value -is [string] -or $m.Value -is [datetime] -or $m.Value -is [datetimeoffset]))
-        if (-not $mIsString -or [string]::IsNullOrWhiteSpace([string]$m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v -or $null -eq $v.Value) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+        # r3 (adversary pass 6 A2 on 3b9c3a5c): a PRESENT null value is the JSON scalar null, which eq|ne grade (`$actual -ne $null`); only an absent value, or a null under an
+        # ordered op (below: not a number), is no criterion
+        if (-not $mIsString -or [string]::IsNullOrWhiteSpace([string]$m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v) { return 'NO_SUPPLEMENTARY_CRITERIA' }
         $num = ($v.Value -is [int] -or $v.Value -is [long] -or $v.Value -is [double] -or $v.Value -is [decimal] -or $v.Value -is [System.Numerics.BigInteger])
         # [Array]::IndexOf compares strings ordinally (-cin would compare by culture, as A1 found for the backend)
         if ([Array]::IndexOf([string[]]@('gt', 'ge', 'lt', 'le'), [string]$o.Value) -ge 0) { if (-not $num) { return 'NO_SUPPLEMENTARY_CRITERIA' } }

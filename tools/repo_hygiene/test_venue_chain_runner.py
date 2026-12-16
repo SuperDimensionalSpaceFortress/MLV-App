@@ -3259,7 +3259,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             {"metric": "lookAssistForced", "op": "gt"},                 # the adversary's input: no value
             {"metric": "lookAssistForced", "op": "gt", "value": {}},   # its second case: an object value
             {"metric": "m", "op": "eq", "value": {}}, {"metric": "m", "op": "eq", "value": []}, {"metric": "m", "op": "eq", "value": [1]},
-            {"metric": "m", "op": "eq", "value": None}, {"metric": "m", "op": "gt", "value": "5"}, {"metric": "m", "op": "le", "value": True},
+            {"metric": "m", "op": "gt", "value": None}, {"metric": "m", "op": "gt", "value": "5"}, {"metric": "m", "op": "le", "value": True},
             {"metric": "m", "value": 1}, {"metric": "m", "op": "between", "value": 1}, {"metric": "m", "op": "GT", "value": 1},
             {"metric": "m", "op": "g­t", "value": 1}, {"metric": "m", "op": 1, "value": 1}, {"op": "eq", "value": 1},
             {"metric": "", "op": "eq", "value": 1}, {"metric": " ", "op": "eq", "value": 1}, {"metric": 7, "op": "eq", "value": 1},
@@ -3268,7 +3268,9 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 {"metric": "m", "op": "le", "value": 0.25}, {"metric": "m", "op": "eq", "value": "x"}, {"metric": "m", "op": "ne", "value": 3},
                 {"metric": "m", "op": "ne", "value": False}, {"metric": "m", "op": "eq", "value": ""},
                 # pass 4 (adversary A1 on 0aa9073e): ConvertFrom-Json reads a date-shaped string as [DateTime]; it is still a string value for eq|ne
-                {"metric": "backend", "op": "ne", "value": "2026-11-01T01:30:00-05:00"}, {"metric": "m", "op": "eq", "value": "2026-11-01"}]
+                {"metric": "backend", "op": "ne", "value": "2026-11-01T01:30:00-05:00"}, {"metric": "m", "op": "eq", "value": "2026-11-01"},
+                # r3 (adversary pass 6 A2 on 3b9c3a5c): a present JSON null is a scalar eq|ne grade
+                {"metric": "lookAssistForced", "op": "ne", "value": None}, {"metric": "m", "op": "eq", "value": None}]
         rows = [(spec(c), "'cpu'") for c in bad] + [(spec(ok, c), "'cpu'") for c in bad] + [(spec(c), "'cpu'") for c in good] + [(spec(*good), "''")]
         want = ["NO_SUPPLEMENTARY_CRITERIA"] * (2 * len(bad)) + ["NONE"] * (len(good) + 1)
         self.assertEqual(self._skip_many(rows), want)
