@@ -1800,9 +1800,14 @@ function Get-ScalarLegShapeRefusal([string]$Path, [string]$LegBackend = $Backend
     $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $LegBackend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))) `
         -NotAfterUtc (Get-BatchNotAfterUtc) -GeneratorReadBoundSec ($specBound - $readClock.Elapsed.TotalSeconds) -GeneratorMonoEndTimestamp (Get-SpecReadMonoEnd $readStart $specBound)
     if ($rf.code -ceq 'GENERATOR_READ_TIMEOUT') { return "SPEC_READ_TIMEOUT '$Path' cannot be run: $($rf.reason) (the time left before -DeadlineUtc); no claim or lease is taken on it" }
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r7 (adversary 7a343f58 A1): the export generator's budget refusal keeps its typed code, as the budget route below answers it
+    if ($rf.code -ceq 'EXPORT_TIME_BUDGET_EXCEEDED') { return "EXPORT_TIME_BUDGET_EXCEEDED $($rf.message)" }
     $(if ($rf.code) { [string]$rf.reason } else { '' })
 }
 
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r7 (adversary 7a343f58 A3, sibling of Invoke-VenueChain.ps1): no caller's parameter defaults reach the planning calls (a
+# $PSDefaultParameterValues['Get-VenueLegSpecRefusal:NoGeneratorContract'] = $true in the invoking session turned off every generator rule); this script's own scope only.
+$PSDefaultParameterValues = @{}
 # The planned legs: name, spec path, backend ('' = whatever the spec lists). Same naming as Invoke-VenueChain.
 $plan = [System.Collections.Generic.List[object]]::new()
 $planRecord = $null
@@ -1906,6 +1911,7 @@ if ($legPlanMode) {
         if ($shapeSha -and $shapeSha -cne [string]$e.specSha256) {
             Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $shapeSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no claim or lease is taken on bytes the planner did not judge"
         }
+        if ($shapeRefusal -clike 'EXPORT_TIME_BUDGET_EXCEEDED *') { Stop-Usage "$shapeRefusal (planned_sha256=$($e.specSha256))" }   # r7 (7a343f58 A1): the typed budget code
         if ($shapeRefusal) { Stop-Usage "LEG_SPEC_INVALID '$($e.specPath)' cannot be run: $shapeRefusal" }
         $budgetRefusal = Get-ExportBudgetRefusal ([string]$e.specPath)   # r8 (adversary r7 A3): before the lease, as -LegPlan does
         # DV-PLANNED-SPEC-HASH-BIND-R9-RESIDUE-1 r1 (sol r9): bytes replaced AFTER the shape read and BEFORE the budget read are refused by the budget read itself, whose message knows no
@@ -1936,6 +1942,7 @@ if ($legPlanMode) {
         # throw them only after the lease opened (LEG_FAILED, no receipt).
         $shapeRefusal = Get-ScalarLegShapeRefusal $path
         if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage $shapeRefusal }   # r19 (sol r18 B2 sibling): the read's own typed code
+        if ($shapeRefusal -clike 'EXPORT_TIME_BUDGET_EXCEEDED *') { Stop-Usage $shapeRefusal }   # r7 (7a343f58 A1): the typed budget code, as the budget route below answers it
         if ($shapeRefusal) { Stop-Usage "LEG_SPEC_INVALID '$path' cannot be run: $shapeRefusal" }
         $budgetRefusal = Get-ExportBudgetRefusal $path   # r8 (adversary r7 A3): before any claim or lease, as -LegPlan does
         if ($budgetRefusal[0]) { Stop-Usage "$($budgetRefusal[0]) $($budgetRefusal[1])" }

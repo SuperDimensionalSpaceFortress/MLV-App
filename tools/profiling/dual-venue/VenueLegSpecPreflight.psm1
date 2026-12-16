@@ -691,6 +691,7 @@ function Get-VenueConstantAstValue {
 # failed is not kept (the next call reads again, bounded again).
 $script:VenueGeneratorFiles = @{}       # file key -> its parsed contract, kept once read AND parsed inside a call's end
 $script:VenueGeneratorLifted = $null    # the lifted time budget and pace ceiling, once the module and the gate are kept
+$script:VenueGeneratorExportLifted = $null   # r7 (adversary 7a343f58 A4): the export generator's lifted job time budget, once kept
 $script:VenueLoadClock = $null          # r3 (adversary pass 4 A4): offline test seam only, a fake clock @{ elapsedSec = { <double> }; utcNow = { <datetime> } }; production: $null
 function Get-VenueGeneratorContractSet {
     # The files -Kind's generator is judged on: its own script, the time-budget module and the length gate (the two files EVERY generator loads: playback-attr-3-cuda-job.ps1
@@ -802,8 +803,10 @@ function Get-VenueGeneratorContractSet {
     }
     # r7 (adversary 51bb0120 A2): the export generator's own job time budget (Get-ExportJobTimeBudget), lifted from ITS bytes as the playback budget is from the module's:
     # the window it refuses for every clip (DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED past the agent's 86400 s cap) is refused before a probe or a claim
-    $exportBudget = $null
-    if ($Kind -ceq 'export') {
+    # r7 (adversary 7a343f58 A4): kept once lifted (as the shared lift is), and lifted only inside a room judged after it ($loaded), so a warm call does no lift at all
+    $exportBudget = $script:VenueGeneratorExportLifted
+    if ($Kind -ceq 'export' -and $null -eq $exportBudget) {
+        $loaded = $true
         $ebAst = $files['export'].ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Get-ExportJobTimeBudget' }, $true)
         if ($null -eq $ebAst) { return (& $liftFail "GENERATOR_UNREADABLE the export generator's time budget (Get-ExportJobTimeBudget in export-stage-job.ps1) is not there") }
         # it calls Get-AttrCudaLegTimeBudget with the module's own defaults for the cold-read rate and the fixed allowances: those script constants, each evaluated from
@@ -825,6 +828,7 @@ function Get-VenueGeneratorContractSet {
     # found everything kept does no I/O and answers at once. r4 (1ca5946d A8): a lift is kept only when it finished inside the room, so a retry never reuses a late one unjudged.
     if ($loaded) { $r = & $room; if ($r.left -le 0) { return (& $fail (& $late $Kind $r.byDl) $true $r.byDl) } }
     $script:VenueGeneratorLifted = $lifted
+    if ($Kind -ceq 'export') { $script:VenueGeneratorExportLifted = $exportBudget }
     @{ generator = $files[$Kind]; timeBudget = $lifted.timeBudget; playSafetyMs = $lifted.playSafetyMs; cpuPaceDeclared = $cpuPace; exportTimeBudget = $exportBudget; digest = $digest; error = ''; timeout = $false; deadline = $false }
 }
 
@@ -1007,6 +1011,8 @@ function Get-VenueLegSpecRefusal {
             if ($isExport) {
                 # r7 (adversary 51bb0120 A2): the export generator's job time budget, for every clip (export.maxFrames 21404 needs 86404 s submitted, past the 86400 s cap)
                 $ebWhy = Get-VenueExportTimeBudgetRefusal -MaxFrames ([int]$genArgs['MaxFrames']) -ContractSet $contracts
+                # r7 (adversary 7a343f58 A1): the generator's budget refusal keeps the lease batch's TYPED code (its Get-ExportBudgetRefusal answer), never LEG_SPEC_INVALID
+                if ($ebWhy -clike 'DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED *') { return (& $out 'EXPORT_TIME_BUDGET_EXCEEDED' "'$Path' cannot be run: $ebWhy" $ebWhy $true $sha) }
                 if ($ebWhy) { throw "GENERATOR_ARGS_REFUSED $ebWhy (the export job generator refuses this window for every clip)" }
             }
             if (-not $isExport) {

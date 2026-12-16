@@ -217,6 +217,10 @@ function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text
 
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (header, PLAN PREFLIGHT): the bounded read's cap, and $planDeadlineHit, set when -DeadlineUtc itself left no room for a read (or cut one short): the
 # plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r7 (adversary 7a343f58 A3): no caller's parameter defaults reach the planning calls. A caller that ran this script with & and had
+# set $PSDefaultParameterValues['Get-VenueLegSpecRefusal:NoGeneratorContract'] = $true turned off the dry bind and every generator rule, so a spec the generator refuses was
+# probed and claimed. Every call below passes exactly what it names (this script's own scope; the caller's table is untouched).
+$PSDefaultParameterValues = @{}
 $specReadCapSec = 120.0
 $planDeadlineHit = $false
 function Read-PlanSpec([string]$Path) {

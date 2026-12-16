@@ -2518,7 +2518,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         rd = self.case / "lane-r7-7a343f58-A3"
         args = self.chain_args(rd, [spec], "-NoSupplementary")
         runner_args = args[args.index("-File") + 1:]
-        quoted = " ".join(a if re.fullmatch(r"-[A-Za-z]+", a) else "'" + a.replace("'", "''") + "'" for a in runner_args[1:])
+        quoted = " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else "'" + a.replace("'", "''") + "'" for a in runner_args[1:])
         cmd = ("$PSDefaultParameterValues['Get-VenueLegSpecRefusal:NoGeneratorContract'] = $true; "
                f"& '{runner_args[0]}' {quoted}; exit $LASTEXITCODE")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env())
