@@ -670,6 +670,27 @@ class AppWiringContractTests(unittest.TestCase):
         between = [ln.strip() for ln in smoke[after:at].splitlines() if ln.strip()]
         self.assertTrue(all(ln.startswith("//") for ln in between), between)
 
+    def test_r6_the_seek_dir_identity_refusal_stays_the_last_refusal_before_the_run(self):
+        # r6 (hosted CI on 661a1f758): tests/console/test_contact_sheet_capture_wiring.cpp
+        # ContactSheetSeekDirIdentity.TheCliComparesTheDirsOnDiskOnlyAfterEveryOtherArgumentCheck pins exactly one
+        # "return " between the on-disk seek-dir compare and the MainWindow construction. This card's
+        # --preview-evidence refusals are argument checks, so they run before that compare.
+        main_cpp = (ROOT / "platform" / "qt" / "main.cpp").read_text(encoding="utf-8")
+        prepare = main_cpp.index(
+            "output_dir_identity::prepareSeparateDirectories(options.contactSheetSeekDir, options.contactSheetDir)")
+        window = main_cpp.index("MainWindow window(smokeArgc, smokeArgv);")
+        self.assertLess(prepare, window)
+        span = main_cpp[prepare:window]
+        self.assertEqual(span.count("return "), 1, "a refusal sits after the on-disk seek-dir compare")
+        self.assertNotIn("previewEvidence", span)
+        frames = main_cpp.index("if (parser.isSet(contactSheetSeekFramesOpt))")
+        for needle in ("--preview-evidence-phase needs --preview-evidence.",
+                       "--preview-evidence needs a file path.",
+                       "options.previewEvidencePath = "):
+            self.assertLess(main_cpp.index(needle), prepare, needle)
+            self.assertNotEqual(main_cpp.index(needle), -1)
+        self.assertLess(frames, prepare)
+
     # r5 (adversary 8b07f68d A5): the runner's evidence-path guard, EXECUTED. Every file the runner itself writes is an
     # owned output, and two spellings of one file (a junction or symlink on the way) compare equal.
     def _runner_guard(self, output: str, evidence: str, window: str = "", crop: str = "") -> str:

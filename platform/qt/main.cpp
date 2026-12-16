@@ -1986,6 +1986,23 @@ static int runGuiPlaybackSmoke(QApplication &app)
         for (const int frame : seekFrames)
             options.contactSheetSeekFrames.append(frame);
     }
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6: these are argument checks, so they run before the on-disk seek-dir
+    // compare below, which test_contact_sheet_capture_wiring.cpp pins as the last refusal before the run.
+    if (parser.isSet(previewEvidencePhaseOpt) && !parser.isSet(previewEvidenceOpt))
+    {
+        err << "[GUI-SMOKE] ERROR: --preview-evidence-phase needs --preview-evidence.\n";
+        return 2;
+    }
+    if (parser.isSet(previewEvidenceOpt))
+    {
+        if (parser.value(previewEvidenceOpt).isEmpty())
+        {
+            err << "[GUI-SMOKE] ERROR: --preview-evidence needs a file path.\n";
+            return 2;
+        }
+        options.previewEvidencePath = QFileInfo(parser.value(previewEvidenceOpt)).absoluteFilePath();
+        options.previewEvidencePhase = parser.value(previewEvidencePhaseOpt);
+    }
     // r3 (sol B1): a string is not an identity. A junction, symlink or subst alias of the in-pass directory
     // passes the string check above, so the directories are compared on disk. Only proven distinct, non-nested
     // directories go on; anything unprovable fails closed.
@@ -2042,21 +2059,6 @@ static int runGuiPlaybackSmoke(QApplication &app)
         : QFileInfo(parser.value(stressSwitchInputOpt)).absoluteFilePath();
     options.stressSwitchAtMs = stressSwitchAtMs;
     options.stressSeekFrame = stressSeekFrame;
-    if (parser.isSet(previewEvidencePhaseOpt) && !parser.isSet(previewEvidenceOpt))
-    {
-        err << "[GUI-SMOKE] ERROR: --preview-evidence-phase needs --preview-evidence.\n";
-        return 2;
-    }
-    if (parser.isSet(previewEvidenceOpt))
-    {
-        if (parser.value(previewEvidenceOpt).isEmpty())
-        {
-            err << "[GUI-SMOKE] ERROR: --preview-evidence needs a file path.\n";
-            return 2;
-        }
-        options.previewEvidencePath = QFileInfo(parser.value(previewEvidenceOpt)).absoluteFilePath();
-        options.previewEvidencePhase = parser.value(previewEvidencePhaseOpt);
-    }
 
     QByteArray appName = QCoreApplication::applicationFilePath().toLocal8Bit();
     char *smokeArgv[] = { appName.data(), nullptr };
