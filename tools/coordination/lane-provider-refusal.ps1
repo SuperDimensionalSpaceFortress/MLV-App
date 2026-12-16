@@ -44,10 +44,13 @@
 # the 2026-09-07 refusal). PowerShell -match is case-INSENSITIVE, so "Error handling for HTTP 429 is now implemented." was
 # taken for a framed refusal line. The frame is case-exact; an ANSWER line, which is judged as a possible refusal, must
 # carry the colon too, so upper-case prose such as "ERROR handling ..." is an answer.
+# NARROWED-1 r6 (sol r5 LR-01): -RequireColon is the writer's own frame, "ERROR:", and nothing weaker. The terminal proof of a
+# NO-ANSWER kind (Get-LaneNoAnswerTerminalBlock / Get-LaneNoAnswerTerminalLine) takes it, so "ERROR This content ..." beside a
+# canonical footer is not a refused run; the legacy kinds keep the word-boundary frame.
 function Test-LaneErrorFramedLine {
-    param([AllowEmptyString()][AllowNull()][string]$Line, [switch]$AnswerLine)
+    param([AllowEmptyString()][AllowNull()][string]$Line, [switch]$AnswerLine, [switch]$RequireColon)
     if ([string]::IsNullOrEmpty($Line)) { return $false }
-    if ($AnswerLine) { return ($Line -cmatch '^\s*ERROR:') }
+    if ($AnswerLine -or $RequireColon) { return ($Line -cmatch '^\s*ERROR:') }
     return ($Line -cmatch '^\s*ERROR\b')
 }
 
@@ -820,16 +823,20 @@ function Test-LaneCodexTokenCount {
 function Get-LaneNoAnswerTerminalBlock {
     param([string[]]$Lines, [string]$Kind)
     if ($null -eq $Lines) { return $null }
+    # NARROWED-1 r6 (sol r5 P-02): the footer lines are judged on their RAW text, with only ASCII space and tab allowed around
+    # them. Get-LaneBlankTrimmed strips every Cf/Cc/Unicode-blank character, so U+0000 + "113,715" + U+200B read as the exact
+    # count: normalization ran BEFORE validation. (Blank LINES between the pieces still use the one blank definition.)
+    $ws = [char[]](9, 32)
     $j = $Lines.Count - 1
     while ($j -ge 0 -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j-- }
-    if ($j -lt 0 -or -not (Test-LaneCodexTokenCount -Text (Get-LaneBlankTrimmed -Text $Lines[$j]))) { return $null }
+    if ($j -lt 0 -or -not (Test-LaneCodexTokenCount -Text $Lines[$j].Trim($ws))) { return $null }
     $j--
     while ($j -ge 0 -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j-- }
-    if ($j -lt 0 -or -not [string]::Equals((Get-LaneBlankTrimmed -Text $Lines[$j]), 'tokens used', [System.StringComparison]::Ordinal)) { return $null }
+    if ($j -lt 0 -or -not [string]::Equals($Lines[$j].Trim($ws), 'tokens used', [System.StringComparison]::Ordinal)) { return $null }
     $s = $j
     while ($s -gt 0) {
         $l = $Lines[$s - 1]
-        if ((Get-LaneBlankTrimmed -Text $l).Length -eq 0 -or ((Test-LaneErrorFramedLine -Line $l) -and (@(Get-RefusalKinds -Line $l) -ccontains $Kind))) { $s-- } else { break }
+        if ((Get-LaneBlankTrimmed -Text $l).Length -eq 0 -or ((Test-LaneErrorFramedLine -Line $l -RequireColon) -and (@(Get-RefusalKinds -Line $l) -ccontains $Kind))) { $s-- } else { break }
     }
     return [pscustomobject]@{ start = $s; footer = $j }
 }
@@ -865,6 +872,10 @@ function Read-LaneFileEndLines {
         [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
     try {
         $len = $fs.Length
+        # NARROWED-1 r6 (sol r5 T-03) test seam, in-process only: a scriptblock taking ($Path), run right after the length is
+        # sampled (a writer appending between that sample and the tail read). Never read from the environment.
+        $grew = $script:LANE_ROLLOUT_AFTER_LENGTH_HOOK
+        if ($null -ne $grew) { & $grew $Path }
         $headN = [int][Math]::Min([long]$Cap, $len)
         $head = New-Object byte[] $headN
         $got = 0
@@ -891,6 +902,10 @@ function Read-LaneFileEndLines {
             $startsLine = ($fs.ReadByte() -eq 10)
         }
         if ($i -lt 0 -or ($i -eq 0 -and -not $startsLine)) { return $null }
+        # NARROWED-1 r6 (sol r5 T-03): the "last line" is the last line of the file only if the file did not grow while it
+        # was read. A task_complete followed by an appended task_started is a run that is not over, so a file whose length
+        # changed since the sample is incomplete evidence: null, never the earlier terminal-looking line.
+        if ($fs.Length -ne $len) { return $null }
         return [pscustomobject]@{ first = $first; last = $lines[$i] }
     } finally { $fs.Dispose() }
 }
@@ -975,6 +990,9 @@ function Get-CodexStderrSessionId {
         if ($t.Length -eq 0) { continue }
         if ($t -cnotmatch '^[A-Za-z][A-Za-z ]*:( |$)') { return $null }
         if ($t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $ids.Add($Matches[1]) }
+        # NARROWED-1 r6 (sol r5 SESSION-HEADER-DUPLICATE-KEY-1): codex's header names ONE session id. A second "session id:"
+        # field that is not a well-formed id makes the header ambiguous; ignoring it would trust the other one.
+        elseif ($t.StartsWith('session id:', [System.StringComparison]::Ordinal)) { return $null }
     }
     return $null
 }
@@ -1023,6 +1041,36 @@ $script:LANE_BOUNDED_CHILD_START_GATE = $null
 # NARROWED-1 r2 (adversary pass 2 A2): a call that ends this long past TimeoutMs + the grace is recorded (scheduling
 # noise below it is not).
 $script:LANE_BOUNDED_CHILD_OVERRUN_SLACK_MS = 250
+# NARROWED-1 r6 (sol r5 T-03) test seam, in-process only: see Read-LaneFileEndLines. Never read from the environment.
+$script:LANE_ROLLOUT_AFTER_LENGTH_HOOK = $null
+# NARROWED-1 r6 (sol r5 F-02/DC-06) test seam, in-process only: a non-empty string makes the late-start kill continuation raise
+# a Win32Exception with that message in place of Process.Kill (a kill that is denied). Read once, when the start is queued.
+$script:LANE_BOUNDED_CHILD_LATE_KILL_FAULT_MESSAGE = ''
+# NARROWED-1 r6 (sol r5 TB-01): a wait on the caller's thread is made in slices of at most this many milliseconds, and the
+# deadline is read again before every slice (Invoke-LaneSlicedWait).
+$script:LANE_BOUNDED_WAIT_SLICE_MS = 250
+
+# NARROWED-1 r6 (sol r5 TB-01, blocker): a wait whose duration was read from the clock BEFORE the call ran its whole duration
+# from wherever the caller resumed: a caller descheduled between the read and the call (to t=4000 of a 3000 ms deadline)
+# renewed the grant (2500 ms more). The grant is now spent in slices, and the deadline is read AGAIN before each one:
+#   -LeftMs   { } what is left of the caller's bound, in whole ms (0 when spent), read from the clock each time it runs
+#   -WaitOnce { param($ms) } waits at most $ms and returns $true when what is waited for has happened
+# Never waits more than the first grant in total (so a clock that does not move still ends), never longer than one slice after
+# the clock says the bound is spent, and always ends with a 0 ms poll (a result that is already there is still seen).
+function Invoke-LaneSlicedWait {
+    param([Parameter(Mandatory)][scriptblock]$LeftMs, [Parameter(Mandatory)][scriptblock]$WaitOnce)
+    $granted = [int](& $LeftMs)
+    $spentMs = 0
+    $nextLeft = $granted
+    while ($true) {
+        $remaining = [Math]::Min([int]$nextLeft, $granted - $spentMs)
+        if ($remaining -le 0) { return [bool](& $WaitOnce 0) }
+        $sliceMs = [Math]::Min($remaining, [int]$script:LANE_BOUNDED_WAIT_SLICE_MS)
+        if (& $WaitOnce $sliceMs) { return $true }
+        $spentMs += $sliceMs
+        $nextLeft = [int](& $LeftMs)
+    }
+}
 
 # The bounded child's elapsed time, as a double (sub-millisecond), through the clock seam when a test set one.
 function Get-LaneBoundedChildElapsedMs {
@@ -1116,11 +1164,14 @@ function Start-LaneBoundedChildProcess {
 # Wait at most $WaitMs for a kill started above. Returns $null when the call returned cleanly (InvalidOperationException,
 # a child that already exited, is clean), otherwise the error text. A call still running is left to finish on its own
 # thread and reads as a failed kill.
+# NARROWED-1 r6 (sol r5 TB-01): with -LeftMs (what is left of the caller's share, read from its clock) the wait is made in
+# slices that re-read it (Invoke-LaneSlicedWait); a bare -WaitMs is one wait of that length.
 function Wait-LaneBoundedChildKill {
-    param([Parameter(Mandatory)]$Kill, [Parameter(Mandatory)][int]$WaitMs)
+    param([Parameter(Mandatory)]$Kill, [int]$WaitMs = 0, [scriptblock]$LeftMs = $null)
     try {
-        $done = if ($null -ne $Kill.Task) { $Kill.Task.Wait($WaitMs) } else { $Kill.Async.AsyncWaitHandle.WaitOne($WaitMs) }
-        if (-not $done) { return ('the kill call did not return within {0} ms' -f $WaitMs) }
+        $killWaitOnce = { param($w) if ($null -ne $Kill.Task) { $Kill.Task.Wait([int]$w) } else { $Kill.Async.AsyncWaitHandle.WaitOne([int]$w) } }
+        $done = if ($null -ne $LeftMs) { Invoke-LaneSlicedWait -LeftMs $LeftMs -WaitOnce $killWaitOnce } else { & $killWaitOnce $WaitMs }
+        if (-not $done) { return ('the kill call did not return within {0}' -f $(if ($null -ne $LeftMs) { 'its share of the grace' } else { "$WaitMs ms" })) }
         if ($null -ne $Kill.Ps) { try { $null = $Kill.Ps.EndInvoke($Kill.Async) } finally { $Kill.Ps.Dispose() } }
         return $null
     } catch {
@@ -1166,17 +1217,17 @@ function Stop-LaneBoundedChild {
     $singleError = $null
     try {
         $kill = Start-LaneBoundedChildKill -Process $Process -Tree $true
-        $treeError = Wait-LaneBoundedChildKill -Kill $kill -WaitMs (Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree')
+        $treeError = Wait-LaneBoundedChildKill -Kill $kill -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree' }
     } catch { $treeError = [string]$_.Exception.Message }
     $gone = $false
-    try { $gone = [bool]$Process.WaitForExit((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree-reap')) } catch { $gone = $false }
+    try { $gone = [bool](Invoke-LaneSlicedWait -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree-reap' } -WaitOnce { param($w) $Process.WaitForExit([int]$w) }) } catch { $gone = $false }
     if (-not $gone) {
         if ((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single') -gt 0) {
             try {
                 $kill = Start-LaneBoundedChildKill -Process $Process -Tree $false -Stopwatch $gsw -UntilMs $grace
-                $singleError = Wait-LaneBoundedChildKill -Kill $kill -WaitMs (Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-wait')
+                $singleError = Wait-LaneBoundedChildKill -Kill $kill -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-wait' }
             } catch { $singleError = [string]$_.Exception.Message }
-            try { $gone = [bool]$Process.WaitForExit((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-reap')) } catch { $gone = $false }
+            try { $gone = [bool](Invoke-LaneSlicedWait -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-reap' } -WaitOnce { param($w) $Process.WaitForExit([int]$w) }) } catch { $gone = $false }
         } else {
             $singleError = ('the {0} ms grace was spent before a second kill could start' -f $grace)
         }
@@ -1231,23 +1282,57 @@ function Invoke-LaneBoundedChild {
         # r2 (adversary pass on c998a5d6 A1, blocker): the queued start re-reads the deadline when its worker BEGINS and
         # launches nothing past it; a late start that did launch is recorded with its real pid and handle once it returns.
         $startTask = Start-LaneBoundedChildProcess -StartInfo $psi -Stopwatch $sw -UntilMs $TimeoutMs
-        if (-not $startTask.Wait((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'start-wait'))) {
+        # NARROWED-1 r6 (sol r5 TB-01): the wait is spent in slices that re-read the deadline (Invoke-LaneSlicedWait).
+        $startArrived = Invoke-LaneSlicedWait -LeftMs { Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'start-wait' } `
+            -WaitOnce { param($w) $startTask.Wait([int]$w) }
+        if (-not $startArrived) {
+            # NARROWED-1 r6 (sol r5 F-02/DC-06): the continuation no longer swallows its outcome. A start that returns a child
+            # kills it, and what that kill call did (returned, or the error it raised) goes to a queue the entry reads; a start
+            # that faulted, or returned nothing, is recorded too. Nothing here promises the kill worked.
+            $lateLog = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+            $enqueue = [System.Collections.Concurrent.ConcurrentQueue[string]].GetMethod('Enqueue')
+            $concat = [string].GetMethod('Concat', [Type[]]@([string], [string]))
             $x = [System.Linq.Expressions.Expression]
             $t = $x::Parameter([System.Threading.Tasks.Task[System.Diagnostics.Process]], 't')
+            $ex = $x::Parameter([System.Exception], 'ex')
+            $res = $x::Property($t, 'Result')
+            $killCall = $x::Call($res, [System.Diagnostics.Process].GetMethod('Kill', [Type[]]@([bool])), $x::Constant($true))
+            $faultText = [string]$script:LANE_BOUNDED_CHILD_LATE_KILL_FAULT_MESSAGE
+            if ($faultText.Length -gt 0) {
+                # ($x::New would read as the constructor call syntax, so the exception object is built here and thrown as a constant)
+                $killCall = $x::Throw($x::Constant([System.ComponentModel.Win32Exception]::new($faultText), [System.Exception]))
+            }
+            $returned = $x::Call($x::Constant($lateLog), $enqueue, $x::Constant('returned'))
             $killLate = $x::TryCatch(
-                $x::Call($x::Property($t, 'Result'), [System.Diagnostics.Process].GetMethod('Kill', [Type[]]@([bool])), $x::Constant($true)),
-                $x::Catch([System.Exception], $x::Empty()))
+                $x::IfThen($x::NotEqual($res, $x::Constant($null, [System.Diagnostics.Process])), $x::Block($killCall, $returned)),
+                $x::Catch([System.InvalidOperationException], $returned),
+                $x::Catch($ex, $x::Call($x::Constant($lateLog), $enqueue, $x::Call($concat, $x::Constant('error: '), $x::Property($ex, 'Message')))))
             $null = $startTask.ContinueWith($x::Lambda([Action[System.Threading.Tasks.Task[System.Diagnostics.Process]]], $killLate, $t).Compile())
             Register-LaneUnconfirmedChild -ProcessId 0 -Process $null -Reason 'start-overran' `
-                -Detail ('Process.Start did not return within the {0} ms deadline; the child (if one launched) is killed when it does' -f $TimeoutMs)
+                -Detail ('Process.Start did not return within the {0} ms deadline; at this record the child (if one launched) is not identified: its pid, and whether the kill raised, are in startState and lateKill when they are known, and a kill is attempted but never confirmed' -f $TimeoutMs)
             # the entry names the late child once its start returns: Pid and Process read the start task's result
             $entry = $script:LANE_BOUNDED_CHILD_UNCONFIRMED[$script:LANE_BOUNDED_CHILD_UNCONFIRMED.Count - 1]
             $entry | Add-Member -NotePropertyName StartTask -NotePropertyValue $startTask -Force
+            $entry | Add-Member -NotePropertyName LateKillLog -NotePropertyValue $lateLog -Force
             $entry | Add-Member -MemberType ScriptProperty -Name Process -Force -Value {
                 if ($this.StartTask.IsCompletedSuccessfully) { $this.StartTask.Result } else { $null } }
             $entry | Add-Member -MemberType ScriptProperty -Name Pid -Force -Value {
                 $r = if ($this.StartTask.IsCompletedSuccessfully) { $this.StartTask.Result } else { $null }
                 if ($null -ne $r) { try { [int]$r.Id } catch { 0 } } else { 0 } }
+            # pending (Process.Start has not returned) | resolved (a child, pid known) | no-child (it launched nothing) | faulted
+            $entry | Add-Member -MemberType ScriptProperty -Name StartState -Force -Value {
+                $st = $this.StartTask
+                if (-not $st.IsCompleted) { 'pending' }
+                elseif ($st.IsFaulted -or $st.IsCanceled) { 'faulted' }
+                elseif ($null -eq $st.Result) { 'no-child' }
+                else { 'resolved' } }
+            # pending (nothing reported yet) | returned (Kill returned without raising: not a confirmation the child is gone) |
+            # error: <message> | none (no child to kill)
+            $entry | Add-Member -MemberType ScriptProperty -Name LateKill -Force -Value {
+                $log = @($this.LateKillLog.ToArray())
+                if ($log.Count -gt 0) { [string]$log[0] }
+                elseif ($this.StartTask.IsCompletedSuccessfully -and $null -eq $this.StartTask.Result) { 'none' }
+                else { 'pending' } }
             return $null
         }
         $p = $startTask.Result
@@ -1263,7 +1348,9 @@ function Invoke-LaneBoundedChild {
         # BOM + kind would read as the bare kind. The bytes are decoded strictly below (an invalid sequence reads $null).
         $outBuf = [System.IO.MemoryStream]::new()
         $out = $p.StandardOutput.BaseStream.CopyToAsync($outBuf)
-        $null = $p.StandardError.ReadToEndAsync()   # drained so a chatty child never blocks on a full pipe
+        # drained so a chatty child never blocks on a full pipe; NARROWED-1 r6 (ROLLOUT-CHILD-STDERR-EOF-1): and its end is
+        # checked below, because a descendant can hold stderr open while stdout is already closed
+        $errTask = $p.StandardError.ReadToEndAsync()
         # the request goes in asynchronously under the same deadline: a child that never reads stdin cannot block a write
         # strict: a request that cannot be encoded (a lone surrogate) throws here, in the cleanup branch, never a mangled send
         $inBytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($StdinText)
@@ -1273,16 +1360,24 @@ function Invoke-LaneBoundedChild {
         $wrote = $false
         if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'write') -gt 0) {
             $in = $p.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
-            $wrote = $in.Wait((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'stdin'))
+            # NARROWED-1 r6 (sol r5 TB-01): spent in slices that re-read the deadline, as every wait below
+            $wrote = Invoke-LaneSlicedWait -LeftMs { Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'stdin' } `
+                -WaitOnce { param($w) $in.Wait([int]$w) }
         }
         if ($wrote) { $p.StandardInput.Close() }
         $hook = $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK
         if ($null -ne $hook) { & $hook }
-        $left = Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'exit'
         # r5 (adversary A1): the deadline is a deadline on the RESULT, not only on the wait. A parent descheduled past it
         # finds the child already exited (WaitForExit(0) is true), so the elapsed time is checked as well: a result that
         # arrives after the deadline reads null, and the (already exited) child is still reaped through the same path.
-        if (-not $wrote -or -not $p.WaitForExit($left) -or (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'exited') -gt $TimeoutMs) {
+        # NARROWED-1 r6 (sol r5 TB-01): the exit grant is not computed once and spent whole: a parent descheduled between the
+        # grant and the wait (t=500 -> t=4000 of a 3000 ms deadline) ran the stale 2500 ms. Each slice re-reads the deadline.
+        $exited = $false
+        if ($wrote) {
+            $exited = Invoke-LaneSlicedWait -LeftMs { Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'exit' } `
+                -WaitOnce { param($w) $p.WaitForExit([int]$w) }
+        }
+        if (-not $exited -or (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'exited') -gt $TimeoutMs) {
             # r2 adversary pass 1 A2: a stale exit grant spent late must not open a fresh full grace: cleanup gets only
             # what is left of TimeoutMs + grace on this call's clock
             if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout' -Clock $sw -BoundMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS))) { $keep = $true }
@@ -1291,13 +1386,23 @@ function Invoke-LaneBoundedChild {
         # WaitForExit() without a deadline would also wait for the redirected streams, which a grandchild can hold open.
         # The child itself is gone, so there is no handle to keep; but a descendant still holding stdout means the tree is
         # not provably gone, and that is reported rather than read as an ordinary null.
-        $outLeft = [int][Math]::Ceiling([Math]::Max(0.0, [Math]::Min([double]$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS,
-            [double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds)))
-        if (-not $out.Wait($outLeft)) {
+        # NARROWED-1 r6: BOTH pipes are waited for (a descendant can hold stderr while stdout is closed), in slices that re-read
+        # the clock (through the seam, point 'output'), so a pause here cannot renew the grace either.
+        $pipes = [System.Threading.Tasks.Task[]]@($out, $errTask)
+        $outLeftBlock = { [int][Math]::Ceiling([Math]::Max(0.0, [Math]::Min([double]$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS,
+            [double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'output')))) }
+        $pipesClosed = Invoke-LaneSlicedWait -LeftMs $outLeftBlock -WaitOnce {
+            param($w)
+            try { [void][System.Threading.Tasks.Task]::WaitAll($pipes, [int]$w) } catch { }
+            $out.IsCompleted -and $errTask.IsCompleted }
+        if (-not $pipesClosed) {
+            $heldPipe = if (-not $out.IsCompleted) { 'stdout' } else { 'stderr' }
             Register-LaneUnconfirmedChild -ProcessId $p.Id -Process $null -Reason 'output-held-open' `
-                -Detail 'the child exited but a descendant still holds its stdout open; the tree cannot be proven gone'
+                -Detail ('the child exited but a descendant still holds its {0} open; the tree cannot be proven gone' -f $heldPipe)
             return $null
         }
+        # a copy that FAILED is not a clean end of the stream: surface it (the catch below cleans up and reads null)
+        if ($out.IsFaulted) { [void]$out.Wait() }
         if ($p.ExitCode -ne 0) { return $null }
         # r5 (adversary A1): the output grace wait above can also carry the call past the deadline
         # NARROWED-1 r1 (sol r5b A2): the result is decoded FIRST and the deadline is checked LAST, on the sub-millisecond
@@ -1485,7 +1590,7 @@ function Get-LaneNoAnswerTerminalLine {
     $tb = Get-LaneNoAnswerTerminalBlock -Lines $Lines -Kind $Kind
     if ($null -eq $tb) { return $null }
     for ($li = $tb.start; $li -lt $tb.footer; $li++) {
-        if ((Test-LaneErrorFramedLine -Line $Lines[$li]) -and (@(Get-RefusalKinds -Line $Lines[$li]) -ccontains $Kind)) { return $Lines[$li] }
+        if ((Test-LaneErrorFramedLine -Line $Lines[$li] -RequireColon) -and (@(Get-RefusalKinds -Line $Lines[$li]) -ccontains $Kind)) { return $Lines[$li] }
     }
     return $null
 }
@@ -1571,6 +1676,10 @@ function Get-ProviderRefusal {
         [AllowEmptyString()][AllowNull()][string]$Answer = '',   # stdout: the answer (codex) / the envelope (claude)
         # The runner killed the child at its timeout: the provider did not end the run, so no NO-ANSWER kind is read.
         [switch]$TimedOut,
+        # NARROWED-1 r6 (sol r5 T-03): the runner's drain of the child's pipes did not reach EOF (a descendant still holds one),
+        # so $Text is a PREFIX of the run's stderr and $Answer of its stdout. A prefix that happens to carry a header, the
+        # refusal line and a footer is not terminal evidence: a NO-ANSWER kind is never read from it.
+        [switch]$OutputIncomplete,
         # r2 (adversary A1): the NO-ANSWER kind a provider EVENT proved for this run (Get-CodexRolloutProviderEventKind),
         # never text. A NO-ANSWER kind is read only when this names it; empty means stderr alone, which never suffices.
         [AllowEmptyString()][AllowNull()][string]$ProviderEventKind = ''
@@ -1647,7 +1756,7 @@ function Get-ProviderRefusal {
     # NARROWED-1 r1 (adversary A1): a NO-ANSWER kind a provider EVENT proved (and whose ERROR line is the run's terminal
     # output) outranks every earlier legacy line: a recovered "ERROR: upstream probe returned 429" earlier in the run, or
     # " HTTP 429" on the refusal line itself, must not turn a proven content-filter refusal into a wait-and-retry.
-    if (-not $TimedOut -and $null -eq $answerKinds -and $script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $ProviderEventKind) {
+    if (-not $TimedOut -and -not $OutputIncomplete -and $null -eq $answerKinds -and $script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $ProviderEventKind) {
         $proved = Get-LaneNoAnswerTerminalLine -Lines $scanLines -Kind $ProviderEventKind
         if ($null -ne $proved) { return New-RefusalRecord -Kind $ProviderEventKind -Engine $Engine -Match $proved }
     }

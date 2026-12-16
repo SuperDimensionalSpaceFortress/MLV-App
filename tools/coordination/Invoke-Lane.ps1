@@ -3225,8 +3225,11 @@ $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $s
 # NARROWED-1 r2 (adversary pass on c998a5d6 A6): nor does a run whose runner failure is already decided ($failure, e.g. an
 # unverifiable image snapshot): a provider event would turn that failed receipt into refused/125.
 # NARROWED-1 r3 (r2 A3): nor does a run whose image hold release is uncertain (the finally types that as a failure).
-$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut -and -not $failure -and ($null -eq $imageHoldRelease -or [string]$imageHoldRelease -ceq 'released')) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
-$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt -TimedOut:$timedOut -ProviderEventKind $providerEventKind
+# NARROWED-1 r6 (sol r5 T-03): nor does a run whose output drain did not reach EOF ($outputDrainTimedOut: a descendant still holds
+# a pipe). The captured stderr is then a prefix of the run's, and the stdout/answer may be one too: a prefix that carries a header,
+# the refusal line and a footer is not terminal evidence, so the NO-ANSWER kind is neither looked up nor read.
+$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut -and -not $failure -and -not $outputDrainTimedOut -and ($null -eq $imageHoldRelease -or [string]$imageHoldRelease -ceq 'released')) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
+$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt -TimedOut:$timedOut -OutputIncomplete:$outputDrainTimedOut -ProviderEventKind $providerEventKind
 # K4-ANSWER-END
 
 $final = ''
@@ -3784,7 +3787,14 @@ $refusalLookupUnconfirmed = @()
 try {
     if ($null -ne $script:LANE_BOUNDED_CHILD_UNCONFIRMED) {
         $refusalLookupUnconfirmed = @(foreach ($u in $script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray()) {
-            if ($null -ne $u) { [ordered]@{ pid = [int]$u.Pid; reason = [string]$u.Reason; detail = [string]$u.Detail; atUtc = ([datetime]$u.AtUtc).ToString('o') } }
+            # NARROWED-1 r6 (sol r5 F-02/DC-06): a start that overran also carries what is known of it at THIS read: startState
+            # (pending | resolved | no-child | faulted) and lateKill (pending | returned | error: <text> | none). pid 0 with
+            # startState pending means "not identified yet", never "no child"; lateKill returned is not a confirmation of death.
+            if ($null -ne $u) {
+                $ssProp = $u.PSObject.Properties['StartState']; $lkProp = $u.PSObject.Properties['LateKill']
+                [ordered]@{ pid = [int]$u.Pid; reason = [string]$u.Reason; detail = [string]$u.Detail; atUtc = ([datetime]$u.AtUtc).ToString('o')
+                    startState = $(if ($null -ne $ssProp) { [string]$ssProp.Value } else { '' }); lateKill = $(if ($null -ne $lkProp) { [string]$lkProp.Value } else { '' }) }
+            }
         })
     }
 } catch {

@@ -2028,7 +2028,7 @@ def test_an_expired_claude_oauth_session_is_a_provider_auth_refusal(tmp_path):
     assert r429 is not None and r429["kind"] == "provider-rate-limit", r429
 
 
-def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False, provider_event=""):
+def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False, provider_event="", output_incomplete=False):
     src = tmp_path / "lane-stderr.txt"
     src.write_text(text, encoding="utf-8")
     psrc = tmp_path / "lane-prompt.txt"
@@ -2042,6 +2042,7 @@ def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False, pro
         f"$a = [IO.File]::ReadAllText('{asrc}'); "
         f"$r = Get-ProviderRefusal -Text $t -Engine '{engine}' -Prompt $p -Answer $a"
         + (" -TimedOut" if timed_out else "")
+        + (" -OutputIncomplete" if output_incomplete else "")
         + (f" -ProviderEventKind '{provider_event}'" if provider_event else "") + "; "
         "if ($null -eq $r) { 'NULL' } else { $r | ConvertTo-Json -Compress }"
     )
@@ -2491,7 +2492,7 @@ def _receipt_outcome_statements(body):
 
 def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False,
                                   timed_out=False, rollout=None, rollout_mtime_offset_s=None, pre_lookup="",
-                                  post_lookup=""):
+                                  post_lookup="", output_drain_timed_out=False):
     # r2 (PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 adversary A1): the codex sessions root is ALWAYS a private tmp dir, so a
     # wiring row never reads this host's real ~/.codex/sessions; `rollout` = (session id, jsonl text) writes one rollout
     # into today's local day folder, the shape codex writes.
@@ -2544,6 +2545,8 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         "$failure = $null\n"
         # Invoke-Lane sets $imageHoldRelease = $null before the try; a held image's release outcome is set before the K4 block
         "$imageHoldRelease = $null\n"
+        # Invoke-Lane sets $outputDrainTimedOut from the bounded drain long before the K4 block (r6: an open drain is incomplete evidence)
+        f"$outputDrainTimedOut = {'$true' if output_drain_timed_out else '$false'}\n"
         f"$env:MLV_CODEX_SESSIONS_DIR = '{sessions}'\n"
         "$startedUtc = (Get-Date).ToUniversalTime().AddMinutes(-1)\n"
         "$codexAnswerEvidence = ''\n"
@@ -3149,6 +3152,8 @@ def _oracle_stderr_session_id(text):
     sid_re = re.compile(r"^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
     key_re = re.compile(r"^[A-Za-z][A-Za-z ]*:( |$)")
     roles = {"user", "exec", "codex", "tool", "assistant", "thinking"}
+    # r6 (sol r5 hardening SESSION-HEADER-DUPLICATE-KEY-1): codex's header carries ONE "session id:" field, so a line
+    # with that key that is not a well-formed id makes the header ambiguous (null), whatever else the header names.
     # NARROWED-1 r1 (ADVERSARY-CF-REFUSAL-TYPED-AS-STDERR-COPY-1): codex 0.177.3 prints an approval WARNING block
     # ("WARNING: ..." then "- ..." lines) before its banner. Lines of that block do not count toward the bound; at most 3
     # OTHER lines may precede the first rule, and a blank or any other line ends the block.
@@ -3186,6 +3191,8 @@ def _oracle_stderr_session_id(text):
         m = sid_re.match(t)
         if m:
             found.append(m.group(1))
+        elif t.startswith("session id:"):
+            return None
     return None
 
 
@@ -3938,6 +3945,17 @@ def test_nr1_r2p2_a1_a_late_start_is_recorded_with_its_real_pid(tmp_path):
     assert line == "R=True|PRE=0|N=1|REASON=start-overran|PID=True|OWNED=True|DEAD=True", line
 
 
+# r6 (sol r5 START-SWEEP-PROCESS-IDENTITY-1): "the owned child is gone" is judged by the child's identity (pid AND start time),
+# never by a bare numeric pid that an unrelated process can reuse after the child exits.
+_R6_PROC_ALIVE_PS = r"""
+function Test-ProcessIdentityAlive {
+    param([int]$ProcId, [long]$StartTicks)
+    $gp = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
+    if ($null -eq $gp) { return $false }
+    try { return ($gp.StartTime.Ticks -eq $StartTicks) } catch { return $false }
+}
+"""
+
 _R5_START_SWEEP_PS = r"""
 . 'HELPER'
 # Time stands still at $script:fakeMs after the start: every clock read but 'start' returns it.
@@ -3948,11 +3966,12 @@ $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point)
         if ($null -eq $t) { throw 'no startTask in scope' }
         if (-not $t.Wait(30000) -or $null -eq $t.Result) { throw 'the start did not launch' }
         $script:seenPid = [int]$t.Result.Id
+        $script:seenStart = [long]$t.Result.StartTime.Ticks
     }
     return $script:fakeMs }
 $rows = foreach ($sv in @(SWEEP)) {
     foreach ($mode in @('held', 'done')) {
-        $script:fakeMs = [double]$sv; $script:mode = $mode; $script:seenPid = 0
+        $script:fakeMs = [double]$sv; $script:mode = $mode; $script:seenPid = 0; $script:seenStart = 0
         $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Clear()
         $gate = [Threading.ManualResetEventSlim]::new($mode -cne 'held')
         $script:LANE_BOUNDED_CHILD_START_GATE = $gate
@@ -3967,8 +3986,9 @@ $rows = foreach ($sv in @(SWEEP)) {
         if ($late.Count -eq 1 -and $null -ne $late[0].Process) { $dead = $late[0].Process.WaitForExit(10000) }
         elseif ($childPid -gt 0) {
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            while ($sw.ElapsedMilliseconds -lt 10000 -and $null -ne (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) { [Threading.Thread]::Sleep(50) }
-            $dead = $null -eq (Get-Process -Id $childPid -ErrorAction SilentlyContinue)
+            # r6 (sol r5 START-SWEEP-PROCESS-IDENTITY-1): the owned child, not whatever process now holds its numeric PID
+            while ($sw.ElapsedMilliseconds -lt 10000 -and (Test-ProcessIdentityAlive $childPid $script:seenStart)) { [Threading.Thread]::Sleep(50) }
+            $dead = -not (Test-ProcessIdentityAlive $childPid $script:seenStart)
         }
         $reasons = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | ForEach-Object { [string]$_.Reason } | Sort-Object) -join '+'
         '{0}:{1}=R{2},{3},PRE{4},PID{5},DEAD{6}' -f $sv, $mode, [int]($null -eq $r), $(if ($reasons) { $reasons } else { '-' }),
@@ -3990,7 +4010,7 @@ def test_nr1_r5_start_sweep_across_the_deadline_never_loses_the_child(tmp_path):
     # fake clock and the gate decide each row, never the wall clock.
     sweep = ("599900", "599990", "599999", "599999.5", "600000", "600000.5", "600001",
              "602249", "602250", "602250.5", "602251", "1e9")
-    got = _nr1_pwsh(tmp_path, "r5-sweep.ps1", _R5_START_SWEEP_PS.replace("HELPER", str(REFUSAL_HELPER))
+    got = _nr1_pwsh(tmp_path, "r5-sweep.ps1", (_R6_PROC_ALIVE_PS + _R5_START_SWEEP_PS).replace("HELPER", str(REFUSAL_HELPER))
                     .replace("SWEEP", ", ".join(f"'{s}'" for s in sweep)))
     want = {}
     for s in sweep:
@@ -4041,6 +4061,291 @@ def test_nr1_r5_a3_footer_count_matches_the_exact_oracle(tmp_path):
         want = "11" if _codex_token_count_oracle(c) else "00"
         assert pair == want, (c, pair)
     assert sum(_codex_token_count_oracle(c) for c in cases) >= 60   # both sides are well populated
+
+
+# ---- NARROWED-1 r6, sol r5 (review-pr993-sol-r5-20261216T2129Z) ----
+def test_nr1_r6_start_sweep_identity_a_reused_pid_is_not_the_owned_child(tmp_path):
+    # START-SWEEP-PROCESS-IDENTITY-1: the done branch judged "gone" by Get-Process -Id <pid>, so an unrelated process that
+    # reused the number after the child exited read as the child still alive (or, mirrored, a reused pid hid a real exit).
+    line = _nr1_pwsh(tmp_path, "r6-identity.ps1", _R6_PROC_ALIVE_PS + (
+        "$me = Get-Process -Id $PID\n"
+        "$same = Test-ProcessIdentityAlive $PID $me.StartTime.Ticks\n"
+        "$reused = Test-ProcessIdentityAlive $PID ($me.StartTime.Ticks - 10000000)\n"
+        "$bare = $null -ne (Get-Process -Id $PID -ErrorAction SilentlyContinue)\n"
+        "'SAME=' + $same + '|REUSED=' + $reused + '|BARE_PID_CHECK=' + $bare + '|GONE=' + (-not (Test-ProcessIdentityAlive 2147483000 0))\n"))
+    assert line == "SAME=True|REUSED=False|BARE_PID_CHECK=True|GONE=True", line
+
+
+def test_nr1_r6_h1_a_second_malformed_session_id_field_makes_the_header_ambiguous(tmp_path):
+    # SESSION-HEADER-DUPLICATE-KEY-1: a valid id plus "session id: NOT-AN-ID" in the leading complete header was read as the
+    # valid id (the malformed field was ignored). codex prints one such field, so the header is ambiguous: null.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    base = _codex_0177_header("C:\\w", sid)
+    bad = base.replace("session id: " + sid + "\n", "session id: " + sid + "\nsession id: NOT-AN-ID\n")
+    bad2 = base.replace("session id: " + sid + "\n", "session id: NOT-AN-ID\nsession id: " + sid + "\n")
+    bad3 = base.replace("session id: " + sid + "\n", "session id: " + sid + "\nsession id:x\n")
+    cases = [base, bad, bad2, bad3]
+    (tmp_path / "h1-cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "r6-h1.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$c = Get-Content -Raw -Encoding utf8 '{tmp_path / 'h1-cases.json'}' | ConvertFrom-Json -NoEnumerate\n"
+        "($c | ForEach-Object { '[' + [string](Get-CodexStderrSessionId -Text ([string]$_)) + ']' }) -join ''\n"))
+    assert got == f"[{sid}][][][]", got
+    assert [_oracle_stderr_session_id(c) for c in cases] == [sid, None, None, None]
+
+
+def test_nr1_r6_lr01_a_colonless_error_frame_is_no_terminal_proof(tmp_path):
+    # LR-01/DC-03: the writer frames a provider error as "ERROR:". The terminal proof took "ERROR" + anything (the legacy
+    # word-boundary frame), so a colonless line plus a canonical footer and a matching rollout booked refused/125.
+    colonless = REAL_CODEX_CONTENT_FILTER_STDERR.replace("ERROR: ", "ERROR ")
+    assert colonless != REAL_CODEX_CONTENT_FILTER_STDERR
+    for label, text in (("canonical", REAL_CODEX_CONTENT_FILTER_STDERR), ("colonless", colonless)):
+        want = label == "canonical"
+        r = _classify(tmp_path, text, "codex", prompt="Review PR #880", answer="", provider_event="provider-content-filter")
+        assert (r is not None and r["kind"] == "provider-content-filter") == want, (label, r)
+        root = tmp_path / ("lr01-" + label)
+        _write_rollout(root, _content_filter_rollout()[1])
+        assert (_rollout_event_kind(tmp_path, text, root) == "provider-content-filter") == want, label
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", colonless, "Review PR #880", exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+
+
+def test_nr1_r6_p02_a_footer_is_judged_on_its_raw_text_before_any_blank_is_stripped(tmp_path):
+    # P-02: Get-LaneBlankTrimmed (every Cf/Cc/Unicode-blank character) ran on the footer lines BEFORE the count and the
+    # "tokens used" marker were validated, so U+0000 + "113,715" + U+200B read as the exact count. The footer lines accept
+    # only the writer's text with ASCII space/tab around it. Differential test against an exact oracle, end to end through
+    # Get-LaneNoAnswerCandidateKinds (the gate that decides whether a lookup child starts).
+    import random
+    rng = random.Random(20261217)
+    pool = ["", "", "", " ", "\t", "\u0000", "\u200b", "\ufeff", "\u00a0", "\u2060", "\u200e", "\U000e0001"]
+    counts = ["113,715", "12", "0", "1,000", "999", "1,,,", "01", "1,2", "113715", "1,000,000", "", "x"]
+    marks = ["tokens used"] * 6 + ["Tokens used", "tokens  used", "tokens used."]
+    cases = []
+    for _ in range(1200):
+        wrap = lambda s: s if rng.random() < 0.5 else ("".join(rng.choice(pool) for _ in range(rng.randint(0, 2))) + s
+                                                      + "".join(rng.choice(pool) for _ in range(rng.randint(0, 2))))
+        cases.append([wrap(rng.choice(marks)), wrap(rng.choice(counts))])
+    cases += [["tokens used", "\u0000113,715\u200b"], ["tokens used", "113,715"], ["tokens used\u200b", "113,715"],
+              [" tokens used\t", "\t113,715 "], ["\u200btokens used", "113,715"], ["tokens used", "113,715\u0000"]]
+    cases = [list(x) for x in dict.fromkeys(tuple(c) for c in cases)]
+
+    def oracle(mark, count):
+        return mark.strip(" \t") == "tokens used" and _codex_token_count_oracle(count.strip(" \t"))
+
+    data = tmp_path / "p02-cases.json"
+    data.write_text(json.dumps({"refusal": REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\n", "cases": cases}),
+                    encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "r6-p02.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$d = Get-Content -Raw -Encoding utf8 '{data}' | ConvertFrom-Json\n"
+        "$out = foreach ($c in @($d.cases)) {\n"
+        "  $k = @(Get-LaneNoAnswerCandidateKinds -Text ([string]$d.refusal + [string]$c[0] + \"`n\" + [string]$c[1] + \"`n\") -Prompt '')\n"
+        "  [int]($k -ccontains 'provider-content-filter')\n"
+        "}\n"
+        "$out -join ''\n"))
+    assert len(got) == len(cases), (len(got), len(cases))
+    bad = [(c, got[i]) for i, c in enumerate(cases) if int(got[i]) != int(oracle(*c))]
+    assert not bad, bad[:5]
+    assert sum(oracle(*c) for c in cases) >= 30 and sum(not oracle(*c) for c in cases) >= 100
+
+
+def test_nr1_r6_t03_a_rollout_that_grows_during_the_read_is_incomplete_evidence(tmp_path):
+    # T-03: Read-LaneFileEndLines sampled the length, then read the tail up to it; a line appended in between (a run that is
+    # not over: task_started after task_complete) left the earlier task_complete as "the last line" and the kind was booked.
+    sid, text = _content_filter_rollout()
+    root = tmp_path / "t03-sessions"
+    _write_rollout(root, text, sid=sid)
+    nb = "(Get-Date).ToUniversalTime().AddMinutes(-1)"
+    grow = ('$script:LANE_ROLLOUT_AFTER_LENGTH_HOOK = { param($path) '
+            '[IO.File]::AppendAllText($path, \'{"type":"event_msg","payload":{"type":"task_started"}}\' + "`n") }\n')
+    for label, hook, want in (("control", "", "KIND=provider-content-filter"), ("grows", grow, "KIND=")):
+        line = _nr1_pwsh(tmp_path, f"t03-{label}.ps1", (
+            f". '{REFUSAL_HELPER}'\n{hook}"
+            f"$nb = {nb}\n"
+            f"$k = Find-CodexRolloutProviderEventKind -SessionId '{sid}' -Root '{root}' -NotBefore $nb\n"
+            "'KIND=' + [string]$k\n"))
+        assert line == want, (label, line)
+    # and the reader itself, on a bare file
+    f = tmp_path / "t03.jsonl"
+    f.write_text('{"a":1}\n{"b":2}\n', encoding="utf-8", newline="")
+    line = _nr1_pwsh(tmp_path, "t03-reader.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_ROLLOUT_AFTER_LENGTH_HOOK = { param($path) [IO.File]::AppendAllText($path, '{\"c\":3}' + \"`n\") }\n"
+        f"$e = Read-LaneFileEndLines -Path '{f}'\n"
+        "'GROWN_READ=' + [string]($null -ne $e)\n"))
+    assert line == "GROWN_READ=False", line
+
+
+def test_nr1_r6_t03_an_incomplete_output_drain_never_proves_a_no_answer_kind(tmp_path):
+    # T-03/DC-03: with the runner's stderr drain still open (a descendant holds the pipe) the captured text is a PREFIX of
+    # the run's stderr. A prefix that happens to carry a header, the refusal line and a footer is not terminal evidence.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880", exit_code=1,
+                                      receipt=True, rollout=_content_filter_rollout())
+    assert w["refusal"] is not None and w["state"] == "refused" and w["exit"] == 125, w   # control: a closed drain is read
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880", exit_code=1,
+                                      receipt=True, rollout=_content_filter_rollout(), output_drain_timed_out=True)
+    assert w["refusal"] is None and w["eventKind"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # the classifier itself, when a caller does hand it an event kind beside an incomplete capture
+    assert _classify(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, "codex", prompt="Review PR #880", answer="",
+                     provider_event="provider-content-filter", output_incomplete=True) is None
+
+
+_R6_STALE_GRANT_PS = r"""
+. 'HELPER'
+# The caller is descheduled between a wait's grant and its call: the first read of POINT reads 500 ms, every later read of
+# POINT reads 20000 ms (past the 9000 ms deadline). A wait that renews its stale grant after the pause runs the full 8500 ms.
+$script:seen = @{}
+$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point)
+    $n = 1 + [int]$script:seen[$point]; $script:seen[$point] = $n
+    if ($point -ceq 'POINT') { if ($n -eq 1) { return 500.0 } else { return 20000.0 } }
+    return $realMs }
+GATE_SETUP
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoLogo', '-NoProfile', '-Command', 'Start-Sleep -Seconds 40') -StdinText ('x' * STDIN) -TimeoutMs 9000 3>$null
+'R=' + [string]($null -eq $r) + '|MS=' + $sw.ElapsedMilliseconds
+GATE_RELEASE
+"""
+
+
+def test_nr1_r6_tb01_a_wait_never_renews_its_grant_after_the_caller_pauses(tmp_path):
+    # TB-01 (blocker 1): a 9000 ms call; the wait for start / stdin / exit is granted 8500 ms at t=500, the caller pauses to
+    # t=4000. The old waits then ran the whole stale grant (8.5 s of real time); a re-read before every slice ends it.
+    for point, stdin, gate in (("exit", 0, False), ("stdin", 1024 * 1024, False), ("start-wait", 0, True)):
+        script = (_R6_STALE_GRANT_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("POINT", point).replace("STDIN", str(stdin))
+                  .replace("GATE_SETUP", "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate" if gate else "")
+                  .replace("GATE_RELEASE", "$script:LANE_BOUNDED_CHILD_START_GATE = $null; $gate.Set()" if gate else ""))
+        line = _nr1_pwsh(tmp_path, f"r6-tb01-{point}.ps1", script)
+        r, ms = line.split("|")
+        assert r == "R=True", (point, line)
+        assert int(ms[len("MS="):]) < 5000, (point, line)   # the stale grant alone is 8500 ms
+
+
+_R6_SLICE_SWEEP_PS = r"""
+. 'HELPER'
+# Fake clock, no real sleeps. The deadline T; the grant is read at t0; a pause P hits the caller inside the first call
+# (after the read, before the wait starts); the child never exits. Per row: calls, total ms handed out, the largest single
+# wait, and the ms handed out by calls that START at or past the deadline (only the poll with 0 may).
+$rows = foreach ($T in @(1000, 3000, 15000)) {
+  foreach ($t0 in @(0, 500, ($T - 1), $T)) {
+    foreach ($P in @(0, 1, 249, 250, 251, 1000, 2500, 4000, 1000000)) {
+      $script:clk = [double]$t0; $script:calls = 0; $script:total = 0; $script:max = 0; $script:late = 0; $script:first = $true
+      $left = { [int][Math]::Max(0, [Math]::Ceiling($T - $script:clk)) }
+      $once = { param($w)
+        $script:calls++
+        if ($script:clk -ge $T -and -not $script:first) { $script:late += $w }
+        if ($script:first) { $script:clk += $P; $script:first = $false }
+        $script:total += $w; if ($w -gt $script:max) { $script:max = $w }
+        $script:clk += $w
+        return $false }
+      $granted = & $left
+      $null = Invoke-LaneSlicedWait -LeftMs $left -WaitOnce $once
+      '{0},{1},{2},{3},{4},{5},{6},{7}' -f $T, $t0, $P, $granted, $script:calls, $script:total, $script:max, $script:late
+    }
+  }
+}
+$rows -join ';'
+"""
+
+
+def test_nr1_r6_tb01_sliced_wait_sweep_over_grant_pause_and_deadline(tmp_path):
+    # TIMING_SWEEP r6: deadline T (1000, 3000, 15000) x the instant the grant is read (0, 500, T-1, T) x the caller's pause
+    # inside the first call (0 .. 1e6 ms, both sides of the slice and of the deadline); the child never exits, so every wait
+    # runs to its end. Fake clock. Invariants per row: no single wait longer than the slice; the total handed out never
+    # exceeds the original grant; nothing but a 0 ms poll starts at or past the deadline after the first call; and the
+    # number of calls grows linearly with the grant (scaling pin below), never with the pause.
+    got = _nr1_pwsh(tmp_path, "r6-slice.ps1", _R6_SLICE_SWEEP_PS.replace("HELPER", str(REFUSAL_HELPER)))
+    rows = [tuple(int(float(x)) for x in r.split(",")) for r in got.split(";")]
+    assert len(rows) == 3 * 4 * 9, len(rows)
+    slice_ms = 250
+    for T, t0, P, granted, calls, total, mx, late in rows:
+        assert mx <= slice_ms, (T, t0, P, mx)
+        assert total <= granted, (T, t0, P, total, granted)
+        assert late == 0, (T, t0, P, late)
+        # the wait after the pause lasts at most one slice: calls beyond the first stop once the clock is past T
+        assert calls <= -(-granted // slice_ms) + 2, (T, t0, P, calls, granted)
+        if P >= granted and granted > 0:
+            assert total <= slice_ms, (T, t0, P, total)   # a pause that spends the grant leaves at most one slice to run
+    # scaling pin: with no pause, calls at grant n, 2n and 4n are linear (ceil(grant / slice)), not quadratic
+    by = {T: c for T, t0, P, g, c, tot, mx, late in rows if P == 0 and t0 == 0}
+    assert by == {1000: 4 + 1, 3000: 12 + 1, 15000: 60 + 1}, by   # ceil(grant / 250) slices plus the closing poll
+
+
+_R6_LATE_START_PS = r"""
+. 'HELPER'
+$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait') { 1e9 } else { $realMs } }
+UNCONFIRMED_BLOCK
+$out = foreach ($fault in @('', 'Access is denied')) {
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Clear()
+    $script:LANE_BOUNDED_CHILD_LATE_KILL_FAULT_MESSAGE = $fault
+    $gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate
+    $r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null
+    $script:LANE_BOUNDED_CHILD_START_GATE = $null
+    $e = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())[0]
+    $pre = $null; UNCONFIRMED_ROWS_PRE
+    $gate.Set()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 15000 -and [string]$e.LateKill -ceq 'pending') { [Threading.Thread]::Sleep(50) }
+    $post = $null; UNCONFIRMED_ROWS_POST
+    if ($null -ne $e.Process) { try { $e.Process.Kill($true) } catch { }; $null = $e.Process.WaitForExit(10000) }
+    [pscustomobject]@{ fault = $fault; r = [string]($null -eq $r); pre = $pre; post = $post } | ConvertTo-Json -Compress -Depth 5
+}
+$out -join ';;'
+"""
+
+
+def test_nr1_r6_dc06_a_late_start_records_its_unresolved_outcome_identity_and_kill_error(tmp_path):
+    # F-02/DC-06 (blocker 2): a start still pending at the receipt was recorded as pid 0 with the promise "the child is killed
+    # when it does"; a start that resolved before the receipt lost its kill error to an empty catch. The entry now carries its
+    # start state and the late kill's outcome; the receipt row copies both, and promises nothing about the kill.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    m = re.search(r"(?ms)^# NARROWED-1-UNCONFIRMED-BEGIN\r?\n(.*?)^# NARROWED-1-UNCONFIRMED-END", src)
+    assert m, "the receipt pre-read block is missing"
+    block = m.group(1)
+    script = (_R6_LATE_START_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("UNCONFIRMED_BLOCK", "")
+              .replace("UNCONFIRMED_ROWS_PRE", "\n" + block + "\n$pre = @($refusalLookupUnconfirmed)[0]\n")
+              .replace("UNCONFIRMED_ROWS_POST", "\n" + block + "\n$post = @($refusalLookupUnconfirmed)[0]\n"))
+    got = _nr1_pwsh(tmp_path, "r6-late.ps1", script)
+    rows = [json.loads(x) for x in got.split(";;")]
+    assert len(rows) == 2, got
+    for row in rows:
+        pre, post = row["pre"], row["post"]
+        assert row["r"] == "True", row
+        # pending: the identity is UNKNOWN, said so, and no kill is promised
+        assert pre["reason"] == "start-overran" and pre["pid"] == 0, row
+        assert pre["startState"] == "pending" and pre["lateKill"] == "pending", row
+        assert "is killed when it does" not in pre["detail"], row
+        # resolved before the receipt: the real pid, and what the kill call did
+        assert post["startState"] == "resolved" and post["pid"] > 0, row
+        want = "error: Access is denied" if row["fault"] else "returned"
+        assert post["lateKill"] == want, row
+
+
+def test_nr1_r6_h2_a_descendant_holding_only_stderr_is_reported_not_ignored(tmp_path):
+    # ROLLOUT-CHILD-STDERR-EOF-1: the root exits 0 with exactly the stdout the lookup expects, while a descendant it started
+    # still holds the stderr pipe (stdout is the descendant's own pipe). The stderr drain was discarded, so the call
+    # returned the kind with a live descendant behind it; a held stderr is now the same unconfirmed null as a held stdout.
+    # Windows hands EVERY inheritable handle to a child, so the root first makes its own stdout handle non-inheritable;
+    # the descendant then holds the root's stderr (and stdin) pipe only, and its stdout is a pipe of its own.
+    root = tmp_path / "r6-h2-root.ps1"
+    root.write_text(
+        "Add-Type -Namespace N -Name W -MemberDefinition @'\n"
+        '[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int n);\n'
+        '[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(System.IntPtr h, int mask, int flags);\n'
+        "'@\n"
+        "[void][N.W]::SetHandleInformation([N.W]::GetStdHandle(-11), 1, 0)\n"
+        "$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))\n"
+        "foreach ($a in @('-NoProfile', '-Command', 'Start-Sleep 10')) { $psi.ArgumentList.Add($a) }\n"
+        "$psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true\n"
+        "$null = [Diagnostics.Process]::Start($psi)\n"
+        "[Console]::Out.Write('ok')\n", encoding="utf-8")
+    r, ms = _nr1_bounded(tmp_path, "r6-h2", ["-NoLogo", "-NoProfile", "-File", str(root)], 1, 20000,
+                         "{ param($realMs, $point) $realMs }")
+    assert r is None, (r, ms)
+    # control: the same root without the descendant returns its stdout
+    r, ms = _nr1_bounded(tmp_path, "r6-h2-ctl", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"], 1, 20000,
+                         "{ param($realMs, $point) $realMs }")
+    assert r == "ok", (r, ms)
 
 
 def test_nr1_r2p2_a2_cleanup_reads_the_callers_clock_on_entry(tmp_path):
@@ -4121,6 +4426,9 @@ def test_nr1_r2p2_a6_a_runner_failure_never_reads_the_provider_event():
     src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
     line = [l for l in src.splitlines() if l.startswith("$providerEventKind = if ")]
     assert len(line) == 1 and "-not $timedOut -and -not $failure" in line[0], line
+    # r6 (sol r5 T-03): and on an output drain that reached EOF; the classifier is told the same
+    assert "-not $outputDrainTimedOut" in line[0], line
+    assert "-OutputIncomplete:$outputDrainTimedOut" in src
 
 
 def test_nr1_r3_a3_a_runner_outcome_decided_after_the_lookup_outranks_the_provider_event(tmp_path):
