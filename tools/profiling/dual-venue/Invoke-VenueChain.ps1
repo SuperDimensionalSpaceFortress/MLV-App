@@ -187,6 +187,10 @@ if ($PSCmdlet.ParameterSetName -eq 'Status') {
 if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
 foreach ($s in $QuietScript, $LegScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
+# VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r2 (adversary 83d736e1 A3): a host that already compiled another revision of the native reader (an older checkout's module imported first)
+# keeps it for its life; the chain refuses typed here, before any read, probe or claim, never with a raw missing-method error at the first planning read
+$nativeStale = Get-VenueLegSpecNativeStale
+if ($nativeStale) { Stop-Usage $nativeStale }
 if (($LegSpec.Count -gt 0) -eq [bool]$LegSet) { Stop-Usage 'name the legs with exactly one of -LegSpec <path>... or -LegSet <name>' }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
@@ -264,6 +268,10 @@ function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecTex
     if ($rf.code) { Stop-Usage "$($rf.code) $($rf.message)$(if ($PlannedSha) { " (planned_sha256=$PlannedSha)" }); no probe or claim is taken on it" }
 }
 
+# VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r2 (adversary 83d736e1 A1): from the first planning read (the first hold) to the end, EVERY exit releases the holds: a usage refusal
+# (Stop-Usage), the normal end, and a throw (a -ChainLog that cannot be opened for append, a transcript that cannot be written, ...) or a stop of the host's pipeline, which
+# skipped both and left an in-process caller's spec locked until finalization. (A try block is no new scope: what is defined in it stays script-scoped.)
+try {
 # The planned legs: name, spec path, backend ('' = whatever the spec lists, as Invoke-VenueLeg does with no -Backend).
 $plan = [System.Collections.Generic.List[object]]::new()
 if ($LegSet) {
@@ -942,6 +950,8 @@ if ($chainLogSafe) {   # (r1 adversary A2: never into a -ChainLog the identity g
     elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
 }
 Write-Output $resultLine
-Close-SpecHolds   # (adversary f3d63252 A4) after the last write the chain makes; every child has ended
+} finally {
+Close-SpecHolds   # (adversary f3d63252 A4) after the last write the chain makes; every child has ended. r2 (83d736e1 A1): on every exit, a throw included
+}
 Complete-VenueProcess -ExitCode $exitCode   # a share read abandoned at its timeout would otherwise keep this process alive until it ends
 exit $exitCode

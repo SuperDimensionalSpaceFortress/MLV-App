@@ -1402,6 +1402,84 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(self.preflight(body), ["OK", "REFUSED", "REFUSED", "FAILED"])
         self.assertEqual(spec.read_text(encoding="utf-8"), json.dumps({**VALID_SPEC, "legId": "fx-cwi-open"}))
 
+    def test_child_write_identity_r2_a1_an_in_process_chain_that_throws_releases_its_holds(self) -> None:
+        """adversary 83d736e1 A1: an in-process chain whose -ChainLog is an existing directory (no spec: the census passes) throws at its first append (CHAIN_START), and that
+        throw skipped both Close-SpecHolds calls, so the caller's host could not open the spec FileShare.None after catching it. Every exit now releases the holds."""
+        spec = self.case / "spec-cwi-r2a1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r2a1"}), encoding="utf-8")
+        logdir = self.case / "Review case!" / "logdir"
+        logdir.mkdir(parents=True)
+        argv = self.chain_args(self.case / "lane-cwi-r2a1", [spec], "-NoSupplementary", "-ChainLog", str(logdir))
+        script = " ".join("'" + a.replace("'", "''") + "'" if not a.startswith("-") else a for a in argv[argv.index("-File") + 1:])
+        cmd = (f"try {{ & {script} }} catch {{ \"CHAIN_THREW $($_.Exception.Message)\" }}; "
+               f"try {{ $w = [IO.File]::Open('{spec}', 'Open', 'ReadWrite', 'None'); $w.Dispose(); 'OPENED_AFTER' }} catch {{ \"STILL_HELD $($_.Exception.Message)\" }}")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertIn("CHAIN_THREW", r.stdout, r.stdout + r.stderr)
+        self.assertIn("could not be written", r.stdout, r.stdout + r.stderr)
+        self.assertIn("OPENED_AFTER", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.quiet_calls(), [])
+
+    def test_child_write_identity_r2_a2_an_unrelated_sharing_violation_is_failed_not_the_spec_refusal(self) -> None:
+        """adversary 83d736e1 A2: with judged specs held, ANY sharing violation on a write open was reported as the spec refusal. An unrelated output another handle holds
+        FileAccess.Read / FileShare.Read is no spec: it is FAILED (the base's answer, which the chain throws on before the probe), never REFUSED, and a hard link to the held
+        spec stays REFUSED (by identity, read first on an attribute-only handle)."""
+        spec = self.case / "spec-cwi-r2a2.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r2a2"}), encoding="utf-8")
+        other = self.case / "Review case!" / "quiet-01-fx-cpu-pre-claim.out.txt"
+        other.parent.mkdir(parents=True)
+        other.write_text("unrelated", encoding="utf-8")
+        link = self.case / "cwi-r2a2-link.log"
+        os.link(spec, link)
+        body = (f"$h = Read-VenueLegSpecBytesHeld -Path '{spec}' -BoundSec 10; "
+                f"$lock = [IO.File]::Open('{other}', 'Open', 'Read', 'Read'); "
+                f"$w = Write-VenueChainOutput -Path '{other}' -Text 'x' -Append -SpecKeys @($h.identity); "
+                f"$o = Open-VenueChainOutput -Path '{other}' -SpecKeys @($h.identity); "
+                f"$t = Write-VenueChainOutput -Path '{other}' -Text 'x' -SpecKeys @($h.identity); "
+                f"$l = Write-VenueChainOutput -Path '{link}' -Text 'x' -Append -SpecKeys @($h.identity); "
+                "$lock.Dispose(); "
+                f"$free = Write-VenueChainOutput -Path '{other}' -Text 'y' -Append -SpecKeys @($h.identity); "
+                "$h.hold.Dispose(); "
+                "ConvertTo-Json -Compress -InputObject @([string]$h.state, [string]$w.state, [string]$o.state, [string]$t.state, [string]$l.state, [string]$free.state, [string]$w.reason)")
+        res = self.preflight(body)
+        self.assertEqual(res[:6], ["OK", "FAILED", "FAILED", "FAILED", "REFUSED", "WRITTEN"], res)
+        self.assertNotIn("judged leg spec", res[6])
+        self.assertEqual(other.read_text(encoding="utf-8"), "unrelatedy")
+        self.assertEqual(spec.read_text(encoding="utf-8"), json.dumps({**VALID_SPEC, "legId": "fx-cwi-r2a2"}))
+        # the chain route of the finding: the pre-claim probe transcript is held by another handle (FileAccess.Read, FileShare.Read) when the chain opens it. The base threw
+        # before the probe; 83d736e1 reported LEG_SPEC_IS_CHAIN_OUTPUT and ran the probe with no transcript.
+        anchor = "    $tx = Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys\n"
+        seam = ("    $null = New-Item -ItemType File -Force -Path $out; $script:txLock = [IO.File]::Open($out, 'Open', 'Read', 'Read')\n" + anchor)
+        runner = self.mutated_runner(anchor, seam, count=1)
+        r = self.run_chain(self.case / "lane-cwi-r2a2", [spec], "-NoSupplementary", runner=runner)
+        self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
+        self.assertIn("could not be written", r.stdout + r.stderr)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.quiet_calls(), [])
+
+    def test_child_write_identity_r2_a3_a_host_with_another_native_revision_gets_a_typed_refusal(self) -> None:
+        """adversary 83d736e1 A3: a host that had already compiled another revision of VenueLegSpecNative (an older checkout's module imported first: no HoldWithin) kept it,
+        and the chain's first planning read threw a raw missing-method error. The chain now answers the typed CHAIN_USAGE NATIVE_TYPE_STALE (exit 2) before any read, probe or
+        claim, and the held read answers a typed FAILED. Here the older revision is a stand-in type of that name with the base's ReadWithin only."""
+        spec = self.case / "spec-cwi-r2a3.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r2a3"}), encoding="utf-8")
+        argv = self.chain_args(self.case / "lane-cwi-r2a3", [spec], "-NoSupplementary")
+        script = " ".join("'" + a.replace("'", "''") + "'" if not a.startswith("-") else a for a in argv[argv.index("-File") + 1:])
+        stub = ("Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) "
+                "{ b = null; e = \"stub\"; return 1; } }'; ")
+        cmd = (stub + f"try {{ & {script}; \"CHAIN_EXIT=$LASTEXITCODE\" }} catch {{ \"CHAIN_THREW $($_.Exception.Message)\" }}; "
+               f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; $h = Read-VenueLegSpecBytesHeld -Path '{spec}' -BoundSec 10; "
+               "\"HELD_READ=$($h.state) $($h.error)\"")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertNotIn("CHAIN_THREW", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("HoldWithin", r.stdout + r.stderr)
+        self.assertIn("CHAIN_EXIT=2", r.stdout, r.stdout + r.stderr)
+        self.assertIn("CHAIN_USAGE NATIVE_TYPE_STALE", r.stderr, r.stdout + r.stderr)
+        self.assertIn("HELD_READ=FAILED NATIVE_TYPE_STALE", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.quiet_calls(), [])
+        # the typed refusal precedes both planning routes (-LegSpec and -LegSet)
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertLess(text.index("if ($nativeStale) { Stop-Usage $nativeStale }"), text.index("if ($LegSet) {"))
+
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
         the wrapper must pass the native read's identity through, never drop it."""

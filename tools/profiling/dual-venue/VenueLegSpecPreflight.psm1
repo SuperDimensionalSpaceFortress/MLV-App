@@ -25,9 +25,11 @@
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
-function Initialize-VenueLegSpecNative {
-    if ('VenueLegSpecNative' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+# VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r2 (adversary 83d736e1 A3): an Add-Type is process-wide and cannot be replaced, so a host that already compiled ANOTHER revision of this type
+# (an older checkout's module imported first) kept it, and `Import-Module -Force` reused it: a missing member threw a raw MissingMethod on the first planning read, and a member
+# that kept its name could have changed its meaning silently. The compiled type now carries the sha256 of its own source (SourceSha256, line endings normalised), and
+# Get-VenueLegSpecNativeStale names a loaded type that is not this module's revision, so its callers answer a typed refusal instead.
+$script:VenueLegSpecNativeSource = @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -38,6 +40,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 public static class VenueLegSpecNative {
+    // r2 (adversary 83d736e1 A3): the sha256 of this source (the placeholder is replaced at compile time); Get-VenueLegSpecNativeStale compares it with the module's own
+    public const string SourceSha256 = "@@VENUE_NATIVE_SOURCE_SHA256@@";
     // 0 OK (bytes), 1 FAILED (error), 2 TIMEOUT (no answer within timeoutMs, no bound at all, or the absolute end notAfterTicks reached before the read could start or
     // before its answer was taken). delayMs is an offline test seam (0 in production). notAfterTicks <= 0 means no absolute end.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) {
@@ -119,15 +123,25 @@ public static class VenueLegSpecNative {
         return 0;
     }
     // VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: while the caller holds its judged specs (HoldWithin), a WRITE open of a name that became a link to one fails with a sharing violation
-    // (ERROR_SHARING_VIOLATION, 32) before the identity check below could refuse it. r1 (adversary f3d63252 A2, A3): that open returned no handle, so a second lookup BY NAME
-    // could see another file (the name renamed meanwhile) or stall on a share with no bound. So, when the caller has judged specs (specKeys), ANY sharing violation on the
-    // write open is REFUSED at once (fail closed: nothing is written, the caller stops writing that output and goes on), never a FAILED write the chain throws on, and no
-    // second filesystem call is made. Any other failure stays FAILED.
-    static bool HeldSpec(Exception e, string path, string[] specKeys, out string why) {
-        why = null;
-        if (!(e is IOException) || (e.HResult & 0xFFFF) != 32 || specKeys == null || specKeys.Length == 0) { return false; }
-        why = "'" + path + "' could not be opened for writing (a sharing violation: a judged leg spec the chain holds, or a file another process holds open without write sharing); nothing was written";
-        return true;
+    // (ERROR_SHARING_VIOLATION, 32) before an identity check after it could refuse it. r1 (adversary f3d63252 A2, A3): no second lookup BY NAME (it could see another file, or
+    // stall). r2 (adversary 83d736e1 A2): and a sharing violation alone proves nothing (an unrelated file another process holds open meets it too), so it is never read as the
+    // spec refusal. The identity is therefore read FIRST, on a handle with attribute access only (FILE_READ_ATTRIBUTES takes no part in share checks, so it opens a held spec
+    // as well), created when absent as the write open did (OPEN_ALWAYS), links followed as the write open followed them. A judged spec is REFUSED there. Otherwise the write
+    // handle is re-opened from that SAME file object (ReOpenFile: no lookup by name), so a sharing violation it meets is a file that is no judged spec: FAILED, as on the base.
+    static FileStream OpenWriteChecked(string path, bool append, string[] specKeys, out string refusal) {
+        refusal = null;
+        using (SafeFileHandle a = CreateFileW(path, 0x80u, 7u, IntPtr.Zero, 4u, 0u, IntPtr.Zero)) {
+            if (a.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot open '" + path + "'"); }
+            ByHandleFileInformation info;
+            if (!GetFileInformationByHandle(a, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
+            string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return null; } }
+            SafeFileHandle w = ReOpenFile(a, 0x40000000u, 7u, 0u);   // GENERIC_WRITE; share read, write and delete, as FileShare.ReadWrite | FileShare.Delete did
+            if (w.IsInvalid) { int code = Marshal.GetLastWin32Error(); w.Dispose(); throw new Win32Exception(code, "'" + path + "' could not be opened for writing"); }
+            FileStream fs = new FileStream(w, FileAccess.Write);
+            if (append) { fs.Seek(0, SeekOrigin.End); }
+            return fs;
+        }
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
@@ -216,17 +230,15 @@ public static class VenueLegSpecNative {
     public static int WriteChecked(string path, string text, bool append, string[] specKeys, out string error) {
         error = null;
         try {
-            using (FileStream fs = new FileStream(path, append ? FileMode.Append : FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) {
-                ByHandleFileInformation info;
-                if (!GetFileInformationByHandle(fs.SafeFileHandle, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
-                string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-                foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { error = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return 1; } }
+            string refusal;
+            using (FileStream fs = OpenWriteChecked(path, append, specKeys, out refusal)) {
+                if (fs == null) { error = refusal; return 1; }
                 if (!append) { fs.SetLength(0); }
                 byte[] b = (append ? AppendEncoding(fs, path) : new UTF8Encoding(false)).GetBytes(text);
                 fs.Write(b, 0, b.Length);
             }
             return 0;
-        } catch (Exception e) { string why; if (HeldSpec(e, path, specKeys, out why)) { error = why; return 1; } error = e.Message; return 3; }
+        } catch (Exception e) { error = e.Message; return 3; }
     }
     // r6 (adversary pass 8 A1): the base's `*> $out` opened the probe transcript before the child and HELD that write handle across it, so a reader that opened the file meanwhile
     // could not make the write fail. OpenChecked opens and identity-checks the file and truncates it (0 open, 1 refused, 3 FAILED), and the caller keeps the stream across the child
@@ -235,15 +247,13 @@ public static class VenueLegSpecNative {
         stream = null; error = null;
         FileStream fs = null;
         try {
-            fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-            ByHandleFileInformation info;
-            if (!GetFileInformationByHandle(fs.SafeFileHandle, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
-            string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { error = "'" + path + "' is a judged leg spec (file identity " + key + ")"; fs.Dispose(); return 1; } }
+            string refusal;
+            fs = OpenWriteChecked(path, false, specKeys, out refusal);
+            if (fs == null) { error = refusal; return 1; }
             fs.SetLength(0);
             stream = fs;
             return 0;
-        } catch (Exception e) { if (fs != null) { fs.Dispose(); } string why; if (HeldSpec(e, path, specKeys, out why)) { error = why; return 1; } error = e.Message; return 3; }
+        } catch (Exception e) { if (fs != null) { fs.Dispose(); } error = e.Message; return 3; }
     }
     // r10 (adversary pass 13 A2): a by-name output a CHILD writes (the probe's -GateLog: Wait-VenueQuiet.ps1 Write-Gate appends to it by name) cannot be written through an
     // identity-checked handle of ours, so its NAME is pinned instead. The file is opened, created when absent (OPEN_ALWAYS), with READ access (FILE_READ_DATA: an open with
@@ -421,6 +431,24 @@ public static class VenueLegSpecNative {
     }
 }
 '@
+$script:VenueLegSpecNativeSha = $(
+    $h = [Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes(($script:VenueLegSpecNativeSource -replace "`r`n", "`n")))) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
+)
+
+function Initialize-VenueLegSpecNative {
+    if ('VenueLegSpecNative' -as [type]) { return }
+    Add-Type -TypeDefinition $script:VenueLegSpecNativeSource.Replace('@@VENUE_NATIVE_SOURCE_SHA256@@', $script:VenueLegSpecNativeSha)
+}
+
+function Get-VenueLegSpecNativeStale {
+    # r2 (adversary 83d736e1 A3): '' when the process-wide VenueLegSpecNative is the revision this module compiles; otherwise the typed refusal NATIVE_TYPE_STALE (a type
+    # cannot be reloaded in a process: the caller refuses before any read, probe or claim instead of throwing a raw missing-method error part way)
+    Initialize-VenueLegSpecNative
+    $f = ([type]'VenueLegSpecNative').GetField('SourceSha256')
+    $have = $(if ($null -ne $f) { [string]$f.GetValue($null) } else { '' })
+    if ($have -ceq $script:VenueLegSpecNativeSha) { return '' }
+    "NATIVE_TYPE_STALE this PowerShell process already compiled another revision of VenueLegSpecNative (source sha256 '$have', this module's '$($script:VenueLegSpecNativeSha)'); a compiled type cannot be replaced in a process, so run the chain in a new pwsh process"
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -472,6 +500,9 @@ function Read-VenueLegSpecBytesHeld {
     # exit releases it). state OK (bytes, identity, hold) | FAILED (error) | TIMEOUT.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
     Initialize-VenueLegSpecNative
+    # r2 (adversary 83d736e1 A3): another revision's type (no HoldWithin, or one with another meaning) is a typed FAILED before any read, never a raw missing-method error
+    $stale = Get-VenueLegSpecNativeStale
+    if ($stale) { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = $stale; identity = ''; hold = $null } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null; $id = $null; $h = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' '); identity = ''; hold = $null } }
@@ -770,4 +801,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Read-VenueLegSpecBytesHeld, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Read-VenueLegSpecBytesHeld, Get-VenueLegSpecNativeStale, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
