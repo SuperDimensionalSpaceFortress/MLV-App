@@ -580,6 +580,31 @@ class GeneratorTests(_GeneratorCase):
             self.refused(proc, "REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID")
             self.assertFalse(out.exists(), f"{value!r}: a refused value left a job behind")
 
+    def test_a_recon_value_that_equals_off_or_on_only_under_a_culture_compare_is_refused(self) -> None:
+        # adversary A1 on d9f7baaa: PowerShell's -cnotin / -ceq compare culture-aware and ignore a zero-width character, so 'off'+U+200B passed the check
+        # and its raw spelling reached the identity and result.json. The check is ordinal: only the exact bytes 'off' and 'on' are accepted.
+        for label, value in (("off-zwsp", "off​"), ("on-zwsp", "on​"), ("zwsp-off", "​off"), ("off-soft-hyphen", "of­f")):
+            proc, out = self.generate(f"recon-culture-{label}", "-GpuPlaybackRecon", value)
+            self.refused(proc, "REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID")
+            self.assertFalse(out.exists(), f"{value!r}: a refused value left a job behind")
+
+    def test_a_gate_processing_mode_that_equals_an_allowed_one_only_under_a_culture_compare_is_refused(self) -> None:
+        # adversary A3 on d9f7baaa (the same class): a committed spec whose playbackProcessing is 'subset'+U+200B passed the culture-aware -cnotin, and
+        # the app refuses the forwarded option. The generator's check is ordinal and refuses it, typed, before any job is written.
+        clone = self.tmp / "processing-zwsp-repo"
+        self.clone_fixture_repo(clone, self.head)
+        spec_path = clone / "tools" / "gates" / "output-budget.json"
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        profile = next(p for p in spec["profiles"] if p["id"] == "wb_locked")
+        profile["playbackProcessing"] = profile["playbackProcessing"] + "​"
+        spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-a", "-m", "spec"], check=True)
+        out = self.tmp / "processing-zwsp.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
+        self.refused(proc, "REFERENCE_FRAME_GATE_PROCESSING_INVALID")
+        self.assertFalse(out.exists())
+
     def test_the_job_acts_on_the_capture_exit_code_and_never_calls_the_candidate_reviewed(self) -> None:
         job = self.emitted()
         self.assertRegex(job, r"\$captureRc\s*=\s*\$LASTEXITCODE[\s\S]*?\$captureRc\s+-ne\s+0")
@@ -699,6 +724,8 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         self.assertEqual(self.bundle_on_disk(), self.pinned(), "the bundle on disk is not the pinned bundle")
         result = json.loads((self.artifacts() / "result.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(result["failedStep"], "buildVerify")
+        # adversary A2 on d9f7baaa: a failed step's result.json records the recon mode the job was configured with, like the final one does
+        self.assertEqual(result.get("captureParameters", {}).get("gpuPlaybackRecon"), "off", result)
         self.assertFalse((self.artifacts() / "capture").exists(), "the capture directory exists: the capture script was launched")
 
     def test_a_build_json_that_is_not_the_pinned_one_is_refused_before_a_field_of_it_is_read(self) -> None:

@@ -160,7 +160,14 @@ function Stop-Refused([string]$Code) {
     exit 21
 }
 
-if ($GpuPlaybackRecon -cnotin @('off', 'on')) { Stop-Refused 'REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID' }
+# ORDINAL membership (adversary A1 and A3 on d9f7baaa): PowerShell's -ceq / -cin / -cnotin compare culture-aware, so a value carrying a zero-width or other
+# ignorable character ('off' + U+200B) equals an allowed one there and its raw spelling would reach the job's identity, its text and result.json. Only the exact
+# characters of an allowed value are accepted.
+function Test-ReferenceFrameOrdinalMember([string]$Value, [string[]]$Allowed) {
+    foreach ($candidate in $Allowed) { if ([string]::Equals($Value, $candidate, [StringComparison]::Ordinal)) { return $true } }
+    return $false
+}
+if (-not (Test-ReferenceFrameOrdinalMember $GpuPlaybackRecon @('off', 'on'))) { Stop-Refused 'REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID' }
 
 $dvDir = Join-Path $PSScriptRoot '..\dual-venue'
 Import-Module (Join-Path $dvDir 'DualVenueRunner.psm1') -Force
@@ -212,7 +219,7 @@ if ($null -eq $specClip) { Stop-Refused 'REFERENCE_FRAME_CLIP_NOT_IN_GATE_SPEC' 
 $gateStartFrame = 0
 if (-not [int]::TryParse([string]$specClip.startFrame, [ref]$gateStartFrame) -or $gateStartFrame -lt 0) { Stop-Refused 'REFERENCE_FRAME_GATE_START_FRAME_INVALID' }
 $gateProcessing = [string]$gateProfileSpec.playbackProcessing
-if ($gateProcessing -cnotin @('', 'auto', 'subset')) { Stop-Refused 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' }
+if (-not (Test-ReferenceFrameOrdinalMember $gateProcessing @('', 'auto', 'subset'))) { Stop-Refused 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' }
 $gateQualityMode = [string]$gateProfileSpec.qualityMode
 if ($gateQualityMode -cnotmatch '^[0-9]{0,2}$') { Stop-Refused 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' }
 if ($gateProfileSpec.disableLookAssist -isnot [bool]) { Stop-Refused 'REFERENCE_FRAME_GATE_LOOK_ASSIST_INVALID' }
@@ -632,6 +639,8 @@ function Complete-Failed([int]$Code, [string]$Step, [string]$Message) {
         try {
             [void](Publish-AttrCudaText -Path (Join-Path $Pub 'result.json') -Value (([ordered]@{
                 schema = 'mlvapp.reference-frame-runner.v1'; jobId = $JobId; exitCode = $Code; failedStep = $Step; message = $Message
+                # the recon mode the job was configured with, as the final result.json records it (adversary A2 on d9f7baaa)
+                captureParameters = [ordered]@{ seconds = $Seconds; presentedFrames = $PresentedFrames; gpuPlaybackRecon = $GpuPlaybackRecon }
                 stagedOnHost = $env:COMPUTERNAME; steps = $StepLog
             }) | ConvertTo-Json -Depth 10))
         } catch {
