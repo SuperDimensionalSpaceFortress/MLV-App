@@ -1,0 +1,289 @@
+{
+ "_comment": "The card ids specs/mlv-app/cards.md holds on the fleet doctrine bus at bus_sha, each with the outbox keys of its `- **Outbox:**` notes. DATA for test_no_tracked_card_reappends_a_card_id_the_bus_already_holds (DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1), so hosted CI checks it with no bus clone. With FACTORY_BUS_CLONE set the test re-reads the file at bus_sha and fails on any difference. Refresh: rerun that read at a newer bus sha and replace bus_sha, sha256_lf and cards together.",
+ "bus_sha": "fdbdef3608dd84c23e73f0abf729a13c926538bd",
+ "path": "specs/mlv-app/cards.md",
+ "sha256_lf": "d90b606da2cfb745aac27852665c116be9add57d9be854434dd8186fe70974fc",
+ "cards": {
+  "mlv-app/atomic-replace-denied-while-a-reader-holds-the-destination": [
+   "50a07862812cb5d4"
+  ],
+  "mlv-app/a-timeout-reserved-in-a-shared-budget-starves-the-child": [
+   "2751238b202bbfd2"
+  ],
+  "mlv-app/an-absolute-cpu-quiet-gate-starves-on-an-owner-used-host": [
+   "32c1e830d68987eb"
+  ],
+  "mlv-app/codex-0161-elevated-sandbox-setup-fails-on-an-in-use-node-repl": [
+   "37fdf96196df312f"
+  ],
+  "mlv-app/codex-smoke-passes-a-cli-whose-shell-calls-all-fail": [
+   "318d158c85a37f2c"
+  ],
+  "mlv-app/worktree-live-check-misses-holders-that-do-not-name-the-path": [
+   "c7d38bb33851a052"
+  ],
+  "mlv-app/a-moved-bus-channel-leaves-each-boards-reader-blind": [
+   "5070add1d2db37b0"
+  ],
+  "mlv-app/a-name-prefix-kind-label-defaulting-to-product": [
+   "d3ffce11aee7f520"
+  ],
+  "mlv-app/the-fold-publish-share-loop-is-rebuilt-per-board": [
+   "7af13027354f9eaf"
+  ],
+  "mlv-app/designed-fix-lost-on-partial": [
+   "5bdea2ac2e523d8d"
+  ],
+  "mlv-app/telemetry-collected-but-never-read": [
+   "8bd518a5ad4c4b21"
+  ],
+  "mlv-app/adopt-without-guard-is-not-adopted": [
+   "57a61ca854b4fdf1"
+  ],
+  "mlv-app/guard-only-in-the-hub-shell": [
+   "c9d49a5525397e63"
+  ],
+  "mlv-app/known-but-unenforced-incident": [
+   "b96cc2a65dfb3eed"
+  ],
+  "mlv-app/meter-fails-open": [
+   "02dfa3bd68ab6e65"
+  ],
+  "mlv-app/product-share-starved-by-factory-work": [
+   "6844e245740a300d"
+  ],
+  "mlv-app/published-card-without-sibling-disposition": [
+   "228200c2232a81f5"
+  ],
+  "mlv-app/codex-ignored-config-key-is-not-the-requested-mode": [
+   "474c9a9566eb3ea1"
+  ],
+  "mlv-app/pinned-codex-cli-can-silently-exclude-a-newer-model": [
+   "cf9a86a7bbbd3d60"
+  ],
+  "mlv-app/queue-without-age-limits-starves-owner-waiting-card": [
+   "8acc254fd591aaee"
+  ],
+  "mlv-app/unlocked-action-list-rewrite-drops-a-just-armed-action": [
+   "9f85ea170b859842"
+  ],
+  "mlv-app/every-merge-path-needs-the-same-fail-closed-gate": [
+   "ccf7877fdab4df20"
+  ],
+  "mlv-app/launcher-scoring-per-sentence-exempts-an-unrouted-second": [
+   "5f284c9b9db24d46"
+  ],
+  "mlv-app/lint-that-screens-prompts-refuses-its-own-repro-quotes": [
+   "1b1f84fca96133ff"
+  ],
+  "mlv-app/local-review-keys-are-not-legs-until-published": [
+   "1fd36b6a87fec8e2"
+  ],
+  "mlv-app/pass-pr-bodies-as-files-not-inline": [
+   "b385e4fa904e54f1"
+  ],
+  "mlv-app/response-duty-scanner-must-read-merged-and-closed-prs": [
+   "4e47df0db2d87265"
+  ],
+  "mlv-app/two-hubs-on-one-board-duplicate-outward-actions": [
+   "cd47139dcd62e7d8"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-for-the-fleet": [
+   "b57af82206ca5282"
+  ],
+  "mlv-app/cos-concern-channel-r1-r2": [
+   "9eda9f42bed18652"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-pr-470": [
+   "1adde01acdc7f693"
+  ],
+  "mlv-app/git-fsmonitor-daemons-outlive-lane-worktrees": [
+   "bbee54a0b3de8308"
+  ],
+  "mlv-app/pin-runner-cache-never-repairs-same-size-corruption": [
+   "eee5adb67a4d6939"
+  ],
+  "mlv-app/smb-listing-that-opens-files-feeds-the-av-scanner": [
+   "9a30098636db2db4"
+  ],
+  "mlv-app/pin-aware-doctrine-outbox-hook-and-ref-check": [
+   "1f4aecacdff90fe5"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-ruling-supersedes-1": [
+   "73caf5cfc6ef728c"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-exercise-3": [
+   "74c853f5d2e30823"
+  ],
+  "mlv-app/a-cited-verdict-is-not-a-review-leg": [
+   "00323059bb1a8141"
+  ],
+  "mlv-app/new-write-roots-need-a-defender-exclusion-alert": [
+   "8c6f55491f950f35"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-markup-forms-1": [
+   "438c85d9a9a914d8"
+  ],
+  "mlv-app/dot-is-advisory-factory-quality-compensates": [
+   "b71720954432baa5"
+  ],
+  "mlv-app/per-turn-hook-tree-walks-grow-the-kernel-pool": [
+   "8d66845b16a4e41b"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-sent-item-guard-1": [
+   "47de696f362d3324"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-sent-ledger-read-1": [
+   "a0695837f576726a"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-comment-history-1": [
+   "a9e0139d6d31cb0f"
+  ],
+  "mlv-app/agent-bridge-stop-hook-whole-tree-doc-size-sweep-25s": [
+   "2a57003ad2dbd9f7"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-nlf-old-git-refuse-1": [
+   "93777e2ae83d182e"
+  ],
+  "mlv-app/check-doc-size-prune-before-descent-and-extra-roots": [
+   "baedc47635ca8347"
+  ],
+  "mlv-app/worktree-remover-must-see-detached-drivers": [
+   "ae01969234b6ce0b"
+  ],
+  "mlv-app/worktree-guard-unknown-holder-and-encoded-driver": [
+   "09193157673a89ba"
+  ],
+  "mlv-app/pr-provenance-is-a-receipt-bound-record-not-a-footer": [
+   "cb67bfd80ac211a5"
+  ],
+  "mlv-app/defect-regression-evidence-is-a-record-not-a-gate": [
+   "92e611a4ad27f53e"
+  ],
+  "mlv-app/launch-site-census-per-site-whole-repo-1": [
+   "26c13460f506dc67"
+  ],
+  "mlv-app/merge-queue-push-master-rerun-is-a-same-sha-duplicate": [
+   "c1eba14a435bb1e5"
+  ],
+  "mlv-app/heavy-slot-waiter-poll-and-unreaped-nul-records": [
+   "a4234c2dfd3a5f8b"
+  ],
+  "mlv-app/rg-files-hidden-over-temp-drives-kernel-time": [
+   "c9946cfd88238095"
+  ],
+  "mlv-app/vendored-bridge-test-lacks-upstream-native-entry-pin": [
+   "9e9798ef9a0f97a3"
+  ],
+  "mlv-app/worktree-guard-unreadable-script-is-unknown": [
+   "f363c1617622ed9a"
+  ],
+  "mlv-app/a-blind-prompt-is-not-a-blind-session": [
+   "775517fbc4842c9e"
+  ],
+  "mlv-app/a-push-gate-queuing-a-4-second-selection-gets-routed-around": [
+   "4ff63502c5bec90c"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-scratch-removal-hardening-1": [
+   "c1767b1b7ef1c5f9"
+  ],
+  "mlv-app/worktree-guard-parent-pid-chain-needs-creation-time-order": [
+   "edc9e5bfe42cb4d5"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-fused-field-key-1": [
+   "416425f368afac65"
+  ],
+  "mlv-app/one-config-driven-doctrine-outbox-markup-class-completeness-1": [
+   "980b3f696e6f5b75"
+  ],
+  "mlv-app/board-tooling-no-profile-path-fail-closed-dependency": [
+   "d7e8beaa4234ec06"
+  ],
+  "mlv-app/conhost-headless-requotes-command-line": [
+   "4c3ccce748849c97"
+  ],
+  "mlv-app/launch-gate-count-from-one-function": [
+   "47efeccb405856e6"
+  ],
+  "mlv-app/deterministic-launcher-refusal-typed-terminal-marker": [
+   "2dbc524f79a9e6bb"
+  ],
+  "mlv-app/wmi-create-child-inherits-gpfault-error-box": [
+   "f7d8a3d06423f86d"
+  ],
+  "mlv-app/scanner-narrowing-needs-a-generated-must-refuse-sweep": [
+   "546999b8f5619a66"
+  ],
+  "mlv-app/spelling-chase-scanner-needs-a-deny-by-default-name": [
+   "2ce21cf8368e196c"
+  ],
+  "mlv-app/public-repo-fetch-is-not-auth-proof": [
+   "ff74b774bbdab42f"
+  ],
+  "mlv-app/kill-switch-checked-at-the-launch-sink-not-only-the-scheduler": [
+   "7133a3506471a3b8"
+  ],
+  "mlv-app/mechanical-park-rules-need-an-owner-ask-exemption": [
+   "616dc062b61115f4"
+  ],
+  "mlv-app/command-text-guards-must-tokenize-not-scan-the-line": [
+   "fd9ad7b0f0b09948"
+  ],
+  "mlv-app/remote-host-step-is-the-hubs-after-a-reachability-probe": [
+   "d43855fe3fb2de7d"
+  ],
+  "mlv-app/resume-pointer-must-list-every-session-cron": [
+   "0844354427786a0b"
+  ],
+  "mlv-app/review-ownership-must-carry-the-next-round": [
+   "67b5ab40f03210d3"
+  ],
+  "mlv-app/rotation-prep-audits-every-peer-session": [
+   "6a6fef4b825aa7d7"
+  ],
+  "mlv-app/every-named-successor-becomes-a-card": [
+   "14cb6dcb736ba4bb"
+  ],
+  "mlv-app/two-hub-actors-must-claim-a-round-before-arming-it": [
+   "1c5c3b5621ec4b75"
+  ],
+  "mlv-app/resume-brief-items-re-derived-vs-unattended-hub": [
+   "70b08289b66b00de"
+  ],
+  "mlv-app/heavy-slot-gate-records-no-per-ticket-cost": [
+   "3fc155ab85f9fec9"
+  ],
+  "mlv-app/archive-sweep-treats-pr-held-session-as-stall-probe": [
+   "7773b4cf16c0f913"
+  ],
+  "mlv-app/archive-sweep-pr-held-session-stall-probe-v2": [
+   "5abd88fed7230f8b"
+  ],
+  "mlv-app/review-capacity-goes-to-the-users-features-first": [
+   "34e5c72b5ffb2a8a"
+  ],
+  "mlv-app/review-severity-drift-between-contract-and-round-classifier": [
+   "387d0d4070802f84"
+  ],
+  "mlv-app/review-capacity-goes-to-the-users-features-first-2": [
+   "bd31856c56ceba8d"
+  ],
+  "mlv-app/20261207-mixed-slot-count-fifo-per-resource": [],
+  "mlv-app/20261207-adversary-delta-scope-and-round-cap": [],
+  "mlv-app/20261207-content-filter-typed-terminal-neutral-framing": [],
+  "mlv-app/20261207-provider-agnostic-k6-failover-on-quota-hold": [],
+  "mlv-app/20261207-fast-suites-mirror-ci-shards-and-skip-abstract-bases": [],
+  "mlv-app/pre-push-render-drain-and-concurrency-review": [
+   "f626205cc57bab10"
+  ],
+  "mlv-app/near-realtime-pr-ask-ack-and-self-reply-filter": [
+   "41a2088ed0793eeb"
+  ],
+  "mlv-app/project-model-benchmarks": [
+   "643187366994ab1a"
+  ],
+  "mlv-app/gpu-evidence-and-repair": [
+   "d9fd465c19410f08"
+  ]
+ }
+}

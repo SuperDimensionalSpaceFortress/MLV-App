@@ -1789,3 +1789,126 @@ def test_a_ledger_whose_stat_is_denied_is_unreadable_not_absent_for_the_default_
     with pytest.raises(ob.Unknown) as excinfo:
         ob.check_commits(repo, f"{base}..HEAD", [], skips=skips)
     assert excinfo.value.code == "sent-ledger-unreadable" and skips == []
+
+
+# ---------- no tracked card re-appends a card id the bus already holds (DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1) ----------
+
+# A drain appends a card whose idempotency key is not on the bus tip. When the card's `## ` id IS already there (the item was
+# published, then edited, so its key changed), the tip's validate-cards.mjs refuses the would-be file as a duplicate card id:
+# CARD_INVALID on every drain, so the drain exits 1 forever and a real refusal hides behind it (ledger 2026-11-22T08:46:39Z).
+# The bus's card ids and their outbox keys travel with the tests as DATA, pinned by bus sha and sha256, so hosted CI runs this
+# with no bus clone; FACTORY_BUS_CLONE, when set, is checked AGAINST the fixture and its tip's cards are added to it.
+BUS_CARD_IDS_FIXTURE = RUNNER_FIXTURE_DIR / "bus-card-ids.mlv-app.fdbdef36.json"
+_BUS_OUTBOX_NOTE_RE = re.compile(r"^- \*\*Outbox:\*\* outbox:([0-9a-f]{16}) ")
+
+
+def bus_card_keys(cards_md: str) -> dict[str, list[str]]:
+    """{card id: [outbox keys]} of a bus cards file: a card runs from its `## ` row to the next one (the bus splits on LF),
+    and its keys are those of its `- **Outbox:**` notes."""
+    cards: dict[str, list[str]] = {}
+    current = None
+    for row in cards_md.replace("\r\n", "\n").split("\n"):
+        if row.startswith("## "):
+            current = row[3:].strip()
+            cards.setdefault(current, [])
+        elif current is not None:
+            m = _BUS_OUTBOX_NOTE_RE.match(row)
+            if m:
+                cards[current].append(m.group(1))
+    return cards
+
+
+def _bus_cards_show(clone: str, rev: str, path: str) -> str | None:
+    proc = subprocess.run(["git", "-C", clone, "show", f"{rev}:{path}"], capture_output=True)
+    return proc.stdout.decode("utf-8").replace("\r\n", "\n") if proc.returncode == 0 else None
+
+
+def _bus_cards_on_record() -> dict[str, list[str]]:
+    """The fixture's {card id: [keys]}; with FACTORY_BUS_CLONE set, the clone's file at the fixture's bus_sha must equal it,
+    and the clone's newest master adds the cards published since."""
+    meta = json.loads(BUS_CARD_IDS_FIXTURE.read_text(encoding="utf-8"))
+    assert meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name and meta["cards"], BUS_CARD_IDS_FIXTURE.name
+    cards = {k: list(v) for k, v in meta["cards"].items()}
+    clone = os.environ.get("FACTORY_BUS_CLONE", "")
+    if clone:
+        pinned = _bus_cards_show(clone, meta["bus_sha"], meta["path"])
+        assert pinned is not None, f"FACTORY_BUS_CLONE={clone!r} holds no {meta['path']} at {meta['bus_sha']}"
+        assert hashlib.sha256(pinned.encode("utf-8")).hexdigest() == meta["sha256_lf"], "the fixture's sha256_lf is not the bus file's"
+        assert bus_card_keys(pinned) == meta["cards"], f"{BUS_CARD_IDS_FIXTURE.name} does not match the bus at {meta['bus_sha']}"
+        for rev in ("origin/master", "master"):
+            newer = _bus_cards_show(clone, rev, meta["path"])
+            if newer is not None:
+                for card_id, keys in bus_card_keys(newer).items():
+                    cards.setdefault(card_id, [])
+                    cards[card_id] += [k for k in keys if k not in cards[card_id]]
+                break
+    return cards
+
+
+def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, list[str]]) -> list[str]:
+    """Each committed cards item on `ref` the drain would refuse as a duplicate card id, named: two items with one id, or an
+    item with no `published_as` whose id the bus holds while its key is not on the bus (the drain would append it again).
+    A `published_as` item must name an id the bus holds. Items the tool cannot parse are other tests' business."""
+    bus_keys = {k for keys in on_bus.values() for k in keys}
+    seen: dict[str, str] = {}
+    problems: list[str] = []
+    for it in mod.load_outbox_items(repo, ref):
+        if "error" in it or it["item"]["meta"]["target"] != mod.CARDS_TARGET:
+            continue
+        item = it["item"]
+        card_id = mod.card_heading_row(item["body"])[3:]
+        if card_id in seen:
+            problems.append(f"DUPLICATE_CARD_ID_IN_OUTBOX [{card_id}] {seen[card_id]} and {it['path']}")
+        seen.setdefault(card_id, it["path"])
+        if "published_as" in item["meta"]:
+            if card_id not in on_bus:
+                problems.append(f"PUBLISHED_AS_ID_NOT_ON_BUS [{card_id}] {it['path']} (refresh {BUS_CARD_IDS_FIXTURE.name} if it is newer)")
+            continue
+        key, _block = mod.render_block(item, it["source_commit"], mod.PROJECT)
+        if card_id in on_bus and key not in bus_keys:
+            problems.append(f"CARD_ID_ALREADY_ON_BUS [{card_id}] {it['path']} key={key} (bus keys {on_bus[card_id]}): the drain would "
+                            f"append it again and the bus validator refuses a duplicate card id")
+    return problems
+
+
+def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds():
+    """Guard of DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1: the drain's duplicate-card-id refusal, run over the committed
+    doctrine-outbox/ tree (HEAD) against the bus's card ids. RED on a2469c5c (three edited, already-published cards)."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", _bus_cards_on_record())
+    assert not problems, "\n".join(problems)
+
+
+def test_the_card_id_check_names_each_way_a_drain_would_duplicate_a_card(tmp_path):
+    """The check above, on a throwaway project: a sent card left alone passes, an edited sent card and a second item with the
+    same id are named, `published_as` on the edited card clears it, and a `published_as` for an id the bus lacks is named."""
+    cfg = json.loads((REPO_ROOT / "doctrine-outbox.config.json").read_text(encoding="utf-8"))
+    project = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(project)], check=True, capture_output=True, text=True)
+    commit(project, {cfg["tool_rel"]: "# the tool\n", "doctrine-outbox.config.json": json.dumps(cfg),
+                     f"{cfg['outbox_dir']}/README.md": "# outbox\n"}, "init\n")
+    mod = load_tool(project / "doctrine-outbox.config.json")
+
+    def card(card_id: str, note: str = "", published_as: str = "") -> str:
+        extra = f"published_as: {published_as}\n" if published_as else ""
+        return (f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n{extra}---\n"
+                f"## {mod.PROJECT}/{card_id}\nrule: a rule{note}.\n")
+
+    sent = f"{cfg['outbox_dir']}/20261001-sent.md"
+    commit(project, {sent: card("sent-card")}, "file it\n")
+    [it] = [i for i in mod.load_outbox_items(project, "HEAD") if i["path"] == sent]
+    key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
+    on_bus = {f"{mod.PROJECT}/sent-card": [key], f"{mod.PROJECT}/other": ["0" * 16]}
+    assert tracked_card_id_problems(mod, project, "HEAD", on_bus) == []
+
+    commit(project, {sent: card("sent-card", " (edited after it was sent)")}, "edit\n")
+    assert [p.split(" [")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus)] == ["CARD_ID_ALREADY_ON_BUS"]
+
+    commit(project, {sent: card("sent-card", " (edited after it was sent)", "a" * 40),
+                     f"{cfg['outbox_dir']}/20261002-reuse.md": card("sent-card", " (a second item)")}, "retire, reuse\n")
+    assert [p.split(" [")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus)] == [
+        "DUPLICATE_CARD_ID_IN_OUTBOX", "CARD_ID_ALREADY_ON_BUS"]
+
+    git(project, "rm", "-q", f"{cfg['outbox_dir']}/20261002-reuse.md")
+    commit(project, {f"{cfg['outbox_dir']}/20261003-claim.md": card("never-sent", "", "b" * 40)}, "claim\n")
+    assert [p.split(" [")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus)] == ["PUBLISHED_AS_ID_NOT_ON_BUS"]
