@@ -1784,7 +1784,7 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
     # its own leading substrings, one set lookup per length, so a name that matches no prefix costs its length, not the prefix count.
     # r3 (r2 pass 5 A1): a peel only ever removes text right after the first '-' (or at the start), so every name a chain reaches is the
     # head of the name plus a SUFFIX of it: the walk is over offsets into the original name, and no intermediate name is copied to be
-    # peeled again. Past $script:prefixPeelLimit names the walk stops and sets $script:prefixPeelOverflow; Get-CommandPrefixes turns that
+    # peeled again. Past $script:prefixPeelLimit names from one original the walk stops and sets $script:prefixPeelOverflow; Get-CommandPrefixes turns that
     # into the -Prefix problem for every name in its trees, and Get-EngineRuntimeSite into runtime code for a reduced name.
     $index = if ($Prefixes -is [System.Collections.Generic.Dictionary[int, object]]) { $Prefixes } else { New-PrefixLengthIndex @($Prefixes) }
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1800,7 +1800,9 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
             $offset = $pending.Dequeue()
             if (-not $reached.Add($offset)) { continue }
             if ($offset -gt 0) { [void]$seen.Add(($head + $original.Substring($start + $offset)).ToLowerInvariant()) }
-            if ($reached.Count -gt $script:prefixPeelLimit -or $seen.Count -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
+            # The limit is per ORIGINAL name, the unit Get-CommandPrefixes checks, so names that each stay under it are never cut short
+            # because several of them were peeled in one call.
+            if ($reached.Count -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
             $rest = $original.Length - $start - $offset
             # r2 pass 4 A7: only the lengths the index holds are tried (or every length below $rest, whichever is fewer).
             $lengths = if ($index.Count -lt $rest) { @($index.Keys) } else { @(1..([Math]::Max(1, $rest - 1))) }
