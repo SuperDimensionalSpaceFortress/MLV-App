@@ -355,6 +355,81 @@ class GeneratorTests(_GeneratorCase):
                 self.refused(proc, code)
                 self.assertFalse(out.exists())
 
+    def test_a_spec_the_canonical_validator_refuses_for_a_field_the_job_does_not_read_is_refused(self) -> None:
+        # adversary A2 on 11337b8f, its own input (wb_locked.expectedQualityMode 2 beside qualityMode '1'), and the same class for other fields the job never
+        # reads: the generator runs the canonical validate_spec on the committed bytes, so it emits a job only for a spec the gate itself would accept.
+        clone = self.tmp / "canonical-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/gates/output-budget.json"
+        pristine = (clone / rel).read_text(encoding="utf-8")
+
+        def profile_field(key: str, value):
+            def mutate(spec, profile, clip):
+                profile[key] = value
+            return mutate
+
+        def other_profile_authority(spec, profile, clip):
+            next(p for p in spec["profiles"] if p["id"] != "wb_locked")["selectionAuthority"] = "someone-else"
+
+        def clip_aspect_mode(spec, profile, clip):
+            clip["aspect"]["mode"] = "stretched"
+
+        def extra_root_key(spec, profile, clip):
+            spec["comment"] = "not in the schema"
+
+        cases = (("adversary-expected-quality-2", profile_field("expectedQualityMode", 2)),
+                 ("scale-factor", profile_field("scaleFactor", "2")),
+                 ("other-profile-authority", other_profile_authority),
+                 ("clip-aspect-mode", clip_aspect_mode),
+                 ("extra-root-key", extra_root_key))
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                proc, out = self._generate_at_committed_tools(clone, rel, self._spec_text(pristine, mutate), f"canonical-{label}")
+                self.refused(proc, "REFERENCE_FRAME_GATE_SPEC_INVALID")
+                self.assertFalse(out.exists())
+
+    def test_a_tooling_capture_script_whose_extra_env_carries_a_validate_script_is_refused(self) -> None:
+        # adversary A3 on 11337b8f, its own input: the name and type passed, and the job's two- or three-key hashtable then failed the ValidateScript
+        # before the capture started. An attribute whose effect the check cannot decide from the text is refused at generation.
+        clone = self.tmp / "validatescript-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/profiling/capture-reference-frame.ps1"
+        text = (clone / rel).read_bytes().decode("utf-8")
+        mutated = text.replace("[hashtable]$ExtraEnv = @{}", "[ValidateScript({ $_.Count -le 1 })][hashtable]$ExtraEnv = @{}")
+        self.assertNotEqual(mutated, text, "mutation anchor vanished")
+        proc, out = self._generate_at_committed_tools(clone, rel, mutated.encode("utf-8"), "validatescript")
+        self.refused(proc, "REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE")
+        self.assertFalse(out.exists())
+
+    def test_an_identifier_parameter_with_a_trailing_line_feed_or_another_letter_case_never_binds(self) -> None:
+        # adversary A1 on 11337b8f, its own input: -GateProfile 'wb_locked' + LF passed ValidatePattern ('$' matches before a final LF) and, with a spec
+        # id to match, ended the job's capture command before -StartFrame and -ExtraEnv. Every pattern is anchored at \z and case-sensitive.
+        clone = self.tmp / "lf-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/gates/output-budget.json"
+        pristine = (clone / rel).read_text(encoding="utf-8")
+
+        def id_lf(spec, profile, clip):
+            # a second profile whose id is the LF spelling, so the plain wb_locked cases below still find theirs
+            spec["profiles"].append(dict(profile, id="wb_locked\n"))
+        self._generate_at_committed_tools(clone, rel, self._spec_text(pristine, id_lf), "lf-spec")
+        base = {"-SourceCommit": self.head, "-BuildManifestSha256": MANIFEST_SHA, "-ClipId": CLIP_ID, "-GateProfile": "wb_locked"}
+        cases = (("adversary-gate-profile-lf", "-GateProfile", "wb_locked\n"), ("gate-profile-upper", "-GateProfile", "WB_LOCKED"),
+                 ("source-commit-lf", "-SourceCommit", self.head + "\n"), ("source-commit-upper", "-SourceCommit", self.head.upper()),
+                 ("tools-commit-lf", "-ToolsCommit", self.head + "\n"), ("manifest-lf", "-BuildManifestSha256", MANIFEST_SHA + "\n"),
+                 ("manifest-upper", "-BuildManifestSha256", MANIFEST_SHA.upper()), ("clip-lf", "-ClipId", CLIP_ID + "\n"))
+        for label, name, value in cases:
+            with self.subTest(label=label):
+                args = dict(base)
+                args[name] = value
+                out = self.tmp / f"lf-{label}.job.ps1"
+                flat = [item for pair in args.items() for item in pair]
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR), *flat,
+                             "-GpuPlaybackRecon", "off", "-RepoRoot", str(clone), "-OutFile", str(out)])
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+                self.assertFalse(out.exists())
+
     def test_verify_only_accepts_the_pinned_bundle_and_writes_nothing(self) -> None:
         out = self.emitted_file("verify")
         before = set(self.tmp.iterdir())
@@ -2113,7 +2188,7 @@ foreach ($case in @([IO.File]::ReadAllText($InputPath) | ConvertFrom-Json)) {
         $r = Read-ReferenceFrameGateSpec -Bytes $bytes -ProfileId ([string]$case.profile) -ClipId ([string]$case.clip)
         $results.Add([ordered]@{ ok = [bool]$r.ok; code = [string]$r.code; startFrame = $r.startFrame; processing = $r.processing; qualityMode = $r.qualityMode; disableLookAssist = $r.disableLookAssist })
     } else {
-        $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameCaptureParameters -Text ([Text.Encoding]::UTF8.GetString($bytes))) })
+        $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameCaptureParameters -Text ([Text.Encoding]::UTF8.GetString($bytes)) -StartFrame ([int]$case.startFrame) -PlaybackProcessing ([string]$case.processing)) })
     }
 }
 [IO.File]::WriteAllText($OutputPath, (ConvertTo-Json -InputObject @($results) -Depth 4))
@@ -2140,7 +2215,11 @@ class GateSpecReaderDifferentialTests(unittest.TestCase):
     the four gate fields, and document-level syntax. The oracle is tools/gates/output_budget.py load_json + validate_spec, narrowed only where the generator's
     own contract is documented as narrower (startFrame is an [int], so above 2147483647 is refused; a receipt profile is refused with its own code). The values
     are kept inside the canonical domain (processing 'subset', quality '1'), where the generator's wider value set ('' / 'auto', 0-2 digit quality) never
-    applies. For every input the reader must accept exactly when the oracle does, with the oracle's values."""
+    applies. For every input the reader must accept exactly when the oracle does, with the oracle's values.
+
+    Scope: this pins the reader's own fields (the four the job uses, the selector and the document syntax). Agreement on the fields the reader never reads is
+    not claimed here: the generator runs the canonical validator itself after the reader (adversary A2 on 11337b8f), pinned end to end by
+    GeneratorTests.test_a_spec_the_canonical_validator_refuses_for_a_field_the_job_does_not_read_is_refused."""
 
     PROFILE = "wb_locked"
     INT32_MAX = 2147483647
@@ -2283,6 +2362,23 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         cls._tmp.cleanup()
 
     def variants(self) -> list[tuple[str, str, bool]]:
+        cases = [(label, body, expected, 120, "subset") for label, body, expected in self.declaration_variants()]
+        text = self.text
+        # adversary A3 on 11337b8f, its own input, and the rest of its class: an attribute that can refuse the value the job hands the parameter
+        cases += [("adversary-A3-validatescript", text.replace("[hashtable]$ExtraEnv = @{}", "[ValidateScript({ $_.Count -le 1 })][hashtable]$ExtraEnv = @{}"), False, 120, "subset"),
+                  ("validatecount-on-extraenv", text.replace("[hashtable]$ExtraEnv = @{}", "[ValidateCount(0, 1)][hashtable]$ExtraEnv = @{}"), False, 120, "subset"),
+                  ("allownull-on-extraenv", text.replace("[hashtable]$ExtraEnv = @{}", "[AllowNull()][hashtable]$ExtraEnv = @{}"), False, 120, "subset"),
+                  ("mandatory-look-assist", text.replace("[switch]$DisableLookAssist,", "[Parameter(Mandatory = $true)][switch]$DisableLookAssist,"), False, 120, "subset"),
+                  ("range-excludes-start-frame", text.replace("[ValidateRange(0, 2147483647)]", "[ValidateRange(0, 100)]"), False, 120, "subset"),
+                  ("range-includes-start-frame", text.replace("[ValidateRange(0, 2147483647)]", "[ValidateRange(0, 100)]"), True, 80, "subset"),
+                  ("range-from-a-variable", text.replace("[ValidateRange(0, 2147483647)]", "[ValidateRange(0, $max)]"), False, 120, "subset"),
+                  ("set-without-the-mode", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('', 'auto', 'receipt')]"), False, 120, "subset"),
+                  ("set-with-the-mode-in-another-case", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('', 'auto', 'receipt', 'Subset')]"), False, 120, "subset"),
+                  ("set-without-the-mode-when-none-is-passed", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('', 'auto', 'receipt')]"), True, 120, ""),
+                  ("two-type-constraints", text.replace("[hashtable]$ExtraEnv = @{}", "[object][hashtable]$ExtraEnv = @{}"), False, 120, "subset")]
+        return cases
+
+    def declaration_variants(self) -> list[tuple[str, str, bool]]:
         text = self.text
         declarations = {"StartFrame": "[ValidateRange(0, 2147483647)][int]$StartFrame = 0,", "DisableLookAssist": "[switch]$DisableLookAssist,",
                         "PlaybackProcessing": "[ValidateSet('', 'auto', 'receipt', 'subset')][string]$PlaybackProcessing = '',",
@@ -2306,12 +2402,16 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
             cases.append((f"{name}-only-in-a-comment", text.replace(declaration, "").replace("[CmdletBinding()]", f"# {declaration}\n[CmdletBinding()]", 1), False))
         return cases
 
-    def test_only_a_real_declaration_of_each_argument_in_its_type_passes(self) -> None:
+    def test_only_a_real_declaration_of_each_argument_in_its_type_that_binds_the_jobs_value_passes(self) -> None:
         cases = self.variants()
-        payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii")} for _, body, _ in cases]
+        for label, body, *_ in cases:
+            if label != "committed":
+                self.assertNotEqual(body, self.text, f"{label}: mutation anchor vanished")
+        payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii"), "startFrame": start, "processing": processing}
+                    for _, body, _, start, processing in cases]
         results = _run_generator_functions(self.tmp, "Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
         self.assertEqual(len(results), len(cases))
-        for (label, _, expected), got in zip(cases, results):
+        for (label, _, expected, _, _), got in zip(cases, results):
             with self.subTest(case=label):
                 self.assertIs(got["ok"], expected)
 

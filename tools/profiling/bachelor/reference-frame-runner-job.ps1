@@ -117,20 +117,22 @@
 [CmdletBinding()]
 param(
     # The commit the STAGED BUILD was built from (cache file names, the build manifest's sourceCommit, the capture's recorded identity).
-    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{40}\z')][string]$SourceCommit,
+    # Every pattern below is anchored at \z and case-sensitive (Options = 'None'; adversary A1 on 11337b8f): ValidatePattern ignores case by default, and
+    # '$' also matches before a final line feed, so 'wb_locked' + LF passed and ended the job's capture command line before -StartFrame and -ExtraEnv.
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{40}\z', Options = 'None')][string]$SourceCommit,
     # The commit whose COMMITTED bytes supply the capture script, its dependencies and tools/gates/output-budget.json. It is NOT the build's
     # commit: the build under test may be older than the capture script's gate-profile arguments (the June-era build the known-good bridge needs).
     # Default: the HEAD of -RepoRoot, the tooling checkout this generator runs from.
-    [ValidatePattern('^([0-9a-f]{40})?$')][string]$ToolsCommit = '',
+    [ValidatePattern('^([0-9a-f]{40})?\z', Options = 'None')][string]$ToolsCommit = '',
     # The sha the assembler printed (MANIFEST_SHA256=) for the staged build: the job authenticates the cache's build.json
     # against it BEFORE reading a field of it, exactly as playback-attr-3-cuda-job.ps1 does.
-    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BuildManifestSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_-]{1,40}$')][string]$ClipId,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}\z', Options = 'None')][string]$BuildManifestSha256,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_-]{1,40}\z', Options = 'None')][string]$ClipId,
     [Parameter(Mandatory = $true)][string]$OutFile,
     [ValidateSet('bachelor', 'ultra-magnus')][string]$Venue = 'bachelor',
     # The gate profile id in tools/gates/output-budget.json (wb_locked is the one the gate's wb arm compares). A profile that needs a committed
     # receipt (committed_receipt) is refused: this job cannot hand the capture a receipt yet.
-    [ValidatePattern('^[a-z0-9_]{1,40}$')][string]$GateProfile = 'wb_locked',
+    [ValidatePattern('^[a-z0-9_]{1,40}\z', Options = 'None')][string]$GateProfile = 'wb_locked',
     # capture-reference-frame.ps1's own -Seconds (its fail-closed timeout) and -PresentedFrames (-1 = auto: the smallest N that plays the floor).
     [ValidateRange(10, 3600)][int]$Seconds = 30,
     [ValidateRange(-1, 100000)][int]$PresentedFrames = -1,
@@ -281,6 +283,37 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
 }
 $gateSpec = Read-ReferenceFrameGateSpec -Bytes $specBytes -ProfileId $GateProfile -ClipId $ClipId
 if (-not $gateSpec.ok) { Stop-Refused ([string]$gateSpec.code) }
+
+# A Python 3 interpreter: python.exe when it is Python 3, else the py launcher with -3. Returns @(exe, args...).
+function Resolve-ReferenceFramePython {
+    $python = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($null -ne $python) {
+        $major = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $major.Count -eq 1 -and $major[0] -eq '3') { return @($python.Source) }
+    }
+    $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($null -eq $launcher) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
+    return @($launcher.Source, '-3')
+}
+
+# The WHOLE spec must then pass the canonical validator itself (adversary A2 on 11337b8f): the reader above reads only the fields this job uses, so a spec
+# validate_spec refuses for a field the job does not read (wb_locked.expectedQualityMode 2 beside qualityMode '1') was emitted under that spec's hash. The
+# validator is this checkout's tools/gates/output_budget.py (load_json + validate_spec) run on the committed bytes; any refusal is
+# REFERENCE_FRAME_GATE_SPEC_INVALID. The reader runs first, so each field keeps its own typed code.
+$canonicalGatesDir = Join-Path $PSScriptRoot '..\..\gates'
+if (-not (Test-Path -LiteralPath (Join-Path $canonicalGatesDir 'output_budget.py') -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_GATE_VALIDATOR_MISSING' }
+$canonicalGatesDir = (Resolve-Path -LiteralPath $canonicalGatesDir).Path
+$canonicalSpecTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-spec-check-$([Guid]::NewGuid().ToString('N')).json"
+try {
+    [IO.File]::WriteAllBytes($canonicalSpecTemp, $specBytes)
+    $pythonCommand = @(Resolve-ReferenceFramePython)
+    $pythonArgs = @($pythonCommand | Select-Object -Skip 1)
+    [void](& $pythonCommand[0] @pythonArgs '-I' '-c' 'import sys; sys.path.insert(0, sys.argv[1]); import output_budget as o; o.validate_spec(o.load_json(o.Path(sys.argv[2])))' $canonicalGatesDir $canonicalSpecTemp 2>&1)
+    if ($LASTEXITCODE -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
+} finally {
+    if (Test-Path -LiteralPath $canonicalSpecTemp) { Remove-Item -LiteralPath $canonicalSpecTemp -Force -ErrorAction SilentlyContinue }
+}
+
 $gateStartFrame = [int]$gateSpec.startFrame
 $gateProcessing = [string]$gateSpec.processing
 $gateQualityMode = [string]$gateSpec.qualityMode
@@ -293,18 +326,9 @@ function Resolve-ReferenceFrameClipParts([string]$Id) {
     $resolverPath = Join-Path $PSScriptRoot '..\..\gates\resolve_consented_clip.py'
     if (-not (Test-Path -LiteralPath $resolverPath -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVER_MISSING' }
     $resolverPath = (Resolve-Path -LiteralPath $resolverPath).Path
-    $python = Get-Command python.exe -ErrorAction SilentlyContinue
-    $pyArgs = @()
-    $pyExe = $null
-    if ($null -ne $python) {
-        $major = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $major.Count -eq 1 -and $major[0] -eq '3') { $pyExe = $python.Source }
-    }
-    if ($null -eq $pyExe) {
-        $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
-        if ($null -eq $launcher) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
-        $pyExe = $launcher.Source; $pyArgs = @('-3')
-    }
+    $pythonCommand = @(Resolve-ReferenceFramePython)
+    $pyExe = $pythonCommand[0]
+    $pyArgs = @($pythonCommand | Select-Object -Skip 1)
     $emitPath = Join-Path ([IO.Path]::GetTempPath()) "refframe-clip-$([Guid]::NewGuid().ToString('N')).json"
     try {
         [void](& $pyExe @pyArgs $resolverPath '--clip-id' $Id '--repo-root' $RepoRoot '--emit-json' $emitPath 2>&1)
@@ -338,15 +362,37 @@ function ConvertTo-ReferenceFramePsLiteral([string]$Value) { "'" + $Value.Replac
 # The script is read by the PowerShell parser, never by a text match (adversary A1 on 70af5ced: a regex over the raw text matched a comment
 # '# Former parameter: [hashtable]$ExtraEnv', so a job was emitted whose -ExtraEnv would not bind). A script that does not parse is refused too.
 # Names compare case-insensitively, as parameter binding does.
-function Test-ReferenceFrameCaptureParameters([string]$Text) {
+# Each of the four must also BIND the value the job hands it (adversary A3 on 11337b8f: [ValidateScript({ $_.Count -le 1 })][hashtable]$ExtraEnv passed the
+# name and type check, and the job's two- or three-key hashtable then failed validation before the capture started). The check runs no tooling code, so it
+# admits only attributes whose effect it can decide from the parsed text: one type constraint each, a [ValidateRange(<int>, <int>)] on -StartFrame that
+# includes $StartFrame, a [ValidateSet('<string>', ...)] on -PlaybackProcessing that holds $PlaybackProcessing exactly (the job passes it only when it is not
+# ''), and nothing else on any of the four (no ValidateScript, ValidateCount, transformation, AllowNull, Parameter or named attribute argument).
+function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [string]$PlaybackProcessing) {
     $parseTokens = $null
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
     if (@($parseErrors).Count -ne 0 -or $null -eq $scriptAst.ParamBlock) { return $false }
     $declared = @($scriptAst.ParamBlock.Parameters)
-    foreach ($needed in @(@('StartFrame', [int]), @('DisableLookAssist', [switch]), @('PlaybackProcessing', [string]), @('ExtraEnv', [hashtable]))) {
+    foreach ($needed in @(@('StartFrame', [int], 'ValidateRange'), @('DisableLookAssist', [switch], ''), @('PlaybackProcessing', [string], 'ValidateSet'), @('ExtraEnv', [hashtable], ''))) {
         $matching = @($declared | Where-Object { [string]::Equals($_.Name.VariablePath.UserPath, [string]$needed[0], [StringComparison]::OrdinalIgnoreCase) })
         if ($matching.Count -ne 1 -or $matching[0].StaticType -ne $needed[1]) { return $false }
+        $typeConstraints = @($matching[0].Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
+        $attributes = @($matching[0].Attributes | Where-Object { $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] })
+        if ($typeConstraints.Count -ne 1) { return $false }
+        foreach ($attribute in $attributes) {
+            if ($attribute -isnot [System.Management.Automation.Language.AttributeAst] -or [string]$needed[2] -eq '' -or @($attribute.NamedArguments).Count -ne 0) { return $false }
+            if (-not [string]::Equals($attribute.TypeName.FullName, [string]$needed[2], [StringComparison]::OrdinalIgnoreCase)) { return $false }
+            $arguments = @($attribute.PositionalArguments)
+            if ([string]$needed[2] -ceq 'ValidateRange') {
+                if ($arguments.Count -ne 2) { return $false }
+                foreach ($bound in $arguments) { if ($bound -isnot [System.Management.Automation.Language.ConstantExpressionAst] -or $bound.Value -isnot [int]) { return $false } }
+                if ($StartFrame -lt $arguments[0].Value -or $StartFrame -gt $arguments[1].Value) { return $false }
+            } else {
+                if ($arguments.Count -eq 0) { return $false }
+                foreach ($member in $arguments) { if ($member -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return $false } }
+                if ($PlaybackProcessing -ne '' -and @($arguments | Where-Object { [string]::Equals($_.Value, $PlaybackProcessing, [StringComparison]::Ordinal) }).Count -eq 0) { return $false }
+            }
+        }
     }
     return $true
 }
@@ -366,7 +412,7 @@ try {
         # script loads through $PSScriptRoot must be a bundle member, or the job would die at its own first load line on the venue.
         if ($entry.name -ceq 'capture-reference-frame.ps1') {
             # The tooling commit must carry the gate-profile arguments the job passes; one that predates them would die at parameter binding on the venue.
-            if (-not (Test-ReferenceFrameCaptureParameters -Text ([IO.File]::ReadAllText($local)))) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE' }
+            if (-not (Test-ReferenceFrameCaptureParameters -Text ([IO.File]::ReadAllText($local)) -StartFrame $gateStartFrame -PlaybackProcessing $gateProcessing)) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE' }
             foreach ($loaded in [regex]::Matches([IO.File]::ReadAllText($local), "Join-Path \`$PSScriptRoot '([^']+)'")) {
                 if (@($closure | Where-Object { $_.name -ceq $loaded.Groups[1].Value }).Count -eq 0) { Stop-Refused 'REFERENCE_FRAME_BUNDLE_INCOMPLETE' }
             }
