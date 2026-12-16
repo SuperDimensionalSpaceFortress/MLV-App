@@ -1090,7 +1090,8 @@ def run_preflight_probe(test: unittest.TestCase, cases: dict) -> dict:
     root = Path(tmp.name)
     paths = []
     for name, (doc, _) in cases.items():
-        (root / f"{name}.json").write_text(json.dumps(doc), encoding="utf-8")
+        # r6 (adversary pass 6 A1): a str is the committed TEXT, written as is -- production reads the bytes (a duplicate member is refused there), json.dumps(doc) repairs it
+        (root / f"{name}.json").write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
         paths.append(str(root / f"{name}.json"))
     (root / "probe.ps1").write_text(PREFLIGHT_PROBE, encoding="utf-8")
     import subprocess
@@ -1833,7 +1834,7 @@ class SameFrameLegSpecTests(unittest.TestCase):
                 self.assertLess(max(frames), int(spec["playSeconds"] * 23.976), "inside the measured pass at the clip's native rate")
 
     def test_r14_the_lease_batch_preflight_admits_both_sameframe_specs(self) -> None:
-        cases = {path.stem: (json.loads(path.read_text(encoding="utf-8")), "") for path in SAMEFRAME_SPECS.values()}
+        cases = {path.stem: (path.read_text(encoding="utf-8"), "") for path in SAMEFRAME_SPECS.values()}   # r6 (pass 6 A1): the committed text, as production reads it
         rows = run_preflight_probe(self, cases)
         for name in cases:
             with self.subTest(spec=name):
@@ -1866,6 +1867,37 @@ def typed_json_diff(actual: object, expected: object, path: str = "$") -> str | 
     return None if actual == expected else f"{path}: {actual!r} != {expected!r}"
 
 
+def loads_refusing_duplicates(text: str) -> object:
+    """r6 (adversary pass 6 A1): json.loads keeps the LAST of two members with one name, so a spec holding "playSeconds":17,"playSeconds":16 reads as 16 and a
+    test built on it (or on json.dumps of it) probes repaired bytes. Production refuses the text (Find-VenueJsonDuplicateMember in the lease batch's preflight)
+    and PowerShell's ConvertFrom-Json refuses names that differ only by case, so both spellings raise here."""
+    def pairs(items: list) -> dict:
+        names = [k for k, _ in items]
+        folded = [k.casefold() for k in names]
+        if len(set(folded)) != len(folded):
+            raise ValueError(f"duplicate member name in {sorted(names)}")
+        return dict(items)
+    return json.loads(text, object_pairs_hook=pairs)
+
+
+# r6 (adversary pass 6 A2, A3, A4): the corpus instrument as a LITERAL, not derived from a file on disk (which a coordinated edit moves with it): the cpu-only,
+# fullscreen scale-2, quality-hq Look Assist Cinematic paired-seek still, no disableLookAssist and no acceptedEffectiveScale, the criteria on the cpu branch of
+# BOTH roles (a spec with backends [cpu] and criteria on "cuda" reads an empty branch and passes informationally), Boolean true typed as Boolean.
+GRADE_CORPUS_PLAY_SECONDS = {"M16-1457": 25, "M16-1456": 16, "M16-1243": 25}
+
+
+def grade_corpus_golden(rel: str, clip: str, frames: list) -> dict:
+    gen_args = {"telemetryArm": "LIGHT", "cpuQuiescenceThresholdPercent": 95, "qualityMode": "hq"}
+    if clip != "M16-1243":
+        gen_args["playbackConform"] = "off"
+    criteria = [{"metric": "lookAssistForced", "op": "eq", "value": True}, {"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"}]
+    return {"schema": "mlv-app/dual-venue-leg/v1", "legId": Path(rel).stem, "card": "LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1", "legType": "look", "clipId": clip,
+            "playSeconds": GRADE_CORPUS_PLAY_SECONDS[clip], "backends": ["cpu"], "scaleFactor": 2, "displayMode": "fullscreen", "generatorArgs": gen_args,
+            "timeouts": {"queueWaitSec": 900, "extraClaimedWaitSec": 600},
+            "look": {"contactSheetFrames": 6, "lookFlavor": "cinematic", "pairedSeek": True, "pairedSeekFrames": frames},
+            "criteria": {"acceptance": {"cpu": json.loads(json.dumps(criteria))}, "supplementary": {"cpu": json.loads(json.dumps(criteria))}}}
+
+
 @requires_pwsh
 class GradeCorpusLegSpecTests(unittest.TestCase):
     """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1: three committed look specs that pause Look Assist Cinematic on six known frames of each benchmark clip, so the
@@ -1878,7 +1910,8 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
         for rel, (clip, frames) in GRADE_CORPUS_LEGS.items():
             with self.subTest(leg=rel):
                 path = DV / rel
-                spec = json.loads(path.read_text(encoding="utf-8"))
+                spec = loads_refusing_duplicates(path.read_text(encoding="utf-8"))
+                self.assertIsNone(typed_json_diff(spec, grade_corpus_golden(rel, clip, frames)), "r6 (pass 6 A2-A4): the literal instrument, typed")
                 n, fps = GRADE_CORPUS_WINDOWS[clip]
                 gen_args = dict(source["generatorArgs"], **({"playbackConform": "off"} if fps > 30 else {}))
                 play_seconds = round(n / fps)   # the leg's window: 1499 -> 25 s, 960 -> 16 s, 596 -> 25 s
@@ -1918,7 +1951,72 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
             self.assertEqual(json.loads((DV / rel).read_text(encoding="utf-8"))["scaleFactor"], 2, rel)
 
     def corpus_specs(self) -> dict:
-        return {rel: json.loads((DV / rel).read_text(encoding="utf-8")) for rel in GRADE_CORPUS_LEGS}
+        return {rel: loads_refusing_duplicates((DV / rel).read_text(encoding="utf-8")) for rel in GRADE_CORPUS_LEGS}
+
+    def test_r6_a1_a_duplicate_member_in_the_committed_text_is_refused_by_the_loader_and_by_production_preflight(self) -> None:
+        """Adversary pass 6 A1: "playSeconds":17,"playSeconds":16 reads as 16 through json.loads and json.dumps, so the old preflight test probed repaired bytes
+        while the lease batch (Find-VenueJsonDuplicateMember) refuses the text. The loader refuses it, and the probe now writes the raw text and sees the refusal."""
+        text = (DV / "legs" / "m16-1456-grade-corpus-look-seek.json").read_text(encoding="utf-8")
+        self.assertEqual(text.count('"playSeconds": 16,'), 1)
+        for name, dup in (("exact", text.replace('"playSeconds": 16,', '"playSeconds": 17, "playSeconds": 16,')),
+                          ("case", text.replace('"playSeconds": 16,', '"playSeconds": 16, "PlaySeconds": 16,'))):
+            with self.subTest(duplicate=name):
+                with self.assertRaises(ValueError):
+                    loads_refusing_duplicates(dup)
+                self.assertEqual(json.loads(dup)["playSeconds"], 16, "json.loads repairs it, which is why the loader exists")
+        rows = run_preflight_probe(self, {"intact": (text, ""), "exact-dup": (text.replace('"playSeconds": 16,', '"playSeconds": 17, "playSeconds": 16,'), "")})
+        self.assertEqual(rows["intact"][0], "", rows["intact"][1])
+        self.assertNotEqual(rows["exact-dup"][0], "", "production preflight must refuse a spec text with a duplicate member")
+
+    def test_r6_a1_no_spec_under_legs_carries_a_duplicate_member(self) -> None:
+        """Sweep of the class over every tracked leg spec (the lease batch refuses such a text before a lease opens)."""
+        from tools.repo_hygiene.test_leg_play_seconds_within_clip import leg_spec_files
+        files = leg_spec_files()
+        self.assertGreater(len(files), 100)
+        for path in files:
+            try:
+                loads_refusing_duplicates(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                self.fail(f"{path.name}: {exc}")
+
+    def test_r6_a2_a4_the_golden_refuses_a_moved_branch_a_conflicting_arg_and_a_scale_override(self) -> None:
+        """Adversary pass 6 A2 (criteria.supplementary.cpu renamed cuda: the cpu branch reads empty and passes informationally), A3 (generatorArgs.disableLookAssist
+        beside a forced look: the generator refuses the job) and A4 (acceptedEffectiveScale {cpu: 1} makes the accepted scale 1): each mutation of each corpus spec
+        is a difference from the literal instrument."""
+        for rel, (clip, frames) in GRADE_CORPUS_LEGS.items():
+            golden = grade_corpus_golden(rel, clip, frames)
+            self.assertEqual(typed_json_diff(json.loads((DV / rel).read_text(encoding="utf-8")), golden), None, rel)
+            mutants = {}
+            for role in ("acceptance", "supplementary"):
+                moved = json.loads(json.dumps(golden))
+                moved["criteria"][role] = {"cuda": moved["criteria"][role].pop("cpu")}
+                mutants[f"{role} cpu->cuda"] = moved
+                extra = json.loads(json.dumps(golden))
+                extra["criteria"][role]["cuda"] = []
+                mutants[f"{role} extra cuda branch"] = extra
+            mutants["disableLookAssist"] = dict(golden, generatorArgs=dict(golden["generatorArgs"], disableLookAssist=True))
+            mutants["acceptedEffectiveScale"] = dict(golden, acceptedEffectiveScale={"cpu": 1})
+            mutants["scale 4"] = dict(golden, scaleFactor=4)
+            for name, mutant in mutants.items():
+                with self.subTest(leg=rel, mutation=name):
+                    self.assertIsNotNone(typed_json_diff(mutant, golden))
+
+    def test_r6_a5_every_metric_has_one_criterion_type_across_every_tracked_leg_and_lookassistforced_is_boolean(self) -> None:
+        """Adversary pass 6 A5: the Q1 copy tests derive each spec from another file on disk, so a numeric 1 spelled in a whole copy chain stayed green while the
+        evaluator reads a numeric criterion coercively (numeric telemetry 1 then satisfies it). Swept over EVERY tracked leg, not just the corpus: a metric's
+        criterion value has one JSON type everywhere (a Boolean metric is never spelled 1 or 0 in one file), and lookAssistForced is Boolean in all of them."""
+        from tools.repo_hygiene.test_leg_play_seconds_within_clip import leg_spec_files
+        seen: dict = {}
+        for path in leg_spec_files():
+            spec = json.loads(path.read_text(encoding="utf-8"))
+            for role, per_backend in (spec.get("criteria") or {}).items():
+                for backend, criteria in per_backend.items():
+                    for criterion in criteria:
+                        seen.setdefault(criterion["metric"], {}).setdefault(type(criterion["value"]).__name__, []).append(f"{path.name}:{role}.{backend}")
+        mixed = {metric: {t: names[:3] for t, names in types.items()} for metric, types in seen.items() if len(types) > 1}
+        self.assertEqual(mixed, {}, "a metric whose criterion value changes JSON type between specs")
+        self.assertEqual(sorted(seen["lookAssistForced"]), ["bool"])
+        self.assertGreater(sum(len(v) for v in seen["lookAssistForced"].values()), 500)
 
     @staticmethod
     def criteria_slots(spec: dict):
@@ -2002,7 +2100,7 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 jsonschema.validate(json.loads((DV / rel).read_text(encoding="utf-8")), schema)
 
     def test_the_lease_batch_preflight_admits_every_grade_corpus_spec(self) -> None:
-        cases = {(DV / rel).stem: (json.loads((DV / rel).read_text(encoding="utf-8")), "") for rel in GRADE_CORPUS_LEGS}
+        cases = {(DV / rel).stem: ((DV / rel).read_text(encoding="utf-8"), "") for rel in GRADE_CORPUS_LEGS}   # r6 (pass 6 A1): the committed TEXT, as production reads it
         rows = run_preflight_probe(self, cases)
         for name in cases:
             with self.subTest(spec=name):
