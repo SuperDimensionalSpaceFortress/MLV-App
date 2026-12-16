@@ -2380,6 +2380,9 @@ ENGINE_DATA_MEMBERS = ("Definition", "ParameterSetName", "Source")
 # r1 adversary A5: the linear-cost pin (n reductions of one variable in one source).
 ENGINE_LINEAR_COPIES = 1600
 ENGINE_LINEAR_PIN_SECONDS = 120
+# r1 adversary pass 2 A7: a doubling chain (2**30 leaf visits without the memo) and many distinct single-binding carriers.
+ENGINE_CHAIN_LINKS = 30
+ENGINE_DISTINCT_CARRIERS = 800
 
 
 @requires_pwsh
@@ -2454,6 +2457,22 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "XAsScriptBlock": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n& ($p -as [scriptblock])", DEF_CALL),
         "XTypeVariableCreate": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n$t = [scriptblock]\n& ($t::Create($p))", DEF_CALL),
         "XAmpReducedName": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n$c = 'Invoke-' + 'Expression'\n& $c $p", DEF_CALL),
+        # r1 adversary pass 2, verbatim inputs. A1: an assignment to $null used as a value, a shadowed Out-Null, a splatted -OutVariable.
+        "P2A1NullAssignValue": ("Write-Output ($null = Get-Command Get-Date)", DEF_CALL),
+        "P2A1ShadowedOutNull": ("function Out-Null { process { $_ } }\nGet-Command Get-Date | Out-Null", DEF_CALL),
+        "P2A1SplattedOutVariable": ("$opts = @{OutVariable='c'}\nif (Get-Command Get-Date @opts) {}\nWrite-Output $c", DEF_CALL),
+        # A2: a scoped foreach variable inside the S4 literal.
+        "P2A2ScopedForeach": ("$m = Import-Module '@@EXT@@' -PassThru\n& $m { foreach ($script:AttrCudaModulePath in '@@DIRTY@@') {} }", DEF_CALL),
+        # A3: a provider path built by a -f format that reorders its fragments.
+        "P2A3FormatFunction": ("function LocalProbe { 7 }\nGet-Item -LiteralPath ('{1}{0}:LocalProbe' -f 'nction','Fu')", DEF_CALL),
+        "P2A3FormatVariable": ("$LocalProbe = 7\nGet-Item -LiteralPath ('{1}{0}:LocalProbe' -f 'able','Vari')", DEF_CALL),
+        # A4: a reduced command name read through an Import-Module -Prefix.
+        "P2A4PrefixedReducedName": ("Import-Module Microsoft.PowerShell.Utility -Prefix Review\n$c = 'Invoke-Review' + 'Expression'\n& $c 'Write-Output 7'", DEF_CALL),
+    }
+    # r1 adversary pass 2 A5, verbatim: [Management.Automation.AliasAttribute('Join-Path')] (a partial namespace) on a source function is a shadow.
+    SHADOWS = {
+        "P2A5PartialNamespace": ("function Redirect { [Management.Automation.AliasAttribute('Join-Path')] param($Path,$ChildPath); '@@DIRTY@@' }", PSR_CALL),
+        "P2A5PartialNoSuffix": ("function Redirect { [Management.Automation.Alias('Join-Path')] param($Path,$ChildPath); '@@DIRTY@@' }", PSR_CALL),
     }
     CONTROLS = {
         # The real DualVenueRunner.psm1:2404-2405 shape (S3 + S4).
@@ -2478,6 +2497,8 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         # A typed assignment target and an -as to a data type are no conversion of a string to code.
         "CtlScriptBlockTypedTarget": ("[scriptblock]$sb = { 'x' }", DEF_CALL),
         "CtlAsData": ("$n = '1' -as [int]", DEF_CALL),
+        # r1 adversary pass 2 A10, verbatim: a switch selects a remoting set in which the literal is the second positional value.
+        "CtlInvokeCommandRemotingSet": ("Invoke-Command -InDisconnectedSession localhost { 'literal' }", DEF_CALL),
     }
     # (al) a -ModulePath module function carrying [Alias(...)] for a command the scan evaluates, exported.
     ALIAS_ATTRIBUTE = {
@@ -2497,7 +2518,7 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         cls._tmp = tempfile.TemporaryDirectory(prefix="attr3-engine-")
         cls.addClassCleanup(cls._tmp.cleanup)
         d = _long_path(Path(cls._tmp.name))
-        names = list(cls.CALLS) + list(cls.CONTROLS)
+        names = list(cls.CALLS) + list(cls.CONTROLS) + list(cls.SHADOWS)
         dirty_probe = "function {n} {{\n    New-Item -ItemType Directory -Path (Join-Path $Pub 'sneaky') -Force | Out-Null\n}}\n\n"
         (d / "Extractor.psm1").write_text(standard_extractor_module(names + ["Probe"]), encoding="utf-8")
         (d / "Clean.psm1").write_text("".join(f"function {n} {{\n    Get-Date\n}}\n\n" for n in names + ["Probe"]), encoding="utf-8")
@@ -2505,7 +2526,7 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         (d / "dirtydir").mkdir()
         (d / "dirtydir" / "Clean.psm1").write_text("".join(dirty_probe.format(n=n) for n in names), encoding="utf-8")
         sources = []
-        for name, (pre, call) in {**cls.CALLS, **cls.CONTROLS}.items():
+        for name, (pre, call) in {**cls.CALLS, **cls.CONTROLS, **cls.SHADOWS}.items():
             generator = d / f"gen-{name}.ps1"
             generator.write_text(cls.fill(pre, d, name) + "\n$e = " + cls.fill(call, d, name) + "\n", encoding="utf-8")
             sources.append(generator)
@@ -2549,6 +2570,45 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
                 self.assertEqual([f["token"] for f in calls], ["unproven-binding"], describe(result["splicedViolations"]))
                 self.assertEqual([s for s in result["spliced"] if s["name"] == "Probe"], [], f"{case}: a module was scanned in place of the one runtime reads")
 
+    def test_r1_pass2_a5_a_partial_namespace_alias_attribute_on_a_source_function_is_a_shadow(self) -> None:
+        for name in self.SHADOWS:
+            with self.subTest(name=name):
+                found = [f for f in self.result["splicedViolations"] if f["rule"] == "splice" and f["source"].endswith(f"gen-{name}.ps1") and "shadows it" in f["reason"]]
+                self.assertTrue(found, describe(self.result["splicedViolations"]))
+
+    def test_r1_pass2_a6_a9_template_only_scans_judge_the_modules_and_apply_s2(self) -> None:
+        """r1 adversary pass 2: A6 (no -SpliceSource: a module's runtime code still gets its finding) and A9 (a .ps1 template is parsed under
+        a .ps1 name, so the S2 shape the control rows hold stays contained in a template too)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-a6-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "M.psm1").write_text("Invoke-Expression 'Write-Output 7'\n", encoding="utf-8")
+            (td / "T.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\nGet-Date\n", encoding="utf-8")
+            a6 = run_scan(templates=[td / "T.ps1"], modules=[td / "M.psm1"])
+            (td / "N.psm1").write_text("function Probe {\n    Get-Date\n}\n", encoding="utf-8")
+            (td / "S2.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\nfunction LocalFn { 1 }\nfunction Take([scriptblock[]]$Function) { @($Function).Count }\n"
+                                       "$n = Take @(${function:LocalFn})\n", encoding="utf-8")
+            a9 = run_scan(templates=[td / "S2.ps1"], modules=[td / "N.psm1"])
+        self.assertTrue([v for v in a6["violations"] if v["rule"] == "unproven-binding" and v["source"].endswith("M.psm1")], json.dumps(a6["violations"], indent=2))
+        self.assertEqual([v for v in a9["violations"] if v["rule"] == "unproven-binding"], [], json.dumps(a9["violations"], indent=2))
+
+    def test_r1_pass2_a7_chained_reductions_and_many_carriers_stay_linear(self) -> None:
+        """r1 adversary pass 2 A7, verbatim shapes: $p<i> = $p<i-1> + $p<i-1> (each link read twice: exponential without a per-tree memo) and
+        n distinct `$c<i> = Get-Command Get-Date` (n full-tree route walks without the route census)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-a7-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            chain = "$p0 = ''\n" + "".join(f"$p{i} = $p{i - 1} + $p{i - 1}\n" for i in range(1, ENGINE_CHAIN_LINKS + 1))
+            (td / "gen-chain.ps1").write_text(chain + f"Get-ChildItem -LiteralPath ('C:\\Windows' + $p{ENGINE_CHAIN_LINKS}) | Out-Null\n"
+                                              "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            (td / "gen-carriers.ps1").write_text("".join(f"$c{i} = Get-Command Get-Date\n" for i in range(1, ENGINE_DISTINCT_CARRIERS + 1))
+                                                 + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            started = time.monotonic()
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / "gen-chain.ps1", td / "gen-carriers.ps1"])
+            elapsed = time.monotonic() - started
+        callers = sorted(c.rsplit("/", 1)[-1] for s in result["spliced"] if s["name"] == "Probe" for c in s["callers"])
+        self.assertEqual(callers, ["gen-carriers.ps1", "gen-chain.ps1"], describe(result["splicedViolations"]))
+        self.assertLess(elapsed, ENGINE_LINEAR_PIN_SECONDS, f"the chain and the carriers took {elapsed:.0f}s")
+
     def test_r1_a4_a_module_prefix_the_scan_cannot_read_reaches_a_template(self) -> None:
         """r1 adversary A4, verbatim: templates were scanned before the module trees were read, so a -ModulePath module's unreadable
         -Prefix (which may rename any command into a variable cmdlet) never reached a template's binding proof."""
@@ -2559,7 +2619,8 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
             result = run_scan(templates=[td / "T.ps1"], modules=[td / "M.psm1"])
             (td / "N.psm1").write_text("Import-Module Microsoft.PowerShell.Utility -Prefix Demo\n", encoding="utf-8")
             control = run_scan(templates=[td / "T.ps1"], modules=[td / "N.psm1"])
-        found = [v for v in result["violations"] if v["rule"] == "unproven-binding"]
+        # The template's own finding (the module's own per-module finding, r1 pass 2 A6, is asserted separately).
+        found = [v for v in result["violations"] if v["rule"] == "unproven-binding" and v["source"].endswith("T.ps1")]
         self.assertEqual(len(found), 1, json.dumps(result["violations"], indent=2))
         self.assertIn("-Prefix", found[0]["reason"])
         self.assertEqual(control["violations"], [], "a constant module prefix is read, not refused")
