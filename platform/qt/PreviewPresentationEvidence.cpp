@@ -16,6 +16,11 @@
 #endif
 #include <windows.h>
 #include <io.h>
+#include <QDir>
+#include <QFileInfo>
+#include <cstring>
+#include <string>
+#include <vector>
 #else
 #include <sys/stat.h>
 #endif
@@ -34,6 +39,15 @@ Writer g_writer;
 
 // r2 continuation (adversary e5edc7ad A19): which file an open handle is (volume and file index; device and inode),
 // so publication can tell its own reservation from a file put at the same path since
+#ifdef Q_OS_WIN
+QByteArray handleIdentity(const BY_HANDLE_FILE_INFORMATION &info)
+{
+    return QByteArray::number(static_cast<quint64>(info.dwVolumeSerialNumber)) + ':'
+         + QByteArray::number(static_cast<quint64>(info.nFileIndexHigh)) + ':'
+         + QByteArray::number(static_cast<quint64>(info.nFileIndexLow));
+}
+#endif
+
 QByteArray fileIdentity(const QFile &file)
 {
     if ( !file.isOpen() || file.handle() < 0 ) return QByteArray();
@@ -41,9 +55,7 @@ QByteArray fileIdentity(const QFile &file)
     const intptr_t os = _get_osfhandle(file.handle());
     BY_HANDLE_FILE_INFORMATION info;
     if ( os == -1 || !GetFileInformationByHandle(reinterpret_cast<HANDLE>(os), &info) ) return QByteArray();
-    return QByteArray::number(static_cast<quint64>(info.dwVolumeSerialNumber)) + ':'
-         + QByteArray::number(static_cast<quint64>(info.nFileIndexHigh)) + ':'
-         + QByteArray::number(static_cast<quint64>(info.nFileIndexLow));
+    return handleIdentity(info);
 #else
     struct stat st;
     if ( fstat(file.handle(), &st) != 0 ) return QByteArray();
@@ -190,6 +202,87 @@ bool Writer::end()
     const QString path = m_file.fileName();
     m_file.close();
     if ( m_beforePublishForTest ) m_beforePublishForTest();
+#ifdef Q_OS_WIN
+    // r6 (adversary 8b07f68d A6): a check of the name followed by a rename by name leaves an instant in which another
+    // writer can replace the reservation and lose its file. So the reservation is HELD while it is checked and moved:
+    //   1. the session is written whole to a new temporary file beside it;
+    //   2. the reservation is opened by name with DELETE access and NO sharing, so while this handle is open nobody can
+    //      open, rename over or delete it; its identity (from open()) and empty size are checked on that handle;
+    //   3. the held reservation is renamed off the name BY HANDLE (the very file checked);
+    //   4. the temporary file is moved to the name WITHOUT replace: a file someone put there since step 3 is never
+    //      overwritten, and the session is refused;
+    //   5. the held reservation is deleted by handle.
+    // Any failure removes the temporary file; the name keeps the reservation or whatever another writer put there.
+    {
+        const QString tmpPath = path + QStringLiteral(".publish-%1.tmp").arg(static_cast<qulonglong>(GetCurrentProcessId()));
+        const QString sidePath = path + QStringLiteral(".reservation-%1.old").arg(static_cast<qulonglong>(GetCurrentProcessId()));
+        const auto wide = [](const QString &p) { return QDir::toNativeSeparators(QFileInfo(p).absoluteFilePath()).toStdWString(); };
+        bool written = false;
+        {
+            QFile tmp(tmpPath);
+            if ( tmp.open(QIODevice::WriteOnly | QIODevice::NewOnly) )
+            {
+                const QByteArray out = m_writeLimitForTest >= 0 ? all.left(static_cast<int>(m_writeLimitForTest)) : all;
+                written = tmp.write(out) == all.size() && tmp.flush();   // a prefix is a failure
+                tmp.close();
+                if ( !written ) QFile::remove(tmpPath);
+            }
+        }
+        if ( !written )
+        {
+            m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
+            return false;
+        }
+        const std::wstring nameW = wide(path);
+        const HANDLE held = CreateFileW(nameW.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool owned = false;
+        if ( held != INVALID_HANDLE_VALUE )
+        {
+            BY_HANDLE_FILE_INFORMATION info;
+            owned = !m_reservationIdentity.isEmpty() && GetFileInformationByHandle(held, &info)
+                 && handleIdentity(info) == m_reservationIdentity && info.nFileSizeHigh == 0 && info.nFileSizeLow == 0;
+        }
+        if ( !owned )
+        {
+            if ( held != INVALID_HANDLE_VALUE ) CloseHandle(held);
+            QFile::remove(tmpPath);
+            m_error = QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED");
+            return false;
+        }
+        if ( m_afterOwnershipCheckForTest ) m_afterOwnershipCheckForTest();
+        const std::wstring sideW = wide(sidePath);
+        std::vector<char> renameBuf(sizeof(FILE_RENAME_INFO) + (sideW.size() + 1) * sizeof(wchar_t), 0);
+        FILE_RENAME_INFO *rename = reinterpret_cast<FILE_RENAME_INFO *>(renameBuf.data());
+        rename->ReplaceIfExists = FALSE;
+        rename->RootDirectory = nullptr;
+        rename->FileNameLength = static_cast<DWORD>(sideW.size() * sizeof(wchar_t));
+        memcpy(rename->FileName, sideW.c_str(), (sideW.size() + 1) * sizeof(wchar_t));
+        if ( !SetFileInformationByHandle(held, FileRenameInfo, rename, static_cast<DWORD>(renameBuf.size())) )
+        {
+            CloseHandle(held);   // still the empty reservation under its own name
+            QFile::remove(tmpPath);
+            m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
+            return false;
+        }
+        if ( m_afterReservationMovedForTest ) m_afterReservationMovedForTest();
+        const std::wstring tmpW = wide(tmpPath);
+        const bool published = MoveFileExW(tmpW.c_str(), nameW.c_str(), MOVEFILE_WRITE_THROUGH) != 0;   // no replace
+        FILE_DISPOSITION_INFO dispose;
+        dispose.DeleteFile = TRUE;
+        SetFileInformationByHandle(held, FileDispositionInfo, &dispose, sizeof(dispose));   // the moved-off reservation
+        CloseHandle(held);
+        if ( !published )
+        {
+            QFile::remove(tmpPath);
+            m_error = QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED");
+            return false;
+        }
+        return m_error.isEmpty();
+    }
+#else
+    // Elsewhere the evidence session never reaches end(): the source guard excludes no writer there, so the session
+    // is refused (SOURCE_GUARD_UNAVAILABLE) first. This path serves the console fixture only.
     QSaveFile save(path);
     bool written = save.open(QIODevice::WriteOnly);
     if ( written )
@@ -209,11 +302,13 @@ bool Writer::end()
                         && fileIdentity(current) == m_reservationIdentity && current.size() == 0;
         current.close();
         if ( !reservationOwned ) save.cancelWriting();
+        if ( reservationOwned && m_afterOwnershipCheckForTest ) m_afterOwnershipCheckForTest();
     }
     if ( !save.commit() || !written )
         m_error = written && !reservationOwned ? QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED")
                                                : QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
     return m_error.isEmpty();
+#endif
 }
 
 void Writer::abandon(const QString &reason)

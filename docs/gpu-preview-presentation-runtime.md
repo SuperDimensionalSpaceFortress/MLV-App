@@ -10,8 +10,12 @@ change: nothing below runs unless a GUI smoke run passes `--preview-evidence`.
 Each process writes one JSONL file in schema `mlvapp.preview-presentation-evidence.v1`
 (`platform/qt/PreviewPresentationEvidence.{h,cpp}`). The file is reserved when the session opens. It is written whole only on
 the run's success exit, after every verdict has passed and before the `DONE` line. Any failing exit leaves the file
-empty, and the producer refuses it. The session is written to a temporary file beside the reservation and renamed
-over it only once every byte is written (`QSaveFile`), so a short write never leaves a prefix under the final name.
+empty, and the producer refuses it. The session is written whole to a temporary file beside the reservation first,
+so a short write never leaves a prefix under the final name. The reservation is then opened with no sharing, so
+nobody can replace it while it is checked: it must still be the same file and still empty. It is renamed off the
+name through that handle, the session is moved to the name without replacing anything, and the old reservation is
+deleted. If another writer puts a file at the name in between, that file is kept and the run ends with
+`PREVIEW_EVIDENCE_RESERVATION_REPLACED`.
 
 The clip is held from before its open (share-read-only), as a visual-capture run holds it. Before the loader opens
 the clip, the run opens the `.MLV` and each chunk the loader will open (`SourcePreOpenGuard.h`), so no writer can

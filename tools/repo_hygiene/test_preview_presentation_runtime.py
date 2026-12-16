@@ -867,6 +867,32 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(out, "ok=0 error=PREVIEW_EVIDENCE_RESERVATION_REPLACED")
         self.assertEqual(files, [("s.jsonl", len(b"other-writer\n"))])   # the other writer's file, untouched
 
+    # r6 (adversary 8b07f68d A6): an other writer in the instant after the ownership check, or after the reservation
+    # left the name, never loses its file: either its replacement could not land (the session is published whole), or
+    # it landed and the session is refused with that file untouched. Never both a landed replacement and ok=1.
+    def _assert_publication_replaces_only_its_reservation(self, mode: str) -> None:
+        exe = os.environ.get(FIXTURE_ENV)
+        if not exe or not Path(exe).is_file():
+            self.skipTest(f"SKIP no preview_evidence_fixture: set {FIXTURE_ENV}")
+        with tempfile.TemporaryDirectory() as t:
+            out = subprocess.run([exe, "--publish-check", t, mode], check=True, capture_output=True, text=True,
+                                 timeout=60).stdout.strip()
+            names = sorted(p.name for p in Path(t).iterdir())
+            final = (Path(t) / "s.jsonl").read_bytes() if (Path(t) / "s.jsonl").exists() else None
+        self.assertEqual(names, ["s.jsonl"], out)   # no temporary file or moved reservation left behind
+        if out.startswith("other_wrote=1 "):
+            self.assertEqual(out, "other_wrote=1 ok=0 error=PREVIEW_EVIDENCE_RESERVATION_REPLACED")
+            self.assertEqual(final, b"other-writer\n")
+        else:
+            self.assertEqual(out, "other_wrote=0 ok=1 error=")
+            self.assertTrue(final.startswith(b'{"'), final[:40])
+
+    def test_r6_a6_a_replacement_after_the_ownership_check_is_never_overwritten(self):
+        self._assert_publication_replaces_only_its_reservation("replaced-after-check")
+
+    def test_r6_a6_a_file_put_at_the_name_while_the_reservation_is_moved_off_is_never_overwritten(self):
+        self._assert_publication_replaces_only_its_reservation("replaced-in-gap")
+
     def test_an_abandoned_session_leaves_the_empty_reservation_with_its_reason(self):
         out, files = self.publish("abandon")
         self.assertEqual(out, "ok=0 error=PREVIEW_EVIDENCE_SOURCE_CHANGED (fixture)")

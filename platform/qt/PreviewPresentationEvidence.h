@@ -202,6 +202,10 @@ public:
     /* Test seam only: runs inside end() after the reservation is closed and before the session is published, where
      * another writer could replace the path (r2 continuation, adversary e5edc7ad A19). */
     void setBeforePublishForTest(std::function<void()> hook) { m_beforePublishForTest = std::move(hook); }
+    // r6 (adversary 8b07f68d A6): runs right after the reservation was checked as this process's own, empty file and
+    // before publication; and (Windows) after the reservation was moved off the name and before the session takes it
+    void setAfterOwnershipCheckForTest(std::function<void()> hook) { m_afterOwnershipCheckForTest = std::move(hook); }
+    void setAfterReservationMovedForTest(std::function<void()> hook) { m_afterReservationMovedForTest = std::move(hook); }
 
     /* Presentation facts are taken only while a phase is open and intake has not been stopped: a presentation
      * outside every phase belongs to no row (open/settle frames before the first phase, frames after the window).
@@ -254,6 +258,8 @@ private:
     QFile m_file;
     QByteArray m_reservationIdentity;   // r2 continuation (e5edc7ad A19): the reserved file's identity, taken at open
     std::function<void()> m_beforePublishForTest;
+    std::function<void()> m_afterOwnershipCheckForTest;
+    std::function<void()> m_afterReservationMovedForTest;
     SessionHeader m_header;
     QByteArray m_records;   // every record after the session record, written by end()
     PaintDigest m_heldPaint;

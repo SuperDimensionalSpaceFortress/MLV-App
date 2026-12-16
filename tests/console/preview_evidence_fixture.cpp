@@ -357,7 +357,8 @@ int main(int argc, char **argv)
     {
         const QString mode = a[3];
         if ( mode != QLatin1String("whole") && mode != QLatin1String("short-write") && mode != QLatin1String("abandon")
-          && mode != QLatin1String("replaced") )
+          && mode != QLatin1String("replaced") && mode != QLatin1String("replaced-after-check")
+          && mode != QLatin1String("replaced-in-gap") )
             return 2;
         Writer w;
         SessionHeader h;
@@ -393,7 +394,21 @@ int main(int argc, char **argv)
                     QFile other(path);
                     if ( other.open(QIODevice::WriteOnly) ) other.write("other-writer\n");
                 });
+            // r6 (adversary 8b07f68d A6): the same other writer, in the instant after the ownership check
+            // (replaced-after-check) or (Windows) after the reservation left the name (replaced-in-gap). It reports
+            // whether its own replacement landed, so the test can tell which file must survive.
+            bool otherWrote = false;
+            const auto otherWriter = [path, &otherWrote]() {
+                QFile::remove(path);
+                QFile other(path);
+                if ( other.open(QIODevice::WriteOnly | QIODevice::NewOnly) )
+                    otherWrote = other.write("other-writer\n") == 13;
+            };
+            if ( mode == QLatin1String("replaced-after-check") ) w.setAfterOwnershipCheckForTest(otherWriter);
+            if ( mode == QLatin1String("replaced-in-gap") ) w.setAfterReservationMovedForTest(otherWriter);
             ok = w.end();
+            if ( mode == QLatin1String("replaced-after-check") || mode == QLatin1String("replaced-in-gap") )
+                std::printf("other_wrote=%d ", otherWrote ? 1 : 0);
         }
         std::printf("ok=%d error=%s\n", ok ? 1 : 0, qPrintable(w.lastError()));
         return 0;
