@@ -235,6 +235,126 @@ class GeneratorTests(_GeneratorCase):
                 self.refused(proc, code)
                 self.assertFalse(out.exists())
 
+    def _generate_at_committed_tools(self, clone: Path, rel: str, data: bytes, label: str) -> tuple[subprocess.CompletedProcess, Path]:
+        """Commit `data` as `rel` in `clone` and run the generator with that commit as the tooling commit (the clone's HEAD)."""
+        (clone / rel).write_bytes(data)
+        subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-a", "-m", label], check=True)
+        out = self.tmp / f"{label}.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
+        return proc, out
+
+    def test_a_tooling_capture_script_that_names_extra_env_only_in_a_comment_is_refused(self) -> None:
+        # adversary A1 on 70af5ced, its own input: the parameter is renamed and the old declaration survives only as a comment. A regex over the raw
+        # text matched the comment, so the job was emitted and its -ExtraEnv would not bind on a venue. The check reads the script's real param block.
+        clone = self.tmp / "commentextraenv-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/profiling/capture-reference-frame.ps1"
+        text = (clone / rel).read_bytes().decode("utf-8")
+        mutated = text.replace("[hashtable]$ExtraEnv = @{}", "[hashtable]$CaptureEnvironment = @{}").replace("$ExtraEnv", "$CaptureEnvironment")
+        mutated = mutated.replace("[CmdletBinding()]", "# Former parameter: [hashtable]$ExtraEnv\n[CmdletBinding()]", 1)
+        self.assertNotEqual(mutated, text, "mutation anchor vanished")
+        self.assertIn("[hashtable]$ExtraEnv", mutated, "the comment must carry the old declaration's text")
+        proc, out = self._generate_at_committed_tools(clone, rel, mutated.encode("utf-8"), "commentextraenv")
+        self.refused(proc, "REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE")
+        self.assertFalse(out.exists())
+
+    @staticmethod
+    def _spec_text(pristine: str, mutate, raw: dict[str, str] | None = None) -> bytes:
+        """The committed spec with `mutate(spec, profile, clip)` applied, then each sentinel JSON fragment in `raw` swapped for raw text (a
+        spelling json.dumps cannot produce: 0170, a duplicate key)."""
+        spec = json.loads(pristine)
+        profile = next(p for p in spec["profiles"] if p["id"] == "wb_locked")
+        clip = next(c for c in spec["clips"] if c["id"] == CLIP_ID)
+        spec = mutate(spec, profile, clip) or spec
+        text = json.dumps(spec, indent=2, ensure_ascii=False) + "\n"
+        for sentinel, replacement in (raw or {}).items():
+            assert text.count(sentinel) == 1, sentinel
+            text = text.replace(sentinel, replacement)
+        return text.encode("utf-8")
+
+    def test_a_gate_spec_the_canonical_loader_refuses_is_refused_not_normalized(self) -> None:
+        # adversary A2 on 70af5ced, its own inputs: ConvertFrom-Json read 0170 as 120 and kept the last of two duplicate keys, so the changed field checks
+        # admitted spec text tools/gates/output_budget.py load_json refuses. The spec is parsed strictly (RFC 8259, no duplicate key) before a field is read.
+        clone = self.tmp / "strictspec-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/gates/output-budget.json"
+        pristine = (clone / rel).read_text(encoding="utf-8")
+
+        def set_clip(key: str, value):
+            def mutate(spec, profile, clip):
+                clip[key] = value
+            return mutate
+
+        def set_profile(key: str, value):
+            def mutate(spec, profile, clip):
+                profile[key] = value
+            return mutate
+
+        cases = (
+            ("startframe-octal", set_clip("startFrame", "__RAW__"), {'"startFrame": "__RAW__"': '"startFrame": 0170'}),
+            ("startframe-dup-string-then-int", set_clip("startFrame", "__RAW__"), {'"startFrame": "__RAW__"': '"startFrame": "120", "startFrame": 120'}),
+            ("processing-dup-receipt-then-subset", set_profile("playbackProcessing", "__RAW__"),
+             {'"playbackProcessing": "__RAW__"': '"playbackProcessing": "receipt", "playbackProcessing": "subset"'}),
+            ("startframe-comment", set_clip("startFrame", "__RAW__"), {'"startFrame": "__RAW__"': '"startFrame": /* frame */ 120'}),
+        )
+        for label, mutate, raw in cases:
+            with self.subTest(label=label):
+                proc, out = self._generate_at_committed_tools(clone, rel, self._spec_text(pristine, mutate, raw), f"strictspec-{label}")
+                self.refused(proc, "REFERENCE_FRAME_GATE_SPEC_INVALID")
+                self.assertFalse(out.exists())
+
+    def test_a_gate_field_whose_key_is_not_its_canonical_spelling_is_refused(self) -> None:
+        # adversary A3 on 70af5ced, its own inputs: PowerShell's property lookup ignores letter case, so PlaybackProcessing (and QualityMode, StartFrame,
+        # DisableLookAssist) was read as the required field. The canonical exact-key check refuses the missing key; every field is read by its exact name.
+        clone = self.tmp / "keyspelling-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/gates/output-budget.json"
+        pristine = (clone / rel).read_text(encoding="utf-8")
+
+        def rename(where: str, key: str, new_key: str):
+            def mutate(spec, profile, clip):
+                target = profile if where == "profile" else clip
+                target[new_key] = target.pop(key)
+            return mutate
+
+        cases = (("processing", rename("profile", "playbackProcessing", "PlaybackProcessing"), "REFERENCE_FRAME_GATE_PROCESSING_INVALID"),
+                 ("quality", rename("profile", "qualityMode", "QualityMode"), "REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID"),
+                 ("startframe", rename("clip", "startFrame", "StartFrame"), "REFERENCE_FRAME_GATE_START_FRAME_INVALID"),
+                 ("lookassist", rename("profile", "disableLookAssist", "DisableLookAssist"), "REFERENCE_FRAME_GATE_LOOK_ASSIST_INVALID"))
+        for label, mutate, code in cases:
+            with self.subTest(label=label):
+                proc, out = self._generate_at_committed_tools(clone, rel, self._spec_text(pristine, mutate), f"keyspelling-{label}")
+                self.refused(proc, code)
+                self.assertFalse(out.exists())
+
+    def test_the_gate_profile_and_clip_are_selected_only_by_an_exact_string_id_in_the_root_arrays(self) -> None:
+        # the selector reads through the same strict reader (adversary A4 on 70af5ced, an advisory of the same class): a wrapped root, a profiles object
+        # in place of the array, a one-item id array and an id that equals the profile only under a culture compare select nothing.
+        clone = self.tmp / "selector-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/gates/output-budget.json"
+        pristine = (clone / rel).read_text(encoding="utf-8")
+
+        def profiles_object(spec, profile, clip):
+            spec["profiles"] = profile
+
+        def id_array(spec, profile, clip):
+            profile["id"] = ["wb_locked"]
+
+        def id_zwsp(spec, profile, clip):
+            profile["id"] = "wb_locked" + chr(0x200B)
+
+        cases = (("root-array", b"[" + self._spec_text(pristine, lambda *_: None).rstrip(b"\n") + b"]\n", "REFERENCE_FRAME_GATE_SPEC_INVALID"),
+                 ("profiles-object", self._spec_text(pristine, profiles_object), "REFERENCE_FRAME_GATE_SPEC_INVALID"),
+                 ("id-array", self._spec_text(pristine, id_array), "REFERENCE_FRAME_GATE_PROFILE_UNKNOWN"),
+                 ("id-zwsp", self._spec_text(pristine, id_zwsp), "REFERENCE_FRAME_GATE_PROFILE_UNKNOWN"))
+        for label, data, code in cases:
+            with self.subTest(label=label):
+                proc, out = self._generate_at_committed_tools(clone, rel, data, f"selector-{label}")
+                self.refused(proc, code)
+                self.assertFalse(out.exists())
+
     def test_verify_only_accepts_the_pinned_bundle_and_writes_nothing(self) -> None:
         out = self.emitted_file("verify")
         before = set(self.tmp.iterdir())
@@ -1972,6 +2092,228 @@ class CaptureScriptFailureCodeTests(unittest.TestCase):
         self.assertIn("$captureExitCode = $captureRc", job)
         self.assertIn("if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }", job)
         self.assertIn("RESULT=REFERENCE_FRAME_CAPTURE_FAILED EXIT=$captureRc CAPTURE_EXIT=$captureExitCode", job)
+
+
+# The generator's own functions, run in ONE pwsh process over many inputs: each named function is taken out of the generator by the PowerShell parser
+# (never by text) and dot-sourced, so the test calls the code the generator runs.
+_FUNCTION_HARNESS = r"""
+param([string]$Generator, [string]$Functions, [string]$Call, [string]$InputPath, [string]$OutputPath)
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Generator, [ref]$tokens, [ref]$errors)
+foreach ($name in $Functions.Split(',')) {
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
+    if ($null -eq $fn) { throw "FUNCTION_MISSING $name" }
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+$results = [System.Collections.Generic.List[object]]::new()
+foreach ($case in @([IO.File]::ReadAllText($InputPath) | ConvertFrom-Json)) {
+    $bytes = [Convert]::FromBase64String([string]$case.b64)
+    if ($Call -ceq 'Read-ReferenceFrameGateSpec') {
+        $r = Read-ReferenceFrameGateSpec -Bytes $bytes -ProfileId ([string]$case.profile) -ClipId ([string]$case.clip)
+        $results.Add([ordered]@{ ok = [bool]$r.ok; code = [string]$r.code; startFrame = $r.startFrame; processing = $r.processing; qualityMode = $r.qualityMode; disableLookAssist = $r.disableLookAssist })
+    } else {
+        $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameCaptureParameters -Text ([Text.Encoding]::UTF8.GetString($bytes))) })
+    }
+}
+[IO.File]::WriteAllText($OutputPath, (ConvertTo-Json -InputObject @($results) -Depth 4))
+"""
+
+
+def _run_generator_functions(tmp: Path, functions: str, call: str, payloads: list[dict]) -> list[dict]:
+    harness = tmp / "function-harness.ps1"
+    harness.write_text(_FUNCTION_HARNESS, encoding="utf-8")
+    inputs, outputs = tmp / f"{call}.in.json", tmp / f"{call}.out.json"
+    inputs.write_text(json.dumps(payloads), encoding="utf-8")
+    proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness),
+                 "-Generator", str(GENERATOR), "-Functions", functions, "-Call", call, "-InputPath", str(inputs), "-OutputPath", str(outputs)])
+    if proc.returncode != 0:
+        raise AssertionError(proc.stdout + proc.stderr)
+    return json.loads(outputs.read_text(encoding="utf-8"))
+
+
+@requires_pwsh
+class GateSpecReaderDifferentialTests(unittest.TestCase):
+    """Adversary A2 / A3 on 70af5ced (FIX-ROUND-CLASS-SWEEP-1 item 4): the generator's gate-spec reader against the canonical loader as an exact oracle.
+
+    Inputs are generated from the committed spec (seeded): number spellings of the clip's startFrame, duplicate, case-variant and escaped keys, JSON types of
+    the four gate fields, and document-level syntax. The oracle is tools/gates/output_budget.py load_json + validate_spec, narrowed only where the generator's
+    own contract is documented as narrower (startFrame is an [int], so above 2147483647 is refused; a receipt profile is refused with its own code). The values
+    are kept inside the canonical domain (processing 'subset', quality '1'), where the generator's wider value set ('' / 'auto', 0-2 digit quality) never
+    applies. For every input the reader must accept exactly when the oracle does, with the oracle's values."""
+
+    PROFILE = "wb_locked"
+    INT32_MAX = 2147483647
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="refframe-diff-")
+        cls.tmp = Path(os.path.realpath(cls._tmp.name))
+        cls.pristine = (ROOT / "tools" / "gates" / "output-budget.json").read_text(encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def render(self, mutate=None, raw: dict[str, str] | None = None) -> bytes:
+        spec = json.loads(self.pristine)
+        profile = next(p for p in spec["profiles"] if p["id"] == self.PROFILE)
+        clip = next(c for c in spec["clips"] if c["id"] == CLIP_ID)
+        if mutate is not None:
+            spec = mutate(spec, profile, clip) or spec
+        text = json.dumps(spec, indent=2, ensure_ascii=False) + "\n"
+        for sentinel, replacement in (raw or {}).items():
+            self.assertEqual(text.count(sentinel), 1, sentinel)
+            text = text.replace(sentinel, replacement)
+        return text.encode("utf-8")
+
+    def oracle(self, data: bytes, index: int):
+        from tools.gates import output_budget
+        path = self.tmp / f"oracle-{index}.json"
+        path.write_bytes(data)
+        try:
+            spec = output_budget.validate_spec(output_budget.load_json(path))
+            profile = next(p for p in spec["profiles"] if p["id"] == self.PROFILE)
+            clip = next(c for c in spec["clips"] if c["id"] == CLIP_ID)
+        except (output_budget.ContractError, StopIteration, KeyError, TypeError, AttributeError):
+            return None
+        if clip["startFrame"] > self.INT32_MAX:
+            return None
+        if profile["playbackProcessing"] == "receipt":
+            return "RECEIPT"
+        return {"startFrame": clip["startFrame"], "processing": profile["playbackProcessing"], "qualityMode": profile["qualityMode"],
+                "disableLookAssist": profile["disableLookAssist"]}
+
+    def generated_inputs(self) -> list[tuple[str, bytes]]:
+        import random
+        rng = random.Random(20261216)
+        cases: list[tuple[str, bytes]] = [("pristine", self.render())]
+
+        def at(where: str, key: str, sentinel_value: str = "__RAW__"):
+            def mutate(spec, profile, clip):
+                (profile if where == "profile" else clip)[key] = sentinel_value
+            return mutate
+
+        # number spellings of startFrame, each a raw JSON fragment (valid or not), over three value classes
+        values = [0, 1, 80, 120] + [rng.randrange(0, 100000) for _ in range(6)] + [self.INT32_MAX - rng.randrange(0, 3) for _ in range(2)] \
+            + [self.INT32_MAX + 1 + rng.randrange(0, 3) for _ in range(2)]
+        for n in values:
+            for form in (f"{n}", f"0{n}", f"00{n}", f"-{n}", f"+{n}", f"{n}.0", f"{n}e0", f"{n}E+0", f"{n}.5", f"\"{n}\"", f"[{n}]",
+                         f" {n} ", f"0x{n:x}", f"{n}e1", f"-0{n}"):
+                cases.append((f"startFrame={form!r}", self.render(at("clip", "startFrame"), {'"startFrame": "__RAW__"': f'"startFrame": {form}'})))
+        for form in ("-0", "1e2", "1.2e2", "true", "false", "null", "{}", "[]", "NaN", "Infinity", "120 /* c */", "\"\""):
+            cases.append((f"startFrame={form!r}", self.render(at("clip", "startFrame"), {'"startFrame": "__RAW__"': f'"startFrame": {form}'})))
+        # the four gate fields: key spelling (exact, case variants, escaped first letter), duplicates, and JSON types
+        fields = (("profile", "playbackProcessing", '"subset"', ('"receipt"', '"Subset"', '"subset' + chr(0x200B) + '"', '["subset"]', 'null', '1', 'true', '{}')),
+                  ("profile", "qualityMode", '"1"', ('1', '["1"]', 'null', '"1\\n"', 'true')),
+                  ("profile", "disableLookAssist", 'true', ('false', '"true"', '1', 'null', '[true]', '0')),
+                  ("clip", "startFrame", '120', ('120.0', '"120"', 'null')))
+        for where, key, good, others in fields:
+            spellings = [key, key[0].upper() + key[1:], key.upper(), key.lower(), f"\\u{ord(key[0]):04x}{key[1:]}"]
+            for spelling in spellings:
+                for value in (good,) + others:
+                    cases.append((f"{key} as {spelling!r}={value}",
+                                  self.render(at(where, key), {f'"{key}": "__RAW__"': f'"{spelling}": {value}'})))
+            for first in (good,) + others[:3]:
+                for second in (good,) + others[:3]:
+                    for spelling in (key, key[0].upper() + key[1:]):
+                        cases.append((f"{key} dup {first} then {spelling!r} {second}",
+                                      self.render(at(where, key), {f'"{key}": "__RAW__"': f'"{key}": {first}, "{spelling}": {second}'})))
+        # document-level syntax and the selector
+        pristine = self.render()
+        cases += [("bom", b"\xef\xbb\xbf" + pristine), ("invalid-utf8", pristine.replace(b'"wb_locked"', b'"wb_locked\xff"', 1)),
+                  ("trailing-garbage", pristine + b"x"), ("root-array", b"[" + pristine + b"]"),
+                  ("comment", pristine.replace(b"{", b"{ // c\n", 1)),
+                  ("trailing-comma-in-root", pristine.rstrip().rstrip(b"}") + b',"x":1,}'),
+                  ("single-quoted-id", pristine.replace(b'"id": "wb_locked"', b"\"id\": 'wb_locked'", 1)),
+                  ("root-key-case", pristine.replace(b'"profiles"', b'"Profiles"', 1)),
+                  ("root-key-dup", pristine.replace(b'"clips"', b'"profiles": [], "clips"', 1))]
+
+        def profiles_object(spec, profile, clip):
+            spec["profiles"] = profile
+
+        def id_value(value):
+            def mutate(spec, profile, clip):
+                profile["id"] = value
+            return mutate
+        cases += [("profiles-object", self.render(profiles_object)), ("id-array", self.render(id_value(["wb_locked"]))),
+                  ("id-zwsp", self.render(id_value("wb_locked" + chr(0x200B)))), ("id-case", self.render(id_value("WB_locked")))]
+        return cases
+
+    def test_the_reader_accepts_exactly_what_the_canonical_loader_accepts_with_its_values(self) -> None:
+        cases = self.generated_inputs()
+        self.assertGreater(len(cases), 300)
+        payloads = [{"b64": base64.b64encode(data).decode("ascii"), "profile": self.PROFILE, "clip": CLIP_ID} for _, data in cases]
+        results = _run_generator_functions(self.tmp, "Test-ReferenceFrameOrdinalMember,Read-ReferenceFrameGateSpec", "Read-ReferenceFrameGateSpec", payloads)
+        self.assertEqual(len(results), len(cases))
+        accepted = refused = 0
+        for index, ((label, data), got) in enumerate(zip(cases, results)):
+            expected = self.oracle(data, index)
+            with self.subTest(case=label):
+                if expected is None:
+                    self.assertFalse(got["ok"], f"the canonical loader refuses this input and the reader admitted it: {got}")
+                    refused += 1
+                elif expected == "RECEIPT":
+                    self.assertFalse(got["ok"])
+                    self.assertEqual(got["code"], "REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED")
+                    refused += 1
+                else:
+                    self.assertTrue(got["ok"], f"the canonical loader admits this input and the reader refused it: {got}")
+                    self.assertEqual({k: got[k] for k in expected}, expected)
+                    self.assertIs(type(got["startFrame"]), int)
+                    accepted += 1
+        # both sides of the oracle are exercised, never only refusals
+        self.assertGreater(accepted, 20)
+        self.assertGreater(refused, 200)
+
+
+@requires_pwsh
+class CaptureScriptParameterCheckTests(unittest.TestCase):
+    """Adversary A1 on 70af5ced: the tooling commit's capture script must DECLARE each argument the job passes, in its script-level param block and in
+    the type the job hands it. Text that merely spells the declaration (a comment, a string, a nested function's param) is not one."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="refframe-capparam-")
+        cls.tmp = Path(os.path.realpath(cls._tmp.name))
+        cls.text = CAPTURE.read_text(encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def variants(self) -> list[tuple[str, str, bool]]:
+        text = self.text
+        declarations = {"StartFrame": "[ValidateRange(0, 2147483647)][int]$StartFrame = 0,", "DisableLookAssist": "[switch]$DisableLookAssist,",
+                        "PlaybackProcessing": "[ValidateSet('', 'auto', 'receipt', 'subset')][string]$PlaybackProcessing = '',",
+                        "ExtraEnv": "[hashtable]$ExtraEnv = @{}"}
+        for anchor in declarations.values():
+            self.assertEqual(text.count(anchor), 1, f"mutation anchor vanished: {anchor}")
+        renamed = text.replace("[hashtable]$ExtraEnv = @{}", "[hashtable]$CaptureEnvironment = @{}").replace("$ExtraEnv", "$CaptureEnvironment")
+        cases = [("committed", text, True),
+                 ("adversary-A1-comment", "# Former parameter: [hashtable]$ExtraEnv\n" + renamed, False),
+                 ("string-literal", renamed + "\n$note = '[hashtable]$ExtraEnv'\n", False),
+                 ("here-string", renamed + "\n$note = @'\n[hashtable]$ExtraEnv\n'@\n", False),
+                 ("nested-function-param", renamed + "\nfunction Get-Unused { param([hashtable]$ExtraEnv) $ExtraEnv }\n", False),
+                 ("wrong-type", text.replace("[hashtable]$ExtraEnv = @{}", "[string]$ExtraEnv = ''"), False),
+                 ("untyped", text.replace("[hashtable]$ExtraEnv = @{}", "$ExtraEnv = @{}"), False),
+                 ("unparsable", text + "\nfunction Broken {\n", False),
+                 ("full-type-name", text.replace("[hashtable]$ExtraEnv", "[System.Collections.Hashtable]$ExtraEnv"), True),
+                 ("name-case", text.replace("[hashtable]$ExtraEnv = @{}", "[hashtable]$extraenv = @{}"), True)]
+        for name, declaration in declarations.items():
+            if name == "ExtraEnv":
+                continue   # the adversary's own case above (removing the last declaration would leave a trailing comma, a parse error)
+            cases.append((f"{name}-only-in-a-comment", text.replace(declaration, "").replace("[CmdletBinding()]", f"# {declaration}\n[CmdletBinding()]", 1), False))
+        return cases
+
+    def test_only_a_real_declaration_of_each_argument_in_its_type_passes(self) -> None:
+        cases = self.variants()
+        payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii")} for _, body, _ in cases]
+        results = _run_generator_functions(self.tmp, "Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
+        self.assertEqual(len(results), len(cases))
+        for (label, _, expected), got in zip(cases, results):
+            with self.subTest(case=label):
+                self.assertIs(got["ok"], expected)
 
 
 # HUB-VM-NO-LOCAL-PLAYBACK-1: CaptureScriptGateProfileArgumentTests runs the real capture script against a stand-in exe that is never launched.

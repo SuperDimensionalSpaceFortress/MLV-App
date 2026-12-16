@@ -199,38 +199,92 @@ $admissionMode = if ($OfflineTestMode) { 'offline-test' } else { 'production' }
 
 # --- 2. the gate profile and the clip's start frame, from the spec COMMITTED at -ToolsCommit ----------------------------------------
 $specRelativePath = 'tools/gates/output-budget.json'
-$specText = $null
+$specBytes = $null
 $specSha256 = $null
 $specTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-spec-$([Guid]::NewGuid().ToString('N')).tmp"
 try {
     $specBlob = Resolve-AttrCudaCommittedBlobId -RepoRoot $RepoRoot -Commit $ToolsCommit -RepoRelativePath $specRelativePath
     $specSha256 = Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $specBlob -Destination $specTemp
-    $specText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($specTemp))
+    $specBytes = [IO.File]::ReadAllBytes($specTemp)
 } catch {
     Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_UNRESOLVED'
 } finally {
     if (Test-Path -LiteralPath $specTemp) { Remove-Item -LiteralPath $specTemp -Force -ErrorAction SilentlyContinue }
 }
-try { $spec = $specText | ConvertFrom-Json } catch { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
-$gateProfileSpec = @($spec.profiles | Where-Object { [string]$_.id -ceq $GateProfile }) | Select-Object -First 1
-if ($null -eq $gateProfileSpec) { Stop-Refused 'REFERENCE_FRAME_GATE_PROFILE_UNKNOWN' }
+# The committed gate spec is read the way the canonical loader reads it (tools/gates/output_budget.py load_json and validate_spec; adversary A2 and A3 on
+# 70af5ced). ConvertFrom-Json is lenient where that loader refuses: it read 0170 as 120, kept the last of two duplicate keys, admitted comments and trailing
+# commas, and PowerShell's property lookup found a key in any letter case. So the bytes are decoded as strict UTF-8 and parsed by System.Text.Json (RFC 8259:
+# no leading zero, sign, comment, trailing comma, NaN or BOM); any object that holds two keys equal ignoring case is refused (the duplicate load_json refuses,
+# and the case variant its exact-key checks refuse); the profile and the clip are the ONE object of the root's profiles / clips array whose id is that exact
+# string; and every field is read by its exact name (ordinal) in its JSON type: startFrame a JSON integer in [0, 2147483647] (TryGetInt32 refuses 120.0 and 1e2,
+# as is_int refuses a float), playbackProcessing and qualityMode JSON strings (checked ordinally / anchored at \z), disableLookAssist a JSON boolean.
 # A receipt profile is refused, never recorded and dropped (header: RECEIPT PROFILES ARE REFUSED UNTIL THEY ARE SUPPORTED).
-if ([string]$gateProfileSpec.playbackProcessing -ceq 'receipt' -or $null -ne $gateProfileSpec.PSObject.Properties['receipt']) { Stop-Refused 'REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED' }
-$specClip = @($spec.clips | Where-Object { [string]$_.id -ceq $ClipId }) | Select-Object -First 1
-if ($null -eq $specClip) { Stop-Refused 'REFERENCE_FRAME_CLIP_NOT_IN_GATE_SPEC' }
-# Each field is read in the JSON TYPE the canonical validator admits (adversary A2 on fb67a3b2): a [string] cast would turn ["subset"] into 'subset' and null, [],
-# {} or an absent key into '', so a malformed spec would be baked and reported as if it named an admitted value. startFrame must be a JSON integer, and
-# playbackProcessing and qualityMode JSON strings (present); the value checks are ordinal (Test-ReferenceFrameOrdinalMember) or anchored at \z.
-$gateStartFrame = 0
-if (($specClip.startFrame -isnot [long] -and $specClip.startFrame -isnot [int]) -or -not [int]::TryParse([string]$specClip.startFrame, [ref]$gateStartFrame) -or $gateStartFrame -lt 0) { Stop-Refused 'REFERENCE_FRAME_GATE_START_FRAME_INVALID' }
-if ($null -eq $gateProfileSpec.PSObject.Properties['playbackProcessing'] -or $gateProfileSpec.playbackProcessing -isnot [string]) { Stop-Refused 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' }
-$gateProcessing = [string]$gateProfileSpec.playbackProcessing
-if (-not (Test-ReferenceFrameOrdinalMember $gateProcessing @('', 'auto', 'subset'))) { Stop-Refused 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' }
-if ($null -eq $gateProfileSpec.PSObject.Properties['qualityMode'] -or $gateProfileSpec.qualityMode -isnot [string]) { Stop-Refused 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' }
-$gateQualityMode = [string]$gateProfileSpec.qualityMode
-if ($gateQualityMode -cnotmatch '^[0-9]{0,2}\z') { Stop-Refused 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' }
-if ($gateProfileSpec.disableLookAssist -isnot [bool]) { Stop-Refused 'REFERENCE_FRAME_GATE_LOOK_ASSIST_INVALID' }
-$disableLookAssistLiteral = if ([bool]$gateProfileSpec.disableLookAssist) { '$true' } else { '$false' }
+function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string]$ClipId) {
+    $kind = [System.Text.Json.JsonValueKind]
+    $document = $null
+    try {
+        $document = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString($Bytes))
+        $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $pending.Push($document.RootElement)
+        while ($pending.Count -gt 0) {
+            $element = $pending.Pop()
+            if ($element.ValueKind -eq $kind::Object) {
+                $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($property in $element.EnumerateObject()) {
+                    if (-not $names.Add($property.Name)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+                    $pending.Push($property.Value)
+                }
+            } elseif ($element.ValueKind -eq $kind::Array) {
+                foreach ($item in $element.EnumerateArray()) { $pending.Push($item) }
+            }
+        }
+        $root = $document.RootElement
+        if ($root.ValueKind -ne $kind::Object) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+        $selected = @{}
+        foreach ($table in @(@('profiles', $ProfileId, 'REFERENCE_FRAME_GATE_PROFILE_UNKNOWN'), @('clips', $ClipId, 'REFERENCE_FRAME_CLIP_NOT_IN_GATE_SPEC'))) {
+            $rows = New-Object System.Text.Json.JsonElement
+            if (-not $root.TryGetProperty($table[0], [ref]$rows) -or $rows.ValueKind -ne $kind::Array) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+            $found = @(foreach ($row in $rows.EnumerateArray()) {
+                $id = New-Object System.Text.Json.JsonElement
+                if ($row.ValueKind -eq $kind::Object -and $row.TryGetProperty('id', [ref]$id) -and $id.ValueKind -eq $kind::String -and [string]::Equals($id.GetString(), [string]$table[1], [StringComparison]::Ordinal)) { $row }
+            })
+            if ($found.Count -eq 0) { return [pscustomobject]@{ ok = $false; code = [string]$table[2] } }
+            if ($found.Count -ne 1) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+            $selected[$table[0]] = $found[0]
+            # the profile's receipt check comes before the clip is selected, as it always has
+            if ($table[0] -ceq 'profiles') {
+                $profile = $found[0]
+                $processing = New-Object System.Text.Json.JsonElement
+                $hasProcessing = $profile.TryGetProperty('playbackProcessing', [ref]$processing) -and $processing.ValueKind -eq $kind::String
+                $receiptKey = @(foreach ($property in $profile.EnumerateObject()) { if ([string]::Equals($property.Name, 'receipt', [StringComparison]::OrdinalIgnoreCase)) { $property } }).Count -ne 0
+                if ($receiptKey -or ($hasProcessing -and [string]::Equals($processing.GetString(), 'receipt', [StringComparison]::Ordinal))) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED' } }
+            }
+        }
+        $profile = $selected['profiles']
+        $clip = $selected['clips']
+        $field = New-Object System.Text.Json.JsonElement
+        $startFrame = 0
+        if (-not $clip.TryGetProperty('startFrame', [ref]$field) -or $field.ValueKind -ne $kind::Number -or -not $field.TryGetInt32([ref]$startFrame) -or $startFrame -lt 0) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_START_FRAME_INVALID' } }
+        if (-not $profile.TryGetProperty('playbackProcessing', [ref]$field) -or $field.ValueKind -ne $kind::String) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' } }
+        $processingValue = $field.GetString()
+        if (-not (Test-ReferenceFrameOrdinalMember $processingValue @('', 'auto', 'subset'))) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' } }
+        if (-not $profile.TryGetProperty('qualityMode', [ref]$field) -or $field.ValueKind -ne $kind::String) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' } }
+        $qualityValue = $field.GetString()
+        if ($qualityValue -cnotmatch '^[0-9]{0,2}\z') { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' } }
+        if (-not $profile.TryGetProperty('disableLookAssist', [ref]$field) -or ($field.ValueKind -ne $kind::True -and $field.ValueKind -ne $kind::False)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_LOOK_ASSIST_INVALID' } }
+        return [pscustomobject]@{ ok = $true; code = ''; startFrame = [int]$startFrame; processing = [string]$processingValue; qualityMode = [string]$qualityValue; disableLookAssist = ($field.ValueKind -eq $kind::True) }
+    } catch {
+        return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
+    } finally {
+        if ($null -ne $document) { $document.Dispose() }
+    }
+}
+$gateSpec = Read-ReferenceFrameGateSpec -Bytes $specBytes -ProfileId $GateProfile -ClipId $ClipId
+if (-not $gateSpec.ok) { Stop-Refused ([string]$gateSpec.code) }
+$gateStartFrame = [int]$gateSpec.startFrame
+$gateProcessing = [string]$gateSpec.processing
+$gateQualityMode = [string]$gateSpec.qualityMode
+$disableLookAssistLiteral = if ($gateSpec.disableLookAssist) { '$true' } else { '$false' }
 
 # --- 3. the clip's parts, by id (generator-side only; no path is printed) -----------------------------------------------------------
 # Mirrors playback-attr-3-cuda-job.ps1 Resolve-AttrCudaOwnerClipParts: the resolver is a CHILD PROCESS that writes paths only into a
@@ -279,6 +333,24 @@ $closure = @(Resolve-AttrCudaSmokeRunnerClosure -RepoRoot $RepoRoot -Commit $Too
 
 function ConvertTo-ReferenceFramePsLiteral([string]$Value) { "'" + $Value.Replace("'", "''") + "'" }
 
+# The capture script must DECLARE every argument the job passes, in its script-level param block and in the type the job hands it: -StartFrame [int],
+# -DisableLookAssist [switch], -PlaybackProcessing [string], and -ExtraEnv [hashtable] (every job hands it one; an 'off' job sets the recon switches off).
+# The script is read by the PowerShell parser, never by a text match (adversary A1 on 70af5ced: a regex over the raw text matched a comment
+# '# Former parameter: [hashtable]$ExtraEnv', so a job was emitted whose -ExtraEnv would not bind). A script that does not parse is refused too.
+# Names compare case-insensitively, as parameter binding does.
+function Test-ReferenceFrameCaptureParameters([string]$Text) {
+    $parseTokens = $null
+    $parseErrors = $null
+    $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -ne 0 -or $null -eq $scriptAst.ParamBlock) { return $false }
+    $declared = @($scriptAst.ParamBlock.Parameters)
+    foreach ($needed in @(@('StartFrame', [int]), @('DisableLookAssist', [switch]), @('PlaybackProcessing', [string]), @('ExtraEnv', [hashtable]))) {
+        $matching = @($declared | Where-Object { [string]::Equals($_.Name.VariablePath.UserPath, [string]$needed[0], [StringComparison]::OrdinalIgnoreCase) })
+        if ($matching.Count -ne 1 -or $matching[0].StaticType -ne $needed[1]) { return $false }
+    }
+    return $true
+}
+
 $bundleTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-bundle-$([Guid]::NewGuid().ToString('N'))"
 $bundleLines = @()
 try {
@@ -294,11 +366,7 @@ try {
         # script loads through $PSScriptRoot must be a bundle member, or the job would die at its own first load line on the venue.
         if ($entry.name -ceq 'capture-reference-frame.ps1') {
             # The tooling commit must carry the gate-profile arguments the job passes; one that predates them would die at parameter binding on the venue.
-            $captureText = [IO.File]::ReadAllText($local)
-            # [hashtable]$ExtraEnv too (adversary A3 on fb67a3b2): every job hands the capture -ExtraEnv now (an 'off' job sets the recon switches off)
-            foreach ($needed in '\[int\]\$StartFrame', '\[switch\]\$DisableLookAssist', '\[string\]\$PlaybackProcessing', '\[hashtable\]\$ExtraEnv') {
-                if ($captureText -cnotmatch $needed) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE' }
-            }
+            if (-not (Test-ReferenceFrameCaptureParameters -Text ([IO.File]::ReadAllText($local)))) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE' }
             foreach ($loaded in [regex]::Matches([IO.File]::ReadAllText($local), "Join-Path \`$PSScriptRoot '([^']+)'")) {
                 if (@($closure | Where-Object { $_.name -ceq $loaded.Groups[1].Value }).Count -eq 0) { Stop-Refused 'REFERENCE_FRAME_BUNDLE_INCOMPLETE' }
             }
