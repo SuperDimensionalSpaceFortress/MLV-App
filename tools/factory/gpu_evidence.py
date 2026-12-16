@@ -464,7 +464,8 @@ def build_identity(plan, folder, archive):
             cuda['sourceCommit'] == source and HEX.fullmatch(archive) and
             cuda['sourceArchiveSha256'].lower() == archive, 'wrong CUDA source')
     parity = cuda['reconBackendScript']
-    require(parity['exitCode'] == 0 and parity['parityHarnessRequired'] is True and
+    require(_is_strict_int(parity.get('exitCode')) and parity['exitCode'] == 0
+            and parity['parityHarnessRequired'] is True and
             parity['parityHarnessPassed'] is True, 'parity not required or failed')
     exe = build['sha256'].lower()
     dll = cuda['files']['igpu_recon_cuda.dll'].lower()
@@ -621,8 +622,9 @@ def assess(plan, folder):
             if _is_occupied_dir(folder):
                 return 'reconcile', 'occupied request directory'
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
-        require(summary['exitCode'] == 0 and summary['reason'] == 'OK' and
-                summary['measuredRows'] > 0, 'invalid baseline')
+        require(_is_strict_int(summary.get('exitCode')) and summary['exitCode'] == 0
+                and summary['reason'] == 'OK' and
+                _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0, 'invalid baseline')
         if not summary['measuredRows']:
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
     binding = json.loads((folder / 'binding.json').read_text())

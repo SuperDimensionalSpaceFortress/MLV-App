@@ -1128,6 +1128,13 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(bdir / 'recon-manifest.json', dict(
                 schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1',
                 sourceCommit=SHA, sourceArchiveSha256=HEX,
+                reconBackendScript=dict(exitCode=False, parityHarnessRequired=True, parityHarnessPassed=True),
+                files={'igpu_recon_cuda.dll': HEX, 'igpu_amaze_debayer_cuda.dll': HEX}))
+            with self.assertRaisesRegex(ValueError, 'parity not required or failed'):
+                gate.build_identity(bplan, bdir, HEX)
+            gate.publish(bdir / 'recon-manifest.json', dict(
+                schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1',
+                sourceCommit=SHA, sourceArchiveSha256=HEX,
                 reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True),
                 files={'igpu_recon_cuda.dll': HEX, 'igpu_amaze_debayer_cuda.dll': HEX}))
             gate.publish(bdir / 'binding.json', dict(gate.build_identity(bplan, bdir, HEX), archive=HEX))
