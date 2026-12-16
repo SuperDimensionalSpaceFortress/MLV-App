@@ -348,6 +348,10 @@ TEST(ShFrameStateProxy, MaskWhiteFollowsThePreparedSampleDomain)
     // transform. Apply it to the original 12-bit endpoint, not the slider.
     info.white_level = 7048;
     ASSERT_EQ(6024 * 64, llrawprocMaskWhiteForTesting(&info, 2048, 5500, 1, 100, 400));
+    // Editing raw_level below physical sensor clip clamps unclipped sites to 16383,
+    // so post-scale codes cannot distinguish physical clipping; disable substitution.
+    info.white_level = 6048;
+    ASSERT_EQ(16384 * 64, llrawprocMaskWhiteForTesting(&info, 2048, 15000, 1, 100, 400));
 }
 
 TEST(ShFrameStateProxy, SensorClippingDoesNotFollowTheEditableWhiteSlider)

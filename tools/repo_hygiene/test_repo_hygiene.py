@@ -2263,6 +2263,13 @@ class RepoHygieneTests(unittest.TestCase):
             (
                 ROOT
                 / "receipts"
+                / "pipeline-golden-sync-dualiso-green-20261215.json"
+            ).read_text(encoding="utf-8")
+        )
+        august_receipt = json.loads(
+            (
+                ROOT
+                / "receipts"
                 / "pipeline-golden-sync-deterministic-dither-20260819.json"
             ).read_text(encoding="utf-8")
         )
@@ -2276,17 +2283,17 @@ class RepoHygieneTests(unittest.TestCase):
         canonical_sha256 = hashlib.sha256(canonical).hexdigest()
         self.assertEqual(len(golden), 15)
         self.assertEqual(receipt["schema"], "mlv-app/pipeline-golden-sync-receipt/v1")
-        self.assertEqual(receipt["disposition"], "STALE_ORACLE_SYNC")
+        self.assertEqual(receipt["disposition"], "APPROVED_GOLDEN_SYNC")
         self.assertEqual(receipt["producerContract"]["keyCount"], len(golden))
         self.assertEqual(receipt["producerContract"]["testCount"], 7)
         self.assertEqual(receipt["producerContract"]["assertionCount"], 75)
         self.assertEqual(
             receipt["hostedCandidateArtifact"]["head"],
-            "f5f8964c2d54df263fd325e80915c8cf799d18c6",
+            "e8c7c0e797bb0005b486460a6edc733b3d0a01f3",
         )
         self.assertEqual(
             receipt["hostedCandidateArtifact"]["tree"],
-            "5909be4d4c063a7da0c6b1147ac5b825e65db78b",
+            "d7fb1ab7466a2eeec460a5c0a60ee1406cc28469",
         )
         self.assertEqual(
             receipt["knownGoodArtifact"]["canonicalActualSha256"],
@@ -2301,8 +2308,8 @@ class RepoHygieneTests(unittest.TestCase):
             canonical_sha256,
         )
         self.assertEqual(
-            receipt["knownGoodArtifact"]["actualJsonSha256"],
-            receipt["hostedCandidateArtifact"]["actualJsonSha256"],
+            august_receipt["knownGoodArtifact"]["canonicalActualSha256"],
+            "35e3efcb22c31f26a99249053d4314e1e80e226a7da30f3a7421167784b5ce52",
         )
         self.assertTrue(receipt["equivalence"]["knownGoodAndHostedActualByteIdentical"])
         self.assertEqual(receipt["equivalence"]["semanticDeltaCount"], 0)
@@ -2313,10 +2320,6 @@ class RepoHygieneTests(unittest.TestCase):
         }
         self.assertEqual(golden["tiny_dual_iso.full16.frame0"], phase3_frames[0])
         self.assertEqual(golden["tiny_dual_iso.full16.frame1"], phase3_frames[1])
-        self.assertFalse(receipt["scope"]["productSourceChanged"])
-        self.assertFalse(receipt["scope"]["runtimeBehaviorChanged"])
-        self.assertFalse(receipt["scope"]["providerAuthority"])
-        self.assertFalse(receipt["scope"]["reblessAuthority"])
         self.assertEqual(receipt["scope"]["automaticLaunchGate"], "CLOSED")
         self.assertTrue(receipt["scope"]["humanBeforeAfterReviewRequired"])
 

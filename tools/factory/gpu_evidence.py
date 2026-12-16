@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -55,7 +56,9 @@ def affected(paths):
         if re.search('export|batch|receipt|dng|lj92|codec|compression', p):
             cases.add('export')
         if re.search('playback|mainwindow|render|texture|viewport|display|frame|scheduler|'
-                     'prefetch|glcompute|shader|gpu|preview|slider', p):
+                     'prefetch|glcompute|shader|gpu|preview|slider|'
+                     'decodeworker|stretchfactors|graphicszoomview|run-release-gui-smoke|'
+                     'gui-smoke-process-boundary|invoke-venuebaseline', p):
             cases.add('preview')
     return sorted(cases)
 
@@ -73,14 +76,24 @@ def profile_ok(p, gpu, sha, compressed, max_ms=None):
                 'wrong backend frame ' + str(i))
     for k in ('frame_total_ms', 'llrawproc_dual_iso_ms', 'raw_read_decode_unpack_ms'):
         value = p['stages'][k]['avg_ms']
-        upper = max_ms if max_ms is not None else sys.float_info.max
-        require(type(value) in (int, float) and 0 < value <= upper, 'invalid timing ' + k)
+        upper = max_ms if max_ms is not None else 86400000.0
+        require(type(value) in (int, float) and (type(value) is int or math.isfinite(value)) and 0 < value <= upper, 'invalid timing ' + k)
 
 
-def fixture(folder, binding):
+def _read_verified(path, expected_sha256):
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == expected_sha256, f'changed evidence: {path.name}')
+    return raw
+
+
+def fixture(folder, binding, attempt=None):
     data = json.loads((folder / 'matrix.json').read_text())
-    require(data['identity'] == dict(source=binding['source'], exe=binding['exe'],
-            dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper()), 'build or host')
+    expected_id = dict(source=binding['source'], exe=binding['exe'],
+                       dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper())
+    actual_id = dict(data['identity'])
+    if 'attempt' in actual_id or (attempt is not None and 'attempt' in actual_id):
+        require(attempt is not None and actual_id.pop('attempt') == attempt, 'wrong attempt')
+    require(actual_id == expected_id, 'build or host')
     expected = {'amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')}
     expected.update(('amaze-uncompressed-saved', 'mean-lossless-saved', 'mean-uncompressed-saved'))
     rows = {r['name']: r for r in data['rows']}
@@ -88,16 +101,16 @@ def fixture(folder, binding):
             {k + '-' + a for k in expected for a in ('cpu', 'cuda')}, 'incomplete matrix')
     for name, row in rows.items():
         duration = row['seconds']
-        require(type(duration) in (int, float) and 0 < duration <= sys.float_info.max, 'invalid duration')
+        require(type(duration) in (int, float) and (type(duration) is int or math.isfinite(duration)) and 0 < duration <= 86400.0, 'invalid duration')
         profile = folder / (name + '.json')
         log = folder / (name + '.log')
         receipt = folder / (name + '.marxml')
         method, codec, mode, arm = name.split('-')
-        require(digest(profile) == row['profile'] and digest(log) == row['log'] and
-                digest(receipt) == row['sidecar'] and
-                receipt.read_text(encoding='utf-8') == recipe_for(mode, method == 'mean'),
-                'changed evidence')
-        text = log.read_text(encoding='utf-8')
+        profile_raw = _read_verified(profile, row['profile'])
+        log_raw = _read_verified(log, row['log'])
+        receipt_raw = _read_verified(receipt, row['sidecar'])
+        require(receipt_raw.decode('utf-8') == recipe_for(mode, method == 'mean'), 'changed evidence')
+        text = log_raw.decode('utf-8')
         require(f"disoAveraging={int(method == 'mean')} " in text and
                 'DONE input exported=16 skipped=0' in text and
                 f" la={int(mode != 'off')}" in row['levels'], 'wrong mode')
@@ -107,7 +120,7 @@ def fixture(folder, binding):
             check_tags([{int(k): v for k, v in t.items()} for t in row['tags']], mode)
         if mode in ('invalid', 'sampled'):
             require('source=sampled' in text and 'source=saved' not in text, 'wrong curve source')
-        profile_ok(json.loads(profile.read_text()), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
+        profile_ok(json.loads(profile_raw.decode('utf-8')), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
     for case in expected:
         a, b = rows[case + '-cpu'], rows[case + '-cuda']
@@ -213,14 +226,22 @@ def check_modules(folder, binding, plan, row):
     app = gui['inputBindings']['executable']
     start, seen, end = (datetime.fromisoformat(s.replace('Z', '+00:00'))
                         for s in (process['startedAtUtc'], modules['observedUtc'], process['endedAtUtc']))
+    if 'exitedAtUtc' in process:
+        exited = datetime.fromisoformat(process['exitedAtUtc'].replace('Z', '+00:00'))
+        end = min(end, exited)
     validation = gui['validation']
     presented = validation.get('presentedFrames')
     require(type(presented) is int and presented >= row['frames'], 'insufficient presented frames')
     if 'creationTimeUtc' in process or 'processCreationTimeUtc' in modules:
         require(process.get('creationTimeUtc') and process.get('creationTimeUtc') == modules.get('processCreationTimeUtc'),
                 'process creation identity mismatch')
-    if 'scale' in validation:
-        require(validation['scale'] == row['actual_scale'], 'preview receipt scale mismatch')
+    observed_scale = validation.get('scale')
+    if observed_scale is None:
+        observed_scale = gui.get('visualQuality', {}).get('scaleActiveLast')
+    if observed_scale is None:
+        observed_scale = gui.get('log', {}).get('summary', {}).get('scale_active_last')
+    if observed_scale is not None:
+        require(observed_scale == row['actual_scale'], 'preview receipt scale mismatch')
     if 'displayWidth' in validation or 'displayHeight' in validation:
         require(validation.get('displayWidth') == row['display_width']
                 and validation.get('displayHeight') == row['display_height'], 'preview receipt dimensions mismatch')
@@ -334,7 +355,13 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
 def assess(plan, folder):
     """Markers commit completed writes. Absence is not permission to replay a job."""
     terminal = folder / 'result.json'
+    baseline = folder / 'venue-baseline.json'
     if not terminal.is_file():
+        if baseline.is_file():
+            summary = json.loads(baseline.read_text(encoding='utf-8-sig'))
+            if any(c.get('timedOut') and c.get('killAttempted') and not c.get('terminationConfirmed')
+                   for c in summary.get('chains', ())):
+                return 'reconcile', 'unresolved termination in venue baseline'
         if any(time.time() - marker.stat().st_mtime > 86400 for marker in folder.glob('GPU-BENCH-*.sent')):
             return 'reconcile', 'no terminal receipt after 24 hours'
         return 'pending', 'no terminal receipt'
@@ -409,7 +436,7 @@ def assess(plan, folder):
         record = json.loads((folder / 'mesh-run.json').read_text())
         require(record == expected, 'mesh provenance mismatch')
     if 'export' in plan['cases']:
-        fixture(folder, binding)
+        fixture(folder, binding, attempt=plan['attempt'])
         if 'long' in binding:
             pins = dict(binding['long'], source=plan['source'], host=plan['host'])
             pins.update({'MLVApp.exe': binding['exe'], 'igpu_recon_cuda.dll': binding['dll']})
@@ -419,8 +446,8 @@ def assess(plan, folder):
         if not plan.get('reference_sha256'):
             return 'repair', 'missing approved preview reference after checking ' + ','.join(
                 case for case in plan['cases'] if case != 'preview')
-        require(digest(ref) == plan['reference_sha256'], 'preview reference changed')
-        check_preview(result['preview'], json.loads(ref.read_text(encoding='utf-8-sig')))
+        ref_raw = _read_verified(ref, plan['reference_sha256'])
+        check_preview(result['preview'], json.loads(ref_raw.decode('utf-8-sig')))
         for row in result['preview']:
             check_modules(folder, binding, plan, row)
     require(status == 'measured', 'incomplete measurement')
