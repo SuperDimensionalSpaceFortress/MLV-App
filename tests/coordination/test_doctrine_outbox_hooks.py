@@ -1799,23 +1799,28 @@ def test_a_ledger_whose_stat_is_denied_is_unreadable_not_absent_for_the_default_
 # The bus's card ids and their outbox keys travel with the tests as DATA, pinned by bus sha and sha256, so hosted CI runs this
 # with no bus clone; FACTORY_BUS_CLONE, when set, is checked AGAINST the fixture and its tip's cards are added to it.
 BUS_CARD_IDS_FIXTURE = RUNNER_FIXTURE_DIR / "bus-card-ids.mlv-app.fdbdef36.json"
-_BUS_OUTBOX_NOTE_RE = re.compile(r"^- \*\*Outbox:\*\* outbox:([0-9a-f]{16}) ")
+_BUS_KEY_RE = re.compile(r"outbox:([0-9a-f]{16})")   # the drain's key_on_bus is a substring test for `outbox:<key>` anywhere (A5)
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
-def bus_card_keys(cards_md: str) -> dict[str, list[str]]:
-    """{card id: [outbox keys]} of a bus cards file: a card runs from its `## ` row to the next one (the bus splits on LF),
-    and its keys are those of its `- **Outbox:**` notes."""
+def card_ids(text: str, ws: str) -> list[str]:
+    """Every card id in `text` as the bus validator reads one: each LF row that opens `## `, its text[3:] trimmed with the JS
+    whitespace set `ws` (the tool's _JS_WS_CHARS). Every row, not only the first: one item body can render two cards (A1, A3)."""
+    return [row[3:].strip(ws) for row in text.replace("\r\n", "\n").split("\n") if row.startswith("## ")]
+
+
+def bus_card_keys(cards_md: str, ws: str) -> tuple[dict[str, list[str]], set[str]]:
+    """({card id: [every outbox key in its rows]}, every outbox key anywhere in the file): a card runs from its `## ` row to the
+    next one, read as card_ids reads it."""
     cards: dict[str, list[str]] = {}
     current = None
     for row in cards_md.replace("\r\n", "\n").split("\n"):
         if row.startswith("## "):
-            current = row[3:].strip()
+            current = row[3:].strip(ws)
             cards.setdefault(current, [])
         elif current is not None:
-            m = _BUS_OUTBOX_NOTE_RE.match(row)
-            if m:
-                cards[current].append(m.group(1))
-    return cards
+            cards[current] += [k for k in _BUS_KEY_RE.findall(row) if k not in cards[current]]
+    return cards, set(_BUS_KEY_RE.findall(cards_md))
 
 
 def _bus_cards_show(clone: str, rev: str, path: str) -> str | None:
@@ -1823,51 +1828,77 @@ def _bus_cards_show(clone: str, rev: str, path: str) -> str | None:
     return proc.stdout.decode("utf-8").replace("\r\n", "\n") if proc.returncode == 0 else None
 
 
-def _bus_cards_on_record() -> dict[str, list[str]]:
-    """The fixture's {card id: [keys]}; with FACTORY_BUS_CLONE set, the clone's file at the fixture's bus_sha must equal it,
-    and the clone's newest master adds the cards published since."""
-    meta = json.loads(BUS_CARD_IDS_FIXTURE.read_text(encoding="utf-8"))
-    assert meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name and meta["cards"], BUS_CARD_IDS_FIXTURE.name
-    cards = {k: list(v) for k, v in meta["cards"].items()}
-    clone = os.environ.get("FACTORY_BUS_CLONE", "")
+def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None,
+                         show=_bus_cards_show) -> tuple[dict[str, dict], set[str]]:
+    """({card id: {"keys", "first_in"}}, every key on the bus) from the fixture. The manifest is checked whole (A6). With a bus
+    clone (FACTORY_BUS_CLONE) its file at bus_sha must equal the fixture, and its newest master must be readable (A4) and adds the
+    cards published since (first_in None: their claims are checked on the clone)."""
+    meta = meta if meta is not None else json.loads(BUS_CARD_IDS_FIXTURE.read_text(encoding="utf-8"))
+    assert _HEX40_RE.match(meta.get("bus_sha") or "") and meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name, "fixture bus_sha"
+    assert meta.get("path") == mod.CARDS_TARGET, f"fixture path {meta.get('path')!r} is not {mod.CARDS_TARGET}"
+    assert re.match(r"^[0-9a-f]{64}$", meta.get("sha256_lf") or ""), "fixture sha256_lf"
+    assert meta.get("cards") and all(_HEX40_RE.match(v.get("first_in") or "") and isinstance(v.get("keys"), list)
+                                     for v in meta["cards"].values()), "fixture cards"
+    cards = {k: {"keys": list(v["keys"]), "first_in": v["first_in"]} for k, v in meta["cards"].items()}
+    all_keys = {k for v in cards.values() for k in v["keys"]}
+    clone = os.environ.get("FACTORY_BUS_CLONE", "") if clone is None else clone
     if clone:
-        pinned = _bus_cards_show(clone, meta["bus_sha"], meta["path"])
+        pinned = show(clone, meta["bus_sha"], meta["path"])
         assert pinned is not None, f"FACTORY_BUS_CLONE={clone!r} holds no {meta['path']} at {meta['bus_sha']}"
         assert hashlib.sha256(pinned.encode("utf-8")).hexdigest() == meta["sha256_lf"], "the fixture's sha256_lf is not the bus file's"
-        assert bus_card_keys(pinned) == meta["cards"], f"{BUS_CARD_IDS_FIXTURE.name} does not match the bus at {meta['bus_sha']}"
-        for rev in ("origin/master", "master"):
-            newer = _bus_cards_show(clone, rev, meta["path"])
-            if newer is not None:
-                for card_id, keys in bus_card_keys(newer).items():
-                    cards.setdefault(card_id, [])
-                    cards[card_id] += [k for k in keys if k not in cards[card_id]]
-                break
-    return cards
+        pinned_cards, _keys = bus_card_keys(pinned, mod._JS_WS_CHARS)
+        assert pinned_cards == {k: v["keys"] for k, v in cards.items()}, f"{BUS_CARD_IDS_FIXTURE.name} does not match the bus at {meta['bus_sha']}"
+        newer = show(clone, "origin/master", meta["path"]) or show(clone, "master", meta["path"])
+        assert newer is not None, f"FACTORY_BUS_CLONE={clone!r}: neither origin/master nor master reads {meta['path']}; unread is not empty"
+        newer_cards, newer_keys = bus_card_keys(newer, mod._JS_WS_CHARS)
+        for card_id, keys in newer_cards.items():
+            entry = cards.setdefault(card_id, {"keys": [], "first_in": None})
+            entry["keys"] += [k for k in keys if k not in entry["keys"]]
+        all_keys |= newer_keys
+    return cards, all_keys
 
 
-def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, list[str]]) -> list[str]:
-    """Each committed cards item on `ref` the drain would refuse as a duplicate card id, named: two items with one id, or an
-    item with no `published_as` whose id the bus holds while its key is not on the bus (the drain would append it again).
-    A `published_as` item must name an id the bus holds. Items the tool cannot parse are other tests' business."""
-    bus_keys = {k for keys in on_bus.values() for k in keys}
+def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str],
+                             clone: str = "") -> list[str]:
+    """Each committed cards item on `ref` the drain would refuse as a duplicate card id, named: an id two cards share (in two
+    items or one), or an item with no `published_as` whose key is not on the bus while one of its ids is (the drain would append
+    it again). A `published_as` must name the bus commit that added every id the item carries (first_in; A2), or, for a card
+    newer than the fixture, pass the drain's own verify_published_as on the clone. Unparseable items are other tests' business."""
     seen: dict[str, str] = {}
     problems: list[str] = []
+    tip = ""
+    if clone:
+        tip = (subprocess.run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", "origin/master"], capture_output=True, text=True).stdout.strip()
+               or subprocess.run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", "master"], capture_output=True, text=True).stdout.strip())
     for it in mod.load_outbox_items(repo, ref):
         if "error" in it or it["item"]["meta"]["target"] != mod.CARDS_TARGET:
             continue
         item = it["item"]
-        card_id = mod.card_heading_row(item["body"])[3:]
-        if card_id in seen:
-            problems.append(f"DUPLICATE_CARD_ID_IN_OUTBOX [{card_id}] {seen[card_id]} and {it['path']}")
-        seen.setdefault(card_id, it["path"])
-        if "published_as" in item["meta"]:
-            if card_id not in on_bus:
-                problems.append(f"PUBLISHED_AS_ID_NOT_ON_BUS [{card_id}] {it['path']} (refresh {BUS_CARD_IDS_FIXTURE.name} if it is newer)")
+        ids = card_ids(item["body"], mod._JS_WS_CHARS)
+        for card_id in ids:
+            if card_id in seen:
+                problems.append(f"DUPLICATE_CARD_ID_IN_OUTBOX [{card_id}] {seen[card_id]} and {it['path']}")
+            seen.setdefault(card_id, it["path"])
+        claim = item["meta"].get("published_as")
+        if claim:
+            for card_id in ids:
+                first_in = on_bus.get(card_id, {}).get("first_in")
+                if card_id not in on_bus:
+                    problems.append(f"PUBLISHED_AS_ID_NOT_ON_BUS [{card_id}] {it['path']} (refresh {BUS_CARD_IDS_FIXTURE.name} if it is newer)")
+                elif first_in and claim != first_in:
+                    problems.append(f"PUBLISHED_AS_NOT_THE_PUBLISHING_COMMIT [{card_id}] {it['path']} claims {claim}; the bus added it in {first_in}")
+            if tip:
+                why = mod.verify_published_as(Path(clone), tip, item)
+                if why is not None:
+                    problems.append(f"PUBLISHED_AS_UNVERIFIED {it['path']}: {why}")
             continue
         key, _block = mod.render_block(item, it["source_commit"], mod.PROJECT)
-        if card_id in on_bus and key not in bus_keys:
-            problems.append(f"CARD_ID_ALREADY_ON_BUS [{card_id}] {it['path']} key={key} (bus keys {on_bus[card_id]}): the drain would "
-                            f"append it again and the bus validator refuses a duplicate card id")
+        if key in bus_keys:
+            continue
+        for card_id in ids:
+            if card_id in on_bus:
+                problems.append(f"CARD_ID_ALREADY_ON_BUS [{card_id}] {it['path']} key={key} (bus keys {on_bus[card_id]['keys']}): the drain "
+                                f"would append it again and the bus validator refuses a duplicate card id")
     return problems
 
 
@@ -1875,8 +1906,33 @@ def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds():
     """Guard of DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1: the drain's duplicate-card-id refusal, run over the committed
     doctrine-outbox/ tree (HEAD) against the bus's card ids. RED on a2469c5c (three edited, already-published cards)."""
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
-    problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", _bus_cards_on_record())
+    on_bus, bus_keys = _bus_cards_on_record(mod)
+    problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, os.environ.get("FACTORY_BUS_CLONE", ""))
     assert not problems, "\n".join(problems)
+
+
+def test_the_card_id_readers_match_the_bus_validator_on_adversary_inputs():
+    """Adversary pass ec916998: A3 a heading ending in U+FEFF is the same id (JS trim); A5 a key in a lower-case note label is
+    still on the bus (the drain tests `outbox:<key>` anywhere); A1 every `## ` row of an item body is a card id; A4 a clone whose
+    newer master cannot be read fails, never reads as empty; A6 a malformed manifest fails."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    ws = mod._JS_WS_CHARS
+    cards, keys = bus_card_keys("# Cards\n## mlv-app/feff-probe﻿\nrule: a rule\n- **outbox:** outbox:d210bb12bedccd54 mlv-app:111111111111\n", ws)
+    assert cards == {"mlv-app/feff-probe": ["d210bb12bedccd54"]} and keys == {"d210bb12bedccd54"}
+    assert card_ids("## mlv-app/new-first\nrule: a\n## mlv-app/one-config-driven-doctrine-outbox-exercise-3\nrule: b\n", ws) == [
+        "mlv-app/new-first", "mlv-app/one-config-driven-doctrine-outbox-exercise-3"]
+    meta = json.loads(BUS_CARD_IDS_FIXTURE.read_text(encoding="utf-8"))
+    pinned_text = "\n".join(f"## {cid}\n" + "".join(f"- **Outbox:** outbox:{k} mlv-app:0\n" for k in v["keys"]) for cid, v in meta["cards"].items())
+    fake_meta = {**meta, "sha256_lf": hashlib.sha256(pinned_text.encode("utf-8")).hexdigest()}
+    reads = {meta["bus_sha"]: pinned_text}
+    with pytest.raises(AssertionError, match="neither origin/master nor master"):
+        _bus_cards_on_record(mod, fake_meta, "clone", lambda _c, rev, _p: reads.get(rev))
+    reads["origin/master"] = pinned_text + "\n## mlv-app/new-first\nrule: a\n"
+    on_bus, _keys = _bus_cards_on_record(mod, fake_meta, "clone", lambda _c, rev, _p: reads.get(rev))
+    assert on_bus["mlv-app/new-first"] == {"keys": [], "first_in": None}
+    for bad in ({"bus_sha": ""}, {"path": "TRAPS.md"}, {"sha256_lf": None}):
+        with pytest.raises(AssertionError):
+            _bus_cards_on_record(mod, {**meta, **bad}, "")
 
 
 def test_the_card_id_check_names_each_way_a_drain_would_duplicate_a_card(tmp_path):
@@ -1898,17 +1954,31 @@ def test_the_card_id_check_names_each_way_a_drain_would_duplicate_a_card(tmp_pat
     commit(project, {sent: card("sent-card")}, "file it\n")
     [it] = [i for i in mod.load_outbox_items(project, "HEAD") if i["path"] == sent]
     key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
-    on_bus = {f"{mod.PROJECT}/sent-card": [key], f"{mod.PROJECT}/other": ["0" * 16]}
-    assert tracked_card_id_problems(mod, project, "HEAD", on_bus) == []
+    on_bus = {f"{mod.PROJECT}/sent-card": {"keys": [key], "first_in": "a" * 40}, f"{mod.PROJECT}/other": {"keys": ["0" * 16], "first_in": "c" * 40}}
+    bus_keys = {key, "0" * 16}
+
+    def codes() -> list[str]:
+        return [p.split(" [")[0].split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, bus_keys)]
+
+    assert codes() == []
 
     commit(project, {sent: card("sent-card", " (edited after it was sent)")}, "edit\n")
-    assert [p.split(" [")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus)] == ["CARD_ID_ALREADY_ON_BUS"]
+    assert codes() == ["CARD_ID_ALREADY_ON_BUS"]
 
     commit(project, {sent: card("sent-card", " (edited after it was sent)", "a" * 40),
                      f"{cfg['outbox_dir']}/20261002-reuse.md": card("sent-card", " (a second item)")}, "retire, reuse\n")
-    assert [p.split(" [")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus)] == [
-        "DUPLICATE_CARD_ID_IN_OUTBOX", "CARD_ID_ALREADY_ON_BUS"]
+    assert codes() == ["DUPLICATE_CARD_ID_IN_OUTBOX", "CARD_ID_ALREADY_ON_BUS"]
 
     git(project, "rm", "-q", f"{cfg['outbox_dir']}/20261002-reuse.md")
     commit(project, {f"{cfg['outbox_dir']}/20261003-claim.md": card("never-sent", "", "b" * 40)}, "claim\n")
-    assert [p.split(" [")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus)] == ["PUBLISHED_AS_ID_NOT_ON_BUS"]
+    assert codes() == ["PUBLISHED_AS_ID_NOT_ON_BUS"]
+
+    # A2: a claim naming a real bus commit that is not the one that added the card is named.
+    git(project, "rm", "-q", f"{cfg['outbox_dir']}/20261003-claim.md")
+    commit(project, {sent: card("sent-card", " (edited after it was sent)", "c" * 40)}, "wrong claim\n")
+    assert codes() == ["PUBLISHED_AS_NOT_THE_PUBLISHING_COMMIT"]
+
+    # A1: a second card heading in one item body, naming an id the bus holds, is read too.
+    commit(project, {sent: card("sent-card", " (edited after it was sent)", "a" * 40),
+                     f"{cfg['outbox_dir']}/20261004-two.md": card("new-first", f"\n## {mod.PROJECT}/other\nrule: b")}, "two cards\n")
+    assert codes() == ["CARD_ID_ALREADY_ON_BUS"]

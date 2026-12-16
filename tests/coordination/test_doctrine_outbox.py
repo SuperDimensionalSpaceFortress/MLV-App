@@ -1175,7 +1175,12 @@ def test_shipped_backfill_items_all_validate_and_screen_clean():
         assert path.read_text(encoding="utf-8").startswith("---\n")
         if "published_as" in parsed["meta"]:
             assert parsed["meta"]["target"] == ob.CARDS_TARGET, f"{path.name}: published_as on a non-card item"
-            assert ob.card_heading_row(parsed["body"])[3:] in on_bus, f"{path.name}: published_as names a card id the bus fixture lacks"
+            # every card id the body carries (each `## ` row, JS-trimmed as the bus reads it), and the claim must be the bus
+            # commit that added it (adversary ec916998 A1, A2)
+            ids = [row[3:].strip(ob._JS_WS_CHARS) for row in parsed["body"].split("\n") if row.startswith("## ")]
+            assert ids and all(i in on_bus for i in ids), f"{path.name}: published_as names a card id the bus fixture lacks"
+            assert all(on_bus[i]["first_in"] == parsed["meta"]["published_as"] for i in ids), \
+                f"{path.name}: published_as is not the bus commit that added the card"
 
 
 # ---------- drain: acknowledgement and verification races (sol pre-review B1, B2) ----------
