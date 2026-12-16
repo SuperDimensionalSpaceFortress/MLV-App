@@ -200,11 +200,14 @@ if ($null -eq $venueEntry) { Stop-Baseline 'USAGE' "venues.json has no venue '$V
 # The trend rows name receipt paths of owner-clip runs: they stay under a .claude-state directory, like the receipts themselves.
 # r5 (adversary r4b pass 5 A1): the trend file must name a FILE. The spelling is judged on the RAW argument, before any normalisation: the locality helper trims a trailing separator from the path it
 # returns, so a check on the certificate never sees one (`<state>\ls\` was certified as `<state>\ls` and planned). The identity is judged on the certified target below.
-# r5 fix 1 (adversary r5 pass 6 A1): the raw LAST COMPONENT (split on both separators) must be the leaf that survives normalisation, compared ordinally: a trailing separator (empty component), a
-# navigation component (`not-yet\.`, `not-yet\child\..`, which normalise to the DIRECTORY `not-yet`) and a name Windows trims (`trend.jsonl.`, a trailing space) all differ and refuse.
+# r5 fix 1 (adversary r5 pass 6 A1): the raw LAST COMPONENT (split on both separators) must be a file name that survives normalisation: a trailing separator (empty component), a navigation component
+# (`not-yet\.`, `not-yet\child\..`, which normalise to the DIRECTORY `not-yet`) and a name Windows trims (`trend.jsonl.`, a trailing space) all refuse.
+# r6 (adversary r6 pass 7 A1, A2, A3): that judgement is LEXICAL, on the text alone. r5 compared the raw leaf with the leaf of the .NET full-path normaliser, which (A1) keeps a verbatim `\\?\` spelling as
+# given, so `\\?\...\not-yet\.` compared `.` with `.` and planned; (A2) expands an 8.3 alias (a `~` in the text) through GetLongPathNameW, so a UNC path was read on its share BEFORE the locality refusal
+# below; and (A3) resolves a relative value against the PROCESS directory, not the PowerShell location the helper uses, and refused a valid name because an unrelated alias there expanded. The rule is
+# the normaliser's own rule for the last component, applied to the text: refuse when it is empty, `.` or `..`, or ends in a dot or a space. No file system, share or location is read here.
 $rawTrendLeaf = @($TrendFile -split '[\\/]')[-1]
-$normTrendLeaf = try { [IO.Path]::GetFileName([IO.Path]::GetFullPath($TrendFile)) } catch { $null }
-if ([string]::IsNullOrEmpty($rawTrendLeaf) -or -not [string]::Equals($rawTrendLeaf, $normTrendLeaf, [StringComparison]::Ordinal)) {
+if ([string]::IsNullOrEmpty($rawTrendLeaf) -or $rawTrendLeaf -ceq '.' -or $rawTrendLeaf -ceq '..' -or $rawTrendLeaf.EndsWith('.', [StringComparison]::Ordinal) -or $rawTrendLeaf.EndsWith(' ', [StringComparison]::Ordinal)) {
     Stop-Baseline 'USAGE' "-TrendFile must name a file: its last component '$rawTrendLeaf' is not a file name that survives normalisation (a trailing separator, '.', '..' or a name Windows trims): $TrendFile"
 }
 $trendCert = Test-DvLocalReceiptRoot -Path $TrendFile

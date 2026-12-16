@@ -778,7 +778,10 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertIsNotNone(m, "the trend admission block was not found")
         hooks = "".join(f"if ($Path -ceq '{psq(k)}') {{ {v} }}; " for k, v in (on_call or {}).items())
         cases = "".join(f"if ($Path -ceq '{psq(k)}') {{ return '{psq(v)}' }}; " for k, v in answers.items())
+        # r6 (adversary r6 pass 7 A8, introduced, minor): the RETAINED line is compared exactly, so it travels as UTF-8 both ways; under a console code page such as IBM437 a U+2019 in the temp root came back
+        # as an ASCII apostrophe and the comparison failed on a path that was retained correctly.
         script = (
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
             "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
             f"function Test-DvLocalReceiptRoot {{ param($Path) {hooks}{cases}return $Path }}\n"
             "function Test-DvUnderClaudeState { $true }\n"
@@ -786,7 +789,7 @@ class VenueBaselineTests(unittest.TestCase):
             + m.group(0) + "\n"
             "'RETAINED ' + $TrendFile\n"
         )
-        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL)
 
     def test_lease_batch_receipt_root_1_adv_a1_r2_the_retained_trend_path_is_built_from_the_parent_that_was_certified_and_probed(self) -> None:
         # adversary r1 pass 3 A2 (introduced, major): the parent that is certified and probed for an ordinary-file ancestor was not provably the parent of the path RETAINED (`$TrendFile = $trendCert`): the
@@ -910,6 +913,10 @@ class VenueBaselineTests(unittest.TestCase):
             "missing-dir-dotdot-leaf-forward-slash": str(self.state / "not-yet" / "child").replace("\\", "/") + "/..",
             "trailing-dot-windows-trims": str(self.state / "trend.jsonl") + ".",
             "trailing-space-windows-trims": str(self.state / "trend.jsonl") + " ",
+            # r6 (adversary r6 pass 7 A1, introduced, major): GetFullPath keeps a VERBATIM `\\?\` spelling as given, so a check against it compared `.` with `.`; the locality helper strips the prefix and
+            # resolves the navigation, and `not-yet` was planned as a new FILE. The raw leaf is judged lexically, whatever the prefix.
+            "verbatim-missing-dir-dot-leaf": "\\\\?\\" + str(self.state / "not-yet") + "\\.",
+            "verbatim-missing-dir-dotdot-leaf": "\\\\?\\" + str(self.state / "not-yet" / "child") + "\\..",
         }
         for label, spelling in spellings.items():
             with self.subTest(label):
@@ -930,6 +937,64 @@ class VenueBaselineTests(unittest.TestCase):
                 p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn("BASELINE_PLAN", p.stdout)
+
+    def raw_leaf_block(self) -> str:
+        """The script's raw -TrendFile spelling judgement: from `$rawTrendLeaf =` up to (not including) the first locality certificate `$trendCert = Test-DvLocalReceiptRoot`."""
+        m = re.search(r"(?s)\$rawTrendLeaf = .*?(?=\$trendCert = Test-DvLocalReceiptRoot)", BASELINE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, "the raw trend-leaf block was not found")
+        return m.group(0)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_the_raw_leaf_judgement_touches_no_file_system(self) -> None:
+        # adversary r6 pass 7 A2 and A3 (introduced, major): the raw-leaf check called [IO.Path]::GetFullPath on the RAW argument, BEFORE the locality refusal. On Windows that expands an 8.3 alias (a `~` in
+        # the text) with GetLongPathNameW, so a UNC `\\host\share\.claude-state\TREND~1.JSL` reached the share before it was refused, and a relative value was resolved against the PROCESS directory (not the
+        # PowerShell location the helper uses) and an unrelated alias there was expanded. The raw spelling is judged by its text alone: no path API, no file-system or location read in that block.
+        block = self.raw_leaf_block()
+        for api in ("GetFullPath", "GetLongPath", "GetShortPath", "[IO.File]", "[IO.Directory]", "FileInfo", "DirectoryInfo", "Test-Path", "Get-Item", "Resolve-Path", "Get-Location", "Convert-Path", "Join-Path"):
+            self.assertNotIn(api, block, f"the raw-leaf judgement must be lexical, it calls {api}")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_raw_leaf_judgement_matches_the_lexical_oracle_on_generated_spellings(self) -> None:
+        # r6 (adversary r6 pass 7 A1/A2/A3, differential test per FIX-ROUND-CLASS-SWEEP-1 item 4): every generated spelling (prefix x leaf) is run through the script's OWN raw-leaf block and compared with an
+        # independent Python oracle of the rule: the last component (split on both separators) is refused when it is empty, `.`, `..`, or ends in a dot or a space (Win32 trims those, so the name is an alias).
+        prefixes = ["C:\\dv\\.claude-state\\", "C:/dv/.claude-state/", "C:\\dv/.claude-state\\", "\\\\?\\C:\\dv\\.claude-state\\", "\\\\?\\C:\\dv\\.claude-state\\sub\\", "rel\\", "rel/", "", "\\\\localhost\\fixture\\.claude-state\\"]
+        leaves = ["trend.jsonl", "", ".", "..", "...", "trend.jsonl.", "trend.jsonl ", "trend.jsonl. ", "trend.jsonl .", "a..b", ".hidden", " lead", "TREND~1.JSL", "SY5D3C~1.DLL", "x.y.", "trend\u2019s.jsonl", "COM1x", "t"]
+        samples = [p + l for p in prefixes for l in leaves if not (p.startswith("\\\\localhost") and "~" in l)]
+        def oracle(s: str) -> str:
+            leaf = re.split(r"[\\/]", s)[-1]
+            return "REFUSE" if leaf in ("", ".", "..") or leaf.endswith((".", " ")) else "ACCEPT"
+        block = self.raw_leaf_block()
+        # the block is run ONCE per sample inside one loop (a per-sample copy of the block overflows the 32K command line)
+        script = (
+            "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+            "$samples = @(" + ", ".join("'" + psq(s) + "'" for s in samples) + ")\n"
+            "foreach ($sample in $samples) {\n"
+            "try { $TrendFile = $sample\n" + block + "\n[Console]::Out.Write('ACCEPT' + [char]10) } catch { [Console]::Out.Write($(if ($_.Exception.Message -like 'STOP USAGE*') { 'REFUSE' } else { 'ERROR ' + $_.Exception.Message }) + [char]10) }\n"
+            "}\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = out.stdout.splitlines()
+        self.assertEqual(len(got), len(samples), out.stdout + out.stderr)
+        mismatches = [(s, g, oracle(s)) for s, g in zip(samples, got) if g != oracle(s)]
+        self.assertEqual(mismatches, [], "script vs oracle (spelling, script, oracle)")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_an_existing_trend_file_named_by_its_8dot3_alias_still_plans(self) -> None:
+        # adversary r6 pass 7 A3 (introduced, major): the raw-leaf check expanded an 8.3 alias with GetLongPathNameW and refused because the expanded leaf differed from the text. A valid file named by its alias
+        # is the same file (the locality helper's own GetFullPath expands it the same way), so it must still plan. Needs 8.3 names on the fixture volume; skipped where the volume has none.
+        import ctypes
+        target = self.state / "baseline-trend-longname-r6.jsonl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, 1024)
+        alias = Path(buf.value).name if n else ""
+        if not alias or alias == target.name:
+            self.skipTest("the fixture volume has no 8.3 alias for the trend file")
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = str(self.state / alias)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("BASELINE_PLAN", p.stdout)
+        self.assertNotIn("must name a file", p.stdout)
 
     # ---------------------------------------------------------------- the cap
     def test_total_wall_clock_cap_kills_a_chain_that_never_returns(self) -> None:
