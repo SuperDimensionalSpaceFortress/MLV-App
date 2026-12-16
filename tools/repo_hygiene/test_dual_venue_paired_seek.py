@@ -1880,30 +1880,59 @@ def loads_refusing_duplicates(text: str) -> object:
     return json.loads(text, object_pairs_hook=pairs)
 
 
+# r7 (adversary pass 8 A2): the JSON type of every criterion metric the tracked legs gate on, as a LITERAL. The evaluator reads a Boolean criterion type-strictly and
+# a numeric one coercively (numeric telemetry 1 satisfies value 1, never true), so the type is part of the measurement; a metric carried by a single spec has no
+# neighbour to be compared with, so the census needs a pin. A metric not listed here is still held to one type and one spelling across the legs.
+METRIC_VALUE_TYPES = {
+    **{m: "bool" for m in ("benchAffinityApplied", "corePartitionTopologyOk", "dualIsoClassAgrees", "lookAssistForced", "partitionLoadApplied", "renderPipeTimed")},
+    **{m: "str" for m in ("appAffinityObserved", "lookFlavorReported", "windowToggleEvidenceReason")},
+    **{m: "float" for m in ("conformSourceFps", "selfHealL1FpsRatio", "selfHealL2FpsRatio", "selfHealL3FpsRatio")},
+    **{m: "int" for m in (
+        "conformAudioSyncRequests", "conformMaxJump", "conformRepeats", "conformTailUnpaintedFrames", "cpuFrames", "exportFramesFailed", "framesExported", "gpuFramesTotal",
+        "profileFramesSucceeded", "rows", "stageFramesSeen", "selfHealPreLaunches", "selfHealSettingsStoreDeleted", "selfHealL4FlagCleared",
+        "windowTogglesAdvanced", "windowTogglesDriven", "windowTogglesKeptPlaying", "windowTogglesRequested",
+        *(f"selfHealL{n}{field}" for n in (1, 2) for field in ("BreakerTrip", "CpuFrames", "CudaFrames", "GpuPreviewFrames", "InjectedFaultCode", "PreLaunchOk",
+                                                                  "RefusedGpuPlaybackRecon", "SafeStartFlag")),
+        *(f"selfHealL3{field}" for field in ("CpuFrames", "CudaFrames", "GpuPreviewFrames", "InjectedFaultCode", "PreLaunchOk", "RefusedGpuPlaybackRecon", "SafeStartFlag",
+                                             "SafeStartRoute")))},
+}
+
+
 def criterion_census_problems(specs: dict) -> list:
     """r7 (adversary pass 7 A1): one criterion VALUE TYPE and one SPELLING per runtime metric, over every spec given (name -> parsed spec)."""
     seen: dict = {}
     spellings: dict = {}
+    pinned_wrong: list = []
     for name, spec in specs.items():
         for role, per_backend in (spec.get("criteria") or {}).items():
             for backend, criteria in per_backend.items():
                 for criterion in criteria:
+                    pinned_name = next((m for m in METRIC_VALUE_TYPES if m.casefold() == criterion["metric"].casefold()), None)
+                    pinned = METRIC_VALUE_TYPES.get(pinned_name)
+                    if pinned_name is not None and pinned_name != criterion["metric"]:
+                        pinned_wrong.append(f"{name}:{role}.{backend} {criterion['metric']!r} is a respelling of the pinned {pinned_name!r}")
+                    if pinned is not None and type(criterion["value"]).__name__ != pinned:
+                        pinned_wrong.append(f"{name}:{role}.{backend} {criterion['metric']}={criterion['value']!r} is {type(criterion['value']).__name__}, pinned {pinned}")
                     folded = criterion["metric"].casefold()
                     spellings.setdefault(folded, set()).add(criterion["metric"])
                     seen.setdefault(folded, {}).setdefault(type(criterion["value"]).__name__, []).append(f"{name}:{role}.{backend}")
-    return ([f"{metric}: types {sorted(types)}" for metric, types in seen.items() if len(types) > 1]
+    return (pinned_wrong + [f"{metric}: types {sorted(types)}" for metric, types in seen.items() if len(types) > 1]
             + [f"{metric}: spellings {sorted(names)}" for metric, names in spellings.items() if len(names) > 1])
 
 
-Q1_LOOK_NAME = re.compile(r"m16-1243-q1-cpu-look-(?:paired-|sameframe-)?(fullscreen|windowed)-s(\d)")
+Q1_LOOK_PREFIX = "m16-1243-q1-cpu-look-"
+Q1_LOOK_NAME = re.compile(r"m16-1243-q1-cpu-look-(?:paired-|sameframe-)?(fullscreen|windowed)-s([1-9][0-9]*)")
 
 
 def scale_name_problems(specs: dict) -> list:
     """r7 (adversary pass 7 A2): every Q1 look spec the runner binds, in any folder under legs/, asks for the scale and display mode its own name says."""
     out = []
     for rel, spec in specs.items():
-        match = Q1_LOOK_NAME.fullmatch(Path(rel).stem)
-        if match and (spec.get("scaleFactor"), spec.get("displayMode")) != (int(match.group(2)), match.group(1)):
+        stem = Path(rel).stem
+        match = Q1_LOOK_NAME.fullmatch(stem)
+        if match is None and stem.startswith(Q1_LOOK_PREFIX):
+            out.append(f"{rel}: a Q1 look name that is not the name grammar (an unrecognised name is never skipped)")
+        elif match and (spec.get("scaleFactor"), spec.get("displayMode")) != (int(match.group(2)), match.group(1)):
             out.append(f"{rel}: scaleFactor {spec.get('scaleFactor')!r} displayMode {spec.get('displayMode')!r}")
     return out
 
@@ -2070,6 +2099,44 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
         nested["published/m16-1243-q1-cpu-look-paired-windowed-s1.json"] = json.loads(json.dumps(specs["m16-1243-q1-cpu-look-paired-windowed-s4.json"]))
         self.assertNotEqual(scale_name_problems(nested), [], "a nested ...-s1 spec holding scale 4 must be refused")
         self.assertEqual([p.relative_to(LEGS).as_posix() for p in leg_spec_files() if p.parent != LEGS], [], "legs/ is flat: no runner-bound spec in a subfolder")
+
+    def test_r7_p8_a1_a_q1_look_name_is_either_a_recognised_scale_name_or_refused(self) -> None:
+        """Adversary pass 8 A1: a flat m16-1243-q1-cpu-look-paired-windowed-s16.json holding scale 4 slipped past a single-digit name pattern (the row was dropped,
+        the count stayed ten). Any spec under the Q1 look prefix must match the whole name grammar (any number of digits) and then ask for that scale."""
+        specs = self.tracked_specs()
+        base = specs["m16-1243-q1-cpu-look-paired-windowed-s4.json"]
+        for name in ("m16-1243-q1-cpu-look-paired-windowed-s16.json", "m16-1243-q1-cpu-look-paired-windowed-s1.json", "m16-1243-q1-cpu-look-paired-windowed-sX.json",
+                     "m16-1243-q1-cpu-look-paired-windowed.json", "m16-1243-q1-cpu-look-paired-windowed-s04.json"):
+            with self.subTest(name=name):
+                mutated = dict(specs)
+                mutated[name] = json.loads(json.dumps(base))
+                self.assertNotEqual(scale_name_problems(mutated), [], f"{name} holds scale 4 and must be refused")
+        right = dict(specs)
+        right["m16-1243-q1-cpu-look-paired-windowed-s16.json"] = dict(json.loads(json.dumps(base)), scaleFactor=16)
+        self.assertEqual(scale_name_problems(right), [], "an honest two-digit scale name is admitted")
+
+    def test_r7_p8_a2_a_pinned_metric_keeps_its_pinned_json_type_even_when_one_spec_alone_carries_it(self) -> None:
+        """Adversary pass 8 A2: partitionLoadApplied appears in ONE spec, so replacing its Boolean true with numeric 1 in every criterion left no second type to
+        compare and the evaluator then accepted numeric telemetry 1. METRIC_VALUE_TYPES pins every tracked metric's value type, so the census needs no neighbour."""
+        specs = self.tracked_specs()
+        seen = {c["metric"] for spec in specs.values() for per in (spec.get("criteria") or {}).values() for crits in per.values() for c in crits}
+        self.assertEqual(sorted(seen - set(METRIC_VALUE_TYPES)), [], "a new metric: add its value type to METRIC_VALUE_TYPES")
+        for name, metric, value in (("m16-1243-partition-b2-pcore-eload-unpaced-windowed-s1.json", "partitionLoadApplied", 1),
+                                    ("m16-1243-partition-b2-pcore-eload-unpaced-windowed-s1.json", "partitionLoadApplied", "true"),
+                                    ("m16-1243-speed.json", "cpuFrames", False)):
+            with self.subTest(spec=name, metric=metric, value=value):
+                mutated = {k: json.loads(json.dumps(v)) for k, v in specs.items()}
+                hits = [c for per in mutated[name]["criteria"].values() for crits in per.values() for c in crits if c["metric"] == metric]
+                self.assertTrue(hits)
+                for criterion in hits:
+                    criterion["value"] = value
+                self.assertNotEqual(criterion_census_problems(mutated), [], f"{metric} as {value!r} must be refused")
+        # a metric carried by one spec respelt everywhere in it (no second spelling to compare) is the pinned metric under another name
+        mutated = {k: json.loads(json.dumps(v)) for k, v in specs.items()}
+        for criterion in (c for per in mutated["m16-1243-partition-b2-pcore-eload-unpaced-windowed-s1.json"]["criteria"].values() for crits in per.values() for c in crits):
+            if criterion["metric"] == "partitionLoadApplied":
+                criterion["metric"], criterion["value"] = "PARTITIONLOADAPPLIED", 1
+        self.assertNotEqual(criterion_census_problems(mutated), [], "a respelt single-spec metric must be refused")
 
     @staticmethod
     def criteria_slots(spec: dict):
