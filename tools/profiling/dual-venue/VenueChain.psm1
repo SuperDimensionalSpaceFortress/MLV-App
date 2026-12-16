@@ -915,13 +915,27 @@ function Get-VenueSupplementarySpecSkip {
     # verbatim and the receipt validator binds it to the committed spec's backends ordinally (DualVenueRunner.psm1 LEG_SPEC_MISMATCH), so a backend that matches only when
     # letter case is ignored (cpu against a spec's ["CPU"]) can never yield valid evidence and takes no claim or probe. The chain hands this helper the canonical spelling
     # (Invoke-VenueChain.ps1 maps -Backend CPU to cpu before planning), which is what closed A8: a CPU chain is offered exactly where a cpu chain is.
-    if ($backends.Count -gt 0 -and $backends -cnotcontains $b) { return 'BACKEND_NOT_IN_SPEC' }
+    # r1 continuation (adversary A1 on 671d374b): `-cnotcontains` was not ordinal. It converts the right side to each element's type (backends:[true] held 'cpu') and compares
+    # strings by culture, which ignores U+00AD (backends:["c­pu"] held 'cpu'). A member is now a STRING element equal to the backend byte for byte.
+    if ($backends.Count -gt 0 -and @($backends | Where-Object { $_ -is [string] -and [string]::Equals($_, [string]$b, [StringComparison]::Ordinal) }).Count -eq 0) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary -and $b) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     if ($null -eq $block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
     # r1 (adversary A3 on a08e84db): the block is a JSON LIST of criterion objects ([] is the informational list). null, a scalar, an object or a list holding a non-object
     # ([null]) is no criteria list: Test-DvCriteria drops the nulls and would grade such a leg informational, so it is never offered (and takes no claim or probe)
     if ($block.Value -isnot [array] -or @($block.Value | Where-Object { $_ -isnot [System.Management.Automation.PSCustomObject] }).Count -gt 0) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    # r1 continuation (adversary A2 on 671d374b): each object must be a criterion Test-DvCriteria can grade. A missing value read as 0 and passed `gt`; an object value threw
+    # in its [double] conversion after the claim and probe. A criterion is {metric: non-blank string, op: eq|ne|gt|ge|lt|le, value: present}, where value is a number for
+    # gt|ge|lt|le and a string, boolean or number for eq|ne (the shapes every committed spec uses). Anything else is no criteria list.
+    foreach ($c in @($block.Value)) {
+        $m = $c.PSObject.Properties['metric']; $o = $c.PSObject.Properties['op']; $v = $c.PSObject.Properties['value']
+        if ($null -eq $m -or $m.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v -or $null -eq $v.Value) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+        $num = ($v.Value -is [int] -or $v.Value -is [long] -or $v.Value -is [double] -or $v.Value -is [decimal] -or $v.Value -is [System.Numerics.BigInteger])
+        # [Array]::IndexOf compares strings ordinally (-cin would compare by culture, as A1 found for the backend)
+        if ([Array]::IndexOf([string[]]@('gt', 'ge', 'lt', 'le'), [string]$o.Value) -ge 0) { if (-not $num) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+        elseif ([Array]::IndexOf([string[]]@('eq', 'ne'), [string]$o.Value) -ge 0) { if (-not ($num -or $v.Value -is [string] -or $v.Value -is [bool])) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+        else { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    }
     $null
 }
 

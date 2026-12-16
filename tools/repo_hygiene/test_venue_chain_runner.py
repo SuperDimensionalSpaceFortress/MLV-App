@@ -2975,7 +2975,11 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertEqual([l for l in log if "BACKEND_NOT_IN_SPEC" in l], [], log)
                 self.assertEqual(len([l for l in log if " SUPPLEMENTARY_RAN " in l]), 1, log)
                 self.assertEqual(blog.read_text(encoding="utf-8").splitlines(), ["sp-a.json bachelor [cpu]", "sp-a.json ultra-magnus [cpu]"])
-                self.assertTrue(all(" backend=cpu" in l for l in log if " SUPPLEMENTARY_RUN " in l or " RUN verdict=" in l), log)
+                # r1 continuation (adversary A6 on 671d374b): both records must be there, or the all() below is vacuous
+                runs = [l for l in log if " SUPPLEMENTARY_RUN " in l or " RUN verdict=" in l]
+                self.assertEqual(len([l for l in runs if " SUPPLEMENTARY_RUN " in l]), 1, log)
+                self.assertEqual(len([l for l in runs if " RUN verdict=" in l]), 1, log)
+                self.assertTrue(all(" backend=cpu" in l for l in runs), log)
                 self.leg_log.unlink(missing_ok=True)
 
     def test_r1_adv_a1_an_entry_that_cannot_be_offered_lists_no_ultra_magnus_strip_in_the_census(self) -> None:
@@ -3014,6 +3018,98 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 for backend in ("cpu", ""):
                     got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend '{backend}'; if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
                     self.assertEqual(got, want, backend)
+
+    def _skip_many(self, rows: list) -> list:
+        """One pwsh for many (spec dict, PowerShell -Backend expression) rows: each row's Get-VenueSupplementarySpecSkip result ('NONE' for $null)."""
+        lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking"]
+        for i, (spec, backend_expr) in enumerate(rows):
+            p = self.case / f"many-{len(list(self.case.glob('many-*')))}-{i}.json"
+            p.write_text(json.dumps(spec), encoding="utf-8")
+            lines.append(f"$r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend ({backend_expr}); if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
+        return pwsh_text("; ".join(lines)).splitlines()
+
+    def test_r1c_adv_a1_supplementary_membership_is_byte_for_byte_over_string_elements(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 continuation (adversary A1 on 671d374b): `-cnotcontains` coerced the backend to each element's type (backends:[true] held 'cpu')
+        and compared strings by culture, ignoring U+00AD (backends:["c\\u00adpu"] held 'cpu'), so the chain took an ultra-magnus claim and probe for a receipt the validator
+        refuses. Membership is now an ordinal match against a string element."""
+        def spec(backends: list, key: str = "cpu") -> dict:
+            return {**SUPP_SPEC_BASE, "legId": "a1c", "backends": backends, "criteria": {"acceptance": {key: []}, "supplementary": {key: []}}}
+        shy = "('c' + [char]0x00AD + 'pu')"
+        rows = [
+            (spec([True]), "'cpu'"), (spec([True]), "''"), (spec([1]), "'1'"),
+            (spec(["c­pu"]), "'cpu'"), (spec(["cpu"]), shy), (spec(["cpu"]), "'CPU'"),
+            (spec(["cpu"]), "'cpu'"), (spec(["cuda", "cpu"]), "'cpu'"), (spec(["cpu"]), "''"),   # controls: an exact string member is offered
+        ]
+        want = ["BACKEND_NOT_IN_SPEC"] * 6 + ["NONE"] * 3
+        self.assertEqual(self._skip_many(rows), want)
+
+    def test_r1c_adv_a1_a_chain_never_claims_ultra_magnus_for_a_boolean_or_soft_hyphen_backend(self) -> None:
+        """The chain-level form of A1: a cpu chain over backends:[true] or ["c\\u00adpu"] runs its Bachelor leg as before (the leg's own -notin is out of this card) but takes no
+        ultra-magnus claim or probe: one typed BACKEND_NOT_IN_SPEC skip."""
+        for i, backends in enumerate(([True], ["c­pu"])):
+            with self.subTest(backends=backends):
+                p = self.case / f"a1c-{i}.json"
+                p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": f"a1c{i}", "backends": backends, "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+                rd = self.case / f"lane-A1C-{i}"
+                r = self.run_chain(rd, [p], "-Backend", "cpu", "-SupplementaryHeldSec", "0")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("ultra-magnus", [v for _, v, _ in self.starts()])
+                skip = [l for l in self.chain_log(rd) if " SUPPLEMENTARY_SKIPPED " in l]
+                self.assertEqual(len(skip), 1, skip)
+                self.assertIn("reason=BACKEND_NOT_IN_SPEC", skip[0])
+                self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [])
+                self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+
+    def test_r1c_adv_a2_every_supplementary_criterion_is_one_test_dvcriteria_can_grade(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 continuation (adversary A2 on 671d374b): a criterion object with no value (read as 0, so `gt` passed) or an object value
+        (thrown in Test-DvCriteria's [double] after the claim and probe) passed the list check. A criterion is {metric: non-blank string, op: eq|ne|gt|ge|lt|le, value present},
+        value a number for an ordered op and a string, boolean or number for eq|ne."""
+        def spec(*crits: dict) -> dict:
+            return {**SUPP_SPEC_BASE, "legId": "a2c", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": list(crits)}}}
+        ok = {"metric": "lookAssistForced", "op": "eq", "value": True}
+        bad = [
+            {"metric": "lookAssistForced", "op": "gt"},                 # the adversary's input: no value
+            {"metric": "lookAssistForced", "op": "gt", "value": {}},   # its second case: an object value
+            {"metric": "m", "op": "eq", "value": {}}, {"metric": "m", "op": "eq", "value": []}, {"metric": "m", "op": "eq", "value": [1]},
+            {"metric": "m", "op": "eq", "value": None}, {"metric": "m", "op": "gt", "value": "5"}, {"metric": "m", "op": "le", "value": True},
+            {"metric": "m", "value": 1}, {"metric": "m", "op": "between", "value": 1}, {"metric": "m", "op": "GT", "value": 1},
+            {"metric": "m", "op": "g­t", "value": 1}, {"metric": "m", "op": 1, "value": 1}, {"op": "eq", "value": 1},
+            {"metric": "", "op": "eq", "value": 1}, {"metric": " ", "op": "eq", "value": 1}, {"metric": 7, "op": "eq", "value": 1},
+        ]
+        good = [ok, {"metric": "m", "op": "gt", "value": 0}, {"metric": "m", "op": "ge", "value": 1.5}, {"metric": "m", "op": "lt", "value": -3},
+                {"metric": "m", "op": "le", "value": 0.25}, {"metric": "m", "op": "eq", "value": "x"}, {"metric": "m", "op": "ne", "value": 3},
+                {"metric": "m", "op": "ne", "value": False}, {"metric": "m", "op": "eq", "value": ""}]
+        rows = [(spec(c), "'cpu'") for c in bad] + [(spec(ok, c), "'cpu'") for c in bad] + [(spec(c), "'cpu'") for c in good] + [(spec(*good), "''")]
+        want = ["NO_SUPPLEMENTARY_CRITERIA"] * (2 * len(bad)) + ["NONE"] * (len(good) + 1)
+        self.assertEqual(self._skip_many(rows), want)
+
+    def test_r1c_adv_a2_a_chain_takes_no_claim_for_a_criterion_without_a_value(self) -> None:
+        """The chain-level form of A2, on the adversary's input: supplementary.cpu = [{metric: lookAssistForced, op: gt}] is one NO_SUPPLEMENTARY_CRITERIA skip, no claim or probe."""
+        p = self.case / "a2c.json"
+        p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "a2c", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": [{"metric": "lookAssistForced", "op": "gt"}]}}}), encoding="utf-8")
+        rd = self.case / "lane-A2C"
+        r = self.run_chain(rd, [p], "-Backend", "cpu", "-SupplementaryHeldSec", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"])
+        skip = [l for l in self.chain_log(rd) if " SUPPLEMENTARY_SKIPPED " in l]
+        self.assertEqual(len(skip), 1, skip)
+        self.assertIn("reason=NO_SUPPLEMENTARY_CRITERIA", skip[0])
+        self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [])
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+
+    def test_r1c_every_committed_supplementary_block_is_still_offered(self) -> None:
+        """Control for the A2 shape check: every committed leg spec's supplementary block, for each backend the spec lists, is still a block the chain offers."""
+        lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking", "$bad = [System.Collections.Generic.List[string]]::new(); $n = 0"]
+        lines.append(f"foreach ($f in Get-ChildItem -LiteralPath '{DV}' -Recurse -Filter *.json) {{ $j = try {{ [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json -ErrorAction Stop }} catch {{ $null }}; "
+                     "if ($null -eq $j -or $null -eq $j.criteria -or $null -eq $j.criteria.supplementary -or $null -eq $j.backends) { continue }; "
+                     "foreach ($b in @($j.backends)) { if ($null -eq $j.criteria.supplementary.PSObject.Properties[[string]$b]) { continue }; $n++; "
+                     "$r = Get-VenueSupplementarySpecSkip -SpecPath $f.FullName -Backend ([string]$b); if ($null -ne $r) { $bad.Add(\"$($f.Name) $b $r\") } } }")
+        lines.append("\"n=$n\"; $bad")
+        out = pwsh_text("; ".join(lines)).splitlines()
+        self.assertGreater(int(out[0].split("=")[1]), 50, out[:3])
+        self.assertEqual(out[1:], [])
 
     def test_bounded_process_kills_a_child_past_its_timeout(self) -> None:
         t0 = time.time()
