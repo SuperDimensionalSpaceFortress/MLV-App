@@ -461,9 +461,24 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     total past that sum on more than a tenth of the frames (the bracket's entry and exit time is outside the worker's clock, so that direction is a systematic-gap rule: one scheduler
     pause in a few frames does not void a run), or a frame's worker `llrawproc_total_ms` (when published) apart from that sum either way (one clock, an exact identity). Same
     tolerance as every pair (5 % + 1 ms, with the one 4e-7 ms epsilon described below). A frame with no `llrawproc_ms` is not judged against it (a stage the
-    app did not run is permitted absent). A frame without all eight figures is still held to the ones it carries: they are a **lower bound** on the sum, so they must fit inside
+    app did not run is permitted absent: the whole llrawproc group may be absent). **Typed absence rule (`EXPORT-CDNG-TOTAL-CONTAINMENT-2` R1):** beside the bracket the eight sum members
+    are not optional. `dng.c` writes them on every frame that carries `llrawproc_ms`: each of the four bracket sites calls `export_profile_note_llrawproc_breakdown` right after
+    `export_profile_stage_end(..., EXPORT_PROFILE_LLRAWPROC, ...)`, `export_profile_stage_set` sets the stage-mask bit for a 0 value too, and the per-frame writer emits every masked stage.
+    So a successful frame that carries `llrawproc_ms` and lacks the **property** of one of the seven timed children or `llrawproc_other_ms` is `EXPORT_STAGE_SUM_UNDERIVABLE`
+    (`k of n frame(s) that carry llrawproc_ms lack <fields> (first: frame_index <i> lacks <field>)`): "the bracket is longer than its children" cannot be judged there and is never
+    taken as passed, the absent member is never imputed as 0, and the frame is not counted among the judged frames of the tenth rule. Like every evidence problem it makes the
+    outcome `INVALID` through `Get-DvExportOutcome`, at write and in the receipt re-derivation. A member that is present but not a conforming timing is `EXPORT_RECORD_INVALID` only
+    (not counted again); `llrawproc_total_ms` stays optional. The readers of these members: `Get-DvExportCdngTotalFrameProblems` (per frame), the published rows
+    `stages.rows.llrawproc_*` (an absent member's row is `samples = 0`, `meanMs = null`), the mean sum groups (upper direction only, unaffected), and `Test-DvExportReceiptValid`'s
+    `METRICS_NOT_FROM_EVIDENCE` stage-table equality. A frame without all eight figures is still held to the ones it carries: they are a **lower bound** on the sum, so they must fit inside
     `llrawproc_ms` and inside the worker total (`EXPORT_STAGE_SUM_MISMATCH`); only "the total is longer than its children" needs all eight. A **present** `llrawproc_total_ms` is
-    schema-checked like every timing (a string, null, array, boolean, negative or over-the-24 h-ceiling value is `EXPORT_RECORD_INVALID`, never read as absent). A published worker total is also **inside the `llrawproc_ms` bracket that wraps the
+    schema-checked like every timing (a string, null, array, boolean, negative or over-the-24 h-ceiling value is `EXPORT_RECORD_INVALID`, never read as absent). (`EXPORT-CDNG-TOTAL-CONTAINMENT-2`
+    R2 / R3) The three export JSON documents are also read through the strict reader (`ConvertFrom-DvStrictJsonBytes`, via `Get-DvExportStrictJsonRefusal`) on the same text, because
+    `ConvertFrom-Json` keeps only the last of two same-name members: a document that names a member twice in one object (or that System.Text.Json does not accept) is not read, typed in its
+    own family: `export-profile.json` `EXPORT_RECORD_INVALID`, `output-manifest.json` `EXPORT_OUTPUT_MISMATCH`, `export/summary.json` `EVIDENCE_UNPARSABLE` (the writer and the
+    validator alike). Every JSON number a profile frame record holds in a `*_ms` member must have the raw form `dng.c` prints (`%.6f`: `^[0-9]{1,12}(\.[0-9]{1,9})?$`, no sign, no
+    exponent), or it is `EXPORT_RECORD_INVALID: ... <field> is not in the writer's number form` (`-1e-400` parses to `-0` and passed the sign check). A `[decimal]` timing (the stage
+    log's exact figure, and a frame's exact sum of a stage's records) is held to 0 and the 24 h ceiling as a decimal, never after a `[double]` cast. A published worker total is also **inside the `llrawproc_ms` bracket that wraps the
     worker call** (inside `producer_frame_ms` when there is no bracket): `EXPORT_STAGE_CONTAINMENT_MISMATCH`. Every containment comparison (means, disjoint groups, pairs, the wall, each frame) is made in
     unrounded decimal arithmetic on exact decimal means against the exact limit (5 % + 1 ms) plus ONE epsilon of 4e-7 ms, four tenths of the 1e-6 ms the writers emit (the published rows keep their
     6-place means and the 6-place `wallSeconds`, but the gate never rounds the limit and the figure to that precision first: that let an overrun of a full emitted increment read PASS; the wall limit is
