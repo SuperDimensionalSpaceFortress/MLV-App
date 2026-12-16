@@ -21,7 +21,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <unordered_set>
 #include <vector>
 
 namespace dynamic_prewarm
@@ -96,13 +95,15 @@ struct DeferredRecords
     int overflowDone = 0;
     PassStats overflow; // sums and maxima of the folded passes; meaningful only when overflowCount > 0
 
+    // The whole bound is reserved when the list is made, so add() never allocates: an add after a completing slice's last
+    // clock sample is a copy (adversary r7 pass on 675a9352, A2, and pass on 4e735d78, A2: the flush swaps a NEW list into the
+    // member, and that list is reserved here too, on the paused flush path).
+    DeferredRecords( void ) { records.reserve( kMaxRecords ); }
+
     void add( const PassStats &pass )
     {
         if( records.size() < kMaxRecords )
         {
-            // The whole bound at once: an add after a completing slice's last clock sample is a copy, never a reallocation
-            // (adversary r7 pass on 675a9352, A2).
-            if( records.capacity() < kMaxRecords ) records.reserve( kMaxRecords );
             records.push_back( pass );
             return;
         }
@@ -229,6 +230,11 @@ inline StaleBaseAction staleBaseAction( bool staleBase, bool baseEnabled, bool p
 class Slicer
 {
 public:
+    // The visited set is a vector whose storage is kept across passes (adversary r7 pass on 4e735d78, A3): resetting it when a
+    // pass is abandoned or completed is constant time and frees nothing, so that bookkeeping never runs a per-key cleanup past
+    // the deadline. A pass visits at most maxTuples keys (248 in MainWindow), so a linear lookup is short.
+    Slicer( void ) { m_seen.reserve( 256 ); }
+
     using Clock = std::function<double()>;           // monotonic milliseconds
     using TupleAt = std::function<Tuple( int frame )>;
     using Build = std::function<bool( const Tuple & )>; // returns true when an entry was actually built
@@ -278,6 +284,7 @@ public:
             m_epoch = epoch;
             m_nextFrame = 0;
             m_seen.clear();
+            if( m_seen.capacity() < maxTuples ) m_seen.reserve( maxTuples );
             m_hasPending = false;
             m_completionPending = false;
             m_stats = PassStats();
@@ -312,7 +319,8 @@ public:
         {
             // The bounds of this call exclude the pending tuple (its frame, or the tuple cap; adversary r2 pass 3, A5 and pass 4,
             // A6): drop it unbuilt and unvisited.
-            m_seen.erase( tupleKey( m_pending ) );
+            const auto pendingKey = std::find( m_seen.begin(), m_seen.end(), tupleKey( m_pending ) );
+            if( pendingKey != m_seen.end() ) m_seen.erase( pendingKey );
             m_hasPending = false;
         }
         if( m_hasPending )
@@ -339,11 +347,11 @@ public:
             ++unitsThisSlice;
             ++m_nextFrame;
             const uint64_t key = tupleKey( t );
-            if( m_seen.count( key ) )
+            if( std::find( m_seen.begin(), m_seen.end(), key ) != m_seen.end() )
             {
                 continue;
             }
-            m_seen.insert( key );
+            m_seen.push_back( key );
             if( pastBudget() )
             {
                 m_pending = t;
@@ -356,9 +364,9 @@ public:
             if( build( t ) ) ++m_stats.built;
         }
         m_stats.tuples = static_cast<int>( m_seen.size() );
-        // Completing the pass is a unit too (adversary r7 pass on 675a9352, A2): it frees the visited set (up to maxTuples keys)
-        // and hands the record to the caller, which then stores the prewarmed digest and queues the record (an append into
-        // storage DeferredRecords reserved ahead). While playing it starts only before the deadline, like a build: a walk that
+        // Completing the pass is a unit too (adversary r7 pass on 675a9352, A2): it resets the visited set and hands the record
+        // to the caller, which then stores the prewarmed digest and queues the record (a copy into storage DeferredRecords
+        // reserved when it was made). While playing it starts only before the deadline, like a build: a walk that
         // ended past it leaves the completion to the next call, which does it before anything else (its setup counted, as for
         // any unit). That call did a unit, so it is a slice of the pass. The slice time is sampled after the completion, so the
         // record holds it.
@@ -478,7 +486,7 @@ private:
     uint64_t m_digest = 0;
     uint64_t m_epoch = 0;
     int m_nextFrame = 0;
-    std::unordered_set<uint64_t> m_seen;
+    std::vector<uint64_t> m_seen; // the keys the pass in progress visited, in walk order (storage kept across passes)
     PassStats m_stats;
 };
 

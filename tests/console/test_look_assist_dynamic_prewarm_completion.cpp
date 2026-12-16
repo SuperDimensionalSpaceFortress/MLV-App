@@ -8,6 +8,7 @@
 #include "DynamicGpuConfigPrewarmSlicer.h"
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 using dynamic_prewarm::PassStats;
@@ -156,4 +157,35 @@ TEST(LookAssistDynamic, PrewarmCompletionStartsBeforeTheDeadlineAcrossTheSetupBu
     }
     ASSERT_EQ( 990, points );
     ASSERT_EQ( 0, completionsPastDeadline );
+}
+
+TEST(LookAssistDynamic, PrewarmDeferredRecordAppendNeverAllocates)
+{
+    // Adversary r7 pass on 4e735d78, A2, its literal input: the first completed pass after a paused flush, Play checked. The
+    // flush swapped a NEW list into the member (MainWindow::flushDynamicGpuConfigPrewarmRecords), and 4e735d78 reserved the
+    // bound on the first add, after the completing slice's last clock sample. The list must hold its whole bound from the
+    // moment it is made, so every add up to the bound is a copy into storage that never moves.
+    dynamic_prewarm::DeferredRecords member;
+    ASSERT_TRUE( member.records.capacity() >= dynamic_prewarm::DeferredRecords::kMaxRecords );
+    PassStats p;
+    p.done = true;
+    member.add( p );
+    {
+        dynamic_prewarm::DeferredRecords waiting; // the flush's swap
+        std::swap( waiting, member );
+        ASSERT_EQ( static_cast<size_t>( 1 ), waiting.records.size() );
+    }
+    ASSERT_TRUE( member.empty() );
+    ASSERT_TRUE( member.records.capacity() >= dynamic_prewarm::DeferredRecords::kMaxRecords );
+    member.add( p );
+    const PassStats *storage = member.records.data();
+    for( size_t i = 1; i < dynamic_prewarm::DeferredRecords::kMaxRecords; ++i )
+    {
+        member.add( p );
+        ASSERT_TRUE( member.records.data() == storage );
+    }
+    member.add( p ); // past the bound: folded, no growth
+    ASSERT_EQ( static_cast<size_t>( dynamic_prewarm::DeferredRecords::kMaxRecords ), member.records.size() );
+    ASSERT_TRUE( member.records.data() == storage );
+    ASSERT_EQ( 1, member.overflowCount );
 }

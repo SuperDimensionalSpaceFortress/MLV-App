@@ -341,7 +341,8 @@ TEST(LookAssistDynamic, PrewarmSliceBoundHoldsAcrossTheBudgetBuildAndEvaluationC
     //   - a call whose setup is under budget makes progress (a frame or a build), and every call but the last runs at least to
     //     the budget;
     //   - with free evaluations the call count is exactly ceil(248 / entriesPerSlice), entriesPerSlice =
-    //     max(1, ceil((budget - setup) / cost)), which pins the scaling of calls against budget, setup and cost;
+    //     max(1, ceil((budget - setup) / cost)), plus one completing call when the last slice reached the deadline (248 a
+    //     multiple of entriesPerSlice; r7), which pins the scaling of calls against budget, setup and cost;
     //   - setup >= budget: three such calls do nothing, then calls with no setup finish the pass;
     //   - the built tuples equal the single not-playing pass, in order.
     const double buildCosts[] = { 0.25, 4.0, 68.0, 85.0 };
@@ -421,7 +422,12 @@ TEST(LookAssistDynamic, PrewarmSliceBoundHoldsAcrossTheBudgetBuildAndEvaluationC
                         const double perSliceRaw = std::ceil( room / costMs );
                         const int entriesPerSlice = std::max( 1, static_cast<int>( perSliceRaw ) );
                         const int expectedCalls = static_cast<int>( ( kMaxTuples + entriesPerSlice - 1 ) / entriesPerSlice );
-                        ASSERT_EQ( expectedCalls + starvedCalls, calls );
+                        // Completing the pass is a unit (adversary r7 pass on 675a9352, A2): when the last slice builds a full
+                        // entriesPerSlice (248 is a multiple of it) its walk ends at or past the deadline and ONE more call
+                        // completes the pass; otherwise the last slice ends before the deadline and completes it (adversary r7
+                        // pass on 4e735d78, A1: budget 0.5, build 0.25, setup 0 -> 124 build slices + 1).
+                        const int completionCall = ( static_cast<int>( kMaxTuples ) % entriesPerSlice == 0 ) ? 1 : 0;
+                        ASSERT_EQ( expectedCalls + completionCall + starvedCalls, calls );
                     }
                     ASSERT_EQ( reference.size(), built.size() );
                     for( size_t i = 0; i < reference.size(); ++i )

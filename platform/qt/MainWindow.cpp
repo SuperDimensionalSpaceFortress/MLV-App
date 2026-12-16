@@ -26895,7 +26895,7 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
         },
         [&prewarmElapsedMs]() { return prewarmElapsedMs(); } );
     // The completion was a unit the slice admitted and timed (adversary r7 pass on 675a9352, A2); after it only this store and
-    // the record's append (a copy into storage reserved ahead while playing) remain.
+    // the record's append (a copy into storage DeferredRecords reserved when it was made, so it never allocates) remain.
     if( step.passComplete )
     {
         m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
