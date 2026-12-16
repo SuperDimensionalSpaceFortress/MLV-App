@@ -2368,6 +2368,16 @@ class LogRecordBodyParityTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"A Look Assist record was unreadable \(the gate could not read the record body", block)), 1)
         self.assertRegex(src, r"playback_smoke\.gl_probe row\(s\) were unreadable \(the gate could not read the record body")
 
+    def test_red_r5_a3_a_probe_name_inside_a_later_field_value_is_no_probe(self) -> None:
+        """adversary A3 on d249ad9b, its input: a screenshot row whose quoted path holds `playback_smoke.gl_probe` (spaces on both sides) and whose
+        tail is unreadable counted as an unreadable probe, so a requested GL validation failed although the one real probe was readable."""
+        shot = ('[2026-12-15T12:00:20.001Z] [INFO] [0x1a2b] interaction_trace event=gui_smoke.screenshot path="C:/shots/day playback_smoke.gl_probe take.png" '
+                "width=1920 height=1080 method=app_internal_gl_viewport_grab bytes=42 frame=7 serial=9 generation=1 (C:/src/MainWindow.cpp:")
+        probe = "[2026-12-15T12:00:20.000Z] [INFO] [0x1a2b] playback_smoke.gl_probe session=7 index=1 active=1 parity_match=1 (C:/src/MainWindow.cpp:7920)"
+        got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ Test-GuiSmokeLogRecordEventIs -Line ([string]$l) -EventName 'playback_smoke.gl_probe' }})",
+                        [shot, probe, "playback_smoke.gl_probe session=7", "playback_smoke.gl_probe_detail session=7 input_hash=a"])
+        self.assertEqual(got, [False, True, True, False])
+
     # TB-01: the scan must be linear in the number of body groups. Root cause measured on 310c6f48: Regex.Match(string, int) and
     # [string]::CompareOrdinal(strA, indexA, strB, indexB, length) cost O(line length) per call in this runtime, so a line of n groups cost O(n^2).
     # The pin is a scaling RATIO across every input class (time at n and 4n, best of 3), never one wall-clock cap.

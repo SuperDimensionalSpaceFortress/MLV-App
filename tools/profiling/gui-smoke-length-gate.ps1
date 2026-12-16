@@ -848,6 +848,12 @@ function Test-GuiSmokeLogRecordEventIs {
     $at = $Line.IndexOf($EventName, [StringComparison]::Ordinal)
     if ($at -lt 0) { return $false }
     if ($at -gt 0 -and -not [char]::IsWhiteSpace($Line[$at - 1])) { return $false }
+    # r5 (adversary A3 on d249ad9b): a record name is printed before any field, so a `=` or a quote ahead of it (the log prefix `[utc] [LEVEL] [0x..]`
+    # has neither) means the text is a later field's value: `gui_smoke.screenshot path="C:/shots/day playback_smoke.gl_probe take.png"` is no probe
+    $ahead = $Line.IndexOf('=', [StringComparison]::Ordinal)
+    if ($ahead -ge 0 -and $ahead -lt $at) { return $false }
+    $ahead = $Line.IndexOf('"', [StringComparison]::Ordinal)
+    if ($ahead -ge 0 -and $ahead -lt $at) { return $false }
     $end = $at + $EventName.Length
     $end -eq $Line.Length -or $Line[$end] -ceq [char]' '
 }
