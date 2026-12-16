@@ -1130,10 +1130,13 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
             except OSError:
                 raise Refusal("STAGING_LEFTOVER", f"{session} has a staging file from a failed issue that cannot be "
                                                   "removed yet") from None
-    # written and synced under a private staging name, checked, and only then given its name by one atomic step that
-    # never replaces: on Windows a rename (no second name, nothing left behind); elsewhere a link, then the staging
-    # name is removed, and if it cannot be, the challenge is withdrawn. A failed write never leaves a challenge.
+    # written and synced under a private staging name, checked, and only then given its name by one atomic rename. A
+    # file never gets a second name (OWNER-FOOTAGE-NO-HARDLINK-1) and an existing challenge is never replaced: on
+    # Windows the rename itself refuses an existing destination; elsewhere the name is first claimed by an exclusive
+    # create (the claim is this issuer's own empty file, which a reader refuses as malformed), then the staging file
+    # is renamed over that claim. A failed write never leaves a challenge, and a failed rename withdraws the claim.
     fd, staging = tempfile.mkstemp(prefix="." + session + ".", suffix=".issuing", dir=str(real))
+    claimed = published = False
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write((json.dumps(doc) + "\n").encode("utf-8"))
@@ -1145,19 +1148,19 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
             if os.name == "nt":
                 os.rename(staging, path)          # refuses an existing destination on Windows
             else:
-                os.link(staging, path)
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644))
+                claimed = True
+                os.replace(staging, path)         # atomic over this issuer's own claim
+            published = True
         except FileExistsError:
             raise Refusal("BAD_EVIDENCE", f"{session} was already issued a challenge") from None
-        if os.name != "nt":
-            try:
-                os.unlink(staging)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    os.unlink(path)
-                raise Refusal("STAGING_LEFTOVER", f"{session} challenge kept a second name; withdrawn") from None
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(staging)
+        if claimed and not published:
+            # the rename did not happen, so the name still holds this issuer's empty claim: withdraw it
+            with contextlib.suppress(OSError):
+                os.unlink(path)
         raise
     why = late()
     if why is not None:

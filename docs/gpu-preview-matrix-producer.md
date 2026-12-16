@@ -51,8 +51,11 @@ It creates `<session>.challenge.json` once, with an exclusive create. The file h
 nonce and the sha256 of the exact `request.json` and `binding.json` bytes it was issued for.
 `challenge` refuses once `result.json` or the session's evidence file exists. It writes and
 syncs the challenge under a private staging name, checks both again, and only then gives it its
-name with one atomic link that never replaces. A failed write never leaves a challenge, so a
-retry starts clean. A staging file left by a crash is an unknown evidence entry, which
+name with one atomic rename that never replaces an existing challenge and never makes a second
+name of the file (OWNER-FOOTAGE-NO-HARDLINK-1). On Windows the rename itself refuses an existing
+name; elsewhere the name is first claimed with an exclusive create, and the staging file is
+renamed over that claim. A failed write never leaves a challenge, and a failed rename withdraws
+the claim, so a retry starts clean. A staging file left by a crash is an unknown evidence entry, which
 `assemble` refuses. The challenge also binds the request directory (as a hash, never a path), so
 a copy challenged under another state root with byte-identical request files does not verify.
 
