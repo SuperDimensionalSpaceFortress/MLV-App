@@ -110,18 +110,24 @@ public static class VenueLegSpecNative {
         volatile bool byWall;
         public bool ByWall { get { return byWall; } }
         readonly object gate = new object();
-        void Expire() { lock (gate) { if (!expired) { byWall = Past(notAfter); expired = true; } } }
+        // r6 (adversary ea5dccb5 A1): wallSeen is the wall-clock reading that EXPIRED the bound, passed in by the check that made it; never a second reading here, which a
+        // wall clock corrected between the two could answer differently (a read the wall end stopped labelled by the cap)
+        void Expire(bool wallSeen) { lock (gate) { if (!expired) { byWall = wallSeen; expired = true; } } }
         public Bound(int timeoutMs, long notAfterTicks) : this(timeoutMs, notAfterTicks, 0L) { }
         public Bound(int timeoutMs, long notAfterTicks, long monoEndTimestamp) { capMs = timeoutMs; notAfter = notAfterTicks; monoEnd = monoEndTimestamp; }
         public bool Over() {
             if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter) || MonoPast(monoEnd)) { Expire(); return true; }
+            bool wall = Past(notAfter);
+            if (sw.ElapsedMilliseconds >= capMs || wall || MonoPast(monoEnd)) { Expire(wall); return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
-        public int LeftMs() {
+        public int LeftMs() { bool wallSeen; return LeftMs(out wallSeen); }
+        // wallSeen: the wall-clock end is what left no time (its one reading here)
+        public int LeftMs(out bool wallSeen) {
+            wallSeen = false;
             long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            if (notAfter > 0) { long wallLeft = (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond; wallSeen = wallLeft <= 0; left = Math.Min(left, wallLeft); }
             if (monoEnd > 0) { left = Math.Min(left, (long)((monoEnd - System.Diagnostics.Stopwatch.GetTimestamp()) * 1000.0 / System.Diagnostics.Stopwatch.Frequency)); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
@@ -131,8 +137,9 @@ public static class VenueLegSpecNative {
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left = expired ? 0 : LeftMs();
-                if (left <= 0) { Expire(); return false; }
+                bool wallSeen = false;
+                int left = expired ? 0 : LeftMs(out wallSeen);
+                if (left <= 0) { Expire(wallSeen); return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -752,7 +759,9 @@ function Get-VenueGeneratorContractSet {
         # r6 (adversary 3c75e363 A4): ...and by the wall-clock end when THAT is what stopped it (the reader says so): a wall clock stepped forward past the caller's end
         # after the room was sampled is the deadline's timeout (chain exit 3), never the cap's
         if ($readOut.state -ceq 'TIMEOUT') { $byDl = [bool]$r.byDl -or [bool]$readOut.byDeadline; return (& $fail (& $late $k $byDl) $true $byDl) }
-        if ($readOut.state -cne 'OK') { return (& $fail "GENERATOR_UNREADABLE '$($paths[$k])' cannot be read ($([string]$readOut.error -replace '\s+', ' '))" $false $false) }
+        # r6 (adversary ea5dccb5 A3): a read that FAILED is judged after the clock, as a lift is (r4 pass 6 A4): a caller resumed past its room gets the timeout (the deadline's
+        # exit when that was the nearer end), never an unreadable generator reported late
+        if ($readOut.state -cne 'OK') { return (& $liftFail "GENERATOR_UNREADABLE '$($paths[$k])' cannot be read ($([string]$readOut.error -replace '\s+', ' '))") }
         $c = $(if ($k -in $script:VenueGeneratorHashOnlyKeys) { @{ params = $null; ast = $null; sha256 = (Get-VenueLegSpecSha256 -Bytes ([byte[]]$readOut.bytes)); error = $null } }
                else { ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$readOut.bytes) })
         $r = & $room
