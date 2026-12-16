@@ -1014,6 +1014,77 @@ class VenueBaselineTests(unittest.TestCase):
                     self.assertIn("cannot be judged", out.stdout + out.stderr)
                     self.assertNotIn("RETAINED", out.stdout)
 
+    # r7 (adversary r6 pass 9 A1, introduced major): the walk is run with a PER-PATH attribute stub. Components, leaf first: the trend file, its .claude-state marker, receipt-fixture, the drive root.
+    R7_TREND = "Z:\\receipt-fixture\\.claude-state\\trend.jsonl"
+    R7_COMPONENTS = ["Z:\\receipt-fixture\\.claude-state\\trend.jsonl", "Z:\\receipt-fixture\\.claude-state", "Z:\\receipt-fixture", "Z:\\"]
+
+    def r7_walk_script(self, combos: list) -> str:
+        """The script's OWN admission block, with its attribute read replaced by a per-path stub, run once per combo (a tuple of answers NR/NF/D/F for R7_COMPONENTS); one line per combo: RETAINED or REFUSE."""
+        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", BASELINE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, "the trend admission block was not found")
+        block = m.group(0)
+        self.assertEqual(block.count("[IO.File]::GetAttributes($anc)"), 1, "the walk's attribute read was not found exactly once")
+        block = block.replace("[IO.File]::GetAttributes($anc)", "(Get-AncAttr $anc)")
+        rows = ", ".join("'" + ",".join(c) + "'" for c in combos)
+        return (
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+            "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+            "function Test-DvLocalReceiptRoot { param($Path) return $Path }\n"
+            "function Test-DvUnderClaudeState { $true }\n"
+            "$components = @(" + ", ".join("'" + psq(c) + "'" for c in self.R7_COMPONENTS) + ")\n"
+            "function Get-AncAttr { param($p)\n"
+            "  switch ($global:answers[$p]) { 'NR' { throw [IO.IOException]::new('The device is not ready.', -2147024875) } 'NF' { throw [IO.FileNotFoundException]::new('not found') }\n"
+            "    'D' { return [IO.FileAttributes]::Directory } 'F' { return [IO.FileAttributes]::Archive } default { throw ('UNEXPECTED PATH ' + $p) } } }\n"
+            f"$RunDir = '{psq(self.run_dir)}'\n"
+            "foreach ($row in @(" + rows + ")) {\n"
+            "  $parts = $row -split ','; $global:answers = @{}; for ($i = 0; $i -lt $components.Count; $i++) { $global:answers[$components[$i]] = $parts[$i] }\n"
+            f"  $TrendFile = '{psq(self.R7_TREND)}'\n"
+            "  try {\n" + block + "\n[Console]::Out.Write('RETAINED' + [char]10) } catch { [Console]::Out.Write($(if ($_.Exception.Message -like 'STOP USAGE*') { 'REFUSE' } else { 'ERROR ' + $_.Exception.Message }) + [char]10) }\n"
+            "}\n"
+        )
+
+    def r7_run(self, combos: list) -> list:
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", self.r7_walk_script(combos)], capture_output=True, text=True, encoding="utf-8", timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = out.stdout.splitlines()
+        self.assertEqual(len(got), len(combos), out.stdout + out.stderr)
+        return got
+
+    def test_lease_batch_receipt_root_1_adv_a1_r7_a_device_that_turns_ready_during_the_walk_refuses(self) -> None:
+        # adversary r6 pass 9 A1 (introduced, major): a not-ready answer at the leaf was taken as absence; when the medium turned ready before the parent probe, the parent and the root read as directories and the
+        # leaf was never re-probed, so a DIRECTORY named trend.jsonl could be retained as the file output. Sibling: the marker answering not-ready while an outer ancestor proves the drive ready (the marker could be
+        # an ordinary file). The pass-8 regression stubbed one uniform answer. Not-ready is absence only when EVERY component answers not-ready; any mix with a readable answer means the device changed state.
+        rows = {
+            "leaf not-ready, then parent and root directories (pass 9 A1)": (("NR", "D", "D", "D"), "REFUSE"),
+            "leaf not-ready, then parent not-ready, then outer directories": (("NR", "NR", "D", "D"), "REFUSE"),
+            "leaf absent, marker not-ready, then outer directory (sibling)": (("NF", "NR", "D", "D"), "REFUSE"),
+            "leaf not-ready, marker absent, then root directory": (("NR", "NF", "NF", "D"), "REFUSE"),
+            "a file at the leaf, then the medium is ejected": (("F", "NR", "NR", "NR"), "REFUSE"),
+            "control: every component not-ready (an empty card reader)": (("NR", "NR", "NR", "NR"), "RETAINED"),
+            "control: a ready drive, leaf absent": (("NF", "D", "D", "D"), "RETAINED"),
+            "control: a ready drive, leaf an existing file": (("F", "D", "D", "D"), "RETAINED"),
+            "control: a ready drive, nothing below the root": (("NF", "NF", "NF", "D"), "RETAINED"),
+        }
+        got = self.r7_run([c for c, _ in rows.values()])
+        for (label, (_, want)), g in zip(rows.items(), got):
+            with self.subTest(label):
+                self.assertEqual(g, want, label)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r7_shape_walk_matches_the_oracle_on_every_answer_combination(self) -> None:
+        # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): every combination of answers (not-ready, not-found, directory, file) for the four components, 4^4 = 256, is run through the script's OWN walk and compared with an
+        # independent oracle: refuse when the leaf is a directory, any ancestor is an ordinary file, or a not-ready answer is mixed with any readable or not-found answer; otherwise retain.
+        import itertools
+        combos = list(itertools.product(("NR", "NF", "D", "F"), repeat=len(self.R7_COMPONENTS)))
+        def oracle(c: tuple) -> str:
+            if c[0] == "D" or "F" in c[1:]:
+                return "REFUSE"
+            if "NR" in c and any(a != "NR" for a in c):
+                return "REFUSE"
+            return "RETAINED"
+        got = self.r7_run(combos)
+        mismatches = [(",".join(c), g, oracle(c)) for c, g in zip(combos, got) if g != oracle(c)]
+        self.assertEqual(mismatches, [], "script vs oracle (answers leaf..root, script, oracle)")
+
     def test_lease_batch_receipt_root_1_adv_a1_r6_an_existing_trend_file_named_by_its_8dot3_alias_still_plans(self) -> None:
         # adversary r6 pass 7 A3 (introduced, major): the raw-leaf check expanded an 8.3 alias with GetLongPathNameW and refused because the expanded leaf differed from the text. A valid file named by its alias
         # is the same file (the locality helper's own GetFullPath expands it the same way), so it must still plan. Needs 8.3 names on the fixture volume; skipped where the volume has none.

@@ -238,23 +238,29 @@ if (-not $trendFinal -or -not [string]::Equals([IO.Path]::GetDirectoryName($tren
 # It FAILS CLOSED (r2, adversary pass 3 A1): [IO.File]::Exists answers $false for a path whose attributes cannot be read, so only a not-found answer is absence and an unreadable component refuses.
 # A component replaced after this walk is the certify-then-use window the base already has (r4b A2, introduced=false): no directory identity is held across certification and the append.
 $ancIsLeaf = $true
+# r7 (adversary r6 pass 9 A1): a not-ready answer is absence only when it is the answer of the WHOLE walk. A not-ready leaf followed by a readable parent means the medium turned ready mid-walk, and the leaf
+# that was taken for absent is never re-probed (a DIRECTORY named trend.jsonl would be retained); a not-ready marker under a readable ancestor leaves the marker unjudged (it could be an ordinary file).
+# Any mix of not-ready with another answer (readable, or not-found, which also needs a ready device) means the device changed state during the walk, and refuses.
+$walkNotReady = $false; $walkAnsweredReady = $false
 for ($anc = $trendFinal; $anc; $anc = [IO.Path]::GetDirectoryName($anc)) {
     $ancAttr = $null
     $atLeaf = $ancIsLeaf; $ancIsLeaf = $false
     try { $ancAttr = [IO.File]::GetAttributes($anc) }
     catch {
         $ancErr = $_.Exception; if ($ancErr.InnerException) { $ancErr = $ancErr.InnerException }
-        if ($ancErr -is [IO.FileNotFoundException] -or $ancErr -is [IO.DirectoryNotFoundException]) { continue }
+        if ($ancErr -is [IO.FileNotFoundException] -or $ancErr -is [IO.DirectoryNotFoundException]) { $walkAnsweredReady = $true; continue }
         # r6 fix 1 (adversary r6 pass 8 A2): a drive letter whose device is NOT READY (ERROR_NOT_READY 21, HRESULT 0x80070015: an empty card reader, a removable drive with no medium) holds nothing, so
         # nothing below it exists: absence, as for a drive letter with no volume (the r2/r3 regressions), and the plan is complete. Every other unreadable answer still refuses (fail closed).
-        if ($ancErr -is [IO.IOException] -and $ancErr.HResult -eq -2147024875) { continue }
+        if ($ancErr -is [IO.IOException] -and $ancErr.HResult -eq -2147024875) { $walkNotReady = $true; continue }
         Stop-Baseline 'USAGE' "-TrendFile has a component that cannot be judged ('$anc': $($ancErr.GetType().Name)): its attributes cannot be read, so it is not admitted"
     }
+    $walkAnsweredReady = $true
     $ancIsDir = ($ancAttr -band [IO.FileAttributes]::Directory) -ne 0
     if ($atLeaf) {
         if ($ancIsDir) { Stop-Baseline 'USAGE' "-TrendFile must name a file ('$trendFinal' is an existing directory)" }
     } elseif (-not $ancIsDir) { Stop-Baseline 'USAGE' "-TrendFile has an ordinary FILE for an ancestor ('$anc'): the .claude-state it needs must be a directory" }
 }
+if ($walkNotReady -and $walkAnsweredReady) { Stop-Baseline 'USAGE' "-TrendFile is on a device that changed state while it was judged ('$trendFinal': some components answered not-ready and others answered as a ready drive), so it is not admitted" }
 $TrendFile = $trendFinal; $RunDir = $runDirCert
 
 $legs = [System.Collections.Generic.List[object]]::new()
