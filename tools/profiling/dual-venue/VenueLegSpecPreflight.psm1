@@ -102,6 +102,9 @@ public static class VenueLegSpecNative {
     // 0 = over: a remainder is spent (the cap's elapsed ms, the wall-clock ticks to notAfterTicks, the monotonic timestamps to monoEnd; an end <= 0 is none). wallSeen = the
     // wall-clock end is spent, judged on the RAW ticks (a positive sub-millisecond remainder is NOT spent; the old truncating division called it spent and a cap-bound
     // timeout was labelled the deadline's). A live bound answers its least remainder in ms ROUNDED UP, so it is never 0 while no end has passed.
+    // r8 (adversary d91632bc A1): offline test seam only, 0 in production: the next judgement on a pool thread (a read's or a census's worker) pauses this long INSIDE
+    // the gate, once, so test_venue_chain_runner.py can hold the gate the way a descheduled worker would
+    public static int TestJudgePauseMs;
     public static int BoundLeftMs(long capMs, long elapsedMs, long notAfterTicks, long nowTicks, long monoEnd, long monoNow, long monoFrequency, out bool wallSeen) {
         wallSeen = notAfterTicks > 0 && nowTicks >= notAfterTicks;
         if (wallSeen || elapsedMs >= capMs || (monoEnd > 0 && monoNow >= monoEnd)) { return 0; }
@@ -120,7 +123,11 @@ public static class VenueLegSpecNative {
         volatile bool expired;
         // r6 (adversary 3c75e363 A4): set with expired, ONCE: the wall-clock end had passed when the bound expired (the end that stopped it), read by the caller after the wait
         volatile bool byWall;
-        public bool ByWall { get { return byWall; } }
+        // r8 (adversary d91632bc A1): a judge that could not take the gate within one wait slice (its holder paused inside its judgement) gives up WITHOUT it: abandoned
+        // is as sticky as expired (every later Over() and Check() is over), and abandonedWall is the giver-up's own reading, answered until a latch under the gate exists
+        volatile bool abandoned;
+        volatile bool abandonedWall;
+        public bool ByWall { get { return expired ? byWall : abandonedWall; } }
         readonly object gate = new object();
         // r6 (adversary ea5dccb5 A1): wallSeen is the wall-clock reading that EXPIRED the bound, passed in by the check that made it; never a second reading here, which a
         // wall clock corrected between the two could answer differently (a read the wall end stopped labelled by the cap)
@@ -130,15 +137,34 @@ public static class VenueLegSpecNative {
         // spent), and ALWAYS taken under the gate by the caller, together with the latch it may set: a waiter's reading can no longer land between the worker's reading and
         // its latch (the worker saw the wall end pass, the waiter latched the cap's), so the end recorded is the end that a reading under the gate saw first.
         int Judge(out bool wall) {
+            if (TestJudgePauseMs > 0 && System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
+                int pause = System.Threading.Interlocked.Exchange(ref TestJudgePauseMs, 0);
+                if (pause > 0) { System.Threading.Thread.Sleep(pause); }
+            }
             return BoundLeftMs(capMs, sw.ElapsedMilliseconds, notAfter, DateTime.UtcNow.Ticks, monoEnd, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out wall);
         }
-        public bool Over() {
-            lock (gate) {
-                if (expired) { return true; }
-                bool wall;
-                if (Judge(out wall) <= 0) { byWall = wall; expired = true; }
-                return expired;
+        // r8 (adversary d91632bc A1): the judgement and its latch, with the gate taken for AT MOST one wait slice (never an unbounded lock: a holder paused inside its
+        // judgement would hold the caller past both ends). A judge that cannot take the gate in that slice judges on its own reading and, when the bound is spent, gives
+        // up without the gate (abandoned). 0 = over; otherwise what is left (ms).
+        int JudgeAndLatch() {
+            bool wall;
+            int left;
+            if (System.Threading.Monitor.TryEnter(gate, WaitSliceMs)) {
+                try {
+                    if (expired) { return 0; }
+                    left = Judge(out wall);
+                    if (left <= 0) { byWall = wall; expired = true; }
+                    return left;
+                } finally { System.Threading.Monitor.Exit(gate); }
             }
+            if (expired || abandoned) { return 0; }
+            left = Judge(out wall);
+            if (left <= 0) { abandonedWall = wall; abandoned = true; }
+            return left;
+        }
+        public bool Over() {
+            if (expired || abandoned) { return true; }
+            return JudgeAndLatch() <= 0;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -147,13 +173,9 @@ public static class VenueLegSpecNative {
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left;
-                lock (gate) {
-                    if (expired) { return false; }
-                    bool wall;
-                    left = Judge(out wall);
-                    if (left <= 0) { byWall = wall; expired = true; return false; }
-                }
+                if (expired || abandoned) { return false; }
+                int left = JudgeAndLatch();
+                if (left <= 0) { return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }

@@ -1425,9 +1425,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        # r8 (adversary b1654656 A4, 7a343f58 A5): the slice's bound is judged (both clocks, one reading each) and latched under the gate before every slice
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left;\s*lock \(gate\) \{\s*if \(expired\) \{ return false; \}\s*bool wall;\s*left = Judge\(out wall\);\s*"
-                                   r"if \(left <= 0\) \{ byWall = wall; expired = true; return false; \}\s*\}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        # r8 (adversary b1654656 A4, 7a343f58 A5, d91632bc A1): the slice's bound is judged (both clocks, one reading each) and latched before every slice, the gate
+        # taken for at most one slice (JudgeAndLatch)
+        self.assertRegex(wait_for, r"while \(true\) \{\s*if \(expired \|\| abandoned\) \{ return false; \}\s*int left = JudgeAndLatch\(\);\s*"
+                                   r"if \(left <= 0\) \{ return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1481,9 +1482,13 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r6 (adversary ea5dccb5 A1): the reading that expired the bound is the one recorded (passed in), never a second wall-clock reading inside Expire
         # r8 (adversary b1654656 A4, 7a343f58 A5): the reading that expires the bound is taken AND latched under the gate, once (Judge: one reading of each clock), and
         # the wall end is recorded only when ITS remainder is spent (BoundLeftMs, swept by test_vpgvp1_r8_b1654656_a4_7a343f58_a5_...); still sticky
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*lock \(gate\) \{\s*if \(expired\) \{ return true; \}\s*bool wall;\s*"
-                                r"if \(Judge\(out wall\) <= 0\) \{ byWall = wall; expired = true; \}\s*return expired;")
-        self.assertRegex(bound, r"if \(left <= 0\) \{ byWall = wall; expired = true; return false; \}")
+        # r8 (d91632bc A1): the gate is taken for at most one wait slice; a judge that cannot take it gives up without it (abandoned, as sticky as expired)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired \|\| abandoned\) \{ return true; \}\s*return JudgeAndLatch\(\) <= 0;")
+        latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
+        self.assertRegex(latch, r"if \(System\.Threading\.Monitor\.TryEnter\(gate, WaitSliceMs\)\) \{\s*try \{\s*if \(expired\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
+                                r"if \(left <= 0\) \{ byWall = wall; expired = true; \}")
+        self.assertRegex(latch, r"if \(left <= 0\) \{ abandonedWall = wall; abandoned = true; \}")
+        self.assertNotIn("lock (gate)", bound, "an unbounded lock on the gate remains")
         self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 1, "the bound reads the wall clock in one place (Judge)")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -2530,13 +2535,39 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
-        over = bound[bound.index("public bool Over() {"):bound.index("public void Check(")]
-        self.assertRegex(over, r"^public bool Over\(\) \{\s*lock \(gate\) \{", "Over() reads a clock outside the latch")
+        # (d91632bc A1, same round: the gate is taken by Monitor.TryEnter for at most one wait slice, in JudgeAndLatch, which Over() and WaitFor both go through)
+        over = bound[bound.index("int JudgeAndLatch() {"):bound.index("public void Check(")]
+        self.assertRegex(over, r"^int JudgeAndLatch\(\) \{\s*bool wall;\s*int left;\s*if \(System\.Threading\.Monitor\.TryEnter\(gate, WaitSliceMs\)\) \{\s*try \{\s*"
+                               r"if \(expired\) \{ return 0; \}\s*left = Judge\(out wall\);", "the judgement reads a clock outside the latch")
         self.assertNotIn("Past(", over)
-        self.assertIn("Judge(out wall)", over)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left;\s*lock \(gate\) \{\s*if \(expired\) \{ return false; \}\s*bool wall;\s*left = Judge\(out wall\);")
+        self.assertIn("int left = JudgeAndLatch();", wait_for)
         self.assertNotIn("TicksPerMillisecond;", bound, "a truncating division of the wall remainder remains")
+
+    def test_vpgvp1_r8_d91632bc_a1_a_worker_paused_inside_the_gate_never_holds_the_caller(self) -> None:
+        """adversary pass d91632bc A1 (introduced by r8's lock): WaitFor took the gate with an unbounded lock, so a worker paused INSIDE its judgement (holding the gate)
+        held the caller past both ends (bound 50 ms, wall end 3 s away, the worker paused 3.1 s). The gate is now taken for at most one wait slice; a caller that cannot
+        take it judges on its own reading and gives up without it, and the worker sees that give-up (sticky). The pause is the native offline seam TestJudgePauseMs (one
+        pause, on the pool thread, inside the gate; 0 in production). Swept: the pause 0, 300, 1500, 3100 ms x the bound 50 and 200 ms (wall end 3 s away): the read
+        answers within its bound plus two 50 ms slices plus 400 ms of process slack, and a pause past the bound is TIMEOUT, labelled the cap's (the wall end never passed)."""
+        p = self.case / "r8-d91632bc-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, bound) for bound in (50, 200) for pause in (0, 300, 1500, 3100)]
+        body = ("$o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {bound})" for pause, bound in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; [VenueLegSpecNative]::TestJudgePauseMs = [int]$row[0]; "
+                "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                f"$rc = [VenueLegSpecNative]::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(3).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$ms = $sw.Elapsed.TotalMilliseconds; [VenueLegSpecNative]::TestJudgePauseMs = 0; [Threading.Thread]::Sleep(3200); "
+                "$o.Add(@($rc, $ms, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, bound), (rc, ms, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, bound_ms=bound):
+                self.assertLess(ms, bound + 2 * 50 + 400, f"the caller was held {ms:.0f} ms by a worker paused inside the gate")
+                if pause >= bound + 100:
+                    self.assertEqual(rc, 2, "a read whose worker was paused past the bound was not a timeout")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
 
     R8_A2_SWEEP_PS = r"""
 param([string]$Src, [string]$Mod, [string]$Spec, [string]$Rows, [string]$Out)
