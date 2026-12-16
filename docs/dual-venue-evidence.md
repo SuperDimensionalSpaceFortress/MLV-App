@@ -135,6 +135,10 @@ receipt oracle and refuses to believe a receipt that does not carry the oracle's
     `settingsIsolated` are **derived, never read** -- and checks the evidence's own clip id, venue (`summary.display.venue`) and
     build (`manifest.buildManifest.sha256`), the verbatim `metrics`, the `subject.digest`, and the job's exit code. The
     manifest is optional only on a product-failure terminal (the job writes none); a capture without it is `INCOMPLETE`.
+    An evidence file that exists but cannot be read (held with `FileShare.None`, removed after the existence check, access
+    denied) is `INCOMPLETE` with `EVIDENCE_UNREADABLE: <path> could not be read (<type>)`, never an exception out of
+    `Test-DvReceiptValid` (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4). `Write-DvReceipt` re-throws it as
+    `DVE_EVIDENCE_VALIDATION_IO|<path>|<reason>`, so the runner still writes the leg `UNRESOLVED`.
   * *What the hashed summary binds (round 2):* the **backend** is derived from `summary.json`'s own frame counters, never from
     `subject.backend` -- `cuda` needs `gpuFramesTotal > 0`; `cpu` needs `cpuFrames > 0` and `gpuFramesTotal == 0` and a `backend`
     field in the summary (a cpu run is always a variant job) -- a receipt whose backend disagrees is `INVALID`

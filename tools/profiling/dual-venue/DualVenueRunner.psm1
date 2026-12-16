@@ -7176,7 +7176,32 @@ function Test-DvReceiptValid {
     # its duplicate finding even when the readability check then sets DISPLAY_PATH_TEXT_UNREADABLE. (b) The scan yields no facts (a comment, a trailing comma, depth past 64,
     # a non-object root, a walk that threw): the marker follows the parsed object alone. In every unreadable case the receipt is INVALID with DISPLAY_PATH_TEXT_UNREADABLE. The file readers
     # (Invoke-VenueBaseline, New-VenueSheetPair, New-VenueFlavorPair) and Write-DvReceipt pass it; a caller that omits it is judged on the parsed object, as before.
-    param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
+    # -EvidenceIoUnguarded (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4): private, the guard's own re-entry below; no caller passes it.
+    param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '', [switch]$EvidenceIoUnguarded)
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7): an evidence read that throws must never escape the validator. Every read below (summary.json, the manifest, the
+    # result, the log, um-run.json, export/<name>, the paired stills and Get-DvPairedSeekVerdict's re-read of them, the contact frames, the sheet, ...) runs under this ONE
+    # guard: an I/O failure (a file held with FileShare.None, one removed after Test-Path, access denied) ends the call as a typed INCOMPLETE verdict, EVIDENCE_UNREADABLE.
+    # evidenceUnreadable keeps the path and the .NET message, and Write-DvReceipt re-throws them as DVE_EVIDENCE_VALIDATION_IO|<path>|<reason>, so the writer still ends
+    # the leg UNRESOLVED (CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5). The validator's own DVE_TAIL_VISUAL_UNREADABLE throw is typed the same way (its pinned text and the
+    # writer's tag are unchanged). Any other throw (a defect, an injected failure) is not an unreadable file and still escapes.
+    # PowerShell wraps a .NET method's exception (MethodInvocationException), so the guard walks the chain rather than trusting a typed catch clause.
+    if (-not $EvidenceIoUnguarded) {
+        try { return (Test-DvReceiptValid @PSBoundParameters -EvidenceIoUnguarded) }
+        catch {
+            $ioError = $null
+            for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [System.IO.IOException] -or $e -is [System.UnauthorizedAccessException]) { $ioError = $e; break } }
+            # the validator's own DVE_TAIL_VISUAL_UNREADABLE throw (app-visual.json or a tail still could not be re-read) is an unreadable evidence file too; its text is pinned
+            $ioType = $(if ($null -ne $ioError) { $ioError.GetType().Name } elseif (([string]$_.Exception.Message).StartsWith('DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence ', [StringComparison]::Ordinal)) { 'DVE_TAIL_VISUAL_UNREADABLE' } else { $null })
+            if ($null -eq $ioType) { throw }
+            $ioReason = ([string]$_.Exception.Message) -replace '\s+', ' '
+            $ioWhere = $(if ($ioReason -match "'((?:[A-Za-z]:\\|\\\\)[^']+)'") { $Matches[1] } else { '(validator)' })
+            $ioRoot = $(if ($EvidenceDir) { $EvidenceDir } else { [string](Get-DvProp (Get-DvProp $Receipt 'evidence') 'localEvidenceDir') })
+            $ioRoot = $(if ($ioRoot) { $ioRoot.TrimEnd('\', '/') } else { '' })
+            $ioShown = $(if ($ioRoot -and $ioWhere.StartsWith($ioRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $ioWhere.Substring($ioRoot.Length + 1) } else { $ioWhere })
+            return [pscustomobject]@{ valid = $false; status = 'INCOMPLETE'; reasons = @("EVIDENCE_UNREADABLE: $ioShown could not be read ($ioType)"); unbound = @()
+                evidenceUnreadable = [pscustomobject]@{ path = $ioWhere; reason = $ioReason } }
+        }
+    }
     $incomplete = [System.Collections.Generic.List[string]]::new()
     $invalid = [System.Collections.Generic.List[string]]::new()
     $outcome = [string](Get-DvProp $Receipt 'outcome')
@@ -9203,6 +9228,10 @@ function Write-DvReceipt {
             $where = $(if ($reason -match "'((?:[A-Za-z]:\\|\\\\)[^']+)'") { $Matches[1] } else { '(validator)' })
             throw [System.Management.Automation.RuntimeException]::new("DVE_EVIDENCE_VALIDATION_IO|$where|$reason")
         }
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4): the validator now TYPES an unreadable evidence file (INCOMPLETE, EVIDENCE_UNREADABLE) instead of throwing; the writer
+        # keeps the r5 class, the same DVE_EVIDENCE_VALIDATION_IO|<path>|<reason> it threw before, so the leg ends UNRESOLVED, never INVALID
+        $unreadable = $validity.PSObject.Properties['evidenceUnreadable']
+        if ($null -ne $unreadable -and $null -ne $unreadable.Value) { throw [System.Management.Automation.RuntimeException]::new("DVE_EVIDENCE_VALIDATION_IO|$($unreadable.Value.path)|$($unreadable.Value.reason)") }
         # A production receipt that re-derives is ADVISORY (valid=false, VENUE_ANCHOR_ABSENT): it is written as the local diagnostic record, stamped as such,
         # and no reader treats it as a PASS. Anything that does not re-derive (INVALID / INCOMPLETE) is refused outright.
         if (-not ($validity.valid -or $validity.status -ceq 'ADVISORY')) { throw "DVE_RECEIPT_INVALID a $($Receipt['outcome']) receipt that does not re-derive from committed consent and hashed run evidence is refused ($($validity.status)): $($validity.reasons -join '; ')" }
