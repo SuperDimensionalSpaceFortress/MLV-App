@@ -2383,6 +2383,17 @@ ENGINE_LINEAR_PIN_SECONDS = 120
 # r1 adversary pass 2 A7: a doubling chain (2**30 leaf visits without the memo) and many distinct single-binding carriers.
 ENGINE_CHAIN_LINKS = 30
 ENGINE_DISTINCT_CARRIERS = 800
+# r1 adversary pass 3 A10, A11, A17 (r2): the scaling-ratio pin, n and 4n per input class (linear cost: ratio 4; quadratic: 16).
+ENGINE_SCALING_N = 150
+ENGINE_SCALING_RATIO = 8
+ENGINE_SCALING_FLOOR_SECONDS = 1.0
+# r1 adversary pass 3 A12 (r2): wide -f alignments are bounded before they are built.
+# .NET refuses an alignment of 1000000 or more, so the amplification is many items of the widest accepted alignment in one format
+# (200 x 999999 = ~200M characters per copy, about 0.27 s each when built).
+ENGINE_WIDE_COPIES = 40
+ENGINE_WIDE_ITEMS = 200
+ENGINE_WIDE_WIDTH = 999999
+ENGINE_WIDE_EXTRA_SECONDS = 4
 
 
 @requires_pwsh
@@ -2468,6 +2479,22 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "P2A3FormatVariable": ("$LocalProbe = 7\nGet-Item -LiteralPath ('{1}{0}:LocalProbe' -f 'able','Vari')", DEF_CALL),
         # A4: a reduced command name read through an Import-Module -Prefix.
         "P2A4PrefixedReducedName": ("Import-Module Microsoft.PowerShell.Utility -Prefix Review\n$c = 'Invoke-Review' + 'Expression'\n& $c 'Write-Output 7'", DEF_CALL),
+        # r1 adversary pass 3 (fixed in r2), verbatim inputs. A1: a -f format specifier formats a number ('{0:x}' -f 15 is 'f').
+        "P3A1FormatSpecifierPath": ("function LocalProbe { 7 }\nGet-Item -LiteralPath ('{0:x}unction:LocalProbe' -f 15)", DEF_CALL),
+        "P3A1FormatSpecifierName": ("$c = 'Invok{0:x}-Expression' -f 14\n& $c 'Write-Output 7'", DEF_CALL),
+        # A2: Out-Null replaced through the function: drive.
+        "P3A2FunctionVariableOutNull": ("${function:Out-Null} = { process { $_ } }\nGet-Command Get-Date | Out-Null", DEF_CALL),
+        "P3A2SetItemOutNull": ("Set-Item Function:Out-Null -Value { process { $_ } }\nGet-Command Get-Date | Out-Null", DEF_CALL),
+        # A3: a module-qualified recipient is the stock cmdlet, not the same-file function of the same bare name.
+        "P3A3QualifiedRecipient": ("function LocalProbe { 7 }\nfunction Write-Output { param($InputObject) }\nMicrosoft.PowerShell.Utility\\Write-Output ${function:LocalProbe}", DEF_CALL),
+        # A5: an S4 literal that defines a function through a reduced function: path.
+        "P3A5ComputedSetItem": ("$m = Import-Module '@@EXT@@' -PassThru\n& $m { $drive = 'fun'; Set-Item -LiteralPath ($drive + 'ction:LocalProbe') -Value { 'changed' }; LocalProbe }", DEF_CALL),
+        # A6: the script block factory through a partial namespace.
+        "P3A6PartialNamespaceCreate": ("& ([Management.Automation.ScriptBlock]::Create('Write-Output 7'))", DEF_CALL),
+        # A7: a method called by a name the scan cannot read.
+        "P3A7DynamicMember": ("$code = { Write-Output 7 }\n$member = 'Invoke'\n$code.$member()", DEF_CALL),
+        # A8: an alias defined through a prefixed Set-Alias replaces Out-Null.
+        "P3A8PrefixedSetAlias": ("Import-Module Microsoft.PowerShell.Utility -Prefix Review\nSet-ReviewAlias -Name Out-Null -Value Write-Output\nGet-Command Get-Date | Out-Null", DEF_CALL),
     }
     # r1 adversary pass 2 A5, verbatim: [Management.Automation.AliasAttribute('Join-Path')] (a partial namespace) on a source function is a shadow.
     SHADOWS = {
@@ -2499,6 +2526,12 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "CtlAsData": ("$n = '1' -as [int]", DEF_CALL),
         # r1 adversary pass 2 A10, verbatim: a switch selects a remoting set in which the literal is the second positional value.
         "CtlInvokeCommandRemotingSet": ("Invoke-Command -InDisconnectedSession localhost { 'literal' }", DEF_CALL),
+        # r1 adversary pass 3 (fixed in r2), verbatim inputs. A4: the colon form of a named argument is the separated form.
+        "CtlP3A4ColonNamedArgument": ("function LocalProbe { 7 }\nfunction Accept([scriptblock]$Block) { $Block -is [scriptblock] }\n$ok = Accept -Block:${function:LocalProbe}", DEF_CALL),
+        # A13: the stock Start-ThreadJob with a literal block (its module is not loaded until the scan loads it).
+        "CtlP3A13ThreadJobLiteral": ("$null = Start-ThreadJob -ScriptBlock { 'ok' }", DEF_CALL),
+        # A1 control: a format specifier on a path that is not on an engine drive is data.
+        "CtlP3A1FormatSpecifierData": ("$n = 'C:\\Windows\\{0:D2}' -f 5\n$names = @(Get-ChildItem -LiteralPath $n -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })", DEF_CALL),
     }
     # (al) a -ModulePath module function carrying [Alias(...)] for a command the scan evaluates, exported.
     ALIAS_ATTRIBUTE = {
@@ -2638,6 +2671,80 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
             elapsed = time.monotonic() - started
         self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], describe(result["splicedViolations"]))
         self.assertLess(elapsed, ENGINE_LINEAR_PIN_SECONDS, f"{ENGINE_LINEAR_COPIES} reductions took {elapsed:.0f}s")
+
+    def test_r2_p3_a9_a_module_prefix_behind_its_own_nested_alias_reaches_a_template(self) -> None:
+        """r1 adversary pass 3 A9, verbatim: a module's -Prefix behind its own alias of Import-Module inside a function is unreadable
+        whichever tree asks for the prefixes first."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-p3a9-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "T.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\nGet-Date\n", encoding="utf-8")
+            (td / "M.psm1").write_text("function Setup { Set-Alias IA Import-Module; $p = 'Review'; IA Microsoft.PowerShell.Utility -Prefix $p }\nSetup\n", encoding="utf-8")
+            a9 = run_scan(templates=[td / "T.ps1"], modules=[td / "M.psm1"])
+        found = [v for v in a9["violations"] if v["rule"] == "unproven-binding" and v["source"].endswith("T.ps1")]
+        self.assertEqual(len(found), 1, json.dumps(a9["violations"], indent=2))
+        self.assertIn("-Prefix", found[0]["reason"])
+
+    def test_r2_p3_a16_a_ps1_helper_on_module_path_keeps_s2(self) -> None:
+        """r1 adversary pass 3 A16, verbatim: a .ps1 helper on -ModulePath is parsed under its own name, so S2 holds in it."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-p3a16-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "T.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\nGet-Date\n", encoding="utf-8")
+            (td / "Helpers.ps1").write_text("function LocalProbe { 7 }\nfunction Take([scriptblock[]]$Function) { @($Function).Count }\n$n = Take @(${function:LocalProbe})\n", encoding="utf-8")
+            a16 = run_scan(templates=[td / "T.ps1"], modules=[td / "Helpers.ps1"])
+        self.assertEqual([v for v in a16["violations"] if v["rule"] == "unproven-binding"], [], json.dumps(a16["violations"], indent=2))
+
+    def scan_seconds(self, td: Path, name: str, body: str) -> float:
+        (td / f"{name}.ps1").write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+        started = time.monotonic()
+        result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{name}.ps1"])
+        elapsed = time.monotonic() - started
+        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], f"{name}\n" + describe(result["splicedViolations"]))
+        return elapsed
+
+    def test_r2_p3_a10_a11_a17_cost_grows_linearly_in_each_input_class(self) -> None:
+        """r1 adversary pass 3, verbatim shapes, each at n and 4n: A10 n distinct carriers next to ONE unrelated Set-Variable (n whole-tree
+        route walks), A11 the zero-padded doubling chain (the transitive dependency set copied per link), A17 n distinct Import-Module
+        -Prefix values next to n commands (a prefix scan per command). The scaling-ratio pin: the time above an empty scan at 4n is under
+        ENGINE_SCALING_RATIO times the time at n (4 for linear cost, 16 for quadratic)."""
+        n = ENGINE_SCALING_N
+        shapes = {
+            "a10": lambda k: "Set-Variable -Name unrelated -Value 1\n" + "".join(f"$c{i:04d} = Get-Command Get-Date\n" for i in range(1, k + 1)),
+            "a11": lambda k: "$p0000 = ''\n" + "".join(f"$p{i:04d} = $p{i - 1:04d} + $p{i - 1:04d}\n" for i in range(1, k + 1))
+                             + f"Get-ChildItem -LiteralPath ('C:\\Windows' + $p{k:04d}) | Out-Null\n",
+            "a17": lambda k: "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix P{i:04d}\n" for i in range(1, k + 1)) + "Get-Date\n" * k,
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-scale-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            empty = min(self.scan_seconds(td, f"empty{k}", "") for k in range(2))
+            for label, shape in shapes.items():
+                with self.subTest(shape=label):
+                    small = max(self.scan_seconds(td, f"{label}-n", shape(n)) - empty, ENGINE_SCALING_FLOOR_SECONDS)
+                    large = max(self.scan_seconds(td, f"{label}-4n", shape(4 * n)) - empty, 0.0)
+                    self.assertLess(large / small, ENGINE_SCALING_RATIO, f"{label}: {small:.1f}s above empty at n={n}, {large:.1f}s at 4n")
+
+    def test_r2_p3_a12_a_format_bounds_its_length_before_it_builds_the_string(self) -> None:
+        """r1 adversary pass 3 A12: `'{0,W}' -f 'x'` was built in full before the 4096-character check. ENGINE_WIDE_COPIES copies at
+        W = ENGINE_WIDE_WIDTH must cost what the same copies at W = 20 cost (the bound is computed first), and the boundary widths
+        4095, 4096 and 4097 on a function: path keep the call an unproven binding (a value past the limit still fails closed)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-a12-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            narrow = self.scan_seconds(td, "narrow", f"Get-ChildItem -LiteralPath ('{'{0,20}' * ENGINE_WIDE_ITEMS}' -f 'x') | Out-Null\n" * ENGINE_WIDE_COPIES)
+            wide_format = f"{{0,{ENGINE_WIDE_WIDTH}}}" * ENGINE_WIDE_ITEMS
+            wide = self.scan_seconds(td, "wide", f"Get-ChildItem -LiteralPath ('{wide_format}' -f 'x') | Out-Null\n" * ENGINE_WIDE_COPIES)
+            sources = []
+            for width in (4095, 4096, 4097):
+                (td / f"edge{width}.ps1").write_text("function LocalProbe { 7 }\n"
+                                                     f"Get-Item -LiteralPath ('{{0,{width}}}' -f 'function:LocalProbe')\n"
+                                                     "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+                sources.append(td / f"edge{width}.ps1")
+            edges = run_scan(modules=[td / "Extractor.psm1"], splice_sources=sources)
+        self.assertLess(wide - narrow, ENGINE_WIDE_EXTRA_SECONDS, f"{ENGINE_WIDE_COPIES} formats at width {ENGINE_WIDE_WIDTH}: {wide:.1f}s against {narrow:.1f}s at width 20")
+        for width in (4095, 4096, 4097):
+            with self.subTest(width=width):
+                calls = [f for f in edges["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f["source"].endswith(f"edge{width}.ps1")]
+                self.assertEqual([f["token"] for f in calls], ["unproven-binding"], describe(edges["splicedViolations"]))
 
     def test_the_data_member_allowlist_and_the_header_block_are_pinned(self) -> None:
         text = SCANNER.read_text(encoding="ascii")
