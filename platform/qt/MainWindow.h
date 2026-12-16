@@ -1399,8 +1399,14 @@ private:
     bool m_holdClipSourceFromOpen = false;
     std::shared_ptr<visual_capture_source_difference::SourceWriteGuard> m_clipOpenSourceGuard;
     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary b9f92abc A18): the clip's files held from BEFORE the smoke's
-    // first open (SourcePreOpenGuard.h); recordClipOpenSourceStamp takes the open guard only over files it covers, then drops it
+    // first open (SourcePreOpenGuard.h); recordClipOpenSourceStamp takes the open guard only over files it covers
+    // r6 (adversary 8b07f68d A1): it is held across every open of the smoke's openMlvSet (released after the set), and
+    // m_clipOpenSourceGuardPreOpenCovered says whether the CURRENT open guard was taken under it
     std::shared_ptr<visual_capture_source_difference::PreOpenWriteGuard> m_clipPreOpenGuard;
+    bool m_clipOpenSourceGuardPreOpenCovered = false;
+    // r6 (adversary 8b07f68d A3): the clip object and lifecycle generation the evidence session registered as A
+    const void *m_previewEvidenceClipObject = nullptr;
+    quint64 m_previewEvidenceClipGeneration = 0;
     void recordClipOpenSourceStamp();
     QString m_phase3ClipPlaytimeFingerprint;
     qint64 m_phase3ClipPlaytimePendingMs = 0;

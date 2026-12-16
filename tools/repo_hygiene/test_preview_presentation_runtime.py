@@ -566,7 +566,7 @@ class AppWiringContractTests(unittest.TestCase):
         check = stamp.index("m_clipPreOpenGuard->covers( m_pMlvObject->file, m_pMlvObject->filenum )")
         self.assertLess(made, check)
         self.assertIn("m_clipOpenSourceGuard.reset();", stamp[check:check + 200])
-        self.assertIn("m_clipPreOpenGuard.reset();", stamp[check:])
+        self.assertNotIn("m_clipPreOpenGuard.reset();", stamp[check:])   # r6 (A1): held across the whole set
         guard = (ROOT / "platform" / "qt" / "SourcePreOpenGuard.h").read_text(encoding="utf-8")
         self.assertIn("GENERIC_READ, FILE_SHARE_READ,", guard)   # writers are excluded while it is held
         # the loader's own chunk naming (src/mlv/video_mlv.c): the last two characters replaced by 00, 01, ...
@@ -724,6 +724,48 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertLess(stamp, finish.index("answer->done.set_value();"))
         self.assertIn("preview_evidence::backendInfoVerdict(", finish)
         self.assertIn('#include "PreviewEvidenceDeadline.h"', self.MAIN)
+
+    # r6 (adversary 8b07f68d A1): openMlvSet opens the clip twice (the import, then showFileInEditor's openMlv). The
+    # pre-open guard used to be released by the first open's stamp, so the second loader read bytes no guard held. It now
+    # spans every open inside the smoke's openMlvSet, and the evidence refuses an open guard not taken under it.
+    def test_r6_a1_the_pre_open_guard_spans_every_open_of_the_set(self):
+        stamp = _function_body(self.MAIN, "void MainWindow::recordClipOpenSourceStamp(")
+        self.assertNotIn("m_clipPreOpenGuard.reset();", stamp)
+        self.assertIn("m_clipOpenSourceGuardPreOpenCovered = false;", stamp)
+        covered = stamp.index("m_clipOpenSourceGuardPreOpenCovered = true;")
+        self.assertLess(stamp.index("m_clipPreOpenGuard->covers( m_pMlvObject->file, m_pMlvObject->filenum )"), covered)
+        self.assertLess(stamp.index("m_clipOpenSourceGuardPreOpenCovered = false;"), covered)
+        free = _function_body(self.MAIN, "bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier(")
+        self.assertIn("m_clipOpenSourceGuardPreOpenCovered = false;", free)
+        guard = _function_body(self.MAIN, "QString MainWindow::previewEvidenceSourceGuardRefusal(")
+        self.assertIn("if( !m_clipOpenSourceGuardPreOpenCovered )", guard)
+        self.assertIn("SOURCE_NOT_HELD (the loaded clip was not held from before its open)", guard)
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        opened = smoke.index("openMlvSet( QStringList() << inputInfo.absoluteFilePath() );")
+        self.assertIn("m_clipPreOpenGuard.reset();", smoke[opened:opened + 200])   # released after the whole set
+        header = (ROOT / "platform" / "qt" / "MainWindow.h").read_text(encoding="utf-8")
+        self.assertIn("bool m_clipOpenSourceGuardPreOpenCovered = false;", header)
+
+    # r6 (adversary 8b07f68d A3): a clip opened after the session registered A (a drop during the event pump) replaces
+    # the object and bumps the lifecycle generation; the session end refuses to publish anything then.
+    def test_r6_a3_the_session_end_refuses_a_clip_other_than_the_registered_one(self):
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        reg = smoke.index("preview_evidence::global().setClip( QStringLiteral( \"A\" ), loadedToken );")
+        obj = smoke.index("m_previewEvidenceClipObject = static_cast<const void *>( m_pMlvObject );")
+        gen = smoke.index("m_previewEvidenceClipGeneration = static_cast<quint64>( m_clipLifecycleBarrier.generation() );")
+        self.assertLess(smoke.index("previewEvidenceSourceGuardRefusal()"), obj)
+        self.assertLess(obj, reg)
+        self.assertLess(gen, reg)
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        at = finish.index("m_previewEvidenceClipObject != static_cast<const void *>( m_pMlvObject )")
+        self.assertIn("m_previewEvidenceClipGeneration != static_cast<quint64>( m_clipLifecycleBarrier.generation() )",
+                      finish[at:at + 300])
+        self.assertIn("PREVIEW_EVIDENCE_CLIP_REPLACED", finish[at:at + 600])
+        self.assertIn("writer.abandon(", finish[at:at + 600])
+        self.assertLess(at, finish.index("writer.end()"))
+        header = (ROOT / "platform" / "qt" / "MainWindow.h").read_text(encoding="utf-8")
+        self.assertIn("const void *m_previewEvidenceClipObject = nullptr;", header)
+        self.assertIn("quint64 m_previewEvidenceClipGeneration = 0;", header)
 
     # r5 (adversary 8b07f68d A5): the runner's evidence-path guard, EXECUTED. Every file the runner itself writes is an
     # owned output, and two spellings of one file (a junction or symlink on the way) compare equal.

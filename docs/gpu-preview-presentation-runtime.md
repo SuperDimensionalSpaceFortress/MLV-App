@@ -22,6 +22,12 @@ before the file is written. A guard that could not be taken ends the run with `S
 since the open with `SOURCE_CHANGED`, and a build whose guard excludes no writer (not Windows) with
 `SOURCE_GUARD_UNAVAILABLE`.
 
+The smoke opens its clip more than once (the import, then the editor's own open), so the files held from before
+the open stay held until every one of those opens is done. An open guard not taken under that hold (any later
+open) ends the run with `SOURCE_NOT_HELD`. The session also keeps the clip object and lifecycle generation it
+registered as A. If another clip is open at the end (one dropped on the window during the run, for example), the
+run ends with `PREVIEW_EVIDENCE_CLIP_REPLACED` and nothing is written.
+
 At the end, the backend-info read names the loaded recon DLL. Once it holds the backend mutex it also runs the
 queued releases, which every acquisition must do, and a driver call there can take any time. So the read runs on
 its own thread, and the run waits at most 500 ms for its answer. No answer by then ends the run with

@@ -5480,13 +5480,17 @@ void MainWindow::recordClipOpenSourceStamp()
     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary b9f92abc A18): the open guard is taken after the loader
     // opened and read the clip, so a write before it is invisible to its stamp. When the smoke held the clip's files from
     // before the open (m_clipPreOpenGuard), the open guard stands only over files that guard covers; any other open has
-    // none. The pre-open guard is for this one open: it is released here (the open guard holds from now on).
+    // none.
+    // r6 (adversary 8b07f68d A1): openMlvSet opens the clip more than once (the import, then showFileInEditor's openMlv),
+    // so the pre-open guard is NOT released here: it holds across every open of the set and the smoke releases it after
+    // openMlvSet. Each open records whether its own open guard stands under it; the evidence refuses one that does not.
+    m_clipOpenSourceGuardPreOpenCovered = false;
     if( m_clipPreOpenGuard )
     {
         if( m_clipOpenSourceGuard
          && !( m_pMlvObject && m_clipPreOpenGuard->covers( m_pMlvObject->file, m_pMlvObject->filenum ) ) )
             m_clipOpenSourceGuard.reset();
-        m_clipPreOpenGuard.reset();
+        if( m_clipOpenSourceGuard ) m_clipOpenSourceGuardPreOpenCovered = true;
     }
 }
 
@@ -5534,6 +5538,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
             .arg( static_cast<qulonglong>( generation ) ),
         true );
     m_clipOpenSourceGuard.reset();   // r8 pass 1 A1: the clip's files are released with the clip
+    m_clipOpenSourceGuardPreOpenCovered = false;
     freeMlvObject( m_pMlvObject );
     return prepMutationAllowed;
 }
@@ -11594,6 +11599,15 @@ bool MainWindow::finishPreviewEvidenceSession()
         qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
         return false;
     }
+    // r6 (adversary 8b07f68d A3): the loaded clip must be the very object registered as A, in the same lifecycle
+    // generation; a clip opened after the registration (whose frames the serial map would still call A) publishes nothing
+    if( m_previewEvidenceClipObject != static_cast<const void *>( m_pMlvObject )
+     || m_previewEvidenceClipGeneration != static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
+    {
+        writer.abandon( QStringLiteral( "PREVIEW_EVIDENCE_CLIP_REPLACED (the loaded clip is not the one registered as A)" ) );
+        qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
+        return false;
+    }
     // r2 (adversary A3 on 58c1e858): the DLL identity is the module the recon backend actually LOADED (its resolved
     // path), never a path from the environment; no loaded backend leaves it empty, which the producer refuses
     llrpGpuPlaybackReconBackendInfo_t backendInfo;
@@ -11693,6 +11707,8 @@ QString MainWindow::previewEvidenceSourceGuardRefusal() const
      || m_clipOpenSourceStampObject != static_cast<const void *>( m_pMlvObject )
      || m_clipOpenSourceStampGeneration != static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
         return QStringLiteral( "SOURCE_NOT_HELD (no open guard for the loaded clip)" );
+    if( !m_clipOpenSourceGuardPreOpenCovered )
+        return QStringLiteral( "SOURCE_NOT_HELD (the loaded clip was not held from before its open)" );
     if( !m_clipOpenSourceGuard->held() )
         return QStringLiteral( "SOURCE_NOT_HELD (the clip could not be held against writers from its open)" );
     if( !m_clipOpenSourceGuard->unchanged() )
@@ -11793,7 +11809,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     if( m_holdClipSourceFromOpen )
         m_clipPreOpenGuard = std::make_shared<visual_capture_source_difference::PreOpenWriteGuard>( inputInfo.absoluteFilePath() );
     openMlvSet( QStringList() << inputInfo.absoluteFilePath() );
-    m_clipPreOpenGuard.reset();   // already released by the open's stamp; an open that failed before it releases it here
+    m_clipPreOpenGuard.reset();   // r6 (A1): held across every open of the set; released only once the whole set is open
     forceLookAssistOffForSmoke();
     if( !m_pMlvObject || !m_fileLoaded )
     {
@@ -11821,6 +11837,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             err << "[GUI-SMOKE] ERROR: PREVIEW_EVIDENCE " << sourceRefusal << "\n";
             return 2;
         }
+        // r6 (adversary 8b07f68d A3): the object and lifecycle generation registered as A; any later open (a drop during
+        // the event pump, a re-open) replaces one or both, and the session end then publishes nothing
+        m_previewEvidenceClipObject = static_cast<const void *>( m_pMlvObject );
+        m_previewEvidenceClipGeneration = static_cast<quint64>( m_clipLifecycleBarrier.generation() );
         preview_evidence::global().setClip( QStringLiteral( "A" ), loadedToken );
         preview_evidence::global().clipOpen( loadedToken, previewEvidenceFirstSerial );
     }
