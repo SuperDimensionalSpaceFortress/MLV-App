@@ -364,38 +364,61 @@ function Test-AbbreviationEnd {
 # double quote or backtick open while its count is odd; a bracket or a curly opening quote (U+201C, U+2018) while it outnumbers its closer
 # (a stray closer never cancels a LATER opener: the count floors at zero); a single quote that is not an apostrophe between two letters
 # while its count is odd.
+# FP-2 r6 (adversary 70ec2093 A1): a delimiter is a RUN of one mark, never a single character -- 'Double-click ``Release Notes. The ...``'
+# opens a code span with a two-backtick run, and character parity read it as closed. Each ASCII toggle (" ` and the straight / unmatched
+# curly single quote) also keeps the length of the run that opened it (DqRun, BtRun, SqRun; 0 = none open): a run of the SAME length closes
+# it, a run of another length is content of the open quotation (the Markdown code-span rule). Fail closed: the mark is open while its run is
+# open OR its character count is odd (the r5 test), so the run model only ever adds an open reading.
 function New-LintQuoteState {
-    return [pscustomobject]@{ Dq = 0; Bt = 0; Sq = 0; Paren = 0; Square = 0; Brace = 0; Ldq = 0; Lsq = 0 }
+    return [pscustomobject]@{ Dq = 0; Bt = 0; Sq = 0; DqRun = 0; BtRun = 0; SqRun = 0; Paren = 0; Square = 0; Brace = 0; Ldq = 0; Lsq = 0 }
+}
+
+# The opening run length after a run of $Run marks: none open -> it opens; the same length -> it closes; another length -> unchanged.
+function Step-LintQuoteRun {
+    param([int]$Open, [int]$Run)
+    if ($Open -eq 0) { return $Run }
+    if ($Open -eq $Run) { return 0 }
+    return $Open
 }
 
 function Update-LintQuoteState {
     param([object]$State, [string]$Text)
-    for ($i = 0; $i -lt $Text.Length; $i++) {
+    $i = 0
+    while ($i -lt $Text.Length) {
         $ch = $Text[$i]
+        # the run of this same character that starts at $i (one forward step per character: the scan stays linear)
+        $j = $i + 1
+        while ($j -lt $Text.Length -and $Text[$j] -eq $ch) { $j++ }
+        $run = $j - $i
         switch ([int]$ch) {
-            0x22 { $State.Dq++ }
-            0x60 { $State.Bt++ }
-            0x28 { $State.Paren++ }
-            0x29 { if ($State.Paren -gt 0) { $State.Paren-- } }
-            0x5B { $State.Square++ }
-            0x5D { if ($State.Square -gt 0) { $State.Square-- } }
-            0x7B { $State.Brace++ }
-            0x7D { if ($State.Brace -gt 0) { $State.Brace-- } }
-            0x201C { $State.Ldq++ }
-            0x201D { if ($State.Ldq -gt 0) { $State.Ldq-- } }
-            0x2018 { $State.Lsq++ }
+            0x22 { $State.Dq += $run; $State.DqRun = Step-LintQuoteRun -Open $State.DqRun -Run $run }
+            0x60 { $State.Bt += $run; $State.BtRun = Step-LintQuoteRun -Open $State.BtRun -Run $run }
+            0x28 { $State.Paren += $run }
+            0x29 { $State.Paren = [Math]::Max(0, $State.Paren - $run) }
+            0x5B { $State.Square += $run }
+            0x5D { $State.Square = [Math]::Max(0, $State.Square - $run) }
+            0x7B { $State.Brace += $run }
+            0x7D { $State.Brace = [Math]::Max(0, $State.Brace - $run) }
+            0x201C { $State.Ldq += $run }
+            0x201D { $State.Ldq = [Math]::Max(0, $State.Ldq - $run) }
+            0x2018 { $State.Lsq += $run }
             { $_ -eq 0x27 -or $_ -eq 0x2019 } {
-                $between = ($i -gt 0 -and [char]::IsLetter($Text[$i - 1]) -and $i + 1 -lt $Text.Length -and [char]::IsLetter($Text[$i + 1]))
-                if (-not $between) { if ([int]$ch -eq 0x2019 -and $State.Lsq -gt 0) { $State.Lsq-- } else { $State.Sq++ } }
+                # one mark between two letters is an apostrophe ("don't", "O'Neil"); a run of two or more never is
+                $between = ($run -eq 1 -and $i -gt 0 -and [char]::IsLetter($Text[$i - 1]) -and $j -lt $Text.Length -and [char]::IsLetter($Text[$j]))
+                if (-not $between) {
+                    if ($run -eq 1 -and [int]$ch -eq 0x2019 -and $State.Lsq -gt 0) { $State.Lsq-- }
+                    else { $State.Sq += $run; $State.SqRun = Step-LintQuoteRun -Open $State.SqRun -Run $run }
+                }
             }
         }
+        $i = $j
     }
 }
 
 function Test-LintQuoteOpen {
     param([object]$State)
     return (($State.Dq % 2) -eq 1 -or ($State.Bt % 2) -eq 1 -or ($State.Sq % 2) -eq 1 -or $State.Paren -gt 0 -or $State.Square -gt 0 -or
-        $State.Brace -gt 0 -or $State.Ldq -gt 0 -or $State.Lsq -gt 0)
+        $State.Brace -gt 0 -or $State.Ldq -gt 0 -or $State.Lsq -gt 0 -or $State.DqRun -gt 0 -or $State.BtRun -gt 0 -or $State.SqRun -gt 0)
 }
 
 # E2: the marker at $Index is the first thing of a contrast complement ("rather than locally", ", not on this host").
@@ -926,7 +949,10 @@ function Get-LintPatternSet {
         @('need', 'needs', 'want', 'wants', 'wish', 'wishes', 'require', 'requires', 'expect', 'expects', 'prefer', 'prefers', 'like', 'likes', 'ask', 'asks', 'demand', 'demands', 'ought', 'got', 'please', 'let', 'lets', 'make', 'makes', 'still', 'also', 'just', 'now', 'then', 'all', 'both'))
     # FP-2 r5 fix 2 (adversary 58849aaa A3): a CONTRACTION is no name either ("that Should've remained open here", "Wouldn't", "Won't"):
     # a word that ends in an apostrophe and ve / t / ll / re / d / s / m (an "n't" included) fails closed; "O'Neil" keeps a capital after it
-    $relativeSubject = "\A(?:r\d+|(?!(?i:${notName})\z)(?![\w'${rsq}\-]*['${rsq}](?i:ve|t|ll|re|d|s|m)\z)\p{Lu}(?=[\w'${rsq}\-]*\p{Ll})[\w'${rsq}\-]*|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
+    # FP-2 r6 (adversary 70ec2093 A3): a name is CASED LETTERS only (\p{Lu} / \p{Ll}), joined by one ASCII apostrophe, U+2019 or hyphen
+    # between letters ("O'Neil", "Jean-Luc"). \w admitted every apostrophe look-alike the contraction test does not name -- U+02BC
+    # ("Should<U+02BC>ve"), U+02BB, a connector "_" -- and any other mark, digit or modifier letter: each fails closed now.
+    $relativeSubject = "\A(?:r\d+|(?!(?i:${notName})\z)(?![\w'${rsq}\-]*['${rsq}](?i:ve|t|ll|re|d|s|m)\z)\p{Lu}(?=[\p{Lu}\p{Ll}'${rsq}\-]*\p{Ll})[\p{Lu}\p{Ll}]*(?:['${rsq}\-][\p{Lu}\p{Ll}]+)*|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
     $tailGrammar = $null; $headGrammar = $null; $itemGrammar = $null
     if ($WithGrammars) {
     # r10: the closed allow-grammar of the strictly terminal E1 (Test-VenueTerminalTail), a whitelist tokenizer as ONE anchored regex.
@@ -1114,6 +1140,19 @@ function Get-LocalPlaybackPromptFindings {
         }
         $prevLine = $line
     }
+    # FP-2 r6 (adversary 70ec2093 A2): a piece is no sentence of its own -- the splitter cuts after every [.!?] (an ellipsis, an abbreviation,
+    # "r19.") and at every line break, so "The MLVApp playback item is open here... play the clip." is two pieces of ONE sentence. A REAL
+    # sentence runs from an item that opens one (RealStart) through every later item that does not. $sentenceVerbs[j] is the number of
+    # launch-verb tokens from item j to the end of its real sentence, filled in one backward pass (linear); for a RealStart item it is the
+    # count of its whole sentence, which the status discount of rule 3b requires to be exactly one.
+    $sentenceVerbs = New-Object 'int[]' $items.Count
+    $sentenceVerbRx = Get-LintRegex $launchVerb
+    $acc = 0
+    for ($j = $items.Count - 1; $j -ge 0; $j--) {
+        $acc += $sentenceVerbRx.Matches($items[$j].Text).Count
+        $sentenceVerbs[$j] = $acc
+        if ($items[$j].RealStart) { $acc = 0 }
+    }
     # NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1: an item holds an ORPHAN mode flag when one of its mode flags sits in no app launch match of
     # that item (`Add <mode>.`). Such a flag reaches the adjacent items of the same block (rule 4 below and the trigger test).
     $modeRx = Get-LintRegex $modeFlag
@@ -1221,8 +1260,9 @@ function Get-LocalPlaybackPromptFindings {
                 $sentLead = $s.Length - $s.TrimStart().Length
                 # FP-2 r5 fix 2 (adversary 58849aaa A2): the status discount holds only when the status word is the ONLY launch-verb token of
                 # the whole sentence ("The MLVApp playback item is open here, play the clip." -- the clause cut hid `play` from the `here`
-                # clause). Counted once per sentence, so it stays linear.
-                $sentLaunchVerbs = @((Get-LintRegex $launchVerb).Matches($s)).Count
+                # clause). FP-2 r6 (adversary 70ec2093 A2): the whole REAL sentence, the pieces after a non-final cut included ("... open
+                # here... play the clip."); counted once for all items before this loop, so it stays linear.
+                $sentLaunchVerbs = $sentenceVerbs[$itemIndex]
                 foreach ($m in (Get-LintRegex $hereMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
                     if (-not ($c.HasVerb -and ($c.Text -match $playbackWord)) -or $c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index)) { continue }
