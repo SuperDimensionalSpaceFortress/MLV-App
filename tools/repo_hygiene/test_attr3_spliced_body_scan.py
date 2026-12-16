@@ -2377,6 +2377,9 @@ def standard_extractor_module(extra_functions=()) -> str:
 # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1: the data members an engine value may be read through and stay contained (scanner
 # $script:engineDataMembers), seeded from the real reads (measure-base: .Source, .Definition, .ParameterSetName). Pinned.
 ENGINE_DATA_MEMBERS = ("Definition", "ParameterSetName", "Source")
+# r1 adversary A5: the linear-cost pin (n reductions of one variable in one source).
+ENGINE_LINEAR_COPIES = 1600
+ENGINE_LINEAR_PIN_SECONDS = 120
 
 
 @requires_pwsh
@@ -2441,6 +2444,16 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "XStartJob": ("param([scriptblock]$Payload)\n$null = Start-Job -ScriptBlock $Payload", DEF_CALL),
         # (p) a prefixed variable cmdlet rebinds $PSScriptRoot before Join-Path $PSScriptRoot 'Clean.psm1'.
         "PPrefixedSetVariable": ("Import-Module Microsoft.PowerShell.Utility -Prefix X\nSet-XVariable -Name PSScriptRoot -Value '@@DIR@@\\dirtydir'", PSR_CALL),
+        # r1 adversary A2, verbatim: with the value on the LEFT a $null comparison filters a collection and hands its elements on.
+        "A2FilteredComparison": ("$commands = @(Get-Command -Name Get-Date)\n$commands -ne $null", DEF_CALL),
+        # r1 adversary A3, verbatim: a variable read twice in one provider path still reduces.
+        "A3RepeatedLeaf": ("function Get-AA { 'ok' }\n$leaf = 'A'\nGet-Item -LiteralPath ('function:Get-' + $leaf + $leaf)", DEF_CALL),
+        # r1 adversary A1 siblings (runtime code by other spellings): a cast or -as to [scriptblock], ::Create on a type held in a
+        # variable, & on a command name that reduces to Invoke-Expression.
+        "XCastScriptBlock": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n& ([scriptblock]$p)", DEF_CALL),
+        "XAsScriptBlock": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n& ($p -as [scriptblock])", DEF_CALL),
+        "XTypeVariableCreate": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n$t = [scriptblock]\n& ($t::Create($p))", DEF_CALL),
+        "XAmpReducedName": ("Import-Module '@@EXT@@'\n$p = '" + PAYLOAD + "'\n$c = 'Invoke-' + 'Expression'\n& $c $p", DEF_CALL),
     }
     CONTROLS = {
         # The real DualVenueRunner.psm1:2404-2405 shape (S3 + S4).
@@ -2457,6 +2470,14 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "CtlDataMember": ("$table = ConvertFrom-Json '{\"venues\":{\"a\":1}}'\n$venue = 'a'\n$entry = $table.venues.$venue", DEF_CALL),
         "CtlFoldedOther": ("$o = @{ a = 1 }\n$v = $o.('a' + '')", DEF_CALL),
         "CtlPipelineData": ("$rows = @(@{ a_ms = 1 })\n$name = 'a'\n$v = @($rows | ForEach-Object { [double]$_.$($name + '_ms') })", DEF_CALL),
+        # r1 adversary A1, verbatim inputs: a literal script block, by name and positionally after -ErrorAction Stop, is not runtime code.
+        "CtlInvokeCommandLiteral": ("Invoke-Command -ScriptBlock { 'literal block ran' }", DEF_CALL),
+        "CtlInvokeCommandPositional": ("Invoke-Command -ErrorAction Stop { 'ok' }", DEF_CALL),
+        # The S1 / S3 shape the real generators use: $null on the LEFT.
+        "CtlNullLeftTest": ("$c = Get-Command Get-Date -ErrorAction SilentlyContinue\nif ($null -ne $c) { }", DEF_CALL),
+        # A typed assignment target and an -as to a data type are no conversion of a string to code.
+        "CtlScriptBlockTypedTarget": ("[scriptblock]$sb = { 'x' }", DEF_CALL),
+        "CtlAsData": ("$n = '1' -as [int]", DEF_CALL),
     }
     # (al) a -ModulePath module function carrying [Alias(...)] for a command the scan evaluates, exported.
     ALIAS_ATTRIBUTE = {
@@ -2527,6 +2548,35 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
                 calls = [f for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and "Probe" in f["text"]]
                 self.assertEqual([f["token"] for f in calls], ["unproven-binding"], describe(result["splicedViolations"]))
                 self.assertEqual([s for s in result["spliced"] if s["name"] == "Probe"], [], f"{case}: a module was scanned in place of the one runtime reads")
+
+    def test_r1_a4_a_module_prefix_the_scan_cannot_read_reaches_a_template(self) -> None:
+        """r1 adversary A4, verbatim: templates were scanned before the module trees were read, so a -ModulePath module's unreadable
+        -Prefix (which may rename any command into a variable cmdlet) never reached a template's binding proof."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-a4-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "M.psm1").write_text("$prefix = 'Demo'\nImport-Module Microsoft.PowerShell.Utility -Prefix $prefix\n", encoding="utf-8")
+            (td / "T.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\nGet-Date\n", encoding="utf-8")
+            result = run_scan(templates=[td / "T.ps1"], modules=[td / "M.psm1"])
+            (td / "N.psm1").write_text("Import-Module Microsoft.PowerShell.Utility -Prefix Demo\n", encoding="utf-8")
+            control = run_scan(templates=[td / "T.ps1"], modules=[td / "N.psm1"])
+        found = [v for v in result["violations"] if v["rule"] == "unproven-binding"]
+        self.assertEqual(len(found), 1, json.dumps(result["violations"], indent=2))
+        self.assertIn("-Prefix", found[0]["reason"])
+        self.assertEqual(control["violations"], [], "a constant module prefix is read, not refused")
+
+    def test_r1_a5_repeated_provider_path_reductions_stay_linear(self) -> None:
+        """r1 adversary A5: each of n `Get-ChildItem -LiteralPath $p` reductions ran full-tree binding checks (quadratic in the source).
+        The single-binding proof is now deferred to a value on a provider drive and memoized per tree, so n = 1600 scans inside the bound."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-a5-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (td / "gen.ps1").write_text("$p = 'C:\\Windows'\n" + "Get-ChildItem -LiteralPath $p | Out-Null\n" * ENGINE_LINEAR_COPIES
+                                        + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            started = time.monotonic()
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / "gen.ps1"])
+            elapsed = time.monotonic() - started
+        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], describe(result["splicedViolations"]))
+        self.assertLess(elapsed, ENGINE_LINEAR_PIN_SECONDS, f"{ENGINE_LINEAR_COPIES} reductions took {elapsed:.0f}s")
 
     def test_the_data_member_allowlist_and_the_header_block_are_pinned(self) -> None:
         text = SCANNER.read_text(encoding="ascii")

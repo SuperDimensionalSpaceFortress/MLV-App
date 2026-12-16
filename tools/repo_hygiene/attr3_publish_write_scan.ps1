@@ -97,7 +97,8 @@
 #      importing source unproven. OPEN (successor ATTR3-SCAN-IMPORT-FOLLOW-1): the aliases of a module a source imports from
 #      OUTSIDE -ModulePath, or by a path the scan cannot read, are not followed.
 #
-# ENGINE-VALUE CONTAINMENT (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1; one class rule, it adds findings and never removes one). Routes 1-5 decided
+# ENGINE-VALUE CONTAINMENT (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1; one class rule: it never accepts a call, module or body the base refused, but a
+# call it makes unproven is no longer spliced, so the findings of the body that call would have bound are not listed). Routes 1-5 decided
 # whether an engine value (a module, a command, a script block, session state) reaches a receiver from a fixed carrier list, a flow test
 # that defaulted to "does not flow" and plain '=' chains. Now every ORIGIN of an engine value in a binding scope (a splice source, a
 # -ModulePath module, a template, a body) must be CONTAINED, or it is an ESCAPE:
@@ -108,7 +109,8 @@
 #      alias: or variable: path or is built only from literals that can spell one, ${function:X} / $function:X / ${alias:X} reads,
 #      and a .Module or .ScriptBlock member.
 #   E2 containment: S1 tested in place and bound nowhere (an if / elseif / while / until condition, -not or !, a [bool] or [void]
-#      cast, a comparison with $null, piped to Out-Null, assigned to $null) with no variable parameter on the command; S2 ${function:X}
+#      cast, `$null -eq <value>` with $null on the LEFT -- `<collection> -ne $null` filters and hands the elements on --, piped to
+#      Out-Null, assigned to $null) with no variable parameter on the command; S2 ${function:X}
 #      in a .ps1 that defines X, flowing only into arguments of functions that file defines; S3 a plain '=' to a variable nothing else
 #      binds, whose every read is a constant member chain of data members (Definition, ParameterSetName, Source), an S1 test or the
 #      command element of an S4 call; S4 `& V { <literal> } <args>` where the literal is MODULE-INERT (no scoped assignment, data
@@ -119,8 +121,10 @@
 #   E3 an escape anywhere in a tree is a route (Get-VariableRouteBinding, checked after the routes above keep their reasons): every
 #      extractor call in a splice source becomes unproven-binding, a module gets the per-module finding, an R5 receiver gains the
 #      unproven-binding origin.
-#   E4 runtime code fails closed without an origin: Invoke-Expression / iex, Invoke-Command / icm / Start-Job / Start-ThreadJob
-#      with a script block that is not a literal (or -FilePath, or a splat), [scriptblock]::Create, .InvokeScript, .NewScriptBlock,
+#   E4 runtime code fails closed without an origin: Invoke-Expression / iex (also as `& $c` where $c reduces to its name),
+#      Invoke-Command / icm / Start-Job / Start-ThreadJob whose -ScriptBlock (bound as the cmdlet binds it) is not a literal, or with
+#      -FilePath, or arguments the scan cannot bind, [scriptblock]::Create (and ::Create on a type held in a variable), a conversion
+#      of anything but a literal to [scriptblock] or an -as to it, .InvokeScript, .NewScriptBlock,
 #      .Invoke, .InvokeReturnAsIs, .NewBoundScriptBlock (0 real uses, so unconditional), and .InvokeMember / .GetProperty /
 #      .GetMethod / .GetField by a name the scan cannot fold on a receiver that may be the session (or by a session member's name).
 #   E5 [Alias('n')] on a function's param block (the file's or a -ModulePath module's) is an alias definition n -> that function, and
@@ -131,7 +135,9 @@
 #   index into .PSObject.Properties / .Methods / .Members the scan cannot fold is not yet judged by the receiver test (card
 #   ATTR3-PSOBJECT-INDEX-CARRIER-TREE-1: it would fail closed on AttrCudaArtifacts.psm1:462, :2916, :2946, :4927, a carrier tree through
 #   its [scriptblock] parameters); and an item command's path built at run time (a parameter, a command result) with no literal
-#   fragment of a drive name is a run-time-built path this scan cannot read, a declared limit.
+#   fragment of a drive name is a run-time-built path this scan cannot read, a declared limit; so is compiled code (Add-Type), which
+#   this scan never reads. The -ModulePath modules are parsed and their aliases read before any template is scanned, and every
+#   per-variable proof (reduction, S3) is a per-tree index or memo, so a source's cost stays linear in its size.
 #
 # PROPERTY SETS IN BODIES (ATTR3-SCAN-COVERAGE-LIMITS-1 L1). `$receiver.Member = ...` is an R5 finding
 # (token = the target text), and in a spliced body each one carries an `origin` for the receiver:
@@ -1179,6 +1185,9 @@ function Get-AliasContext($Root, [switch]$Imported) {
     $top = $Root
     while ($null -ne $top.Parent) { $top = $top.Parent }
     if ($script:aliasContexts.ContainsKey($top)) { return $script:aliasContexts[$top] }
+    # A -ModulePath module's tree is always read with the imported aliases, whoever asks first (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 A4: a
+    # template's prefix or S4 check may now reach a module before the splice-source loop does).
+    if (-not $Imported -and @($script:prefixModuleAsts | Where-Object { [object]::ReferenceEquals($_, $top) }).Count -gt 0) { $Imported = [switch]$true }
     $map = if ($Imported) { $script:importedAliases.map } else { @{} }
     $wildcard = @(if ($Imported) { $script:importedAliases.wildcard })
     $context = $null
@@ -1598,7 +1607,7 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape) {
 # assumed to hand nothing on. Instead, every origin of an engine value (a session root, a carrier command, a function: / alias: /
 # variable: item or content read, ${function:X}, a .Module or .ScriptBlock member) must be CONTAINED in one of the shapes S1-S4
 # (Get-EngineFlow); any other use is an ESCAPE, and an escape anywhere in a tree is a route (Get-VariableRouteBinding) for every
-# variable there. Runtime code (E4) is an escape without an origin. The rule only adds findings.
+# variable there. Runtime code (E4) is an escape without an origin. The rule never accepts what the base refused (see the header).
 $script:engineDataMembers = @('Definition', 'ParameterSetName', 'Source')
 $script:engineItemCommands = @('get-item', 'gi', 'get-childitem', 'gci', 'ls', 'dir', 'get-content', 'gc', 'cat', 'type', 'get-itemproperty', 'gp',
                                'get-itempropertyvalue', 'gpv')
@@ -1607,6 +1616,10 @@ $script:engineRuntimeCommands = @('invoke-expression', 'iex')
 $script:engineBlockCommands = @('invoke-command', 'icm', 'start-job', 'sajb', 'start-threadjob')
 $script:engineRuntimeMembers = @('InvokeScript', 'NewScriptBlock', 'Invoke', 'InvokeReturnAsIs', 'NewBoundScriptBlock')
 $script:engineReflectionMembers = @('InvokeMember', 'GetProperty', 'GetMethod', 'GetField')
+$script:engineScriptBlockTypePattern = '(?i)^(System\.Management\.Automation\.)?scriptblock(\[\])?$'
+$script:otherBindingIndexes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:engineRouteMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:definedFunctionNames = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:engineEscapes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:variableReadIndexes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:prefixCache = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -1711,33 +1724,89 @@ function Get-VariableReads($Root, [string]$Name) {
     return @()
 }
 
-function Get-ReducedTyped($Ast, $Root, $Visiting) {
+function Get-OtherBindingIndex($Root) {
+    # Get-OtherBindings -SkipVariableParameters for every name at once, from ONE walk of the tree (r1 adversary A5: a per-variable walk made
+    # n reductions or n S3 origins cost n full walks). name -> tags ('unbound' for a parameter; 'other' for a foreach variable, a data
+    # section, a multi-target assignment, [ref]).
+    if ($script:otherBindingIndexes.ContainsKey($Root)) { return $script:otherBindingIndexes[$Root] }
+    $index = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $add = { param([string]$Name, [string]$Tag) if (-not $index.ContainsKey($Name)) { $index[$Name] = [System.Collections.Generic.List[string]]::new() }; $index[$Name].Add($Tag) }
+    foreach ($node in @($Root.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParameterAst] -or $n -is [System.Management.Automation.Language.ForEachStatementAst] -or
+                                                 $n -is [System.Management.Automation.Language.DataStatementAst] -or $n -is [System.Management.Automation.Language.AssignmentStatementAst] -or
+                                                 $n -is [System.Management.Automation.Language.ConvertExpressionAst] }, $true))) {
+        if ($node -is [System.Management.Automation.Language.ParameterAst]) { & $add (Get-VariableName $node.Name).name 'unbound' }
+        elseif ($node -is [System.Management.Automation.Language.ForEachStatementAst]) { & $add (Get-VariableName $node.Variable).name 'other' }
+        elseif ($node -is [System.Management.Automation.Language.DataStatementAst]) { if (-not [string]::IsNullOrEmpty($node.Variable)) { & $add ([string]$node.Variable) 'other' } }
+        elseif ($node -is [System.Management.Automation.Language.AssignmentStatementAst]) {
+            $left = Get-AssignmentTarget $node.Left
+            if ($left -is [System.Management.Automation.Language.ArrayLiteralAst] -or $left -is [System.Management.Automation.Language.ParenExpressionAst]) {
+                foreach ($v in @($left.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))) { & $add (Get-VariableName $v).name 'other' }
+            }
+        }
+        elseif ($node.Type.TypeName.FullName -ieq 'ref' -and $node.Child -is [System.Management.Automation.Language.VariableExpressionAst]) { & $add (Get-VariableName $node.Child).name 'other' }
+    }
+    $script:otherBindingIndexes[$Root] = $index
+    return $index
+}
+
+function Get-EngineVariableRoute($Root, [string]$Name) {
+    # Get-VariableRouteBinding -SkipEscape, memoized per tree and name (r1 adversary A5).
+    if (-not $script:engineRouteMemo.ContainsKey($Root)) { $script:engineRouteMemo[$Root] = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase) }
+    $memo = $script:engineRouteMemo[$Root]
+    if (-not $memo.ContainsKey($Name)) { $memo[$Name] = [string](Get-VariableRouteBinding $Root $Name -SkipEscape) }
+    return $memo[$Name]
+}
+
+function Test-SingleBindingVariable($Root, [string]$Name) {
+    # True when the only thing that binds $Name in the tree is one plain '=' (no parameter, loop variable, data section, multi-target
+    # assignment, [ref] or route). Index lookups plus one memoized route walk per name.
+    $assignments = @(Get-AssignmentsTo $Root $Name)
+    if ($assignments.Count -ne 1 -or $assignments[0].Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or
+        (Get-AssignmentTarget $assignments[0].Left) -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
+    if ((Get-OtherBindingIndex $Root).ContainsKey($Name)) { return $false }
+    return (-not (Get-EngineVariableRoute $Root $Name))
+}
+
+function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
     # E1 reduce: Get-ConstantTyped plus single-assignment constant propagation -- a variable whose only binding is one plain '=' of a
-    # reducible expression, followed transitively and cycle-safe.
+    # reducible expression, followed transitively and cycle-safe. r1 adversary A3: a name is in $Visiting only while its own right-hand side
+    # is being reduced, so a variable read twice ('function:Get-' + $leaf + $leaf) reduces both times. r1 adversary A5: the expensive
+    # single-binding proof of each variable it followed is DEFERRED ($Deferred collects the names); Get-VerifiedReduction runs it once,
+    # only for a value it would act on.
     $typed = Get-ConstantTyped $Ast
     if ($null -ne $typed) { return $typed }
     $castToString = $false
     $inner = Get-UnwrappedOperand $Ast ([ref]$castToString)
     $result = $null
     if ($inner -is [System.Management.Automation.Language.BinaryExpressionAst] -and $inner.Operator -eq [System.Management.Automation.Language.TokenKind]::Plus) {
-        $left = Get-ReducedTyped $inner.Left $Root $Visiting
-        $right = Get-ReducedTyped $inner.Right $Root $Visiting
+        $left = Get-ReducedTyped $inner.Left $Root $Visiting $Deferred
+        $right = Get-ReducedTyped $inner.Right $Root $Visiting $Deferred
         if ($null -ne $left -and $null -ne $right -and $left.kind -eq 'string') { $result = @{ value = $left.value + $right.value; kind = 'string' } }
     }
     elseif ($inner -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $inner.Splatted) {
         $v = Get-VariableName $inner
         if (@('', 'local') -contains $v.scope.ToLowerInvariant() -and $Visiting.Add($v.name)) {
-            $assignments = @(Get-AssignmentsTo $Root $v.name)
-            if ($assignments.Count -eq 1 -and $assignments[0].Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and
-                (Get-AssignmentTarget $assignments[0].Left) -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                @(Get-OtherBindings $Root $v.name -SkipVariableParameters).Count -eq 0 -and @(Get-DataStatementsBinding $Root $v.name).Count -eq 0 -and
-                -not (Get-VariableRouteBinding $Root $v.name -SkipEscape)) {
-                $result = Get-ReducedTyped $assignments[0].Right $Root $Visiting
-            }
+            try {
+                $assignments = @(Get-AssignmentsTo $Root $v.name)
+                if ($assignments.Count -eq 1 -and $assignments[0].Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and
+                    (Get-AssignmentTarget $assignments[0].Left) -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                    $result = Get-ReducedTyped $assignments[0].Right $Root $Visiting $Deferred
+                    if ($null -ne $result) { [void]$Deferred.Add($v.name) }
+                }
+            } finally { [void]$Visiting.Remove($v.name) }
         }
     }
     if ($null -ne $result -and $castToString) { $result = @{ value = $result.value; kind = 'string' } }
     return $result
+}
+
+function Get-VerifiedReduction($Ast, $Root) {
+    # Get-ReducedTyped, then the single-binding proof of every variable it followed; $null when any of them is bound another way.
+    $deferred = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $reduced = Get-ReducedTyped $Ast $Root ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)) $deferred
+    if ($null -eq $reduced) { return $null }
+    foreach ($name in $deferred) { if (-not (Test-SingleBindingVariable $Root $name)) { return $null } }
+    return $reduced
 }
 
 function Test-EngineDriveOperand($Ast, $Root) {
@@ -1745,8 +1814,13 @@ function Test-EngineDriveOperand($Ast, $Root) {
     # from literals whose fragments can spell one. A path built at run time (a parameter, a command result) is a declared limit.
     if ($null -eq $Ast -or (Test-DataLiteralOperand $Ast)) { return $false }
     foreach ($operand in @(Expand-Operands $Ast)) {
-        $reduced = Get-ReducedTyped $operand $Root ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))
-        if ($null -ne $reduced) { if ($reduced.value -match $script:engineDrivePattern) { return $true }; continue }
+        $deferred = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $reduced = Get-ReducedTyped $operand $Root ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)) $deferred
+        if ($null -ne $reduced) {
+            # Only a value on one of the drives needs the single-binding proof; any other value is no origin either way.
+            if ($reduced.value -match $script:engineDrivePattern -and @($deferred | Where-Object { -not (Test-SingleBindingVariable $Root $_) }).Count -eq 0) { return $true }
+            continue
+        }
         $fragments = -join @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
         if ((Test-BuiltFromLiteralsOnly $operand) -and $fragments -match '(?i)function|alias|variable') { return $true }
     }
@@ -1799,24 +1873,57 @@ function Get-EngineRuntimeSite($Node, $Root) {
     # E4: runtime code, and reflection the scan cannot fold, fail closed without an origin. '' when $Node is none of them.
     if ($Node -is [System.Management.Automation.Language.CommandAst]) {
         $names = @(Get-ResolvedCommandNames $Node)
-        if (@($names | Where-Object { $script:engineRuntimeCommands -contains $_ }).Count -gt 0) { return "runtime code ($(Get-LiteralCommandName $Node))" }
+        $label = Get-LiteralCommandName $Node
+        # r1 adversary A1 sibling: `& $c $p` whose command name reduces to a constant (`$c = 'Invoke-Expression'`) runs that command.
+        if ($names.Count -eq 0 -and $Node.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown -and $Node.CommandElements.Count -gt 0) {
+            $reducedName = Get-VerifiedReduction $Node.CommandElements[0] (Get-TreeTop $Node)
+            if ($null -ne $reducedName -and $reducedName.kind -eq 'string') {
+                $context = Get-AliasContext $Node
+                $names = @(Resolve-CommandNames $reducedName.value $context.map $context.wildcard)
+                $label = $reducedName.value
+            }
+        }
+        if (@($names | Where-Object { $script:engineRuntimeCommands -contains $_ }).Count -gt 0) { return "runtime code ($label)" }
         if (@($names | Where-Object { $script:engineBlockCommands -contains $_ }).Count -gt 0) {
-            if (@($Node.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted }).Count -gt 0) { return "runtime code ($(Get-LiteralCommandName $Node) splats its arguments)" }
-            if (@(Get-NamedArguments $Node @('FilePath')).Count -gt 0) { return "runtime code ($(Get-LiteralCommandName $Node) -FilePath)" }
-            $blocks = @(Get-NamedArguments $Node @('ScriptBlock'))
-            $block = if ($blocks.Count -gt 0) { $blocks[0] } else { @($Node.CommandElements | Select-Object -Skip 1 | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] }) | Select-Object -First 1 }
+            # r1 adversary A1: bind the elements the way the cmdlet does (Get-BoundOperands: names, aliases, prefixes, switches and the positional
+            # slots of the parameter set), so a literal block after `-ErrorAction Stop` is the -ScriptBlock and no -FilePath is invented.
+            $cmdlet = if (@($names | Where-Object { @('invoke-command', 'icm') -contains $_ }).Count -gt 0) { 'Invoke-Command' }
+                      elseif (@($names | Where-Object { @('start-job', 'sajb') -contains $_ }).Count -gt 0) { 'Start-Job' } else { 'Start-ThreadJob' }
+            $bound = Get-BoundOperands $Node $cmdlet
+            if ($bound.problem) { return "runtime code ($label, whose script block the scan cannot bind: $($bound.problem))" }
+            if ($bound.named.ContainsKey('FilePath')) { return "runtime code ($label -FilePath)" }
+            $block = if ($bound.named.ContainsKey('ScriptBlock')) { $bound.named['ScriptBlock'] } else { $null }
             if ($null -eq $block -or (Get-UnwrappedOperand $block) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
-                return "runtime code ($(Get-LiteralCommandName $Node) with a script block that is not a literal)"
+                return "runtime code ($label with a script block that is not a literal)"
             }
         }
         return ''
+    }
+    # r1 adversary A1 sibling: a string converted to a script block (`[scriptblock]$p`, `$p -as [scriptblock]`) is runtime code too.
+    if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Node.Type.TypeName.FullName -match $script:engineScriptBlockTypePattern -and
+        $Node.Child -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+        $inner = $Node
+        while ($inner -is [System.Management.Automation.Language.AttributedExpressionAst]) { $inner = $inner.Child }
+        $parent = $Node.Parent
+        while ($parent -is [System.Management.Automation.Language.AttributedExpressionAst]) { $parent = $parent.Parent }
+        $isTarget = $parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals((Get-AssignmentTarget $parent.Left), $inner)
+        if (-not $isTarget) { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
+    }
+    if ($Node -is [System.Management.Automation.Language.BinaryExpressionAst] -and [string]$Node.Operator -eq 'As') {
+        $typeOperand = Get-UnwrappedOperand $Node.Right
+        if ($typeOperand -isnot [System.Management.Automation.Language.TypeExpressionAst] -or $typeOperand.TypeName.FullName -match $script:engineScriptBlockTypePattern) {
+            return 'runtime code (an -as conversion to a script block, or to a type the scan cannot read)'
+        }
     }
     if ($Node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
         $memberName = Get-MemberNameValue $Node.Member
         if ($null -eq $memberName) { return '' }
         if ($Node.Static) {
-            if ($Node.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and $memberName -ieq 'Create' -and
-                $Node.Expression.TypeName.FullName -match '(?i)^(System\.Management\.Automation\.)?scriptblock$') { return "runtime code ([$($Node.Expression.TypeName.FullName)]::Create)" }
+            if ($Node.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
+                if ($memberName -ieq 'Create' -and $Node.Expression.TypeName.FullName -match $script:engineScriptBlockTypePattern) { return "runtime code ([$($Node.Expression.TypeName.FullName)]::Create)" }
+            }
+            # A static ::Create on a type the scan cannot read (`$t = [scriptblock]; $t::Create($p)`) may be the script block factory.
+            elseif ($memberName -ieq 'Create') { return "runtime code ($($Node.Expression.Extent.Text)::Create on a type the scan cannot read)" }
             return ''
         }
         if ($script:engineRuntimeMembers -icontains $memberName) { return "runtime code (.$memberName())" }
@@ -1901,7 +2008,11 @@ function Test-EngineS2($Node, $Root) {
     $file = [string]$Root.Extent.File
     if (-not $file -or [IO.Path]::GetExtension($file) -ine '.ps1') { return $false }
     if ($Node.VariablePath.UserPath -notmatch '^(?i:function):(.*)$') { return $false }
-    $defined = @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { Get-BareCommandName $_.Name })
+    # Memoized per tree (r1 adversary A5): one walk however many ${function:X} reads the file holds.
+    if (-not $script:definedFunctionNames.ContainsKey($Root)) {
+        $script:definedFunctionNames[$Root] = @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { Get-BareCommandName $_.Name })
+    }
+    $defined = $script:definedFunctionNames[$Root]
     if ($defined -notcontains (Get-BareCommandName (Get-ProviderLeaf $Matches[1]))) { return $false }
     $node = $Node
     while ($true) {
@@ -1967,10 +2078,11 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
             return "an operand of $($parent.TokenKind)"
         }
         if ($parent -is [System.Management.Automation.Language.BinaryExpressionAst]) {
-            $other = if ([object]::ReferenceEquals($parent.Left, $node)) { $parent.Right } else { $parent.Left }
-            $otherValue = Get-UnwrappedOperand $other
-            if (@('Ieq', 'Ine', 'Ceq', 'Cne') -contains [string]$parent.Operator -and $otherValue -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                $otherValue.VariablePath.UserPath -ieq 'null') { return '' }
+            # r1 adversary A2: only `$null -eq <value>` is a boolean test. With the value on the LEFT a collection is FILTERED
+            # (`@(Get-Command X) -ne $null` hands back the CommandInfo), so that order flows the value on.
+            $leftValue = Get-UnwrappedOperand $parent.Left
+            if (@('Ieq', 'Ine', 'Ceq', 'Cne') -contains [string]$parent.Operator -and [object]::ReferenceEquals($parent.Right, $node) -and
+                $leftValue -is [System.Management.Automation.Language.VariableExpressionAst] -and $leftValue.VariablePath.UserPath -ieq 'null') { return '' }
             return "an operand of -$($parent.Operator)"
         }
         if ($parent -is [System.Management.Automation.Language.IfStatementAst]) {
@@ -2007,11 +2119,10 @@ function Get-EngineVariableShape($Assignment, $Target, $Root) {
     $name = (Get-VariableName $Target).name
     if (@(Get-AssignmentsTo $Root $name).Count -ne 1) { return "`$$name, which is assigned more than once" }
     # Variable parameters are read by the route model below (Get-PsScriptRootRebinding's precedent): Get-OtherBindings would count a native
-    # tool's `-o $out` against every name.
-    $other = @(Get-OtherBindings $Root $name -SkipVariableParameters)
-    if ($other.Count -gt 0) { return "`$$name, which another binding also reaches ($($other -join ', '): a parameter, a loop variable, a multi-target assignment or [ref])" }
-    if (@(Get-DataStatementsBinding $Root $name).Count -gt 0) { return "`$$name, which a data section also binds" }
-    $route = Get-VariableRouteBinding $Root $name -SkipEscape
+    # tool's `-o $out` against every name. Both lookups are per-tree indexes / memos (r1 adversary A5).
+    $other = $null
+    if ((Get-OtherBindingIndex $Root).TryGetValue($name, [ref]$other)) { return "`$$name, which another binding also reaches ($(@($other) -join ', '): a parameter, a loop variable, a data section, a multi-target assignment or [ref])" }
+    $route = Get-EngineVariableRoute $Root $name
     if ($route) { return "`$$name, which $route may also bind" }
     foreach ($read in @(Get-VariableReads $Root $name)) {
         if ([object]::ReferenceEquals($read, $Target)) { continue }
@@ -2367,6 +2478,49 @@ function Invoke-Scan([string]$Source, [string]$Text, [string[]]$ModuleFunctions,
 
 $moduleFunctions = @($ModulePath | ForEach-Object { Get-ModuleFunctionNames $_ })
 
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path.TrimEnd('\') + '\'
+
+function Get-RepoRelativePath([string]$Path) {
+    $full = (Resolve-Path -LiteralPath $Path).Path
+    if ($full.StartsWith($repoRoot, [StringComparison]::OrdinalIgnoreCase)) { $full = $full.Substring($repoRoot.Length) }
+    return ($full -replace '\\', '/')
+}
+
+# The -ModulePath modules, parsed and their top-level aliases read BEFORE any template is scanned (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1
+# adversary A4): a template's command names are read through the modules' Import-Module -Prefix values (E5), and S4 reads the modules'
+# AttrCudaModulePath bindings, so neither may depend on whether -SpliceSource was given.
+$moduleTexts = [ordered]@{}
+$moduleFullPaths = @{}
+$moduleAsts = [ordered]@{}
+foreach ($modulePath in $ModulePath) {
+    $key = Get-RepoRelativePath $modulePath
+    $full = (Resolve-Path -LiteralPath $modulePath).Path
+    $moduleTexts[$key] = [IO.File]::ReadAllText($full)
+    $moduleFullPaths[$key] = [IO.Path]::GetFullPath($full)
+    # r9 rule 1: a generator imports these modules, and their top-level code runs in its session, so a reference to
+    # $PSDefaultParameterValues in one rebinds an extractor call as one in the generator does.
+    $moduleTokens = $null; $moduleErrors = $null
+    $moduleAst = [System.Management.Automation.Language.Parser]::ParseInput($moduleTexts[$key], [ref]$moduleTokens, [ref]$moduleErrors)
+    # r10: the aliases its top-level code defines are the generator's aliases too (Get-AliasContext -Imported).
+    $moduleAsts[$key] = $moduleAst
+}
+# ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1: the modules' -Prefix values (E5) and their AttrCudaModulePath bindings (S4) are read from these trees.
+$script:prefixModuleAsts = @($moduleAsts.Values)
+# r10: the aliases the modules' top-level code defines, read together until nothing is added (adversary A1: an alias of Set-Alias
+# one module defines can define the alias another module uses), so a chain across modules is followed like one inside a file.
+for ($pass = 0; $pass -lt 8; $pass++) {
+    $before = @($script:importedAliases.map.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
+    foreach ($moduleKey in @($moduleAsts.Keys)) {
+        $moduleAliases = Get-AliasDefinitions $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard) -TopLevelOnly
+        $script:importedAliases.map = $moduleAliases.map
+        $script:importedAliases.wildcard = $moduleAliases.wildcard
+        if ($moduleAliases.problem -and -not $script:importedAliases.problem) { $script:importedAliases.problem = "$($moduleAliases.problem) ($moduleKey)" }
+    }
+    $after = @($script:importedAliases.map.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
+    if ($after -eq $before) { break }
+    if ($pass -eq 7 -and -not $script:importedAliases.problem) { $script:importedAliases.problem = 'aliases of alias commands the scan stopped following after eight passes' }
+}
+
 foreach ($generator in $GeneratorPath) {
     $text = [IO.File]::ReadAllText($generator)
     $match = [regex]::Match($text, "(?s)\`$template = @'\r?\n(.*?)\r?\n'@")
@@ -2390,13 +2544,6 @@ foreach ($file in $TemplateFile) {
 # ---- spliced helper bodies (-SpliceSource) ----
 $spliced = [System.Collections.Generic.List[object]]::new()
 $splicedViolations = [System.Collections.Generic.List[object]]::new()
-$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path.TrimEnd('\') + '\'
-
-function Get-RepoRelativePath([string]$Path) {
-    $full = (Resolve-Path -LiteralPath $Path).Path
-    if ($full.StartsWith($repoRoot, [StringComparison]::OrdinalIgnoreCase)) { $full = $full.Substring($repoRoot.Length) }
-    return ($full -replace '\\', '/')
-}
 
 function Add-SpliceFinding([string]$Source, [int]$Line, [string]$Function, [string]$Text, [string]$Reason, [string]$Token = 'splice') {
     # -Token 'unproven-binding' marks the r9 class: the module (or default) a call binds to cannot be proven statically.
@@ -2643,37 +2790,7 @@ function Get-SpliceCallSites([string]$Path) {
 }
 
 if ($SpliceSource.Count -gt 0) {
-    $moduleTexts = [ordered]@{}
-    $moduleFullPaths = @{}
-    $moduleAsts = [ordered]@{}
-    foreach ($modulePath in $ModulePath) {
-        $key = Get-RepoRelativePath $modulePath
-        $full = (Resolve-Path -LiteralPath $modulePath).Path
-        $moduleTexts[$key] = [IO.File]::ReadAllText($full)
-        $moduleFullPaths[$key] = [IO.Path]::GetFullPath($full)
-        # r9 rule 1: a generator imports these modules, and their top-level code runs in its session, so a reference to
-        # $PSDefaultParameterValues in one rebinds an extractor call as one in the generator does.
-        $moduleTokens = $null; $moduleErrors = $null
-        $moduleAst = [System.Management.Automation.Language.Parser]::ParseInput($moduleTexts[$key], [ref]$moduleTokens, [ref]$moduleErrors)
-        # r10: the aliases its top-level code defines are the generator's aliases too (Get-AliasContext -Imported).
-        $moduleAsts[$key] = $moduleAst
-    }
-    # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1: the modules' -Prefix values (E5) and their AttrCudaModulePath bindings (S4) are read from these trees.
-    $script:prefixModuleAsts = @($moduleAsts.Values)
-    # r10: the aliases the modules' top-level code defines, read together until nothing is added (adversary A1: an alias of Set-Alias
-    # one module defines can define the alias another module uses), so a chain across modules is followed like one inside a file.
-    for ($pass = 0; $pass -lt 8; $pass++) {
-        $before = @($script:importedAliases.map.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
-        foreach ($moduleKey in @($moduleAsts.Keys)) {
-            $moduleAliases = Get-AliasDefinitions $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard) -TopLevelOnly
-            $script:importedAliases.map = $moduleAliases.map
-            $script:importedAliases.wildcard = $moduleAliases.wildcard
-            if ($moduleAliases.problem -and -not $script:importedAliases.problem) { $script:importedAliases.problem = "$($moduleAliases.problem) ($moduleKey)" }
-        }
-        $after = @($script:importedAliases.map.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
-        if ($after -eq $before) { break }
-        if ($pass -eq 7 -and -not $script:importedAliases.problem) { $script:importedAliases.problem = 'aliases of alias commands the scan stopped following after eight passes' }
-    }
+    # The modules were parsed, and their aliases read, before the templates were scanned (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 adversary A4).
     # r11 adversary A2: a module's reference to $PSDefaultParameterValues is judged only after every module's aliases are known, and
     # through them (`Set-Alias Fetch Get-Variable` in one module, `(Fetch P*Values).Value[...]` in another), so the module's alias
     # context is built -Imported before anything reads (and caches) it.
