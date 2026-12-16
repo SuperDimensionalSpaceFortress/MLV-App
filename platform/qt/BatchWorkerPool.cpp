@@ -292,6 +292,18 @@ bool BatchWorkerPool::killCensusHolds( bool frozen, bool censusComplete )
     return frozen && censusComplete;
 }
 
+void BatchWorkerPool::noteKillCensus( bool &held, bool &unproven, bool frozen, bool censusComplete )
+{
+    if( !killCensusHolds( frozen, censusComplete ) ) unproven = true;
+    else held = true;
+}
+
+bool BatchWorkerPool::freezeJob( void *job, const std::function<bool()> &spent )
+{
+    Q_UNUSED( spent );
+    return freezeJob( job );
+}
+
 bool BatchWorkerPool::shouldAskName( const PendingNames &pending, quint32 pid, bool unproven )
 {
     /* r3 (adversary bd5845f5 A5): a kept name is asked by pendingRetry, once per probe, with its attempts; asked again

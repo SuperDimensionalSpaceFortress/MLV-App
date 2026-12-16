@@ -83,6 +83,10 @@ public:
         quint32 pid[capacity] = {};
         int attempts[capacity] = {};
         int count = 0;
+        /* r3 (adversary 247cfe7d A5): the names pendingRetry decided in the current probe, so the port or census does
+         * not ask them again in it. */
+        quint32 decided[capacity] = {};
+        int decidedCount = 0;
     };
     /* Keeps pid (once); false only when the list is full, and then the caller leaves the name where it was (public for
      * tests). */
@@ -95,6 +99,12 @@ public:
      * when the job was frozen first and every pid it listed was held, decided or kept, before the wait was spent. When it
      * cannot, the tree is unproven: it is never confirmed gone (public for tests). */
     static bool killCensusHolds( bool frozen, bool censusComplete );
+    /* r3 (adversary 247cfe7d A3): records one kill census. Once a frozen, whole census was taken (held), no process can
+     * join the job, so a later kill takes none and its failure cannot unprove the tree; a census that does not hold
+     * leaves it unproven (public for tests). */
+    static void noteKillCensus( bool &held, bool &unproven, bool frozen, bool censusComplete );
+    /* r3 (adversary 247cfe7d A2): freezeJob that starts neither its query nor its update once spent() (public for tests). */
+    static bool freezeJob( void *job, const std::function<bool()> &spent );
     /* r3 (adversary bd5845f5 A5): whether a named pid is asked now. A kept name is asked once per probe by pendingRetry
      * only; an unproven tree asks nothing more (public for tests). */
     static bool shouldAskName( const PendingNames &pending, quint32 pid, bool unproven );

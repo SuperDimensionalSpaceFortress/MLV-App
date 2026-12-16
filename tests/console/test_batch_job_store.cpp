@@ -1117,6 +1117,79 @@ TEST(BatchWorkerPool, NoHandlePollStartsOnceTheWaitIsSpent)
 #endif
 }
 
+/* r3, adversary 247cfe7d A5 (the json's input): pending [4104, 4108] with attempts [49, 0], both undecided. 4104's
+ * 50th ask drops it and leaves the tree unproven; 4108 is then neither asked nor charged in the same probe. Second
+ * input: pending [4104], a queued duplicate NEW_PROCESS(4104), and OpenProcess answers 87 (gone) both times: once
+ * pendingRetry has decided 4104 in a probe, the port does not ask it again in that probe. */
+TEST(BatchWorkerPool, AnUnprovenTreeAsksNoFurtherNameAndADecidedNameIsNotAskedTwice)
+{
+    BatchWorkerPool::PendingNames pending;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4104));
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 4108));
+    pending.attempts[0] = BatchWorkerPool::PendingNames::maxAttempts - 1;
+    MemberAsks m;
+    bool unproven = false;
+    ASSERT_TRUE(!BatchWorkerPool::pendingRetry(pending, &askMember, &m, neverSpent, &unproven));
+    ASSERT_TRUE(unproven);
+    ASSERT_EQ(1, m.asks);
+    ASSERT_EQ(1, pending.count);
+    ASSERT_EQ(4108, (int)pending.pid[0]);
+    ASSERT_EQ(0, pending.attempts[0]);
+
+    BatchWorkerPool::PendingNames gone;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(gone, 4104));
+    MemberAsks g;
+    g.answer = BatchWorkerPool::MemberCheck::Gone;
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(gone, &askMember, &g, neverSpent));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(gone, 4104, false));
+    ASSERT_TRUE(BatchWorkerPool::shouldAskName(gone, 4108, false));
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(gone, &askMember, &g, neverSpent)); /* a new probe starts a new record */
+    ASSERT_TRUE(BatchWorkerPool::shouldAskName(gone, 4104, false));
+}
+
+/* r3, adversary 247cfe7d A3 (the json's input): job J is paused (stop). Its first kill census, after a successful freeze,
+ * holds 4100 and 4104. Both handles signal; the repeat census in finish() then fails (bad_alloc). The frozen job could
+ * take in no process after the first census, so the failed repeat does not unprove the tree and the slot can settle.
+ * A first census that does not hold still leaves the tree unproven, and a later one cannot undo that. */
+TEST(BatchWorkerPool, AFailedRepeatKillCensusDoesNotUnproveAFrozenWholeOne)
+{
+    bool held = false;
+    bool unproven = false;
+    BatchWorkerPool::noteKillCensus(held, unproven, true, true);
+    ASSERT_TRUE(held);
+    ASSERT_TRUE(!unproven);
+    BatchWorkerPool::noteKillCensus(held, unproven, true, false);
+    ASSERT_TRUE(!unproven);
+    BatchWorkerPool::noteKillCensus(held, unproven, false, false);
+    ASSERT_TRUE(!unproven);
+
+    bool held2 = false;
+    bool unproven2 = false;
+    BatchWorkerPool::noteKillCensus(held2, unproven2, false, true);
+    ASSERT_TRUE(unproven2);
+    ASSERT_TRUE(!held2);
+    BatchWorkerPool::noteKillCensus(held2, unproven2, true, true);
+    ASSERT_TRUE(unproven2);
+}
+
+#ifdef Q_OS_WIN
+/* r3, adversary 247cfe7d A2 (the json's input): stopAndWaitAll(3000), and the wait is spent when the freeze would start
+ * (its query returned at 3025 ms). The freeze starts neither its query nor its update: the job keeps admitting processes
+ * (no active-process limit is set) and the freeze reports failure, which leaves the tree unproven. */
+TEST(BatchWorkerPool, NoFreezeStepStartsOnceTheWaitIsSpent)
+{
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    ASSERT_TRUE(job != nullptr);
+    struct JobGuard { HANDLE h; ~JobGuard() { CloseHandle(h); } } guard = { job };
+    ASSERT_TRUE(!BatchWorkerPool::freezeJob(job, alwaysSpent));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    ZeroMemory(&info, sizeof(info));
+    ASSERT_TRUE(QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr) != FALSE);
+    ASSERT_TRUE((info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) == 0);
+    ASSERT_TRUE(BatchWorkerPool::freezeJob(job, neverSpent));
+}
+#endif
+
 /* Adversary e242d87f A1 (the json's input): NEW_PROCESS(4100) was read, NEW_PROCESS(4104) never arrived (Windows does not
  * promise a job's port messages), and both processes have since exited: ActiveProcesses=0, TotalProcesses=2, one name
  * seen. A2 (the json's input): a nested job names 4104 twice and its encoder 4108 never, so three names are seen for
