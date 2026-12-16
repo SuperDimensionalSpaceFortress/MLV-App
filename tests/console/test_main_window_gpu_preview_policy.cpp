@@ -13,6 +13,18 @@
 #include <cstring>
 #include <memory>
 
+TEST(GlComputePreview, ExplicitProcessingOptOutSurvivesForcedPreviewAndAmaze)
+{
+    using Request = GpuPreviewProcessingBackendRequest;
+    for (auto cli : {Request::Cpu, Request::Gpu, Request::Auto})
+    {
+        ASSERT_TRUE(mainWindowEffectivePreviewRequest(cli, true, true, false) == Request::Cpu);
+        ASSERT_TRUE(mainWindowEffectivePreviewRequest(cli, true, false, false) == cli);
+        ASSERT_TRUE(mainWindowEffectivePreviewRequest(cli, true, true, true) == cli);
+        ASSERT_TRUE(mainWindowEffectivePreviewRequest(cli, false, true, false) == cli);
+    }
+}
+
 namespace
 {
 

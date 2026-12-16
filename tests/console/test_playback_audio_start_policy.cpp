@@ -121,25 +121,31 @@ TEST(PlaybackAudioStartWiring, TheGuiThreadNeverStartsTheAudioDeviceUnlessLegacy
     const QString finish = bodyBetween(source, QStringLiteral("void MainWindow::finishPresentedFrame( uint64_t displayFrame,"),
                                        QStringLiteral("void MainWindow::drawFrameReady()"));
     ASSERT_FALSE(finish.isEmpty());
-    // exactly one play() in finishPresentedFrame, and it is inside the legacy branch
-    ASSERT_EQ(1, finish.count(QStringLiteral("m_pAudioPlayback->play()")));
+    // Both synchronous and deferred presentations call the same guarded consumer.
+    const QString consumer = bodyBetween(source, QStringLiteral("void MainWindow::syncAudioAtPresentation("),
+                                         QStringLiteral("void MainWindow::finishPresentedFrame("));
+    const int handoff = finish.indexOf(QStringLiteral("syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);"));
+    ASSERT_TRUE(handoff >= 0);
+    ASSERT_EQ(0, finish.count(QStringLiteral("m_pAudioPlayback->play()")));
+    ASSERT_EQ(1, consumer.count(QStringLiteral("m_pAudioPlayback->play()")));
+    ASSERT_EQ(0, consumer.count(QStringLiteral("m_pAudioPlayback->start(")));
     ASSERT_EQ(0, finish.count(QStringLiteral("m_pAudioPlayback->start(")));
-    const int legacy = finish.indexOf(QStringLiteral("if( mlvappPlaybackAudioSyncLegacyRequested() )"));
-    const int stop = finish.indexOf(QStringLiteral("                m_pAudioPlayback->stop();\n"));
-    const int jump = finish.indexOf(QStringLiteral("                m_pAudioPlayback->jumpToPos( syncFrame );\n"));
-    const int play = finish.indexOf(QStringLiteral("                m_pAudioPlayback->play();\n"));
-    const int async = finish.indexOf(QStringLiteral("m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ),"));
+    const int legacy = consumer.indexOf(QStringLiteral("if( mlvappPlaybackAudioSyncLegacyRequested() )"));
+    const int stop = consumer.indexOf(QStringLiteral("                m_pAudioPlayback->stop();\n"));
+    const int jump = consumer.indexOf(QStringLiteral("                m_pAudioPlayback->jumpToPos( syncFrame );\n"));
+    const int play = consumer.indexOf(QStringLiteral("                m_pAudioPlayback->play();\n"));
+    const int async = consumer.indexOf(QStringLiteral("m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ),"));
     ASSERT_TRUE(legacy >= 0);
     ASSERT_TRUE(stop > legacy);
     ASSERT_TRUE(jump > stop);
     ASSERT_TRUE(play > jump);
     ASSERT_TRUE(async > play); // the else branch
-    ASSERT_TRUE(finish.mid(play, async - play).contains(QStringLiteral("else")));
+    ASSERT_TRUE(consumer.mid(play, async - play).contains(QStringLiteral("else")));
     // r1 venue leg a702dab3: a sink opened only at Play (0.61 s cold) was still opening at the first present (0.135 s).
     // A settled paused frame keeps it held.
     const int pausedPrepare = finish.indexOf(QStringLiteral(
         "        m_pAudioPlayback->prepare( static_cast<int>( displayFrame ) );"));
-    ASSERT_TRUE(pausedPrepare > async);
+    ASSERT_TRUE(pausedPrepare > handoff);
     const QString guard = finish.mid(pausedPrepare - 400, 400);
     ASSERT_TRUE(guard.contains(QStringLiteral("if( !ui->actionPlay->isChecked()")));
     ASSERT_TRUE(guard.contains(QStringLiteral("&& !mlvappPlaybackAudioSyncLegacyRequested()")));

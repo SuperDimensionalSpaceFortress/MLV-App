@@ -3,6 +3,7 @@
  * \brief OpenGL 4.3+ Compute Shader Dual-ISO reconstruction pipeline.
  */
 #include "GpuGlComputeRecon.h"
+#include "GpuGlComputeAmaze.h"
 #include <string>
 
 #include <QElapsedTimer>
@@ -74,7 +75,7 @@ uniform int uW;
 uniform int uH;
 uniform int uBlack;
 uniform int uBlackDelta20;
-uniform float uFactor;
+uniform uvec2 uFactorBits;
 uniform ivec4 uIsBright;
 
 void main()
@@ -89,16 +90,19 @@ void main()
     int p = int((inVal << 6u) & 0xFFFFFu);
     if (p != 0)
     {
+        const double factor = packDouble2x32(uFactorBits);
         int br = (y & 3) == 0 ? uIsBright.x :
                  (y & 3) == 1 ? uIsBright.y :
                  (y & 3) == 2 ? uIsBright.z : uIsBright.w;
         if (br != 0)
         {
-            p = int(float(p - uBlack + uBlackDelta20) * uFactor + float(uBlack));
+            precise double matched = double(p - uBlack + uBlackDelta20) * factor + double(uBlack);
+            p = int(matched);
         }
         else
         {
-            p = int(float(p - uBlackDelta20) + float(uBlackDelta20) * uFactor);
+            precise double matched = double(p - uBlackDelta20) + double(uBlackDelta20) * factor;
+            p = int(matched);
         }
     }
     raw32[i] = uint(icoerce(p, 0, 0xFFFFF));
@@ -942,10 +946,14 @@ void setUniform1i(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, int 
     if (loc >= 0) gl->glUniform1i(loc, v);
 }
 
-void setUniform1f(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, float v)
+void setUniformDoubleBits(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, double v)
 {
     const GLint loc = gl->glGetUniformLocation(prog, name);
-    if (loc >= 0) gl->glUniform1f(loc, v);
+    if (loc < 0) return;
+    uint32_t low = 0;
+    uint32_t high = 0;
+    GpuGlComputeAmaze::doubleBitsWords(v, &low, &high);
+    gl->glUniform2ui(loc, low, high);
 }
 
 void setUniform4i(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, const int v[4])
@@ -1049,6 +1057,14 @@ bool GpuGlComputeRecon::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
         return true;
     }
 
+    GLint blocks = 0, bindings = 0;
+    ctx.gl()->glGetIntegerv(0x90DB /* GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS */, &blocks);
+    ctx.gl()->glGetIntegerv(0x90DD /* GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS */, &bindings);
+    if (!ctx.workOk() || !storageSupported(blocks, bindings))
+    {
+        if (reason) *reason = QStringLiteral("GL reconstruction requires 11 compute storage blocks and bindings");
+        return false;
+    }
     const auto &specs = shaderSpecs();
     for (int i = 0; i < kKernelCount; ++i)
     {
@@ -1200,6 +1216,18 @@ bool GpuGlComputeRecon::ensureLutsUploaded(GpuGlComputeContext &ctx,
     const bool genChanged = (state->lut_generation != m_cachedLutGeneration) || !m_lutsUploaded;
 
     m_lutsUploaded = false; // A partial upload invalidates the preceding stamp.
+    if (genChanged || state->mix_curve != m_cachedMixCurvePtr
+                   || state->fullres_curve != m_cachedFullresCurvePtr)
+    {
+        try
+        {
+            m_curveScratch.resize(LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT);
+        }
+        catch (const std::bad_alloc &)
+        {
+            return false;
+        }
+    }
     if (genChanged || state->raw2ev != m_cachedRaw2evPtr)
     {
         if (!m_lutRaw2ev.upload(ctx, raw2evBytes, state->raw2ev)) return false;
@@ -1210,7 +1238,6 @@ bool GpuGlComputeRecon::ensureLutsUploaded(GpuGlComputeContext &ctx,
     }
     if (genChanged || state->mix_curve != m_cachedMixCurvePtr)
     {
-        m_curveScratch.resize(LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT);
         for (size_t i = 0; i < LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT; ++i)
         {
             m_curveScratch[i] = static_cast<float>(state->mix_curve[i]);
@@ -1219,7 +1246,6 @@ bool GpuGlComputeRecon::ensureLutsUploaded(GpuGlComputeContext &ctx,
     }
     if (genChanged || state->fullres_curve != m_cachedFullresCurvePtr)
     {
-        m_curveScratch.resize(LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT);
         for (size_t i = 0; i < LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT; ++i)
         {
             m_curveScratch[i] = static_cast<float>(state->fullres_curve[i]);
@@ -1249,6 +1275,7 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
                                           llrpGpuPlaybackReconTiming_t *timing,
                                           QString *reason)
 {
+    if (timing) *timing = {};
     auto fail = [&](const QString &why) -> bool
     {
         if (reason) *reason = why;
@@ -1262,6 +1289,12 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
     // The CUDA chroma mesh and post-blend correction passes have no GL equivalent.
     if (state->chroma_smooth_method != 0 || state->interp_method != 1 || state->use_fullres != 1)
         return fail(QStringLiteral("Unsupported OpenGL Dual ISO reconstruction mode"));
+    for (int i = 0; i < 2; ++i)
+    {
+        if ((state->is_bright[i] != 0 && state->is_bright[i] != 1)
+            || state->is_bright[i + 2] != 1 - state->is_bright[i])
+            return fail(QStringLiteral("Invalid OpenGL Dual ISO line phase"));
+    }
     const int W = state->width;
     const int H = state->height;
     if (W < kMinReconWidth || H < kMinReconHeight)
@@ -1274,15 +1307,23 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         return fail(QStringLiteral("GL compute recon Bayer14 input is incomplete"));
     }
 
-    const int darkNoise20 = static_cast<int>(state->dark_noise);
-    const double corrEv = std::fabs(state->ev_correction);
-    const float factor = static_cast<float>(std::pow(2.0, -corrEv));
-    if (state->white_darkened <= 0 || darkNoise20 <= 0 || corrEv < 0.5)
+    constexpr int lutSize = LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT;
+    if (state->black_level < 0 || state->black_level >= lutSize
+        || state->white_level <= state->black_level || state->white_level >= lutSize
+        || state->white_darkened <= 0 || state->white_darkened >= lutSize
+        || state->black_delta <= -lutSize || state->black_delta >= lutSize
+        || !std::isfinite(state->dark_noise) || state->dark_noise < 1 || state->dark_noise >= lutSize
+        || !std::isfinite(state->ev_correction) || std::fabs(state->ev_correction) < 0.5)
     {
         return fail(QStringLiteral("GL compute recon frame constants are invalid"));
     }
+    const int darkNoise20 = static_cast<int>(state->dark_noise);
+    const double corrEv = std::fabs(state->ev_correction);
+    const double factor = std::pow(2.0, -corrEv);
 
     if (!ctx.beginWork()) return fail(QStringLiteral("GL compute unavailable or suppressed"));
+    if (!GpuGlComputeAmaze::texturesMatchRequest(ctx, 0, outR16GlTexture, W, H, reason))
+        return false;
     if (!ensurePrograms(ctx, reason))
     {
         return false;
@@ -1343,7 +1384,7 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         setUniform1i(gl, p, "uH", H);
         setUniform1i(gl, p, "uBlack", state->black_level);
         setUniform1i(gl, p, "uBlackDelta20", state->black_delta);
-        setUniform1f(gl, p, "uFactor", factor);
+        setUniformDoubleBits(gl, p, "uFactorBits", factor);
         setUniform4i(gl, p, "uIsBright", state->is_bright);
         ctx.dispatch2D(W, H, 16, 16);
         ctx.memoryBarrierSsbo();

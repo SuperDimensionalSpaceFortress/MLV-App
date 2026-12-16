@@ -1956,6 +1956,17 @@ if (-not $PreserveExperimentalEnvironment) {
     }
 }
 
+$effectiveGpuRouteEnvironment = [ordered]@{}
+foreach ($name in @('MLVAPP_GPU_PLAYBACK_RECON_BACKEND','MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED',
+                   'MLVAPP_GPU_PLAYBACK_RECON','MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT',
+                   'MLVAPP_EXPERIMENTAL_GPU_PROCESSING','MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT',
+                   'MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT')) {
+    if ($envBlock.ContainsKey($name)) {
+        $effectiveGpuRouteEnvironment[$name] = $envBlock[$name]
+    }
+}
+Set-GuiSmokeEffectivePreviewProcessing -Environment $effectiveGpuRouteEnvironment -PreviewProcessing $GpuPreviewProcessing -CliArguments $AdditionalArgs
+
 $preLaunchSystemCpuSettle = Wait-SystemCpuSettle `
     -ThresholdPercent $SystemSettleCpuPercent `
     -StableMs $SystemSettleCpuStableMs `
@@ -2255,14 +2266,15 @@ $playbackStartLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.start*" } |
     Select-Object -Last 1
 $summaryLine = $recentLines |
-    Where-Object { $_ -cmatch '(?:^|\s)playback_smoke\.summary(?:\s|$)' } |
+    Where-Object { $_ -cmatch '^\s*(?:\[[0-9T:Z.+-]+\]\s+\[INFO\]\s+\[0x[0-9a-fA-F]+\]\s+)?playback_smoke\.summary(?:\s|$)' } |
     Select-Object -Last 1
 $cpuSummaryLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.cpu_summary *" } |
     Select-Object -Last 1
-$gpuSummaryLine = $recentLines |
-    Where-Object { $_ -like "*playback_smoke.gpu_summary*" } |
-    Select-Object -Last 1
+$playbackSummary = if ($summaryLine) { Convert-PlaybackLogLineToObject $summaryLine } else { $null }
+$proofSession = [string](Get-ObjectPropertyValue $playbackSummary "session")
+$gpuLines = @(Select-GuiSmokeSessionRecords -Lines $recentLines -Record 'gpu_summary' -Session $proofSession)
+$gpuSummaryLine = if ($gpuLines.Count -eq 1) { $gpuLines[0] } else { $null }
 # Round-4: fields that used to sit beyond QString::arg's %99 limit (garbage)
 # now arrive on a continuation line; merged into the same cpuSummary object.
 $cpuSummaryExtLine = $recentLines |
@@ -2334,8 +2346,7 @@ $windowScreenshotLine = $recentLines |
 $screenshotLine = $recentLines |
     Where-Object { $_ -like "*gui_smoke.screenshot*" } |
     Select-Object -Last 1
-$glProbeLines = @($recentLines |
-    Where-Object { $_ -like "*playback_smoke.gl_probe*" })
+$glProbeLines = @(Select-GuiSmokeSessionRecords -Lines $recentLines -Record 'gl_probe' -Session $proofSession)
 
 $runMetadata = $null
 if ($runMetadataLine -and $runMetadataLine -match 'run_metadata=(?<json>\{.*\})') {
@@ -2354,7 +2365,6 @@ else {
 }
 
 $playbackStart = if ($playbackStartLine) { Convert-PlaybackLogLineToObject $playbackStartLine } else { $null }
-$playbackSummary = if ($summaryLine) { Convert-PlaybackLogLineToObject $summaryLine } else { $null }
 $cpuSummary = if ($cpuSummaryLine) { Convert-PlaybackLogLineToObject $cpuSummaryLine } else { $null }
 $gpuSummary = if ($gpuSummaryLine) { Convert-PlaybackLogLineToObject $gpuSummaryLine } else { $null }
 if ($cpuSummary -and $cpuSummaryExtLine) {
@@ -2465,9 +2475,9 @@ foreach ($probe in $glProbeActiveObjects) {
         $glMismatchMaxAbs = $mismatchMaxAbs
     }
 }
-$glOutputValidationRequested =
-    $launchEnv.Contains("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT") -and
-    ([string]$launchEnv["MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"]) -ne "0"
+$validationKey = "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"
+$glOutputValidationRequested = $effectiveGpuRouteEnvironment.Contains($validationKey) -and
+    [string]::Equals(([string]$effectiveGpuRouteEnvironment[$validationKey]).Trim([char[]]" `t`r`n`v`f"), "1", [StringComparison]::Ordinal)
 $glOutputProof = [pscustomobject]@{
     requested = [bool]$glOutputValidationRequested
     probeCount = @($glProbeObjects).Count
@@ -2718,6 +2728,8 @@ if ($RequireFreshScreenshotRender -and
     $validationFailures += "Screenshot fresh-render provenance failed: $provenanceFailures."
 }
 if ($glOutputValidationRequested) {
+    $sourceFailure = Get-GuiSmokeGlProbeSourceFailure -LaunchEnv $effectiveGpuRouteEnvironment -ActiveProbes $glProbeActiveObjects
+    if ($sourceFailure) { $validationFailures += $sourceFailure }
     if ($glOutputProof.activeProbeCount -le 0) {
         $validationFailures += "GL no-readback output validation was requested but no active playback_smoke.gl_probe rows were logged."
     }
@@ -2745,9 +2757,8 @@ if ($glOutputValidationRequested) {
     }
 }
 $gpuTextureRouteReadbackRegressionFailure =
-    Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $launchEnv `
-        -ClearedEnvironment $clearedEnvironment -GpuSummary $gpuSummary `
-        -AmbientEnvironment ([System.Environment]::GetEnvironmentVariables())
+    Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $effectiveGpuRouteEnvironment `
+        -GpuSummary $gpuSummary -PlaybackSummary $playbackSummary
 if ($null -ne $gpuTextureRouteReadbackRegressionFailure) {
     $validationFailures += $gpuTextureRouteReadbackRegressionFailure
 }

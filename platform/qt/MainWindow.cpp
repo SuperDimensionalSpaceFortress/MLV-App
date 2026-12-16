@@ -710,11 +710,7 @@ static const char *dualIsoSessionPatternSourceName( int runtimePattern )
 
 static bool playbackGpuNoReadbackOutputValidationEnabled()
 {
-    static const bool enabled =
-        qEnvironmentVariableIsSet( "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT" )
-        && qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT" )
-           != QStringLiteral("0");
-    return enabled;
+    return llrpPlaybackValidationRequested(qgetenv("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT").constData());
 }
 
 // The no-readback GL-vs-CPU-oracle parity instrumentation (GL texture readback +
@@ -2618,14 +2614,64 @@ static bool openGlComputePlaybackActive()
         && GpuDisplayWindow::supportsGl43ComputeIfActive();
 }
 
+static bool playbackFeatureRequested(const char *name, bool requested)
+{
+    if (!playback_backend::openGlComputeRequested()) return requested;
+    return openGlComputePlaybackActive() && (requested || !qEnvironmentVariableIsSet(name));
+}
+
+static bool playbackPreviewRequested()
+{
+    return playbackFeatureRequested(gpuPreviewProcessingEnvironmentVariableName(), gpuPreviewProcessingRequestedByEnvironment());
+}
+
+static GpuPreviewProcessingBackendRequest effectivePreviewRequest(GpuPreviewProcessingBackendRequest request)
+{
+    // Preserve an explicit processing opt-out even when --gpu-amaze-debayer
+    // implies a GPU preview request. CUDA retains its existing CLI precedence.
+    return mainWindowEffectivePreviewRequest(request, playback_backend::openGlComputeRequested(),
+        qEnvironmentVariableIsSet(gpuPreviewProcessingEnvironmentVariableName()),
+        gpuPreviewProcessingRequestedByEnvironment());
+}
+
+static bool playbackAmazeRequested()
+{
+    return playbackFeatureRequested(gpuAmazeDebayerEnvironmentVariableName(), gpuAmazeDebayerRequestedByEnvironment());
+}
+
+static bool playbackAmazeTextureRequested()
+{
+    return playbackFeatureRequested(gpuAmazeTexturePresentEnvironmentVariableName(), gpuAmazeTexturePresentRequestedByEnvironment());
+}
+
+static llrpGpuPlaybackReconBackendInfo_t playbackReconDiagnosticBackend()
+{
+    llrpGpuPlaybackReconBackendInfo_t info = {};
+    if (playback_backend::openGlComputeRequested())
+    {
+        info.available = openGlComputePlaybackActive();
+        info.unavailable = !info.available;
+        qstrncpy(info.requested_backend, "opengl", sizeof(info.requested_backend));
+        qstrncpy(info.description, "OpenGL compute", sizeof(info.description));
+    }
+    else
+    {
+        llrpGpuPlaybackReconGetBackendInfo(&info);
+    }
+    return info;
+}
+
 static bool playback_recon_texture_present_requested_by_environment()
 {
     const QString value =
         qEnvironmentVariable("MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT").trimmed();
     if( value.isEmpty() )
     {
-        return openGlComputePlaybackActive();
+        return !qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT")
+            && openGlComputePlaybackActive();
     }
+    if (playback_backend::openGlComputeRequested())
+        return llrpPlaybackRouteRequested(value.toLatin1().constData());
     return value != QStringLiteral("0")
         && value.compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
 }
@@ -2639,8 +2685,10 @@ static bool playback_recon_requested_by_environment()
         qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON").trimmed();
     if( value.isEmpty() )
     {
-        return openGlComputePlaybackActive();
+        return !qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON") && openGlComputePlaybackActive();
     }
+    if (playback_backend::openGlComputeRequested())
+        return llrpPlaybackRouteRequested(value.toLatin1().constData());
     return value != QStringLiteral("0")
         && value.compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
 }
@@ -5283,6 +5331,7 @@ void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )
     // guard so the next (correct) frame is shown regardless of the previous run.
     m_lastPresentedPlaybackFrame = -1;
     m_lastDisplayedPlaybackFrame = -1;
+    m_deferredGlAudioSerial = 0;
     std::vector<uint64_t> serialsToRelease;
     bool droppedPending = false;
     size_t droppedResults = 0;
@@ -7457,7 +7506,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 << " source=" << texturePresentSource
                 << " kernel_ms=" << ( texturePresentTiming.available
                     ? texturePresentTiming.kernel_ms
-                    : 0.0 )
+                    : (playback_backend::openGlComputeRequested() ? -1.0 : 0.0) )
                 << " total_ms=" << ( texturePresentTiming.available
                     ? texturePresentTiming.total_ms
                     : texturePresentMs )
@@ -7519,17 +7568,17 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             QStringLiteral("gpu_playback_recon_texture_present_upload_ms"),
             texturePresentTiming.available
                 ? texturePresentTiming.upload_ms
-                : texturePresentMs );
+                : (playback_backend::openGlComputeRequested() ? -1.0 : texturePresentMs) );
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_playback_recon_texture_present_kernel_ms"),
             texturePresentTiming.available
                 ? texturePresentTiming.kernel_ms
-                : 0.0 );
+                : (playback_backend::openGlComputeRequested() ? -1.0 : 0.0) );
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_playback_recon_texture_present_interop_ms"),
             texturePresentTiming.available
                 ? texturePresentTiming.interop_ms
-                : 0.0 );
+                : (playback_backend::openGlComputeRequested() ? -1.0 : 0.0) );
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_playback_recon_texture_present_total_ms"),
             texturePresentTiming.available
@@ -7863,9 +7912,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                     gpuPlaybackReconAmazeTexturePresentedByWindow
                         ? GpuDisplayWindow::rendererDescription()
                         : GpuDisplayViewport::rendererDescriptionFor( ui->graphicsView ) );
-            llrpGpuPlaybackReconBackendInfo_t backendInfo;
-            memset( &backendInfo, 0, sizeof( backendInfo ) );
-            llrpGpuPlaybackReconGetBackendInfo( &backendInfo );
+            const auto backendInfo = playbackReconDiagnosticBackend();
             const QString backendRequestedName =
                 sanitizeLogValue( QString::fromLocal8Bit( backendInfo.requested_backend ) );
             const QString backendRequestedPath =
@@ -8342,6 +8389,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         {
             // Retry the live frame via the normal draw loop with compute disarmed.
             m_r16AdmissionSeedState.admission = R16AmazeTextureAdmissionState::Refused;
+            // A retry must bypass duplicate-position suppression just like
+            // a resize, including when a one-frame loop holds the slider.
+            m_playbackRedrawAfterResize = true;
             m_frameChanged = true;
         }
         m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );
@@ -8853,10 +8903,10 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     renderPolicy.gpuViewportInstalled = gpuPreviewSurfaceActive();
     renderPolicy.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    renderPolicy.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    renderPolicy.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     renderPolicy.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
-            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
+            playbackPreviewRequested(),
             llrpGpuCudaSuppressed() != 0 );
     renderPolicy.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
@@ -8875,10 +8925,10 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         m_pMlvObject && doesMlvAlwaysUseAmaze( m_pMlvObject ) == 0;
     renderPolicy.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     renderPolicy.gpuAmazeDebayerEnvironmentRequested =
-        ( playback_backend::openGlComputeRequested() ? openGlComputePlaybackActive() : gpuAmazeDebayerRequestedByEnvironment() )
+        playbackAmazeRequested()
         && !llrpGpuCudaSuppressed();
     renderPolicy.gpuAmazeTexturePresentationEnvironmentRequested =
-        gpuAmazeTexturePresentRequestedByEnvironment() || openGlComputePlaybackActive();
+        playbackAmazeTextureRequested();
     renderPolicy.gpuPlaybackReconEnvironmentRequested =
         playback_recon_requested_by_environment();
     renderPolicy.gpuPlaybackReconTexturePresentationEnvironmentRequested =
@@ -8910,6 +8960,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     m_renderThreadUsing16BitPreview = shouldUseGpu16PreviewPath();
     const bool gpuPlaybackReconTextureAutoEnablesGpuProcessing =
         mainWindowAllowsGpu16PreviewRender( renderPolicy )
+        && !playback_backend::openGlComputeRequested()
         && renderPolicy.gpuPlaybackReconEnvironmentRequested
         && renderPolicy.gpuPlaybackReconTexturePresentationEnvironmentRequested
         && renderPolicy.gpuPreviewProcessingCompatible
@@ -9080,9 +9131,11 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     }
     if( playback_recon_eligibility_diag_requested_by_environment() )
     {
-        llrpGpuPlaybackReconBackendInfo_t backendInfo;
-        memset( &backendInfo, 0, sizeof( backendInfo ) );
-        llrpGpuPlaybackReconGetBackendInfo( &backendInfo );
+        // This legacy line is consumed by CUDA-only venue admissions.
+        // OpenGL availability belongs to the backend-neutral GL probe.
+        llrpGpuPlaybackReconBackendInfo_t backendInfo = {};
+        if (!playback_backend::openGlComputeRequested())
+            llrpGpuPlaybackReconGetBackendInfo(&backendInfo);
         // CUDA-PLAYBACK-PRESENT-CADENCE-1 round 2: this line was previously emitted
         // unconditionally every presented frame (hub forensics: ~1 line/frame of
         // synchronous GUI-thread log I/O, one of several contributors to the ~18
@@ -9874,7 +9927,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
     restorePlaybackDebayerSelection( QString::fromLatin1(
         mainWindowDefaultPlaybackDebayerLabel(
             false,
-            gpuAmazeDebayerRequestedByEnvironment() || openGlComputePlaybackActive(),
+            playbackAmazeRequested(),
             llrpGpuCudaSuppressed() != 0,
             m_gpuAmazeDebayerBackendRequest ) ) );
     setPlaybackProfileDebayerRequest( options.playbackDebayer );
@@ -15817,9 +15870,18 @@ void MainWindow::initGui( void )
             connect( glWin, &GpuDisplayWindow::cpuViewRestored, this, [this]( const QString &reason ) {
                 playback_backend::noteOpenGlDisplayFallbackToCpu( reason );
                 updatePlaybackInfoLabel();
-                if ( m_fileLoaded && !ui->actionPlay->isChecked() )
+                if ( m_fileLoaded )
                 {
-                    drawFrame();
+                    if (ui->actionPlay->isChecked())
+                    {
+                        m_r16AdmissionSeedState.admission = R16AmazeTextureAdmissionState::Refused;
+                        m_playbackRedrawAfterResize = true;
+                        m_frameChanged = true;
+                    }
+                    else
+                    {
+                        drawFrame();
+                    }
                 }
             } );
         }
@@ -16335,7 +16397,7 @@ void MainWindow::readSettings()
     const QString defaultPlaybackDebayerMode = QString::fromLatin1(
         mainWindowDefaultPlaybackDebayerLabel(
             set.value( "caching", false ).toBool(),
-            gpuAmazeDebayerRequestedByEnvironment() || openGlComputePlaybackActive(),
+            playbackAmazeRequested(),
             llrpGpuCudaSuppressed() != 0,
             m_gpuAmazeDebayerBackendRequest ) );
     restorePlaybackDebayerSelection(
@@ -25527,6 +25589,7 @@ void MainWindow::requestPlaybackAudioSync( void )
     // supersedes an A/V resync still waiting for the consumer, which then books it only if the A/V check asked last
     m_avSyncResyncRequested = false;
     if( !playback_conform::audioSyncAllowed( playbackConformActive() ) ) return;
+    m_deferredGlAudioSerial = 0;
     m_tryToSyncAudio = true;
 }
 
@@ -25714,11 +25777,20 @@ void MainWindow::noteAvSyncResyncRefused( int displayFrame, double nowMs )
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
 // handed over under it runs once that paint is on screen.
-void MainWindow::noteAvSyncPainted( uint64_t serial )
+void MainWindow::noteAvSyncPainted( uint64_t serial, double swapStageTime )
 {
     if( QThread::currentThread() != thread() ) return;
+    if (swapStageTime > 0.0 && serial != 0 && serial == m_deferredGlAudioSerial)
+    {
+        m_deferredGlAudioSerial = 0;
+        if (serial == m_lastDisplayedPlaybackSerial && m_deferredGlAudioFrame == m_lastDisplayedPlaybackFrame)
+        {
+            m_lastPlaybackPresentEndStageTime = swapStageTime;
+            syncAudioAtPresentation(m_deferredGlAudioFrame, false);
+        }
+    }
     double paintReportMs = 0.0;
-    if( !m_avSyncShown.atPaint( serial, mlv_stage_timing_now() * 1000.0, &paintReportMs ) ) return;
+    if( !m_avSyncShown.atPaint( serial, (swapStageTime > 0.0 ? swapStageTime : mlv_stage_timing_now()) * 1000.0, &paintReportMs ) ) return;
     const int frame = m_avSyncDeferredFrame;
     m_avSyncDeferredFrame = -1;
     if( frame < 0 ) return;
@@ -27048,10 +27120,10 @@ bool MainWindow::shouldUseGpuPreviewProcessingPath( void ) const
     policyState.gpuViewportInstalled = gpuPreviewSurfaceActive();
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    policyState.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    policyState.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
-            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
+            playbackPreviewRequested(),
             llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
@@ -27075,10 +27147,10 @@ bool MainWindow::shouldUseGpuBilinearDebayerPath( void ) const
     policyState.gpuViewportInstalled = gpuPreviewSurfaceActive();
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    policyState.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    policyState.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
-            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
+            playbackPreviewRequested(),
             llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
@@ -27107,17 +27179,17 @@ bool MainWindow::shouldUseGpuAmazeDebayerPath( void ) const
     policyState.gpuViewportInstalled = gpuPreviewSurfaceActive();
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    policyState.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    policyState.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
-            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
+            playbackPreviewRequested(),
             llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
         && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
     policyState.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     policyState.gpuAmazeDebayerEnvironmentRequested =
-        ( playback_backend::openGlComputeRequested() ? openGlComputePlaybackActive() : gpuAmazeDebayerRequestedByEnvironment() )
+        playbackAmazeRequested()
         && !llrpGpuCudaSuppressed();
     policyState.gpuAmazeDebayerCompatible =
         m_pMlvObject
@@ -30212,7 +30284,7 @@ void MainWindow::updatePlaybackQualityIndicator( void )
             "GPU Preview means GPU preview processing or debayer; "
             "GPU RB means CUDA reconstruction with CPU readback; "
             "GPU Tex RB means GL texture presentation from a readback frame; "
-            "GPU Tex NR means CUDA-to-GL texture presentation without "
+            "GPU Tex NR means GPU texture presentation without "
             "per-frame CPU readback." );
     QString toolButtonTooltip =
         tr( "Playback Mode: choose Auto, Prioritize Quality, Prioritize Smoothness, "
@@ -30465,6 +30537,7 @@ bool MainWindow::gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const
         // PLAYBACK-SEEK-RENDER-PARITY-1: a stage the display shader cannot apply
         // refuses the texture route (drawFrame), so it must not clamp the scale either.
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
+            && (!playback_backend::openGlComputeRequested() || playbackPreviewRequested())
             && gpuPreviewProcessingDisplayShaderRefusedStages( m_pProcessingObject ).isEmpty(),
         m_gpuPreviewProcessingBackendRequest == GpuPreviewProcessingBackendRequest::Cpu,
         requestedPhase3Mode == Phase3Mode::DecodeReconProcess,
@@ -30860,10 +30933,10 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
     policyState.gpuPreviewProcessingBackendRequest =
-        m_gpuPreviewProcessingBackendRequest;
+        effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
-            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
+            playbackPreviewRequested(),
             llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
@@ -30876,10 +30949,10 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
         m_pMlvObject && doesMlvAlwaysUseAmaze( m_pMlvObject ) == 0;
     policyState.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     policyState.gpuAmazeDebayerEnvironmentRequested =
-        ( playback_backend::openGlComputeRequested() ? openGlComputePlaybackActive() : gpuAmazeDebayerRequestedByEnvironment() )
+        playbackAmazeRequested()
         && !llrpGpuCudaSuppressed();
     policyState.gpuAmazeTexturePresentationEnvironmentRequested =
-        gpuAmazeTexturePresentRequestedByEnvironment();
+        playbackAmazeTextureRequested();
     policyState.gpuPlaybackReconEnvironmentRequested =
         playback_recon_requested_by_environment();
     policyState.gpuPlaybackReconTexturePresentationEnvironmentRequested =
@@ -30932,6 +31005,7 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
         && !ui->actionCaching->isChecked();
     const bool texturePathCanAutoEnableGpuProcessing =
         mainWindowAllowsGpu16PreviewRender( policyState )
+        && !playback_backend::openGlComputeRequested()
         && policyState.gpuPlaybackReconEnvironmentRequested
         && policyState.gpuPlaybackReconTexturePresentationEnvironmentRequested
         && policyState.gpuPreviewProcessingCompatible
@@ -31227,7 +31301,7 @@ bool MainWindow::gpuTextureNoReadbackInfrastructureEligible( void ) const
             playback_recon_requested_by_environment(),
             playback_recon_texture_present_requested_by_environment(),
             /*gpuPreviewProcessingSupported*/ true,
-            m_gpuPreviewProcessingBackendRequest == GpuPreviewProcessingBackendRequest::Cpu,
+            effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest) == GpuPreviewProcessingBackendRequest::Cpu,
             requestedPhase3Mode == Phase3Mode::DecodeReconProcess,
             ui->actionCaching->isChecked() );
     // Evaluate counterfactual scale eligibility with scopes/effects removed
@@ -33973,6 +34047,14 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
     waitForRenderThreadIdleBeforeCoreMutation( "dual-iso-playback-settings" );
     drainLookAssistWorkers( "dual_iso_playback_settings" );
 
+    // Read the previous HQ state only after the workers have drained. A
+    // manual RAW edit may have changed processing since the last reconstruction.
+    const auto *raw = m_pMlvObject->llrawproc;
+    const bool keepLevels = dual_iso_level_sync_policy::keepPlaybackLevels(
+        playbackPolicyActive(), llrpHQDualIso( m_pMlvObject ) != 0, settings.mode,
+        raw->dng_bit_depth, raw->dng_black_level, raw->dng_white_level,
+        raw->dng_bit_depth == 16 && !mlvProcessingDualIsoBlackWhiteLevelsOutOfSync( m_pMlvObject ) );
+
     llrpSetDualIsoPlaybackRuntimeState( m_pMlvObject,
                                         settings.mode,
                                         settings.interpolation,
@@ -33980,11 +34062,14 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
                                         settings.fullResBlending,
                                         mean23OverrideValue,
                                         disableAliasMapValue );
-    processingSetBlackAndWhiteLevel( m_pMlvObject->processing,
-                                     getMlvBlackLevel( m_pMlvObject ),
-                                     getMlvWhiteLevel( m_pMlvObject ),
-                                     getMlvBitdepth( m_pMlvObject ) );
-    llrpResetDngBWLevels( m_pMlvObject );
+    if( !keepLevels )
+    {
+        processingSetBlackAndWhiteLevel( m_pMlvObject->processing,
+                                         getMlvBlackLevel( m_pMlvObject ),
+                                         getMlvWhiteLevel( m_pMlvObject ),
+                                         getMlvBitdepth( m_pMlvObject ) );
+        llrpResetDngBWLevels( m_pMlvObject );
+    }
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
@@ -34825,6 +34910,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;
+    m_playbackSmokeOpenGlReconNoReadbackFrames = 0;
     m_playbackSmokeFallbackCount = 0;
     m_playbackSmokeFallbackReasonCounts = QJsonObject();
     m_playbackSmokeAsyncH2dBooleanTrueCounts = QJsonObject();
@@ -35001,18 +35087,20 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 
 // HFR-NATIVE-60FPS-FULLRES-1 r29 (adversary A1 on cf403dba, A2 on 4201a437): a display surface painted the frame it was handed under
 // \a serial. The surfaces paint on the GUI thread; a report from any other thread is dropped, which only ever withholds a credit.
-void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial )
+void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial, double swapStageTime )
 {
     if( !context ) return;
     MainWindow *window = static_cast<MainWindow *>( context );
-    window->notePlaybackSmokePainted( serial );
-    window->noteAvSyncPainted( serial );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): a deferred drift check runs at its paint
+    window->notePlaybackSmokePainted( serial, swapStageTime );
+    window->noteAvSyncPainted( serial, swapStageTime );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): a deferred drift check runs at its paint
 }
 
-void MainWindow::notePlaybackSmokePainted( uint64_t serial )
+void MainWindow::notePlaybackSmokePainted( uint64_t serial, double swapStageTime )
 {
     if( !m_playbackSmokeActive || QThread::currentThread() != thread() ) return;
-    m_playbackSmokePaintCredit.notePainted( serial, mlv_stage_timing_now(), m_playbackSmokeSourceAdvance );
+    // Native swaps may be reported after a delay. Match the A/V paint clock.
+    const double paintTime = swapStageTime > 0.0 ? swapStageTime : mlv_stage_timing_now();
+    m_playbackSmokePaintCredit.notePainted( serial, paintTime, m_playbackSmokeSourceAdvance );
 }
 
 // r29 fix iteration 2 (adversary A1 on 07226bc0): every viewport grab (screenshots, contact-sheet frames) renders the GL viewport's FBO or
@@ -35563,8 +35651,10 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                 telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_amaze_kernel_ms" );
             tx.amazeKernelKnown = ( amazeKernelMs >= 0.0 );
             tx.at( Part::AmazeKernel ) = tx.amazeKernelKnown ? amazeKernelMs : 0.0;
-            tx.at( Part::AmazeHandoff ) =
+            const double amazeHandoffMs =
                 telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_amaze_download_ms" );
+            tx.amazeHandoffKnown = amazeHandoffMs >= 0.0;
+            tx.at( Part::AmazeHandoff ) = tx.amazeHandoffKnown ? amazeHandoffMs : 0.0;
             tx.at( Part::AmazeWall ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_amaze_wall_ms" );
             tx.at( Part::ReconWall ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_recon_wall_ms" );
             tx.at( Part::Post ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_post_ms" );
@@ -35585,6 +35675,7 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                 timing.value( QStringLiteral("gpu_playback_recon_texture_present_amaze_route") )
                     .toString().toLatin1();
             tx.amazeRoute = playback_texture_split::amazeRouteFromName( amazeRouteBytes.constData() );
+            tx.paintSwapKnown = tx.painted || tx.amazeRoute != playback_texture_split::AmazeRoute::GlCompute;
             // fix 2 (A3): only a sample the split counted reaches the slip sums (the path's first present is in neither)
             slipSample.textureKnown = m_playbackTextureSplit.note( tx );
         }
@@ -36314,6 +36405,9 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         break;
     case GpuPlaybackPipelineStatus::GpuTextureNoReadback:
         ++m_playbackSmokeGpuStatusTextureNoReadbackFrames;
+        if (timing.value(QStringLiteral("gpu_playback_recon_texture_present_handoff_mode")).toString()
+            == QStringLiteral("gl_compute_r16_zero_readback"))
+            ++m_playbackSmokeOpenGlReconNoReadbackFrames;
         break;
     }
     {
@@ -38738,13 +38832,17 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         << QStringLiteral(
                "playback_smoke.gpu_summary session=%1 cpu_frames=%2 "
                "gpu_preview_frames=%3 gpu_recon_readback_frames=%4 "
-               "gpu_texture_readback_frames=%5 gpu_texture_no_readback_frames=%6" )
+               "gpu_texture_readback_frames=%5 gpu_texture_no_readback_frames=%6 "
+               "opengl_recon_no_readback_frames=%7 opengl_recon_new_frame_swaps=%8 opengl_present_failed=%9" )
                .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
                .arg( m_playbackSmokeGpuStatusCpuFrames )
                .arg( m_playbackSmokeGpuStatusPreviewFrames )
                .arg( m_playbackSmokeGpuStatusReconReadbackFrames )
                .arg( m_playbackSmokeGpuStatusTextureReadbackFrames )
-               .arg( m_playbackSmokeGpuStatusTextureNoReadbackFrames );
+               .arg( m_playbackSmokeGpuStatusTextureNoReadbackFrames )
+               .arg( m_playbackSmokeOpenGlReconNoReadbackFrames )
+               .arg( GpuDisplayWindow::confirmedOpenGlReconSwaps( m_playbackSmokeSessionId ) )
+               .arg( GpuDisplayWindow::openGlPresentFailed( m_playbackSmokeSessionId ) ? 1 : 0 );
 
     // PLAYBACK-DECODE-RENDER-OVERLAP-1: the engagement counter. overlap_fraction_of_render is the share of
     // render-busy time some decode/recon ran under (0 = one frame in flight, stages in series).
@@ -42713,6 +42811,83 @@ bool MainWindow::isLookAssistFrameSettledForAnalysis( int baselineFrame,
     return static_cast<int>( m_lastPresentedRequestContext.frameNumber ) == baselineFrame;
 }
 
+void MainWindow::syncAudioAtPresentation(int displayFrame, bool splitFirst)
+{
+    if( m_tryToSyncAudio && m_pAudioPlayback && m_pAudioPlayback->hasValidAudio()
+     && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
+     && playback_conform::audioSyncAllowed( playbackConformActive() ) )
+    {
+        m_tryToSyncAudio = false;
+        ++m_playbackAudioSyncRequestCount;
+        const bool avSyncResync = m_avSyncResyncRequested;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (A5): booked here, where it lands
+        m_avSyncResyncRequested = false;
+        const double syncNow = mlv_stage_timing_now();
+        // r3 (pass 7 A2): the memo is the frame the audio is synced TO (held sink: the presented one, not the wrapped timeline)
+        const int syncFrame = mlvappPlaybackAudioSyncLegacyRequested() ? static_cast<int>( m_newPosDropMode )
+                                                                       : static_cast<int>( displayFrame );
+        const bool duplicateRecentSync = playback_audio_start::isDuplicateSync( m_lastPlaybackAudioSyncFrame,
+                                                                            m_lastPlaybackAudioSyncTime, syncFrame, syncNow );
+        if( duplicateRecentSync )
+        {
+            ++m_playbackAudioSyncSkippedCount;
+            if( avSyncResync ) noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );   // the memo refused it
+        }
+        else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )
+        {
+            // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it; r5 (G7): logged as suppressed
+            noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );
+        }
+        else
+        {
+            m_lastPlaybackAudioSyncFrame = syncFrame;
+            m_lastPlaybackAudioSyncTime = syncNow;
+            ++m_playbackAudioSyncAppliedCount;
+            m_playbackPresentTrace.noteAudioSync();
+            // r10 (b-I3, sol pass 22 A4 on 5ae42410): both routes anchor at (and the worker positions the content against) the
+            // time this frame was presented, its hand-off stamp; never the consumer's later clock
+            const double syncAnchorMs = playback_av_sync::presentAnchorMs( m_lastPlaybackPresentEndStageTime * 1000.0, syncNow * 1000.0 );
+            if( mlvappPlaybackAudioSyncLegacyRequested() )
+            {
+                const double audioStopStart = mlv_stage_timing_now();
+                m_pAudioPlayback->stop();
+                const double audioJumpStart = mlv_stage_timing_now();
+                m_pAudioPlayback->jumpToPos( syncFrame );
+                const double audioPlayStart = mlv_stage_timing_now();
+                m_pAudioPlayback->play();
+                if( splitFirst )
+                    m_playbackStartupSplit.noteFirstAudio( ( audioJumpStart - audioStopStart ) * 1000.0,
+                                                           ( audioPlayStart - audioJumpStart ) * 1000.0,
+                                                           ( mlv_stage_timing_now() - audioPlayStart ) * 1000.0 );
+                m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );
+                m_avSync.anchor( syncFrame, syncAnchorMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
+            }
+            else
+            {
+                // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio thread hands the content to the held sink (resumed
+                // or re-opened first when needed) where the video will be when it is audible; this present is the
+                // anchor (syncAnchorMs, its hand-off stamp). The GUI thread never waits on it.
+                // r7 (pass 16 A2): a resync's ticket is watched by the audio worker with its note (the GUI takes no report lock)
+                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
+                // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)
+                if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
+                // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
+                // thread hands it over); a resync it asked for is counted when that ticket lands (A3 on 2e678116). r6 (G8,
+                // HUB RULING 2026-12-05T15:4xZ): its rate limits are booked HERE, where it is applied, held while it is in
+                // flight, re-stamped to its landing by the settle (pass 15 A1), and refunded once if it never happens (its ticket
+                // failed or was dropped by a later seek's sync, barrier timed out, abandoned, stopped). Fix iteration 1 (pass 16 A1):
+                // a seek's sync applied here refunds nothing: a superseded ticket read Pending can still land; the settle decides
+                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
+                if( avSyncResync )
+                {
+                    settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
+                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );   // pass 5 A3: watched
+                    m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );
+                }
+            }
+        }
+    }
+}
+
 void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                                        RenderFrameThread::ReadyFrame &readyFrame,
                                        const PresentationRequestContext &requestContext,
@@ -42768,6 +42943,9 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         fp.amazeKernelMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_amaze_kernel_ms" );
         fp.amazeDownloadMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_amaze_download_ms" );
         fp.paintMs = telemetryDoubleValue( t, "gpu_playback_recon_texture_present_post_ms" );
+        if (handoff == QStringLiteral("gl_compute_r16_zero_readback"))
+            fp.paintMs = m_lastPresentTailTimingKnown && m_lastPresentTailTiming.painted
+                ? m_lastPresentTailTiming.post_paint_ms : -1.0;
         fp.guiPickupMs = playback_startup_split::guiPickupMs( readyFrame.frameReadyEmitStageTime, displayStart );
         fp.backendPreloaded = m_playbackReconBackendPreloaded;
         // PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1 Row 0: did the paused warm absorb the first set_clip / set_luts?
@@ -43045,79 +43223,18 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
 
     const double overlay_start = mlv_stage_timing_now();
-    if( m_tryToSyncAudio && m_pAudioPlayback && m_pAudioPlayback->hasValidAudio()
-     && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
-     && playback_conform::audioSyncAllowed( playbackConformActive() ) )
+    // A deferred GL window submits now and swaps later. Do not force a
+    // synchronous repaint after the submit timer has already stopped.
+    m_deferredGlAudioSerial = 0;
+    if (m_tryToSyncAudio && playback_backend::openGlComputeRequested()
+        && m_lastDisplayedPlaybackSerial != 0
+        && GpuDisplayWindow::paintPendingForSerialIfActive(m_lastDisplayedPlaybackSerial))
     {
-        m_tryToSyncAudio = false;
-        ++m_playbackAudioSyncRequestCount;
-        const bool avSyncResync = m_avSyncResyncRequested;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (A5): booked here, where it lands
-        m_avSyncResyncRequested = false;
-        const double syncNow = mlv_stage_timing_now();
-        // r3 (pass 7 A2): the memo is the frame the audio is synced TO (held sink: the presented one, not the wrapped timeline)
-        const int syncFrame = mlvappPlaybackAudioSyncLegacyRequested() ? static_cast<int>( m_newPosDropMode )
-                                                                       : static_cast<int>( displayFrame );
-        const bool duplicateRecentSync = playback_audio_start::isDuplicateSync( m_lastPlaybackAudioSyncFrame,
-                                                                            m_lastPlaybackAudioSyncTime, syncFrame, syncNow );
-        if( duplicateRecentSync )
-        {
-            ++m_playbackAudioSyncSkippedCount;
-            if( avSyncResync ) noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );   // the memo refused it
-        }
-        else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )
-        {
-            // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it; r5 (G7): logged as suppressed
-            noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );
-        }
-        else
-        {
-            m_lastPlaybackAudioSyncFrame = syncFrame;
-            m_lastPlaybackAudioSyncTime = syncNow;
-            ++m_playbackAudioSyncAppliedCount;
-            m_playbackPresentTrace.noteAudioSync();
-            // r10 (b-I3, sol pass 22 A4 on 5ae42410): both routes anchor at (and the worker positions the content against) the
-            // time this frame was presented, its hand-off stamp; never the consumer's later clock
-            const double syncAnchorMs = playback_av_sync::presentAnchorMs( m_lastPlaybackPresentEndStageTime * 1000.0, syncNow * 1000.0 );
-            if( mlvappPlaybackAudioSyncLegacyRequested() )
-            {
-                const double audioStopStart = mlv_stage_timing_now();
-                m_pAudioPlayback->stop();
-                const double audioJumpStart = mlv_stage_timing_now();
-                m_pAudioPlayback->jumpToPos( syncFrame );
-                const double audioPlayStart = mlv_stage_timing_now();
-                m_pAudioPlayback->play();
-                if( splitFirst )
-                    m_playbackStartupSplit.noteFirstAudio( ( audioJumpStart - audioStopStart ) * 1000.0,
-                                                           ( audioPlayStart - audioJumpStart ) * 1000.0,
-                                                           ( mlv_stage_timing_now() - audioPlayStart ) * 1000.0 );
-                m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );
-                m_avSync.anchor( syncFrame, syncAnchorMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
-            }
-            else
-            {
-                // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio thread hands the content to the held sink (resumed
-                // or re-opened first when needed) where the video will be when it is audible; this present is the
-                // anchor (syncAnchorMs, its hand-off stamp). The GUI thread never waits on it.
-                // r7 (pass 16 A2): a resync's ticket is watched by the audio worker with its note (the GUI takes no report lock)
-                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
-                // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)
-                if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
-                // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
-                // thread hands it over); a resync it asked for is counted when that ticket lands (A3 on 2e678116). r6 (G8,
-                // HUB RULING 2026-12-05T15:4xZ): its rate limits are booked HERE, where it is applied, held while it is in
-                // flight, re-stamped to its landing by the settle (pass 15 A1), and refunded once if it never happens (its ticket
-                // failed or was dropped by a later seek's sync, barrier timed out, abandoned, stopped). Fix iteration 1 (pass 16 A1):
-                // a seek's sync applied here refunds nothing: a superseded ticket read Pending can still land; the settle decides
-                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
-                if( avSyncResync )
-                {
-                    settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
-                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );   // pass 5 A3: watched
-                    m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );
-                }
-            }
-        }
+        m_deferredGlAudioSerial = m_lastDisplayedPlaybackSerial;
+        m_deferredGlAudioFrame = static_cast<int>(displayFrame);
     }
+    else
+        syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);
     if( splitFirst )
     {
         const double t = mlv_stage_timing_now();

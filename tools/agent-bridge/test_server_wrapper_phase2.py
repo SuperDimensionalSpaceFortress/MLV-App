@@ -856,7 +856,9 @@ class ServerWrapperPhase2Tests(unittest.TestCase):
         self.assertEqual(env["AGENT_BRIDGE_MCP_HOST_EXECUTABLE_PATH"], "C:/Codex/codex.exe")
         self.assertEqual(env["AGENT_BRIDGE_MCP_HOST_CREATION_DATE"], "20260510123456.000000-000")
 
-    def test_server_wrapper_process_entry_prefers_pwsh_for_cim(self) -> None:
+    # Exercise the CIM fallback even if a live process happens to own the test PID.
+    @mock.patch.object(_server, "native_process_entry", return_value=None)
+    def test_server_wrapper_process_entry_prefers_pwsh_for_cim(self, native) -> None:
         row = {
             "ProcessId": 789,
             "ParentProcessId": 456,
@@ -869,6 +871,7 @@ class ServerWrapperPhase2Tests(unittest.TestCase):
         with mock.patch.object(_server.sys, "platform", "win32"), mock.patch.object(_psrt.shutil, "which", side_effect=lambda name: "C:/Program Files/PowerShell/7/pwsh.exe" if name == "pwsh.exe" else None), mock.patch.object(_server.subprocess, "run", return_value=completed) as run:
             entry = _server._wrapper_process_entry(789)
 
+        native.assert_called_once_with(789)
         argv = run.call_args.args[0]
         self.assertPowerShellCimCommand(argv, "pwsh.exe")
         self.assertEqual(entry["pid"], 789)

@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QEvent>
 #include <QFile>
+#include <QSemaphore>
 #include <QString>
 #include <QTextStream>
 #include <QThread>
@@ -27,7 +28,6 @@
 #include <cstring>
 #include <string>
 #include <thread>
-#include <QSemaphore>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -1111,6 +1111,9 @@ TEST(LookAssistAnalysisPumpWiring, DisplayMeterProgressCallbackDispatchesViaQueu
     const int progressAt = meterBlock.indexOf( QStringLiteral( "updateLookAssistProgress(" ) );
     ASSERT_TRUE( invokeAt > 0 );
     ASSERT_TRUE( progressAt > invokeAt );
+    const int queuedInactiveCheck = meterBlock.indexOf(
+        QStringLiteral( "if( !meterActive->load( std::memory_order_acquire ) ) return;" ), invokeAt );
+    ASSERT_TRUE( queuedInactiveCheck > invokeAt && queuedInactiveCheck < progressAt );
     ASSERT_TRUE( meterBlock.contains( QStringLiteral( "Qt::QueuedConnection" ) ) );
     ASSERT_TRUE( meterBlock.contains( QStringLiteral( "meterActive" ) ) );
     ASSERT_TRUE( meterBlock.contains( QStringLiteral( "m_lookAssistPump" ) ) );
@@ -1128,14 +1131,15 @@ TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAn
     std::vector<const QThread *> deliveredThreads;
     const auto meterActive = std::make_shared<std::atomic<bool>>( true );
     QSemaphore delivered;
-    bool staleDispatched = false;
-    auto postProgress = [&]( int pct )
-    {
-        QMetaObject::invokeMethod( &guiContext, [&, meterActive, pct]()
+    bool deliveredDuringCall = false;
+    bool deliveredByDeadline = true;
+    using SteadyClock = std::chrono::steady_clock;
+    auto queueProgress = [&](int pct, SteadyClock::time_point deadline) {
+        QMetaObject::invokeMethod( &guiContext, [&, pct, deadline]()
         {
-            if( pct < 0 ) staleDispatched = true;
             if( !meterActive->load( std::memory_order_acquire ) ) return;
             if( pump.sessionOpen() && !pump.pumping() ) return;
+            deliveredByDeadline = deliveredByDeadline && SteadyClock::now() <= deadline;
             deliveredThreads.push_back( QThread::currentThread() );
             deliveredPercents.push_back( pct );
             delivered.release();
@@ -1144,27 +1148,39 @@ TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAn
 
     pump.call( [&]()
     {
+        const auto deadline = SteadyClock::now() + std::chrono::seconds(5);
         for( int i = 1; i <= 3; ++i )
-            postProgress( 20 + ( i * 35 ) / 3 );
-        // Keep the worker active until the GUI has pumped the live events.
-        delivered.tryAcquire( 3, 5000 );
+        {
+            queueProgress(20 + (i * 35) / 3, deadline);
+        }
+        // Keep the pump open until the posted progress has been delivered.
+        deliveredDuringCall = delivered.tryAcquire(3, 5000);
     } );
-    // The pump can legally deliver anything posted before the call returns.
-    // Post the trailing event from a worker while the GUI is outside the pump.
-    std::thread trailing( [&]() { postProgress( -1 ); } );
-    trailing.join();
-    meterActive->store( false, std::memory_order_release );
-    pump.endSession();
-    QCoreApplication::processEvents();
 
-    ASSERT_TRUE( staleDispatched );
-    ASSERT_EQ( 3u, deliveredPercents.size() );
+    // A post made by the worker just before returning can legitimately run
+    // inside the final pump turn. Queue the stale event after call() returns
+    // so its ordering relative to meter shutdown is deterministic.
+    bool staleCallbackRan = false;
+    QMetaObject::invokeMethod( &guiContext, [&]()
+    {
+        staleCallbackRan = true;
+        if( !meterActive->load( std::memory_order_acquire ) ) return;
+        deliveredPercents.push_back( -1 );
+    }, Qt::QueuedConnection );
+    meterActive->store( false, std::memory_order_release );
+    QCoreApplication::processEvents();
+    pump.endSession();
+
+    ASSERT_TRUE( deliveredDuringCall );
+    ASSERT_TRUE( deliveredByDeadline );
+    ASSERT_TRUE( staleCallbackRan );
+    ASSERT_EQ( 3, int(deliveredPercents.size()) );
+    ASSERT_EQ( 3, int(deliveredThreads.size()) );
     for( const QThread *t : deliveredThreads )
     {
         ASSERT_TRUE( t == guiThread );
     }
-    for( int pct : deliveredPercents )
-    {
-        ASSERT_TRUE( pct > 0 );
-    }
+    ASSERT_EQ( 31, deliveredPercents[0] );
+    ASSERT_EQ( 43, deliveredPercents[1] );
+    ASSERT_EQ( 55, deliveredPercents[2] );
 }

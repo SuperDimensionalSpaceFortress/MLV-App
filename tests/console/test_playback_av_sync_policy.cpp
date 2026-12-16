@@ -773,7 +773,10 @@ TEST( PlaybackAvSyncPolicy, R10_MainWindowWiring )
     // the consumer's applied branches (legacy and worker) anchor the controller
     const int consumerEnd = source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt );
     ASSERT_TRUE( consumerEnd > overlayAt );
-    const QString consumer = source.mid( overlayAt, consumerEnd - overlayAt );
+    ASSERT_TRUE( source.mid( overlayAt, consumerEnd - overlayAt ).contains(
+        QStringLiteral( "syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);" ) ) );
+    const QString consumer = bodyBetween( source, QStringLiteral( "void MainWindow::syncAudioAtPresentation(" ),
+                                         QStringLiteral( "void MainWindow::finishPresentedFrame(" ) );
     ASSERT_EQ( 2, consumer.count( QStringLiteral( "m_avSync.anchor(" ) ) );
     // the grant line carries the catch-up inside the guard's grant
     const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
@@ -943,7 +946,10 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
               "A3 resync booked when it lands" );
     AV_CHECK( finish.contains( QStringLiteral( "settleAvSyncResyncAwait();" ) ), "A3 settled at the present" );
     const int overlayAt = source.indexOf( QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
-    const QString consumer = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
+    const QString delivery = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
+    AV_CHECK( delivery.contains( QStringLiteral( "syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);" ) ), "audio consumer at handoff" );
+    const QString consumer = bodyBetween( source, QStringLiteral( "void MainWindow::syncAudioAtPresentation(" ),
+                                         QStringLiteral( "void MainWindow::finishPresentedFrame(" ) );
     AV_CHECK( consumer.contains( QStringLiteral( "m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );" ) ),
               "A3 the resync's ticket is awaited" );
     // A7 (2e678116), superseded by A5 (2a06342c): the present's drift is read when the frame is shown
@@ -1182,7 +1188,7 @@ TEST( PlaybackAvSyncPolicy, R23_Pass4WiringClosures )
               "A4 seam room" );
     // A5: a deferred paint is measured once its paint event returned (after the GL swap / the backing-store flush), and
     // only while that frame is still the newest one handed over
-    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
+    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial, double swapStageTime )" ), QStringLiteral( "\n}\n" ) );
     // (pass 5 A1 on 09877b30: a high-priority event, not a zero timer queued behind other events; a shown frame is measured
     // even when a newer one was handed over since, and dropped only when the anchor moved)
     AV_CHECK( painted.contains( QStringLiteral( "QTimer::singleShot( 0, this," ) ), "A5 after the paint event" );
@@ -1299,7 +1305,7 @@ TEST( PlaybackAvSyncPolicy, R21_R2WiringClosures )
     AV_CHECK( finish.contains( QStringLiteral( "m_avSyncShown.atHandOff(" ) ), "A5 hand-off stamp" );
     AV_CHECK( !finish.contains( QStringLiteral( "const double avSyncNowMs = m_lastDisplayedPlaybackStageTime * 1000.0;" ) ), "A5 not the submission stamp" );
     const QString sink = bodyBetween( source, QStringLiteral( "void MainWindow::playbackPaintCreditSink(" ), QStringLiteral( "\n}\n" ) );
-    AV_CHECK( sink.contains( QStringLiteral( "noteAvSyncPainted( serial );" ) ), "A5 the paint runs the deferred check" );
+    AV_CHECK( sink.contains( QStringLiteral( "noteAvSyncPainted( serial, swapStageTime );" ) ), "A5 the paint runs the deferred check" );
     // A6: the eligibility carries the landed sync's audible window
     const QString eligibility = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ),
                                              QStringLiteral( "\n}\n" ) );
@@ -1398,7 +1404,7 @@ TEST( PlaybackAvSyncPolicy, R29_ADeferredSampleIsUsedOnlyCloseToItsPaint )
     c.anchor( 100, 1000.0 );
     AV_CHECK( c.onPresent( e, 103, 103.0, 1122.0, 25.0, 1120.0 ).thresholdMs == 0.0, "shown before the audible window" );
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
+    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial, double swapStageTime )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( painted.contains( QStringLiteral( "[this, frame, anchorMsAtPaint, anchorFrameAtPaint, paintReportMs]()" ) ), "the report stamp is kept" );
 }
 
@@ -1479,7 +1485,7 @@ TEST( PlaybackAvSyncPolicy, R33_ADeferredCheckBeforeTheAudibleWindowStillRepairs
     AV_CHECK( playback_av_sync::deferredSampleUsable( 1040.0, 1042.0 ), "the prompt timer is usable" );
     AV_CHECK( !playback_av_sync::deferredSampleUsable( 1040.0, 1120.0 ), "a late timer is not" );
     const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
-    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial )" ), QStringLiteral( "\n}\n" ) );
+    const QString painted = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncPainted( uint64_t serial, double swapStageTime )" ), QStringLiteral( "\n}\n" ) );
     AV_CHECK( painted.contains( QStringLiteral( "if( !playback_av_sync::deferredSampleUsable( paintReportMs, sampleMs ) ) return;" ) ), "only the delay filters" );
     AV_CHECK( painted.contains( QStringLiteral( "runAvSyncPresentCheck( frame, m_newPosDropMode, sampleMs, paintReportMs );" ) ), "the report is the earliest show" );
     AV_CHECK( !painted.contains( QStringLiteral( "audibleFromMs" ) ), "no audible filter ahead of onPresent" );

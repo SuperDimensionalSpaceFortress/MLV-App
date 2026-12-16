@@ -1,4 +1,5 @@
 #include "GpuPreviewProcessing.h"
+#include "GpuCleanupContext.h"
 
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/ThreadExitCache.h"
@@ -2714,6 +2715,7 @@ QOpenGLTexture * gpuPreviewProcessingCreateOrResizeLookupTexture(QOpenGLTexture 
 
 void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet & set)
 {
+    const GpuCleanupContext cleanupContext(set.shadowsHighlightsBlurPboOwner.data());
     delete set.levels;
     delete set.matrixR;
     delete set.matrixG;
@@ -2751,7 +2753,11 @@ void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet 
     if ( hasAnyBlurPbo )
     {
         QOpenGLContext * currentContext = QOpenGLContext::currentContext();
-        if ( currentContext )
+        // The old context may already be lost or makeCurrent may have failed.
+        // Buffer names can alias live objects in an unrelated current context.
+        const auto *owner = set.shadowsHighlightsBlurPboOwner.data();
+        if ( currentContext && currentContext->isValid() && owner
+          && currentContext->shareGroup() && currentContext->shareGroup() == owner->shareGroup() )
         {
             for ( int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i )
             {
@@ -2769,6 +2775,7 @@ void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet 
         }
         set.shadowsHighlightsBlurPboNext = 0;
     }
+    set.shadowsHighlightsBlurPboOwner.clear();
 }
 
 void gpuPreviewProcessingMarkShadowsHighlightsBlurStale(GpuPreviewProcessingLutTextureSet * set)
@@ -2828,6 +2835,12 @@ void gpuPreviewProcessingUpdateLutTextureSet(GpuPreviewProcessingLutTextureSet &
 
     if ( canIncrementalReuse )
     {
+        const GpuPixelUnpackScope unpack;
+        if (!unpack.ready())
+        {
+            gpuPreviewProcessingDestroyLutTextureSet(set);
+            return;
+        }
         bool anyGroupDiffers = false;
         for (int g = 0; g < GpuPreviewLutGroupCount; ++g)
         {
@@ -2884,6 +2897,11 @@ void gpuPreviewProcessingUpdateLutTextureSet(GpuPreviewProcessingLutTextureSet &
             set.hueVsCurves->setData(QOpenGLTexture::RGBA, QOpenGLTexture::Float32, hueVsCurvesBytes.constData());
         }
 
+        if (!unpack.succeeded())
+        {
+            gpuPreviewProcessingDestroyLutTextureSet(set);
+            return;
+        }
         set.signature = config.signature;
         set.rawLutSignature = config.rawLutSignature;
         std::memcpy(set.lutGroupDigests, config.lutGroupDigests, sizeof(set.lutGroupDigests));
@@ -2907,6 +2925,12 @@ void gpuPreviewProcessingUpdateLutTextureSet(GpuPreviewProcessingLutTextureSet &
     const QByteArray shadowsHighlightsCurveBytes = packContrastCurveR32F(
         config.applyShadowsHighlights ? config.shadowsHighlightsCurve : QByteArray());
 
+    const GpuPixelUnpackScope unpack;
+    if (!unpack.ready())
+    {
+        gpuPreviewProcessingDestroyLutTextureSet(set);
+        return;
+    }
     set.levels = gpuPreviewProcessingCreateOrResizeLookupTexture(set.levels, kLutTextureEdge, kLutTextureEdge);
     set.matrixR = gpuPreviewProcessingCreateOrResizeLookupTexture(set.matrixR, kLutTextureEdge, kLutTextureEdge);
     set.matrixG = gpuPreviewProcessingCreateOrResizeLookupTexture(set.matrixG, kLutTextureEdge, kLutTextureEdge);
@@ -2942,38 +2966,6 @@ void gpuPreviewProcessingUpdateLutTextureSet(GpuPreviewProcessingLutTextureSet &
         return;
     }
 
-    // FAIL CLOSED (GPU-TEXNR-S1-DARK-GREEN-1 round 3): setData() is void, so a failed
-    // upload (e.g. a driver rejecting the transfer on an otherwise-created texture) was
-    // previously indistinguishable from a successful one -- signatureValid was stamped
-    // regardless. Drain any pre-existing GL error first so a stale error from unrelated
-    // prior work is never misattributed to these uploads, then check once after all five
-    // -- any error found leaves signatureValid false (destroying the whole set, same as
-    // an allocation failure above) rather than presenting with corrupt LUT content.
-    QOpenGLContext * currentContext = QOpenGLContext::currentContext();
-    QOpenGLFunctions * gl = currentContext ? currentContext->functions() : nullptr;
-    if ( gl )
-    {
-        // BOUNDED (GPU-TEXNR-S1-DARK-GREEN-1 round 4, fable minor): on a robustness-
-        // enabled context (GL_KHR_robustness), glGetError() can report GL_CONTEXT_LOST
-        // (0x0507) persistently until the app handles the reset, which would otherwise
-        // spin this drain forever. Cap it at 16 iterations -- comfortably above any real
-        // burst of stale errors -- and treat a lost context as not-ready immediately
-        // rather than draining through it and attempting five uploads that cannot
-        // succeed.
-        constexpr GLenum kGlContextLost = 0x0507;
-        int drainIterations = 0;
-        GLenum drainedError = GL_NO_ERROR;
-        while ( drainIterations < 16 && (drainedError = gl->glGetError()) != GL_NO_ERROR )
-        {
-            if ( drainedError == kGlContextLost )
-            {
-                gpuPreviewProcessingDestroyLutTextureSet(set);
-                return;
-            }
-            ++drainIterations;
-        }
-    }
-
     set.levels->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, levelsBytes.constData());
     set.matrixR->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, matrixRBytes.constData());
     set.matrixG->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, matrixGBytes.constData());
@@ -2990,8 +2982,7 @@ void gpuPreviewProcessingUpdateLutTextureSet(GpuPreviewProcessingLutTextureSet &
         set.hueVsCurves->setData(QOpenGLTexture::RGBA, QOpenGLTexture::Float32, hueVsCurvesBytes.constData());
     }
 
-    const GLenum uploadError = gl ? gl->glGetError() : GL_NO_ERROR;
-    if ( !gl || uploadError != GL_NO_ERROR )
+    if (!unpack.succeeded())
     {
         gpuPreviewProcessingDestroyLutTextureSet(set);
         return;
@@ -3195,6 +3186,11 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
         || ( !context->isOpenGLES() && context->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
     if ( !canMapRange ) return noteShBlurPboFallback("no_map_buffer_range");
     QOpenGLExtraFunctions * gl = context->extraFunctions();
+    if ( set.shadowsHighlightsBlurPboOwner.data() != context )
+    {
+        for ( auto name : set.shadowsHighlightsBlurPbos )
+            if ( name ) return noteShBlurPboFallback("foreign_context");
+    }
     const int ringSlot = set.shadowsHighlightsBlurPboNext % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
     set.shadowsHighlightsBlurPboNext = (ringSlot + 1) % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
     if ( !set.shadowsHighlightsBlurPbos[ringSlot] )
@@ -3202,6 +3198,7 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
         GLuint pbo = 0;
         gl->glGenBuffers(1, &pbo);
         if ( !pbo ) return noteShBlurPboFallback("gen_buffers");
+        set.shadowsHighlightsBlurPboOwner = context;
         set.shadowsHighlightsBlurPbos[ringSlot] = pbo;
         set.shadowsHighlightsBlurPboBytes[ringSlot] = 0;
     }

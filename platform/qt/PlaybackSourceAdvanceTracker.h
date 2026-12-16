@@ -270,7 +270,8 @@ private:
  *  the serial they just drew; MainWindow installs the sink that feeds its PlaybackPaintCreditLedger. No sink, no effect. */
 namespace playback_paint_credit
 {
-using Sink = void (*)( void *context, uint64_t serial );
+// A positive stage timestamp identifies a completed native swap. Ordinary paints use zero.
+using Sink = void (*)( void *context, uint64_t serial, double swapStageTime );
 struct SinkSlot { Sink sink = nullptr; void *context = nullptr; };
 inline SinkSlot &sinkSlot() { static SinkSlot slot; return slot; }
 inline void setSink( Sink sink, void *context ) { SinkSlot &slot = sinkSlot(); slot.sink = sink; slot.context = context; }
@@ -288,11 +289,11 @@ public:
 };
 /*! r30 (adversary A1 on 71104385, Dot B1): whether a paint now reaches the screen (no OffscreenPaintScope is open). */
 inline bool paintIsComposed() { return offscreenDepth() == 0; }
-inline void notePainted( uint64_t serial )
+inline void notePainted( uint64_t serial, double swapStageTime = 0.0 )
 {
     if( !paintIsComposed() ) return;
     const SinkSlot slot = sinkSlot();
-    if( slot.sink && serial != 0 ) slot.sink( slot.context, serial );
+    if( slot.sink && serial != 0 ) slot.sink( slot.context, serial, swapStageTime );
 }
 
 /*! r30 (adversary A1 on 71104385, Dot B1): the serial a surface last painted ON SCREEN. The conform gate's paint check (each surface's

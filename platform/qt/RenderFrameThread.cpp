@@ -757,11 +757,7 @@ void insertGpuPlaybackReconRunTelemetry( QJsonObject &target )
 
 bool gpuPlaybackReconNoReadbackOutputValidationEnabled()
 {
-    static const bool enabled =
-        qEnvironmentVariableIsSet( "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT" )
-        && qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT" )
-           != QStringLiteral("0");
-    return enabled;
+    return llrpPlaybackValidationRequested(qgetenv("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT").constData());
 }
 
 bool gpuPlaybackReconReuseShadowsHighlightsFrameStateEnabled()
@@ -1968,10 +1964,16 @@ bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,
 
     if( frame )
     {
-        frame->rawImage8 = slot.rawImage8.empty() ? nullptr : slot.rawImage8.data();
-        frame->rawImage8Bytes = slot.rawImage8.size();
-        frame->rawImage16 = slot.rawImage16.empty() ? nullptr : slot.rawImage16.data();
-        frame->rawImage16Words = slot.rawImage16.size();
+        // A GL-only task carries Bayer input. The reusable slot's capacity
+        // does not show that its host RGB buffers contain this frame.
+        const bool glOnly = playback_backend::openGlComputeRequested()
+            && (slot.gpuAmazeTexturePresentCandidate
+                || slot.stageTimingTelemetry.value(
+                    QStringLiteral("render_thread_cpu_amaze_debayer_skipped_for_gpu_tex_nr")).toBool());
+        frame->rawImage8 = glOnly || slot.rawImage8.empty() ? nullptr : slot.rawImage8.data();
+        frame->rawImage8Bytes = glOnly ? 0 : slot.rawImage8.size();
+        frame->rawImage16 = glOnly || slot.rawImage16.empty() ? nullptr : slot.rawImage16.data();
+        frame->rawImage16Words = glOnly ? 0 : slot.rawImage16.size();
         frame->playbackScaledImage8 =
             slot.playbackScaledImage8.empty() ? nullptr : slot.playbackScaledImage8.data();
         frame->frameNumber = slot.frameNumber;
@@ -2675,6 +2677,13 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             wantsGpuPlaybackReconTextureNoReadback
             && entry.request.presentationContext.gpuPlaybackReconAmazeTexturePresentAdmitted
             && !gpuPlaybackReconNoReadbackOutputValidationEnabled();
+        // Validation needs both the corrected Bayer input and an independently
+        // reconstructed CPU image. Reduced textures do not match that oracle.
+        const bool validateGlRecon = playback_backend::openGlComputeRequested()
+            && wantsGpuPlaybackReconTextureNoReadback && reconRequestScale == 1
+            && entry.request.presentationContext.gpuPlaybackReconAmazeTexturePresentAdmitted
+            && gpuPlaybackReconNoReadbackOutputValidationEnabled()
+            && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
         bool gpuPlaybackReconTextureInputAvailable = false;
         bool gpuPlaybackReconTextureInputBorrowedFromRawImage16 = false;
         bool gpuPlaybackReconTextureRetainedDeviceAvailable = false;
@@ -2692,7 +2701,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         }
         stampReconStage( "phase3_recon_before_scope_setup_stage_time" );
         const playback_backend::OpenGlReconScope glReconScope(
-            allowGpuPlaybackReconTexturePrepareOnly && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() );
+            (allowGpuPlaybackReconTexturePrepareOnly || validateGlRecon)
+            && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() );
         const GpuPlaybackReconScope gpuPlaybackReconScope(
             entry.request.presentationContext.playbackActive );
         const GpuPlaybackReconTexturePresentScope gpuPlaybackReconTexturePresentScope(
@@ -3143,7 +3153,9 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             stampReconStage( "phase3_recon_after_prepared_state_snapshot_stage_time" );
             stampReconStage( "phase3_recon_before_candidate_validation_stage_time" );
             if( gpuPlaybackReconTextureInputAvailable
-             && ( !playback_backend::openGlComputeRequested() || prepareOnlyUsed )
+             && ( !playback_backend::openGlComputeRequested() || prepareOnlyUsed
+                  || (validateGlRecon && !slot.reducedReconOnGpu && outputValidationRequired
+                      && preparedInputWords == rawPixelCount && !gpuPlaybackReconTextureInputBorrowedFromRawImage16) )
              && gpuPlaybackReconTextureStateSnapshotOk
              && gpuPlaybackReconTextureBayerSnapshotCopied )
             {
@@ -5040,6 +5052,8 @@ bad_frame_redraw:
         int previousAggressivePreviewMode;
         int previousScaleFactor;
     } playbackPreviewModeGuard( playbackPreviewFastPathActive, playbackScaleFactor );
+    // This inline path provides no GL reconstruction candidate.
+    const playback_backend::OpenGlReconScope glReconScope(false);
     const GpuPlaybackReconScope gpuPlaybackReconScope(
         m_activePresentationContext.playbackActive );
     const double frameRequestStageTime = m_activeFrameRequestStageTime;

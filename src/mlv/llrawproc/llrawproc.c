@@ -316,13 +316,16 @@ int llrpOpenGlReconRouteForCurrentThread(void)
     return g_open_gl_recon_route;
 }
 
+static int llrawproc_gpu_playback_recon_output_validation_enabled(void);
+
 static int llrawproc_gpu_playback_recon_enabled(void)
 {
     if(llrpGpuCudaSuppressed()) return 0;
     if (g_open_gl_recon_route)
         return g_open_gl_recon_route > 0
             && g_llrawproc_gpu_playback_recon_allowed
-            && g_llrawproc_gpu_playback_texture_prepare_only_allowed
+            && (g_llrawproc_gpu_playback_texture_prepare_only_allowed
+                || llrawproc_gpu_playback_recon_output_validation_enabled())
             && g_llrawproc_gpu_playback_texture_present_preferred;
     return g_llrawproc_gpu_playback_recon_allowed
         && llrawproc_env_truthy_value(getenv("MLVAPP_GPU_PLAYBACK_RECON"));
@@ -336,7 +339,7 @@ static int llrawproc_gpu_playback_retain_device_output_enabled(void)
 
 static int llrawproc_gpu_playback_recon_output_validation_enabled(void)
 {
-    return llrawproc_env_truthy_value(
+    return llrpPlaybackValidationRequested(
         getenv("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"));
 }
 
@@ -7253,6 +7256,16 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                          && focus_status_snapshot == 2 && focus_map_for_interpolation)
                      || (bad_pixels && bad_interpolate_outside_lock
                          && bad_status_snapshot == 2 && bad_map_for_interpolation);
+                    /* GL validation runs CPU reconstruction too. Reject any
+                     * frame that would need a later correction on CPU alone. */
+                    if (g_open_gl_recon_route && gpu_playback_output_validation_requested
+                     && (gpu_playback_post_recon_fix_would_run || gpu_export_input
+                         || !gpu_playback_state.valid
+                         || !llrawproc_gpu_playback_recon_state_matches_validated_config(&gpu_playback_state)))
+                    {
+                        g_llrawproc_gpu_playback_last_state_valid = 0;
+                        g_llrawproc_gpu_playback_last_prepared_state.valid = 0;
+                    }
                     const int gpu_playback_prepare_only_allowed =
                         g_llrawproc_gpu_playback_texture_prepare_only_allowed
                         && g_llrawproc_gpu_playback_texture_present_preferred
@@ -7446,6 +7459,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                            : 0,
                                        llrawproc_threads,
                                        &worker->diso_full20bit_scratch);
+            }
+            if (g_open_gl_recon_route && gpu_playback_output_validation_requested && !dual_iso_recon_ok)
+            {
+                g_llrawproc_gpu_playback_last_state_valid = 0;
+                g_llrawproc_gpu_playback_last_prepared_state.valid = 0;
             }
             /* P3 diagnostic (gated, one-shot): snapshot the RECON-ONLY bayer here --
              * raw_image_buff is the diso_get_full20bit output, BEFORE the post-recon

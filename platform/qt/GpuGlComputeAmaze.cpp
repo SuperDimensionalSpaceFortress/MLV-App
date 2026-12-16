@@ -7,6 +7,9 @@
 
 #include <string>
 
+#ifndef GL_TEXTURE_SPARSE_ARB
+#define GL_TEXTURE_SPARSE_ARB 0x91A6
+#endif
 #ifndef GL_READ_ONLY
 #define GL_READ_ONLY 0x88B8
 #endif
@@ -152,6 +155,17 @@ int reflect_index(int value, int limit)
     return value;
 }
 
+// Match the four corner fills in src/debayer/amaze_demosaic.c. At a
+// doubled border the CPU indexes top and left from 32 minus the tile
+// coordinate. A single reflected edge uses 16 minus that coordinate.
+void sourcePixel(int y, int x, out int row, out int col)
+{
+    row = reflect_index(y, uHeight);
+    col = reflect_index(x, uWidth);
+    if (y < 0 && (x < 0 || x >= uWidth)) row += 16;
+    if (x < 0 && (y < 0 || y >= uHeight)) col += 16;
+}
+
 int fc_rggb(int row, int col)
 {
     int row2 = row & 1;
@@ -280,8 +294,8 @@ void main()
     int rr = int(gl_GlobalInvocationID.y);
     if (rr >= uRr1 || cc >= uCc1) return;
 
-    int row = reflect_index(uTop + rr, uHeight);
-    int col = reflect_index(uLeft + cc, uWidth);
+    int row, col;
+    sourcePixel(uTop + rr, uLeft + cc, row, col);
     int idx = rr * TILE_SIZE + cc;
     float normalized = inRaw[row * uWidth + col] / 65535.0;
     F0(OFF_CFA + idx) = normalized;
@@ -304,8 +318,8 @@ void main()
     int rr = int(gl_GlobalInvocationID.y);
     if (rr >= uRr1 || cc >= uCc1) return;
 
-    int row = reflect_index(uTop + rr, uHeight);
-    int col = reflect_index(uLeft + cc, uWidth);
+    int row, col;
+    sourcePixel(uTop + rr, uLeft + cc, row, col);
     int channel = fc_rggb(row, col);
     double wb = (channel == 0) ? packDouble2x32(uWbR) : ((channel == 2) ? packDouble2x32(uWbB) : packDouble2x32(uWbG));
     int srcIdx = row * uWidth + col;
@@ -333,8 +347,8 @@ void main()
     int rr = int(gl_GlobalInvocationID.y);
     if (rr >= uRr1 || cc >= uCc1) return;
 
-    int row = reflect_index(uTop + rr, uHeight);
-    int col = reflect_index(uLeft + cc, uWidth);
+    int row, col;
+    sourcePixel(uTop + rr, uLeft + cc, row, col);
     int channel = fc_rggb(row, col);
     double wb = (channel == 0) ? packDouble2x32(uWbR) : ((channel == 2) ? packDouble2x32(uWbB) : packDouble2x32(uWbG));
     double rawVal = round(double(imageLoad(uInR16, ivec2(col, row)).r) * 65535.0);
@@ -1701,13 +1715,18 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
     for (int i = 0; i < kKernelCount; ++i)
     {
         QString log;
+        const char *source = specs[static_cast<size_t>(i)].source;
+#ifdef MLVAPP_GL_RECON_PARITY_PROBE
+        if (failSecondProgramForTest && i == 1)
+            source = "#version 430\n#error intentional_amaze_compile_failure\n";
+#endif
         m_programs[i] = ctx.compileComputeProgram(
             QString::fromLatin1(specs[static_cast<size_t>(i)].name),
-            specs[static_cast<size_t>(i)].source,
+            source,
             &log);
         if (m_programs[i] == 0)
         {
-            const QString preservedError = log.isEmpty()
+            m_lastError = log.isEmpty()
                 ? QStringLiteral("Failed to compile AMaZE compute shader %1")
                       .arg(QString::fromLatin1(specs[static_cast<size_t>(i)].name))
                 : log;
@@ -1772,6 +1791,9 @@ bool GpuGlComputeAmaze::ensureWorkspaceBuffers(GpuGlComputeContext &ctx, int til
     m_allocatedTileCapacity = 0;
     const size_t tiles = static_cast<size_t>(tileCount);
     const bool ok = m_wsFloat0.ensureAllocated(ctx, tiles * static_cast<size_t>(kFloatWs0Count) * sizeof(float))
+#ifdef MLVAPP_GL_RECON_PARITY_PROBE
+        && !(failLargeSecondStoreForTest && tiles > 1)
+#endif
         && m_wsFloat1.ensureAllocated(ctx, tiles * static_cast<size_t>(kFloatWs1Count) * sizeof(float))
         && m_wsUint.ensureAllocated(ctx, tiles * static_cast<size_t>(kUintWsCount) * sizeof(uint32_t))
         && m_tileGridSsbo.ensureAllocated(ctx, 4 * sizeof(int));
@@ -1790,7 +1812,9 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
                                              QString *reason)
 {
     QOpenGLExtraFunctions *gl = ctx.gl();
-    if (!gl) return false;
+    if (!gl || !ctx.isCurrent()) return false;
+    const bool supportsSparse = QOpenGLContext::currentContext()->hasExtension(
+        QByteArrayLiteral("GL_ARB_sparse_texture"));
     ctx.drainGlErrors(); // r1c A29: an earlier, unrelated error is not this check's failure
     GLint previous = 0;
     gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
@@ -1803,7 +1827,10 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
         GLint maxLevel = -1;
         GLint baseLevel = -1;
         GLint border = -1;
+        GLint sparse = GL_FALSE;
         gl->glBindTexture(GL_TEXTURE_2D, texture);
+        if (supportsSparse)
+            gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SPARSE_ARB, &sparse);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &tf);
@@ -1812,11 +1839,15 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
         gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &maxLevel);
         gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &baseLevel);
         return textureExtentMatches(tw, th, tf, width, height, internalFormat)
+            && sparse == GL_FALSE
             && level0IsTheBaseLevel(baseLevel) // r2b A34
             && level0HasNoBorder(border)       // r2c A39
             && level0OnlyTextureComplete(minFilter, maxLevel);
     };
-    const bool outOk = level0Matches(outRgba16GlTexture, GL_RGBA16);
+    // Reconstruction calls this with just its R16 destination. AMaZE
+    // render entries independently require a nonzero RGBA destination.
+    const bool outOk = outRgba16GlTexture ? level0Matches(outRgba16GlTexture, GL_RGBA16)
+                                          : inR16GlTexture != 0;
     const bool inOk = inR16GlTexture == 0 || level0Matches(inR16GlTexture, GL_R16);
     gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
     if (!ctx.drainGlErrors() || !outOk || !inOk)
@@ -1861,6 +1892,13 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
 #endif
     while (batchCapacity > 1 && !ensureWorkspaceBuffers(ctx, batchCapacity))
     {
+        // A failed second store can leave the first large allocation live.
+        // Release the partial batch before trying a smaller capacity.
+        m_wsFloat0.destroy(ctx);
+        m_wsFloat1.destroy(ctx);
+        m_wsUint.destroy(ctx);
+        m_tileGridSsbo.destroy(ctx);
+        if (!ctx.workOk()) return false;
         batchCapacity /= 2;
     }
     if (!ensureWorkspaceBuffers(ctx, batchCapacity))

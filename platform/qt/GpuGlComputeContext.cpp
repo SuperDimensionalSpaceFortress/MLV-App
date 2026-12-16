@@ -29,6 +29,9 @@
 #ifndef GL_SHADER_IMAGE_ACCESS_BARRIER_BIT
 #define GL_SHADER_IMAGE_ACCESS_BARRIER_BIT 0x00000020
 #endif
+#ifndef GL_TEXTURE_UPDATE_BARRIER_BIT
+#define GL_TEXTURE_UPDATE_BARRIER_BIT 0x00000100
+#endif
 #ifndef GL_TEXTURE_FETCH_BARRIER_BIT
 #define GL_TEXTURE_FETCH_BARRIER_BIT 0x00000008
 #endif
@@ -104,7 +107,6 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
     // Reinitialization of the same live native context must not orphan its
     // objects. The destruction signal resets the token even on QObject reuse.
     const quint64 liveGeneration = context == m_context && isReady() ? m_generation : 0;
-    reset();
 
     const QSurfaceFormat fmt = context->format();
     const int major = fmt.majorVersion();
@@ -132,6 +134,7 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
         return false;
     }
 
+    reset();
     m_context = context;
     m_gl = extra;
     m_rendererDescription = rendererDescription;
@@ -162,6 +165,7 @@ GpuGlComputeContext::~GpuGlComputeContext()
 
 void GpuGlComputeContext::watchNativeContext(QOpenGLContext *context)
 {
+    if (m_ready && context != m_context) reset();
     QObject::disconnect(m_nativeContextWatch);
     m_nativeContextWatch = QMetaObject::Connection();
     if (!context) return;
@@ -217,10 +221,12 @@ QByteArray GpuGlComputeContext::encodeProgramBinaryCacheRecord(const QString &id
                                                                quint32 binaryFormat,
                                                                const QByteArray &binary)
 {
+    const QByteArray utf8Identity = identity.toUtf8();
+    if (QString::fromUtf8(utf8Identity) != identity) return {};
     QByteArray record;
     QDataStream stream(&record, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: exists from the documented Qt 5.6 minimum
-    stream << kProgramBinaryCacheMagic << kProgramBinaryCacheVersion << identity.toUtf8() << binaryFormat << binary;
+    stream << kProgramBinaryCacheMagic << kProgramBinaryCacheVersion << utf8Identity << binaryFormat << binary;
     return record;
 }
 
@@ -230,6 +236,8 @@ bool GpuGlComputeContext::decodeProgramBinaryCacheRecord(const QByteArray &recor
                                                          QByteArray *binary)
 {
     if (expectedIdentity.isEmpty()) return false;
+    const QByteArray utf8Identity = expectedIdentity.toUtf8();
+    if (QString::fromUtf8(utf8Identity) != expectedIdentity) return false;
     QDataStream stream(record);
     stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: same format as the encoder
     quint32 magic = 0;
@@ -245,7 +253,7 @@ bool GpuGlComputeContext::decodeProgramBinaryCacheRecord(const QByteArray &recor
     }
     stream >> identity >> format >> data;
     if (stream.status() != QDataStream::Ok || !stream.atEnd() || data.isEmpty()
-        || identity != expectedIdentity.toUtf8())
+        || identity != utf8Identity)
     {
         return false;
     }
@@ -269,6 +277,7 @@ bool GpuGlComputeContext::tryLoadProgramBinary(GLuint program,
     {
         return false;
     }
+    if (!workOk()) return false;
 
     m_gl->glProgramBinary(program,
                           static_cast<GLenum>(binaryFormat),
@@ -314,11 +323,19 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
                                                   const char *glslSource,
                                                   QString *logOut)
 {
-    if (!isReady() || !glslSource || glslSource[0] == '\0')
+    if (!glslSource || glslSource[0] == '\0')
     {
-        if (logOut) *logOut = QStringLiteral("Compute context not ready or empty shader source");
+        if (logOut) *logOut = QStringLiteral("Empty compute shader source");
         return 0;
     }
+    const auto refuseProgram = [this, logOut](GLuint program, GLuint shader = 0)
+    {
+        if (shader && isCurrent()) m_gl->glDeleteShader(shader);
+        deleteProgram(program);
+        if (logOut) *logOut = QStringLiteral("Compute shader compilation interrupted by context failure or suppression");
+        return GLuint(0);
+    };
+    if (!workOk()) return refuseProgram(0);
 
     const GLuint program = m_gl->glCreateProgram();
     if (program == 0)
@@ -334,9 +351,11 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
 
     if (m_supportsProgramBinary && tryLoadProgramBinary(program, cachePath, cacheHash))
     {
+        if (!workOk()) return refuseProgram(program);
         if (logOut) logOut->clear();
         return program;
     }
+    if (!workOk()) return refuseProgram(program);
 
     const GLuint shader = m_gl->glCreateShader(GL_COMPUTE_SHADER);
     if (shader == 0)
@@ -348,7 +367,9 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
 
     const GLchar *srcPtr = glslSource;
     m_gl->glShaderSource(shader, 1, &srcPtr, nullptr);
+    if (!workOk()) return refuseProgram(program, shader);
     m_gl->glCompileShader(shader);
+    if (!workOk()) return refuseProgram(program, shader);
 
     GLint compileStatus = GL_FALSE;
     m_gl->glGetShaderiv(shader, GL_COMPILE_STATUS, &compileStatus);
@@ -376,7 +397,9 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
         m_gl->glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
     }
     m_gl->glAttachShader(program, shader);
+    if (!workOk()) return refuseProgram(program, shader);
     m_gl->glLinkProgram(program);
+    if (!workOk()) return refuseProgram(program, shader);
     m_gl->glDetachShader(program, shader);
     m_gl->glDeleteShader(shader);
 
@@ -404,12 +427,14 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
     {
         saveProgramBinary(program, cachePath, cacheHash);
     }
+    if (!workOk()) return refuseProgram(program);
     if (logOut) logOut->clear();
     return program;
 }
 
 void GpuGlComputeContext::deleteProgram(GLuint &program)
 {
+    if (!isCurrent()) return;
     if (program != 0 && m_gl)
     {
         m_gl->glDeleteProgram(program);
@@ -434,7 +459,7 @@ bool GpuGlComputeContext::workOk()
 
 void GpuGlComputeContext::useProgram(GLuint program)
 {
-    if (m_gl) m_gl->glUseProgram(program);
+    if (m_gl && isCurrent()) m_gl->glUseProgram(program);
 }
 
 GLuint GpuGlComputeContext::dispatchGroupCount(int count, int localSize)
@@ -447,7 +472,7 @@ GLuint GpuGlComputeContext::dispatchGroupCount(int count, int localSize)
 
 bool GpuGlComputeContext::drainGlErrors()
 {
-    if (!m_gl) return false;
+    if (!m_gl || !isCurrent()) return false;
     bool clean = true;
     // Bounded: a lost context may report GL_CONTEXT_LOST on every call.
     for (int i = 0; i < 32; ++i)
@@ -460,7 +485,6 @@ bool GpuGlComputeContext::drainGlErrors()
 
 void GpuGlComputeContext::dispatch2D(int width, int height, int localSizeX, int localSizeY)
 {
-    if (!m_gl || width <= 0 || height <= 0 || localSizeX <= 0 || localSizeY <= 0) return;
     const GLuint gx = dispatchGroupCount(width, localSizeX);
     const GLuint gy = dispatchGroupCount(height, localSizeY);
     dispatchGroups(gx, gy, 1);
@@ -468,7 +492,6 @@ void GpuGlComputeContext::dispatch2D(int width, int height, int localSizeX, int 
 
 void GpuGlComputeContext::dispatch1D(int count, int localSizeX)
 {
-    if (!m_gl || count <= 0 || localSizeX <= 0) return;
     const GLuint gx = dispatchGroupCount(count, localSizeX);
     dispatchGroups(gx, 1, 1);
 }
@@ -481,11 +504,15 @@ void GpuGlComputeContext::dispatchGroups(GLuint groupsX, GLuint groupsY, GLuint 
         return;
     }
     m_gl->glDispatchCompute(groupsX, groupsY, groupsZ);
+    ++m_dispatchCount;
+    // A concurrent fault cannot cancel a driver call already in progress.
+    // Poison its result immediately and refuse all subsequent dispatches.
+    if (m_suppressed && m_suppressed()) m_failedWork = true;
 }
 
 void GpuGlComputeContext::memoryBarrier(GLbitfield barriers)
 {
-    if (m_gl) m_gl->glMemoryBarrier(barriers);
+    if (m_gl && isCurrent()) m_gl->glMemoryBarrier(barriers);
 }
 
 void GpuGlComputeContext::memoryBarrierSsbo()
@@ -495,7 +522,9 @@ void GpuGlComputeContext::memoryBarrierSsbo()
 
 void GpuGlComputeContext::memoryBarrierImage()
 {
-    memoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    // glGetTexImage in the sampled validation path is a texture update access.
+    memoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT
+                  | GL_TEXTURE_UPDATE_BARRIER_BIT);
 }
 
 bool GpuGlComputeContext::Ssbo::ensureAllocated(GpuGlComputeContext &ctx,

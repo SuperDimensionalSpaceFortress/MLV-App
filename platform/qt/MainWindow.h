@@ -1084,6 +1084,9 @@ private:
     bool m_fpsOverride;
     double m_frameRate;
     bool m_tryToSyncAudio;
+    quint64 m_deferredGlAudioSerial = 0;
+    int m_deferredGlAudioFrame = -1;
+    void syncAudioAtPresentation(int displayFrame, bool splitFirst);
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
@@ -1505,9 +1508,9 @@ private:
     // engine move on; it never counts the frame as displayed (only its paint credits it). Printed as paint_wait_escapes.
     uint64_t m_playbackSmokeConformPaintWaitEscapes = 0;
     quint64 m_conformPaintWaitEscapedSerial = 0;
-    static void playbackPaintCreditSink( void *context, uint64_t serial );
-    void notePlaybackSmokePainted( uint64_t serial );
-    void noteAvSyncPainted( uint64_t serial );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5)
+    static void playbackPaintCreditSink( void *context, uint64_t serial, double swapStageTime );
+    void notePlaybackSmokePainted( uint64_t serial, double swapStageTime );
+    void noteAvSyncPainted( uint64_t serial, double swapStageTime );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5)
     QPixmap grabGraphicsViewportOffscreen();
     int m_lastPlaybackAudioSyncFrame = -1;
     double m_lastPlaybackAudioSyncTime = 0.0;
@@ -2202,6 +2205,7 @@ private:
     int m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;
+    int m_playbackSmokeOpenGlReconNoReadbackFrames = 0;
     int m_playbackSmokeFallbackCount = 0;
     QJsonObject m_playbackSmokeFallbackReasonCounts;
     QJsonObject m_playbackSmokeAsyncH2dBooleanTrueCounts;

@@ -719,8 +719,10 @@ TEST(PlaybackGpuClockKickWiring, TheKickEndsAtTheFirstPresentClipChangeDeviceLos
     // the window going away ends it (it holds no GL resource)
     const QString window = sourceFile("platform/qt/GpuDisplayWindow.cpp");
     const QString destructor = bodyBetween(window, QStringLiteral("GpuDisplayWindow::~GpuDisplayWindow()"),
-                                           QStringLiteral("    if ( isValid() )"));
+                                           QStringLiteral("bool GpuDisplayWindow::supportsDirectRgb8Upload("));
     ASSERT_TRUE(destructor.contains(QStringLiteral("gpuAmazeDebayerClockKickEnd();")));
+    ASSERT_TRUE(destructor.indexOf(QStringLiteral("cleanupGLResources();"))
+                > destructor.indexOf(QStringLiteral("gpuAmazeDebayerClockKickEnd();")));
 }
 
 TEST(PlaybackGpuClockKickWiring, TheKickNeverLoadsTheDllAndReChecksTheLossUnderTheLiveLock)

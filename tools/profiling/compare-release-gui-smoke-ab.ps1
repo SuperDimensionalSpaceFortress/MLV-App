@@ -194,8 +194,19 @@ function Convert-PlaybackLogLineToObject {
     param([string]$Line)
 
     $result = [ordered]@{}
-    $matches = [regex]::Matches($Line, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
+    # Only these proof records use numeric fields and quoted status text.
+    # Visual state has unquoted free text such as "transform (upside down)
+    # enabled" before later fields. Preserve the ordinary parser there.
+    $pattern = '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)'
+    $proofRecord = $Line -cmatch '^\s*(?:\[[0-9T:Z.+-]+\]\s+\[INFO\]\s+\[0x[0-9a-fA-F]+\]\s+)?playback_smoke\.(?:summary|gpu_summary|gl_probe)\s+session='
+    if ($proofRecord) {
+        # Qt locationSuffix can end in a literal %2 in older builds.
+        # A quoted value consumes any internal parentheses first.
+        $pattern = '(?<location> \(.+:(?:-?\d+|%2)\)\s*$)|' + $pattern
+    }
+    $matches = [regex]::Matches($Line, $pattern)
     foreach ($match in $matches) {
+        if ($proofRecord -and $match.Groups['location'].Success) { break }
         $key = $match.Groups["key"].Value
         $rawValue = $match.Groups["value"].Value.Trim('"')
         $integer = 0L

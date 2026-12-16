@@ -28,6 +28,16 @@ inline bool shouldSync( bool sourceReady, bool bakePending, bool levelsOutOfSync
     return sourceReady && bakePending && levelsOutOfSync;
 }
 
+// Reduced playback reconstruction deliberately does not publish its levels.
+// A runtime HQ policy change must not discard the last full reconstruction's
+// 16-bit range. The caller also checks that processing still uses this range.
+inline bool keepPlaybackLevels( bool playing, bool wasHq, int nextMode,
+                                int depth, int black, int white, bool inSync )
+{
+    return playing && wasHq && nextMode == 1
+        && depth == 16 && black >= 0 && white > black && white <= 65535 && inSync;
+}
+
 } // namespace dual_iso_level_sync_policy
 
 #endif // DUALISOLEVELSYNCPOLICY_H

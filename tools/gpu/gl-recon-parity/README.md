@@ -52,7 +52,20 @@ border violation. Keep the original reference intact.
 The reconstruction comparison covers undithered mean23 with full resolution
 and alias map enabled and chroma smoothing off. The probe also compares
 AMaZE batches of 1, 4 and 6 tiles on the same GPU for both Bayer SSBO and
-R16 image input. Require six exact rows including the partial final batch.
-It checks rejection of a mipmapped single-level input and buffer lifetime
-across context unbind and reinitialization. CPU versus GPU AMaZE parity,
-dithered output and playback performance need separate measurements.
+R16 image input. Require six exact 1008×538 rows including the partial
+final batch and two exact rows each for 641×485 and 480×480. The probe
+checks rejection of a mipmapped single-level input and buffer lifetime
+across context unbind and reinitialization.
+
+For each size the probe compares all RGB samples, including the 16-pixel
+border, with the scalar CPU AMaZE implementation from src/debayer.
+The limits match GpuRenderDebayerAmazeMatchesCpuWithinToleranceOrSkips
+in tests/pipeline/test_backend_parametric_debayer_shell.cpp. At most
+0.4% of samples may differ by more than two levels and the maximum
+absolute difference is 120 levels. Read the three amaze_scalar rows for
+the actual maxima, border maxima and counts above two levels.
+
+The scalar reference follows the CPU corner fill and applies the fixture's
+white balance before demosaicing and its inverse after quantization.
+SIMD CPU output can differ from this reference. Optimized CPU output,
+dithered reconstruction and playback performance need separate checks.

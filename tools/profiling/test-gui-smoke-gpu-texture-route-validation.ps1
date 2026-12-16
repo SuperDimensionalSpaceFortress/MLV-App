@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'gui-smoke-gpu-texture-route-validation.ps1')
+. (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')
 
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -23,6 +24,19 @@ function New-LaunchEnv([hashtable]$Overrides = @{}) {
     $env = [ordered]@{}
     foreach ($key in $Overrides.Keys) { $env[$key] = $Overrides[$key] }
     $env
+}
+
+# Exercise the release runner's actual environment decision without launching the app.
+$runner = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'run-release-gui-smoke.ps1') -Raw
+$begin = $runner.IndexOf('$validationKey = "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"')
+$end = $runner.IndexOf('$glOutputProof = ', $begin)
+Assert-True ($begin -ge 0 -and $end -gt $begin) 'Missing validation flag selection in release runner.'
+$selection = [scriptblock]::Create($runner.Substring($begin, $end - $begin) + "`n" + '$glOutputValidationRequested')
+$effectiveGpuRouteEnvironment = [ordered]@{}
+Assert-True (-not (& $selection)) 'Missing flag must leave output validation disabled.'
+foreach ($value in @('', '0', 'no', 'trueish', 'true', 'on', '01', '1x', '+1', '2', '1 1', ' 1 ', '1', "`t1`r`n")) {
+    $effectiveGpuRouteEnvironment['MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT'] = $value
+    Assert-True ((& $selection) -eq ($value -in @(' 1 ', '1', "`t1`r`n"))) "Bad output validation decision for '$value'."
 }
 
 # --- Test-GuiSmokeEnvironmentPairTruthy -------------------------------------
@@ -91,6 +105,174 @@ Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-L
     MLVAPP_GPU_PLAYBACK_RECON = '1'
     MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT = '1'
 })) 'Both flags set: route requested.'
+
+Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+})) 'Explicit OpenGL enables compute even with both older flags unset.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_GPU_PLAYBACK_RECON = 'OFF'
+}))) 'An explicit off overrides the OpenGL default.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '0'
+}))) 'An explicit processing opt-out prevents the OpenGL texture route.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED = '1'
+}))) 'A managed environment hint does not enable compute.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT = '0'
+}))) 'Refuse the route when the GL window is explicitly disabled.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GPU_PROCESSING = 'trueish'
+}))) 'Use the same strict true values as the application.'
+$emptyComputeSummary = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure `
+    -LaunchEnv (New-LaunchEnv @{ MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl' }) `
+    -GpuSummary ([pscustomobject]@{session = 7})
+Assert-True ($emptyComputeSummary -match 'no gpu_texture_no_readback frames') `
+    'A summary without a positive no-readback frame count cannot establish compute playback.'
+$glEnv = New-LaunchEnv @{ MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl' }
+$forcedGlEnv = New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '0'
+}
+Set-GuiSmokeEffectivePreviewProcessing -Environment $forcedGlEnv -PreviewProcessing 'gpu'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $forcedGlEnv)) `
+    'GPU preview CLI selection preserves an explicit OpenGL reconstruction processing opt-out.'
+$forcedGlEnv.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+Set-GuiSmokeEffectivePreviewProcessing -Environment $forcedGlEnv -PreviewProcessing 'cpu'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $forcedGlEnv)) `
+    'CPU preview CLI selection disables the OpenGL route.'
+
+foreach ($bad in '0.4', '-1', '9223372036854775808', $true) {
+    $invalidFallback = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+        -GpuSummary (New-GpuSummary @{ gpu_texture_no_readback_frames=1L; cpu_frames=$bad })
+    Assert-True ($invalidFallback -match 'invalid cpu_frames') 'Malformed counts must not count as zero fallback.'
+}
+$fractionalNoReadback = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+    -GpuSummary (New-GpuSummary @{ gpu_texture_no_readback_frames='0.8' })
+Assert-True ($fractionalNoReadback -match 'invalid gpu_texture_no_readback_frames') `
+    'A fractional no-readback count cannot establish presentation.'
+
+$cudaOnly = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+    -GpuSummary (New-GpuSummary @{ gpu_texture_no_readback_frames = 240 })
+Assert-True ($cudaOnly -match 'lack the OpenGL reconstruction handoff') `
+    'A CUDA frame count cannot count as OpenGL evidence.'
+$missingCounters = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+    -GpuSummary ([pscustomobject]@{session=7; gpu_texture_no_readback_frames=1; opengl_recon_no_readback_frames=1})
+Assert-True ($missingCounters -match 'missing cpu_frames') 'Partial OpenGL evidence must fail closed.'
+$computeSummary = New-GpuSummary @{ gpu_texture_no_readback_frames=5L }
+$computeSummary | Add-Member -NotePropertyName opengl_recon_no_readback_frames -NotePropertyValue (5L)
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'confirmed new frame swaps') `
+    'Successful submissions without confirmed swaps do not prove playback.'
+$computeSummary | Add-Member -NotePropertyName opengl_recon_new_frame_swaps -NotePropertyValue (1L)
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'confirmed new frame swaps') `
+    'One displayed frame cannot prove playback.'
+$computeSummary.opengl_recon_new_frame_swaps = 6L
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'confirmed new frame swaps') `
+    'More confirmed frames than submissions cannot establish valid playback.'
+$computeSummary.opengl_recon_new_frame_swaps = 3L
+$ambientGl = New-LaunchEnv @{ MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl' }
+foreach ($cli in @(@('--gpu-preview-processing=cpu','--windowed'), @('--gpu-preview-processing','CPU'))) {
+    $ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+    Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'gpu' -CliArguments $cli
+    Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl)) 'Honor the final CPU option.'
+}
+foreach ($cli in @(@('--display-prefer','--gpu-preview-processing=cpu'),
+                   @('--display-prefer','--gpu-preview-processing','cpu'),
+                   @('--screenshot-output','--gpu-preview-processing=cpu'))) {
+    $ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+    Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'gpu' -CliArguments $cli
+    Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl) 'A value is not a CPU option.'
+}
+$lines = @('[2026-12-13T19:58:04.268Z] [INFO] [0x4dcc] playback_smoke.gpu_summary session=7 marker=right',
+           'trace text="prefix playback_smoke.gpu_summary session=7 marker=wrong"',
+           'other text="prefix playback_smoke.gl_probe session=7 marker=wrong"',
+           'playback_smoke.gpu_summary session=70 marker=wrong',
+           'playback_smoke.gl_probe session=8 marker=wrong')
+$selected = @(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gpu_summary' -Session '7')
+Assert-True ($selected.Count -eq 1 -and $selected[0] -match 'right') 'Require the exact playback session.'
+Assert-True (@(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gl_probe' -Session '7').Count -eq 0) 'Ignore unrelated probes.'
+foreach ($ambiguous in @(
+    'playback_smoke.gl_probe session=7 session=8 active=1',
+    'playback_smoke.gl_probe session=7 source=gpu_window_cuda_texture_probe source=gpu_window_gl_compute_r16_for_amaze_texture_probe',
+    'playback_smoke.gpu_summary session=7 cpu_frames=31 CPU_FRAMES=0',
+    'playback_smoke.summary session=7 presented_frames=0 presented_frames=12'
+)) {
+    $rejected = $false
+    try { $null = Convert-PlaybackLogLineToObject $ambiguous }
+    catch { $rejected = $_.Exception.Message -like 'Duplicate playback proof field*' }
+    Assert-True $rejected 'Ambiguous evidence must fail before route validation.'
+}
+$quoted = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 status="ok session=8" source=good (path session=9:35)'
+Assert-True ($quoted.session -eq 7) 'Quoted text and Qt locations are not proof fields.'
+$goodProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1 source=gpu_window_gl_compute_r16_for_amaze_texture_probe'
+$cudaProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1 source=gpu_window_cuda_texture_probe'
+$missingProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1'
+Assert-True ($null -eq (Get-GuiSmokeGlProbeSourceFailure $glEnv @($goodProbe))) 'Accept real GL compute probes.'
+foreach ($badProbe in $cudaProbe, $missingProbe, ([pscustomobject]@{source=@($goodProbe.source)})) {
+    Assert-True ((Get-GuiSmokeGlProbeSourceFailure $glEnv @($goodProbe,$badProbe)) -match 'OpenGL compute route') 'One foreign or malformed source invalidates GL parity.'
+}
+$cudaEnv = New-LaunchEnv @{MLVAPP_GPU_PLAYBACK_RECON_BACKEND='cuda'}
+Assert-True ($null -eq (Get-GuiSmokeGlProbeSourceFailure $cudaEnv @($cudaProbe))) 'The GL source rule must not block CUDA.'
+$primary = [pscustomobject]@{session=7; present_nothing_drops=0}
+$computeSummary | Add-Member -Force -NotePropertyName session -NotePropertyValue 8
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'session') 'Reject mixed sessions.'
+$computeSummary.session = 7
+foreach ($drops in 1, -1, 'missing', $null) {
+    $primary.present_nothing_drops = $drops
+    Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'present_nothing_drops') 'Refused frames cannot count as coalesced.'
+}
+$primary.present_nothing_drops = 0
+foreach ($failed in 1, 'missing', $null, -1) {
+    $computeSummary | Add-Member -Force -NotePropertyName opengl_present_failed -NotePropertyValue $failed
+    Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'opengl_present_failed') 'A failed draw or missing failure signal is not healthy coalescing.'
+}
+$computeSummary.opengl_present_failed = @(0)
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'opengl_present_failed') 'A singleton array is not a scalar counter.'
+$computeSummary.opengl_present_failed = 0
+$proof = Convert-PlaybackLogLineToObject 'playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=0 gpu_texture_no_readback_frames=3 opengl_recon_no_readback_frames=3 opengl_recon_new_frame_swaps=2 opengl_present_failed=1 (C:/build (dev)/ opengl_present_failed=0 archive/MainWindow.cpp:38818)'
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $proof -PlaybackSummary $primary) -match 'opengl_present_failed') 'A Qt source location cannot overwrite a failure.'
+$proof = Convert-PlaybackLogLineToObject 'playback_smoke.summary session=7 label="FPS (live)" present_nothing_drops=1 (C:/build/ present_nothing_drops=0 src/file.cpp:1)'
+Assert-True ($proof.present_nothing_drops -eq 1) 'Preserve quoted parentheses before a real count.'
+# Exercise the standalone comparator's real parser in a child scope. It
+# ships independently and reads the same raw line as the playback gate.
+$line = 'playback_smoke.summary session=7 label="FPS (live)" presented_frames=480 source_advanced=479 (C:/build (dev)/ presented_frames=500 source_advanced=480 archive/MainWindow.cpp:38527)'
+$historical = 'playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=1 gpu_texture_no_readback_frames=3 (C:/build 29227/ gpu_texture_readback_frames=0 archive/MainWindow.cpp:%2)'
+$visual = 'playback_smoke.visual_state session=7 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=none (C:/build/MainWindow.cpp:1745)'
+Assert-True ((Convert-PlaybackLogLineToObject $historical).gpu_texture_readback_frames -eq 1) 'Historical source paths cannot erase readback.'
+Assert-True ((Convert-PlaybackLogLineToObject $visual).look_assist_flavor -ceq 'none') 'A parenthesized rejection reason is not a location.'
+$summary = Convert-PlaybackLogLineToObject $line
+Assert-True ($summary.presented_frames -eq 480 -and $summary.source_advanced -eq 479) 'A location cannot manufacture extra footage.'
+& {
+    $scriptPath = Join-Path $PSScriptRoot 'compare-release-gui-smoke-ab.ps1'
+    $tokens = $null
+    $errors = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+    $parser = $tree.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Convert-PlaybackLogLineToObject'}, $false)
+    Assert-True ($errors.Count -eq 0 -and $null -ne $parser) 'Cannot verify the A/B parser.'
+    $comparison = & $parser.Body.GetScriptBlock() -Line $line
+    Assert-True ((& $parser.Body.GetScriptBlock() -Line $historical).gpu_texture_readback_frames -eq 1) 'A/B must keep historical readback.'
+    Assert-True ((& $parser.Body.GetScriptBlock() -Line $visual).look_assist_flavor -ceq 'none') 'A/B must retain the Look Assist flavor.'
+    Assert-True ($comparison.presented_frames -eq 480 -and $comparison.source_advanced -eq 479) 'The comparator must see the same footage.'
+}
+$ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'cpu' -CliArguments @("--gpu-preview-processing=`ngpu")
+Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl) 'Match the trimmed multiline option as Qt does.'
+Assert-True ($null -eq (Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary)) 'Allow coalescing with zero refused frames.'
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'session') `
+    'A missing primary summary cannot establish delivery.'
+$managedWithCudaFlags = New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND='opengl'
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED='1'
+    MLVAPP_GPU_PLAYBACK_RECON='1'
+    MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT='1'
+}
+Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $managedWithCudaFlags) `
+    'A managed backend still allows the two legacy CUDA switches to request the gate.'
 
 # Ambient-only route request: neither flag was passed via -ExtraEnvironment,
 # but both are set in the ambient parent shell and neither is on the clear

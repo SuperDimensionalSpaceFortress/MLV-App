@@ -343,6 +343,16 @@ TEST(FullscreenControlBarWiring, SummaryReportsTheSessionNotTheLifetime)
     ASSERT_TRUE(gpuBeginBody.contains(QStringLiteral("win->m_controlBar.beginSession(nowMs);")));
 }
 
+TEST(FullscreenControlBarWiring, GpuBarReallocatesAfterAFailedFullUpload)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString draw = functionBodyToBrace(source, QStringLiteral("void GpuDisplayWindow::drawControlBar(int fbw, int fbh)"));
+    const int failed = draw.indexOf(QStringLiteral("if (!unpack.succeeded() || !m_controlBarTexture->isStorageAllocated())"));
+    const int reset = draw.indexOf(QStringLiteral("m_controlBarTexture = nullptr;"), failed);
+    const int invalidate = draw.indexOf(QStringLiteral("m_controlBar.dropRaster();"), failed);
+    ASSERT_TRUE(failed >= 0 && reset > failed && invalidate > reset);
+}
+
 // C5: the CPU bar is a child of the view itself (scrollContentsBy scrolls viewport children), opaque, and takes every
 // mouse event.
 TEST(FullscreenControlBarWiring, CpuBarIsAnOpaqueChildOfTheViewNotItsViewport)

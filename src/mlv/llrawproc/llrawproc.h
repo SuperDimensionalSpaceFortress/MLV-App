@@ -32,6 +32,34 @@
 extern "C" {
 #endif
 
+/* Only the documented value 1 opts into the extra output-validation work.
+ * Use identical ASCII trimming in the GUI, worker, native and smoke paths. */
+static inline int llrpPlaybackValidationRequested(const char *value)
+{
+    if (!value) return 0;
+    const char *space = " \t\r\n\v\f";
+    value += strspn(value, space);
+    return *value == '1' && value[1 + strspn(value + 1, space)] == '\0';
+}
+
+/* Route switches retain their existing opt-out behavior. */
+static inline int llrpPlaybackRouteRequested(const char *value)
+{
+    if (!value) return 0;
+    value += strspn(value, " \t\r\n\v\f");
+    size_t n = strlen(value);
+    while (n && strchr(" \t\r\n\v\f", value[n - 1])) --n;
+    if (!n || (n == 1 && value[0] == '0')) return 0;
+    if (n == 3 && (value[0] == 'o' || value[0] == 'O')
+               && (value[1] == 'f' || value[1] == 'F')
+               && (value[2] == 'f' || value[2] == 'F')) return 0;
+    return !(n == 5 && (value[0] == 'f' || value[0] == 'F')
+                    && (value[1] == 'a' || value[1] == 'A')
+                    && (value[2] == 'l' || value[2] == 'L')
+                    && (value[3] == 's' || value[3] == 'S')
+                    && (value[4] == 'e' || value[4] == 'E'));
+}
+
 llrawprocObject_t * initLLRawProcObject();
 void freeLLRawProcObject(mlvObject_t * video);
 

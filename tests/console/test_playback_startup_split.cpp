@@ -127,12 +127,15 @@ TEST(PlaybackStartupSplitWiring, TheLineIsPrintedBesideStartupCatchupAndFedFromT
         "&& m_playbackSmokePresentedFrames == 0 && !m_playbackStartupSplit.firstCaptured();")));
     // the sub-steps are marked in call order, the audio block between scopes and labels, and the smoke stamp is
     // inside the last step
+    const QString audio = bodyBetween(source, QStringLiteral("void MainWindow::syncAudioAtPresentation("),
+                                      QStringLiteral("void MainWindow::finishPresentedFrame("));
+    ASSERT_TRUE(audio.contains(QStringLiteral("m_pAudioPlayback->play();")));
     const char *order[] = {
         "recordPresentedFrame( readyFrame, requestContext );",
         "splitStep( playback_startup_split::StepRecord );",
         "splitStep( playback_startup_split::StepQuality );",
         "splitStep( playback_startup_split::StepScopes );",
-        "m_pAudioPlayback->play();",
+        "syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);",
         "m_playbackStartupSplit.noteFirstAudioSync( ( t - splitMark ) * 1000.0 );",
         "drawFrameNumberLabel( static_cast<int>(displayFrame) );",
         "splitStep( playback_startup_split::StepLabels );",

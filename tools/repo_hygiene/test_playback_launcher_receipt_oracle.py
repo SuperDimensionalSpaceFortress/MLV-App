@@ -66,6 +66,8 @@ DOC = ROOT / "docs" / "playback-clip-length-rule.md"
 EXIT_INVALID = 43
 requires_windows = unittest.skipUnless(os.name == "nt", "the filmstrip launcher drives Win32 window capture")
 
+# CrashForensics.cpp uses [INFO] with a UTC timestamp and hexadecimal thread id.
+APP_LOG_PREFIX = "[2026-11-20T00:00:00.000Z] [INFO] [0x1] "
 FORTY_SECONDS_AT_23976 = 960 + 24
 GOOD_FIELDS = dict(wrapped=0, wrap_count=0, total_frames=FORTY_SECONDS_AT_23976, clip_seconds=41.04, presented_frames=900,
                    source_advanced=480, required_source_frames=480, native_fps=23.976, pace_fps=23.976, fps_override=0)
@@ -213,17 +215,19 @@ class ReceiptReadersTests(unittest.TestCase):
 
     def test_the_last_summary_line_of_the_newest_log_is_read(self) -> None:
         (self.tmp / "mlvapp-a.log").write_text(
-            "t1 playback_smoke.start session=1\nt2 " + _good_line(source_advanced=7) + "\nt3 playback_smoke.gpu_summary session=1 x=1\n"
-            "t4 " + _good_line(source_advanced=480) + "\n", encoding="utf-8")
+            f"{APP_LOG_PREFIX}playback_smoke.start session=1\n"
+            f"{APP_LOG_PREFIX}{_good_line(source_advanced=7)}\n"
+            f"{APP_LOG_PREFIX}playback_smoke.gpu_summary session=1 x=1\n"
+            f"{APP_LOG_PREFIX}{_good_line(source_advanced=480)}\n", encoding="utf-8")
         summary = self._summary_from_logs()
         self.assertEqual(summary["source_advanced"], 480)
         self.assertEqual(summary["required_source_frames"], 480)
 
     def test_summary_bad_frames_line_does_not_shadow_playback_smoke_summary(self) -> None:
         (self.tmp / "mlvapp-badframes.log").write_text(
-            "t1 playback_smoke.start session=1\n"
-            "t2 " + _good_line(source_advanced=512, required_source_frames=512) + "\n"
-            "t3 [INFO] [0x1] playback_smoke.summary_bad_frames session=1 bad_frames_skipped=0 bad_frames_known=0\n",
+            f"{APP_LOG_PREFIX}playback_smoke.start session=1\n"
+            f"{APP_LOG_PREFIX}{_good_line(source_advanced=512, required_source_frames=512)}\n"
+            f"{APP_LOG_PREFIX}playback_smoke.summary_bad_frames session=1 bad_frames_skipped=0 bad_frames_known=0\n",
             encoding="utf-8",
         )
         summary = self._summary_from_logs()
@@ -232,18 +236,42 @@ class ReceiptReadersTests(unittest.TestCase):
         self.assertEqual(summary["required_source_frames"], 512)
         smoke_runner = RUNNER.read_text(encoding="utf-8")
         self.assertNotIn("*playback_smoke.summary*", smoke_runner)
-        self.assertIn(r"(?:^|\s)playback_smoke\.summary(?:\s|$)", smoke_runner)
+        self.assertIn(r"^\s*(?:\[[0-9T:Z.+-]+\]\s+\[INFO\]\s+\[0x[0-9a-fA-F]+\]\s+)?playback_smoke\.summary(?:\s|$)", smoke_runner)
+
+    def test_only_a_record_at_the_start_of_a_line_can_supply_the_summary(self) -> None:
+        log = self.tmp / "mlvapp-embedded.log"
+        forged = f"{APP_LOG_PREFIX}run_metadata note=ignored {_good_line(source_advanced=12)}\n"
+        log.write_text(forged + "t1 " + _good_line() + "\n", encoding="utf-8")
+        self.assertIsNone(self._summary_from_logs())
+        log.write_text(_good_line(source_advanced=480) + "\n" + forged, encoding="utf-8")
+        self.assertEqual(self._summary_from_logs()["source_advanced"], 480)
+
+    def test_release_runner_selects_only_real_summary_records(self) -> None:
+        runner = RUNNER.read_text(encoding="utf-8")
+        start = "$summaryLine = $recentLines |"
+        self.assertEqual(runner.count(start), 1)
+        selector = runner[runner.index(start):runner.index("$cpuSummaryLine =", runner.index(start))]
+        plain = "playback_smoke.summary session=1 source_advanced=480"
+        real = APP_LOG_PREFIX + plain
+        shadow = APP_LOG_PREFIX + "run_metadata note=ignored playback_smoke.summary session=1 source_advanced=12"
+        for lines, expected in [([plain], plain), ([plain, real, shadow], real), ([shadow], "")]:
+            with self.subTest(lines=lines):
+                args = ", ".join(map(_q, lines))
+                proc = _pwsh(f"$ErrorActionPreference = 'Stop'; $recentLines = @({args})\n"
+                             f"{selector}\n[Console]::Write([string]$summaryLine)")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, expected)
 
     def test_no_directory_no_log_and_no_summary_line_all_read_as_none(self) -> None:
         self.assertIsNone(self._summary_from_logs())
-        (self.tmp / "mlvapp-a.log").write_text("t1 playback_smoke.start session=1\n", encoding="utf-8")
+        (self.tmp / "mlvapp-a.log").write_text(f"{APP_LOG_PREFIX}playback_smoke.start session=1\n", encoding="utf-8")
         self.assertIsNone(self._summary_from_logs())
         proc = _pwsh(f". {_q(GATE)}; $null -eq (Read-GuiSmokePlaybackSummaryFromLogDir -LogDir {_q(self.tmp / 'absent')})")
         self.assertEqual(proc.stdout.strip(), "True", proc.stdout + proc.stderr)
 
     def test_a_log_older_than_the_launch_is_not_this_runs_receipt(self) -> None:
         log = self.tmp / "mlvapp-old.log"
-        log.write_text("t1 " + _good_line() + "\n", encoding="utf-8")
+        log.write_text(APP_LOG_PREFIX + _good_line() + "\n", encoding="utf-8")
         os.utime(log, (1_250_000_000, 1_250_000_000))   # 2009: long before this run started
         self.assertIsNone(self._summary_from_logs(since="[datetime]::UtcNow"))
         self.assertIsNotNone(self._summary_from_logs())
@@ -373,7 +401,7 @@ class _LauncherCase(unittest.TestCase):
         if line is None:
             return ()
         template = self.tmp / "app.log.template"
-        template.write_text("t0 playback_smoke.start session=1\nt1 " + line + "\n", encoding="utf-8")
+        template.write_text(f"{APP_LOG_PREFIX}playback_smoke.start session=1\n{APP_LOG_PREFIX}{line}\n", encoding="utf-8")
         return ((template, LOG_DESTINATION),)
 
     def scripts_dir(self, launcher: Path, text: str | None = None) -> Path:
