@@ -1243,18 +1243,22 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         return r, b
 
     # CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 (hosted run 41309920278, job 124857946164): a stall injected INSIDE the wait (the probe function of a re-probe, the THERMAL_WAIT /
-    # RETRY_IN_LEASE log, the poll sleep) only runs when the first thermal gate said WAIT and a re-probe was then dispatched. A runner that spends the cap between the first reading and
-    # the first gate (a loaded host: the QUIET log, the share reads) skips the leg there with waitSec == cap and no re-probe: the stall never ran, the QUIET count of 1 holds
-    # vacuously, and only the wall-clock comparison below noticed (`2 not greater than 2`). So the stall is (a) sized by the runner's own thermal clock (it holds until the elapsed
-    # whole seconds are past the admission, never a fixed 3 s), (b) not injected in the first probe (a stall before the first reading is not wait time), (c) named in the runner log by
-    # STALL_MARKER, which the helper asserts (once, after the first QUIET line) before it compares any clock, and (d) run on a cap with headroom over a slow first gate.
+    # RETRY_IN_LEASE log, the poll sleep) only runs when the first thermal gate said WAIT (the probe-function site also needs the loop to reach a re-probe). A runner that spends the cap
+    # between the first reading and the first gate (a loaded host: the QUIET log, the share reads) skips the leg there with waitSec == cap and no re-probe: the stall never ran, the
+    # QUIET count of 1 holds vacuously, and only the wall-clock comparison below noticed (`2 not greater than 2`). So the stall is (a) sized by the runner's own thermal clock (it holds
+    # until the elapsed whole seconds are past the admission, never a fixed 3 s), (b) not injected in the first probe (a stall before the first reading is not wait time), (c) named in
+    # the runner log AFTER it has held, with the number of times it had to hold (STALL_MARKER iterations=N): the helper asserts exactly one marker, after the first QUIET line, with N >= 1,
+    # before it compares any clock (a host that had already spent the wait when the site was reached held nothing: that is a loud failure, never a green on the host's delay), and
+    # (d) run on a cap with headroom over a slow first gate.
     STALL_MARKER = "TEST_STALL_INJECTED"
     STALL_CAP = "6"
 
     @classmethod
     def _stall(cls, thermal_state: str) -> str:
-        """PowerShell run at the injection site: log the marker, then hold until the leg's thermal wait is past the dispatch admission (the elapsed ceiling is above cap + the 1 s grace)."""
-        return f'L "{cls.STALL_MARKER}"; while ((Get-ThermalElapsedSec {thermal_state} -Ceiling) -le ($ThermalWaitCapSec + 1)) {{ Start-Sleep -Milliseconds 200 }}; '
+        """PowerShell run at the injection site: hold until the leg's thermal wait is past the dispatch admission (the elapsed ceiling is above cap + the 1 s grace), then log the marker with
+        the number of holds (best effort: a log append that fails must not end the batch BATCH_ERROR before the stall)."""
+        return (f'$testStallN = 0; while ((Get-ThermalElapsedSec {thermal_state} -Ceiling) -le ($ThermalWaitCapSec + 1)) {{ $testStallN++; Start-Sleep -Milliseconds 200 }}; '
+                f'LogBest "{cls.STALL_MARKER} iterations=$testStallN"; ')
 
     def _assert_typed_skip_without_another_probe(self, r: subprocess.CompletedProcess, b: dict, quiet_before: int = 1, marker: bool = True, cap: str = "2", stalled: bool = True) -> None:
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
@@ -1264,7 +1268,9 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         if stalled:
             # the precondition, from the runner's own log: the stall ran exactly once, and after the first hot reading (not before it, where it is no wait time)
             log = self.log()
-            self.assertEqual(log.count(self.STALL_MARKER), 1, "the injected stall never ran inside the wait (the first gate had already spent the cap, or no re-probe was dispatched): this test would pass vacuously. " + str(row))
+            holds = re.findall(re.escape(self.STALL_MARKER) + r" iterations=(\d+)", log)
+            self.assertEqual(len(holds), 1, "the injected stall never ran inside the wait (the first gate had already spent the cap, or the loop never reached a re-probe): this test would pass vacuously. " + str(row))
+            self.assertGreaterEqual(int(holds[0]), 1, "the host had already spent the wait when the stall site was reached, so the stall held nothing: the skip below is the host's delay, not the injected one")
             self.assertLess(log.index(" QUIET leg="), log.index(self.STALL_MARKER), "the stall ran before the first hot reading, where it is not wait time")
         self.assertGreater(row["thermalWaitSec"], int(cap), "the injected stall really carried the wait past the cap (else this test proves nothing)")
         self.assertEqual(len([x for x in self.kinds() if x.startswith("QUIET")]), quiet_before, f"runner delay must never buy another probe: {self.kinds()}")
