@@ -38,7 +38,7 @@ def _read_u32_array(buf, kind, n, offset):
     return [struct.unpack_from(fmt, buf, offset + j * width)[0] for j in range(n)]
 
 
-def read_tags(path, expected_compression=None):
+def read_tags(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
     """Read the numeric IFD entries directly from a little-endian CinemaDNG."""
     file_size = path.stat().st_size
     with path.open('rb') as f:
@@ -97,8 +97,14 @@ def read_tags(path, expected_compression=None):
                 and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
                 'truncated DNG image strip')
     any_img_tag = any(x is not None for x in (img_width, img_height, img_bps, img_comp))
-    if any_img_tag or expected_compression is not None:
+    if any_img_tag or any(x is not None for x in (expected_compression, expected_width, expected_height, expected_bps)):
         require(img_width and img_height and img_bps in (8, 16) and img_comp is not None, 'incomplete DNG image geometry')
+    if expected_width is not None:
+        require(img_width == expected_width, 'unexpected DNG width')
+    if expected_height is not None:
+        require(img_height == expected_height, 'unexpected DNG height')
+    if expected_bps is not None:
+        require(img_bps == expected_bps, 'unexpected DNG bit depth')
     if expected_compression is not None:
         require(img_comp == expected_compression, 'unexpected DNG compression')
     if img_comp == 1:
@@ -110,6 +116,10 @@ def read_tags(path, expected_compression=None):
                 covered += e - max(s, cur_end)
                 cur_end = e
         require(covered >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
+    elif img_comp == 7:
+        for off, cnt in zip(strip_offsets, strip_counts):
+            require(cnt >= 4 and buf[off:off + 2] == b'\xff\xd8' and buf[off + cnt - 2:off + cnt] == b'\xff\xd9',
+                    'invalid lossless JPEG DNG strip')
     return tags
 
 

@@ -805,6 +805,9 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(folder / 'result.json', dict(plan, host='ultra-magnus', status='busy', running=False))
             with self.assertRaisesRegex(ValueError, 'wrong request'):
                 gate.assess(plan, folder)
+            gate.publish(folder / 'result.json', dict(plan, cases=['mesh'], status='busy', running=False))
+            with self.assertRaisesRegex(ValueError, 'wrong request'):
+                gate.assess(plan, folder)
             gate.publish(folder / 'result.json', dict(plan, status='busy', running=False))
             gate.publish(folder / 'venue-baseline.json', dict(schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA))
             with self.assertRaisesRegex(ValueError, 'wrong venue baseline'):
@@ -1067,6 +1070,38 @@ Add-Content "$PSScriptRoot/calls" $Id
                 binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01'))
             with self.assertRaisesRegex(ValueError, 'naive timestamp'):
                 gate.check_modules(proot, binding, plan, row)
+            # Incomplete gpu_summary, bool alias coercion, and bool modules.attempt rejected
+            gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
+                binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
+                binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z'))
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=dict(gpu_texture_no_readback_frames=3),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                log=dict(gpuSummary=dict(good_gpu, cpu_frames=False)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
+                binding, host='bachelor', pid=123, attempt=True, scale=2, mode='no-readback',
+                binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z'))
+            with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
+                gate.check_modules(proot, binding, plan, row)
             # 2. Busy status with occupied preview dir or fixture profile returns reconcile; bool attempt rejected
             bdir = root / 'busy-preview'
             bdir.mkdir()
@@ -1077,9 +1112,33 @@ Add-Content "$PSScriptRoot/calls" $Id
             (bdir / 'preview-2-no-readback.modules.json').unlink()
             (bdir / 'mean-uncompressed-saved-cuda.json').write_text('{}')
             self.assertEqual(gate.assess(bplan, bdir), ('reconcile', 'occupied request directory'))
+            (bdir / 'mean-uncompressed-saved-cuda.json').unlink()
+            (bdir / 'MEAN-UNCOMPRESSED-SAVED-CUDA.JSON').write_text('{}')
+            self.assertEqual(gate.assess(bplan, bdir), ('reconcile', 'occupied request directory'))
+            (bdir / 'MEAN-UNCOMPRESSED-SAVED-CUDA.JSON').unlink()
+            (bdir / 'mean-uncompressed-saved-cuda').mkdir()
+            self.assertEqual(gate.assess(bplan, bdir), ('reconcile', 'occupied request directory'))
+            (bdir / 'mean-uncompressed-saved-cuda').rmdir()
             gate.publish(bdir / 'result.json', dict(bplan, attempt=True, status='busy', running=False))
             with self.assertRaisesRegex(ValueError, 'wrong request'):
                 gate.assess(bplan, bdir)
+            gate.publish(bdir / 'build-manifest.json', dict(
+                head=SHA, provenanceStampSha=SHA, dirty=False, provenanceStampDirty=0,
+                provenanceStampShaMatchesHead=True, selfContained=True, sha256=HEX))
+            gate.publish(bdir / 'recon-manifest.json', dict(
+                schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1',
+                sourceCommit=SHA, sourceArchiveSha256=HEX,
+                reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True),
+                files={'igpu_recon_cuda.dll': HEX, 'igpu_amaze_debayer_cuda.dll': HEX}))
+            gate.publish(bdir / 'binding.json', dict(gate.build_identity(bplan, bdir, HEX), archive=HEX))
+            gate.publish(bdir / 'result.json', dict(bplan, exe='0' * 64, dll=HEX, status='measured', running=False))
+            with self.assertRaisesRegex(ValueError, 'source or binary mismatch'):
+                gate.assess(bplan, bdir)
+            gate.publish(bdir / 'result.json', dict(bplan, exe=HEX, dll='0' * 64, status='measured', running=False))
+            with self.assertRaisesRegex(ValueError, 'source or binary mismatch'):
+                gate.assess(bplan, bdir)
+            for fname in ('build-manifest.json', 'recon-manifest.json', 'binding.json'):
+                (bdir / fname).unlink()
             # venue-baseline buildManifestSha256 and startedUtc mismatches
             vdir = root / 'vbase'
             vdir.mkdir()
@@ -1117,6 +1176,10 @@ Add-Content "$PSScriptRoot/calls" $Id
             dng.write_bytes(buf)
             with self.assertRaisesRegex(ValueError, 'unexpected DNG compression'):
                 read_tags(dng, expected_compression=1)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(dng, expected_compression=7)
+            with self.assertRaisesRegex(ValueError, 'unexpected DNG width'):
+                read_tags(dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)
             # 4. DEVICE NVIDIA-compatible, stage > seq*1000, and MLVApp.exe pin mismatch rejected
             log, pins = trial_log()
             with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):

@@ -82,7 +82,7 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha
     tags = []
     if mode in ('saved', 'resume', 'fresh'):
         expected_comp = 1 if codec == 'uncompressed' else 7
-        tags = [read_tags(f, expected_compression=expected_comp) for f in files]
+        tags = [read_tags(f, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for f in files]
         check_tags(tags, mode)
     return dict(name=name, seconds=elapsed, profile=digest(profile), sidecar=digest(sidecar),
                 hashes=[digest(f) for f in files], levels=levels, tags=tags, log=digest(log))

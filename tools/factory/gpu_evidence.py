@@ -335,8 +335,8 @@ def _is_occupied_dir(folder):
             'amaze-lossless-saved-cpu.json', 'long.log', 'timings.json', 'input.MLV'))
             or any(folder.glob('preview-*.receipt.json'))
             or any(folder.glob('preview-*.modules.json'))
-            or any(p.name not in known_meta and re.match(r'^(amaze|mean)-(lossless|uncompressed)-', p.name)
-                   for p in folder.iterdir() if p.is_file()))
+            or any(p.name.lower() not in known_meta and re.match(r'^(amaze|mean)-(lossless|uncompressed)-', p.name, re.I)
+                   for p in folder.iterdir()))
 
 
 def check_modules(folder, binding, plan, row):
@@ -387,34 +387,33 @@ def check_modules(folder, binding, plan, row):
         gui.get('log', {}).get('gpuSummary'),
         gui.get('log', {}).get('summary', {}).get('gpu_summary'),
     ) if isinstance(s, dict)]
+    summary_keys = ('cpu_frames', 'gpu_recon_readback_frames',
+                    'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')
+    for candidate in gpu_summary_candidates:
+        require(all(k in candidate and _is_strict_int(candidate[k]) and candidate[k] >= 0 for k in summary_keys),
+                'invalid preview gpu_summary count')
     if len(gpu_summary_candidates) > 1:
-        require(all(s == gpu_summary_candidates[0] for s in gpu_summary_candidates[1:]),
+        require(all({k: s[k] for k in summary_keys} == {k: gpu_summary_candidates[0][k] for k in summary_keys}
+                    and s == gpu_summary_candidates[0] for s in gpu_summary_candidates[1:]),
                 'conflicting preview gpu_summary')
     gpu_summary = gpu_summary_candidates[0] if gpu_summary_candidates else None
     if isinstance(gpu_summary, dict):
         if row['cuda_frames'] > 0:
-            cpu_frames = gpu_summary.get('cpu_frames', 0)
-            require(_is_strict_int(cpu_frames) and cpu_frames == 0, 'preview used cpu fallback')
-            gpu_counts = [gpu_summary.get(k, 0) for k in (
-                'gpu_recon_readback_frames',
-                'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')]
-            require(all(_is_strict_int(v) and v >= 0 for v in gpu_counts), 'invalid preview gpu_summary count')
+            cpu_frames = gpu_summary['cpu_frames']
+            require(cpu_frames == 0, 'preview used cpu fallback')
+            gpu_counts = [gpu_summary[k] for k in summary_keys[1:]]
             gpu_total = sum(gpu_counts)
             require(gpu_total >= row['frames'], 'preview missing cuda frames')
         else:
-            cpu_frames = gpu_summary.get('cpu_frames', 0)
-            gpu_counts = [gpu_summary.get(k, 0) for k in (
-                'gpu_recon_readback_frames',
-                'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')]
-            require(_is_strict_int(cpu_frames) and cpu_frames >= row['frames']
-                    and all(_is_strict_int(v) and v == 0 for v in gpu_counts),
+            cpu_frames = gpu_summary['cpu_frames']
+            gpu_counts = [gpu_summary[k] for k in summary_keys[1:]]
+            require(cpu_frames >= row['frames'] and all(v == 0 for v in gpu_counts),
                     'preview cpu-fallback used gpu')
         if row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
-            trb = gpu_summary.get('gpu_texture_readback_frames', 0)
-            rrb = gpu_summary.get('gpu_recon_readback_frames', 0)
-            nrb = gpu_summary.get('gpu_texture_no_readback_frames', 0)
-            require(_is_strict_int(trb) and _is_strict_int(rrb) and _is_strict_int(nrb)
-                    and trb == 0 and rrb == 0 and nrb >= row['frames'],
+            trb = gpu_summary['gpu_texture_readback_frames']
+            rrb = gpu_summary['gpu_recon_readback_frames']
+            nrb = gpu_summary['gpu_texture_no_readback_frames']
+            require(trb == 0 and rrb == 0 and nrb >= row['frames'],
                     'preview no-readback used readback')
     if 'displayWidth' in validation or 'displayHeight' in validation:
         require(validation.get('displayWidth') == row['display_width']
@@ -431,7 +430,8 @@ def check_modules(folder, binding, plan, row):
             and _is_strict_int(process.get('id')) and _is_strict_int(modules.get('pid'))
             and process['id'] == modules['pid'] > 0 and start <= seen <= end
             and modules['binding'] == digest(folder / 'binding.json')
-            and modules['host'] == plan['host'] and modules['attempt'] == plan['attempt']
+            and modules['host'] == plan['host']
+            and _is_strict_int(modules.get('attempt')) and modules['attempt'] == plan['attempt']
             and modules['scale'] == row['scale'] and modules['mode'] == row['mode']
             and modules['exe'] == app['sha256'].lower() == binding['exe']
             and app['embeddedCommit'] == plan['source'] and app['dirty'] == 0, 'preview process mismatch')
@@ -637,7 +637,7 @@ def assess(plan, folder):
             expected[name] = hashlib.sha256(data).hexdigest()
             check(data.decode('utf-8-sig').replace('\r\n', '\n'))
         record = json.loads((folder / 'mesh-run.json').read_text())
-        require(record == expected, 'mesh provenance mismatch')
+        require(_is_strict_int(record.get('attempt')) and record == expected, 'mesh provenance mismatch')
     if 'export' in plan['cases']:
         fixture(folder, binding, attempt=plan['attempt'])
         if 'long' in binding:
