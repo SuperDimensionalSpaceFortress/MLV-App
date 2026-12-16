@@ -2,7 +2,7 @@
 # It lives apart from DualVenueRunner.psm1 because that module is a SPLICE SOURCE: tools/repo_hygiene/attr3_publish_write_scan.ps1 cannot prove the binding of any body
 # spliced out of a file that names an engine type ([runspacefactory], [powershell]) or a session root ($ExecutionContext) anywhere (r1 fast-suites batch on 139ffb0f8:
 # SplicedBodyScanOnRealSourcesTests). Nothing here reads a leg set or a spec: the worker does, behind the gate.
-# DualVenueRunner.psm1 imports this module at its own load, except in the worker runspace itself (which needs none of it).
+# r3 (adversary 57dd17e4 A1): DualVenueRunner.psm1 imports this module only from Get-DvLegSetPlan, behind its gate (Import-DvLegSetPlanHost), never at its own load.
 
 $script:LegSetPlanAbandonedWorkers = 0
 
@@ -12,21 +12,17 @@ $script:LegSetPlanWorkerScript = @'
 param([string]$ModulePath, [hashtable]$A)
 $ErrorActionPreference = 'Stop'
 # (the module load is a file system step too: none starts once the gate closed. r1 fix 2, adversary dfb7ac4f A1: BOTH ends are asked (the cap too), and a close seen here is
-# LATCHED on the shared gate under its lock with the reason seen, exactly as Test-DvLegSetPlanGate does, which this fresh runspace cannot call before the module is loaded)
+# LATCHED on the shared gate with the reason seen, exactly as Test-DvLegSetPlanGate does, which this fresh runspace cannot call before the module is loaded.
+# r3 (adversary 57dd17e4 A2, A3): the latch is the gate's first-writer-wins TaskCompletionSource, never a lock, so this check waits on no other thread, and the reason it
+# answers is the one latched FIRST, by whichever observer that was)
 $g = $A.Gate
-[Threading.Monitor]::Enter($g['lock'])
-try {
-    if (-not $g['expired']) {
-        $endSeen = ($g['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $g['endTicks']); $capSeen = ($g['sw'].Elapsed.TotalMilliseconds -ge $g['capMs'])
-        if ($endSeen -and $capSeen) { $g['reason'] = $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }); $g['expired'] = $true }
-        elseif ($endSeen) { $g['reason'] = 'DEADLINE'; $g['expired'] = $true }
-        elseif ($capSeen) { $g['reason'] = 'TIMEOUT'; $g['expired'] = $true }
-    }
-    $closed = [bool]$g['expired']
-} finally { [Threading.Monitor]::Exit($g['lock']) }
-if ($closed) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_' + $(if ($g['reason'] -ceq 'TIMEOUT') { 'TIMEOUT' } else { 'DEADLINE' }) + ' the leg-set planner module was not loaded: the gate had closed' } }
-# (this runspace's own global: DualVenueRunner.psm1 then loads no host module in here. r2 fix 2, adversary 111b87c7 A9: never -ArgumentList, which a default value could bind)
-$global:DvLegSetPlanWorkerRunspace = $true
+$latch = $g['closed']
+if (-not $latch.Task.IsCompleted) {
+    $endSeen = ($g['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $g['endTicks']); $capSeen = ($g['sw'].Elapsed.TotalMilliseconds -ge $g['capMs'])
+    $why = $(if ($endSeen -and $capSeen) { $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) } elseif ($endSeen) { 'DEADLINE' } elseif ($capSeen) { 'TIMEOUT' } else { '' })
+    if ($why) { [void]$latch.TrySetResult($why) }
+}
+if ($latch.Task.IsCompleted) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_' + $(if ([string]$latch.Task.Result -ceq 'TIMEOUT') { 'TIMEOUT' } else { 'DEADLINE' }) + ' the leg-set planner module was not loaded: the gate had closed' } }
 try { $m = Import-Module -Name $ModulePath -PassThru -Force -DisableNameChecking }
 catch { return [pscustomobject]@{ plan = $null; error = "DVE_LEGSET_UNREADABLE the leg-set planner module '$ModulePath' could not be loaded ($($_.Exception.Message -replace '\s+', ' '))" } }
 # r2 (adversary dc761279 A8): a module that loads but lacks the entry (a file replaced under its path) is a typed answer too, never a raw error across the runspace boundary
