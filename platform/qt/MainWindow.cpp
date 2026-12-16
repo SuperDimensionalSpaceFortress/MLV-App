@@ -16967,6 +16967,7 @@ void MainWindow::startExportPipe(QString fileName)
         bool stabWriteFailed = false;
         if( !stabPipeline.start( stabStages ) )
         {
+            m_exportFailed = true;
             QMessageBox::critical( this, tr( "File export failed" ), tr( "Could not export with ffmpeg." ) );
         }
         else
@@ -17608,6 +17609,7 @@ void MainWindow::startExportPipe(QString fileName)
         processStarted = exportPipeline.start( exportStages );
         if( !processStarted )
         {
+            m_exportFailed = true;
             QMessageBox::critical( this, tr( "File export failed" ), tr( "Could not export with ffmpeg." ) );
         }
         else
