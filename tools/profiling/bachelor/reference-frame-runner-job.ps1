@@ -200,19 +200,6 @@ if (-not $admission.admitted) { Stop-Refused ([string]$admission.reason) }
 $admissionMode = if ($OfflineTestMode) { 'offline-test' } else { 'production' }
 
 # --- 2. the gate profile and the clip's start frame, from the spec COMMITTED at -ToolsCommit ----------------------------------------
-$specRelativePath = 'tools/gates/output-budget.json'
-$specBytes = $null
-$specSha256 = $null
-$specTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-spec-$([Guid]::NewGuid().ToString('N')).tmp"
-try {
-    $specBlob = Resolve-AttrCudaCommittedBlobId -RepoRoot $RepoRoot -Commit $ToolsCommit -RepoRelativePath $specRelativePath
-    $specSha256 = Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $specBlob -Destination $specTemp
-    $specBytes = [IO.File]::ReadAllBytes($specTemp)
-} catch {
-    Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_UNRESOLVED'
-} finally {
-    if (Test-Path -LiteralPath $specTemp) { Remove-Item -LiteralPath $specTemp -Force -ErrorAction SilentlyContinue }
-}
 # The committed gate spec is read the way the canonical loader reads it (tools/gates/output_budget.py load_json and validate_spec; adversary A2 and A3 on
 # 70af5ced). ConvertFrom-Json is lenient where that loader refuses: it read 0170 as 120, kept the last of two duplicate keys, admitted comments and trailing
 # commas, and PowerShell's property lookup found a key in any letter case. So the bytes are decoded as strict UTF-8 and parsed by System.Text.Json (RFC 8259:
@@ -281,9 +268,6 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
         if ($null -ne $document) { $document.Dispose() }
     }
 }
-$gateSpec = Read-ReferenceFrameGateSpec -Bytes $specBytes -ProfileId $GateProfile -ClipId $ClipId
-if (-not $gateSpec.ok) { Stop-Refused ([string]$gateSpec.code) }
-
 # A Python 3 interpreter: python.exe when it is Python 3, else the py launcher with -3. Returns @(exe, args...).
 function Resolve-ReferenceFramePython {
     $python = Get-Command python.exe -ErrorAction SilentlyContinue
@@ -298,20 +282,31 @@ function Resolve-ReferenceFramePython {
 
 # The WHOLE spec must then pass the canonical validator itself (adversary A2 on 11337b8f): the reader above reads only the fields this job uses, so a spec
 # validate_spec refuses for a field the job does not read (wb_locked.expectedQualityMode 2 beside qualityMode '1') was emitted under that spec's hash. The
-# validator is this checkout's tools/gates/output_budget.py (load_json + validate_spec) run on the committed bytes; any refusal is
-# REFERENCE_FRAME_GATE_SPEC_INVALID. The reader runs first, so each field keeps its own typed code.
+# validator is this checkout's tools/gates/output_budget.py (load_json + validate_spec) run on the committed bytes, the blob saved to $specTemp, before
+# that file is removed; any refusal is REFERENCE_FRAME_GATE_SPEC_INVALID. The reader runs first, so each field keeps its own typed code.
 $canonicalGatesDir = Join-Path $PSScriptRoot '..\..\gates'
 if (-not (Test-Path -LiteralPath (Join-Path $canonicalGatesDir 'output_budget.py') -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_GATE_VALIDATOR_MISSING' }
 $canonicalGatesDir = (Resolve-Path -LiteralPath $canonicalGatesDir).Path
-$canonicalSpecTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-spec-check-$([Guid]::NewGuid().ToString('N')).json"
+$specRelativePath = 'tools/gates/output-budget.json'
+$specBytes = $null
+$specSha256 = $null
+$specTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-spec-$([Guid]::NewGuid().ToString('N')).tmp"
 try {
-    [IO.File]::WriteAllBytes($canonicalSpecTemp, $specBytes)
+    try {
+        $specBlob = Resolve-AttrCudaCommittedBlobId -RepoRoot $RepoRoot -Commit $ToolsCommit -RepoRelativePath $specRelativePath
+        $specSha256 = Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $specBlob -Destination $specTemp
+        $specBytes = [IO.File]::ReadAllBytes($specTemp)
+    } catch {
+        Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_UNRESOLVED'
+    }
+    $gateSpec = Read-ReferenceFrameGateSpec -Bytes $specBytes -ProfileId $GateProfile -ClipId $ClipId
+    if (-not $gateSpec.ok) { Stop-Refused ([string]$gateSpec.code) }
     $pythonCommand = @(Resolve-ReferenceFramePython)
     $pythonArgs = @($pythonCommand | Select-Object -Skip 1)
-    [void](& $pythonCommand[0] @pythonArgs '-I' '-c' 'import sys; sys.path.insert(0, sys.argv[1]); import output_budget as o; o.validate_spec(o.load_json(o.Path(sys.argv[2])))' $canonicalGatesDir $canonicalSpecTemp 2>&1)
+    [void](& $pythonCommand[0] @pythonArgs '-I' '-c' 'import sys; sys.path.insert(0, sys.argv[1]); import output_budget as o; o.validate_spec(o.load_json(o.Path(sys.argv[2])))' $canonicalGatesDir $specTemp 2>&1)
     if ($LASTEXITCODE -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
 } finally {
-    if (Test-Path -LiteralPath $canonicalSpecTemp) { Remove-Item -LiteralPath $canonicalSpecTemp -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $specTemp) { Remove-Item -LiteralPath $specTemp -Force -ErrorAction SilentlyContinue }
 }
 
 $gateStartFrame = [int]$gateSpec.startFrame
