@@ -360,6 +360,44 @@ function Test-AbbreviationEnd {
     return -not (Get-LintRegex '\A[^\p{L}\p{N}.\-]*\p{L}{5,}\P{L}*\z').IsMatch($tok)
 }
 
+# FP-2 r5 fix 2 (adversary 58849aaa A1): a running count of the quotations and brackets the text has opened so far. Fail closed: an ASCII
+# double quote or backtick open while its count is odd; a bracket or a curly opening quote (U+201C, U+2018) while it outnumbers its closer
+# (a stray closer never cancels a LATER opener: the count floors at zero); a single quote that is not an apostrophe between two letters
+# while its count is odd.
+function New-LintQuoteState {
+    return [pscustomobject]@{ Dq = 0; Bt = 0; Sq = 0; Paren = 0; Square = 0; Brace = 0; Ldq = 0; Lsq = 0 }
+}
+
+function Update-LintQuoteState {
+    param([object]$State, [string]$Text)
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $ch = $Text[$i]
+        switch ([int]$ch) {
+            0x22 { $State.Dq++ }
+            0x60 { $State.Bt++ }
+            0x28 { $State.Paren++ }
+            0x29 { if ($State.Paren -gt 0) { $State.Paren-- } }
+            0x5B { $State.Square++ }
+            0x5D { if ($State.Square -gt 0) { $State.Square-- } }
+            0x7B { $State.Brace++ }
+            0x7D { if ($State.Brace -gt 0) { $State.Brace-- } }
+            0x201C { $State.Ldq++ }
+            0x201D { if ($State.Ldq -gt 0) { $State.Ldq-- } }
+            0x2018 { $State.Lsq++ }
+            { $_ -eq 0x27 -or $_ -eq 0x2019 } {
+                $between = ($i -gt 0 -and [char]::IsLetter($Text[$i - 1]) -and $i + 1 -lt $Text.Length -and [char]::IsLetter($Text[$i + 1]))
+                if (-not $between) { if ([int]$ch -eq 0x2019 -and $State.Lsq -gt 0) { $State.Lsq-- } else { $State.Sq++ } }
+            }
+        }
+    }
+}
+
+function Test-LintQuoteOpen {
+    param([object]$State)
+    return (($State.Dq % 2) -eq 1 -or ($State.Bt % 2) -eq 1 -or ($State.Sq % 2) -eq 1 -or $State.Paren -gt 0 -or $State.Square -gt 0 -or
+        $State.Brace -gt 0 -or $State.Ldq -gt 0 -or $State.Lsq -gt 0)
+}
+
 # E2: the marker at $Index is the first thing of a contrast complement ("rather than locally", ", not on this host").
 function Test-ContrastLead {
     param([string]$Sentence, [object]$Clause, [int]$Index)
@@ -886,7 +924,9 @@ function Get-LintPatternSet {
     # auxiliary / modal, a want-or-need verb, a status verb or a launch verb ("that Need kept open here" is "that [we] need kept open").
     $notName = ConvertTo-LintAlternation -Words (@($lists.ComplementPredicateWords) + @($auxiliary -split '\|') + @($lists.StatusVerbs) + @($lists.RelativeStatusVerbs) + @($lists.LaunchVerbs) +
         @('need', 'needs', 'want', 'wants', 'wish', 'wishes', 'require', 'requires', 'expect', 'expects', 'prefer', 'prefers', 'like', 'likes', 'ask', 'asks', 'demand', 'demands', 'ought', 'got', 'please', 'let', 'lets', 'make', 'makes', 'still', 'also', 'just', 'now', 'then', 'all', 'both'))
-    $relativeSubject = "\A(?:r\d+|(?!(?i:${notName})\z)\p{Lu}(?=[\w'${rsq}\-]*\p{Ll})[\w'${rsq}\-]*|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
+    # FP-2 r5 fix 2 (adversary 58849aaa A3): a CONTRACTION is no name either ("that Should've remained open here", "Wouldn't", "Won't"):
+    # a word that ends in an apostrophe and ve / t / ll / re / d / s / m (an "n't" included) fails closed; "O'Neil" keeps a capital after it
+    $relativeSubject = "\A(?:r\d+|(?!(?i:${notName})\z)(?![\w'${rsq}\-]*['${rsq}](?i:ve|t|ll|re|d|s|m)\z)\p{Lu}(?=[\w'${rsq}\-]*\p{Ll})[\w'${rsq}\-]*|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
     $tailGrammar = $null; $headGrammar = $null; $itemGrammar = $null
     if ($WithGrammars) {
     # r10: the closed allow-grammar of the strictly terminal E1 (Test-VenueTerminalTail), a whitelist tokenizer as ONE anchored regex.
@@ -1056,15 +1096,20 @@ function Get-LocalPlaybackPromptFindings {
     # FP-2 (adversary 010bd2f8 A4): every item knows whether it opens a REAL sentence (RealStart, Test-RealSentenceStart) -- the closed
     # status lead of rule 3b (H1) reads a bare or label lead only there, never after a line break inside a sentence or an abbreviation.
     $prevLine = $null
+    # FP-2 r5 fix 2 (adversary 58849aaa A1): no piece opens a real sentence while a quotation or bracket opened earlier in the text is still
+    # open ('Double-click "Release Notes. The MLVApp playback item ... open here."' -- the second piece is inside the command's object).
+    # One running count over the whole text, so the test stays linear.
+    $quote = New-LintQuoteState
     foreach ($line in ($scan -split "\r?\n")) {
         $lineNo++
         if ($line -match '^\s*#{1,6}\s') { $blockId++ }
         $prevPiece = $null
         foreach ($piece in ($line -split '(?<=[.!?])\s+')) {
             if ($piece.Trim()) {
-                $real = Test-RealSentenceStart -Piece $piece.Trim() -PrevPiece $prevPiece -PrevLine $prevLine
+                $real = (Test-RealSentenceStart -Piece $piece.Trim() -PrevPiece $prevPiece -PrevLine $prevLine) -and -not (Test-LintQuoteOpen -State $quote)
                 $items.Add([pscustomobject]@{ Text = $piece.Trim(); Block = $blockId; Line = $lineNo; LineText = $line; RealStart = $real })
                 $prevPiece = $piece.Trim()
+                Update-LintQuoteState -State $quote -Text $piece
             }
         }
         $prevLine = $line
@@ -1174,12 +1219,16 @@ function Get-LocalPlaybackPromptFindings {
                 $hereStatus = @{}
                 # r2 fix 2 (adversary d90333f9 A6): where the sentence's first word starts, read once (no prefix copy per clause)
                 $sentLead = $s.Length - $s.TrimStart().Length
+                # FP-2 r5 fix 2 (adversary 58849aaa A2): the status discount holds only when the status word is the ONLY launch-verb token of
+                # the whole sentence ("The MLVApp playback item is open here, play the clip." -- the clause cut hid `play` from the `here`
+                # clause). Counted once per sentence, so it stays linear.
+                $sentLaunchVerbs = @((Get-LintRegex $launchVerb).Matches($s)).Count
                 foreach ($m in (Get-LintRegex $hereMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
                     if (-not ($c.HasVerb -and ($c.Text -match $playbackWord)) -or $c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index)) { continue }
                     # H1: the clause must hold a launch verb that is not the status adjective of a work item ("... sibling that r19 left OPEN
                     # here") for THIS marker; the status shape is read once per clause (r1 fix 2: 7d8a4f99 A1, A6)
-                    if (-not $hereStatus.ContainsKey([int]$c.Start)) { $hereStatus[[int]$c.Start] = Get-HereStatusDiscount -Text $c.Text -LaunchVerb $launchVerb -PlaybackWord $playbackWord -StatusShape $patterns.StatusShape -StatusLead $patterns.StatusLead -RelativeStatus $patterns.RelativeStatus -RelativeSubject $patterns.RelativeSubject -SentenceStart (([int]$c.Start -le $sentLead) -and $items[$itemIndex].RealStart) }
+                    if (-not $hereStatus.ContainsKey([int]$c.Start)) { $hereStatus[[int]$c.Start] = Get-HereStatusDiscount -Text $c.Text -LaunchVerb $launchVerb -PlaybackWord $playbackWord -StatusShape $patterns.StatusShape -StatusLead $patterns.StatusLead -RelativeStatus $patterns.RelativeStatus -RelativeSubject $patterns.RelativeSubject -SentenceStart (([int]$c.Start -le $sentLead) -and $items[$itemIndex].RealStart -and $sentLaunchVerbs -eq 1) }
                     if (Test-HereClauseLaunches -Text $c.Text -LaunchVerb $launchVerb -Discount $hereStatus[[int]$c.Start] -MarkerIndex ($m.Index - $c.Start)) { $hit = 'run-playback-here'; break }
                 }
             }

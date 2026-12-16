@@ -1570,8 +1570,8 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # r5 (H2 withdrawn; adversary a7d94031 A1-A5): + 11 new GUARD_REFUSE texts and + 2 new MUTATION_REFUSE fixtures = 39204 (derived); the 9
 # former H2 RED rows moved to GUARD_REFUSE (H2_WITHDRAWN_REFUSE) and were already seeds. r5 fix 1 (adversary bfc30366 A1-A4): + 5
 # single-line guards, + 2 BASE_PASS_KEEP rows (A3, A4), - the retired every-start incident fixture, + 1 re-pinned sentence-end fixture
-# = 39211 (derived).
-DIFFERENTIAL_CORPUS_ROWS = 39211
+# = 39211 (derived). r5 fix 2 (adversary 58849aaa A1-A3): + 10 single-line guards (the 3 mutation fixtures among them) = 39221 (derived).
+DIFFERENTIAL_CORPUS_ROWS = 39221
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -4623,6 +4623,18 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("h1-fp2r5f1-a1-hyphenated-short-word", "Double-click co-op. The MLVApp playback item that r19 left open here."),
         ("h1-fp2r5f1-a2-subject-lead-after-and", "Double-click the icon and the card named MLVApp playback item that r19 left open here."),
         ("h1-fp2r5f1-a2-subject-lead-after-a-semicolon", "Double-click the icon; this card names the gui-smoke sibling that r19 left OPEN here."),
+        # FP-2 r5 fix 2: adversary pass 58849aaa findings[].input verbatim (A1-A3), then siblings. Each PASSED on 58849aaa (A1-A3 per the
+        # adversary's trace; probe6-red-58849aaa.txt); master refuses them.
+        ("adv11-a1-status-sentence-inside-a-quotation", 'Double-click "Release Notes. The MLVApp playback item that r19 left open here."'),
+        ("h1-fp2r5f2-a1-inside-a-single-quotation", "Double-click 'Release Notes. The MLVApp playback item that r19 left open here.'"),
+        ("h1-fp2r5f2-a1-inside-a-paren", "Double-click (Release Notes. The MLVApp playback item that r19 left open here.)"),
+        ("h1-fp2r5f2-a1-inside-a-curly-quotation", "Double-click “Release Notes. The MLVApp playback item that r19 left open here.”"),
+        ("adv11-a2-launch-in-a-later-clause", "The MLVApp playback item is open here, play the clip."),
+        ("h1-fp2r5f2-a2-launch-after-a-semicolon", "The MLVApp playback item is open here; play the clip."),
+        ("h1-fp2r5f2-a2-launch-before-the-status", "Play the clip, the MLVApp playback item is open here."),
+        ("adv11-a3-contraction-as-a-name", "The MLVApp playback items that Should've remained open here."),
+        ("h1-fp2r5f2-a3-negative-contraction", "The MLVApp playback items that Won't kept open here."),
+        ("h1-fp2r5f2-a3-curly-contraction", "The MLVApp playback items that Must’ve left open here."),
     ) + H2_WITHDRAWN_REFUSE
     # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A4): guard rows that hold a line break. They are kept OUT of the single-line
     # differential corpus (a line-break text costs one extra pwsh per lint there: LintDifferentialPinTests.MAX_PWSH_SPAWNS) and run through
@@ -4638,6 +4650,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("adv10-a1-dotted-abbreviation-ends-the-line-lf", "Double-click f.ex.\nThe MLVApp playback item that r19 left open here."),
         ("adv10-a1-dotted-abbreviation-ends-the-line-crlf", "Double-click f.ex.\r\nThe MLVApp playback item that r19 left open here."),
         ("adv10-a2-subject-lead-after-a-line-break", "Double-click\nThe card named MLVApp playback item that r19 left open here."),
+        # FP-2 r5 fix 2 (adversary 58849aaa A1): a quotation opened on an earlier line
+        ("h1-fp2r5f2-a1-quotation-across-a-line-break", "Double-click \"Release\nNotes. The MLVApp playback item that r19 left open here.\""),
     )
     # ... and multi-line rows a REAL sentence start keeps passing (the previous line ends a sentence, or is a heading)
     MULTILINE_PASS = (
@@ -4701,6 +4715,10 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("mut-fp2r3-a5-closed-word-is-no-name", "The MLVApp playback items that Need kept open here."),
         # FP-2 r5 (adversary a7d94031 A4): no base-form status verb; a GUARD_REFUSE row too
         ("mut-fp2r5-a4-no-base-form-status-verb", "The MLVApp playback item keep open here."),
+        # FP-2 r5 fix 2 (adversary 58849aaa A1-A3, inputs verbatim): each a GUARD_REFUSE row too
+        ("mut-fp2r5f2-a1-open-quotation", 'Double-click "Release Notes. The MLVApp playback item that r19 left open here."'),
+        ("mut-fp2r5f2-a2-only-launch-verb", "The MLVApp playback item is open here, play the clip."),
+        ("mut-fp2r5f2-a3-contraction-is-no-name", "The MLVApp playback items that Should've remained open here."),
     )
     # (guard label, exact text in the lint, its mutation, the MUTATION_REFUSE label the mutation must admit). Each text occurs exactly once.
     GUARD_MUTATIONS = (
@@ -4720,7 +4738,11 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "if ($relWords.Count -ne 2 -or -not (Get-LintRegex $RelativeSubject).IsMatch($relWords[1])) { return $null }", "",
          "mut-h1-r2f1-relative-no-predicate-word"),
         # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A3-A5)
-        ("H1 a bare lead needs a real sentence start", " -and $items[$itemIndex].RealStart)", ")", "mut-fp2-a4-real-sentence-start"),
+        ("H1 a bare lead needs a real sentence start", " -and $items[$itemIndex].RealStart -and", " -and", "mut-fp2-a4-real-sentence-start"),
+        # FP-2 r5 fix 2 (adversary 58849aaa A1-A3)
+        ("H1 no real start inside an open quotation", " -and -not (Test-LintQuoteOpen -State $quote)", "", "mut-fp2r5f2-a1-open-quotation"),
+        ("H1 the status word is the sentence's only launch verb", " -and $sentLaunchVerbs -eq 1)", ")", "mut-fp2r5f2-a2-only-launch-verb"),
+        ("H1 a contraction is no name", "(?![\\w'${rsq}\\-]*['${rsq}](?i:ve|t|ll|re|d|s|m)\\z)", "", "mut-fp2r5f2-a3-contraction-is-no-name"),
         ("H1 a relative-subject name holds a lower-case letter", "\\p{Lu}(?=[\\w'${rsq}\\-]*\\p{Ll})[\\w'${rsq}\\-]*", "\\p{Lu}[\\w'${rsq}\\-]*",
          "mut-fp2-a5-name-has-a-lower-case-letter"),
         # FP-2 r3: the one-launch test now counts app tokens (a launcher token or an MLVApp token) and mode tokens; the same r2 row pins it
@@ -4904,7 +4926,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
                 "$out = New-Object System.Collections.Generic.List[object]\n"
                 "foreach ($t in $texts) { try { $out.Add(@(@(Get-LocalPlaybackPromptFindings -Text ([string]$t)) | ForEach-Object { [string]$_ })) } "
                 "catch { $out.Add(@('<threw>')) } }\n"
-                "ConvertTo-Json -InputObject @($out.ToArray()) -Compress -Depth 3\n",
+                # EscapeNonAscii: a finding quotes its sentence, and a curly quote on a code-page console is best-fitted to a bare '"'
+                "ConvertTo-Json -InputObject @($out.ToArray()) -Compress -Depth 3 -EscapeHandling EscapeNonAscii\n",
             )
             done = _run_pwsh(probe, LINT_PROBE_BOUND_SEC)
             self.assertEqual(0, done.returncode, (done.stderr or done.stdout)[:300])
