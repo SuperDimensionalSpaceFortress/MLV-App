@@ -3,6 +3,7 @@ target: specs/mlv-app/cards.md
 kind: trap
 source_commit: PENDING
 law4: attested
+published_as: 918e8e40316c84b47b77464e322927f824c12d7e
 ---
 ## mlv-app/one-config-driven-doctrine-outbox-ruling-supersedes-1
 rule: the fleet carries ONE doctrine_outbox.py, in the bus at tools/factory/, pinned by each project through factory-pins; every project value sits in doctrine-outbox.config.json. A project never edits the tool; it sets `tool_pin` in its config once its pin is reviewed.
