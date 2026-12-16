@@ -195,7 +195,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         for( quint32 pid : pids )
         {
             if( spent() ) return false;
-            hold( pid ); /* RED (r7, adversary 2354944c A2/A3): its answer is not looked at */
+            if( !hold( pid ) ) return false; /* r7 (adversary 2354944c A2/A3): undecided, or cut short */
         }
         if( answer == CensusRead::Whole ) return true;
         const quint64 next = 2ull * qMax( assigned, capacity );
@@ -271,11 +271,11 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
 
 BatchWorkerPool::PidCheck BatchWorkerPool::pidCheck( bool opened, unsigned long openError, bool membershipRead, bool inJob )
 {
-    /* RED (r7, adversary 2354944c A3): the f75cc0e5 rule, any failed open is not this job's live member */
-    Q_UNUSED( openError );
-    if( !opened ) return PidCheck::Gone;
-    if( !membershipRead || !inJob ) return PidCheck::Other;
-    return PidCheck::Held;
+    /* r7 (adversary 2354944c A3): only a freed process object (ERROR_INVALID_PARAMETER) proves a pid gone, and only a
+     * read membership that says "not this job" names another process (residual r2); everything else is undecided */
+    if( !opened ) return openError == 87 /* ERROR_INVALID_PARAMETER */ ? PidCheck::Gone : PidCheck::Undecided;
+    if( !membershipRead ) return PidCheck::Undecided;
+    return inJob ? PidCheck::Held : PidCheck::Other;
 }
 
 bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
