@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import struct
 import tempfile
 import unittest
@@ -1846,7 +1847,9 @@ function Write-ValidatorRow([string]$Rel) {
     try { $v = Test-DvReceiptValid -Receipt $r -AllowOfflineTestMode -EvidenceDir $dir -OfflineLegSpecBytes $specBytes; Write-Output ("ROW`t$Rel`t" + $v.status + "`t" + (@($v.reasons) -join ' ;; ')) }
     catch { Write-Output ("ROW`t$Rel`tTHREW`t" + (([string]$_.Exception.Message) -replace '\s+', ' ')) }
 }
+if ($env:DVE_INJECT_FIRST) { $env:DVE_INJECT = '1' }
 Write-ValidatorRow ''
+$env:DVE_INJECT = ''
 foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName)) {
     $rel = $f.FullName.Substring($dir.TrimEnd('\').Length + 1)
     $h = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
@@ -1872,12 +1875,14 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
         self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
         return receipt
 
-    def hold_rows(self, receipt: dict, module: Path = DV / "DualVenueRunner.psm1") -> dict[str, tuple[str, str]]:
-        """One row per held file (the leg spec the runner ran is the paired-still contract in offline test mode, as the writer passes it)."""
+    def hold_rows(self, receipt: dict, module: Path = DV / "DualVenueRunner.psm1", inject_first: bool = False) -> dict[str, tuple[str, str]]:
+        """One row per held file (the leg spec the runner ran is the paired-still contract in offline test mode, as the writer passes it).
+        inject_first: DVE_INJECT=1 for the unheld first call only (a mutated module throws on it), then the held calls run in the SAME process."""
         receipt_path = self.tmp / "hold-probe-receipt.json"
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
         proc = run_pwsh(["-Command", VALIDATOR_HOLD_PROBE], env_extra={"DVE_MODULE": str(module), "DVE_RECEIPT_PATH": str(receipt_path),
-                                                                      "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(self.spec)})
+                                                                      "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(self.spec),
+                                                                      "DVE_INJECT_FIRST": "1" if inject_first else ""})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         rows = {}
         for line in proc.stdout.splitlines():
@@ -1907,10 +1912,51 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
     def test_r4_a_throw_that_is_not_an_io_failure_still_escapes_the_reader(self) -> None:
         receipt = self.passing_receipt("unreadable-non-io")
         anchor = "    if ($textFacts.unreadable) { $invalid.Add("
-        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, "    throw 'INJECTED_NON_IO_FAILURE'\n" + anchor)])
-        status, text = self.hold_rows(receipt, dv / "DualVenueRunner.psm1")[""]
+        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, "    if ($env:DVE_INJECT -eq '1') { throw 'INJECTED_NON_IO_FAILURE' }\n" + anchor)])
+        rows = self.hold_rows(receipt, dv / "DualVenueRunner.psm1", inject_first=True)
+        status, text = rows[""]
         self.assertEqual(status, "THREW")
         self.assertIn("INJECTED_NON_IO_FAILURE", text)
+        # r4 fix 1 (adversary A1 on 29866a79): the guard's re-entry state is released after an escaping throw, so the NEXT call in the same session is guarded
+        self.assertEqual(rows["summary.json"], ("INCOMPLETE", "EVIDENCE_UNREADABLE: summary.json could not be read (IOException)"))
+
+    def test_r4_fix1_a1_no_caller_can_switch_the_guard_off(self) -> None:
+        # adversary A1 on 29866a79: the exported validator took -EvidenceIoUnguarded, a caller-supplied knob that skipped the guard. Its parameters are now exactly
+        # the documented ones; the re-entry state is module-private.
+        proc = run_pwsh(["-Command", f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                         "(Get-Command Test-DvReceiptValid).Parameters.Keys | Where-Object { $_ -notin [System.Management.Automation.PSCmdlet]::CommonParameters } | Sort-Object"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([l.strip() for l in proc.stdout.splitlines() if l.strip()],
+                         sorted(["Receipt", "RepoRoot", "EvidenceDir", "AllowOfflineTestMode", "OfflineLegSpecBytes", "ReceiptText"], key=str.lower))
+
+    def test_r4_fix1_a4_the_unreadable_path_keeps_an_apostrophe_and_a_double_space(self) -> None:
+        # adversary A4 on 29866a79 (and its writer sibling): the path was cut at an embedded apostrophe, and whitespace was collapsed BEFORE the path was taken
+        receipt = self.passing_receipt("unreadable-path-shape")
+        anchor = "    if ($textFacts.unreadable) { $invalid.Add("
+        cases = {"apostrophe": "C:\\evidence\\owner's clip\\summary.json", "double-space": "C:\\evidence\\clip  1\\summary.json",
+                 "unc": "\\\\host\\share\\it's  here\\um-run.json"}
+        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, "    throw [System.IO.IOException]::new($env:DVE_IO_MESSAGE)\n" + anchor)])
+        # the writer's catch takes its path with the SAME helper (the sibling A4 names)
+        module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        write = re.search(r"^function Write-DvReceipt \{.*?^\}", module, re.S | re.M).group(0)
+        validator = re.search(r"^function Test-DvReceiptValid \{.*?^\}", module, re.S | re.M).group(0)
+        for body in (write, validator):
+            self.assertIn("Get-DvQuotedPathInMessage", body)
+            self.assertNotIn("[^']+)'\")", body)
+        for case, path in cases.items():
+            with self.subTest(case=case):
+                message = f"The process cannot access the file '{path}' because it is being used by another process."
+                receipt_path = self.tmp / "path-shape-receipt.json"
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'\nImport-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                                 "$r = [IO.File]::ReadAllText($env:DVE_RECEIPT_PATH) | ConvertFrom-Json\n"
+                                 "$v = Test-DvReceiptValid -Receipt $r -AllowOfflineTestMode -EvidenceDir $env:DVE_EVIDENCE_DIR -OfflineLegSpecBytes ([IO.File]::ReadAllBytes($env:DVE_SPEC_PATH))\n"
+                                 "Write-Output ('PATH=' + $v.evidenceUnreadable.path)\nWrite-Output ('REASON=' + @($v.reasons)[0])\n"],
+                                env_extra={"DVE_RECEIPT_PATH": str(receipt_path), "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"],
+                                           "DVE_SPEC_PATH": str(self.spec), "DVE_IO_MESSAGE": message})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("PATH=" + path, proc.stdout.splitlines(), proc.stdout)
+                self.assertIn(f"REASON=EVIDENCE_UNREADABLE: {path} could not be read (IOException)", proc.stdout.splitlines(), proc.stdout)
 
     def test_r4_the_validators_own_tail_visual_unreadable_throw_is_typed_for_the_reader(self) -> None:
         # SIBLING (the class sweep): the validator's DVE_TAIL_VISUAL_UNREADABLE throw (an app-visual.json held with FileShare.None) is an unreadable evidence file
