@@ -446,7 +446,7 @@ function Get-Process {
             names.extend(('amaze-uncompressed-saved', 'mean-lossless-saved', 'mean-uncompressed-saved'))
             rows = [dict(name=k + '-' + arm, seconds=10**309) for k in names for arm in ('cpu', 'cuda')]
             gate.publish(root / 'matrix.json', dict(rows=rows, identity=dict(
-                source=SHA, exe=binding['exe'], dll=binding['dll'], clip=gate.CLIP_HASH, host='BACHELOR')))
+                source=SHA, exe=binding['exe'], dll=binding['dll'], clip=gate.CLIP_HASH, host='BACHELOR', attempt=1)))
             status, reason = gate.decision(export_plan, root)
             self.assertEqual(status, 'repair')
             self.assertIn('duration', reason)
@@ -815,6 +815,9 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(fx / 'matrix.json', dict(identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR', attempt=1), rows=[]))
             with self.assertRaisesRegex(ValueError, 'wrong attempt'):
                 gate.fixture(fx, binding, attempt=2)
+            gate.publish(fx / 'matrix.json', dict(identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'), rows=[]))
+            with self.assertRaisesRegex(ValueError, 'wrong attempt'):
+                gate.fixture(fx, binding, attempt=1)
 
     def test_r4_adversary_hardening_gates(self):
         import struct
@@ -881,3 +884,11 @@ Add-Content "$PSScriptRoot/calls" $Id
             dng.write_bytes(bytes(buf))
             with self.assertRaisesRegex(ValueError, 'truncated DNG image strip'):
                 gec.read_tags(dng)
+            # 6. check_mesh rejects PASSIVE
+            bad_mesh = '\n'.join([
+                '[dll_test] factory mesh 20 byte-identical repeats PASS',
+                *(f'repeat 1920 x 512 hint={h} differs=0/20 peak=0 firstVsLast neq=0 hash={"0"*15}{h%2}' for h in range(3)),
+                'message [dll_test] RESULT: PASSIVE',
+            ])
+            with self.assertRaisesRegex(ValueError, 'mesh harness'):
+                gate.check_mesh(bad_mesh)
