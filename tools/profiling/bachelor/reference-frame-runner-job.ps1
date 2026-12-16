@@ -168,15 +168,23 @@ $PSNativeCommandUseErrorActionPreference = $false
 # EVERY inherited GIT_* variable is removed (adversary pass-7 A5 and pass-8 A1 on 43b899b6, the same class, found one name at a time): an inherited GIT_DIR sent
 # the default HEAD lookup, and every blob read after it, to another repository, and GIT_REDIRECT_STDOUT=off emptied git's output, so a valid repository's HEAD
 # read as unresolved. The generator needs none of them; it then sets only its own: replace objects off, the four trace variables at '0', and no prompt.
+# Reading is READ-ONLY by construction too (adversary A1 on fbe63bbc: removing every GIT_* variable also removed a caller's GIT_NO_LAZY_FETCH=1, so a partial
+# clone fetched a missing blob from its promisor remote, writing the object store, before a refusal): the generator sets GIT_NO_LAZY_FETCH=1 (a missing
+# object is an error, never a fetch) and GIT_OPTIONAL_LOCKS=0 (no optional index refresh) itself, whatever the caller had. A caller's GIT_CONFIG_NOSYSTEM is
+# the one inherited value kept: it can only REMOVE a config source (the system config), never add one.
 # This sets the generator's own process environment; it is run as its own pwsh process (Usage), so no caller session is changed.
+$keptNoSystem = [Environment]::GetEnvironmentVariable('GIT_CONFIG_NOSYSTEM')
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
     # [NullString]::Value, never $null: PowerShell hands $null to a .NET string parameter as '', which SETS the variable empty (an empty GIT_DIR is
     # "not a git repository") instead of removing it
     if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value) }
 }
+if (-not [string]::IsNullOrEmpty($keptNoSystem)) { [Environment]::SetEnvironmentVariable('GIT_CONFIG_NOSYSTEM', $keptNoSystem) }
 [Environment]::SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1')
 foreach ($gitVariable in @('GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')) { [Environment]::SetEnvironmentVariable($gitVariable, '0') }
 [Environment]::SetEnvironmentVariable('GIT_TERMINAL_PROMPT', '0')
+[Environment]::SetEnvironmentVariable('GIT_NO_LAZY_FETCH', '1')
+[Environment]::SetEnvironmentVariable('GIT_OPTIONAL_LOCKS', '0')
 
 foreach ($seam in 'ConsentPath', 'VenueTablePath') {
     if ($PSBoundParameters.ContainsKey($seam) -and -not $OfflineTestMode) {

@@ -524,6 +524,41 @@ class GeneratorTests(_GeneratorCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertFalse(trace.exists(), "a git started by the generator wrote the trace target its config names")
 
+    def test_a_partial_clone_never_fetches_a_missing_object_while_the_generator_reads(self) -> None:
+        # adversary A1 on fbe63bbc, its own input: removing every inherited GIT_* variable also removed a caller's GIT_NO_LAZY_FETCH=1, so in a partial clone the
+        # spec read fetched the missing blob from the promisor remote (writing the object store) before the unknown profile was refused. The generator sets
+        # GIT_NO_LAZY_FETCH=1 itself: a missing object is an error, never a fetch.
+        server_config = self.tmp / "promisor-server.gitconfig"
+        server_config.write_text("[uploadpack]\n\tallowFilter = true\n\tallowAnySHA1InWant = true\n", encoding="utf-8")
+        clone = self.tmp / "promisor-clone"
+        serve = {**os.environ, "GIT_CONFIG_GLOBAL": str(server_config)}
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--single-branch", "--filter=blob:none", "--no-checkout", ROOT.as_uri(), str(clone)], check=True, env=serve)
+        if _git("rev-parse", "HEAD", cwd=clone).decode().strip() != self.head:
+            self.skipTest("the shallow clone's HEAD is not this checkout's HEAD")
+        spec_rel = "tools/gates/output-budget.json"
+        # everything under tools/ but the spec, so the admission sources are present and only the spec blob is missing
+        subprocess.run(["git", "-C", str(clone), "sparse-checkout", "set", "--no-cone", "/tools/", f"!/{spec_rel}"], check=True, env=serve)
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q", self.head], check=True, env=serve)
+        subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/fork/master", self.head], check=True)
+        spec_blob = _git("rev-parse", f"HEAD:{spec_rel}", cwd=clone).decode().strip()
+        no_fetch = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+
+        def spec_blob_present() -> bool:
+            return subprocess.run(["git", "-C", str(clone), "cat-file", "-e", spec_blob], capture_output=True, env=no_fetch).returncode == 0
+        if spec_blob_present():
+            self.skipTest("the clone already holds the spec blob: this git did not make a partial clone")
+        for label, ambient in (("adversary-A1-caller-no-lazy-fetch", {"GIT_NO_LAZY_FETCH": "1"}), ("no-caller-setting", {})):
+            with self.subTest(label=label):
+                env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                env.update(ambient)
+                out = self.tmp / f"promisor-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID,
+                             "-GateProfile", "missing_profile", "-RepoRoot", str(clone), "-OutFile", str(out)], env=env)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(out.exists())
+                self.assertFalse(spec_blob_present(), "a git started by the generator fetched the missing spec blob into the partial clone")
+
     def test_an_inherited_git_repository_variable_never_redirects_what_the_generator_reads(self) -> None:
         # adversary pass-7 A5 on ecf8ffd5 (advisory, the same class as A2: the ambient git environment steering the generator's git): an inherited GIT_DIR sent
         # the default HEAD lookup, and every blob read after it, to another repository, and the job recorded that repository's commit as the tooling commit.
