@@ -1302,6 +1302,85 @@ TEST(BatchWorkerPool, ATreeLostAtShutdownStaysLost)
     ASSERT_TRUE(pool.stopAndWaitAll(100)); /* nothing was ever lost: an empty pool is confirmed */
 }
 
+/* r4, adversary 6d317a6a A1 (the json's input): a paused rendered job, worker 4100; encoder 4104 stays unsignaled past
+ * 5100 ms with ActiveProcesses=0, and all 50 OpenProcess calls are denied. The slot goes back unconfirmed after 5000 ms,
+ * but jobFinished reports a crash (-1, not stopped), never Paused, Cancelled or Done, so the job is not resumed as if it
+ * had stopped cleanly and a verification run that consumes it fails; and the pool refuses to start that job id again.
+ * Every (step, exit code, exit kind, stop) input is checked. */
+TEST(BatchWorkerPool, AnUnconfirmedReleaseIsReportedAsACrashAndIsNotStartedAgain)
+{
+    typedef BatchWorkerPool::SettleStep S;
+    int points = 0;
+    for (S step : { S::Release, S::ReleaseUnconfirmed })
+        for (int code : { 0, 1 })
+            for (bool normal : { false, true })
+                for (bool stopping : { false, true })
+                {
+                    int exitCode = 7;
+                    bool stopped = !stopping;
+                    BatchWorkerPool::finishedReport(step, code, normal, stopping, &exitCode, &stopped);
+                    if (step == S::Release)
+                    {
+                        ASSERT_EQ(normal ? code : -1, exitCode);
+                        ASSERT_EQ(stopping, stopped);
+                    }
+                    else
+                    {
+                        ASSERT_EQ(-1, exitCode);
+                        ASSERT_TRUE(!stopped);
+                    }
+                    ++points;
+                }
+    ASSERT_EQ(16, points);
+    QStringList lost;
+    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, QStringLiteral("paused")));
+    lost << QStringLiteral("paused");
+    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(lost, QStringLiteral("paused")));
+    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, QStringLiteral("other")));
+}
+
+/* r4, adversary 6d317a6a A2 (the json's input): a frozen job whose census lists 8000..8124 (undecided, filling all 32
+ * pending entries) and 8128, whose member reserve throws once. The full list makes that census try incomplete; it does not
+ * latch the tree unproven, so the next try (8128 now held) makes the census whole and nothing is unproven. */
+TEST(BatchWorkerPool, AFullPendingListMakesTheCensusIncompleteNotUnproven)
+{
+    BatchWorkerPool::PendingNames pending;
+    for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
+        ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 8000 + 4 * i));
+    bool unproven = false;
+    ASSERT_TRUE(!BatchWorkerPool::keepCensusName(pending, 8128, unproven));
+    ASSERT_TRUE(!unproven);
+    ASSERT_TRUE(BatchWorkerPool::keepCensusName(pending, 8000, unproven)); /* already kept */
+    ASSERT_TRUE(!unproven);
+    int censusTries = 0;
+    bool frozen = false, complete = false;
+    BatchWorkerPool::takeKillCensus([]() { return true; }, [&]() { return ++censusTries >= 2; }, neverSpent, &frozen,
+                                    &complete);
+    ASSERT_EQ(2, censusTries);
+    bool held = false;
+    BatchWorkerPool::noteKillCensus(held, unproven, frozen, complete);
+    ASSERT_TRUE(held);
+    ASSERT_TRUE(!unproven);
+}
+
+/* r4, adversary 6d317a6a A3 (the json's input): two NEW_PROCESS(4104) packets in one probe; the first open answers 87
+ * (gone), and 4104 is then reused outside the job, so a second open would be denied. The port's direct decision is
+ * recorded, so the duplicate is not asked again in that probe. A full record refuses a name, and the caller then leaves
+ * the rest of the port for the next probe. */
+TEST(BatchWorkerPool, ANameDecidedFromThePortIsNotAskedAgainInTheSameProbe)
+{
+    BatchWorkerPool::PendingNames pending;
+    ASSERT_TRUE(BatchWorkerPool::shouldAskName(pending, 4104, false));
+    ASSERT_TRUE(BatchWorkerPool::noteDecided(pending, 4104));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(pending, 4104, false));
+    ASSERT_TRUE(BatchWorkerPool::shouldAskName(pending, 4108, false));
+    BatchWorkerPool::PendingNames full;
+    for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
+        ASSERT_TRUE(BatchWorkerPool::noteDecided(full, 9000 + 4 * i));
+    ASSERT_TRUE(!BatchWorkerPool::noteDecided(full, 4104));
+    ASSERT_EQ((int)BatchWorkerPool::PendingNames::capacity, full.decidedCount);
+}
+
 /* Adversary e242d87f A1 (the json's input): NEW_PROCESS(4100) was read, NEW_PROCESS(4104) never arrived (Windows does not
  * promise a job's port messages), and both processes have since exited: ActiveProcesses=0, TotalProcesses=2, one name
  * seen. A2 (the json's input): a nested job names 4104 twice and its encoder 4108 never, so three names are seen for

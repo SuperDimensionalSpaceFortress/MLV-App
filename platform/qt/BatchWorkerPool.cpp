@@ -445,6 +445,35 @@ bool BatchWorkerPool::shutdownResult( bool allExited, bool &treeLost )
     return allExited && !treeLost;
 }
 
+void BatchWorkerPool::finishedReport( SettleStep step, int exitCode, bool normalExit, bool stopping, int *reportExit,
+                                      bool *reportStopped )
+{
+    Q_UNUSED( step );
+    *reportExit = normalExit ? exitCode : -1;
+    *reportStopped = stopping;
+}
+
+bool BatchWorkerPool::mayStartAgain( const QStringList &lostJobIds, const QString &jobId )
+{
+    Q_UNUSED( lostJobIds );
+    Q_UNUSED( jobId );
+    return true;
+}
+
+bool BatchWorkerPool::noteDecided( PendingNames &pending, quint32 pid )
+{
+    Q_UNUSED( pending );
+    Q_UNUSED( pid );
+    return true;
+}
+
+bool BatchWorkerPool::keepCensusName( PendingNames &pending, quint32 pid, bool &unproven )
+{
+    if( pendingAdd( pending, pid ) ) return true;
+    unproven = true;
+    return false;
+}
+
 bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN

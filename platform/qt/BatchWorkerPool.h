@@ -138,6 +138,22 @@ public:
      * confirmed later; every later shutdown reports it (public for tests). */
     static bool shutdownResult( bool allExited, bool &treeLost );
     bool treeLost() const { return m_treeLost; }
+    /* r4 (adversary 6d317a6a A1): what jobFinished reports for a released tree. A confirmed release reports the child's own
+     * result (exitCode when it exited normally, else -1; stopped as asked). An unconfirmed one reports a crash (-1, not
+     * stopped), so no consumer reads it as Done, Paused or Cancelled, and a verification run fails (public for tests). */
+    static void finishedReport( SettleStep step, int exitCode, bool normalExit, bool stopping, int *reportExit,
+                                bool *reportStopped );
+    /* r4 (adversary 6d317a6a A1): a job whose tree was given back unconfirmed is not started again by this pool, so a
+     * resume never writes beside what may still run of the earlier run (public for tests). */
+    static bool mayStartAgain( const QStringList &lostJobIds, const QString &jobId );
+    /* r4 (adversary 6d317a6a A3): records a name the port decided directly (held or gone) in this probe, so a duplicate is
+     * not asked again in it; false once the record is full, and the caller then leaves the rest on the port for the next
+     * probe (public for tests). */
+    static bool noteDecided( PendingNames &pending, quint32 pid );
+    /* r4 (adversary 6d317a6a A2): keeps an undecided census name. A full list makes that census incomplete, so the kill
+     * census is tried again (takeKillCensus) and noteKillCensus decides; it never latches unproven by itself (public for
+     * tests). */
+    static bool keepCensusName( PendingNames &pending, quint32 pid, bool &unproven );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
