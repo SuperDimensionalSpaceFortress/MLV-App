@@ -45,12 +45,15 @@ def affected(paths):
         if p.startswith('tools/profiling/dual-venue/legs/') and p.endswith('.json'):
             cases.add('preview')
             continue
+        if p.startswith('platform/cocoa/'):
+            cases.add('export')
+            continue
         if not p.startswith(('src/', 'platform/qt/', 'tools/gpu/', 'tools/profiling/',
                              'tools/factory/', 'tests/pipeline/')):
             continue
         if not p.endswith(('.c', '.cc', '.cpp', '.cxx', '.inc', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
                            '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml',
-                           '.map', '.ui', '.qrc', '.fpm')):
+                           '.map', '.ui', '.qrc', '.fpm', '.m', '.mm')):
             continue
         if p.startswith('platform/qt/avir/') or p == 'platform/qt/zebrathresholds.h':
             cases.add('preview')
@@ -136,7 +139,7 @@ def fixture(folder, binding, attempt=None):
         receipt_raw = _read_verified(receipt, row['sidecar'])
         require(receipt_raw.decode('utf-8').replace('\r\n', '\n') == recipe_for(mode, method == 'mean'), 'changed evidence')
         text = log_raw.decode('utf-8').replace('\r\n', '\n')
-        require(f"disoAveraging={int(method == 'mean')} " in text and
+        require(re.search(r'(?:^|\s)disoAveraging=' + str(int(method == 'mean')) + r'(?:\s|$)', text) is not None and
                 'DONE input exported=16 skipped=0' in text and
                 f" la={int(mode != 'off')}" in row['levels'], 'wrong mode')
         if mode in ('saved', 'resume', 'fresh'):
@@ -262,10 +265,13 @@ def _check_png(raw_png, expected_w, expected_h):
     idat = bytearray()
     saw_ihdr = False
     saw_plte = False
+    saw_idat = False
+    idat_ended = False
     saw_iend = False
     need_plte = False
     expected_bytes = None
     stride = None
+    ancillary_sizes = {b'gAMA': 4, b'cHRM': 32, b'pHYs': 9, b'sRGB': 1}
     while pos + 12 <= len(raw_png):
         length, ctype = struct.unpack_from('>I4s', raw_png, pos)
         end = pos + 12 + length
@@ -288,25 +294,34 @@ def _check_png(raw_png, expected_w, expected_h):
             expected_bytes = h * stride
             saw_ihdr = True
         elif ctype == b'PLTE':
-            require(not saw_plte and not idat and not saw_iend and length % 3 == 0 and 3 <= length <= 768,
+            require(not saw_plte and not saw_idat and not saw_iend and length % 3 == 0 and 3 <= length <= 768,
                     'preview screenshot file mismatch')
             saw_plte = True
         elif ctype == b'IDAT':
-            require(not saw_iend and (not need_plte or saw_plte), 'preview screenshot file mismatch')
+            require(not idat_ended and not saw_iend and (not need_plte or saw_plte),
+                    'preview screenshot file mismatch')
+            saw_idat = True
             idat.extend(payload)
         elif ctype == b'IEND':
             require(length == 0 and end == len(raw_png), 'preview screenshot file mismatch')
             saw_iend = True
         elif (ctype[0] & 0x20) == 0:
             raise ValueError('preview screenshot file mismatch')
+        else:
+            if saw_idat:
+                idat_ended = True
+            if ctype in ancillary_sizes:
+                require(length == ancillary_sizes[ctype], 'preview screenshot file mismatch')
         pos = end
     require(saw_ihdr and saw_iend and (not need_plte or saw_plte) and pos == len(raw_png) and len(idat) > 0,
             'preview screenshot file mismatch')
     try:
-        raw_pixels = zlib.decompress(bytes(idat))
+        decomp = zlib.decompressobj()
+        raw_pixels = decomp.decompress(bytes(idat)) + decomp.flush()
     except zlib.error as exc:
         raise ValueError('preview screenshot file mismatch') from exc
-    require(len(raw_pixels) == expected_bytes, 'preview screenshot file mismatch')
+    require(decomp.eof and not decomp.unused_data and len(raw_pixels) == expected_bytes,
+            'preview screenshot file mismatch')
     require(all(b <= 4 for b in raw_pixels[::stride]), 'preview screenshot file mismatch')
 
 
@@ -337,13 +352,14 @@ def check_modules(folder, binding, plan, row):
     if 'creationTimeUtc' in process or 'processCreationTimeUtc' in modules:
         require(process.get('creationTimeUtc') and process.get('creationTimeUtc') == modules.get('processCreationTimeUtc'),
                 'process creation identity mismatch')
-    observed_scale = validation.get('scale')
-    if observed_scale is None:
-        observed_scale = gui.get('visualQuality', {}).get('scaleActiveLast')
-    if observed_scale is None:
-        observed_scale = gui.get('log', {}).get('summary', {}).get('scale_active_last')
-    if observed_scale is not None:
-        require(observed_scale == row['actual_scale'], 'preview receipt scale mismatch')
+    scale_candidates = [
+        validation.get('scale'),
+        gui.get('visualQuality', {}).get('scaleActiveLast'),
+        gui.get('log', {}).get('summary', {}).get('scale_active_last'),
+    ]
+    observed_scales = [s for s in scale_candidates if s is not None]
+    if observed_scales:
+        require(all(s == row['actual_scale'] for s in observed_scales), 'preview receipt scale mismatch')
     capture = gui.get('screenshot', {}).get('capture', {})
     capture_image = capture.get('image') if isinstance(capture, dict) else None
     if isinstance(capture_image, dict) and 'display_hash' in row:
@@ -373,6 +389,14 @@ def check_modules(folder, binding, plan, row):
             require(all(_is_strict_int(v) and v >= 0 for v in gpu_counts), 'invalid preview gpu_summary count')
             gpu_total = sum(gpu_counts)
             require(gpu_total >= row['frames'], 'preview missing cuda frames')
+        else:
+            cpu_frames = gpu_summary.get('cpu_frames', 0)
+            gpu_counts = [gpu_summary.get(k, 0) for k in (
+                'gpu_recon_readback_frames',
+                'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')]
+            require(_is_strict_int(cpu_frames) and cpu_frames >= row['frames']
+                    and all(_is_strict_int(v) and v == 0 for v in gpu_counts),
+                    'preview cpu-fallback used gpu')
         if row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
             trb = gpu_summary.get('gpu_texture_readback_frames', 0)
             rrb = gpu_summary.get('gpu_recon_readback_frames', 0)
@@ -402,8 +426,10 @@ def check_modules(folder, binding, plan, row):
     if 'display_hash' in row:
         require(isinstance(capture.get('outputPath'), str) and bool(capture['outputPath']),
                 'missing preview screenshot path')
-        if row['cuda_frames'] > 0:
-            require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
+        require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
+        require(process.get('creationTimeUtc') and process.get('creationTimeUtc') == modules.get('processCreationTimeUtc'),
+                'process creation identity mismatch')
+        require(bool(observed_scales), 'missing preview receipt scale')
     elif row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
         require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
     for key in ('dll', 'debayer'):
@@ -549,7 +575,7 @@ def assess(plan, folder):
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and summary.get('exitCode') == 20
         chains = summary.get('chains')
         if not pre_launch_busy:
-            if not isinstance(chains, list) or (summary.get('measuredRows', 0) > 0 and not chains):
+            if not isinstance(chains, list) or ((summary.get('measuredRows', 0) > 0 or summary.get('exitCode', 0) != 0) and not chains):
                 return 'reconcile', 'missing venue process history'
         if isinstance(chains, list):
             for chain in chains:

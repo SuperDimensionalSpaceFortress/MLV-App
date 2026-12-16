@@ -29,7 +29,7 @@ def recipe_for(mode, mean):
     return recipe
 
 
-def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha=None):
+def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha=None, expected_exe_sha=None):
     arm = 'cuda' if gpu else 'cpu'
     name = f'{case}-{mode}-{arm}'
     output = root / (case + ('-saved' if mode == 'resume' else '-' + mode) + '-' + arm)
@@ -39,6 +39,8 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha
     sidecar.write_text(recipe_for(mode, mean), encoding='utf-8')
     run_env = dict(env, MLVAPP_EXPORT_STAGE_PROFILE_FILE=str(profile),
                    MLVAPP_CRASH_FORENSICS_LOG_DIR=str(root / 'logs' / name))
+    if expected_exe_sha:
+        require(digest(app) == expected_exe_sha, 'bound executable changed before launch')
     if gpu:
         dll_path = app.with_name('igpu_recon_cuda.dll')
         if expected_dll_sha:
@@ -58,7 +60,7 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha
     elapsed = time.perf_counter() - start
     text = log.read_text(encoding='utf-8')
     require('DONE input exported=16 skipped=0' in text, 'partial export ' + name)
-    require(f'disoAveraging={int(mean)} ' in text, 'wrong interpolation')
+    require(re.search(r'(?:^|\s)disoAveraging=' + str(int(mean)) + r'(?:\s|$)', text) is not None, 'wrong interpolation')
     metadata = '\n'.join(p.read_text(encoding='utf-8') for p in (root / 'logs' / name).glob('*.log'))
     match = re.search(r'"build_sha"\s*:\s*"([a-f0-9]{40})"', metadata)
     require(match and match[1] == source, 'wrong executable stamp')
@@ -127,7 +129,8 @@ def main():
                 order = [False] if args.cpu_only else [bool(j % 2), not bool(j % 2)]
                 pair = []
                 for gpu in order:
-                    row = trial(app, env, root, case, mode, codec, mean, gpu, args.source, identity['dll'])
+                    row = trial(app, env, root, case, mode, codec, mean, gpu, args.source, identity['dll'], identity['exe'])
+                    require(digest(app) == identity['exe'], 'bound executable changed after launch')
                     if gpu:
                         require(digest(app.with_name('igpu_recon_cuda.dll')) == identity['dll'],
                                 'bound CUDA DLL changed after launch')
@@ -142,6 +145,7 @@ def main():
                 require(cases['off'] != cases['saved'], 'bypass did not change output')
     name = 'cpu-diagnostic.json' if args.cpu_only else 'matrix.json'
     (root / name).write_text(json.dumps(dict(identity=identity, rows=rows), indent=2))
+    require(digest(app) == identity['exe'], 'bound executable changed during run')
 
 
 if __name__ == '__main__':
