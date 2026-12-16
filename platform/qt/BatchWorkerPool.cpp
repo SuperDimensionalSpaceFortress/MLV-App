@@ -94,6 +94,17 @@ HANDLE createJobPort( HANDLE job )
     return port;
 }
 
+/* r5 (adversary 9ed5ad9f A6): the closers start() hands its StartupHandles */
+void closeWinHandle( void *handle )
+{
+    CloseHandle( static_cast<HANDLE>( handle ) );
+}
+
+void deleteWinAttributeList( void *attributes )
+{
+    DeleteProcThreadAttributeList( static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>( attributes ) );
+}
+
 } // namespace
 #endif
 
@@ -108,7 +119,14 @@ BatchWorkerPool::~BatchWorkerPool()
 {
     /* The window is closing: no child may outlive it holding a half-written frame. r6 (adversary b5b3d699 A3): nor may
      * its encoder, so the wait is for the whole tree. */
-    stopAndWaitAll( 3000 );
+    try
+    {
+        stopAndWaitAll( 3000 );
+    }
+    catch( ... )
+    {
+        /* r5 (adversary 9ed5ad9f A6): nothing leaves a destructor; each job object still closes with this process */
+    }
 }
 
 bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
@@ -274,6 +292,7 @@ BatchWorkerPool::MemberCheck BatchWorkerPool::decideMember( void *context, quint
 bool BatchWorkerPool::pendingAdd( PendingNames &pending, quint32 pid )
 {
     /* Adversary b44b6d63 A4: fixed storage, so keeping a name cannot fail for want of memory */
+    if( !countsValid( pending ) ) return false; /* r5 (adversary 9ed5ad9f A7) */
     for( int i = 0; i < pending.count; ++i )
         if( pending.pid[i] == pid ) return true;
     if( pending.count >= PendingNames::capacity ) return false;
@@ -322,6 +341,7 @@ bool BatchWorkerPool::shouldAskName( const PendingNames &pending, quint32 pid, b
     /* r3 (adversary bd5845f5 A5): a kept name is asked by pendingRetry, once per probe, with its attempts; asked again
      * here it would be asked twice, and once dropped it could come back at attempt 0. An unproven tree asks nothing. */
     if( unproven ) return false;
+    if( !countsValid( pending ) ) return false; /* r5 (adversary 9ed5ad9f A7): trackMembers unproves such a tree */
     for( int i = 0; i < pending.count; ++i )
         if( pending.pid[i] == pid ) return false;
     for( int i = 0; i < pending.decidedCount; ++i ) /* r3 (adversary 247cfe7d A5): decided in this probe already */
@@ -351,6 +371,11 @@ bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide
 {
     /* Adversary b44b6d63 A2: each kept name is asked once per probe, and one still undecided after maxAttempts asks is
      * dropped, so a pid that a process outside the job now holds keeps the slot for a bounded number of probes only. */
+    if( !countsValid( pending ) ) /* r5 (adversary 9ed5ad9f A7): a record that cannot be read proves nothing */
+    {
+        if( unproven ) *unproven = true;
+        return false;
+    }
     pending.decidedCount = 0; /* r3 (adversary 247cfe7d A5): a new probe, a new record of the names decided in it */
     int i = 0;
     while( i < pending.count )
@@ -458,29 +483,43 @@ void BatchWorkerPool::finishedReport( SettleStep step, int exitCode, bool normal
 
 bool BatchWorkerPool::mayStartAgain( const QStringList &lostJobIds, bool unrecorded, const QString &jobId )
 {
-    Q_UNUSED( unrecorded );
-    return !lostJobIds.contains( jobId ); /* r4 (adversary 6d317a6a A1) */
+    /* r5 (adversary 9ed5ad9f A6): a loss that could not be recorded cannot be told apart from any job, so none starts */
+    if( unrecorded ) return false;
+    /* r5 (adversary 9ed5ad9f A5 alias): Windows storage ignores case, so the store's ids do too (BatchJobStore::sameJobId) */
+    return !lostJobIds.contains( jobId, Qt::CaseInsensitive ); /* r4 (adversary 6d317a6a A1) */
 }
 
 bool BatchWorkerPool::skippedNameHoldsProbe( const PendingNames &pending, quint32 pid )
 {
-    Q_UNUSED( pending );
-    Q_UNUSED( pid );
-    return true;
+    /* r5 (adversary 9ed5ad9f A2): a kept name is still undecided and holds the probe; a duplicate of one decided in this
+     * probe is no news, so packet multiplicity never changes the result. A record that cannot be read holds it. */
+    if( !countsValid( pending ) ) return true;
+    for( int i = 0; i < pending.count; ++i )
+        if( pending.pid[i] == pid ) return true;
+    return false;
 }
 
 bool BatchWorkerPool::countsValid( const PendingNames &pending )
 {
-    Q_UNUSED( pending );
-    return true;
+    /* r5 (adversary 9ed5ad9f A7) */
+    return pending.count >= 0 && pending.count <= PendingNames::capacity
+        && pending.decidedCount >= 0 && pending.decidedCount <= PendingNames::capacity;
 }
 
 bool BatchWorkerPool::recordLostJob( QStringList &lostJobIds, bool &unrecorded, const QString &jobId,
                                      void ( *append )( QStringList &lostJobIds, const QString &jobId ) )
 {
-    Q_UNUSED( unrecorded );
-    append( lostJobIds, jobId );
-    return true;
+    /* r5 (adversary 9ed5ad9f A6): nothing thrown here leaves stopAndWaitAll (the destructor's path) or settle() */
+    try
+    {
+        append( lostJobIds, jobId );
+        return true;
+    }
+    catch( ... )
+    {
+        unrecorded = true;
+        return false;
+    }
 }
 
 void BatchWorkerPool::appendLostJob( QStringList &lostJobIds, const QString &jobId )
@@ -490,22 +529,29 @@ void BatchWorkerPool::appendLostJob( QStringList &lostJobIds, const QString &job
 
 BatchWorkerPool::StartupHandles::~StartupHandles()
 {
+    /* r5 (adversary 9ed5ad9f A6, start() sibling): what start() still holds when it leaves, by a return or an exception */
+    if( attributes && deleteList ) deleteList( attributes );
+    if( port && closeHandle ) closeHandle( port );
+    if( job && closeHandle ) closeHandle( job );
 }
 
 bool BatchWorkerPool::noteDecided( PendingNames &pending, quint32 pid )
 {
     /* r4 (adversary 6d317a6a A3): the same record pendingRetry fills; shouldAskName reads it */
-    if( pending.decidedCount < 0 || pending.decidedCount >= PendingNames::capacity ) return false;
+    if( !countsValid( pending ) || pending.decidedCount >= PendingNames::capacity ) return false; /* r5 A7 */
     pending.decided[pending.decidedCount++] = pid;
     return true;
 }
 
 bool BatchWorkerPool::keepCensusName( PendingNames &pending, quint32 pid, bool &unproven )
 {
-    /* r4 (adversary 6d317a6a A2): a refused name makes this census try incomplete; noteKillCensus decides what that
-     * costs once takeKillCensus has run out of tries, so a later try that recovers still counts */
-    Q_UNUSED( unproven );
-    return pendingAdd( pending, pid );
+    /* r5 (adversary 9ed5ad9f A1, reversing r4's 6d317a6a A2 rule): a census pid the full list refuses is lost at once.
+     * A later census try that no longer lists it (it left the active list while its process object still runs, and the
+     * port never named it) says nothing of it, so no retry can make the tree whole again: it is unproven, and its slot
+     * goes back only on the bounded unconfirmed hold (settleStep), which is what bounds 6d317a6a A2's liveness now. */
+    if( pendingAdd( pending, pid ) ) return true;
+    unproven = true;
+    return false;
 }
 
 bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
@@ -517,6 +563,11 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
      * census listed was held, decided or kept before the wait was spent (A2: no retry or ask starts after it; A4: a pid
      * the full pending list refuses leaves the tree unproven, since no later census need list it again). */
     if( !child.job ) return true;
+    if( !countsValid( child.pending ) ) /* r5 (adversary 9ed5ad9f A7): no name could be kept, so none is skipped */
+    {
+        child.unproven = true;
+        return false;
+    }
     HANDLE job = static_cast<HANDLE>( child.job );
     std::vector<char> buffer;
     JOBOBJECT_BASIC_PROCESS_ID_LIST *list = nullptr;
@@ -565,7 +616,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
         if( addMember( child, pid, spent ) == MemberCheck::Undecided )
         {
             if( spent() ) return false;
-            /* r4 (adversary 6d317a6a A2): a full list makes this try incomplete; it latches nothing */
+            /* r5 (adversary 9ed5ad9f A1): a pid the full list refuses latches the tree unproven */
             if( !keepCensusName( child.pending, pid, child.unproven ) ) return false;
         }
     }
@@ -612,6 +663,7 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
         if( child.unproven ) continue; /* r3 A5: nothing is asked or kept for an unproven tree */
         if( !shouldAskName( child.pending, pid, child.unproven ) ) /* r3 A5: kept, and asked this probe by pendingRetry */
         {
+            /* r5 (adversary 9ed5ad9f A2): only one still kept holds the probe; a duplicate of a decided name does not */
             if( skippedNameHoldsProbe( child.pending, pid ) ) pendingClear = false;
             continue;
         }
@@ -807,27 +859,31 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
      * so there is no moment in which it runs outside it. If the job cannot be set up, the child is not started: a
      * child that could outlive an abruptly ended window could be started a second time on the same output by the
      * next window that takes the queue. */
+    /* r5 (adversary 9ed5ad9f A6): held releases the job, the port and the attribute list on every early way out of this
+     * call, an exception included, until the child owns them (handOver). The storage is declared first: it outlives held. */
+    std::vector<char> attributeStorage;
+    StartupHandles held( &closeWinHandle, &deleteWinAttributeList );
     HANDLE job = createKillOnCloseJob();
+    held.job = job;
     DWORD setupError = job ? 0 : GetLastError(); /* adversary e242d87f A5: the first failure is the one reported */
     HANDLE port = job ? createJobPort( job ) : nullptr;
+    held.port = port;
     if( job && !port ) setupError = GetLastError();
     SIZE_T attributeBytes = 0;
     InitializeProcThreadAttributeList( nullptr, 1, 0, &attributeBytes );
-    std::vector<char> attributeStorage( attributeBytes ? attributeBytes : 1 );
+    attributeStorage.assign( attributeBytes ? attributeBytes : 1, 0 );
     auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>( attributeStorage.data() );
     const bool listReady = job && port && attributeBytes > 0
                         && InitializeProcThreadAttributeList( attributes, 1, 0, &attributeBytes );
+    if( listReady ) held.attributes = attributes;
     const bool jobListed = listReady
         && UpdateProcThreadAttribute( attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof( job ), nullptr, nullptr );
     if( !jobListed )
     {
         const DWORD code = setupError ? setupError : GetLastError();
-        if( listReady ) DeleteProcThreadAttributeList( attributes );
-        if( port ) CloseHandle( port );
-        if( job ) CloseHandle( job );
         if( error ) *error = QStringLiteral("could not tie the export to this window (Windows job object, error %1); "
                                             "not started").arg( code );
-        return false;
+        return false; /* held releases the list, the port and the job */
     }
     STARTUPINFOEXW startupEx;
     ZeroMemory( &startupEx, sizeof( startupEx ) );
@@ -884,6 +940,9 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
     child.port = port;
 #endif
     m_children.insert( jobId, child );
+#ifdef Q_OS_WIN
+    held.handOver(); /* r5 (adversary 9ed5ad9f A6): the listed child owns the job and the port now */
+#endif
 
     connect( process, &QProcess::readyReadStandardOutput, this, [this, jobId]() { drainStdout( jobId, false ); } );
     connect( process, &QProcess::readyReadStandardError, this, [this, jobId]() { drainStderr( jobId, false ); } );
@@ -906,6 +965,7 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
 #ifdef Q_OS_WIN
     /* r5 A2: CreateProcess has run; the modifier refers to locals of this call, so it must never run again */
     process->setCreateProcessArgumentsModifier( QProcess::CreateProcessArgumentModifier() );
+    held.attributes = nullptr;
     DeleteProcThreadAttributeList( attributes );
 #endif
     if( m_startFailed )
@@ -1032,8 +1092,17 @@ void BatchWorkerPool::settle( const QString &jobId )
         m_treeLost = true; /* every later stopAndWaitAll reports false, so shutdown keeps its scratch folders */
         /* r4 (adversary 6d317a6a A1): never started again by this pool */
         recordLostJob( m_lostJobIds, m_lostUnrecorded, jobId, &appendLostJob );
-        emit jobLog( jobId, QStringLiteral("batch: the job's process tree could not be confirmed gone after %1 ms; its slot "
-                                           "is given back unconfirmed").arg( heldMs ) );
+        QString line;
+        try /* r5 (adversary 9ed5ad9f A6): the record is gone already; an allocation here never skips jobFinished */
+        {
+            line = QStringLiteral("batch: the job's process tree could not be confirmed gone after %1 ms; its slot "
+                                  "is given back unconfirmed").arg( heldMs );
+        }
+        catch( ... )
+        {
+            line.clear();
+        }
+        if( !line.isEmpty() ) emit jobLog( jobId, line );
     }
     if( child.process )
     {

@@ -144,15 +144,16 @@ public:
     static void finishedReport( SettleStep step, int exitCode, bool normalExit, bool stopping, int *reportExit,
                                 bool *reportStopped );
     /* r4 (adversary 6d317a6a A1): a job whose tree was given back unconfirmed is not started again by this pool, so a
-     * resume never writes beside what may still run of the earlier run (public for tests). */
+     * resume never writes beside what may still run of the earlier run. r5 (adversary 9ed5ad9f A5/A6): ids compare
+     * without case, as the store's do, and a loss that could not be recorded refuses every job (public for tests). */
     static bool mayStartAgain( const QStringList &lostJobIds, bool unrecorded, const QString &jobId );
     /* r4 (adversary 6d317a6a A3): records a name the port decided directly (held or gone) in this probe, so a duplicate is
      * not asked again in it; false once the record is full, and the caller then leaves the rest on the port for the next
      * probe (public for tests). */
     static bool noteDecided( PendingNames &pending, quint32 pid );
-    /* r4 (adversary 6d317a6a A2): keeps an undecided census name. A full list makes that census incomplete, so the kill
-     * census is tried again (takeKillCensus) and noteKillCensus decides; it never latches unproven by itself (public for
-     * tests). */
+    /* Keeps an undecided census name. r5 (adversary 9ed5ad9f A1, reversing r4's 6d317a6a A2 rule): a pid the full list
+     * refuses latches unproven at once, since a later census try need not list it again; the bounded unconfirmed hold
+     * (settleStep) keeps the slot from being held forever (public for tests). */
     static bool keepCensusName( PendingNames &pending, quint32 pid, bool &unproven );
     /* r5 (adversary 9ed5ad9f A2): whether a port name that is not asked again in this probe (shouldAskName said no) keeps
      * the probe from completing. Only one still kept in pending does; a duplicate of a name already decided in this probe

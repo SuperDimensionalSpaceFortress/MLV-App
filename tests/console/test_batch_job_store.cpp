@@ -1396,6 +1396,48 @@ TEST(BatchWorkerPool, ADuplicateOfADecidedNameNeitherHoldsNorFreesTheTree)
     ASSERT_TRUE(BatchWorkerPool::skippedNameHoldsProbe(kept, 4104)); /* still undecided: it holds the probe */
 }
 
+/* r5, adversary 9ed5ad9f A2 timing sweep: stopAndWaitAll's tree wait (waitMs=100, probes every 10 ms on a fake clock) while
+ * the worker finishes at arriveMs (0..120 in 5 ms steps) and the port then holds NEW_PROCESS(4104) 1 + dups times (dups 0..3).
+ * Mode port: the first packet is decided Gone from the port. Mode retry: 4104 was kept and pendingRetry decides it Gone.
+ * Mode kept (control): 4104 stays undecided and is kept. The tree is confirmed exactly when the first probe at or after
+ * arriveMs starts before the budget is spent, whatever the number of duplicates; a kept name is never confirmed. */
+TEST(BatchWorkerPool, ADuplicatePacketNeverMovesTheConfirmationAcrossTheBudget)
+{
+    const int waitMs = 100;
+    int points = 0;
+    for (int arriveMs = 0; arriveMs <= 120; arriveMs += 5)
+        for (int dups = 0; dups <= 3; ++dups)
+            for (int mode = 0; mode < 3; ++mode)
+            {
+                qint64 now = 0;
+                const auto clock = [&]() { return now; };
+                const auto probe = [&](const std::function<bool()> &) {
+                    if (now < arriveMs) return false; /* the worker still runs */
+                    BatchWorkerPool::PendingNames p;
+                    bool clear = true;
+                    if (mode == 0)
+                        ASSERT_TRUE(BatchWorkerPool::noteDecided(p, 4104));
+                    else
+                    {
+                        ASSERT_TRUE(BatchWorkerPool::pendingAdd(p, 4104));
+                        MemberAsks m;
+                        m.answer = mode == 1 ? BatchWorkerPool::MemberCheck::Gone : BatchWorkerPool::MemberCheck::Undecided;
+                        clear = BatchWorkerPool::pendingRetry(p, &askMember, &m, neverSpent);
+                    }
+                    for (int d = 0; d < dups + (mode == 0 ? 0 : 1); ++d)
+                        if (!BatchWorkerPool::shouldAskName(p, 4104, false) && BatchWorkerPool::skippedNameHoldsProbe(p, 4104))
+                            clear = false;
+                    return clear;
+                };
+                const bool gone = BatchWorkerPool::waitForTree(waitMs, clock, probe, [&](int ms) { now += ms; });
+                const int firstProbe = (arriveMs + 9) / 10 * 10;
+                const bool expected = mode != 2 && firstProbe < waitMs;
+                ASSERT_EQ(expected, gone);
+                ++points;
+            }
+    ASSERT_EQ(25 * 4 * 3, points);
+}
+
 namespace {
 void throwingAppend(QStringList &, const QString &) { throw std::bad_alloc(); }
 int g_closed = 0;
