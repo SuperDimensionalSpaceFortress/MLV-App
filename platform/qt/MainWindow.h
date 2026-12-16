@@ -2296,8 +2296,10 @@ private:
     dynamic_prewarm::Slicer m_dynamicGpuConfigPrewarmSlicer;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
         int exposure, int temperature, int tint, bool *builtOut = nullptr );
-    void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site );
+    void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
     void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes );
+    // Writes the look_assist.dynamic.prewarm records off the GUI thread, in order (one worker); its destructor waits for them.
+    QThreadPool m_dynamicGpuConfigPrewarmLogPool;
     // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away.
     void abandonDynamicGpuConfigPrewarmPass( void )
     {

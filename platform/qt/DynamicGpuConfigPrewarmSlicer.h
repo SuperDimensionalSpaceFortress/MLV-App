@@ -6,10 +6,12 @@
 // The prewarm walks every clip frame and builds one cache entry per distinct quantized (exposure, temperature, tint) tuple, up
 // to a cap. Run in one go on the GUI thread it costs ~900 ms (M16-1243: one present interval of ~940 ms mid-play, ending at
 // look_assist.dynamic.sample_complete). This cursor lets MainWindow do the same walk in slices while playing: each call evaluates
-// frames and builds entries until the budget has elapsed, always finishes the unit in progress and never starts a new frame
-// evaluation or entry build past the budget (a tuple evaluated past it is built first by the next call). When
-// not playing one call does the whole pass, as before. The walk order, and so the set and order of built tuples, is the same in
-// both modes. A change of pass identity (curve+base digest, or cache epoch) abandons the pass and restarts from frame 0.
+// frames and builds entries until the budget has elapsed since the CALLER's entry (its setup counts), always finishes the unit in
+// progress and never starts a frame evaluation or entry build past that deadline, the first unit of a call included (a tuple
+// evaluated past it is built first by the next call). A call whose setup alone spent the budget does no unit and leaves the pass
+// keyed at its cursor; the next call with cheaper setup, or the not-playing call, continues it. When not playing one call does the
+// whole pass, as before. The walk order, and so the set and order of tuples the walk visits, is the same in both modes. A change
+// of pass identity (curve+base digest, or cache epoch) abandons the pass and restarts from frame 0.
 //
 // Qt-free (std only) with an injectable clock and build callback, so tests/console can drive it with a fake clock.
 
@@ -23,8 +25,9 @@
 namespace dynamic_prewarm
 {
 
-// Budget per slice while playing. A slice can overrun it by at most the one unit of work in progress (one frame evaluation or
-// one entry build): no unit starts past it, cache-hit frames included.
+// Budget per call while playing, from the caller's entry. A call can overrun it by at most the one unit of work in progress (one
+// frame evaluation or one entry build), or by its own setup when that alone spent it: no unit starts past it, cache-hit frames and
+// the first unit of the call included.
 static constexpr double kSliceBudgetMs = 6.0;
 
 struct Tuple
@@ -96,14 +99,13 @@ public:
                      const Build &build,
                      const Clock &clock )
     {
-        return stepFrom( clock(), false, digest, epoch, site, playing, totalFrames, maxTuples, budgetMs, tupleAt, build, clock );
+        return stepFrom( clock(), digest, epoch, site, playing, totalFrames, maxTuples, budgetMs, tupleAt, build, clock );
     }
 
-    // Same, for a caller that already worked for this call since clock value callStartMs (e.g. dropped a stale cache): that time
-    // counts against the budget and is part of the slice's telemetry; priorWork=true also counts it as the call's progress, so
-    // no unit starts once the budget is spent (the pass is still keyed, and the next call continues it).
+    // Same, for a caller whose call began at clock value callStartMs (its setup: base-config lookup, stale-cache drop). The
+    // deadline runs from there: that time counts against the budget and is part of the slice's telemetry, and no unit starts
+    // once the budget is spent, so a call whose setup spent it does no unit (the pass is still keyed; the next call continues).
     StepResult stepFrom( double callStartMs,
-                         bool priorWork,
                          uint64_t digest,
                          uint64_t epoch,
                          Site site,
@@ -132,20 +134,27 @@ public:
             m_stats.site = site;
         }
 
-        // A unit of work is one frame evaluation (tupleAt) or one entry build. While playing no unit starts once the budget has
-        // elapsed, except the first unit of the call, so every call makes progress and a call can overrun the budget by at most
-        // one unit. A tuple whose evaluation ended past the budget is kept and built first by the next call (same walk order).
+        // A unit of work is one frame evaluation (tupleAt) or one entry build. While playing no unit starts once budgetMs have
+        // elapsed since callStartMs, the first unit of the call included: a call can overrun the budget by at most one unit, and a
+        // call whose setup spent it does none. Any call that reaches its first unit before the deadline makes progress. A tuple
+        // whose evaluation ended past the budget is kept and built first by the next call (same walk order).
         const double sliceStart = callStartMs;
-        int unitsThisSlice = priorWork ? 1 : 0;
+        int unitsThisSlice = 0;
         bool stoppedByBudget = false;
         const auto pastBudget = [&]() {
-            return playing && unitsThisSlice > 0 && ( clock() - sliceStart ) >= budgetMs;
+            return playing && ( clock() - sliceStart ) >= budgetMs;
         };
+        if( m_hasPending && ( totalFrames <= 0 || m_seen.size() > maxTuples ) )
+        {
+            // The bounds of this call exclude the pending tuple (adversary r2 pass 3, A5): drop it unbuilt and unvisited.
+            m_seen.erase( tupleKey( m_pending ) );
+            m_hasPending = false;
+        }
         if( m_hasPending )
         {
             if( pastBudget() )
             {
-                stoppedByBudget = true; // prior work spent the budget: the pending tuple waits for the next call
+                stoppedByBudget = true; // setup spent the budget: the pending tuple waits for the next call
             }
             else
             {
@@ -181,7 +190,9 @@ public:
             if( build( t ) ) ++m_stats.built;
         }
         const double sliceMs = clock() - sliceStart;
-        if( unitsThisSlice > 0 )
+        // A call whose setup spent the budget did no unit but still held the GUI thread for that setup: it is a slice of the pass
+        // (its time is in total_ms and max_slice_ms). A call with nothing to walk is not.
+        if( unitsThisSlice > 0 || stoppedByBudget )
         {
             ++m_stats.slices;
             m_stats.totalMs += sliceMs;
@@ -210,6 +221,9 @@ public:
     }
 
     bool active( void ) const { return m_active; }
+    // True when a pass is in progress under exactly this identity: the test a continue-only caller applies before it does
+    // anything that could drop the cache or re-key the cursor (adversary r2 pass 3, A3).
+    bool continues( uint64_t digest, uint64_t epoch ) const { return m_active && m_digest == digest && m_epoch == epoch; }
     int nextFrame( void ) const { return m_nextFrame; }
     uint64_t digest( void ) const { return m_digest; }
 
