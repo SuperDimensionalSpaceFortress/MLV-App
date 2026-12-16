@@ -62,16 +62,28 @@ def window_overruns_clip(spec: dict) -> str | None:
     return None
 
 
+# clipId -> the frames the APP loads and can seek to (every part of a spanned clip), as the repo pins them. A listed seek is checked against the app's own
+# loaded frame count (MainWindow), not the first part's header: two-part M16-1457 is 1667 header frames but 2859 played (test_playback_clip_length_gate.py:212
+# "counted 1671 frames where the app plays 2859", :949 total_frames=2859). M16-1456 has no pinned whole-clip count, so its one pinned length (969) stands:
+# conservative, never invented.
+KNOWN_CLIP_PLAYED_FRAMES = {
+    "M16-1243": 937,    # test_playback_clip_length_gate.py:177 (937 VIDF blocks are indexed)
+    "M16-1456": 969,    # the only pinned length (KNOWN_CLIP_SOURCE)
+    "M16-1457": 2859,   # test_playback_clip_length_gate.py:212 and :949
+}
+
+
 def seek_frames_outside_clip(spec: dict) -> str | None:
-    """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r1 (adversary A2): a message when a listed look.pairedSeekFrames target is not a frame of the clip (index >= the
-    clip's tracked frame count), else None. The app refuses such a target before the measured Play (SEEK_FRAME_OUT_OF_RANGE), and the schema, the play-window
-    guard above and the seek shape refusal all admit it. An unknown clip, or a spec with no list, is None (never guessed)."""
+    """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r1 (adversary A2): a message when a listed look.pairedSeekFrames target is not a frame of the clip (not an int,
+    negative, or >= the frames the app loads, KNOWN_CLIP_PLAYED_FRAMES), else None. The app refuses such a target before the measured Play
+    (SEEK_FRAME_OUT_OF_RANGE), and the schema, the play-window guard above and the seek shape refusal all admit it. An unknown clip, or a spec with no list,
+    is None (never guessed). r1 pass 2 (A1): checked against the app's loaded count, so frame 1667 of two-part M16-1457 is admitted."""
     clip_id = spec.get("clipId")
     frames = ((spec.get("look") or {}).get("pairedSeekFrames")) or []
-    if clip_id not in KNOWN_CLIP_SOURCE or not frames:
+    if clip_id not in KNOWN_CLIP_PLAYED_FRAMES or not frames:
         return None
-    count = KNOWN_CLIP_SOURCE[clip_id][0]
-    outside = [f for f in frames if not isinstance(f, int) or isinstance(f, bool) or f >= count]
+    count = KNOWN_CLIP_PLAYED_FRAMES[clip_id]
+    outside = [f for f in frames if not isinstance(f, int) or isinstance(f, bool) or f < 0 or f >= count]
     if outside:
         return f"{spec.get('legId')}: look.pairedSeekFrames {outside} are not frames of {clip_id} ({count} frames, 0..{count - 1})"
     return None
@@ -79,7 +91,9 @@ def seek_frames_outside_clip(spec: dict) -> str | None:
 
 class LegPlaySecondsWithinClipTests(unittest.TestCase):
     def load_specs(self) -> dict:
-        specs = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in sorted(LEGS.glob("*.json"))}
+        # r1 pass 2 (A2): every spec under legs/, nested folders included (the runner binds any committed blob there by git ls-tree -r); a top-level spec's
+        # key is still its file name
+        specs = {p.relative_to(LEGS).as_posix(): json.loads(p.read_text(encoding="utf-8")) for p in sorted(LEGS.rglob("*.json"))}
         self.assertGreater(len(specs), 0, "no tracked leg specs found")
         return specs
 
@@ -110,6 +124,18 @@ class LegPlaySecondsWithinClipTests(unittest.TestCase):
         self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1243", "look": {"pairedSeekFrames": [50, 936]}}))
         self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-9999", "look": {"pairedSeekFrames": [99999]}}))   # an untracked clip is skipped
         self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 880]}}))
+        # r1 pass 2 A1: two-part M16-1457 seeks inside the 2859 frames the app loads (1667 is a frame), not inside its 1667-frame first part
+        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1457", "look": {"pairedSeekFrames": [125, 375, 625, 874, 1124, 1667]}}))
+        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1457", "look": {"pairedSeekFrames": [125, 2859]}}))
+        # r1 pass 2 A4: a negative index names no frame
+        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1243", "look": {"pairedSeekFrames": [-1, 50]}}))
+
+    def test_the_guards_read_specs_in_nested_legs_folders(self) -> None:
+        """r1 pass 2 (A2): a spec committed under legs/<sub>/ is bound by the runner (git ls-tree -r), so both guards must see it."""
+        nested = sorted(p.relative_to(LEGS).as_posix() for p in LEGS.rglob("*.json") if p.parent != LEGS)
+        self.assertEqual(sorted(k for k in self.load_specs() if "/" in k), nested)
+        overrun = {"legId": "m16-1456-grade-corpus-overrun", "clipId": "M16-1456", "playSeconds": 16, "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 969]}}
+        self.assertIsNotNone(seek_frames_outside_clip(overrun), "the pass-2 A2 input is flagged wherever it is committed")
 
     def test_the_hfr_conform_cells_on_m16_1456_play_a_window_the_gate_admits(self) -> None:
         """The two specs of the defect: >= 10 s (HFR floor at >= 50 fps) and inside the 16.17 s source."""
