@@ -673,6 +673,13 @@ def scan(state, repo, before, head):
     return affected(paths)
 
 
+def _valid_cases(cases):
+    return (isinstance(cases, list) and bool(cases)
+            and all(isinstance(c, str) for c in cases)
+            and set(cases) <= {'mesh', 'export', 'preview'}
+            and len(set(cases)) == len(cases))
+
+
 def check_bench_admission(request, expected_hash, card):
     """A slot may open long after a retry was queued. Re-read raw history at launch."""
     data = request.read_bytes()
@@ -682,6 +689,7 @@ def check_bench_admission(request, expected_hash, card):
     folder = request.parent
     require(request.name == 'request.json' and re.fullmatch('[0-9a-f]{40}', sha)
             and host in HOSTS and type(attempt) is int and attempt in (1, 2, 3)
+            and _valid_cases(plan.get('cases'))
             and folder.parts[-3:] == (sha, host, str(attempt))
             and card == f'GPU-BENCH-{sha[:12].upper()}-{host.upper()}-{attempt}', 'wrong bench request')
     for ordinal in range(1, attempt + 1):
@@ -737,8 +745,7 @@ def work(state):
             plan = json.loads(path.read_text())
             sha, host, attempt = plan['source'], plan['host'], plan['attempt']
             require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and _is_strict_int(attempt) and attempt in (1, 2, 3)
-                    and folder == state / sha / host / str(attempt) and plan['cases']
-                    and set(plan['cases']) <= {'mesh', 'export', 'preview'}, 'bad queue record')
+                    and folder == state / sha / host / str(attempt) and _valid_cases(plan.get('cases')), 'bad queue record')
             # A queued retry can outlive the evidence that justified it. Reassess
             # all earlier attempts on this scan before handing out any new lease.
             if attempt > 1 and folder not in eligible_retries:
