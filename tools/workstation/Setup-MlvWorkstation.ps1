@@ -3272,10 +3272,15 @@ function Register-ImportAppliedIdentity {
 #   1. the new bytes are written in full to a sibling temp file (CreateNew) and flushed; its last-write time is set when one is given. A failure here (a full disk)
 #      removes the temp file and throws; the host file was never written, so its bytes and timestamp are as they were (the next /XO import still repairs it).
 #   2. the lock is released and File.Replace swaps the temp file in, keeping the old host file as a backup (one step; a failure throws with the host file intact).
-#   3. the backup must be the bytes judged under the lock; when it is not, someone saved in the instant between 2's release and the swap, and their file is put back
-#      ('changed'). Otherwise the backup is removed ('replaced').
+#   3. the backup must be the bytes judged under the lock; when it is, the backup is removed ('replaced'). When it is not, someone saved in the instant between 2's
+#      release and the swap, and their file (the interleaved save, now in the backup) is put back ('changed') through ONE handle on the host file opened FileShare.None
+#      and held until the restore is verified (MINI3-CUTOVER-IMPORT-ROLLBACK-HANDLE-RENAME-1): under that handle the host file must still be this run's file (else a
+#      later save is the newest, stays live, and the refusal is IMPORT_ROLLBACK_DEST_CHANGED); the interleaved save's bytes and last-write time are written through the
+#      handle and read back through it; only then is the handle released and the backup removed. No File.Replace or Move touches the host path in the restore, and while
+#      it runs an editor's save to the host file fails (the editor must save again). A restore that fails throws IMPORT_REPLACE_UNVERIFIED naming the backup, which is kept.
 # Test seams (always $null in a real run): ImportWriteFaultHook runs halfway through writing the temp file (a throw stands for the disk failing);
-# ImportAfterWriteHook runs once the bytes and the timestamp are written, while the host file is still locked (it stands for an editor saving).
+# ImportAfterWriteHook runs once the bytes and the timestamp are written, while the host file is still locked (it stands for an editor saving);
+# ImportRestoreWriteFaultHook runs halfway through the restore write (a throw stands for the disk failing during the restore).
 function Set-ImportFileContentAtomic {
     param([string]$Dest, [byte[]]$Bytes, [Nullable[DateTime]]$WriteTimeUtc, [IO.FileStream]$Held, [byte[]]$JudgedBytes)
     $dir = Split-Path -Parent $Dest
@@ -3323,18 +3328,19 @@ function Set-ImportFileContentAtomic {
         if (-not $rm.Deleted) { throw "IMPORT_ROLLBACK_BACKUP_NOT_DELETED $($rm.Path) (the previous host file of $Dest could not be removed: $($rm.Why))" }
         return 'replaced'
     }
-    # Someone saved between the release and the swap; their file is in $bak. r15 (pass 12 A4 / A5): put it back with ONE File.Replace(backup, dest, aside) done
-    # UNDER a lock that is never released before that Replace. The lock (FileShare Read|Delete) blocks every in-place writer and still lets File.Replace swap the
-    # path. What stood at the host path at the instant of the Replace lands in the aside, so nothing can be overwritten unseen: the aside must be THIS run's file,
-    # by its SHA-256 AND its last-write time ($ourHash / $ourTime). When either differs (an identical-bytes save with a newer time, or a rename-over save the lock
-    # cannot block), that newer save is put back at once and the rollback refuses typed IMPORT_ROLLBACK_DEST_CHANGED; the older interleaved save is kept and named.
+    # Someone saved between the release and the swap; their file is in $bak. MINI3-CUTOVER-IMPORT-ROLLBACK-HANDLE-RENAME-1: it is put back THROUGH ONE handle on the host
+    # file, opened FileShare.None and held from the check below until the restore is read back and verified. While it is held no other process can write the host file,
+    # rename a file over it or delete it (an editor's save at that instant fails, and the editor must save again), so the restore has no window. Nothing here calls
+    # File.Replace or Move on $Dest. (The old rollback held FileShare Read|Delete and restored by PATH with File.Replace and a chain of compensating Replaces; that lock let
+    # another process delete the host path and rename a new file in, and each compensating Replace was a new window.) A handle rename cannot replace a target this run holds
+    # FileShare.None, and releasing that hold reopens the window, so the restore is a rewrite under the held handle. The interleaved save stays whole in $bak until the
+    # restore is verified: a failed restore loses nothing, and the typed error names where it is.
     $h = $null
-    $aside = "$base.aside"
     try {
-        try { $h = [IO.File]::Open($Dest, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete)) }
+        try { $h = [IO.File]::Open($Dest, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
         catch { throw "IMPORT_REPLACE_UNVERIFIED $Dest (an interleaved save is kept at $bak; the host file could not be locked to restore it: $($_.Exception.Message))" }
-        # r15 pass 13 A4: BEFORE any Replace, prove under the lock what it would displace. When the host path no longer holds this run's file (bytes AND time), a save
-        # landed after the swap: it is the newest and stays live; the interleaved save in $bak is older and superseded (removed, proven). Nothing is replaced.
+        # r15 pass 13 A4: BEFORE anything is written, prove under the lock that the host path still holds this run's file (bytes AND time). When it does not, a save landed
+        # after the swap: it is the newest and stays live; the interleaved save in $bak is older and superseded (removed, proven). Nothing is written.
         $cur = Read-ImportHeldBytes $h
         $curTime = [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle)
         if ((Get-ImportBytesHash $cur) -cne $ourHash -or $curTime -ne $ourTime) {
@@ -3343,73 +3349,30 @@ function Set-ImportFileContentAtomic {
             $bakNote = $(if ($rm.Deleted) { 'the older interleaved save it superseded was removed' } else { "the older interleaved save could NOT be removed and is at $($rm.Path) ($($rm.Why))" })
             throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a save landed after the swap and is kept live; $bakNote)"
         }
+        # test seams (always $null in a real run): an editor's save while the restore holds the host file. Every write shape is refused by the FileShare.None hold.
         if ($script:ImportBeforeRollbackHook) { & $script:ImportBeforeRollbackHook $Dest }
-        [IO.File]::Replace($bak, $Dest, $aside, $true)   # while $h is still held: nothing can have changed the host path since the check above
-        $h.Dispose(); $h = $null
+        if ($script:ImportBeforeAsideRestoreHook) { & $script:ImportBeforeAsideRestoreHook $Dest }
+        if ($script:ImportBeforeUndoHook) { & $script:ImportBeforeUndoHook $Dest }
+        # the restore, through the held handle: the bytes, the length, a flush to disk, the interleaved save's own last-write time; then read back through the same handle
         try {
-            $asideBytes = [IO.File]::ReadAllBytes($aside)
-            $asideTime = [IO.File]::GetLastWriteTimeUtc($aside)
-        } catch { throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save was restored; the file it displaced is kept at $aside and could not be read back: $($_.Exception.Message))" }
-        if ((Get-ImportBytesHash $asideBytes) -cne $ourHash -or $asideTime -ne $ourTime) {
-            # belt and braces (the lock refuses in-place and rename-over saves, so this is not expected): a save displaced into the aside is put back, again only after
-            # proving UNDER A LOCK that the host path still holds the interleaved save just restored; a newer save there stays live and the aside is kept and named.
-            $older = "$base.older"
-            $h2 = $null
-            try {
-                try { $h2 = [IO.File]::Open($Dest, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete)) }
-                catch { throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a save landed while the rollback ran and is kept at $aside; the host file could not be locked to put it back: $($_.Exception.Message))" }
-                $cur2 = Read-ImportHeldBytes $h2
-                if ((Get-ImportBytesHash $cur2) -cne (Get-ImportBytesHash $was) -or [IO.File]::GetLastWriteTimeUtc($h2.SafeFileHandle) -ne $wasTime) {
-                    throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (two saves landed while the rollback ran: the newest stays live at $Dest and the other is kept at $aside)"
-                }
-                if ($script:ImportBeforeAsideRestoreHook) { & $script:ImportBeforeAsideRestoreHook $Dest }   # test seam: an editor's rename-over save in the instant before the Replace
-                try { [IO.File]::Replace($aside, $Dest, $older, $true) }   # while $h2 is still held
-                catch { throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a save landed while the rollback ran and is kept at $aside; putting it back failed: $($_.Exception.Message); the older interleaved save is at $Dest)" }
-                # r19 pass 21 A4: a rename-over save the lock cannot block may land between the check above and this Replace. What the Replace displaced (now at $older) must be the
-                # interleaved save read above (bytes AND time); anything else is a NEWER save, and it goes back to the host path at once (the file the Replace just put there, the older
-                # one, moves aside to $undo). The newest save is therefore always the live file; the older saves are kept and named, never deleted.
-                # r25 (adversary pass 29 A3, deny by default): an unreadable $older is NOT proof that it is the interleaved save (it used to read as 'is the interleaved save', so a newer
-                # save held open at that instant stayed unrestored while the message said it had been put back). Unreadable now takes the restore path below, whose Replace fails
-                # typed when the file really is held and names both files.
-                $olderIsWas = $false
-                $olderHash = $null; $olderTime = $null   # r25 pass 30 A1: the identity of the file the restore below will put back (kept to verify what the terminal Replace displaces)
-                try { $olderHash = Get-ImportBytesHash ([IO.File]::ReadAllBytes($older)); $olderTime = [IO.File]::GetLastWriteTimeUtc($older); $olderIsWas = ($olderHash -ceq (Get-ImportBytesHash $was) -and $olderTime -eq $wasTime) } catch { $olderIsWas = $false; $olderHash = $null }
-                if (-not $olderIsWas) {
-                    $undo = "$base.undo"
-                    if ($script:ImportBeforeUndoHook) { & $script:ImportBeforeUndoHook $Dest }   # r25 test seam: a save in the instant before this Replace
-                    try { [IO.File]::Replace($older, $Dest, $undo, $true) }
-                    catch { throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a newer save landed while the rollback ran and is kept at $older; putting it back failed: $($_.Exception.Message); an older save is at $Dest)" }
-                    # r25 (adversary pass 29 A3, pass 30 A1): this Replace is itself a window. What it displaced (now at $undo) must be the file that stood at the host path just
-                    # before it: the one the Replace above put there, which is the $aside content ($asideBytes / $asideTime, read above; NOT $was, which is a different file).
-                    # Anything else is a save that landed after the check, i.e. the NEWEST, and it goes back to the host path at once. Nothing is deleted: the file the second
-                    # Replace displaces is kept at $undo2 and named, and it is verified against the identity of what was restored ($olderHash / $olderTime): when it is not that
-                    # file, a still newer save landed in the instant of the restore and the message says so instead of claiming the newest is live.
-                    $undoIsPrev = $false
-                    try { $undoIsPrev = ((Get-ImportBytesHash ([IO.File]::ReadAllBytes($undo))) -ceq (Get-ImportBytesHash $asideBytes) -and [IO.File]::GetLastWriteTimeUtc($undo) -eq $asideTime) } catch { $undoIsPrev = $false }
-                    if (-not $undoIsPrev) {
-                        $undo2 = "$base.undo2"
-                        try { [IO.File]::Replace($undo, $Dest, $undo2, $true) }
-                        catch { throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a newest save landed in the instant of the restore and is kept at $undo; putting it back failed: $($_.Exception.Message); an older save is at $Dest)" }
-                        $undo2IsRestored = $false
-                        try { $undo2IsRestored = ($null -ne $olderHash -and (Get-ImportBytesHash ([IO.File]::ReadAllBytes($undo2))) -ceq $olderHash -and [IO.File]::GetLastWriteTimeUtc($undo2) -eq $olderTime) } catch { $undo2IsRestored = $false }
-                        if ($undo2IsRestored) { throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (saves landed while the rollback ran: the newest is live at $Dest again; the older save it displaced is kept at $undo2)" }
-                        throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (saves landed while the rollback ran: a further save landed in the instant of the restore; the file the restore displaced is kept at $undo2 and was NOT verified to be older than the live file at $Dest)"
-                    }
-                    throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (saves landed while the rollback ran: the newest is live at $Dest; the older save it displaced is kept at $undo)"
-                }
-            } finally { if ($h2) { $h2.Dispose() } }
-            # the displaced file is the older interleaved save read above (bytes AND time): superseded by the newer save, it is removed (proven). Anything else is kept.
-            $olderNote = "the older interleaved save is kept at $older"
-            try {
-                if ((Get-ImportBytesHash ([IO.File]::ReadAllBytes($older))) -ceq (Get-ImportBytesHash $was) -and [IO.File]::GetLastWriteTimeUtc($older) -eq $wasTime) {
-                    $rm = Remove-FileVerified $older
-                    $olderNote = $(if ($rm.Deleted) { 'the older interleaved save it superseded was removed' } else { "the older interleaved save could NOT be removed and is at $($rm.Path) ($($rm.Why))" })
-                }
-            } catch { $olderNote = "$olderNote (it could not be read back: $($_.Exception.Message))" }
-            throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a save landed while the rollback ran; it was put back at $Dest; $olderNote)"
+            [void]$h.Seek(0, [IO.SeekOrigin]::Begin)
+            $wHalf = [int][Math]::Floor($was.Length / 2)
+            $h.Write($was, 0, $wHalf)
+            if ($script:ImportRestoreWriteFaultHook) { & $script:ImportRestoreWriteFaultHook $Dest }
+            $h.Write($was, $wHalf, $was.Length - $wHalf)
+            $h.SetLength($was.Length)
+            $h.Flush($true)
+            [IO.File]::SetLastWriteTimeUtc($h.SafeFileHandle, $wasTime)
+            $back = Read-ImportHeldBytes $h
+            $backTime = [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle)
+            $wasHash = Get-ImportBytesHash $was; $backHash = Get-ImportBytesHash $back
+            if ($backHash -cne $wasHash -or $backTime -ne $wasTime) { throw "the host file read back as SHA-256 $backHash at $($backTime.ToString('o')), not the interleaved save's SHA-256 $wasHash at $($wasTime.ToString('o'))" }
+        } catch {
+            throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save is kept at $bak; restoring it through the held host file failed: $($_.Exception.Message))"
         }
-        $rm = Remove-FileVerified $aside
-        if (-not $rm.Deleted) { throw "IMPORT_ROLLBACK_BACKUP_NOT_DELETED $($rm.Path) (this run's displaced copy of $Dest could not be removed: $($rm.Why))" }
+        $h.Dispose(); $h = $null
+        $rm = Remove-FileVerified $bak
+        if (-not $rm.Deleted) { throw "IMPORT_ROLLBACK_BACKUP_NOT_DELETED $($rm.Path) (the interleaved save of $Dest was restored; its backup copy could not be removed: $($rm.Why))" }
         return 'changed'
     } catch {
         if ($_.Exception.Message -match '^IMPORT_[A-Z_]+ ') { throw }
@@ -3714,13 +3677,15 @@ $script:ImportWriteFaultHook = $null
 # Both stand for an editor saving in that instant. Always $null in a real run.
 $script:ImportBeforeSwapHook = $null
 $script:ImportAfterSwapHook = $null
-# Test seam for r15 (pass 12 A5): called with the destination path while the rollback holds its lock on the host file, right before the rollback's File.Replace. It stands
-# for an editor saving in that instant (an in-place write is refused by the lock; a rename-over save lands and must be put back). Always $null in a real run.
+# Test seams for the rollback (MINI3-CUTOVER-IMPORT-ROLLBACK-HANDLE-RENAME-1): ImportBeforeRollbackHook, ImportBeforeAsideRestoreHook and ImportBeforeUndoHook are called in
+# that order with the destination path while the restore holds the host file (FileShare.None), right before it writes the interleaved save back. Each stands for an editor's
+# save while the restore holds the host file (an in-place write, a rename-over, or a delete-then-rename): every shape is refused by the hold. ImportRestoreWriteFaultHook is
+# called halfway through the restore write; a throw stands for the disk failing. They MUST be initialised here (r19 pass 22 A6): the script runs under strict mode, and an
+# unset script variable read in the rollback throws. Always $null in a real run.
 $script:ImportBeforeRollbackHook = $null
-# r19 pass 22 A6: test seam, called right before the rollback's second Replace (an editor's rename-over save in that instant). It MUST be initialised here: the script runs under
-# strict mode, and an unset script variable read in the rollback threw before the newest save could be put back. Always $null in a real run.
 $script:ImportBeforeAsideRestoreHook = $null
-$script:ImportBeforeUndoHook = $null   # r25 test seam (pass 29 A3): the instant before the newest-save restore Replace
+$script:ImportBeforeUndoHook = $null
+$script:ImportRestoreWriteFaultHook = $null
 
 # r12 A3: the settings.json profile rewrite (VIRTUAL-TEN profile -> this profile) as ONE locked read-judge-write on the host file, the same discipline as
 # Copy-ImportFileLocked: the file is opened exclusively (FileShare.None), read, judged by Test-CredentialText, and written back through the SAME handle. It used to be
