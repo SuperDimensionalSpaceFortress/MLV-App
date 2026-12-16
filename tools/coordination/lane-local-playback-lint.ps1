@@ -372,7 +372,10 @@ function Get-LintClauses {
             # FP-2 (adversary 010bd2f8 A1): a restored prohibition stops at its first non-comma boundary (a closing bracket, a divider):
             # a source whose text holds one (RestoredStop) carries no restored prohibition onward ("Run MLVApp (graphics only, never start
             # the overlay) then locally." -- `locally` belongs to the outer launch)
-            if ($from.Restored -and ($from.RestoredStop -or -not (Test-CoveredPiece -Text $text -LaunchVerb $LaunchVerb -PlaybackWord $PlaybackWord -Incident $Incident -Locality $Locality))) {
+            # r2 fix 1 (adversary 2d708792 A1): the separator cut between the source and this clause counts too -- a divider the
+            # separator consumed ("..., never start the overlay - locally.") is a non-comma boundary as well
+            $gapStop = ($from.End -le $start) -and $boundaryRx.IsMatch($Sentence.Substring([int]$from.End, $start - [int]$from.End))
+            if ($from.Restored -and ($from.RestoredStop -or $gapStop -or -not (Test-CoveredPiece -Text $text -LaunchVerb $LaunchVerb -PlaybackWord $PlaybackWord -Incident $Incident -Locality $Locality))) {
                 # the restored origin stops here; the source's own negation travels as on master
                 $strong = $strong -or $fromOwn; $ownStrong = $ownStrong -or $fromOwn; $weak = $weak -or $from.Weak
             } else {
@@ -444,6 +447,9 @@ function Test-ComplementObject {
         $seen = $true
         $runEnd = $tm.Index + $tm.Length
     }
+    # r2 fix 1 (adversary 2d708792 A2): the run names ONE launch -- at most one executable / script / shell token -- so a second
+    # "<app>.exe <mode> <clip>" glued after the first is no part of the one prohibition the cut consumed
+    if (@((Get-LintRegex '(?i)\.(?:exe|ps1)(?![\w])|(?<![\w\-])(?:pwsh|powershell)(?![\w\-])').Matches($rest.Substring(0, $runEnd))).Count -gt 1) { return $false }
     # ... and, as before, the first of them opens the object (nothing but white space before it: "never start the <app>.exe" restores nothing)
     $first = -1
     foreach ($rx in @($playRx, $launcherRx)) {
@@ -512,13 +518,26 @@ function Test-RealSentenceStart {
     # a [string] parameter turns $null into '' -- an empty previous piece / line means none (no piece is ever empty: the caller skips them)
     param([string]$Piece, [string]$PrevPiece, [string]$PrevLine)
     if (-not (Get-LintRegex '\A\P{L}*\p{Lu}').IsMatch($Piece)) { return $false }
-    $abbrev = Get-LintRegex '(?:\A|\s)\P{L}*(?:(?:\p{L}\.)+|(?i:etc|vs|cf|viz|approx|incl|esp|al|fig|no|ca)\.)\P{L}*\z'
-    if ($PrevPiece) { return -not $abbrev.IsMatch($PrevPiece) }
+    if ($PrevPiece) { return -not (Test-AbbreviationEnd -Text $PrevPiece) }
     $pl = $PrevLine.Trim()
     if (-not $pl -or $pl -match '\A#{1,6}\s') { return $true }
-    $rsq = [string][char]0x2019; $rdq = [string][char]0x201D
-    if (-not (Get-LintRegex ('[.!?][\s"''`)\]}*_' + $rdq + $rsq + ']*\z')).IsMatch($pl)) { return $false }
-    return -not $abbrev.IsMatch($pl)
+    # r2 fix 1 (adversary 2d708792 A4): no unanchored scan over the line (a run of white space or closers was re-read from every start):
+    # trim the closers once, then read the last character
+    $core = $pl.TrimEnd([char[]]@(' ', "`t", '"', "'", '`', ')', ']', '}', '*', '_', [char]0x2019, [char]0x201D))
+    if (-not $core -or '.!?'.IndexOf($core[$core.Length - 1]) -lt 0) { return $false }
+    return -not (Test-AbbreviationEnd -Text $core)
+}
+
+# FP-2 r2 fix 1 (adversary 2d708792 A3, A4): the text ends in an abbreviation -- its LAST white-space token (found by one backward scan,
+# never a regex started at every white space) is letters-and-dots ("e.g.", "i.e."), a word of at most four letters and a dot ("ex.",
+# "etc.", "fig.", "Logs."), or a closed longer one ("approx."). Fail closed: a short last word reads as an abbreviation, so no real start.
+function Test-AbbreviationEnd {
+    param([string]$Text)
+    $t = $Text.TrimEnd()
+    $i = $t.Length - 1
+    while ($i -ge 0 -and -not [char]::IsWhiteSpace($t[$i])) { $i-- }
+    $tok = $t.Substring($i + 1)
+    return (Get-LintRegex '\A\P{L}*(?:(?:\p{L}\.)+|\p{L}{1,4}\.|(?i:approx|incl|resp|abbr|cont)\.)\P{L}*\z').IsMatch($tok)
 }
 
 # E2: the marker at $Index is the first thing of a contrast complement ("rather than locally", ", not on this host").
@@ -1047,7 +1066,9 @@ function Get-LintPatternSet {
     $nounLead = "(?i)\A\s*(?:${baseLead})\s+of${e}|${b}(?:$(ConvertTo-LintAlternation -Words @($lists.ComplementPredicateWords)))${e}"
     $negatedLead = "(?i)^\s*(?:${baseLead})${e}"
     # r2 fix 2 (adversary d90333f9 A2): the locality markers a tail after a non-comma boundary may not name (Test-InertTail)
-    $locality = "(?:$localMarker)|(?:$hostMarker)|(?:$hereMarker)"
+    # FP-2 r2 fix 1 (adversary 2d708792 A5): ANY reference to the local machine ($hostRef: "at this host", "to the hub", "localhost"), the
+    # same list that defeats a venue exemption, so an inert tail can never hide a local locus from the venue-defeater scan
+    $locality = "(?:$localMarker)|(?:$hostMarker)|(?:$hereMarker)|(?:$hostRef)"
     $tailGrammar = $null; $headGrammar = $null; $itemGrammar = $null
     if ($WithGrammars) {
     # r10: the closed allow-grammar of the strictly terminal E1 (Test-VenueTerminalTail), a whitelist tokenizer as ONE anchored regex.

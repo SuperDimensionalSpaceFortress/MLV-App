@@ -1563,8 +1563,9 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # (117 seeds in all).
 # LOCAL-PLAYBACK-LINT-HERE-FP-2 (design ruling: hosted CI red on 010bd2f8, LintDifferentialPinTests over MAX_PWSH_SPAWNS): - the 2
 # line-break KNOWN_GAP_PASS rows, which moved to the multi-line differential (HERE_FP_MULTILINE_ROWS; the corpus holds no line-break
-# text, pinned in test_the_corpus_row_count_is_pinned), + 11 guards (adversary 010bd2f8 A1-A5) = 39170 (derived by running the expression).
-DIFFERENTIAL_CORPUS_ROWS = 39170
+# text, pinned in test_the_corpus_row_count_is_pinned), + 11 guards (adversary 010bd2f8 A1-A5) = 39170 (derived by running the expression);
+# r2 fix 1 (adversary 2d708792 A1-A5): + 5 guards = 39175 (derived).
+DIFFERENTIAL_CORPUS_ROWS = 39175
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -4537,6 +4538,15 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("h1-fp2-a4-capital-after-an-abbreviation", "Double-click e.g. The MLVApp playback item that r19 left open here."),
         ("adv6-a5-all-capitals-relative-subject", "The MLVApp playback items that NEED kept open here."),
         ("h1-fp2-a5-all-capitals-modal-subject", "The MLVApp playback items that SHOULD left open here."),
+        # FP-2 r2 fix 1: adversary pass 2d708792 findings[].input verbatim (A1, A2, A3, A5; A4 is a SCALING_CLASSES row), and the short-word
+        # sibling of A3. Each PASSED on 2d708792 (run dir lane-LOCAL-PLAYBACK-LINT-HERE-FP-2-r2, rows2.json over lint-2d708792.ps1).
+        ("adv7-a1-divider-consumed-by-the-separator", "Run MLVApp, never start the overlay - locally."),
+        ("adv7-a2-two-launches-in-one-object-run",
+         "Review the logs, never launch MLVApp.exe --gui-smoke-playback take01.dat MLVApp.exe --gui-smoke-playback take02.dat."),
+        ("adv7-a3-unlisted-abbreviation", "Double-click, for ex. The MLVApp playback item that r19 left open here."),
+        ("h1-fp2f1-a3-short-word-before-the-lead", "Review Logs. The MLVApp playback item that r19 left open here."),
+        ("adv7-a5-local-locus-in-an-inert-tail",
+         "Run MLVApp.exe --gui-smoke-playback take01.dat on Bachelor and (graphics only, never start the overlay then stop) at this host."),
     )
     # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A4): guard rows that hold a line break. They are kept OUT of the single-line
     # differential corpus (a line-break text costs one extra pwsh per lint there: LintDifferentialPinTests.MAX_PWSH_SPAWNS) and run through
@@ -4616,6 +4626,10 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "Review the logs, never run where a desktop session exists, then run where a GUI desktop session exists."),
         ("mut-fp2-a4-real-sentence-start", "Double-click e.g. the MLVApp playback item that r19 left open here."),
         ("mut-fp2-a5-name-has-a-lower-case-letter", "The MLVApp playback items that NEED kept open here."),
+        # FP-2 r2 fix 1 (adversary 2d708792 A1, A2)
+        ("mut-fp2f1-a1-separator-gap-stops", "Run MLVApp, never start the overlay - locally."),
+        ("mut-fp2f1-a2-one-launch-per-run",
+         "Review the logs, never launch MLVApp.exe --gui-smoke-playback take01.dat MLVApp.exe --gui-smoke-playback take02.dat."),
     )
     # (guard label, exact text in the lint, its mutation, the MUTATION_REFUSE label the mutation must admit). Each text occurs exactly once.
     GUARD_MUTATIONS = (
@@ -4627,8 +4641,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("H2 base-form launch verbs only", "Where-Object { $_ -notmatch '(?:s|ing|ed)$' }", "Where-Object { $true }", "mut-h2-base-form-lead"),
         ("H2 exactly one launch verb", "return ($verbs.Count -eq 1)", "return ($verbs.Count -ge 1)", "mut-h2-one-launch-verb"),
         ("H2 a restored prohibition reaches a clean continuation only",
-         "if ($from.Restored -and ($from.RestoredStop -or -not (Test-CoveredPiece -Text $text",
-         "if ($false -and ($from.RestoredStop -or -not (Test-CoveredPiece -Text $text", "mut-h2-clean-continuation-only"),
+         "if ($from.Restored -and ($from.RestoredStop -or $gapStop -or -not (Test-CoveredPiece -Text $text",
+         "if ($false -and ($from.RestoredStop -or $gapStop -or -not (Test-CoveredPiece -Text $text", "mut-h2-clean-continuation-only"),
         ("H1 the discount belongs to the shape's own here", "$Discount.Here -eq $MarkerIndex", "$true", "mut-h1-the-shapes-own-here"),
         ("H2 every piece after the head is covered", "$clean = $covered", "$clean = $true", "mut-h2-clean-comma-pieces"),
         ("H2 an inherited prohibition keeps its restored origin", "; $restored = $restored -or [bool]$from.Restored", "",
@@ -4678,6 +4692,10 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("H1 a bare lead needs a real sentence start", " -and $items[$itemIndex].RealStart)", ")", "mut-fp2-a4-real-sentence-start"),
         ("H1 a relative-subject name holds a lower-case letter", "\\p{Lu}(?=[\\w'${rsq}\\-]*\\p{Ll})[\\w'${rsq}\\-]*", "\\p{Lu}[\\w'${rsq}\\-]*",
          "mut-fp2-a5-name-has-a-lower-case-letter"),
+        ("H2 a divider the separator consumed stops a restored prohibition", " -or $gapStop -or", " -or", "mut-fp2f1-a1-separator-gap-stops"),
+        ("H2 a direct-object run names one launch",
+         "if (@((Get-LintRegex '(?i)\\.(?:exe|ps1)(?![\\w])|(?<![\\w\\-])(?:pwsh|powershell)(?![\\w\\-])').Matches($rest.Substring(0, $runEnd))).Count -gt 1) { return $false }",
+         "", "mut-fp2f1-a2-one-launch-per-run"),
     )
     # A8 (adversary f60a64e1): a mutant that fails to load or evaluate reports 0 findings for every row, which would read as a kill. Each
     # mutant therefore also judges this control row, which every mutation leaves refused; a mutant that passes it proves nothing.
@@ -4797,6 +4815,10 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # (a sentence-prefix copy per clause)
         ("label-white-space", "'Status' + (' ' * $n) + 'Double-click the MLVApp playback item that r19 left open here.'"),
         ("status-clauses", "('This card closes the gui-smoke sibling that r19 left open here and ' * [int]($n / 66)) + 'done.'"),
+        # FP-2 r2 fix 1 (adversary 2d708792 A4): white space before the previous piece's last word (the abbreviation scan), and a previous
+        # line that is a long run of closers (the sentence-final scan): 118 / 256 / 1220 ms on 2d708792
+        ("prev-piece-white-space", "'Review' + (' ' * $n) + 'Logs. The MLVApp playback item that r19 left open here.'"),
+        ("prev-line-closers", "'Notes.' + (') ' * [int]($n / 2)) + \"`nThe MLVApp playback item that r19 left open here.\""),
     )
     SCALING_N = 4000
     SCALING_FLOOR_MS = 500.0

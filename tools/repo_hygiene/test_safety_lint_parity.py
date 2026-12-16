@@ -80,11 +80,12 @@ EXACT_PLAYBACK_DEFEATER_FAMILY_ROWS = {
 # number is a corpus change that a reviewer should see: adding a deny row to either suite means raising the matching number here in
 # the same commit; DELETING one fails this test. The floors above stay as the coarse lower bound.
 EXACT_DERIVED_HOOK_ROWS = 212      # DENY rows of test_mlv_never_authorized.CASES
-EXACT_DERIVED_PLAYBACK_ROWS = 6877  # must-refuse sentences of test_hub_vm_no_local_playback.py, deduplicated by (name, text): 211 + 5,807 non-fuzz RULE4_* rows
+EXACT_DERIVED_PLAYBACK_ROWS = 6882  # must-refuse sentences of test_hub_vm_no_local_playback.py, deduplicated by (name, text): 211 + 5,807 non-fuzz RULE4_* rows
 # + 758 of NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1 (RULE4_SPLIT_REFUSE 700, RULE4_SPLIT_SLASH_GUARDS 16, RULE4_SPLIT_SPAN_GUARDS 42)
 # + 90 of LOCAL-PLAYBACK-LINT-HERE-FP-1 (HERE_FP_GUARDS: the 89 GUARD_REFUSE rows of HereStatusAndNegatedComplementTests plus the one MUTATION_REFUSE
 #   row that is not among them; r1 55, r2 + 13 for adversary f040fb63 A1-A3, r2 fix 1 + 12 for adversary b233531b A1-A4, r2 fix 2 + 10
-#   for adversary d90333f9 A2-A5; LOCAL-PLAYBACK-LINT-HERE-FP-2 + 11 for adversary 010bd2f8 A1-A5, its line-break A4 rows live in the
+#   for adversary d90333f9 A2-A5; LOCAL-PLAYBACK-LINT-HERE-FP-2 + 11 for adversary 010bd2f8 A1-A5 and + 5 for adversary 2d708792
+#   A1-A5, its line-break A4 rows live in the
 #   class's MULTILINE_REFUSE, which is not derived)
 # r18 (hub ruling #3, amends #2): rows of #465's two seeded FUZZ tuples, left out of the derived corpus above, head AND baseline, by the
 # explicit list slp.PARITY_EXCLUDED_DIFFERENTIAL_TUPLES (parity cost: 12,018 rows did not finish in 1,198 s). Pinned so deleting one, or adding
