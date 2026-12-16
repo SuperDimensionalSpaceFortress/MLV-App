@@ -24,7 +24,20 @@ if ($latch.IsEmpty) {
     $wallGap = 0.0
     if ($g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) { $wall = [DateTime]::UtcNow.Ticks; $steadyLast = [double]$g['sw'].Elapsed.TotalMilliseconds; $wallGap = [Math]::Max(0.0, $steadyLast - $steady); $steady = $steadyLast; $capSeen = ($steady -ge [double]$g['capMs']) }
     $endSeen = ($g['endTicks'] -gt 0 -and ($wall -ge $g['endTicks'] -or (($g['endTicks'] - $wall) / 10000.0) -le $wallGap))
-    $why = $(if ($endSeen -and $capSeen) { $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) } elseif ($endSeen) { 'DEADLINE' } elseif ($capSeen) { 'TIMEOUT' } else { '' })
+    # (r6, adversary f4231a8c A4: both seen -> judged on BOTH bounds of the entry bracket [endMsAtEntry, + entryGapMs], narrowed by up to 4 fresh samples while the cap lies
+    # inside it, exactly as Get-DvLegSetPlanGateBothSeenWhy does; a sample that misses the interval (a stepped wall) or a cap still inside after 4 is the tie: DEADLINE)
+    $why = ''
+    if ($endSeen -and $capSeen) {
+        $cap = [double]$g['capMs']; $lo = [double]$g['endMsAtEntry']; $hi = $lo + [Math]::Max(0.0, [double]$g['entryGapMs'])
+        for ($try = 0; -not $why; $try++) {
+            if ($cap -lt $lo) { $why = 'TIMEOUT'; break }
+            if ($cap -ge $hi -or $try -eq 4) { $why = 'DEADLINE'; break }
+            $before = [double]$g['sw'].Elapsed.TotalMilliseconds; $w = [DateTime]::UtcNow.Ticks; $after = [double]$g['sw'].Elapsed.TotalMilliseconds
+            $room = ($g['endTicks'] - $w) / 10000.0
+            if ($before + $room -gt $hi -or $after + $room -lt $lo) { $why = 'DEADLINE'; break }
+            $lo = [Math]::Max($lo, $before + $room); $hi = [Math]::Min($hi, $after + $room)
+        }
+    } elseif ($endSeen) { $why = 'DEADLINE' } elseif ($capSeen) { $why = 'TIMEOUT' }
     if ($why) { $latch.Push($why) }
 }
 $latched = $latch.ToArray()

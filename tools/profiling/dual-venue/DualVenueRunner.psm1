@@ -3076,6 +3076,34 @@ function Get-DvLegSetPlanGateWallTicks {
     [DateTime]::UtcNow.Ticks
 }
 
+function Get-DvLegSetPlanGateBothSeenWhy {
+    <#
+    .SYNOPSIS
+    r6 (adversary f4231a8c A4): a look saw BOTH ends passed: which ran out first? The entry sample says only that the end lies, on the cap's clock, inside the kept bracket
+    [endMsAtEntry, endMsAtEntry + entryGapMs] (the wall was read somewhere between the bracket's two stopwatch reads); judging on its low bound alone named DEADLINE for a cap
+    that truly ran out up to the bracket's width first. The answer is given only when the cap lies outside that interval (below it: TIMEOUT; at or above it: DEADLINE). When it
+    lies inside, the interval is narrowed by up to 4 fresh samples (stopwatch, wall, stopwatch: each bounds the end by the same rule; a count, no sleep), and judged again after
+    each. A sample that does not overlap the interval (a wall clock stepped since entry, which the steady clock cannot see: DISTINGUISHED since r3) narrows nothing and ends the
+    narrowing. A cap still inside the interval after that is a tie within the interval's width, which names DEADLINE (the r3 tie rule).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $bothSeenCapMs = [double]$Gate['capMs']
+    $bothSeenLoMs = [double]$Gate['endMsAtEntry']
+    $bothSeenHiMs = $bothSeenLoMs + [Math]::Max(0.0, [double]$Gate['entryGapMs'])
+    for ($bothSeenTry = 0; $bothSeenTry -le 4; $bothSeenTry++) {
+        if ($bothSeenCapMs -lt $bothSeenLoMs) { return 'TIMEOUT' }
+        if ($bothSeenCapMs -ge $bothSeenHiMs -or $bothSeenTry -eq 4) { return 'DEADLINE' }
+        $bothSeenBeforeMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+        $bothSeenWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
+        $bothSeenAfterMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+        $bothSeenRoomMs = ([long]$Gate['endTicks'] - $bothSeenWallTicks) / [double][TimeSpan]::TicksPerMillisecond
+        if ($bothSeenBeforeMs + $bothSeenRoomMs -gt $bothSeenHiMs -or $bothSeenAfterMs + $bothSeenRoomMs -lt $bothSeenLoMs) { return 'DEADLINE' }
+        $bothSeenLoMs = [Math]::Max($bothSeenLoMs, $bothSeenBeforeMs + $bothSeenRoomMs)
+        $bothSeenHiMs = [Math]::Min($bothSeenHiMs, $bothSeenAfterMs + $bothSeenRoomMs)
+    }
+    'DEADLINE'
+}
+
 function Get-DvLegSetPlanGateLook {
     <#
     .SYNOPSIS
@@ -3108,7 +3136,8 @@ function Get-DvLegSetPlanGateLook {
     }
     $lookEndSeen = ($lookEndTicks -gt 0 -and ($lookWallTicks -ge $lookEndTicks -or (($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond) -le $lookWallGapMs))
     # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
-    $lookWhy = $(if ($lookEndSeen -and $lookCapSeen) { $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
+    # r6 (adversary f4231a8c A4): judged on BOTH bounds of the kept entry bracket, narrowed by fresh samples when the cap lies inside it (Get-DvLegSetPlanGateBothSeenWhy)
+    $lookWhy = $(if ($lookEndSeen -and $lookCapSeen) { Get-DvLegSetPlanGateBothSeenWhy -Gate $Gate }
         elseif ($lookEndSeen) { 'DEADLINE' } elseif ($lookCapSeen) { 'TIMEOUT' } else { '' })
     $lookLeftMs = [double]$Gate['capMs'] - $lookSteadyMs
     if ($lookEndTicks -gt 0) { $lookLeftMs = [Math]::Min($lookLeftMs, ($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond - $lookWallGapMs) }

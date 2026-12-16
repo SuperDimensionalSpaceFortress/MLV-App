@@ -8050,6 +8050,52 @@ exit 0
                     self.assertEqual(row["why"], "DEADLINE" if x <= 0.5 else "", row)
                     self.assertAlmostEqual(float(row["left"]), max(0.0, x - 0.5) if x > 0.5 else 0.0, places=3)
 
+    # r6 (adversary f4231a8c A4): each row below is RED on a6a2580df.
+    R6_A4_TRUE_ENDS = (119965.0, 119990.0, 119999.5, 120000.0, 120000.5, 120010.0, 120040.0)
+    R6_A4_SAMPLE_AT = (1.0, 21.0, 41.1)   # where in the kept entry bracket [1, 41.1] ms the wall was truly sampled
+
+    def test_legset_planner_r6_a4_both_seen_names_the_end_that_truly_ran_out_first_sweep(self) -> None:
+        """TIMING_SWEEP. RED on a6a2580df (adversary f4231a8c A4: with both ends seen at one look, the end was projected from the LOW bound of the kept entry bracket only,
+        so a wide bracket [1, 41.1] ms whose wall sample truly came at 41 ms projected the end 40 ms early, and a cap of 120000 ms that ran out first (true end 120010 ms)
+        read DEADLINE: the chain's usage exit 2 became exit 3). Swept with a fake stopwatch and a fake wall that agree: the true end {119965 .. 120040} ms around the 120000 ms
+        cap, x where in the bracket the wall was truly sampled {1, 21, 41.1} ms; the look comes at 120050 ms. TIMEOUT iff the cap ran out strictly first (a tie is DEADLINE).
+        Controls: a wall stepped 60 s forward at the look cannot narrow the bracket (no sample agrees with it), so the entry bracket's own answer stands: TIMEOUT when the cap
+        lies below the bracket, DEADLINE when it lies at or above it, and DEADLINE (the tie rule) inside it."""
+        rows = []
+        for true_end in self.R6_A4_TRUE_ENDS:
+            for at in self.R6_A4_SAMPLE_AT:
+                rows.append((true_end, 1.0 + (true_end - at), 0.0, "TIMEOUT" if true_end > 120000.0 else "DEADLINE"))
+        for lo, want in ((120001.0, "TIMEOUT"), (120000.0, "DEADLINE"), (119970.0, "DEADLINE"), (119950.0, "DEADLINE")):
+            rows.append((120010.0, lo, 60000.0, want))
+        cells = ", ".join(f"@({te!r}, {lo!r}, {step!r})" for te, lo, step, _ in rows)
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R4_FAKE_WALL +
+                  "  $end = [DateTime]::UtcNow.AddDays(1).Ticks\n"
+                  "  $out = foreach ($c in @(" + cells + ")) { $te = [double]$c[0]; $lo = [double]$c[1]; $step = [double]$c[2]\n"
+                  "    $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddDays(2)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "    $g['endTicks'] = $end; $g['endMsAtEntry'] = $lo; $g['entryGapMs'] = 40.1\n"
+                  "    $g['sw'] = [pscustomobject]@{ Elapsed = [TimeSpan]::FromTicks([long](120050.0 * 10000)) }\n"
+                  "    $g['wallClock'] = New-R4FakeWall @([long]$end + [long]((120050.0 - $te + $step) * 10000))\n"
+                  "    Test-DvLegSetPlanGate -Gate $g }\n"
+                  "  @($out) -join ',' }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        self.assertEqual(proc.stdout.strip(), ",".join(r[3] for r in rows), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r6_a4_the_workers_load_check_judges_both_bounds_of_the_bracket(self) -> None:
+        """RED on a6a2580df (adversary f4231a8c A4 sibling, DvLegSetPlanHost.psm1's worker load check: the same one-bound projection). The worker cannot call the module's look
+        before the module is loaded, so its inline rule judges the bracket's high bound too (entryGapMs) and narrows it with its own samples, as
+        Get-DvLegSetPlanGateBothSeenWhy does; the look names that function and no longer the one-bound rule."""
+        host = (DV / "DvLegSetPlanHost.psm1").read_text(encoding="utf-8")
+        worker = host[host.index("$script:LegSetPlanWorkerScript = @'"):host.index("'@")]
+        code = "\n".join(l for l in worker.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("$g['entryGapMs']", code)
+        self.assertNotIn("$(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' })", code)
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        look = runner[runner.index("function Get-DvLegSetPlanGateLook {"):]
+        look = "\n".join(l for l in look[:look.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("Get-DvLegSetPlanGateBothSeenWhy -Gate $Gate", look)
+        self.assertNotIn("[double]$Gate['endMsAtEntry']) { 'TIMEOUT' }", look)
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
