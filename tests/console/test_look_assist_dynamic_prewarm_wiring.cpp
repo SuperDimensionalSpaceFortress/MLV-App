@@ -11,6 +11,8 @@
 #include <QStringList>
 #include <QTextStream>
 
+#include <cstdint>
+
 namespace
 {
 
@@ -44,7 +46,21 @@ QString stripPrewarmWiringComments(const QString & source, bool blankLiterals)
         const QChar c = source.at(i);
         const QChar next = (i + 1 < n) ? source.at(i + 1) : QChar();
         if (c == QLatin1Char('/') && next == QLatin1Char('/')) {
-            while (i < n && source.at(i) != QLatin1Char('\n')) ++i;
+            // A backslash that ends a line splices the next line into the comment (translation phase 2; GCC also allows spaces or
+            // tabs between the backslash and the newline). Each spliced newline is kept, so line numbers stay put (adversary r3
+            // pass on 5c750690, A1).
+            const int start = i;
+            i += 2;
+            while (i < n) {
+                if (source.at(i) == QLatin1Char('\n')) {
+                    int k = i - 1;
+                    while (k > start + 1 && (source.at(k) == QLatin1Char(' ') || source.at(k) == QLatin1Char('\t')
+                                             || source.at(k) == QLatin1Char('\r'))) --k;
+                    if (k <= start + 1 || source.at(k) != QLatin1Char('\\')) break;
+                    out += QLatin1Char('\n');
+                }
+                ++i;
+            }
             out += QLatin1Char(' ');
             continue;
         }
@@ -166,6 +182,126 @@ TEST(LookAssistDynamic, PrewarmWiringReadsCodeOnly)
     ASSERT_TRUE(literals.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
     ASSERT_EQ(literals.size(), code.size());
     ASSERT_EQ(literals.indexOf(QStringLiteral("y();")), code.indexOf(QStringLiteral("y();")));
+}
+
+TEST(LookAssistDynamic, PrewarmWiringLineCommentSpliceIsAComment)
+{
+    // Adversary r3 pass on 5c750690, A1, its literal input: "// disabled \" and a newline right before the sampler call. Line
+    // splicing (translation phase 2) joins the next line to the comment, so the call is commented out and must not be code.
+    const QString spliced = QStringLiteral(
+        "a();\n// disabled \\\nprewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::SampleComplete, true );\nb();\n");
+    const QString code = stripPrewarmWiringComments(spliced, true);
+    ASSERT_FALSE(code.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
+    ASSERT_TRUE(code.contains(QStringLiteral("a();")));
+    ASSERT_TRUE(code.contains(QStringLiteral("b();")));
+    ASSERT_EQ(4, static_cast<int>(code.count(QLatin1Char('\n'))));
+    ASSERT_EQ(code.size(), stripPrewarmWiringComments(spliced, false).size());
+
+    // GCC also splices when only spaces or tabs follow the backslash; a chain of splices continues the comment; a backslash that
+    // is not the last character of its line splices nothing.
+    const QString variants = QStringLiteral(
+        "// one \\ \t\nc1();\n// two \\\nc2(); \\\nc3();\nk1();\n// path C:\\dir\\x y\nk2();\n// \\\n\nk3();\n");
+    const QString v = stripPrewarmWiringComments(variants, true);
+    ASSERT_FALSE(v.contains(QStringLiteral("c1();")));
+    ASSERT_FALSE(v.contains(QStringLiteral("c2();")));
+    ASSERT_FALSE(v.contains(QStringLiteral("c3();")));
+    ASSERT_TRUE(v.contains(QStringLiteral("k1();")));
+    ASSERT_TRUE(v.contains(QStringLiteral("k2();")));
+    ASSERT_TRUE(v.contains(QStringLiteral("k3();")));
+    ASSERT_EQ(static_cast<int>(variants.count(QLatin1Char('\n'))), static_cast<int>(v.count(QLatin1Char('\n'))));
+}
+
+TEST(LookAssistDynamic, PrewarmWiringStripperMatchesAConstructedOracleOnGeneratedSources)
+{
+    // Property test (FIX-ROUND-CLASS-SWEEP-1 item 4, a lexer defect): generated sources built from segments whose kind is known
+    // by construction. The oracle is the construction: every kN token is code (exactly once in the code view), every cN token is
+    // inside a comment (absent from both views), every lN token is inside a string literal (absent from the code view, once in
+    // the literal view). Segments cover line comments with 0-3 splices (with and without spaces after the backslash), a
+    // mid-line backslash, block comments, string literals holding comment openers and an escaped quote, and a '\\' literal.
+    // Both views keep every newline and have the same length.
+    uint32_t state = 0x9E3779B9u;
+    const auto rnd = [&state]( uint32_t m ) {
+        state = state * 1664525u + 1013904223u;
+        return ( state >> 8 ) % m;
+    };
+    int id = 0;
+    for (int program = 0; program < 3000; ++program) {
+        QString src;
+        QStringList codeTokens;
+        QStringList commentTokens;
+        QStringList literalTokens;
+        const auto tok = [&id]( char kind ) {
+            return QString(QChar::fromLatin1(kind)) + QString::number(++id) + QStringLiteral("_();");
+        };
+        const int segments = 1 + static_cast<int>(rnd(10));
+        for (int s = 0; s < segments; ++s) {
+            switch (rnd(6)) {
+            case 0: {
+                const QString k = tok('k');
+                codeTokens << k;
+                src += k + QLatin1Char('\n');
+                break;
+            }
+            case 1: {
+                const QString c = tok('c');
+                commentTokens << c;
+                src += QStringLiteral("// ") + c;
+                const int splices = static_cast<int>(rnd(4));
+                for (int j = 0; j < splices; ++j) {
+                    const QString cj = tok('c');
+                    commentTokens << cj;
+                    src += QStringLiteral(" \\") + (rnd(2) ? QStringLiteral(" \t") : QString()) + QLatin1Char('\n') + cj;
+                }
+                src += QLatin1Char('\n');
+                break;
+            }
+            case 2: {
+                const QString c = tok('c');
+                const QString k = tok('k');
+                commentTokens << c;
+                codeTokens << k;
+                src += QStringLiteral("// ") + c + QStringLiteral(" a\\b\n") + k + QLatin1Char('\n');
+                break;
+            }
+            case 3: {
+                const QString c1 = tok('c');
+                const QString c2 = tok('c');
+                const QString k = tok('k');
+                commentTokens << c1 << c2;
+                codeTokens << k;
+                src += QStringLiteral("/* ") + c1 + QStringLiteral(" \\\n") + c2 + QStringLiteral(" */ ") + k + QLatin1Char('\n');
+                break;
+            }
+            case 4: {
+                const QString l = tok('l');
+                const QString k = tok('k');
+                literalTokens << l;
+                codeTokens << k;
+                src += QStringLiteral("s = \"// ") + l + QStringLiteral(" /* \\\" \"; ") + k + QLatin1Char('\n');
+                break;
+            }
+            default: {
+                const QString k = tok('k');
+                codeTokens << k;
+                src += QStringLiteral("c = '\\\\'; ") + k + QLatin1Char('\n');
+                break;
+            }
+            }
+        }
+        const QString code = stripPrewarmWiringComments(src, true);
+        const QString literals = stripPrewarmWiringComments(src, false);
+        ASSERT_EQ(code.size(), literals.size());
+        ASSERT_EQ(static_cast<int>(src.count(QLatin1Char('\n'))), static_cast<int>(code.count(QLatin1Char('\n'))));
+        for (const QString & k : codeTokens) ASSERT_EQ(1, static_cast<int>(code.count(k)));
+        for (const QString & c : commentTokens) {
+            ASSERT_FALSE(code.contains(c));
+            ASSERT_FALSE(literals.contains(c));
+        }
+        for (const QString & l : literalTokens) {
+            ASSERT_FALSE(code.contains(l));
+            ASSERT_EQ(1, static_cast<int>(literals.count(l)));
+        }
+    }
 }
 
 TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)

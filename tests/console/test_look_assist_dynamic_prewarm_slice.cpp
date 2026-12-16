@@ -79,6 +79,39 @@ std::vector<Tuple> singlePassReference( Slicer::TupleAt tupleAt )
     return env.built;
 }
 
+// A model of m_dynamicGpuConfigCache (MainWindow::dynamicGpuConfigForTuple): capacity 256, one entry per tuple, least recently
+// USED evicted. keys is kept in use order (oldest first): a hit moves its key to the back, as production re-stamps lastUse on a
+// hit, and a miss at capacity drops the front, the smallest lastUse (adversary r3 pass on 5c750690, A2). lookup returns true when
+// it builds (a miss).
+struct ResidencyModel
+{
+    static constexpr size_t kCapacity = 256u; // kDynamicGpuConfigCacheCapacity
+    std::vector<uint64_t> keys;
+    int evictions = 0;
+    bool lookup( const Tuple &t )
+    {
+        const uint64_t k = dynamic_prewarm::tupleKey( t );
+        const auto hit = std::find( keys.begin(), keys.end(), k );
+        if( hit != keys.end() )
+        {
+            keys.erase( hit );
+            keys.push_back( k );
+            return false;
+        }
+        if( keys.size() >= kCapacity )
+        {
+            keys.erase( keys.begin() );
+            ++evictions;
+        }
+        keys.push_back( k );
+        return true;
+    }
+    bool resident( const Tuple &t ) const
+    {
+        return std::find( keys.begin(), keys.end(), dynamic_prewarm::tupleKey( t ) ) != keys.end();
+    }
+};
+
 } // namespace
 
 TEST(LookAssistDynamic, PrewarmWhilePlayingIsTimeSlicedAndResumesToTheSameTuplesAsOnePass)
@@ -475,23 +508,7 @@ TEST(LookAssistDynamic, PrewarmSlicesInterleavedWithRenderLookupsKeepTheOnePassR
     // m_dynamicGpuConfigCache (capacity 256, LRU, same entry per tuple; the render path quantizes while Play is checked, so it
     // asks for walk tuples) ends every interleaving with the same resident set as the one-shot pass and never evicts, because the
     // prewarm stops at capacity - 8. The adversary's input: 4 frames, curve 0:0;2:20, the first draw requests frame 2.
-    struct ModelCache
-    {
-        std::vector<uint64_t> keys;
-        int evictions = 0;
-        bool lookup( const Tuple &t )
-        {
-            const uint64_t k = dynamic_prewarm::tupleKey( t );
-            if( std::find( keys.begin(), keys.end(), k ) != keys.end() ) return false;
-            if( keys.size() >= 256u )
-            {
-                keys.erase( keys.begin() );
-                ++evictions;
-            }
-            keys.push_back( k );
-            return true;
-        }
-    };
+    using ModelCache = ResidencyModel;
     const auto smallCurve = []( int frame ) {
         Tuple t;
         t.exposure = std::min( frame, 2 ) * 10; // curve 0:0;2:20 over 4 frames: the walk visits 0, 10, 20
@@ -544,6 +561,94 @@ TEST(LookAssistDynamic, PrewarmSlicesInterleavedWithRenderLookupsKeepTheOnePassR
             ASSERT_TRUE( expected == got );
             ASSERT_EQ( 0, cache.evictions );
             ASSERT_EQ( 0, base.evictions );
+        }
+    }
+}
+
+TEST(LookAssistDynamic, PrewarmResidencyModelEvictsLikeTheProductionLru)
+{
+    // Adversary r3 pass on 5c750690, A2, its literal input: T[i] = {0, 2000+25*i, 0}; look up T[0]..T[255], then T[0] (a hit),
+    // then T[256] = {0, 8400, 0}. Production stamps lastUse on a hit (MainWindow.cpp dynamicGpuConfigForTuple) and replaces the
+    // entry with the smallest lastUse, so T[1] goes and T[0] stays.
+    const auto T = []( int i ) {
+        Tuple t;
+        t.exposure = 0;
+        t.temperature = 2000 + 25 * i;
+        t.tint = 0;
+        return t;
+    };
+    {
+        ResidencyModel model;
+        for( int i = 0; i < 256; ++i ) ASSERT_TRUE( model.lookup( T( i ) ) );
+        ASSERT_FALSE( model.lookup( T( 0 ) ) );
+        ASSERT_TRUE( model.lookup( T( 256 ) ) );
+        ASSERT_EQ( 8400, T( 256 ).temperature );
+        ASSERT_TRUE( model.resident( T( 0 ) ) );
+        ASSERT_FALSE( model.resident( T( 1 ) ) );
+        ASSERT_TRUE( model.resident( T( 256 ) ) );
+        ASSERT_EQ( 1, model.evictions );
+    }
+
+    // Differential over generated lookup streams (FIX-ROUND-CLASS-SWEEP-1 item 4): an independent oracle written in the
+    // production shape (an entry per tuple with a lastUse stamp from one counter, a hit re-stamps, a miss at capacity replaces
+    // the smallest stamp) must agree with the model on every lookup's hit/miss and on the resident set after it. Streams draw
+    // from 200 to 600 distinct tuples so both sides of the capacity are covered, with a bias toward recently used tuples.
+    struct Oracle
+    {
+        struct Entry
+        {
+            uint64_t key;
+            uint64_t lastUse;
+        };
+        std::vector<Entry> entries;
+        uint64_t counter = 0;
+        bool lookup( uint64_t key )
+        {
+            for( Entry &e : entries )
+            {
+                if( e.key == key )
+                {
+                    e.lastUse = ++counter;
+                    return false;
+                }
+            }
+            const Entry fresh{ key, ++counter };
+            if( entries.size() < ResidencyModel::kCapacity )
+            {
+                entries.push_back( fresh );
+                return true;
+            }
+            auto oldest = std::min_element( entries.begin(), entries.end(),
+                                            []( const Entry &a, const Entry &b ) { return a.lastUse < b.lastUse; } );
+            *oldest = fresh;
+            return true;
+        }
+    };
+    uint32_t state = 0x2545F491u;
+    const auto rnd = [&state]( uint32_t m ) {
+        state = state * 1664525u + 1013904223u;
+        return ( state >> 8 ) % m;
+    };
+    for( int stream = 0; stream < 40; ++stream )
+    {
+        const int distinct = 200 + static_cast<int>( rnd( 401 ) );
+        ResidencyModel model;
+        Oracle oracle;
+        std::vector<int> recent;
+        for( int n = 0; n < 1500; ++n )
+        {
+            int i = static_cast<int>( rnd( static_cast<uint32_t>( distinct ) ) );
+            if( !recent.empty() && rnd( 3 ) == 0 ) i = recent[recent.size() - 1 - rnd( static_cast<uint32_t>( std::min<size_t>( recent.size(), 16 ) ) )];
+            recent.push_back( i );
+            const bool modelBuilt = model.lookup( T( i ) );
+            const bool oracleBuilt = oracle.lookup( dynamic_prewarm::tupleKey( T( i ) ) );
+            ASSERT_EQ( oracleBuilt, modelBuilt );
+            std::vector<uint64_t> got = model.keys;
+            std::vector<uint64_t> expected;
+            for( const Oracle::Entry &e : oracle.entries ) expected.push_back( e.key );
+            std::sort( got.begin(), got.end() );
+            std::sort( expected.begin(), expected.end() );
+            ASSERT_TRUE( expected == got );
         }
     }
 }
