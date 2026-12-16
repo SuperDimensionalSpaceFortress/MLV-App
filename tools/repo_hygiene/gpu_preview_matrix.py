@@ -8,8 +8,8 @@ session writes (schema ``mlvapp.preview-presentation-evidence.v1``, docs/gpu-pre
 row from the presentation records, and writes the rows. Every rule below refuses; nothing is inferred or defaulted.
 
 What a row binds, per presentation: the presented serial (painted on screen, never a superseded or offscreen one), the
-original frame number (bounded by the consented clip's own frame count), the pseudonymous clip token (sha256 of the
-clip's MLVI header block, recomputed here from bytes whose sha256 matched the frozen consent table), the actual
+original frame number (bounded by the consented clip's own frame count), the pseudonymous clip token (a sha256 over
+every part's length and sha256, recomputed here from the very bytes that matched the frozen consent table), the actual
 presented scale, the backend, route and fallback/clamp reason, the scoped processing and capture readback counters, and
 a digest of the displayed video pixels at the display size that RAWI x getMlvAspectRatio implies (recomputed here from
 the clip's own RAWI/RAWC, independently of the app).
@@ -34,6 +34,7 @@ Exit codes: 0 all 24 rows proven; 1 refused or partial (the output, when it can 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -41,6 +42,7 @@ import math
 import os
 import re
 import secrets
+import stat
 import struct
 import subprocess
 import sys
@@ -88,8 +90,17 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX32 = re.compile(r"[0-9a-f]{32}")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 REASON = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
-SESSION_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,47}\.jsonl")
-SAFE = re.compile(r"[A-Za-z0-9_.:-]{0,80}")
+# Session file names are a closed vocabulary, never operator free text: main-s<scale> is the readback-using process
+# (cold, warm, seek, pause, aba), noreadback-s<scale> the separate no-readback process; -<n> marks a further attempt.
+SESSION_NAME = re.compile(r"(main|noreadback)-s([1248])(?:-([1-9][0-9]?))?\.jsonl")
+CHALLENGE_NAME = re.compile(SESSION_NAME.pattern[:-len(r"\.jsonl")] + r"\.jsonl\.challenge\.json")
+# What a refusal may echo: a short token with no path, drive, extension or space separator in it.
+SAFE = re.compile(r"[A-Za-z0-9_-]{0,64}")
+# An output leaf: no trailing dot or space, no stream or drive separator, no Windows device name.
+OUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z0-9]{1,8})?")
+DEVICE_NAME = re.compile(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?")
+REQUEST_CASES = ("mesh", "export", "preview")
+ATTEMPTS = (1, 2, 3)
 END_LINE = re.compile(rb'(\{.*),"stream_sha256":"([0-9a-f]{64})"\}', re.S)
 UINT32 = 2 ** 32 - 1
 
@@ -143,6 +154,49 @@ def _no_duplicate_keys(pairs):
 
 def _loads(text: str):
     return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
+
+
+# --------------------------------------------------------------------------------------------- plain-file reads
+
+def _ident(st: os.stat_result) -> tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _plain_stat(path: Path, code: str, what: str, single_name: bool = True) -> os.stat_result:
+    """The path itself (never what a link points at) is a regular file that is not, and does not resolve to, anything
+    under an approved directory; with ``single_name`` it has no second name (a hard link from approved/ would let a
+    read reach a protected file through an innocent-looking path). Missing or unreadable refuses with ``code``."""
+    _not_approved(path, what)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise Refusal(code, f"{what} is missing or unreadable") from None
+    refuse(stat.S_ISREG(st.st_mode) and not getattr(st, "st_reparse_tag", 0), "SELF_SIGNED",
+           f"{what} is a link or not a plain file")
+    refuse(not single_name or st.st_nlink == 1, "SELF_SIGNED", f"{what} has a second name (hard link)")
+    refuse(os.path.normcase(str(path.resolve())) == os.path.normcase(str(path.parent.resolve() / path.name)),
+           "SELF_SIGNED", f"{what} resolves elsewhere")
+    return st
+
+
+@contextlib.contextmanager
+def _open_plain(path: Path, code: str, what: str, single_name: bool = True):
+    """Open a file checked by ``_plain_stat`` and prove the open handle is that same file (no swap in between)."""
+    before = _plain_stat(path, code, what, single_name)
+    try:
+        fh = open(path, "rb")
+    except OSError:
+        raise Refusal(code, f"{what} is missing or unreadable") from None
+    with fh:
+        now = os.fstat(fh.fileno())
+        refuse(_ident(now) == _ident(before) and (not single_name or now.st_nlink == 1), "SELF_SIGNED",
+               f"{what} changed identity while it was opened")
+        yield fh
+
+
+def _read_plain(path: Path, code: str, what: str) -> bytes:
+    with _open_plain(path, code, what) as fh:
+        return fh.read()
 
 
 # --------------------------------------------------------------------------------------------- display dimensions
@@ -210,7 +264,6 @@ def _mlvi(data: bytes) -> tuple[int, int]:
 def parse_clip_header(data: bytes) -> dict:
     """MLVI, RAWI and RAWC from the leading blocks. Every field is read inside its own declared block."""
     mlvi_size, frames = _mlvi(data)
-    token = hashlib.sha256(b"mlvapp.preview-clip.v1\0" + data[:mlvi_size]).hexdigest()[:16]
     rawi = rawc = None
     off = mlvi_size
     while off + 16 <= len(data) and (rawi is None or rawc is None):
@@ -231,14 +284,22 @@ def parse_clip_header(data: bytes) -> dict:
     refuse(rawi is not None, "BAD_CLIP", "no RAWI before the first frame")
     aspect = mlv_aspect_ratio(rawc)
     width, height = display_dims(rawi["width"], rawi["height"], aspect)
-    return {"token": token, "rawi_width": rawi["width"], "rawi_height": rawi["height"], "aspect": aspect,
+    return {"rawi_width": rawi["width"], "rawi_height": rawi["height"], "aspect": aspect,
             "display_width": width, "display_height": height, "frames": frames}
 
 
+def clip_token(parts: list[tuple[int, str]]) -> str:
+    """The pseudonymous clip identity: bound to the WHOLE verified content, every part's length and sha256 in order,
+    never to a header prefix that a different file can share. The emitter computes it from the bytes it opened."""
+    text = "".join(f"{int(length)}:{str(sha).lower()}\n" for length, sha in parts)
+    return hashlib.sha256(b"mlvapp.preview-clip.v2\0" + text.encode("ascii")).hexdigest()[:16]
+
+
 def _hash_with_prefix(path: Path) -> tuple[int, str, bytes]:
-    """One read of the whole file: its length, sha256 and leading bytes, all from the same stream."""
+    """One read of the whole file: its length, sha256 and leading bytes, all from the same stream, through a handle
+    proven to be the plain file that was checked (never a link, never under approved)."""
     digest, length, prefix = hashlib.sha256(), 0, bytearray()
-    with open(path, "rb") as fh:
+    with _open_plain(path, "FOOTAGE_NOT_VERIFIED", "a clip part", single_name=False) as fh:
         while True:
             chunk = fh.read(1 << 20)
             if not chunk:
@@ -262,21 +323,28 @@ def verified_clip(clip_id: str, parts: list[Path], table=None) -> dict:
     """The protected content check (tools/gates/verify_consented_footage.py) over every part BEFORE the clip is read;
     then each part is read once more as one stream whose length and sha256 must equal the frozen table's, and the
     header, token and frame count come from those very bytes. ``table`` exists for fixture tests."""
+    shown = _show(clip_id)
+    for part in parts:
+        _plain_stat(part, "FOOTAGE_NOT_VERIFIED", "a clip part", single_name=False)   # before the gate reads it
     gate = _gates_module()
     table = gate.load_consent_table() if table is None else table
     result = gate.verify(clip_id, [str(p) for p in parts], table=table)
-    refuse(result.ok, "FOOTAGE_NOT_VERIFIED", f"{clip_id} content check {_show(result.status)}")
-    header, frames = None, 0
-    for index, (part, expected) in enumerate(zip(parts, table["clips"][clip_id])):
+    refuse(result.ok, "FOOTAGE_NOT_VERIFIED", f"{shown} content check {_show(result.status)}")
+    expected_parts = list(table["clips"][clip_id])
+    refuse(len(expected_parts) == len(parts), "FOOTAGE_NOT_VERIFIED", f"{shown} part count")
+    header, frames, verified = None, 0, []
+    for index, (part, expected) in enumerate(zip(parts, expected_parts)):
         length, sha, prefix = _hash_with_prefix(part)
         refuse(length == expected[0] and sha == str(expected[1]).lower(), "FOOTAGE_NOT_VERIFIED",
-               f"{clip_id} part {index} changed after its content check")
+               f"{shown} part {index} changed after its content check")
+        verified.append((length, sha))
         if index == 0:
             header = parse_clip_header(prefix)
         part_frames = _mlvi(prefix)[1]
-        refuse(part_frames > 0, "BAD_CLIP", f"{clip_id} part {index} declares no frames")
+        refuse(part_frames > 0, "BAD_CLIP", f"{shown} part {index} declares no frames")
         frames += part_frames
     header["frames"] = frames
+    header["token"] = clip_token(verified)
     return header
 
 
@@ -290,22 +358,35 @@ def _git_env() -> dict:
     return env
 
 
-def committed_consent(repo: Path = REPO) -> dict:
+def committed_consent(repo: Path | None = None) -> dict:
     """The consent registry exactly as committed at HEAD of the producer's own checkout (the dual-venue runner's rule):
     never the working copy and never a caller-chosen repository."""
+    repo = REPO if repo is None else repo
     raw = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "show", "HEAD:" + CONSENT_PATH],
                                   timeout=30, env=_git_env(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    work = (repo / CONSENT_PATH).read_bytes()
+    work = _read_plain(repo / CONSENT_PATH, "CONSENT_NOT_COMMITTED", "the consent registry")
     refuse(raw.replace(b"\r\n", b"\n") == work.replace(b"\r\n", b"\n"), "CONSENT_NOT_COMMITTED",
            "working copy of the consent registry differs from HEAD")
     data = _loads(raw.decode("utf-8"))
     refuse(isinstance(data, dict) and data.get("schema") == CONSENT_SCHEMA and isinstance(data.get("records"), list),
            "CONSENT_NOT_COMMITTED", "the consent registry is not the dual-venue consent schema")
+    _registry_shape(data)
     return data
 
 
+def _registry_shape(registry: dict) -> None:
+    """DualVenueRunner's registry rule: a null record or a record that is not exactly the six keys voids the registry
+    (it is not skipped), and every record's recordedUtc is a full timestamp."""
+    for rec in registry.get("records") or []:
+        refuse(isinstance(rec, dict) and set(rec) == CONSENT_RECORD_KEYS and _timestamp(rec.get("recordedUtc")),
+               "CONSENT_NOT_COMMITTED", "a consent record is null, not exactly the record keys, or not timestamped")
+
+
+UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})")
+
+
 def _timestamp(value) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or UTC_STAMP.fullmatch(value) is None:
         return False
     try:
         datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -319,6 +400,10 @@ def require_consent(registry: dict, host: str, clip_id: str) -> None:
     removed) for THIS venue and clip, hashing to its ownerLineSha256, with a timestamp -- DualVenueRunner's rule."""
     refuse(clip_id in CONSENTED_CLIPS, "CLIP_NOT_APPROVED", f"{_show(clip_id)} is not one of {CONSENTED_CLIPS}")
     refuse(registry.get("schema") == CONSENT_SCHEMA, "CLIP_NOT_APPROVED", "the registry is not the consent schema")
+    try:
+        _registry_shape(registry)
+    except Refusal:
+        raise Refusal("CLIP_NOT_APPROVED", "the registry holds a malformed record") from None
     spellings = {f"CLIP {host}: {clip_id}", f"CLIP {host.replace('-', '')}: {clip_id}"}
     for rec in registry.get("records") or []:
         if not isinstance(rec, dict) or set(rec) != CONSENT_RECORD_KEYS:
@@ -333,20 +418,26 @@ def require_consent(registry: dict, host: str, clip_id: str) -> None:
 # --------------------------------------------------------------------------------------------- evidence parsing
 
 def claims_from_raw(raw: bytes | None) -> frozenset:
-    """The cells a session file claims, read leniently and before any validation, so an invalid or truncated copy still
-    makes its cells duplicates. A file whose scale cannot be read claims every cell."""
+    """The cells a session file claims, read before any validation, so an invalid or truncated copy still makes its
+    cells duplicates. Nothing is dropped: a file with any line that is not one strict JSON object (a repeated key, a
+    torn line, a bare value), with no single readable session record, or whose scale cannot be read claims every cell.
+    The one exception is the empty remainder after a final LF."""
     if raw is None:
         return ALL_CELLS
     records = []
-    for line in raw.split(b"\n"):
+    lines = raw.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    for line in lines:
         try:
             rec = _loads(line.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            continue
-        if isinstance(rec, dict):
-            records.append(rec)
-    head = next((r for r in records if r.get("kind") == "session"), None)
-    scale = head.get("requested_scale") if head else None
+            return ALL_CELLS
+        if not isinstance(rec, dict):
+            return ALL_CELLS
+        records.append(rec)
+    heads = [r for r in records if r.get("kind") == "session"]
+    scale = heads[0].get("requested_scale") if len(heads) == 1 else None
     if type(scale) is not int or scale not in SCALES:
         return ALL_CELLS
     phases = [r.get("phase") for r in records if r.get("kind") == "phase"]
@@ -385,8 +476,8 @@ def parse_session(name: str, raw: bytes) -> dict:
 
 
 def load_session(path: Path) -> dict:
-    """One read: the parse and the hash see the same bytes."""
-    return parse_session(path.name, path.read_bytes())
+    """One read of the plain file: the parse and the hash see the same bytes."""
+    return parse_session(path.name, _read_plain(path, "UNREADABLE", "an evidence file"))
 
 
 def check_session_identity(session: dict, binding: dict, host: str, clips: dict, nonces: dict) -> None:
@@ -408,6 +499,28 @@ def check_session_identity(session: dict, binding: dict, host: str, clips: dict,
     refuse(head["nonce"] == nonce, "STALE_EVIDENCE", f"{name} does not carry its issued nonce")
     stream = hashlib.sha256(STREAM_DOMAIN + nonce.encode("ascii") + b"\0" + session["covered"]).hexdigest()
     refuse(session["stream_sha256"] == stream, "STALE_EVIDENCE", f"{name} stream digest does not verify")
+    role = SESSION_NAME.fullmatch(name)
+    refuse(role is not None and int(role.group(2)) == head["requested_scale"], "BAD_EVIDENCE",
+           f"{name} is not named for its requested scale")
+
+
+def _check_process_role(session: dict, phases: list[dict], pid_count: dict) -> None:
+    """The no-readback arm is its own process: a noreadback-s<n> session holds exactly one phase, no-readback, its
+    process-wide counters are zero from that phase's start to the session's end (a readback-using process has non-zero
+    totals by then), and no other session reports its pid. A main-s<n> session never holds the no-readback phase.
+    A readback during the arm itself (a non-zero delta to the end record) is the row's READBACK refusal."""
+    name = session["name"]
+    role = SESSION_NAME.fullmatch(name).group(1)
+    modes = [ph["mode"] for ph in phases]
+    if role == "noreadback":
+        refuse(modes == ["no-readback"], "SHARED_PROCESS", f"{name} must hold only the no-readback phase")
+        start = phases[0]["start"]
+        refuse(start["processing_readbacks"] == 0 and start["capture_readbacks"] == 0, "SHARED_PROCESS",
+               f"{name} process counters are not zero at the arm's start: it shares a readback-using process")
+        refuse(pid_count.get(session["head"]["pid"], 0) == 1, "SHARED_PROCESS",
+               f"{name} reports the pid of another session")
+    else:
+        refuse("no-readback" not in modes, "SHARED_PROCESS", f"{name} runs the no-readback arm inside the main process")
 
 
 def _check_present(p: dict, mode: str, scale: int, clips_by_token: dict, loaded: str | None) -> None:
@@ -665,10 +778,16 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
         refusals.append({"scale": scale, "mode": mode, "code": "DUPLICATE",
                          "detail": f"DUPLICATE: {mode} s{scale} is claimed {counts[(scale, mode)]} times"})
     cells: dict[tuple[int, str], tuple[dict, dict]] = {}
+    pid_count: dict = {}
+    for session in sessions:
+        pid = session["head"].get("pid")
+        if type(pid) is int:
+            pid_count[pid] = pid_count.get(pid, 0) + 1
     for session in sessions:
         try:
             check_session_identity(session, binding, host, clips, nonces)
             phases = _phases(session, clips)
+            _check_process_role(session, phases, pid_count)
             _unchanged_tail(session)
         except SHAPE_ERRORS as exc:
             r = _shape(exc)
@@ -719,26 +838,73 @@ def _not_approved(path: Path, what: str) -> None:
         refuse(p.name.lower() != "preview-reference.json", "SELF_SIGNED", f"the producer never touches a reference ({what})")
 
 
-def _inside(path: Path, root: Path) -> bool:
+def _stat_or_none(path: Path):
     try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
+        return os.stat(path)
+    except (OSError, ValueError):
+        return None
 
 
-def _check_out(out: Path, inputs: list[Path]) -> Path:
-    """The output is a plain file, not under approved, not a reference, and not inside any input directory or equal to
-    any input file. Returns its fully resolved spelling, which every later operation uses."""
+def implicit_inputs(request: Path, evidence: Path) -> tuple[list[Path], list[Path]]:
+    """(files, directories) the producer reads without being told to: the request and binding, the committed consent
+    registry and the protected gate and table it imports (everything under the producer checkout's tools/ and .git)."""
+    files = [request / "request.json", request / "binding.json", REPO / CONSENT_PATH]
+    dirs = [request, evidence, REPO / "tools", REPO / ".git"]
+    return files, dirs
+
+
+def _check_out(out: Path, files: list[Path], dirs: list[Path]) -> Path:
+    """The output is a plain file with a plain leaf name, not under approved, not a reference, and neither IS any input
+    file nor sits inside any input directory -- compared by file identity (device and file number), not by spelling,
+    so a Windows alias (a trailing dot or space, a short name, another case) or a hard link of an input is refused.
+    Returns its fully resolved spelling, which every later operation uses."""
     _not_approved(out, "output")
+    refuse(OUT_NAME.fullmatch(out.name) is not None and DEVICE_NAME.fullmatch(out.name) is None, "INPUT_OVERWRITE",
+           "the output leaf name is not a plain name (no trailing dot or space, stream, drive or device name)")
     refuse(not out.is_symlink() and not (out.exists() and not out.is_file()), "SELF_SIGNED",
            "the output must be a plain file path")
     real = out.parent.resolve() / out.name
     _not_approved(real, "output")
-    for item in inputs:
-        root = item.resolve()
-        refuse(real != root and not _inside(real, root), "INPUT_OVERWRITE", "the output may not replace or sit in an input")
+    out_st = _stat_or_none(real)
+    ancestors = [real.parent] + list(real.parent.parents)
+    ancestor_ids = {_ident(st) for st in map(_stat_or_none, ancestors) if st is not None and st.st_ino}
+    ancestor_names = {os.path.normcase(str(a)) for a in ancestors}
+    for item in files:
+        st = _stat_or_none(item)
+        same = st is not None and out_st is not None and (
+            _ident(st) == _ident(out_st) if st.st_ino and out_st.st_ino else True)
+        refuse(not same and os.path.normcase(str(item.resolve())) != os.path.normcase(str(real)), "INPUT_OVERWRITE",
+               "the output may not replace an input")
+    for item in dirs:
+        st = _stat_or_none(item)
+        inside = (st is not None and st.st_ino and _ident(st) in ancestor_ids) \
+            or os.path.normcase(str(item.resolve())) in ancestor_names
+        refuse(not inside and (out_st is None or st is None or _ident(st) != _ident(out_st)), "INPUT_OVERWRITE",
+               "the output may not sit in an input directory")
     return real
+
+
+@contextlib.contextmanager
+def output_lock(real_out: Path):
+    """One assembly per output at a time. The lock is an OS byte-range lock on a file outside the output directory
+    (keyed by the resolved output path), so it is released when its process ends, even on a crash, and a stale lock
+    never blocks a retry. A second assembly on the same output refuses OUTPUT_LOCKED and touches nothing."""
+    key = hashlib.sha256(os.path.normcase(str(real_out)).encode("utf-8")).hexdigest()[:32]
+    path = Path(tempfile.gettempdir()) / f"mlvapp-preview-matrix-{key}.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refusal("OUTPUT_LOCKED", "another assembly is writing this output") from None
+        yield
+    finally:
+        os.close(fd)   # closing the handle releases the lock
 
 
 def publish(real_out: Path, doc: dict) -> None:
@@ -760,12 +926,12 @@ def publish(real_out: Path, doc: dict) -> None:
 
 
 def _read_json_bytes(path: Path, code: str, what: str) -> tuple[dict, str]:
-    """One read: the parsed object and the sha256 of exactly those bytes."""
+    """One read of the plain file: the parsed object and the sha256 of exactly those bytes."""
+    raw = _read_plain(path, code, what)
     try:
-        raw = path.read_bytes()
         data = _loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        raise Refusal(code, f"{what} is missing or not JSON") from None
+    except (UnicodeDecodeError, ValueError):
+        raise Refusal(code, f"{what} is not JSON") from None
     refuse(isinstance(data, dict), code, f"{what} is not an object")
     return data, hashlib.sha256(raw).hexdigest()
 
@@ -780,6 +946,13 @@ def load_binding(request: Path) -> tuple[dict, dict, str, str]:
            and binding.get("source") == plan["source"], "UNBOUND_BINARY", "binding and request disagree on the source")
     refuse(all(isinstance(binding.get(k), str) and HEX64.fullmatch(binding[k]) is not None for k in BINDING_HEX),
            "UNBOUND_BINARY", "binding.json lacks a 64-hex exe, dll, archive or manifest digest")
+    # the scanner's own request rule (gpu_evidence.py plan_for / the queue record): attempt 1..3, cases a subset of
+    # mesh/export/preview; step 4 applies only to a request whose cases include preview
+    attempt, cases = plan.get("attempt"), plan.get("cases")
+    refuse(type(attempt) is int and attempt in ATTEMPTS, "WRONG_REQUEST", f"request attempt {_show(attempt)}")
+    refuse(isinstance(cases, list) and all(isinstance(c, str) and c in REQUEST_CASES for c in cases)
+           and len(set(cases)) == len(cases) and "preview" in cases, "WRONG_REQUEST",
+           "request cases are not a list of distinct mesh/export/preview that includes preview")
     return plan, binding, plan_sha, binding_sha
 
 
@@ -789,7 +962,6 @@ def _challenge_path(evidence: Path, session: str) -> Path:
 
 def load_nonce(evidence: Path, session: str, request_sha: str, binding_sha: str) -> str:
     path = _challenge_path(evidence, session)
-    refuse(path.is_file() and not path.is_symlink(), "UNCHALLENGED", f"{session} was never issued a challenge")
     doc, _ = _read_json_bytes(path, "UNCHALLENGED", f"{session} challenge")
     refuse(doc.get("schema") == CHALLENGE_SCHEMA and doc.get("session") == session and isinstance(doc.get("nonce"), str)
            and HEX32.fullmatch(doc["nonce"]) is not None, "UNCHALLENGED", f"{session} challenge is malformed")
@@ -800,16 +972,27 @@ def load_nonce(evidence: Path, session: str, request_sha: str, binding_sha: str)
 
 def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     """Create, once and exclusively, the challenge of one session before it is launched. The request and binding are
-    read once and the challenge records the sha256 of exactly those bytes. Refuses after a result exists."""
+    read once and the challenge records the sha256 of exactly those bytes. Refuses after a result or the session's
+    evidence exists -- checked before the exclusive create AND after the write, so a result or evidence that appeared
+    in between withdraws the challenge. A failed write withdraws it too, so a retry starts clean."""
     _not_approved(request, "request")
     _not_approved(evidence, "evidence")
-    refuse(SESSION_NAME.fullmatch(session) is not None, "BAD_EVIDENCE", "session file name is not <name>.jsonl")
+    refuse(SESSION_NAME.fullmatch(session) is not None, "BAD_EVIDENCE",
+           "session file name is not main-s<scale>[-n].jsonl or noreadback-s<scale>[-n].jsonl")
     _, _, request_sha, binding_sha = load_binding(request)
-    refuse(not (request / "result.json").exists(), "LATE_CHALLENGE", "the request already has a result")
+
+    def late() -> str | None:
+        if os.path.lexists(request / "result.json"):
+            return "the request has a result"
+        if os.path.lexists(real / session):
+            return f"{session} already has evidence"
+        return None
+
     real = evidence.resolve()
     real.mkdir(parents=True, exist_ok=True)
     _not_approved(real, "evidence")
-    refuse(not (real / session).exists(), "LATE_CHALLENGE", f"{session} already has evidence")
+    why = late()
+    refuse(why is None, "LATE_CHALLENGE", why or "")
     nonce = secrets.token_hex(16)
     doc = {"schema": CHALLENGE_SCHEMA, "session": session, "nonce": nonce, "request_sha256": request_sha,
            "binding_sha256": binding_sha}
@@ -818,12 +1001,18 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
     except FileExistsError:
         raise Refusal("BAD_EVIDENCE", f"{session} was already issued a challenge") from None
-    with os.fdopen(fd, "wb") as fh:
-        fh.write((json.dumps(doc) + "\n").encode("utf-8"))
-    if (request / "result.json").exists():
-        # a result appeared while issuing: the challenge would postdate the terminal receipt, so withdraw it
-        os.unlink(path)
-        raise Refusal("LATE_CHALLENGE", "the request gained a result while the challenge was issued")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((json.dumps(doc) + "\n").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        why = late()
+        # a result or the session's evidence appeared while issuing: the challenge would postdate it, so withdraw it
+        refuse(why is None, "LATE_CHALLENGE", f"while the challenge was issued: {why}")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
     return nonce
 
 
@@ -835,19 +1024,20 @@ def _parse_clip(spec: str) -> tuple[str, str, list[Path]]:
 
 
 def _read_sessions(evidence: Path) -> tuple[list[dict], list[dict], list]:
-    """Every *.jsonl in the evidence directory: parsed sessions, refusals, and the lenient claims of files that could
-    not be used. A link, or a file resolving outside the directory or under approved, is never read."""
+    """Every entry of the evidence directory: parsed sessions, refusals, and the claims of files that could not be used.
+    The directory holds only <session>.jsonl and <session>.jsonl.challenge.json, both spelled exactly (lower case). Any
+    other entry -- another case or extension, a stray file, a directory -- is refused and claims every cell, never
+    skipped. A link, a second name, or a file resolving outside the directory or under approved is never read."""
     sessions, refusals, other_claims = [], [], []
     real = evidence.resolve()
     for path in sorted(real.iterdir()):
-        if not path.name.endswith(".jsonl"):
-            continue
+        if CHALLENGE_NAME.fullmatch(path.name):
+            continue      # read by load_nonce for its own session only
         name = _safe_name(path.name)
         try:
-            refuse(not path.is_symlink() and path.is_file() and path.resolve().parent == real, "SELF_SIGNED",
-                   "an evidence file is a link or not a plain file")
-            _not_approved(path, "evidence")
-            raw = path.read_bytes()
+            refuse(SESSION_NAME.fullmatch(path.name) is not None, "UNKNOWN_EVIDENCE",
+                   "an evidence directory entry is not a session file or its challenge")
+            raw = _read_plain(path, "UNREADABLE", "an evidence file")
         except Refusal as r:
             refusals.append({"session": name, "code": r.code, "detail": str(r)})
             other_claims.append(ALL_CELLS)
@@ -867,13 +1057,21 @@ def _read_sessions(evidence: Path) -> tuple[list[dict], list[dict], list]:
 
 def run(args, footage_table=None) -> int:
     parts = [p for _, _, ps in args.clip for p in ps]
-    real_out = _check_out(args.out, [args.request, args.evidence] + parts)
-    if real_out.exists():
-        # remove the earlier result first: whatever happens next, a stale result never survives a rerun
-        try:
-            os.unlink(real_out)
-        except OSError as exc:
-            raise Refusal("OUTPUT_LOCKED", f"the earlier output cannot be removed (errno={exc.errno})") from None
+    files, dirs = implicit_inputs(args.request, args.evidence)
+    real_out = _check_out(args.out, files + parts, dirs)
+    with output_lock(real_out):
+        # identity is re-proven under the lock, then the earlier result is removed: whatever happens next, a stale
+        # result never survives a rerun, and no other assembly can publish into this output until this one has
+        real_out = _check_out(real_out, files + parts, dirs)
+        if real_out.exists():
+            try:
+                os.unlink(real_out)
+            except OSError as exc:
+                raise Refusal("OUTPUT_LOCKED", f"the earlier output cannot be removed (errno={exc.errno})") from None
+        return _run_locked(args, real_out, footage_table)
+
+
+def _run_locked(args, real_out: Path, footage_table) -> int:
     base = {"schema": OUTPUT_SCHEMA, "status": "refused", "running": False, "preview": [], "refusals": []}
     try:
         _not_approved(args.evidence, "evidence")

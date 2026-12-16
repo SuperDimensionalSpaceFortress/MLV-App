@@ -25,8 +25,10 @@ A phase record carries the scoped processing and capture readback counters.
 
 The producer recomputes two values on the venue, independently of the app:
 
-- **Clip token.** The first 16 hex characters of sha256 over `mlvapp.preview-clip.v1\0` followed by
-  the clip's MLVI header block.
+- **Clip token.** The first 16 hex characters of sha256 over `mlvapp.preview-clip.v2\0` followed by
+  one line `<length>:<sha256>\n` per part, in order, where length and sha256 are those of the
+  whole part file. It binds the whole verified content, so a copy that shares only the header
+  (another continuation) has another token. The emitter computes it from the bytes it opened.
 - **Display size.** `mainWindowGpuTexturePresentDisplaySize(RAWI.xRes, RAWI.yRes, stretch)`. The
   stretch is the display stretch (`downScale=false`) of the combo indices that
   `rawAspectStretchSelectionForRatio(getMlvAspectRatio())` picks. The 1/3 vertical setting is shown
@@ -47,8 +49,13 @@ Only M16-1243 and M16-1456 are accepted. The blanket record is deliberately not 
 **Freshness.** `challenge` runs after `binding.json` exists and before the session is launched.
 It creates `<session>.challenge.json` once, with an exclusive create. The file holds a random
 nonce and the sha256 of the exact `request.json` and `binding.json` bytes it was issued for.
-`challenge` refuses once `result.json` exists. If a result appears while it is issuing, it
-withdraws the challenge.
+`challenge` refuses once `result.json` or the session's evidence file exists. It checks both
+again after the write: if either appeared while it was issuing, it withdraws the challenge. A
+failed write withdraws it too, so a retry starts clean.
+
+`request.json` must be a scanner request: `attempt` is 1, 2 or 3, and `cases` is a list of
+distinct `mesh`, `export` and `preview` that includes `preview`. Anything else is refused as
+`WRONG_REQUEST`, by both `challenge` and `assemble`.
 
 The session echoes the nonce. Its `end` line must close with `,"stream_sha256":"<64 hex>"}`.
 That value is sha256 over `mlvapp.preview-stream.v1\0`, the nonce, `\0`, and every byte of the
@@ -66,7 +73,12 @@ phase's processing readbacks. `capture_readbacks` is reported separately.
 
 ## Evidence schema `mlvapp.preview-presentation-evidence.v1`
 
-There is one file per app process, named like `main-s2.jsonl`. It holds one JSON object per line,
+There is one file per app process. Names are a closed set: `main-s<scale>.jsonl` for the process
+that runs cold, warm, seek, pause and aba, and `noreadback-s<scale>.jsonl` for the separate
+no-readback process, each optionally with `-<n>` before `.jsonl` for a further attempt. The name's
+scale must equal `requested_scale`. The evidence directory holds only these files and their
+`.challenge.json` files, spelled exactly in lower case. Any other entry (another case or
+extension, a stray file, a directory) is refused and claims every cell. It holds one JSON object per line,
 separated by LF, ending with LF. Blank lines and repeated keys are refused. Line 1 is the session
 record, with exactly these keys:
 
@@ -118,7 +130,10 @@ Two digest bases are accepted, each only on its own route:
 - **aba**: exactly two clip switches A→B→A, with one presentation per segment. The return
   shows the same frame of clip A with A's first digest.
 - **no-readback**: CUDA on the `texture_no_readback` route with a GPU digest. Zero processing
-  readbacks and zero capture readbacks. At 8x, the declared 8x→1x clamp.
+  readbacks and zero capture readbacks. At 8x, the declared 8x→1x clamp. It is its own process
+  (`SHARED_PROCESS` otherwise): a `noreadback-s<n>` file holds only this phase, its process-wide
+  counters are zero at the phase start, and no other session reports its pid. A `main-s<n>` file
+  never holds this phase.
 
 Rules for every row:
 
@@ -153,7 +168,12 @@ Exit codes:
   output is removed before anything is read. A run that cannot remove it stops with
   `OUTPUT_LOCKED`. A refusal before assembly writes `status: refused` with no rows. A session file
   that cannot be parsed is one refusal, and its cells are still counted as claims. A file that
-  cannot be read, is a link, or has no readable scale claims every cell.
+  cannot be read, is a link or a second name, has any line that is not one strict JSON object
+  (a repeated key, a torn line), or has no readable scale claims every cell. A damaged file
+  therefore voids the venue's matrix until it is moved out of the evidence directory.
+- Only one `assemble` runs per output at a time. A second one refuses `OUTPUT_LOCKED` and touches
+  nothing. The lock is an OS lock on a file in the temp directory, so it ends with its process,
+  even on a crash.
 - 2: usage error.
 
 The consent registry is always read from the producer's own checkout. There is no repository
@@ -164,9 +184,17 @@ when any row is refused.
 The producer refuses an evidence or request directory, or an output, under any `approved`
 directory, given or resolved. It also refuses an output that:
 
-- is named `preview-reference.json`;
+- is named `preview-reference.json`, or has a leaf name that is not plain (a trailing dot or
+  space, a stream or drive separator, a device name such as `NUL`);
 - is a link;
-- equals an input or sits inside the request or evidence directory.
+- is the same file as an input, or sits inside an input directory. This is compared by file
+  identity (device and file number), not by spelling, so a Windows alias or a hard link of an
+  input is refused. The inputs include the implicit ones: `request.json`, `binding.json`, the
+  consent registry, and everything under the producer checkout's `tools/` and `.git`.
+
+Every file it reads (request, binding, challenge, evidence, the consent registry's working copy)
+must be a plain file with no second name, opened through a handle proven to be that same file.
+Clip parts are checked the same way, except that a second name is allowed.
 
 It writes through a fresh, exclusively created staging file in the resolved output directory,
 then one replace.

@@ -93,7 +93,9 @@ def header_bytes(width, height, bx, sx, by, sy, guid, rawi_size=180, frames=100)
 
 
 def clip_info(data, clip_id, slot):
-    return dict(gpm.parse_clip_header(data), clip_id=clip_id, slot=slot)
+    """What verified_clip derives from a one-part clip: the header fields, and the token over the verified content."""
+    token = gpm.clip_token([(len(data), hashlib.sha256(data).hexdigest())])
+    return dict(gpm.parse_clip_header(data), token=token, clip_id=clip_id, slot=slot)
 
 
 CLIP_A_BYTES = header_bytes(1920, 1080, 1, 0, 1, 0, 0x1243)
@@ -732,7 +734,7 @@ class NegativeControlTests(unittest.TestCase):
     # ---- A15 duplicates
     def test_A15_an_invalid_duplicate_still_voids_the_cell(self):
         world = good_world()
-        dup = Session(1, 555, "again-s1.jsonl")
+        dup = Session(1, 555, "main-s1-2.jsonl")
         dup.open(A)
         dup.phase("cold")
         p = dup.present(A, 10, 1)
@@ -742,7 +744,7 @@ class NegativeControlTests(unittest.TestCase):
 
     def test_duplicate_cell_is_refused_not_chosen(self):
         world = good_world()
-        extra = Session(2, 777, "again-s2.jsonl")
+        extra = Session(2, 777, "noreadback-s2-2.jsonl")
         extra.open(A)
         extra.phase("no-readback")
         extra.present(A, 30, 2, route=gpm.NO_READBACK_ROUTE, basis=gpm.NO_READBACK_BASIS)
@@ -757,13 +759,13 @@ class NegativeControlTests(unittest.TestCase):
             path = Path(t) / "main-s1.jsonl"
             path.write_bytes(raw)
             reads = []
-            real = Path.read_bytes
+            real = gpm._read_plain
 
-            def counting(self):
-                reads.append(self)
-                return real(self)
+            def counting(p, *args):
+                reads.append(p)
+                return real(p, *args)
 
-            with mock.patch.object(Path, "read_bytes", counting):
+            with mock.patch.object(gpm, "_read_plain", counting):
                 gpm.load_session(path)
             self.assertEqual(len(reads), 1)
 
@@ -878,7 +880,7 @@ class NegativeControlTests(unittest.TestCase):
         stop = next(i for i, e in enumerate(m.events) if e.get("phase") == "seek")
         del m.events[start:stop]
         renumber(m)
-        w = Session(4, 999, "warm-elsewhere-s4.jsonl")
+        w = Session(4, 999, "main-s4-2.jsonl")
         w.open(A)
         w.phase("warm")
         for f in (10, 11, 12):
@@ -1029,14 +1031,14 @@ class CommandLineTests(unittest.TestCase):
     def test_P2_A6_a_truncated_duplicate_still_voids_its_cell(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
-            dup = Session(1, 555, "again-s1.jsonl")
+            dup = Session(1, 555, "main-s1-2.jsonl")
             dup.open(A)
             dup.phase("cold")
             dup.present(A, 10, 1)
             dup.end()
             req, ev = self.setup_request(tmp, good_world() + [dup])
-            raw = (ev / "again-s1.jsonl").read_bytes().split(b"\n")
-            (ev / "again-s1.jsonl").write_bytes(b"\n".join(raw[:-2]) + b"\n")   # drop the end line, keep the LF
+            raw = (ev / "main-s1-2.jsonl").read_bytes().split(b"\n")
+            (ev / "main-s1-2.jsonl").write_bytes(b"\n".join(raw[:-2]) + b"\n")   # drop the end line, keep the LF
             out = tmp / "out.json"
             self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
             doc = json.loads(out.read_text())
@@ -1089,7 +1091,7 @@ class CommandLineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             world = good_world()
-            for name in ("again-s1.jsonl", "again2-s1.jsonl"):
+            for name in ("main-s1-2.jsonl", "main-s1-3.jsonl"):
                 s = Session(1, 600, name)
                 s.open(A)
                 s.phase("cold")
@@ -1110,13 +1112,13 @@ class CommandLineTests(unittest.TestCase):
             tmp = Path(t)
             req, _ = self.setup_request(tmp, world=[])
             reads = []
-            real = Path.read_bytes
+            real = gpm._read_plain
 
-            def counting(self):
-                reads.append(self.name)
-                return real(self)
+            def counting(p, *args):
+                reads.append(p.name)
+                return real(p, *args)
 
-            with mock.patch.object(Path, "read_bytes", counting):
+            with mock.patch.object(gpm, "_read_plain", counting):
                 _, _, request_sha, binding_sha = gpm.load_binding(req)
             self.assertEqual(sorted(reads), ["binding.json", "request.json"])
             self.assertEqual(binding_sha, hashlib.sha256((req / "binding.json").read_bytes()).hexdigest())
