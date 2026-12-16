@@ -256,9 +256,10 @@ public static class VenueLegSpecNative {
         return Prefixed(full);
     }
     // the inverse for a path a kernel32 call answered in the prefixed form (\\?\UNC\ -> \\, \\?\ -> nothing)
+    // (r8, adversary b3929695 A2: the NT spelling \??\ too, which Ext passes through as given)
     static string Unext(string s) {
-        if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { return @"\\" + s.Substring(8); }
-        if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { return s.Substring(4); }
+        if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) || s.StartsWith(@"\??\UNC\", StringComparison.OrdinalIgnoreCase)) { return @"\\" + s.Substring(8); }
+        if (s.StartsWith(@"\\?\", StringComparison.Ordinal) || s.StartsWith(@"\??\", StringComparison.Ordinal)) { return s.Substring(4); }
         return s;
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
@@ -474,14 +475,17 @@ public static class VenueLegSpecNative {
     }
     // the name as spelled with every existing 8.3 short component expanded (no link is followed); the spelling itself when it cannot be expanded
     // r4 (A2 sibling): a long path is expanded in its prefixed form and answered unprefixed, as FinalPath answers, so the two still compare
+    // r8 (adversary b3929695 A2): a path GIVEN in the prefixed form (\\?\C:\run\gate.log) came back prefixed, because Ext returns such a path as it is, while FinalPath
+    // always answers unprefixed, so an ordinary file under no link was REFUSED as reached through one. Both sides are now unprefixed, whatever spelling was given. The NT
+    // spelling \??\ names the same object as \\?\, but GetLongPathNameW expands nothing behind it, so it is asked in the \\?\ spelling.
     static string LongPath(string path) {
         string native = Ext(path);
+        if (native.StartsWith(@"\??\", StringComparison.Ordinal)) { native = @"\\?\" + native.Substring(4); }
         StringBuilder sb = new StringBuilder(1024);
         uint n = GetLongPathNameW(native, sb, (uint)sb.Capacity);
         if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetLongPathNameW(native, sb, (uint)sb.Capacity); }
-        if (n == 0 || n >= sb.Capacity) { return path; }
-        string s = sb.ToString(0, (int)n);
-        return ReferenceEquals(native, path) ? s : Unext(s);
+        if (n == 0 || n >= sb.Capacity) { return Unext(path); }
+        return Unext(sb.ToString(0, (int)n));
     }
     [StructLayout(LayoutKind.Sequential)]
     struct FileTime { public uint Low; public uint High; }
@@ -616,8 +620,15 @@ function ConvertTo-VenueLexicalFullPath {
     # holds a '~', so a wrapper that called it after its budget was computed sat outside that budget before its bounded native call. Off Windows nothing is expanded.
     # r6 pass 9 (adversary fcb3fa75 A2): a process that compiled another revision of the type (no FullPath) keeps r5's GetFullPath, which is what that revision's own
     # reads do anyway, instead of failing every read on a missing member (the chain refuses such a process at start: NATIVE_TYPE_STALE).
+    # r8 (adversary b3929695 A1): but that GetFullPath expanded an 8.3 name (a filesystem query, unbounded on a stalled share) before the bounded read, even with no room left.
+    # GetFullPath queries only when its answer holds a '~', so each '~' is first swapped for a private-use character the path does not hold and put back after: the same
+    # lexical full path (GetFullPathNameW), with no query. A path that holds every candidate character cannot be spelled that way and is FAILED, never expanded.
     param([Parameter(Mandatory)][string]$Path)
-    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { [VenueLegSpecNative]::FullPath($Path) } else { [IO.Path]::GetFullPath($Path) }
+    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { return [VenueLegSpecNative]::FullPath($Path) }
+    if ($Path.IndexOf([char]'~') -lt 0) { return [IO.Path]::GetFullPath($Path) }
+    $ph = 0xE000; while ($ph -le 0xF8FF -and $Path.IndexOf([char]$ph) -ge 0) { $ph++ }
+    if ($ph -gt 0xF8FF) { throw "the path '$Path' cannot be made full without expanding its short names" }
+    [IO.Path]::GetFullPath($Path.Replace([char]'~', [char]$ph)).Replace([char]$ph, [char]'~')
 }
 
 function Read-VenueLegSpecBytesWithin {
