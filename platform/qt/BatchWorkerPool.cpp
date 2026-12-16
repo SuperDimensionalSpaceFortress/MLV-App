@@ -141,6 +141,7 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         if( !procFinished || !treeGone )
         {
             allExited = false;
+            m_lostJobIds.append( it.key() ); /* r4 (adversary 6d317a6a A1 sibling): never started again by this pool */
             if( !procFinished && process->state() != QProcess::NotRunning )
             {
                 /* ~QProcess() calls kill()+waitForFinished(-1), which would hang shutdown unboundedly
@@ -448,30 +449,31 @@ bool BatchWorkerPool::shutdownResult( bool allExited, bool &treeLost )
 void BatchWorkerPool::finishedReport( SettleStep step, int exitCode, bool normalExit, bool stopping, int *reportExit,
                                       bool *reportStopped )
 {
-    Q_UNUSED( step );
-    *reportExit = normalExit ? exitCode : -1;
-    *reportStopped = stopping;
+    /* r4 (adversary 6d317a6a A1): an unconfirmed release is a crash to every consumer: never Done, Paused or Cancelled */
+    const bool confirmed = step == SettleStep::Release;
+    *reportExit = confirmed && normalExit ? exitCode : -1;
+    *reportStopped = confirmed && stopping;
 }
 
 bool BatchWorkerPool::mayStartAgain( const QStringList &lostJobIds, const QString &jobId )
 {
-    Q_UNUSED( lostJobIds );
-    Q_UNUSED( jobId );
-    return true;
+    return !lostJobIds.contains( jobId ); /* r4 (adversary 6d317a6a A1) */
 }
 
 bool BatchWorkerPool::noteDecided( PendingNames &pending, quint32 pid )
 {
-    Q_UNUSED( pending );
-    Q_UNUSED( pid );
+    /* r4 (adversary 6d317a6a A3): the same record pendingRetry fills; shouldAskName reads it */
+    if( pending.decidedCount < 0 || pending.decidedCount >= PendingNames::capacity ) return false;
+    pending.decided[pending.decidedCount++] = pid;
     return true;
 }
 
 bool BatchWorkerPool::keepCensusName( PendingNames &pending, quint32 pid, bool &unproven )
 {
-    if( pendingAdd( pending, pid ) ) return true;
-    unproven = true;
-    return false;
+    /* r4 (adversary 6d317a6a A2): a refused name makes this census try incomplete; noteKillCensus decides what that
+     * costs once takeKillCensus has run out of tries, so a later try that recovers still counts */
+    Q_UNUSED( unproven );
+    return pendingAdd( pending, pid );
 }
 
 bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
@@ -531,11 +533,8 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
         if( addMember( child, pid, spent ) == MemberCheck::Undecided )
         {
             if( spent() ) return false;
-            if( !pendingAdd( child.pending, pid ) )
-            {
-                child.unproven = true;
-                return false;
-            }
+            /* r4 (adversary 6d317a6a A2): a full list makes this try incomplete; it latches nothing */
+            if( !keepCensusName( child.pending, pid, child.unproven ) ) return false;
         }
     }
     return true;
@@ -564,6 +563,8 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
     {
         if( spent() ) return false;
         if( child.pending.count >= PendingNames::capacity ) return false; /* left on the port until there is room */
+        /* r4 (adversary 6d317a6a A3): nor is a name read while no direct decision could be recorded */
+        if( child.pending.decidedCount >= PendingNames::capacity ) return false;
         DWORD message = 0;
         ULONG_PTR key = 0;
         LPOVERLAPPED overlapped = nullptr;
@@ -589,6 +590,7 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
             pendingClear = false;
             continue;
         }
+        noteDecided( child.pending, pid ); /* r4 (adversary 6d317a6a A3): room was checked above, so it is recorded */
         ++child.membersSeen;
     }
     return false;
@@ -750,6 +752,11 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
     if( m_children.contains( jobId ) )
     {
         if( error ) *error = QStringLiteral("job is already running");
+        return false;
+    }
+    if( !mayStartAgain( m_lostJobIds, jobId ) ) /* r4 (adversary 6d317a6a A1) */
+    {
+        if( error ) *error = QStringLiteral("the job's last run could not be confirmed stopped; restart the app to run it again");
         return false;
     }
     if( gpuExport && hasRunningGpuJob() )
@@ -991,6 +998,7 @@ void BatchWorkerPool::settle( const QString &jobId )
     if( step == SettleStep::ReleaseUnconfirmed )
     {
         m_treeLost = true; /* every later stopAndWaitAll reports false, so shutdown keeps its scratch folders */
+        m_lostJobIds.append( jobId ); /* r4 (adversary 6d317a6a A1): never started again by this pool */
         emit jobLog( jobId, QStringLiteral("batch: the job's process tree could not be confirmed gone after %1 ms; its slot "
                                            "is given back unconfirmed").arg( heldMs ) );
     }
@@ -999,5 +1007,9 @@ void BatchWorkerPool::settle( const QString &jobId )
         child.process->disconnect( this );
         child.process->deleteLater();
     }
-    emit jobFinished( jobId, child.exitStatus == QProcess::NormalExit ? child.exitCode : -1, child.stopping );
+    int reportExit = -1;
+    bool reportStopped = false;
+    /* r4 (adversary 6d317a6a A1): an unconfirmed release reports a crash, never the ordinary result */
+    finishedReport( step, child.exitCode, child.exitStatus == QProcess::NormalExit, child.stopping, &reportExit, &reportStopped );
+    emit jobFinished( jobId, reportExit, reportStopped );
 }

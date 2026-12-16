@@ -253,6 +253,7 @@ private:
      * pool, so a worker of an earlier window never shares it. */
     QString m_workerLockName;
     bool m_treeLost = false; /* r4 (adversary 247cfe7d A4): a tree was released or shut down unconfirmed */
+    QStringList m_lostJobIds; /* r4 (adversary 6d317a6a A1): the jobs whose trees were; mayStartAgain refuses them */
 };
 
 #endif // BATCHWORKERPOOL_H
