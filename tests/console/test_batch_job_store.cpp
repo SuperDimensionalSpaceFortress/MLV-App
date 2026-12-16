@@ -892,7 +892,7 @@ TEST(BatchWorkerPool, ACensusThatNeverEndsWholeNeverConfirmsTheTree)
     typedef BatchWorkerPool::CensusRead R;
     int reads = 0;
     QVector<quint32> held;
-    const auto hold = [&](quint32 pid) { held.append(pid); };
+    const auto hold = [&](quint32 pid) { held.append(pid); return true; };
     const auto never = []() { return false; };
     const bool whole = BatchWorkerPool::takeCensus(
         [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
@@ -945,9 +945,10 @@ TEST(BatchWorkerPool, ACensusThatNeverEndsWholeNeverConfirmsTheTree)
 /* r7, adversary 1159b71c A1 (the json's input): stopAndWaitAll(3000), the root confirmed at 2900 ms, the census read
  * starts at 2999 ms and returns at 3025 ms listing unheld pid 9000. The wait is spent, so no hold (OpenProcess) starts,
  * and the census does not count as whole. TB-01 sweep: a census of one whole read listing n pids (n = 1, 2, 4), started
- * at every ms from 2900 to 3100 in 5 ms steps, with read durations 0, 1, 10, 25, 50 and 100 ms and hold durations 0 and
- * 5 ms: no read and no hold ever starts at or after the 3000 ms deadline, and the census is whole exactly when every
- * step started before it. */
+ * at every ms from 2900 to 3100 in 5 ms steps, with read durations 0, 1, 10, 25, 50 and 100 ms and hold (OpenProcess)
+ * durations 0 and 5 ms: no read, no hold and no membership check ever starts at or after the 3000 ms deadline. r7
+ * (adversary 2354944c A2): a hold whose OpenProcess returns after the deadline starts no membership check and answers
+ * undecided, so the census is whole exactly when every pid's open returned before the deadline. */
 TEST(BatchWorkerPool, NoCensusStepStartsOnceTheSharedWaitIsSpent)
 {
     typedef BatchWorkerPool::CensusRead R;
@@ -956,7 +957,7 @@ TEST(BatchWorkerPool, NoCensusStepStartsOnceTheSharedWaitIsSpent)
     const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
     const bool whole = BatchWorkerPool::takeCensus(
         [&](quint32, QVector<quint32> &pids, quint32 &assigned) { now = 3025; pids.append(9000); assigned = 1; return R::Whole; },
-        [&](quint32) { ++holds; }, spent);
+        [&](quint32) { ++holds; return true; }, spent);
     ASSERT_TRUE(!whole);
     ASSERT_EQ(0, holds);
 
@@ -978,14 +979,63 @@ TEST(BatchWorkerPool, NoCensusStepStartsOnceTheSharedWaitIsSpent)
                         },
                         [&](quint32) {
                             if (now >= 3000) ++lateStarts;
-                            now += holdMs;
+                            now += holdMs; /* OpenProcess */
+                            if (spent()) return false; /* r7 (2354944c A2): no membership check after the deadline */
+                            if (now >= 3000) ++lateStarts;
+                            return true;
                         },
                         spent);
                     ASSERT_EQ(0, lateStarts);
-                    ASSERT_EQ(start < 3000 && start + readMs + (n - 1) * holdMs < 3000, sweptWhole);
+                    ASSERT_EQ(start < 3000 && start + readMs + n * holdMs < 3000, sweptWhole);
                     ++points;
                 }
     ASSERT_EQ(41 * 6 * 2 * 3, points);
+}
+
+/* r7, adversary 2354944c A2 (the json's input): stopAndWaitAll(3000), a whole census lists pid 9000, its hold begins at
+ * 2999 ms and OpenProcess returns a handle at 3025 ms. The hold starts no membership check and answers undecided, and
+ * the census is not whole. A3 (the json's input): a whole census lists root 8000 and encoder 9000; 9000 is still in the
+ * job but denies PROCESS_QUERY_LIMITED_INFORMATION (ERROR_ACCESS_DENIED, 5). A denied open is not proof of anything, so
+ * it is undecided and the census is not whole: the tree is never confirmed while 9000 may run. pidCheck's other
+ * answers: ERROR_INVALID_PARAMETER (87) is gone; an opened pid that IsProcessInJob places outside the job is residual
+ * r2; a membership that cannot be read is undecided. */
+TEST(BatchWorkerPool, AnUndecidedOrCutShortPidCheckLeavesTheCensusNotWhole)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    typedef BatchWorkerPool::PidCheck P;
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(false, 5, false, false) == P::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(false, 87, false, false) == P::Gone);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(false, 8, false, false) == P::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(true, 0, true, false) == P::Other);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(true, 0, false, false) == P::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(true, 0, true, true) == P::Held);
+
+    const auto never = []() { return false; };
+    const auto both = [](quint32, QVector<quint32> &pids, quint32 &assigned) {
+        pids << 8000u << 9000u;
+        assigned = 2;
+        return R::Whole;
+    };
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(both, [](quint32 pid) {
+        return BatchWorkerPool::pidCheck(pid != 9000u, 5, pid != 9000u, true) != P::Undecided;
+    }, never));
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(both, [](quint32 pid) {
+        return BatchWorkerPool::pidCheck(pid != 9000u, 87, pid != 9000u, true) != P::Undecided;
+    }, never));
+
+    qint64 now = 2999;
+    int membershipChecks = 0;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 9000u; assigned = 1; return R::Whole; },
+        [&](quint32) {
+            now = 3025; /* OpenProcess returned */
+            if (spent()) return false;
+            ++membershipChecks;
+            return true;
+        },
+        spent));
+    ASSERT_EQ(0, membershipChecks);
 }
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG

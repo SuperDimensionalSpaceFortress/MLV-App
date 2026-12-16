@@ -65,12 +65,22 @@ public:
     /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
      * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold
-     * before the job is asked again with room for all (twice what it said it holds), at most censusReads reads. Returns
-     * true only when a read ended Whole and each of its pids was handed on. No read and no hold starts once spent(). */
+     * before the job is asked again with room for all (twice what it said it holds), at most censusReads reads. hold
+     * answers whether it decided the pid (pidCheck); r7 (adversary 2354944c A2/A3) an undecided pid, or a check cut short
+     * by the deadline, makes the census not whole. Returns true only when a read ended Whole and every pid of it was
+     * decided. No read and no hold starts once spent(). */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
-                            const std::function<void( quint32 pid )> &hold, const std::function<bool()> &spent );
+                            const std::function<bool( quint32 pid )> &hold, const std::function<bool()> &spent );
+    /* r7 (adversary 2354944c A3): what one census pid's check says. opened: OpenProcess(SYNCHRONIZE |
+     * PROCESS_QUERY_LIMITED_INFORMATION) gave a handle, else openError is its GetLastError(); membershipRead:
+     * IsProcessInJob answered, inJob its answer. Held: a handle to a live member. Gone: ERROR_INVALID_PARAMETER, the
+     * process object is freed (so it was signaled). Other: the pid now names a process outside the job (residual r2).
+     * Undecided: anything else (access denied, a failed IsProcessInJob): it may be a member, so the census is not whole
+     * (public for tests). */
+    enum class PidCheck { Held, Gone, Other, Undecided };
+    static PidCheck pidCheck( bool opened, unsigned long openError, bool membershipRead, bool inJob );
     /* What is left of one child's stopAndWaitAll wait once elapsedMs of it are spent: the child's process wait and its
      * tree wait share the one waitMs (public for tests). */
     static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );
@@ -154,9 +164,8 @@ private:
      * knowing members by handle from creation):
      *  (r1) a tree member created after the last census, which can leave the active count unseen by any census;
      *  (r2) PID reuse between a census and its OpenProcess: the pid then names another process, which IsProcessInJob
-     *       refuses or OpenProcess denies, so it is not held. A job member is this user's own process, so OpenProcess
-     *       fails on one only once its object is freed (ERROR_INVALID_PARAMETER, already signaled) or on a resource
-     *       failure; a pid not held is asked again by every later census that still lists it;
+     *       refuses, so it is not held (pidCheck Other). A pid whose open is denied, or whose membership cannot be
+     *       read, is never taken as reuse: the census is then not whole (r7, adversary 2354944c A3);
      *  (r3) an output-alias or fresh-id restart of a job on the same output; the pool keys nothing by output.
      * Not new here, and not closed by it either: a member that had already left the active count before the first
      * census (it was exiting on its own when the kill came) is listed by no census; the base code did not wait for it

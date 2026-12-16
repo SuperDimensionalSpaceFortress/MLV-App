@@ -178,7 +178,7 @@ bool BatchWorkerPool::treeAlive( const Child &child )
 }
 
 bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
-                                  const std::function<void( quint32 pid )> &hold, const std::function<bool()> &spent )
+                                  const std::function<bool( quint32 pid )> &hold, const std::function<bool()> &spent )
 {
     /* r7 (adversary 1159b71c A1): no read and no hold starts once the wait is spent; a census cut short is not whole.
      * A2: only a read that ends Whole makes the census whole; a Short read's pids are held first, then the job is asked
@@ -195,7 +195,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         for( quint32 pid : pids )
         {
             if( spent() ) return false;
-            hold( pid );
+            hold( pid ); /* RED (r7, adversary 2354944c A2/A3): its answer is not looked at */
         }
         if( answer == CensusRead::Whole ) return true;
         const quint64 next = 2ull * qMax( assigned, capacity );
@@ -213,8 +213,9 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
      * ended whole (r7, adversary 1159b71c A2). */
     if( !child.job ) return true;
     HANDLE job = static_cast<HANDLE>( child.job );
-    const auto read = [job]( quint32 capacity, QVector<quint32> &pids, quint32 &assigned ) {
+    const auto read = [job, &spent]( quint32 capacity, QVector<quint32> &pids, quint32 &assigned ) {
         std::vector<char> buffer( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
+        if( spent() ) return CensusRead::Failed; /* r7 (adversary 2354944c A2): no query after a buffer that took the wait */
         auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
         const bool whole = QueryInformationJobObject( job, JobObjectBasicProcessIdList, list,
                                                       static_cast<DWORD>( buffer.size() ), nullptr ) != FALSE;
@@ -224,15 +225,22 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
         assigned = list->NumberOfAssignedProcesses;
         return whole ? CensusRead::Whole : CensusRead::Short;
     };
-    const auto hold = [&child, job]( quint32 pid ) {
-        if( child.memberPids.contains( pid ) ) return;
+    const auto hold = [&child, job, &spent]( quint32 pid ) {
+        if( child.memberPids.contains( pid ) ) return true;
         HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
-        if( !h ) return; /* its object is freed (already signaled), or residual r2 */
-        BOOL inJob = FALSE;
-        if( !IsProcessInJob( h, job, &inJob ) || !inJob )
+        const DWORD openError = h ? 0 : GetLastError();
+        if( h && spent() ) /* r7 (adversary 2354944c A2): no membership check once the wait is spent */
         {
-            CloseHandle( h ); /* the pid now names another process: residual r2 */
-            return;
+            CloseHandle( h );
+            return false;
+        }
+        BOOL inJob = FALSE;
+        const bool membershipRead = h && IsProcessInJob( h, job, &inJob );
+        const PidCheck check = pidCheck( h != nullptr, openError, membershipRead, inJob != FALSE );
+        if( check != PidCheck::Held )
+        {
+            if( h ) CloseHandle( h );
+            return check != PidCheck::Undecided; /* Gone, or residual r2 (Other); Undecided: not whole (A3) */
         }
         try
         {
@@ -244,6 +252,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
             throw;
         }
         child.memberPids.append( pid );
+        return true;
     };
     try
     {
@@ -258,6 +267,15 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
     Q_UNUSED( spent );
     return true;
 #endif
+}
+
+BatchWorkerPool::PidCheck BatchWorkerPool::pidCheck( bool opened, unsigned long openError, bool membershipRead, bool inJob )
+{
+    /* RED (r7, adversary 2354944c A3): the f75cc0e5 rule, any failed open is not this job's live member */
+    Q_UNUSED( openError );
+    if( !opened ) return PidCheck::Gone;
+    if( !membershipRead || !inJob ) return PidCheck::Other;
+    return PidCheck::Held;
 }
 
 bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
