@@ -120,6 +120,23 @@ public:
      * whatever already runs), so a kill census taken after it lists every member that can exist before TerminateJobObject.
      * Keeps the job's other limits (kill-on-close). Windows; true elsewhere (public for tests). */
     static bool freezeJob( void *job );
+    /* r4 (adversary 73240874 A2): the kill census, the freeze then the census, a failed step tried again, up to
+     * killCensusTries tries in all, while spent() is false; no step starts once it is true. A transient failure (one
+     * bad_alloc) no longer unproves the tree. Sets *frozen and *censusComplete (public for tests). */
+    enum { killCensusTries = 3 };
+    static void takeKillCensus( const std::function<bool()> &freeze, const std::function<bool()> &census,
+                                const std::function<bool()> &spent, bool *frozen, bool *censusComplete );
+    /* r4 (adversary 73240874 A2, 73240874 A1, 247cfe7d A4): what settle() does on one probe. A settled tree gives its
+     * slot back. An unproven tree (never confirmed gone) holds it for unprovenHoldMs after the child's own process ended
+     * (heldMs), then gives it back UNCONFIRMED: the pool records a lost tree (treeLost) and logs it, so the queue cannot
+     * stall on it forever. Any other tree is held until it settles, as before (public for tests). */
+    enum class SettleStep { Wait, Release, ReleaseUnconfirmed };
+    enum { unprovenHoldMs = 5000 };
+    static SettleStep settleStep( bool settled, bool unproven, qint64 heldMs );
+    /* r4 (adversary 247cfe7d A4): a tree once lost (not confirmed gone at shutdown, or given back unconfirmed) is never
+     * confirmed later; every later shutdown reports it (public for tests). */
+    static bool shutdownResult( bool allExited, bool &treeLost );
+    bool treeLost() const { return m_treeLost; }
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
@@ -216,6 +233,7 @@ private:
     /* r6 (adversary b5b3d699 A2): names this window's worker lock file (main.cpp takeBatchWorkerLock); new for every
      * pool, so a worker of an earlier window never shares it. */
     QString m_workerLockName;
+    bool m_treeLost = false; /* r4 (adversary 247cfe7d A4): a tree was released or shut down unconfirmed */
 };
 
 #endif // BATCHWORKERPOOL_H

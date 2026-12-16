@@ -878,14 +878,16 @@ bool alwaysSpent() { return true; }
 }
 
 /* Adversary b44b6d63 A2 (the json's input): encoder 4104 is gone and its pid is reused by a long-lived process outside the
- * job that denies OpenProcess (ERROR_ACCESS_DENIED, 5), while the job's census lists no 4104. That pid is not ours: gone.
- * Still listed, or with no census to read, it stays undecided; ERROR_INVALID_PARAMETER (87) is gone as before. And an
- * undecided name is never asked forever: it holds the slot for at most maxAttempts probes, then it is dropped. Scaling
- * pin: n names cost n * maxAttempts asks and are dropped on the same probe, for n = 1, 2, 4. */
+ * job that denies OpenProcess (ERROR_ACCESS_DENIED, 5), while the job's census lists no 4104. r4 (adversary 73240874 A1):
+ * our own terminating encoder can look the same, so a denial is undecided whatever the census says (the name is asked
+ * again, then dropped, which leaves the tree unproven and its slot on the bounded unconfirmed hold);
+ * ERROR_INVALID_PARAMETER (87) is gone as before. And an undecided name is never asked forever: it holds the slot for at
+ * most maxAttempts probes, then it is dropped. Scaling pin: n names cost n * maxAttempts asks and are dropped on the same
+ * probe, for n = 1, 2, 4. */
 TEST(BatchWorkerPool, AStaleNameHoldsTheSlotForABoundedNumberOfProbes)
 {
     typedef BatchWorkerPool::MemberCheck M;
-    ASSERT_TRUE(BatchWorkerPool::openFailure(5, true, false) == M::Gone);
+    ASSERT_TRUE(BatchWorkerPool::openFailure(5, true, false) == M::Undecided);
     ASSERT_TRUE(BatchWorkerPool::openFailure(5, true, true) == M::Undecided);
     ASSERT_TRUE(BatchWorkerPool::openFailure(5, false, false) == M::Undecided);
     ASSERT_TRUE(BatchWorkerPool::openFailure(87, false, false) == M::Gone);
@@ -1189,6 +1191,116 @@ TEST(BatchWorkerPool, NoFreezeStepStartsOnceTheWaitIsSpent)
     ASSERT_TRUE(BatchWorkerPool::freezeJob(job, neverSpent));
 }
 #endif
+
+/* r4, adversary 73240874 A1 (the json's input): worker 4100 and encoder 4104. The encoder denies the pool's OpenProcess
+ * (ERROR_ACCESS_DENIED), is listed before the kill and absent from the census after it (ActiveProcesses=0), and its
+ * handle stays unsignaled for 100 ms. Absence from the census does not prove it is someone else's process: it is
+ * undecided, never gone, for every census answer. ERROR_INVALID_PARAMETER (87, no process object) is still gone. */
+TEST(BatchWorkerPool, AnAccessDeniedNameIsNeverGone)
+{
+    typedef BatchWorkerPool::MemberCheck M;
+    for (bool censusKnown : { false, true })
+        for (bool listed : { false, true })
+            ASSERT_TRUE(BatchWorkerPool::openFailure(5, censusKnown, listed) == M::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::openFailure(87, false, false) == M::Gone);
+    ASSERT_TRUE(BatchWorkerPool::openFailure(87, true, true) == M::Gone);
+}
+
+/* r4, adversary 73240874 A2 (the json's input): a one-slot pool, a CPU worker that exits 0 with no descendants, a second
+ * queued job, and one bad_alloc at the first finish-time census. The kill census is tried again before the kill, so one
+ * transient failure no longer unproves the tree for good. TB-01 sweep: the freeze failing its first f = 0..5 tries, the
+ * census failing its first c = 0..5, and the wait spent from the s-th spent() check on (s = 0..8, or never): no freeze or
+ * census starts after spent() said true, and when never spent the census holds exactly when f + c < killCensusTries,
+ * with min(f + 1, tries) freezes and the census tried only once frozen. */
+TEST(BatchWorkerPool, AFailedKillCensusIsTriedAgainBeforeTheKill)
+{
+    const int tries = BatchWorkerPool::killCensusTries;
+    ASSERT_EQ(3, tries);
+    int points = 0;
+    for (int f = 0; f <= 5; ++f)
+        for (int c = 0; c <= 5; ++c)
+            for (int s = 0; s <= 9; ++s) /* 9: never spent */
+            {
+                int freezes = 0, censuses = 0, checks = 0, lateStarts = 0;
+                bool saidSpent = false;
+                const std::function<bool()> spent = [&]() {
+                    if (s < 9 && checks >= s) saidSpent = true;
+                    ++checks;
+                    return saidSpent;
+                };
+                const std::function<bool()> freeze = [&]() {
+                    if (saidSpent) ++lateStarts;
+                    return freezes++ >= f;
+                };
+                const std::function<bool()> census = [&]() {
+                    if (saidSpent) ++lateStarts;
+                    return censuses++ >= c;
+                };
+                bool frozen = false, complete = false;
+                BatchWorkerPool::takeKillCensus(freeze, census, spent, &frozen, &complete);
+                ASSERT_EQ(0, lateStarts);
+                ASSERT_TRUE(!complete || frozen);
+                ASSERT_TRUE(freezes <= tries && censuses <= tries);
+                if (s == 9)
+                {
+                    ASSERT_EQ(f < tries, frozen);
+                    ASSERT_EQ(f + c < tries, complete);
+                    ASSERT_EQ(f + 1 < tries ? f + 1 : tries, freezes);
+                    ASSERT_EQ(frozen ? (c + 1 < tries - f ? c + 1 : tries - f) : 0, censuses);
+                }
+                if (s == 0)
+                {
+                    ASSERT_EQ(0, freezes + censuses);
+                    ASSERT_TRUE(!complete);
+                }
+                ++points;
+            }
+    ASSERT_EQ(6 * 6 * 10, points);
+}
+
+/* r4, adversary 73240874 A2 (sticky unproven made settle() re-arm forever) and the r3 hub question: an unproven tree holds
+ * its slot for unprovenHoldMs after the child's own process ended, then gives it back UNCONFIRMED (the pool records a
+ * lost tree and logs it); a settled tree is given back at once; any other tree is held until it settles, as before.
+ * TB-01 sweep: held time 0..2 * unprovenHoldMs in 25 ms steps for each settled/unproven pair, plus both sides of the
+ * bound at 1 ms. */
+TEST(BatchWorkerPool, AnUnprovenTreeHoldsItsSlotForABoundedTimeThenGivesItBackUnconfirmed)
+{
+    typedef BatchWorkerPool::SettleStep S;
+    const int hold = BatchWorkerPool::unprovenHoldMs;
+    ASSERT_EQ(5000, hold);
+    int points = 0;
+    for (qint64 held = 0; held <= 2 * hold; held += 25)
+        for (bool settled : { false, true })
+            for (bool unproven : { false, true })
+            {
+                const S step = BatchWorkerPool::settleStep(settled, unproven, held);
+                if (settled) ASSERT_TRUE(step == S::Release);
+                else if (unproven && held >= hold) ASSERT_TRUE(step == S::ReleaseUnconfirmed);
+                else ASSERT_TRUE(step == S::Wait);
+                ++points;
+            }
+    ASSERT_EQ((2 * hold / 25 + 1) * 4, points);
+    ASSERT_TRUE(BatchWorkerPool::settleStep(false, true, hold - 1) == S::Wait);
+    ASSERT_TRUE(BatchWorkerPool::settleStep(false, true, hold) == S::ReleaseUnconfirmed);
+    ASSERT_TRUE(BatchWorkerPool::settleStep(false, false, 1000000) == S::Wait);
+}
+
+/* r4, adversary 247cfe7d A4 (the json's input): encoder 4104 exhausts its 50 asks and stays unsignaled, and
+ * stopAndWaitAll(100) is called twice. The first returns false and its record goes (the job handle closes: kill-on-close),
+ * so the second has nothing left to observe. It still returns false: a tree once lost is never confirmed later. */
+TEST(BatchWorkerPool, ATreeLostAtShutdownStaysLost)
+{
+    bool lost = false;
+    ASSERT_TRUE(BatchWorkerPool::shutdownResult(true, lost));
+    ASSERT_TRUE(!lost);
+    ASSERT_TRUE(!BatchWorkerPool::shutdownResult(false, lost));
+    ASSERT_TRUE(lost);
+    ASSERT_TRUE(!BatchWorkerPool::shutdownResult(true, lost));
+    ASSERT_TRUE(lost);
+    BatchWorkerPool pool;
+    ASSERT_TRUE(!pool.treeLost());
+    ASSERT_TRUE(pool.stopAndWaitAll(100)); /* nothing was ever lost: an empty pool is confirmed */
+}
 
 /* Adversary e242d87f A1 (the json's input): NEW_PROCESS(4100) was read, NEW_PROCESS(4104) never arrived (Windows does not
  * promise a job's port messages), and both processes have since exited: ActiveProcesses=0, TotalProcesses=2, one name

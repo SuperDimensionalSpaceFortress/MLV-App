@@ -420,6 +420,27 @@ bool BatchWorkerPool::freezeJob( void *job )
 #endif
 }
 
+void BatchWorkerPool::takeKillCensus( const std::function<bool()> &freeze, const std::function<bool()> &census,
+                                      const std::function<bool()> &spent, bool *frozen, bool *censusComplete )
+{
+    Q_UNUSED( spent );
+    *frozen = freeze();
+    *censusComplete = *frozen && census();
+}
+
+BatchWorkerPool::SettleStep BatchWorkerPool::settleStep( bool settled, bool unproven, qint64 heldMs )
+{
+    Q_UNUSED( unproven );
+    Q_UNUSED( heldMs );
+    return settled ? SettleStep::Release : SettleStep::Wait;
+}
+
+bool BatchWorkerPool::shutdownResult( bool allExited, bool &treeLost )
+{
+    Q_UNUSED( treeLost );
+    return allExited;
+}
+
 bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN
