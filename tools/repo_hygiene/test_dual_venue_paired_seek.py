@@ -1835,5 +1835,110 @@ class SameFrameLegSpecTests(unittest.TestCase):
                 self.assertEqual(rows[name][0], "", rows[name][1])
 
 
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7): one pwsh process holds each evidence file in turn with FileShare.None and calls the READER's
+# validator on the receipt; a row per file: ROW <tab> <path relative to the evidence dir, '' = nothing held> <tab> <status or THREW> <tab> <reasons or message>.
+VALIDATOR_HOLD_PROBE = r"""$ErrorActionPreference = 'Stop'
+Import-Module $env:DVE_MODULE -Force
+$dir = $env:DVE_EVIDENCE_DIR
+$r = [IO.File]::ReadAllText($env:DVE_RECEIPT_PATH) | ConvertFrom-Json
+$specBytes = [IO.File]::ReadAllBytes($env:DVE_SPEC_PATH)
+function Write-ValidatorRow([string]$Rel) {
+    try { $v = Test-DvReceiptValid -Receipt $r -AllowOfflineTestMode -EvidenceDir $dir -OfflineLegSpecBytes $specBytes; Write-Output ("ROW`t$Rel`t" + $v.status + "`t" + (@($v.reasons) -join ' ;; ')) }
+    catch { Write-Output ("ROW`t$Rel`tTHREW`t" + (([string]$_.Exception.Message) -replace '\s+', ' ')) }
+}
+Write-ValidatorRow ''
+foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName)) {
+    $rel = $f.FullName.Substring($dir.TrimEnd('\').Length + 1)
+    $h = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try { Write-ValidatorRow $rel } finally { $h.Dispose() }
+}
+"""
+
+
+@requires_windows_pwsh
+class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
+    """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7; design text: a read that throws "must never escape Test-DvReceiptValid as an exception").
+    Every evidence read inside the validator's call tree (um-run.json, export/<name>, the paired stills and Get-DvPairedSeekVerdict's re-read of them, the
+    contact frames, the sheet, ...) runs under ONE guard at its entry: a file held with FileShare.None ends the READER's call as a typed INCOMPLETE,
+    `EVIDENCE_UNREADABLE: <path> could not be read (<type>)`, never an exception. The WRITER keeps CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5's class: it
+    re-throws the typed verdict as DVE_EVIDENCE_VALIDATION_IO|<path>|<reason>, so the leg still ends UNRESOLVED. A throw that is not an I/O failure still escapes."""
+
+    def passing_receipt(self, leg_id: str) -> dict:
+        self.write_artifacts(sheet=True, raw_frames=True)
+        self.write_seek_stills([seek_sidecar(50), seek_sidecar(150)])
+        self.spec = self.paired_spec(leg_id)
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.spec, extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        return receipt
+
+    def hold_rows(self, receipt: dict, module: Path = DV / "DualVenueRunner.psm1") -> dict[str, tuple[str, str]]:
+        """One row per held file (the leg spec the runner ran is the paired-still contract in offline test mode, as the writer passes it)."""
+        receipt_path = self.tmp / "hold-probe-receipt.json"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        proc = run_pwsh(["-Command", VALIDATOR_HOLD_PROBE], env_extra={"DVE_MODULE": str(module), "DVE_RECEIPT_PATH": str(receipt_path),
+                                                                      "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(self.spec)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith("ROW\t"):
+                _, rel, status, text = (line.split("\t", 3) + [""])[:4]
+                rows[rel] = (status, text)
+        self.assertIn("", rows, proc.stdout + proc.stderr)
+        return rows
+
+    def test_r4_every_evidence_file_held_with_file_share_none_is_a_typed_incomplete_never_a_throw(self) -> None:
+        rows = self.hold_rows(self.passing_receipt("unreadable-reader"))
+        control, control_text = rows.pop("")
+        self.assertEqual(control, "VERIFIED_OFFLINE_TEST", "the unheld control re-derives: " + control_text)
+        unreadable = set()
+        for rel, (status, text) in sorted(rows.items()):
+            with self.subTest(held=rel):
+                self.assertNotEqual(status, "THREW", f"holding {rel} threw out of Test-DvReceiptValid: {text}")
+                if status != control:
+                    self.assertEqual(status, "INCOMPLETE", text)
+                    self.assertEqual(text, f"EVIDENCE_UNREADABLE: {rel} could not be read (IOException)")
+                    unreadable.add(rel)
+        # the sites the class sweep names: the run's records, um-run.json, the paired stills (and Get-DvPairedSeekVerdict's re-read) and the contact frames
+        # (this leg's validator does not read contact-sheet\sheet.png: holding it leaves the verdict unchanged, which the loop above admits)
+        for required in ("summary.json", "um-run.json", "paired-seek\\contact-sheet\\raw\\frame-00.png", "contact-frames.json", "contact-sheet\\raw\\frame-00.png"):
+            self.assertIn(required, unreadable, sorted(rows))
+
+    def test_r4_a_throw_that_is_not_an_io_failure_still_escapes_the_reader(self) -> None:
+        receipt = self.passing_receipt("unreadable-non-io")
+        anchor = "    if ($textFacts.unreadable) { $invalid.Add("
+        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, "    throw 'INJECTED_NON_IO_FAILURE'\n" + anchor)])
+        status, text = self.hold_rows(receipt, dv / "DualVenueRunner.psm1")[""]
+        self.assertEqual(status, "THREW")
+        self.assertIn("INJECTED_NON_IO_FAILURE", text)
+
+    def test_r4_the_validators_own_tail_visual_unreadable_throw_is_typed_for_the_reader(self) -> None:
+        # SIBLING (the class sweep): the validator's DVE_TAIL_VISUAL_UNREADABLE throw (an app-visual.json held with FileShare.None) is an unreadable evidence file
+        # too. Its text stays (another card pins it, and the writer's tag is unchanged); the reader gets the typed verdict. Injected at the same seam as above.
+        receipt = self.passing_receipt("unreadable-tail-visual")
+        held = receipt["evidence"]["localEvidenceDir"] + "\\visual\\app-visual.json"
+        anchor = "    if ($textFacts.unreadable) { $invalid.Add("
+        inject = f"    throw \"DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence '{held}' could not be re-read: TAIL_VISUAL_UNREADABLE\"\n"
+        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, inject + anchor)])
+        status, text = self.hold_rows(receipt, dv / "DualVenueRunner.psm1")[""]
+        self.assertEqual(status, "INCOMPLETE", text)
+        self.assertEqual(text, "EVIDENCE_UNREADABLE: visual\\app-visual.json could not be read (DVE_TAIL_VISUAL_UNREADABLE)")
+
+    def test_r4_the_writer_keeps_an_unreadable_paired_still_unresolved(self) -> None:
+        # The typed reader verdict is re-thrown by Write-DvReceipt as today's DVE_EVIDENCE_VALIDATION_IO tag: the leg is UNRESOLVED, never INVALID
+        hold = ("\n$script:dvTestHold = [IO.File]::Open((Join-Path $evidenceDir 'paired-seek\\contact-sheet\\raw\\frame-00.png'), [IO.FileMode]::Open, "
+                "[IO.FileAccess]::Read, [IO.FileShare]::None)")
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", FINAL_COMPLETE_ANCHOR, hold + FINAL_COMPLETE_ANCHOR)])
+        self.write_artifacts(sheet=True, raw_frames=True)
+        self.write_seek_stills([seek_sidecar(50), seek_sidecar(150)])
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.paired_spec("unreadable-writer"), extra=["-Backend", "cpu"], dv=dv)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIsNotNone(receipt, out)
+        self.assertEqual(receipt["outcome"], "UNRESOLVED", receipt["outcomeDetail"])
+        self.assertTrue(receipt["outcomeDetail"].startswith("evidence-validation-io: "), receipt["outcomeDetail"])
+        self.assertIn("frame-00.png", receipt["outcomeDetail"])
+
+
 if __name__ == "__main__":
     unittest.main()
