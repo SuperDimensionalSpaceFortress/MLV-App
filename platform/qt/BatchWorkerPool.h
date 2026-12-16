@@ -186,6 +186,7 @@ private:
          * could not freeze before the kill census, a census pid it could not keep, a kill census cut short). Sticky: the
          * tree is never confirmed gone, so the slot stays held and stopAndWaitAll reports it not exited. */
         bool unproven = false;
+        bool killCensusHeld = false; /* r3 (adversary 247cfe7d A3): a frozen whole kill census was taken */
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;

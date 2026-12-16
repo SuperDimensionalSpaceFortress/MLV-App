@@ -142,8 +142,10 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         /* r3 (adversary bd5845f5 A2): the kill census is inside the same waitMs; one cut short leaves the tree unproven */
         killTree( child, [&]() { return treeWaitBudgetMs( waitMs, elapsedMs() ) <= 0; } );
         process->kill();
+        /* r3 (adversary 247cfe7d A2): no zero-ms process wait starts once the budget is spent */
+        const int processLeftMs = treeWaitBudgetMs( waitMs, elapsedMs() );
         const bool procFinished = process->state() == QProcess::NotRunning
-                               || process->waitForFinished( treeWaitBudgetMs( waitMs, elapsedMs() ) );
+                               || ( processLeftMs > 0 && process->waitForFinished( processLeftMs ) );
         /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: gone means every process of the tree is signaled, not only that the
          * job counts none (BatchManager cleans scratch folders after this returns). Adversary e242d87f A3: inside what is
          * left of the same waitMs. */
@@ -175,10 +177,18 @@ void BatchWorkerPool::killTree( Child &child, const std::function<bool()> &spent
 #ifdef Q_OS_WIN
     /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: a handle to every live process of the tree is taken while each still
      * runs, so the slot can wait for each to be signaled (settledNow). One that joins later is named on the job's port. */
-    const bool frozen = freezeJob( child.job ); /* adversary b44b6d63 A1: no process joins between this census and TerminateJobObject */
-    const bool censusComplete = trackMembers( child, spent );
-    /* r3 (adversary bd5845f5 A3/A4, A2 sibling): a census the freeze did not close, or one that lost a pid, backs nothing */
-    if( !killCensusHolds( frozen, censusComplete ) ) child.unproven = true;
+    /* r3 (adversary 247cfe7d A3): once a frozen whole census is held, the job can take in no process, so a later kill
+     * (finish() after stop()) takes no census whose failure could unprove the tree. */
+    if( !child.killCensusHeld )
+    {
+        /* adversary b44b6d63 A1: no process joins between this census and TerminateJobObject. r3 (adversary 247cfe7d A2):
+         * no freeze step starts once the wait is spent. */
+        const bool frozen = freezeJob( child.job, spent );
+        const bool censusComplete = frozen && trackMembers( child, spent );
+        /* r3 (adversary bd5845f5 A3/A4, A2 sibling): a census the freeze did not close, or one that lost a pid, backs nothing */
+        noteKillCensus( child.killCensusHeld, child.unproven, frozen, censusComplete );
+    }
+    /* The kill itself is never skipped, deadline or not: it is what the wait waits for. */
     /* 0xf291 is the exit code QProcess::kill uses, which QProcess reports as a crash exit */
     if( child.job ) TerminateJobObject( static_cast<HANDLE>( child.job ), 0xf291 );
 #else
@@ -215,6 +225,7 @@ BatchWorkerPool::MemberCheck BatchWorkerPool::addMember( Child &child, quint32 p
     {
         /* adversary b18048d4 A3: the only allocation, made before a handle is open, so the appends below cannot throw */
         child.members.reserve( child.members.size() + 1 );
+        if( spent() ) return MemberCheck::Undecided; /* r3 (adversary 247cfe7d A2): no second reserve after the wait */
         child.memberPids.reserve( child.memberPids.size() + 1 );
     }
     catch( ... )
@@ -294,14 +305,29 @@ bool BatchWorkerPool::killCensusHolds( bool frozen, bool censusComplete )
 
 void BatchWorkerPool::noteKillCensus( bool &held, bool &unproven, bool frozen, bool censusComplete )
 {
+    /* r3 (adversary 247cfe7d A3): a frozen whole census already taken covers every process the job can ever hold */
+    if( held ) return;
     if( !killCensusHolds( frozen, censusComplete ) ) unproven = true;
     else held = true;
 }
 
 bool BatchWorkerPool::freezeJob( void *job, const std::function<bool()> &spent )
 {
-    Q_UNUSED( spent );
-    return freezeJob( job );
+#ifdef Q_OS_WIN
+    /* r3 (adversary 247cfe7d A2): freezeJob below, with one spent() check before its query and one before its update */
+    if( !job || spent() ) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    ZeroMemory( &info, sizeof( info ) );
+    if( !QueryInformationJobObject( static_cast<HANDLE>( job ), JobObjectExtendedLimitInformation, &info, sizeof( info ), nullptr ) )
+        return false;
+    if( spent() ) return false;
+    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    info.BasicLimitInformation.ActiveProcessLimit = 1;
+    return SetInformationJobObject( static_cast<HANDLE>( job ), JobObjectExtendedLimitInformation, &info, sizeof( info ) ) != FALSE;
+#else
+    Q_UNUSED( job );
+    return !spent();
+#endif
 }
 
 bool BatchWorkerPool::shouldAskName( const PendingNames &pending, quint32 pid, bool unproven )
@@ -311,6 +337,8 @@ bool BatchWorkerPool::shouldAskName( const PendingNames &pending, quint32 pid, b
     if( unproven ) return false;
     for( int i = 0; i < pending.count; ++i )
         if( pending.pid[i] == pid ) return false;
+    for( int i = 0; i < pending.decidedCount; ++i ) /* r3 (adversary 247cfe7d A5): decided in this probe already */
+        if( pending.decided[i] == pid ) return false;
     return true;
 }
 
@@ -336,10 +364,12 @@ bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide
 {
     /* Adversary b44b6d63 A2: each kept name is asked once per probe, and one still undecided after maxAttempts asks is
      * dropped, so a pid that a process outside the job now holds keeps the slot for a bounded number of probes only. */
+    pending.decidedCount = 0; /* r3 (adversary 247cfe7d A5): a new probe, a new record of the names decided in it */
     int i = 0;
     while( i < pending.count )
     {
         if( spent() ) return false; /* A3: no further ask once the wait is spent */
+        if( unproven && *unproven ) return false; /* r3 (adversary 247cfe7d A5): an unproven tree asks nothing further */
         const MemberCheck answer = decide( context, pending.pid[i] );
         if( answer == MemberCheck::Undecided && spent() ) return false; /* r3 A2: an ask cut short by the wait counts nothing */
         if( answer == MemberCheck::Undecided && ++pending.attempts[i] < PendingNames::maxAttempts )
@@ -350,6 +380,7 @@ bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide
         /* r3 (adversary bd5845f5 A1): a name dropped undecided is no evidence that its process is gone; the tree it
          * names stays unproven and is never confirmed (the asks still end here, as b44b6d63 A2 asked). */
         if( answer == MemberCheck::Undecided && unproven ) *unproven = true;
+        if( pending.decidedCount < PendingNames::capacity ) pending.decided[pending.decidedCount++] = pending.pid[i];
         --pending.count; /* decided, or out of attempts: it leaves (the last entry takes its place) */
         pending.pid[i] = pending.pid[pending.count];
         pending.attempts[i] = pending.attempts[pending.count];
@@ -412,6 +443,11 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
                 break;
             }
             buffer.assign( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
+            if( spent() ) /* r3 (adversary 247cfe7d A2): the query does not start after a buffer that took the wait */
+            {
+                list = nullptr;
+                break;
+            }
             list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
             if( QueryInformationJobObject( job, JobObjectBasicProcessIdList, list, static_cast<DWORD>( buffer.size() ), nullptr ) )
                 break;
@@ -584,6 +620,7 @@ void BatchWorkerPool::closeTree( Child &child )
     child.membersSeen = 0;
     child.pending = PendingNames();
     child.unproven = false;
+    child.killCensusHeld = false;
     child.job = nullptr;
     child.pid = 0;
 }

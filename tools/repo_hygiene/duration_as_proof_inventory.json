@@ -4634,6 +4634,16 @@
       ]
     },
     {
+      "path": "platform/qt/BatchWorkerPool.cpp",
+      "anchor": "|| ( processLeftMs > 0 && process -> waitForFinished ( processLeftMs ) ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 r3 (adversary 247cfe7d A2): processLeftMs is what is left of one child's stopAndWaitAll wait (treeWaitBudgetMs on its QElapsedTimer). A spent budget starts no process wait; the child then counts as finished only if QProcess already reports NotRunning. Selects whether a wait is started, fails closed, never proves that a stage ran.",
+      "lines": [
+        148
+      ]
+    },
+    {
       "path": "tests/console/test_batch_job_store.cpp",
       "anchor": "ASSERT_EQ ( 0 , BatchWorkerPool :: treeWaitBudgetMs ( 3000 , 3300 ) ) ;",
       "class": "not_run_proof_structural",
