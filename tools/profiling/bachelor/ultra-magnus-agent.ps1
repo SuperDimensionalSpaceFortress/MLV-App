@@ -4273,6 +4273,14 @@ function Complete-LeaseBatchJob {
     $script:LeaseBatchKeep = $true
 }
 
+function ConvertTo-LeaseBatchReceiptB64 {
+    # Pure. BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r6 pass 13: a receipt text field, lossless through the receipt's printable-ASCII rule: base64 of its UTF-16 code units
+    # ([Text.Encoding]::Unicode); $null for $null
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ($null -eq $Text) { return $null }
+    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Text))
+}
+
 function Write-LeaseBatchReceipt {
     # RECEIPT (item 5): one line per released batch lease, logs\lease-batch-<token>.jsonl. Logging never stops the agent.
     param([Parameter(Mandatory = $true)]$Batch, [string]$Reason, [string]$Why, $Stop)
@@ -4289,7 +4297,10 @@ function Write-LeaseBatchReceipt {
         endReason = $Reason; why = $Why; releaseRc = $(if ($null -ne $Stop) { [string]$Stop.releaseRc } else { $null }); wrapperRc = $(if ($null -ne $Stop) { [string]$Stop.rc } else { $null }); agentPid = $PID
         # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r6 (adversary-18da6038.json A2): the job patterns this agent is RUNNING with (Get-GateExemptClass), so a reader judges the
         # job a why names (other-job, mode-status, close-queued, ...) as this agent classified it, an override included, never by the script's defaults
-        gateExemptJobPattern = $GateExemptJobPattern; gateStageJobPattern = $GateStageJobPattern
+        # r6 pass 13 (adversary-bd83d992.json A1): each as base64 of its UTF-16 code units, and the why too (whyB64), because the line below prints every byte outside
+        # printable ASCII as '?': a pattern or a job id with such a character would read back as another pattern or id
+        gateExemptJobPatternB64 = (ConvertTo-LeaseBatchReceiptB64 $GateExemptJobPattern); gateStageJobPatternB64 = (ConvertTo-LeaseBatchReceiptB64 $GateStageJobPattern)
+        whyB64 = (ConvertTo-LeaseBatchReceiptB64 $Why)
     }
     try {
         $line = (([pscustomobject]$rec) | ConvertTo-Json -Compress -Depth 6) -replace '[^\x20-\x7E]', '?'

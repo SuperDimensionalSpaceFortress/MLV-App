@@ -470,7 +470,7 @@ if ($JobId -like 'lease-batch-close-*') {
         $old = $(if (Test-Path -LiteralPath $rf) { @(Get-Content -LiteralPath $rf | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() })
         Remove-Item -LiteralPath $rf -Force -ErrorAction SilentlyContinue
         if ($crm -eq 'demoted' -and $old.Count -gt 0) {
-            Set-Content -LiteralPath $rf -Value (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $old[0].token; leaseId = $old[0].leaseId; endReason = 'demoted'; why = '99s between successful renews'; endedUtc = '2026-12-15T07:21:09.0000000Z'; wrapperRc = '0'; releaseRc = '0' }) | ConvertTo-Json -Compress)
+            Set-Content -LiteralPath $rf -Value (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $old[0].token; leaseId = $old[0].leaseId; endReason = 'demoted'; why = '99s between successful renews > 120s'; endedUtc = '2026-12-15T07:21:09.0000000Z'; wrapperRc = '0'; releaseRc = '0' }) | ConvertTo-Json -Compress)
         }
         return [pscustomobject]@{ jobId = $JobId; exitCode = 0; endedUtc = $now.ToString('o'); admission = [pscustomobject]@{ label = 'exempt-light' }; stdout = 'LEASE_BATCH_CLOSE' }
     }
@@ -2007,7 +2007,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 lines = self._log_lines()
                 self.assertEqual([l for l in lines if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", l) and not l.startswith("LEASE_BATCH_RESULT=")], [],
                                  "every event is one line with its UTC prefix")
-                if case in ("newline", "reason_nl"):
+                # r6 pass 13 (adversary-bd83d992.json A2): a demoted why with a line break is no text the agent writes for demoted either: no evidence
+                if case in ("newline", "reason_nl", "demoted_nl"):
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     b1 = self.batches()[0]
                     self.assertEqual(b1["endReason"], "LEASE_REMAINING_SHORT", b1)
@@ -2133,7 +2134,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     R4_LOAD = ("foreach ($n in 'ConvertTo-AgentUtc', 'ConvertFrom-AgentIsoInstant', 'Get-JsonRawStringMember', 'Test-LeaseAgentEndUsable', 'Get-LeaseAgentEnd', 'Get-LeaseAgentEndClass',"
                " 'Set-BatchLeaseAgentEnded', 'Get-AgentReceiptJobId', 'Test-AgentOwnBatchJobId', 'Test-AgentCloseJobId', 'Test-AgentLightJobId',"
                # r6 (adversary-18da6038.json A2-A4): the reader's job classification by the writing agent's published patterns, and the job-naming why rule
-               " 'Get-AgentPublishedPattern', 'Test-AgentGatedJobId', 'Test-AgentWhyOwnGatedJob') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Get-AgentPublishedPattern', 'Test-AgentGatedJobId', 'Test-AgentWhyOwnGatedJob', 'Get-AgentReceiptWhy', 'ConvertFrom-AgentB64Text') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
@@ -2266,7 +2267,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "other_open": ("job=lease-batch-open-20261215T071214Z-lbffffffffffff", "FOREIGN_JOB_IN_LEASE"),
             # the reason itself: a line break or a space in it is no agent reason (no evidence); a plain other reason is LEASE_AGENT_ENDED
             "reason_nl": ("job=mix42-ba-picture106-02a08be", None, "other-job\n"), "reason_pad": ("job=mix42-ba-picture106-02a08be", None, "other-job "),
-            "reason_demoted_nl": ("x", None, "demoted\nx"), "reason_demoted": ("x", "LEASE_AGENT_ENDED", "demoted"),
+            "reason_demoted_nl": ("x", None, "demoted\nx"), "reason_demoted": ("131s between successful renews > 120s", "LEASE_AGENT_ENDED", "demoted"),
         }
         lines = {k: json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": v[2] if len(v) > 2 else "other-job", "why": v[0],
                                 "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) for k, v in cases.items()}
@@ -2565,8 +2566,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # receipt line (gateExemptJobPattern, gateStageJobPattern) and the reader classifies with them; a line without them (an agent that predates them) is read by the
         # defaults; one with a pattern that is not one usable regex is no evidence. A stage override still only narrows (the agent ANDs it with its default grammar).
         tok = "0123456789ab"
-        narrow_ex = {"gateExemptJobPattern": "^venue-quiet-probe-"}
-        narrow_st = {"gateStageJobPattern": f"^attr3-stage-fixture-tiny_dual_iso-{tok}\\z"}
+        # r6 pass 13 (adversary-bd83d992.json A1): published as base64 of the UTF-16 code units, lossless through the writer's '?'
+        narrow_ex = {"gateExemptJobPatternB64": self._b64("^venue-quiet-probe-")}
+        narrow_st = {"gateStageJobPatternB64": self._b64(f"^attr3-stage-fixture-tiny_dual_iso-{tok}\\z")}
         cases = {
             "a2_exempt_narrowed": (self._r6_line("other-job", "job=dve-x-health", **narrow_ex), "FOREIGN_JOB_IN_LEASE"),
             "a2_stage_narrowed": (self._r6_line("other-job", f"job=playback-attr-3-cuda-stage-{tok}", **narrow_st), "FOREIGN_JOB_IN_LEASE"),
@@ -2574,16 +2576,71 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "default_health": (self._r6_line("other-job", "job=dve-x-health"), None),
             "default_stage": (self._r6_line("other-job", f"job=playback-attr-3-cuda-stage-{tok}"), None),
             "stage_still_light_by_exempt": (self._r6_line("other-job", "job=venue-quiet-probe-x", **narrow_st), None),
-            "exempt_widened": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPattern="^mix42-"), None),
-            "exempt_ignores_case": (self._r6_line("other-job", "job=dve-x-health", gateExemptJobPattern="^DVE-"), None),
-            "stage_cannot_widen": (self._r6_line("other-job", "job=mix42-ba", gateStageJobPattern=".*"), "FOREIGN_JOB_IN_LEASE"),
+            "exempt_widened": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPatternB64=self._b64("^mix42-")), None),
+            "exempt_ignores_case": (self._r6_line("other-job", "job=dve-x-health", gateExemptJobPatternB64=self._b64("^DVE-")), None),
+            "stage_cannot_widen": (self._r6_line("other-job", "job=mix42-ba", gateStageJobPatternB64=self._b64(".*")), "FOREIGN_JOB_IN_LEASE"),
             "stage_kept_in_override": (self._r6_line("other-job", f"job=attr3-stage-fixture-tiny_dual_iso-{tok}", **narrow_st), None),
-            "exempt_invalid": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPattern="("), None),
-            "exempt_number": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPattern=5), None),
-            "stage_null": (self._r6_line("other-job", "job=mix42-ba", gateStageJobPattern=None), None),
+            "exempt_invalid": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPatternB64=self._b64("(")), None),
+            "exempt_number": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPatternB64=5), None),
+            "stage_null": (self._r6_line("other-job", "job=mix42-ba", gateStageJobPatternB64=None), None),
+            # the plain names (r6's first draft) are no published pattern: read by the defaults
+            "plain_name_is_not_published": (self._r6_line("other-job", "job=dve-x-health", gateExemptJobPattern="^venue-quiet-probe-"), None),
             "both_published_gated": (self._r6_line("other-job", "job=mix42-ba", **narrow_ex, **narrow_st), "FOREIGN_JOB_IN_LEASE"),
         }
         self.assertEqual(self._r6_classes({k: v[0] for k, v in cases.items()}), {k: v[1] for k, v in cases.items()})
+
+    @staticmethod
+    def _b64(s: str) -> str:
+        # the agent's lossless field encoding: base64 of the string's UTF-16LE code units ([Text.Encoding]::Unicode)
+        import base64
+        return base64.b64encode(s.encode("utf-16-le", "surrogatepass")).decode("ascii")
+
+    def test_foreign_job_admit_r6_adv13_a1_the_published_patterns_and_why_are_lossless(self) -> None:
+        # adversary-bd83d992.json A1: the writer turns every byte outside printable ASCII into '?', so a published pattern '^venue-quiet-probe-|^mixé42$' read back as
+        # '^mix?42$' (mix42 light to the reader, gated to the agent), and an id 'mix42-é' read back as 'mix42-?' ('?' is \p{P}). The agent publishes its patterns and the
+        # why as base64 of their UTF-16 code units (gateExemptJobPatternB64, gateStageJobPatternB64, whyB64); the reader classifies the EXACT id by the EXACT pattern. A
+        # whyB64 that does not decode, or whose printable form is not the line's why, is no evidence.
+        tok = "0123456789ab"
+        ex1 = {"gateExemptJobPatternB64": self._b64("^venue-quiet-probe-|^mixé42$")}
+        ex2 = {"gateExemptJobPatternB64": self._b64("^venue-quiet-probe-|^mix42-\\p{P}+$")}
+        cases = {
+            "a1_pattern_nonascii": (self._r6_line("other-job", "job=mix42", **ex1, whyB64=self._b64("job=mix42")), "FOREIGN_JOB_IN_LEASE"),
+            "a1_pattern_nonascii_light": (self._r6_line("other-job", "job=mix?42", **ex1, whyB64=self._b64("job=mixé42")), None),
+            "a1_id_nonascii": (self._r6_line("other-job", "job=mix42-?", **ex2, whyB64=self._b64("job=mix42-é")), "FOREIGN_JOB_IN_LEASE"),
+            "a1_id_punct_light": (self._r6_line("other-job", "job=mix42-!", **ex2, whyB64=self._b64("job=mix42-!")), None),
+            "whyb64_mismatch": (self._r6_line("other-job", "job=mix42", whyB64=self._b64("job=other")), None),
+            "whyb64_bad": (self._r6_line("other-job", "job=mix42", whyB64="***"), None),
+            "whyb64_number": (self._r6_line("other-job", "job=mix42", whyB64=5), None),
+            "pattern_b64_bad": (self._r6_line("other-job", "job=mix42", gateExemptJobPatternB64="***"), None),
+            "stage_b64_narrowed": (self._r6_line("other-job", f"job=playback-attr-3-cuda-stage-{tok}", gateStageJobPatternB64=self._b64(f"^attr3-stage-fixture-tiny_dual_iso-{tok}\\z")), "FOREIGN_JOB_IN_LEASE"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in cases.items()}), {k: v[1] for k, v in cases.items()})
+
+    def test_foreign_job_admit_r6_adv13_a2_a3_each_why_is_the_agents_text_for_its_reason(self) -> None:
+        # adversary-bd83d992.json A2: agent-exit, job-not-completed and the hold reasons took any why (a light job's id, null, false, an array, an object). A3: a job-naming
+        # why was accepted on its first own-token prefix whatever followed it (another batch's job, an empty stop why, a second "found"). Each why is now the agent's own
+        # text for its reason (ultra-magnus-agent.ps1 Close-LeaseBatch call sites), the job part and the rest both.
+        tok = "0123456789ab"
+        cases = {
+            "a2_exit_job": ("agent-exit", "job=venue-quiet-probe-x", None), "a2_jnc_null": ("job-not-completed", None, None), "a2_ended_false": ("lease-ended", False, None),
+            "a2_demoted_array": ("demoted", ["job=venue-quiet-probe-x"], None), "a2_short_obj": ("remaining-short", {}, None),
+            "exit_ok": ("agent-exit", "the agent is stopping", "LEASE_AGENT_ENDED"),
+            "jnc_cancel": ("job-not-completed", "cancel file present after admission, before launch", "LEASE_AGENT_ENDED"),
+            "jnc_close": ("job-not-completed", f"the close job of lease batch {tok} is queued after admission, before launch", "LEASE_AGENT_ENDED"),
+            "jnc_prelaunch": ("job-not-completed", "pre-launch renew-failed: rc=1", "LEASE_AGENT_ENDED"),
+            "jnc_notafter": ("job-not-completed", "not-after passed pre-launch", "LEASE_AGENT_ENDED"),
+            "jnc_exit": ("job-not-completed", "the batch job left without a normal end, or the wrapper exited", "LEASE_AGENT_ENDED"),
+            "jnc_free": ("job-not-completed", "x", None),
+            "ended_hold": ("lease-ended", "exited: lease request exited rc=0: x", "LEASE_AGENT_ENDED"), "ended_hold_bad": ("lease-ended", "x", None),
+            "ended_job": ("lease-ended", f"job=leg-lb{tok} found it exited: lease request exited rc=0: x", "LEASE_AGENT_ENDED"),
+            "demoted_hold_bad": ("demoted", "x", None), "short_hold_neg": ("remaining-short", "-3s left < 300s", "LEASE_AGENT_ENDED"),
+            "a3_js_extra": ("job-stopped-demoted", f"job=leg-lb{tok} extra-lbffffffffffff 131s between successful renews > 120s", None),
+            "a3_js_empty": ("job-stopped-lease-end", f"job=leg-lb{tok} ", None),
+            "a3_demoted_decoy": ("demoted", f"job=leg-lb{tok} found decoy-lbffffffffffff found a 131s gap between successful renews > 120s", None),
+            "js_wrapper": ("job-stopped-lease-lost", f"job=leg-lb{tok} lease wrapper pid=4242 exited rc=1", "LEASE_AGENT_ENDED"),
+            "js_inner_space_own": ("job-stopped-demoted", f"job=leg a-lb{tok} 131s between successful renews > 120s", "LEASE_AGENT_ENDED"),
+        }
+        self.assertEqual(self._r6_classes({k: self._r6_line(v[0], v[1]) for k, v in cases.items()}), {k: v[2] for k, v in cases.items()})
 
     def test_foreign_job_admit_r6_adv12_a2_the_agent_writes_its_effective_patterns_into_the_receipt(self) -> None:
         # the writer half of A2: the agent's own Write-LeaseBatchReceipt (loaded from its AST) writes -GateExemptJobPattern and -GateStageJobPattern as they are running
@@ -2591,20 +2648,31 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
         script = (
             f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(agent)}', [ref]$null, [ref]$null)\n"
-            "$fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Write-LeaseBatchReceipt' }, $true); . ([scriptblock]::Create($fn.Extent.Text))\n"
+            "foreach ($n in 'Write-LeaseBatchReceipt', 'ConvertTo-LeaseBatchReceiptB64') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n"
             "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }\n"
             f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120\n"
-            "$GateExemptJobPattern = '^venue-quiet-probe-'; $GateStageJobPattern = '^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z'\n"
+            # r6 pass 13 (adversary-bd83d992.json A1): a pattern and an id with a character the writer prints as '?' ([char]0xE9) survive through the B64 fields
+            "$GateExemptJobPattern = '^venue-quiet-probe-|^mix42-\\p{P}+$|^mix' + [char]0xE9 + '42$'; $GateStageJobPattern = '^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z'\n"
             "$l = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=dve-x-health' -Stop $null\n"
+            "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why ('job=mix42-' + [char]0xE9) -Stop $null\n"
+            "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=mix42' -Stop $null\n"
             f"[IO.File]::ReadAllText('{psq(case / 'lease-batch-0123456789ab.jsonl')}')\n"
         )
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        rec = json.loads(out.stdout.strip())
-        self.assertEqual((rec.get("gateExemptJobPattern"), rec.get("gateStageJobPattern")), ("^venue-quiet-probe-", "^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z"), rec)
-        self.assertEqual(self._r6_classes({"written": out.stdout.strip()}), {"written": "FOREIGN_JOB_IN_LEASE"})
+        recs = [l for l in out.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(recs), 3, out.stdout)
+        rec = json.loads(recs[0])
+        import base64
+        dec = lambda k: base64.b64decode(rec[k]).decode("utf-16-le")  # noqa: E731
+        self.assertEqual((dec("gateExemptJobPatternB64"), dec("gateStageJobPatternB64"), dec("whyB64")),
+                         ("^venue-quiet-probe-|^mix42-\\p{P}+$|^mixé42$", "^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z", "job=dve-x-health"), rec)
+        self.assertIn("?", json.loads(recs[1])["why"], "the plain why keeps the writer's '?'")
+        # dve-x-health and mix42-é are gated for this agent (FOREIGN_JOB_IN_LEASE); mix42 is light only by the default-agnostic exact pattern? no: ^mixé42$ needs the é, so gated too
+        self.assertEqual(self._r6_classes({"health": recs[0], "nonascii_id": recs[1], "plain": recs[2]}),
+                         {"health": "FOREIGN_JOB_IN_LEASE", "nonascii_id": "FOREIGN_JOB_IN_LEASE", "plain": "FOREIGN_JOB_IN_LEASE"})
 
     def test_foreign_job_admit_r6_adv12_a3_a4_each_reason_is_one_the_agent_writes_for_that_job(self) -> None:
         # adversary-18da6038.json A3: close-queued naming this batch's close or light job, and job-stopped-* naming another batch's job, were accepted. A4: impossible modes
@@ -2642,7 +2710,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "superseded_light": ("superseded", "job=venue-quiet-probe-x-lbffffffffffff took a fresh lease", None),
             "superseded_nobatch": ("superseded", "job=mix42 took a fresh lease", None),
             "agent_exit": ("agent-exit", "the agent is stopping", "LEASE_AGENT_ENDED"),
-            "job_not_completed": ("job-not-completed", "x", "LEASE_AGENT_ENDED"),
+            "job_not_completed": ("job-not-completed", "queue expired after admission, before launch", "LEASE_AGENT_ENDED"),
             "unknown_reason": ("frobbed", "x", None), "upper_demoted": ("DEMOTED", "x", None),
         }
         self.assertEqual(self._r6_classes({k: self._r6_line(v[0], v[1]) for k, v in cases.items()}), {k: v[2] for k, v in cases.items()})
@@ -2666,8 +2734,14 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             stage = re.fullmatch(r"playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12}", j) is not None
             return not close(j) and not light and not stage
 
-        def own_split(sep: str) -> bool:
-            return why.startswith("job=") and any(why.startswith(sep, i) and valid(why[4:i]) and token(why[4:i]) == tok and gated(why[4:i]) for i in range(5, len(why)))
+        def own_split(sep: str, tail: str = r".*") -> bool:
+            # r6 pass 13 (adversary-bd83d992.json A3): the text after the separator is the agent's own for the reason
+            return why.startswith("job=") and any(why.startswith(sep, i) and valid(why[4:i]) and token(why[4:i]) == tok and gated(why[4:i])
+                                                  and re.fullmatch(tail, why[i + len(sep):]) is not None for i in range(5, len(why)))
+
+        num = r"[0-9][0-9.,E+-]*"
+        jnc = (r"cancel file present after admission, before launch|the close job of lease batch [0-9a-f]{12} is queued after admission, before launch|not-after passed .*"
+               r"|queue expired after admission, before launch|pre-launch .*|the batch job left without a normal end, or the wrapper exited")
 
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", reason) is None:
             return None
@@ -2683,16 +2757,26 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             t = " found its batch's close job queued; not reused"
             j = why[4:len(why) - len(t)]
             ok = why.startswith("job=") and why.endswith(t) and len(why) > 4 + len(t) and valid(j) and token(j) == tok and gated(j)
-        elif reason in ("lease-ended", "demoted", "remaining-short"):
-            ok = not why.startswith("job=") or own_split(" found ")
-        elif reason in ("job-stopped-lease-lost", "job-stopped-lease-end", "job-stopped-demoted"):
-            ok = own_split(" ")
+        elif reason == "lease-ended":
+            ok = re.fullmatch(r"(exited|owner-mismatch|pending): .*|the batch job left without a normal end, or the wrapper exited", why) is not None or own_split(" found ", r"it (exited|owner-mismatch|pending): .*")
+        elif reason == "demoted":
+            ok = re.fullmatch(num + r"s between successful renews > " + num + "s", why) is not None or own_split(" found ", r"a " + num + r"s gap between successful renews > " + num + "s")
+        elif reason == "remaining-short":
+            ok = re.fullmatch(r"-?[0-9]+s left < -?[0-9]+s", why) is not None or own_split(" found ", r"-?[0-9]+s left < -?[0-9]+s")
+        elif reason == "job-stopped-lease-lost":
+            ok = own_split(" ", r"no active batch lease|lease wrapper pid=[0-9]* exited rc=\S*")
+        elif reason == "job-stopped-lease-end":
+            ok = own_split(" ", r"-?[0-9]+s left before until=[0-9]+ \(guard [0-9]+s\)")
+        elif reason == "job-stopped-demoted":
+            ok = own_split(" ", num + r"s between successful renews > " + num + "s")
         elif reason == "superseded":
             t = " took a fresh lease"
             j = why[4:len(why) - len(t)]
             ok = why.startswith("job=") and why.endswith(t) and len(why) > 4 + len(t) and valid(j) and token(j) is not None and gated(j)
-        elif reason in ("job-not-completed", "agent-exit"):
-            ok = True
+        elif reason == "job-not-completed":
+            ok = re.fullmatch(jnc, why) is not None
+        elif reason == "agent-exit":
+            ok = why == "the agent is stopping"
         return "LEASE_AGENT_ENDED" if ok else None
 
     def test_foreign_job_admit_r6_adv12_a3_a4_the_reason_rule_is_the_agents_writer_differential(self) -> None:
@@ -2709,16 +2793,27 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                f"attr3-stage-smoke-runner-{tok}-{tok}", "a/b", "x-lb" + tok + " y", ""]
         sufs = [f"-lb{tok}", "-lbffffffffffff", "", f"-lb{tok} "]
         seps = [" found its batch's close job queued; not reused", " found a 131s gap between successful renews > 120s", " found 10s left < 300s",
-                " 131s between successful renews > 120s", " no active batch lease", " took a fresh lease", " ", ""]
+                " 131s between successful renews > 120s", " no active batch lease", " took a fresh lease", " ", "",
+                # r6 pass 13 (adversary-bd83d992.json A3): each tail the agent writes, and decoys after a first separator
+                " found it exited: lease request exited rc=0: x", " 10s left before until=1797318360 (guard 60s)", " lease wrapper pid=4242 exited rc=1",
+                " extra-lbffffffffffff 131s between successful renews > 120s", " found decoy-lbffffffffffff found 10s left < 300s"]
         whys: list[tuple[str, str]] = []
-        for _ in range(500):
+        for _ in range(900):
             r = rnd.choice(reasons)
             j = rnd.choice(ids) + rnd.choice(sufs)
             if rnd.random() < 0.15:
                 j = j.lstrip()
             w = rnd.choice(["job=", "job=", "job=", "", " job="]) + j + rnd.choice(seps)
             if rnd.random() < 0.08:
-                w = rnd.choice(["131s between successful renews > 120s", "the agent is stopping", "ended: x", "x"])
+                w = rnd.choice(["131s between successful renews > 120s", "the agent is stopping", "ended: x", "x", "exited: rc=1", "-3s left < 300s",
+                                "cancel file present after admission, before launch", "the batch job left without a normal end, or the wrapper exited", "pre-launch a: b"])
+            # r6 pass 13: a third of the cases are the writer's own shape for the reason (on a random id), so both sides of every rule are drawn
+            genuine = {"close-queued": " found its batch's close job queued; not reused", "lease-ended": " found it exited: lease request exited rc=0: x",
+                       "demoted": " found a 131s gap between successful renews > 120s", "remaining-short": " found 10s left < 300s",
+                       "job-stopped-lease-lost": " no active batch lease", "job-stopped-lease-end": " 10s left before until=1797318360 (guard 60s)",
+                       "job-stopped-demoted": " 131s between successful renews > 120s", "superseded": " took a fresh lease"}
+            if rnd.random() < 0.35:
+                w = {"agent-exit": "the agent is stopping", "job-not-completed": "queue expired after admission, before launch"}.get(r, "job=" + j + genuine.get(r, ""))
             whys.append((r, w))
         want = [self._r6_reason_oracle(r, w, tok) for r, w in whys]
         self.assertGreater(sum(1 for x in want if x is not None), 80)
