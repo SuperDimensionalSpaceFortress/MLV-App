@@ -5,8 +5,9 @@
 //
 // The prewarm walks every clip frame and builds one cache entry per distinct quantized (exposure, temperature, tint) tuple, up
 // to a cap. Run in one go on the GUI thread it costs ~900 ms (M16-1243: one present interval of ~940 ms mid-play, ending at
-// look_assist.dynamic.sample_complete). This cursor lets MainWindow do the same walk in slices while playing: each call builds
-// entries until the budget has elapsed, always finishes the entry in progress and never starts a new one past the budget. When
+// look_assist.dynamic.sample_complete). This cursor lets MainWindow do the same walk in slices while playing: each call evaluates
+// frames and builds entries until the budget has elapsed, always finishes the unit in progress and never starts a new frame
+// evaluation or entry build past the budget (a tuple evaluated past it is built first by the next call). When
 // not playing one call does the whole pass, as before. The walk order, and so the set and order of built tuples, is the same in
 // both modes. A change of pass identity (curve+base digest, or cache epoch) abandons the pass and restarts from frame 0.
 //
@@ -22,7 +23,8 @@
 namespace dynamic_prewarm
 {
 
-// Budget per slice while playing. A slice can overrun it by at most the one entry in progress.
+// Budget per slice while playing. A slice can overrun it by at most the one unit of work in progress (one frame evaluation or
+// one entry build): no unit starts past it, cache-hit frames included.
 static constexpr double kSliceBudgetMs = 6.0;
 
 struct Tuple
@@ -106,38 +108,60 @@ public:
             m_epoch = epoch;
             m_nextFrame = 0;
             m_seen.clear();
+            m_hasPending = false;
             m_stats = PassStats();
             m_stats.site = site;
         }
 
+        // A unit of work is one frame evaluation (tupleAt) or one entry build. While playing no unit starts once the budget has
+        // elapsed, except the first unit of the call, so every call makes progress and a call can overrun the budget by at most
+        // one unit. A tuple whose evaluation ended past the budget is kept and built first by the next call (same walk order).
         const double sliceStart = clock();
-        int startedThisSlice = 0;
+        int unitsThisSlice = 0;
         bool stoppedByBudget = false;
+        const auto pastBudget = [&]() {
+            return playing && unitsThisSlice > 0 && ( clock() - sliceStart ) >= budgetMs;
+        };
+        if( m_hasPending )
+        {
+            m_hasPending = false;
+            ++unitsThisSlice;
+            if( build( m_pending ) ) ++m_stats.built;
+        }
         while( m_nextFrame < totalFrames && m_seen.size() < maxTuples )
         {
-            const Tuple t = tupleAt( m_nextFrame );
-            const uint64_t key = tupleKey( t );
-            if( m_seen.count( key ) )
-            {
-                ++m_nextFrame;
-                continue;
-            }
-            // Never start a new entry past the budget; the first entry of a slice always runs so every slice makes progress.
-            if( playing && startedThisSlice > 0 && ( clock() - sliceStart ) >= budgetMs )
+            if( pastBudget() )
             {
                 stoppedByBudget = true;
                 break;
             }
-            m_seen.insert( key );
+            const Tuple t = tupleAt( m_nextFrame );
+            ++unitsThisSlice;
             ++m_nextFrame;
-            ++startedThisSlice;
+            const uint64_t key = tupleKey( t );
+            if( m_seen.count( key ) )
+            {
+                continue;
+            }
+            m_seen.insert( key );
+            if( pastBudget() )
+            {
+                m_pending = t;
+                m_hasPending = true;
+                stoppedByBudget = true;
+                break;
+            }
+            ++unitsThisSlice;
             if( build( t ) ) ++m_stats.built;
         }
         const double sliceMs = clock() - sliceStart;
-        ++m_stats.slices;
-        m_stats.totalMs += sliceMs;
-        m_stats.maxSliceMs = std::max( m_stats.maxSliceMs, sliceMs );
-        if( playing ) m_stats.playing = true;
+        if( unitsThisSlice > 0 )
+        {
+            ++m_stats.slices;
+            m_stats.totalMs += sliceMs;
+            m_stats.maxSliceMs = std::max( m_stats.maxSliceMs, sliceMs );
+            if( playing ) m_stats.playing = true;
+        }
         m_stats.tuples = static_cast<int>( m_seen.size() );
 
         if( !stoppedByBudget )
@@ -171,9 +195,12 @@ private:
         m_active = false;
         m_seen.clear();
         m_nextFrame = 0;
+        m_hasPending = false;
     }
 
     bool m_active = false;
+    bool m_hasPending = false; // evaluated past the budget, not built yet: the next call builds it first
+    Tuple m_pending;
     uint64_t m_digest = 0;
     uint64_t m_epoch = 0;
     int m_nextFrame = 0;

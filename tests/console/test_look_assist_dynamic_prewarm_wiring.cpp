@@ -69,8 +69,19 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "if\\( playbackPolicyActive\\(\\) \\)\\s*\\{\\s*prewarmDynamicGpuConfigCacheForActiveCurve\\( dynamic_prewarm::Site::Draw \\);"))));
 
-    // Exactly the two call sites; no caller is left on a whole-pass entry point.
-    ASSERT_EQ(3, source.count(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
+    // Site 2b (adversary A2, r2): a pass in progress resumes on EVERY draw, whatever the route or play state (classic CPU draws
+    // skip the block above; the paused draw requested on Stop finishes the pass in one call).
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "prewarmDynamicGpuConfigCacheForActiveCurve\\( dynamic_prewarm::Site::Draw \\);\\s*dynamicPrewarmContinuedThisDraw = true;"))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "if\\( !dynamicPrewarmContinuedThisDraw && m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\)\\s*\\{\\s*"
+        "prewarmDynamicGpuConfigCacheForActiveCurve\\( dynamic_prewarm::Site::Draw \\);"))));
+
+    // Exactly those call sites; no caller is left on a whole-pass entry point.
+    ASSERT_EQ(4, source.count(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
+
+    // Adversary A4 (r2): every early return of the prewarm ends a pass in progress with its done=0 record.
+    ASSERT_EQ(4, prewarm.count(QStringLiteral("abandonDynamicGpuConfigPrewarmPass();")));
 
     // The telemetry line keeps the card's shape.
     ASSERT_TRUE(source.contains(QStringLiteral(
@@ -95,6 +106,20 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
         }
     }
     ASSERT_EQ(5, clears);
+
+    // Adversary A4 (r2): the clears that end the cache's life outside a prewarm call (clip free incl. app close, New Session,
+    // receipt reset) also end a pass in progress, so its done=0 record is written even when no further draw comes.
+    const QRegularExpression clearAndAbandonRe(QStringLiteral(
+        "m_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);"));
+    int abandoningClears = 0;
+    for (const QString & file : files) {
+        QRegularExpressionMatchIterator it = clearAndAbandonRe.globalMatch(readPrewarmWiringFile(file));
+        while (it.hasNext()) {
+            it.next();
+            ++abandoningClears;
+        }
+    }
+    ASSERT_EQ(3, abandoningClears);
 
     // The prewarm drops a stale-base cache before it keys the pass on the epoch, so its first build cannot clear under it.
     const QString source = readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.cpp"));

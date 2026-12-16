@@ -5507,6 +5507,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
     ++m_dynamicGpuConfigCacheEpoch;
+    abandonDynamicGpuConfigPrewarmPass();
 
     logInteractionEvent(
         QStringLiteral("clip_lifecycle.free"),
@@ -8952,6 +8953,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         mainWindowBuildGpuPresentationOptions( renderPolicy );
     m_lastQueuedGpuPreviewProcessingConfig = GpuPreviewProcessingConfig();
     m_lastQueuedPlaybackProcessingReason.clear();
+    bool dynamicPrewarmContinuedThisDraw = false;
     if( m_renderThreadUsingGpuPreviewProcessing || playbackProcessingSelected )
     {
         /* The fast/subset path renders via this config instead of the classic
@@ -8977,7 +8979,15 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         if( playbackPolicyActive() )
         {
             prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::Draw );
+            dynamicPrewarmContinuedThisDraw = true;
         }
+    }
+    // CPU-S1-FS-PLAY-FREEZE-940MS-1: a pass already in progress (started by the sampler completion lambda while playing) resumes
+    // on EVERY draw, whatever the route or play state: classic CPU draws skip the block above, and the paused draw requested on
+    // Stop finishes the pass in one call (not playing), as the base did in the lambda.
+    if( !dynamicPrewarmContinuedThisDraw && m_dynamicGpuConfigPrewarmSlicer.active() )
+    {
+        prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::Draw );
     }
     if( playbackProcessingSelected
      && !m_renderThreadUsingGpuPreviewProcessing
@@ -19514,6 +19524,7 @@ void MainWindow::deleteSession()
     m_lookAssistAnalysisCache.clear();
     m_dynamicGpuConfigCache.clear();
     ++m_dynamicGpuConfigCacheEpoch;
+    abandonDynamicGpuConfigPrewarmPass();
     m_dynamicGpuConfigCachePrewarmedDigest = 0;
     //Clear the memory
     m_pModel->clear();
@@ -26683,13 +26694,19 @@ void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_pre
 // prewarmed digest is set only when a pass completes.
 void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site )
 {
+    // Every early return ends a pass in progress (one done=0 record), so a curve that went away or turned ineligible never
+    // leaves the cursor behind.
     if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+    {
+        abandonDynamicGpuConfigPrewarmPass();
         return;
+    }
     if( m_activeDynamicLookReceipt != ACTIVE_RECEIPT
      || !ACTIVE_RECEIPT->lookAssistEnabled()
      || !ACTIVE_RECEIPT->lookAssistDynamic()
      || !m_activeDynamicLookCurve.isDynamic() )
     {
+        abandonDynamicGpuConfigPrewarmPass();
         return;
     }
     const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
@@ -26706,11 +26723,16 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     }
     if( curveAndBaseDigest != 0 && m_dynamicGpuConfigCachePrewarmedDigest == curveAndBaseDigest && !m_dynamicGpuConfigCache.empty() )
     {
+        abandonDynamicGpuConfigPrewarmPass();
         return;
     }
 
     const int totalF = static_cast<int>( getMlvFrames( m_pMlvObject ) );
-    if( totalF <= 0 ) return;
+    if( totalF <= 0 )
+    {
+        abandonDynamicGpuConfigPrewarmPass();
+        return;
+    }
     // Drop entries of a stale base HERE (the same test dynamicOverrideCacheEntry applies on its first lookup), so the epoch the
     // pass is keyed on already reflects it; otherwise the first build of the slice would clear the cache under the new pass and
     // the next slice would restart it for nothing.

@@ -204,63 +204,186 @@ TEST(LookAssistDynamic, PrewarmPlaybackStopMidPassFinishesInOneCall)
     ASSERT_EQ( 0, hits.endedPasses[0].built );
 }
 
-TEST(LookAssistDynamic, PrewarmSliceBoundHoldsAcrossTheBudgetAndBuildCostSweep)
+TEST(LookAssistDynamic, PrewarmSliceBoundHoldsAcrossTheBudgetBuildAndEvaluationCostSweep)
 {
-    // TIMING-BOUND sweep (fake clock, no real sleeps): every slice budget from 0 to 20 ms in 0.5 ms steps against a fast build
-    // (0.25 ms), the 4 ms premise of the card and the build costs measured on Bachelor (~68 ms mean, 85 ms max slice). For each
-    // point, while playing:
-    //   - every call stays within budget + one build (the entry in progress is always finished, none is started past budget);
-    //   - every call but the last runs at least to the budget and builds at least one entry (no early stop, no stall);
-    //   - the call count is exactly ceil(248 / entriesPerSlice), entriesPerSlice = max(1, ceil(budget / cost)), which pins the
-    //     scaling: halving the budget or doubling the cost never costs more than the matching ratio of extra calls;
+    // TIMING-BOUND sweep (fake clock, no real sleeps): every slice budget from 0 to 20 ms in 0.5 ms steps, against a fast build
+    // (0.25 ms), the 4 ms premise of the card and the build costs measured on Bachelor (~68 ms mean, 85 ms max slice), and
+    // against a frame evaluation (curve evaluate + quantize) that is free, 0.01 ms, 1 ms or 7 ms (more than the whole budget).
+    // For each point, while playing:
+    //   - no unit of work (frame evaluation or entry build) starts once the budget has elapsed, except the first unit of a call;
+    //   - so every call stays within budget + one unit (max of the evaluation and build cost);
+    //   - every call but the last runs at least to the budget, and every call makes progress (a frame or a build);
+    //   - with free evaluations and a positive budget the call count is exactly ceil(248 / entriesPerSlice),
+    //     entriesPerSlice = max(1, ceil(budget / cost)), which pins the scaling of calls against budget and cost;
     //   - the built tuples equal the single not-playing pass, in order.
-    const double costs[] = { 0.25, 4.0, 68.0, 85.0 };
+    const double buildCosts[] = { 0.25, 4.0, 68.0, 85.0 };
+    const double evalCosts[] = { 0.0, 0.01, 1.0, 7.0 };
     const std::vector<Tuple> reference = singlePassReference( &tupleForFrame );
     int points = 0;
-    for( const double costMs : costs )
+    for( int evalIdx = 0; evalIdx < 4; ++evalIdx )
     {
-        for( int budgetHalfSteps = 0; budgetHalfSteps <= 40; ++budgetHalfSteps )
+        const double evalCostMs = evalCosts[evalIdx];
+        for( const double costMs : buildCosts )
         {
-            const double budgetMs = 0.5 * budgetHalfSteps;
-            Slicer slicer;
-            double nowMs = 0.0;
-            std::vector<Tuple> built;
-            const Slicer::Clock clock = [&nowMs]() { return nowMs; };
-            const Slicer::Build build = [&nowMs, &built, costMs]( const Tuple &t ) {
-                nowMs += costMs;
-                built.push_back( t );
-                return true;
-            };
-            int calls = 0;
-            bool complete = false;
-            while( !complete && calls < 100000 )
+            const double unitMs = std::max( evalCostMs, costMs );
+            for( int budgetHalfSteps = 0; budgetHalfSteps <= 40; ++budgetHalfSteps )
             {
-                const double before = nowMs;
-                const size_t builtBefore = built.size();
-                const StepResult r = slicer.step( 0x7777u, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, budgetMs,
-                                                  &tupleForFrame, build, clock );
-                const double callMs = nowMs - before;
-                complete = r.passComplete;
-                ++calls;
-                ASSERT_TRUE( callMs <= budgetMs + costMs );
-                ASSERT_TRUE( built.size() > builtBefore );
-                if( !complete )
+                const double budgetMs = 0.5 * budgetHalfSteps;
+                Slicer slicer;
+                double nowMs = 0.0;
+                double callStart = 0.0;
+                bool firstUnitOfCall = true;
+                bool unitStartedLate = false;
+                std::vector<Tuple> built;
+                const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+                const Slicer::TupleAt tupleAt = [&]( int frame ) {
+                    if( !firstUnitOfCall && ( nowMs - callStart ) >= budgetMs ) unitStartedLate = true;
+                    firstUnitOfCall = false;
+                    nowMs += evalCostMs;
+                    return tupleForFrame( frame );
+                };
+                const Slicer::Build build = [&]( const Tuple &t ) {
+                    if( !firstUnitOfCall && ( nowMs - callStart ) >= budgetMs ) unitStartedLate = true;
+                    firstUnitOfCall = false;
+                    nowMs += costMs;
+                    built.push_back( t );
+                    return true;
+                };
+                int calls = 0;
+                bool complete = false;
+                while( !complete && calls < 100000 )
                 {
-                    ASSERT_TRUE( callMs >= budgetMs );
+                    callStart = nowMs;
+                    firstUnitOfCall = true;
+                    const size_t builtBefore = built.size();
+                    const int frameBefore = slicer.nextFrame();
+                    const StepResult r = slicer.step( 0x7777u, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, budgetMs,
+                                                      tupleAt, build, clock );
+                    const double callMs = nowMs - callStart;
+                    complete = r.passComplete;
+                    ++calls;
+                    ASSERT_FALSE( unitStartedLate );
+                    ASSERT_TRUE( callMs <= budgetMs + unitMs + 1e-9 );
+                    ASSERT_TRUE( built.size() > builtBefore || slicer.nextFrame() > frameBefore || complete );
+                    if( !complete )
+                    {
+                        ASSERT_TRUE( callMs >= budgetMs );
+                    }
                 }
+                ASSERT_TRUE( complete );
+                if( evalIdx == 0 && budgetHalfSteps > 0 )
+                {
+                    const double perSliceRaw = std::ceil( budgetMs / costMs );
+                    const int entriesPerSlice = std::max( 1, static_cast<int>( perSliceRaw ) );
+                    const int expectedCalls = static_cast<int>( ( kMaxTuples + entriesPerSlice - 1 ) / entriesPerSlice );
+                    ASSERT_EQ( expectedCalls, calls );
+                }
+                ASSERT_EQ( reference.size(), built.size() );
+                for( size_t i = 0; i < reference.size(); ++i )
+                {
+                    ASSERT_TRUE( reference[i] == built[i] );
+                }
+                ++points;
             }
-            ASSERT_TRUE( complete );
-            const double perSliceRaw = std::ceil( budgetMs / costMs );
-            const int entriesPerSlice = budgetHalfSteps == 0 ? 1 : std::max( 1, static_cast<int>( perSliceRaw ) );
-            const int expectedCalls = static_cast<int>( ( kMaxTuples + entriesPerSlice - 1 ) / entriesPerSlice );
-            ASSERT_EQ( expectedCalls, calls );
-            ASSERT_EQ( reference.size(), built.size() );
-            for( size_t i = 0; i < reference.size(); ++i )
-            {
-                ASSERT_TRUE( reference[i] == built[i] );
-            }
-            ++points;
         }
     }
-    ASSERT_EQ( 4 * 41, points );
+    ASSERT_EQ( 4 * 4 * 41, points );
+}
+
+TEST(LookAssistDynamic, PrewarmCacheHitFramesAndASlowFirstEvaluationStayInsideTheBudget)
+{
+    // Adversary A1 (r2 pass on 6049b8fe), its two literal inputs.
+    // Case 1: 1001 frames that all evaluate to the same tuple, 0.01 ms per evaluation, 1 ms per build, budget 6 ms: the walk over
+    // cache-hit frames must stop at the budget too (6049b8fe returned at 11.01 ms).
+    {
+        Slicer slicer;
+        double nowMs = 0.0;
+        int builds = 0;
+        const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+        const Slicer::TupleAt same = [&nowMs]( int ) {
+            nowMs += 0.01;
+            Tuple t;
+            t.exposure = 0;
+            t.temperature = 6000;
+            t.tint = 0;
+            return t;
+        };
+        const Slicer::Build build = [&nowMs, &builds]( const Tuple & ) {
+            nowMs += 1.0;
+            ++builds;
+            return true;
+        };
+        int calls = 0;
+        bool complete = false;
+        while( !complete && calls < 10000 )
+        {
+            const double before = nowMs;
+            const StepResult r = slicer.step( 1u, 1u, Site::Draw, true, 1001, kMaxTuples, 6.0, same, build, clock );
+            const double callMs = nowMs - before;
+            ASSERT_TRUE( callMs <= 6.0 + 1.0 + 1e-9 );
+            complete = r.passComplete;
+            ++calls;
+        }
+        ASSERT_TRUE( complete );
+        ASSERT_EQ( 1, builds );
+        ASSERT_TRUE( calls > 1 );
+    }
+    // Case 2: two distinct tuples, the first evaluation takes 7 ms (past the 6 ms budget), builds take 1 ms. No build may start
+    // past the budget: the first call stops after that evaluation and the next call builds that tuple first, in walk order.
+    {
+        Slicer slicer;
+        double nowMs = 0.0;
+        double callStart = 0.0;
+        int evals = 0;
+        std::vector<double> buildStartOffsets;
+        std::vector<Tuple> built;
+        const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+        const Slicer::TupleAt slowFirst = [&nowMs, &evals]( int frame ) {
+            nowMs += ( evals++ == 0 ) ? 7.0 : 0.0;
+            Tuple t;
+            t.exposure = frame;
+            t.temperature = 6000;
+            t.tint = 0;
+            return t;
+        };
+        const Slicer::Build build = [&]( const Tuple &t ) {
+            buildStartOffsets.push_back( nowMs - callStart );
+            nowMs += 1.0;
+            built.push_back( t );
+            return true;
+        };
+        const StepResult first = slicer.step( 2u, 1u, Site::Draw, true, 2, kMaxTuples, 6.0, slowFirst, build, clock );
+        ASSERT_FALSE( first.passComplete );
+        ASSERT_TRUE( built.empty() );
+        callStart = nowMs;
+        const StepResult second = slicer.step( 2u, 1u, Site::Draw, true, 2, kMaxTuples, 6.0, slowFirst, build, clock );
+        ASSERT_TRUE( second.passComplete );
+        ASSERT_EQ( static_cast<size_t>( 2 ), built.size() );
+        ASSERT_EQ( 0, built[0].exposure );
+        ASSERT_EQ( 1, built[1].exposure );
+        for( const double offset : buildStartOffsets )
+        {
+            ASSERT_TRUE( offset < 6.0 );
+        }
+        ASSERT_EQ( 2, second.endedPasses[0].slices );
+        ASSERT_EQ( 2, second.endedPasses[0].tuples );
+    }
+}
+
+TEST(LookAssistDynamic, PrewarmCallThatDoesNoWorkCountsNoSlice)
+{
+    // Adversary A7: a call whose walk has nothing to do records no slice and does not mark the pass as played.
+    Slicer slicer;
+    FakeEnv env;
+    const StepResult noFrames = slicer.step( 1u, 1u, Site::Draw, true, 0, kMaxTuples, kBudgetMs, &tupleForFrame, env.build(),
+                                             env.clock() );
+    ASSERT_TRUE( noFrames.passComplete );
+    ASSERT_EQ( static_cast<size_t>( 1 ), noFrames.endedPasses.size() );
+    ASSERT_EQ( 0, noFrames.endedPasses[0].slices );
+    ASSERT_FALSE( noFrames.endedPasses[0].playing );
+    const StepResult noCap = slicer.step( 2u, 1u, Site::Draw, true, 1, 0, kBudgetMs, &tupleForFrame, env.build(), env.clock() );
+    ASSERT_TRUE( noCap.passComplete );
+    ASSERT_EQ( 0, noCap.endedPasses[0].slices );
+    ASSERT_FALSE( noCap.endedPasses[0].playing );
+    ASSERT_TRUE( env.built.empty() );
 }

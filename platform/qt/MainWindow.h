@@ -1366,6 +1366,7 @@ private:
         m_activeDynamicLookReceipt = nullptr;
         m_dynamicGpuConfigCache.clear();
         ++m_dynamicGpuConfigCacheEpoch;
+        abandonDynamicGpuConfigPrewarmPass();
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
@@ -2297,6 +2298,11 @@ private:
         int exposure, int temperature, int tint, bool *builtOut = nullptr );
     void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site );
     void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes );
+    // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away.
+    void abandonDynamicGpuConfigPrewarmPass( void )
+    {
+        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
+    }
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;
