@@ -145,14 +145,25 @@ if ($null -ne $PSDefaultParameterValues) {
         $dOwn.Add([string]$pm.Name)
         foreach ($pa in @($pm.Aliases)) { $dOwn.Add([string]$pa) }
     }
+    # r4 (self-review of 8d97a666): PowerShell's key parser strips quotes (' " and the typographic ones) and the whitespace inside them from both parts, and a quoted
+    # command part may itself hold ':' ("'Invoke-VenueChain.ps[1:]':NoSupplementary" binds), so "*:'NoSupplementary'" and "*:' NS'" bound while a split at the first ':'
+    # kept the quotes and matched nothing. The parameter part is the text after SOME ':' of the key: every such remainder, trimmed of whitespace and of every quote kind
+    # at both ends, is a candidate, and one that matches (or is not a valid wildcard pattern) refuses. A superset of PowerShell's reading, so it fails closed.
+    $dTrim = [char[]]@([char]0x27, [char]0x22, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B, [char]0x201C, [char]0x201D, [char]0x201E)
     foreach ($dk in @($PSDefaultParameterValues.Keys)) {
-        $dParts = ([string]$dk).Split([char]':', 2)
-        if ($dParts.Count -ne 2) { continue }
-        $dParam = $dParts[1].Trim()
-        foreach ($pn in $dOwn) {
-            if ($pn -like $dParam) {
-                [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT the caller's `$PSDefaultParameterValues entry '$dk' can set this script's -$pn; pass it explicitly and remove the entry; no probe or claim is taken")
-                exit 2
+        $dKey = [string]$dk
+        for ($dAt = $dKey.IndexOf([char]':'); $dAt -ge 0; $dAt = $dKey.IndexOf([char]':', $dAt + 1)) {
+            $dParam = $dKey.Substring($dAt + 1)
+            $dPrev = $null
+            while ($dPrev -cne $dParam) { $dPrev = $dParam; $dParam = $dParam.Trim().Trim($dTrim) }
+            if ($dParam.Length -eq 0) { continue }
+            foreach ($pn in $dOwn) {
+                $dHit = $true
+                try { $dHit = ($pn -like $dParam) } catch { $dHit = $true }
+                if ($dHit) {
+                    [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT the caller's `$PSDefaultParameterValues entry '$dk' can set this script's -$pn; pass it explicitly and remove the entry; no probe or claim is taken")
+                    exit 2
+                }
             }
         }
     }

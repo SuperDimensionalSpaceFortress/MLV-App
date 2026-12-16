@@ -3209,6 +3209,77 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 for f in (self.leg_log, self.quiet_log):
                     f.unlink(missing_ok=True)
 
+    _R4_DEFAULT_KEY_DIFF = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$stdErr = [Console]::Error
+$runner = $env:R4_DIFF_RUNNER
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$null, [ref]$null)
+$ifs = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$null -ne $PSDefaultParameterValues' })
+if ($ifs.Count -ne 1) { throw "refusal block count $($ifs.Count)" }
+$text = $ifs[0].Extent.Text
+foreach ($pair in @(@('exit 2', 'return $true'), @('$MyInvocation.MyCommand.Parameters', '$OwnParameters'))) {
+    $n = ([regex]::Matches($text, [regex]::Escape($pair[0]))).Count
+    if ($n -ne 1) { throw "'$($pair[0])' occurs $n times in the refusal block" }
+    $text = $text.Replace($pair[0], $pair[1])
+}
+$refused = [scriptblock]::Create('param($OwnParameters, $PSDefaultParameterValues) ' + $text + "`n" + 'return $false')
+$common = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($c in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$common.Add($c) }
+$cmdParams = (Get-Command $runner).Parameters
+$own = @($cmdParams.Values | Where-Object { -not $common.Contains($_.Name) })
+$decl = foreach ($p in $own) { $al = @($p.Aliases | ForEach-Object { "'" + $_ + "'" }) -join ','; $(if ($al) { "[Alias($al)]" } else { '' }) + '$' + $p.Name }
+. ([scriptblock]::Create('function OracleVC { [CmdletBinding()] param(' + ($decl -join ', ') + ') @($PSBoundParameters.Keys) }'))
+$ownNames = @($own | ForEach-Object { $_.Name; @($_.Aliases) })
+$foreign = @('Encoding', 'Path', 'Force', 'Name', 'Verbose', 'ErrorAction', 'WhatIf', 'OutVariable')
+$q = @("'", '"', [string][char]0x2018, [string][char]0x2019, [string][char]0x201C, [string][char]0x201D)
+$cmdParts = @('OracleVC', '*', "'*'", '"OracleVC"', ([string][char]0x2018 + '*' + [string][char]0x2019), "'OracleV[C:]'", ' * ', 'Oracle*')
+$rng = [System.Random]::new(4126)
+$out = [ordered]@{ checked = 0; bound = 0; unsound = @(); overRefused = @(); oracleError = @(); invalid = 0 }
+foreach ($name in @($ownNames) + @($foreign)) {
+    $isOwn = $ownNames -contains $name
+    $o = $q[$rng.Next($q.Count)]; $c = $q[$rng.Next($q.Count)]
+    $pv = @($name, $name.ToLowerInvariant(), $name.ToUpperInvariant(), "'$name'", "`"$name`"", "$o$name$c", "' $name '", "`t$name", ($name.Substring(0, [Math]::Min(4, $name.Length)) + '*'),
+            ('*' + $name.Substring([Math]::Max(0, $name.Length - 3))), ('[' + $name[0] + ']' + $name.Substring(1)), ('?' + $name.Substring(1)), $name.Substring(0, [Math]::Max(1, $name.Length - 2)),
+            "${name}:x", "'$($name.Substring(0, 1))*'")
+    foreach ($cp in $cmdParts) {
+        foreach ($p in $pv) {
+            $key = $cp + ':' + $p
+            try { $PSDefaultParameterValues = @{ $key = 0 } } catch { $out.invalid++; continue }
+            try { $bk = @(OracleVC -WarningAction SilentlyContinue) } catch { $out.oracleError += $key; $bk = @() }
+            $PSDefaultParameterValues = @{}
+            $bound = @(foreach ($b in $bk) { if ($ownNames -contains $b) { $b } })
+            [Console]::SetError([System.IO.TextWriter]::Null)
+            try { $r = & $refused $cmdParams ([ordered]@{ $key = $true }) } finally { [Console]::SetError($stdErr) }
+            $out.checked++
+            if ($bound.Count -gt 0) { $out.bound++ }
+            if ($bound.Count -gt 0 -and $r -ne $true) { $out.unsound += "$key -> $($bound -join ',')" }
+            $wild = $p -match '[*?\[]'
+            if (-not $isOwn -and -not $wild -and $p -notmatch '^\S{1,3}$' -and $r -eq $true -and $bound.Count -eq 0) { $out.overRefused += $key }
+        }
+    }
+}
+$out | ConvertTo-Json -Compress -Depth 3
+"""
+
+    def test_r4_caller_default_refusal_covers_every_key_the_binder_binds(self) -> None:
+        """r4 (self-review of 8d97a666): the CALLER_DEFAULT refusal split a $PSDefaultParameterValues key at its first ':' and kept quotes, but PowerShell's key parser strips
+        quotes (' " and the typographic ones) and the whitespace inside them from both parts, and a quoted command part may hold ':'. "*:'NoSupplementary'",
+        '"*":"NoSupplementary"', "*:' NS'" and "'OracleV[C:]':NoSupplementary" bound while the refusal matched nothing. Differential over generated keys (8 command parts x 15
+        parameter spellings for every parameter and alias of the script, plus foreign and common names) against an exact oracle, PowerShell's own binder on a function with the
+        script's parameter names and aliases: every key the binder binds to one of them is refused by the script's own refusal block (taken from its syntax tree), and a
+        foreign or common parameter spelled without a wildcard is not."""
+        env = {**os.environ, "R4_DIFF_RUNNER": str(RUNNER)}
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", self._R4_DEFAULT_KEY_DIFF], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=600, env=env, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertGreater(res["checked"], 4000, res)
+        self.assertGreater(res["bound"], 1500, res)
+        self.assertEqual(res["unsound"], [], res["unsound"][:40])
+        self.assertEqual(res["overRefused"], [], res["overRefused"][:40])
+        self.assertEqual(res["oracleError"], [], res["oracleError"][:40])
+
     def test_r3_pass7_a1_a_leg_set_under_an_explicit_backend_carries_the_canonical_backend(self) -> None:
         """r3 (adversary pass 7 A1 on 3ed29590): Get-DvLegSetPlan selects cells with a culture-aware match, so under -Backend CPU a set leg listing "c\\u00adpu" kept the
         spec's spelling as its backend: the offer read no block for it (NO_SUPPLEMENTARY_CRITERIA), the census left ultra-magnus out and the leg was launched under it. With an
