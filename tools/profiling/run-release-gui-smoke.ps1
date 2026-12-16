@@ -2616,16 +2616,18 @@ if ($processExitCode -ne 0) {
 if ($RequireLookAssist -and -not $lookAssistApplied) {
     $validationFailures += "Look Assist did not settle/apply before playback."
 }
-if ($null -eq $visualState) {
+# r5 (fable r4 H3): "missing" only when NO such line was logged; a logged line the gate could not read is "unreadable", and the reason is not always
+# a Qt location (a release build prints none): the body may hold a ` (` group the gate does not know, or the record was refused as ambiguous
+if ($null -eq $visualState -and -not $visualStateLine) {
     $validationFailures += "GUI visual state telemetry was missing."
 }
 # r2 (sol r1 B2): a visual_state / Look Assist line that was LOGGED but unreadable supplies no evidence; say so, never let it read as absent-by-chance
 if ($visualStateLine -and $null -eq $visualState) {
-    $validationFailures += "GUI visual state record was unreadable (the log line's Qt location could not be read): it supplies no evidence."
+    $validationFailures += "GUI visual state record was unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason): it supplies no evidence."
 }
 if ($RequireLookAssist -and (($lookAssistSettleLine -and $null -eq $lookAssistSettle) -or ($lookAssistApplyLine -and $null -eq $lookAssistApply) -or
         ($lookAssistAsyncApplyLine -and $null -eq $lookAssistAsyncApply) -or ($lookAssistSafetyFallbackLine -and $null -eq $lookAssistSafetyFallback))) {
-    $validationFailures += "A Look Assist record was unreadable (the log line's Qt location could not be read): it supplies no evidence."
+    $validationFailures += "A Look Assist record was unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason): it supplies no evidence."
 }
 if ($RequireLookAssist -and
     $null -ne $visualState -and
@@ -2737,7 +2739,7 @@ if ($RequireFreshScreenshotRender -and
 }
 if ($glOutputValidationRequested) {
     if ($glOutputProof.unreadableProbeCount -gt 0) {
-        $validationFailures += "GL no-readback output validation was requested but $($glOutputProof.unreadableProbeCount) playback_smoke.gl_probe row(s) were unreadable (the log line's Qt location could not be read), so they prove nothing."
+        $validationFailures += "GL no-readback output validation was requested but $($glOutputProof.unreadableProbeCount) playback_smoke.gl_probe row(s) were unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason), so they prove nothing."
     }
     if ($glOutputProof.activeProbeCount -le 0) {
         $validationFailures += "GL no-readback output validation was requested but no active playback_smoke.gl_probe rows were logged."

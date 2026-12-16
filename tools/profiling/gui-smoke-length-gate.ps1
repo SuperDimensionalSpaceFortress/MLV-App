@@ -586,26 +586,31 @@ $script:GuiSmokeConformStatusGroup = [regex]::new('^ \((?:[0-9]{1,16}(?:\.[0-9]{
 $script:GuiSmokeConformStatusKey = 'gui_fps_status_text="Playback: '
 $script:GuiSmokeConformStatusMeasured = [regex]::new('^[0-9]+(?:\.[0-9])? fps$', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 # r1 pass 2 (adversary A2 on 2faf8a1a): the ONE unquoted ` (` the app writes inside a record body. GpuPreviewProcessing.cpp rejects an Upside
-# Down transform with the reason "transform (upside down) enabled", and gui_smoke.visual_state prints it raw
-# (`gpu_preview_processing_reject_reason=%47`, MainWindow.cpp). The group is recognised only in that exact place: directly after
-# `gpu_preview_processing_reject_reason=transform` (the key at the line start or after a space) and followed by a space or the line end.
-# A location path that merely holds the text is never reached: the location's own ` (` comes first.
-$script:GuiSmokeRejectReasonKey = 'gpu_preview_processing_reject_reason=transform'
+# Down transform with the reason "transform (upside down) enabled" (the only reject text with a ` (`, GpuPreviewProcessing.cpp:3688-3769), and
+# gui_smoke.visual_state prints it raw. r5 (fable r4 B1 on cd265aa1): it prints the SAME text under TWO keys, one after the other
+# (`playback_processing_reason=%46 gpu_preview_processing_reject_reason=%47`, MainWindow.cpp:11909-11910: both come from the same reject()). The
+# group is recognised only in those exact places: directly after `<key>=transform` (the key at the line start or after a space) and followed by a
+# space or the line end. A location path that merely holds the text is never reached: the location's own ` (` comes first.
+$script:GuiSmokeRejectReasonKeys = @('gpu_preview_processing_reject_reason=transform', 'playback_processing_reason=transform')
 $script:GuiSmokeRejectReasonGroup = ' (upside down) enabled'
 
 function Test-GuiSmokeKnownBodyParenAt {
-    # r1 pass 2 (adversary A2): is the ` (` at $Index the app's unquoted reject-reason group above, not a Qt location? O(1).
+    # r1 pass 2 (adversary A2): is the ` (` at $Index the app's unquoted reject-reason group above, not a Qt location? O(1) (two keys).
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][int]$Index)
-    $keyLength = $script:GuiSmokeRejectReasonKey.Length
     $groupLength = $script:GuiSmokeRejectReasonGroup.Length
     $end = $Index + $groupLength
-    if ($Index -lt $keyLength -or $end -gt $Line.Length) { return $false }
+    if ($Index -lt 0 -or $end -gt $Line.Length) { return $false }
     # r2 (TB-01): Substring + ordinal Equals, never CompareOrdinal(string, int, string, int, int) (O(line length) per call here)
     if (-not [string]::Equals($Line.Substring($Index, $groupLength), $script:GuiSmokeRejectReasonGroup, [StringComparison]::Ordinal)) { return $false }
     if ($end -lt $Line.Length -and $Line[$end] -cne [char]' ') { return $false }
-    $keyAt = $Index - $keyLength
-    if (-not [string]::Equals($Line.Substring($keyAt, $keyLength), $script:GuiSmokeRejectReasonKey, [StringComparison]::Ordinal)) { return $false }
-    $keyAt -eq 0 -or $Line[$keyAt - 1] -ceq [char]' '
+    foreach ($key in $script:GuiSmokeRejectReasonKeys) {
+        $keyLength = $key.Length
+        if ($Index -lt $keyLength) { continue }
+        $keyAt = $Index - $keyLength
+        if (-not [string]::Equals($Line.Substring($keyAt, $keyLength), $key, [StringComparison]::Ordinal)) { continue }
+        if ($keyAt -eq 0 -or $Line[$keyAt - 1] -ceq [char]' ') { return $true }
+    }
+    $false
 }
 
 # r2 (sol r1 B1 on 310c6f48; adversary pass 2 A1/A2/A3 on 82f03d20): the app prints one reason RAW (unquoted free text) mid-record, and the text can
@@ -624,6 +629,12 @@ function Test-GuiSmokeKnownBodyParenAt {
 # Get-GuiSmokeFieldBody then reads NO field from the raw text itself (A4). Dv has no such rule (it refuses these records through
 # Get-DvLogRecordDiscardedText): a DECLARED divergence, pinned by LogRecordBodyParityTests.
 $script:GuiSmokeRawTextKeys = @(' gpu_amaze_texture_present_fallback_reason=')
+# r5 (fable r4 H1 on cd265aa1): the renderer is raw text too, printed (MainWindow.cpp:11896, `gpu_amaze_texture_present_renderer=%33`) directly
+# before the reason: `OpenGL 4.3 Compute AMaZE (<GL_RENDERER>)` (GpuGlComputeAmaze.cpp:2048) or a CUDA backend's own describe text. Its value ends
+# at the writer's NEXT key, the fallback reason (no anchor needed: that key is the writer's next field), and is stepped over like the reason. The
+# fallback key must then occur ONCE after the renderer key; twice (the renderer text copies it) nothing says which is the writer's, and the record
+# is REFUSED like a doubled anchor. Get-GuiSmokeFieldBody cuts the renderer to its first word, so its text supplies no field.
+$script:GuiSmokeRawRendererKey = ' gpu_amaze_texture_present_renderer='
 $script:GuiSmokeRawTextEvent = 'event=gui_smoke.visual_state '
 $script:GuiSmokeRawTextAnchor = [regex]::new(' gpu_amaze_texture_present_cpu_readback_fallback_active=[01] gpu_viewport_installed=[01](?= |$)', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
@@ -647,6 +658,12 @@ function Get-GuiSmokeRawTextSpans {
     # after the body is cut off with the location and supplies nothing.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
     $spans = @()
+    # r5 (fable r4 H1): the raw renderer, from its key to the writer's next key (the fallback reason); none when that key does not follow
+    $rendererAt = Get-GuiSmokeRawTextKeyIndex -Line $Line -Key $script:GuiSmokeRawRendererKey
+    if ($rendererAt -ge 0) {
+        $rendererEnd = $Line.IndexOf($script:GuiSmokeRawTextKeys[0], $rendererAt + $script:GuiSmokeRawRendererKey.Length, [StringComparison]::Ordinal)
+        if ($rendererEnd -ge 0) { $spans += , @($rendererAt, $rendererEnd) }
+    }
     foreach ($key in $script:GuiSmokeRawTextKeys) {
         $at = Get-GuiSmokeRawTextKeyIndex -Line $Line -Key $key
         if ($at -lt 0) { continue }
@@ -661,6 +678,13 @@ function Test-GuiSmokeRawTextAmbiguous {
     # came from the raw text (a DLL path or Qt error that copies it) and nothing says which is the writer's: Get-GuiSmokeLogRecordBody REFUSES the
     # record. At most two Regex matches per line.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Body)
+    # r5 (fable r4 H1): a raw renderer followed by the fallback key TWICE (the renderer text copies the writer's next key) is refused the same way
+    $rendererAt = Get-GuiSmokeRawTextKeyIndex -Line $Body -Key $script:GuiSmokeRawRendererKey
+    if ($rendererAt -ge 0) {
+        $reasonKey = $script:GuiSmokeRawTextKeys[0]
+        $firstReason = $Body.IndexOf($reasonKey, $rendererAt + $script:GuiSmokeRawRendererKey.Length, [StringComparison]::Ordinal)
+        if ($firstReason -ge 0 -and $Body.IndexOf($reasonKey, $firstReason + $reasonKey.Length, [StringComparison]::Ordinal) -ge 0) { return $true }
+    }
     foreach ($key in $script:GuiSmokeRawTextKeys) {
         $at = Get-GuiSmokeRawTextKeyIndex -Line $Body -Key $key
         if ($at -lt 0) { continue }
@@ -702,10 +726,12 @@ function Get-GuiSmokeLocationOpenIndex {
     # (1) a quoted value is stepped over EVEN when it holds `=` (gui_smoke.screenshot path="C:/shots/day (take=2)/clip.png"). The Dv rule
     #     refuses that because its readers match keys anywhere in a body; Convert-PlaybackLogLineToObject's tokenizer reads `<key>="<text>"`
     #     as ONE token, so an `=` inside the quotes never becomes a field here.
-    # (2) the app's one unquoted body group, `gpu_preview_processing_reject_reason=transform (upside down) enabled`, is stepped over in its
-    #     place (Test-GuiSmokeKnownBodyParenAt). The Dv rule cuts there and refuses through Get-DvLogRecordDiscardedText instead.
+    # (2) the app's one unquoted body group, `transform (upside down) enabled`, is stepped over in its place under BOTH keys the writer prints it
+    #     under, `gpu_preview_processing_reject_reason=` and (r5) `playback_processing_reason=` (Test-GuiSmokeKnownBodyParenAt). The Dv rule cuts
+    #     there and refuses through Get-DvLogRecordDiscardedText instead.
     # (3) r2 (sol r1 B1 and B4 on 310c6f48): the app's RAW free-text reason (Get-GuiSmokeRawTextSpans) is stepped over from its key to the
-    #     writer's two-key anchor, which the Dv rule does not do (r3: a body holding it twice is refused by Get-GuiSmokeLogRecordBody). And a ` (` that follows `gui_fps_status_text="Playback: <n> fps` but is NOT the
+    #     writer's two-key anchor, which the Dv rule does not do (r3: a body holding it twice is refused by Get-GuiSmokeLogRecordBody); r5: so is
+    #     the raw renderer printed before it, from its key to the reason's key. And a ` (` that follows `gui_fps_status_text="Playback: <n> fps` but is NOT the
     #     conform group (a number longer than the gate's 16-digit bound, which the app never prints, in a quoted value no space closes) is no
     #     location and no body text: the record is REFUSED (-2, Get-GuiSmokeLogRecordBody then returns it unreadable) where the Dv rule keeps its
     #     fields. Returns -1 for a line with no location and -2 for a refused record.
@@ -792,6 +818,16 @@ function Get-GuiSmokeFieldBody {
     param([AllowNull()][AllowEmptyString()][string]$Line)
     $body = Get-GuiSmokeLogRecordBody -Line $Line
     if ($null -eq $body -or $body.EndsWith($script:GuiSmokeLocationUnreadable, [StringComparison]::Ordinal)) { return $null }
+    # r5 (fable r4 H1): the raw renderer is cut to its first word the same way (up to the writer's next key, the reason); with no reason key after
+    # it (not the writer's shape) the body ends after that first word, so the renderer text supplies no field either way
+    $rendererAt = Get-GuiSmokeRawTextKeyIndex -Line $body -Key $script:GuiSmokeRawRendererKey
+    if ($rendererAt -ge 0) {
+        $valueAt = $rendererAt + $script:GuiSmokeRawRendererKey.Length
+        $reasonAt = $body.IndexOf($script:GuiSmokeRawTextKeys[0], $valueAt, [StringComparison]::Ordinal)
+        $rendererSpace = $body.IndexOf(' ', $valueAt, [StringComparison]::Ordinal)
+        if ($reasonAt -lt 0 -and $rendererSpace -ge 0) { $body = $body.Substring(0, $rendererSpace) }
+        elseif ($reasonAt -ge 0 -and $rendererSpace -ge 0 -and $rendererSpace -lt $reasonAt) { $body = $body.Remove($rendererSpace, $reasonAt - $rendererSpace) }
+    }
     $key = $script:GuiSmokeRawTextKeys[0]
     $at = Get-GuiSmokeRawTextKeyIndex -Line $body -Key $key
     if ($at -lt 0) { return $body }

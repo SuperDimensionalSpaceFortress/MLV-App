@@ -1762,6 +1762,9 @@ class LogRecordBodyParityTests(unittest.TestCase):
         "gpu.reject reason=transform (upside down) enabled source_advanced=4 (C:/b x/M.cpp:3)",
         "gpu.reject gpu_preview_processing_reject_reason=transform (upside down) enabledx a=1 (C:/b x/M.cpp:3)",
         "gpu.reject xgpu_preview_processing_reject_reason=transform (upside down) enabled a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject playback_processing_reason=transform (upside down) enabledx a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject xplayback_processing_reason=transform (upside down) enabled a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject a=1 (C:/b playback_processing_reason=transform (upside down) enabled source_advanced=9 x/M.cpp:3)",
         "gpu.reject a=1 (C:/b gpu_preview_processing_reject_reason=transform (upside down) enabled source_advanced=9 x/M.cpp:3)",
         'playback_smoke.summary session=1 a=1 (C:/b x="y (z" source_advanced=600 w/M.cpp:1)',
         '="lead ( paren" a=1 (C:/b x/M.cpp:3)',
@@ -1777,11 +1780,34 @@ class LogRecordBodyParityTests(unittest.TestCase):
     A2_VISUAL = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 scale_request=2 quality_mode=1 "
                  "gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=cinematic")
     SUFFIX = " (C:/build/MainWindow.cpp:1749)"
+    # r5 (fable r4 B1 and H1 on cd265aa1): the writer (MainWindow.cpp:11896-11911) prints the SAME upside-down reason under TWO keys, directly
+    # before one another (`playback_processing_reason=%46 gpu_preview_processing_reject_reason=%47`, both from GpuPreviewProcessing.cpp:3758's
+    # reject()), and prints the GL compute AMaZE renderer RAW as `OpenGL 4.3 Compute AMaZE (<GL_RENDERER>)` (GpuGlComputeAmaze.cpp:2048) before
+    # the fallback reason. Neither text is quoted, and both hold ` (`.
+    R5_PROCESSING = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 scale_request=4 quality_mode=2 "
+                     "gpu_amaze_texture_present_fallback_reason= gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 "
+                     "playback_processing_reason=transform (upside down) enabled gpu_preview_processing_reject_reason=transform (upside down) enabled "
+                     "look_assist_flavor=cinematic")
+    R5_PROCESSING_WANT = {"event": "gui_smoke.visual_state", "look_assist_enabled": 1, "look_assist_diagnostics_valid": 1, "scale_request": 4,
+                          "quality_mode": 2, "gpu_amaze_texture_present_cpu_readback_fallback_active": 0, "gpu_viewport_installed": 1,
+                          "playback_processing_reason": "transform", "gpu_preview_processing_reject_reason": "transform",
+                          "look_assist_flavor": "cinematic"}
+    R5_RENDERER = ("interaction_trace event=gui_smoke.visual_state quality_mode=2 gpu_amaze_texture_present_active=1 "
+                   "gpu_amaze_texture_present_renderer=OpenGL 4.3 Compute AMaZE (NVIDIA GeForce RTX 3090/PCIe/SSE2) "
+                   "gpu_amaze_texture_present_fallback_reason= gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 "
+                   "look_assist_flavor=cinematic")
+    R5_RENDERER_WANT = {"event": "gui_smoke.visual_state", "quality_mode": 2, "gpu_amaze_texture_present_active": 1,
+                        "gpu_amaze_texture_present_renderer": "OpenGL", "gpu_amaze_texture_present_cpu_readback_fallback_active": 0,
+                        "gpu_viewport_installed": 1, "look_assist_flavor": "cinematic"}
     DIVERGENT = {
         A1_SCREENSHOT: A1_SCREENSHOT,
         A1_SCREENSHOT + SUFFIX: A1_SCREENSHOT,
         A2_VISUAL: A2_VISUAL,
         A2_VISUAL + SUFFIX: A2_VISUAL,
+        R5_PROCESSING: R5_PROCESSING,
+        R5_PROCESSING + SUFFIX: R5_PROCESSING,
+        R5_RENDERER: R5_RENDERER,
+        R5_RENDERER + SUFFIX: R5_RENDERER,
         'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)" (C:/b x/M.cpp:3)':
             'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)"',
     }
@@ -1907,7 +1933,9 @@ class LogRecordBodyParityTests(unittest.TestCase):
         self.assertEqual(self._bodies([self.B1_WRITER + self.SUFFIX])[0]["gate"], self.B1_WRITER)
         (got,) = self._convert(self.B1_VISUAL + self.SUFFIX)
         self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1, "gpu_amaze_texture_present_fallback_reason": "GPU"})
-        # playback_processing_reason is no raw-text key (OPEN sibling, card=owed): its ` (127)` still cuts the body -- fields dropped, never forged
+        # r5: playback_processing_reason carries only gpuPreviewProcessingIsSupported's reject texts (GpuPreviewProcessing.cpp:3688-3769); the one
+        # with a ` (` is "transform (upside down) enabled" (Test-GuiSmokeKnownBodyParenAt). A text the gate does not know, such as the box-blur
+        # text below (it is a fail() text of the blur helper, never a reject reason), still cuts the body -- fields dropped, never forged
         processing = ("interaction_trace event=gui_smoke.visual_state quality_mode=1 playback_processing_reason=box blur radius exceeds the "
                       "float32-exact limit (127) gpu_preview_processing_reject_reason=none look_assist_flavor=cinematic")
         (got,) = self._convert(processing + self.SUFFIX)
@@ -2158,7 +2186,7 @@ class LogRecordBodyParityTests(unittest.TestCase):
             quoted_before_raw = False
             want_before_raw: dict = {}
             for index in range(rng.randint(1, 7)):
-                kind = rng.choice(["plain", "plain", "quoted", "reject", "conform", "raw"])
+                kind = rng.choice(["plain", "plain", "quoted", "reject", "reject_processing", "conform", "raw"])
                 # a record carries ONE fallback reason: only the first occurrence of a raw key is a raw field (one Regex.Match per line, TB-01)
                 if kind == "raw" and "gpu_amaze_texture_present_fallback_reason" in want:
                     kind = "plain"
@@ -2176,11 +2204,20 @@ class LogRecordBodyParityTests(unittest.TestCase):
                 elif kind == "reject":
                     segments.append("gpu_preview_processing_reject_reason=transform (upside down) enabled")
                     want["gpu_preview_processing_reject_reason"] = "transform"
+                elif kind == "reject_processing":
+                    # r5 (fable r4 B1): the same text under the writer's other key (MainWindow.cpp:11909)
+                    segments.append("playback_processing_reason=transform (upside down) enabled")
+                    want["playback_processing_reason"] = "transform"
                 elif kind == "conform":
                     segments.append('gui_fps_status_text="Playback: 24 fps (59.94 -> 24)"')
                     want["gui_fps_status_text"] = "Playback: 24 fps (59.94 -> 24)"
                 else:
                     want_before_raw = dict(want)
+                    # r5 (fable r4 H1): the writer prints the raw renderer (GL_RENDERER or a DLL describe text, parentheses and all) just before the reason
+                    renderer = rng.choice([None, "OpenGL 4.3 Compute AMaZE (NVIDIA GeForce RTX 3090/PCIe/SSE2)", "unknown", "CUDA AMaZE (RTX (sm_86)) x"])
+                    if renderer is not None:
+                        segments.append("gpu_amaze_texture_present_renderer=" + renderer)
+                        want["gpu_amaze_texture_present_renderer"] = renderer.split(" ")[0]
                     active, installed = rng.randint(0, 1), rng.randint(0, 1)
                     # the DLL path may copy the whole anchor (A3): the oracle below then expects a refusal
                     reason = rng.choice([self.DLL_REASON, self.DLL_REASON.replace("(C:/kit/amaze.dll)", "(C:/kit" + self.ANCHOR + " look_assist_flavor=evil/amaze.dll)")])
@@ -2195,10 +2232,17 @@ class LogRecordBodyParityTests(unittest.TestCase):
             lines.append(line)
             key_at = body.find(raw_key)
             if key_at >= 0 and quoted_before_raw:
-                # a quoted value before the raw key: the key is no raw field (the writer prints none there), so the DLL path's ` (` is the cut
-                cut = body.index(" (C:/kit")
+                # a quoted value before the raw key: the key is no raw field (the writer prints none there), so the first ` (` after it is the cut:
+                # the renderer's when it has one (the reason is then cut away with the rest), else the DLL path's
+                renderer_at = body.find(" gpu_amaze_texture_present_renderer=")
+                cut = body.index(" (", renderer_at if renderer_at >= 0 else key_at)
                 bodies.append(body[:cut])
-                fields.append({"event": "gui_smoke.visual_state", **want_before_raw, "gpu_amaze_texture_present_fallback_reason": "GPU"})
+                expect = {"event": "gui_smoke.visual_state", **want_before_raw}
+                if renderer_at >= 0:
+                    expect["gpu_amaze_texture_present_renderer"] = want["gpu_amaze_texture_present_renderer"]
+                if cut > key_at:
+                    expect["gpu_amaze_texture_present_fallback_reason"] = "GPU"
+                fields.append(expect)
             elif key_at >= 0 and len(anchor_re.findall(body, key_at + len(raw_key))) >= 2:
                 bodies.append(" (LOCATION_UNREADABLE)")
                 fields.append({})
@@ -2213,6 +2257,116 @@ class LogRecordBodyParityTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(row["body"], body)
                 self.assertEqual(row["fields"], want)
+
+    # ---- r5 (fable r4 CHANGES_REQUESTED on cd265aa1: B1, H1 renderer, H3 runner text; H2 is DISTINGUISHed in the PR comment) --------------------
+    def _comparator_and_gate(self, lines: list[str]) -> list[dict]:
+        """Each line read by the gate's converter AND by the A/B comparator's own Convert-PlaybackLogLineToObject (compare-release-gui-smoke-ab.ps1)."""
+        source = (PROFILING / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
+        start = source.index("function Convert-PlaybackLogLineToObject {")
+        with tempfile.TemporaryDirectory(prefix="ab-compare-fn-r5-") as tmp:
+            fn = Path(tmp) / "compare-fn.ps1"
+            fn.write_text(source[start:source.index("\nfunction ", start + 1)], encoding="utf-8")
+            return self._run(
+                f". {_q(GATE)}; $producer = @(foreach ($l in $lines) {{ ConvertTo-Json -Compress -InputObject (Convert-PlaybackLogLineToObject -Line ([string]$l)) }}); "
+                f". {_q(fn)}; $out = @(for ($i = 0; $i -lt $lines.Count; $i++) {{ [ordered]@{{ producer = ($producer[$i] | ConvertFrom-Json); "
+                "comparator = (Convert-PlaybackLogLineToObject -Line ([string]$lines[$i])) } })", lines)
+
+    def test_red_r5_b1_the_upside_down_reason_under_playback_processing_reason_keeps_the_visual_state_fields(self) -> None:
+        """fable r4 B1 (r1 B1 still open), its input: with the default --playback-processing=subset an Upside Down receipt prints the reason under
+        playback_processing_reason too, so on a release build (no Qt location) the whole record read as unreadable ($null: 'GUI visual state telemetry
+        was missing') and with a Qt suffix the body was cut at playback_processing_reason=transform (look_assist_flavor lost)."""
+        for line in (self.R5_PROCESSING, self.R5_PROCESSING + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, self.R5_PROCESSING_WANT)
+                self.assertEqual(self._bodies([line])[0]["gate"], self.R5_PROCESSING)
+        # the A/B comparator reads the same fields as the producer
+        for row in self._comparator_and_gate([self.R5_PROCESSING, self.R5_PROCESSING + self.SUFFIX]):
+            self.assertEqual(row["comparator"], self.R5_PROCESSING_WANT)
+            self.assertEqual(row["producer"], self.R5_PROCESSING_WANT)
+        # the real runner path: the readable wrapper gives an object, never $null, for the no-location (release build) record
+        got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ [ordered]@{{ readable = (Test-GuiSmokeLogRecordReadable -Line ([string]$l)); "
+                        "object = (Convert-PlaybackLogLineToReadableObject -Line ([string]$l)) } })", [self.R5_PROCESSING, self.R5_PROCESSING + self.SUFFIX])
+        for row in got:
+            self.assertTrue(row["readable"], row)
+            self.assertEqual(row["object"], self.R5_PROCESSING_WANT)
+
+    def test_guard_r5_b1_the_processing_reason_group_is_recognised_only_in_its_place(self) -> None:
+        # a location path holding the group is still the location and supplies nothing
+        (got,) = self._convert("gui_smoke.visual_state quality_mode=1 (C:/b playback_processing_reason=transform (upside down) enabled quality_mode=0 x/M.cpp:3)")
+        self.assertEqual(got, {"quality_mode": 1})
+        # a longer word, a longer group and an unknown text all still cut at the ` (`: fields dropped, never forged
+        for line in ("gui_smoke.visual_state quality_mode=1 xplayback_processing_reason=transform (upside down) enabled look_assist_flavor=evil (C:/b/M.cpp:3)",
+                     "gui_smoke.visual_state quality_mode=1 playback_processing_reason=transform (upside down) enabledx look_assist_flavor=evil (C:/b/M.cpp:3)",
+                     "gui_smoke.visual_state quality_mode=1 playback_processing_reason=filter (upside down) enabled look_assist_flavor=evil (C:/b/M.cpp:3)"):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got.get("quality_mode"), 1, got)
+                self.assertNotIn("look_assist_flavor", got)
+
+    def test_red_r5_h1_a_parenthesized_gl_renderer_keeps_the_visual_state_fields(self) -> None:
+        """fable r4 H1 (GATE-VISUAL-STATE-RAW-RENDERER-PAREN-1), its input: gpu_amaze_texture_present_renderer is raw text and under the opengl recon
+        backend holds `OpenGL 4.3 Compute AMaZE (<GL_RENDERER>)`; it sits before the raw-reason key, so its ` (` was taken for the location and the
+        record was refused ($null on a release build)."""
+        for line in (self.R5_RENDERER, self.R5_RENDERER + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, self.R5_RENDERER_WANT)
+                self.assertEqual(self._bodies([line])[0]["gate"], self.R5_RENDERER)
+        for row in self._comparator_and_gate([self.R5_RENDERER, self.R5_RENDERER + self.SUFFIX]):
+            self.assertEqual(row["comparator"], self.R5_RENDERER_WANT)
+            self.assertEqual(row["producer"], self.R5_RENDERER_WANT)
+        # the writer's full record: renderer, reason (a DLL-load text with its own ` (`), anchor, both upside-down reasons
+        full = (self.R5_RENDERER.replace("gpu_amaze_texture_present_fallback_reason= ", "gpu_amaze_texture_present_fallback_reason=" + self.DLL_REASON + " ")
+                .replace("look_assist_flavor=cinematic", "playback_processing_reason=transform (upside down) enabled "
+                         "gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=cinematic"))
+        want = {**self.R5_RENDERER_WANT, "gpu_amaze_texture_present_fallback_reason": "GPU", "playback_processing_reason": "transform",
+                "gpu_preview_processing_reject_reason": "transform"}
+        for line in (full, full + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, want)
+
+    def test_guard_r5_h1_the_renderer_text_never_supplies_a_field_or_the_delimiter(self) -> None:
+        # the renderer text holds a field: it is cut to its first word, so look_assist_enabled=0 is never read
+        forged = self.R5_RENDERER.replace("(NVIDIA GeForce RTX 3090/PCIe/SSE2)", "(NVIDIA look_assist_enabled=0 quality_mode=7 RTX)")
+        for line in (forged, forged + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, self.R5_RENDERER_WANT)
+        # the renderer text holds the fallback key: nothing says which one is the writer's, so the record is REFUSED, never guessed
+        ambiguous = self.R5_RENDERER.replace("(NVIDIA GeForce RTX 3090/PCIe/SSE2)", "(x gpu_amaze_texture_present_fallback_reason=evil y)")
+        for line in (ambiguous, ambiguous + self.SUFFIX):
+            with self.subTest(line=line):
+                self.assertEqual(self._convert(line)[0], {})
+                self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
+        # only the writer's own record: the key in another record is no raw field, so its ` (` is the cut (nothing forged)
+        (got,) = self._convert("playback_smoke.summary session=3 gpu_amaze_texture_present_renderer=OpenGL (NVIDIA x) look_assist_flavor=evil"
+                               + self.SUFFIX)
+        self.assertEqual(got, {"session": 3, "gpu_amaze_texture_present_renderer": "OpenGL"})
+        # no fallback key after the renderer (not the writer's shape): cut at the ` (`, later fields dropped, never forged
+        (got,) = self._convert("interaction_trace event=gui_smoke.visual_state quality_mode=1 gpu_amaze_texture_present_renderer=OpenGL (NVIDIA x) "
+                               "look_assist_flavor=evil" + self.SUFFIX)
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1, "gpu_amaze_texture_present_renderer": "OpenGL"})
+        # a location path holding the renderer key is still the location and supplies nothing
+        (got,) = self._convert("interaction_trace event=gui_smoke.visual_state quality_mode=1 (C:/b gpu_amaze_texture_present_renderer=x (y "
+                               "gpu_amaze_texture_present_fallback_reason=z look_assist_flavor=evil w/M.cpp:3)")
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1})
+        # a quoted value before the renderer key (the writer prints none there): the key is no raw field
+        (got,) = self._convert('interaction_trace event=gui_smoke.visual_state note="a b" gpu_amaze_texture_present_renderer=OpenGL (NVIDIA x) '
+                               "gpu_amaze_texture_present_fallback_reason= look_assist_flavor=evil" + self.SUFFIX)
+        self.assertNotIn("look_assist_flavor", got)
+
+    def test_red_r5_h3_the_runner_does_not_blame_a_qt_location_for_every_unreadable_record(self) -> None:
+        """fable r4 H3 (RUNNER-UNREADABLE-RECORD-REASON-TEXT-1), its input: the blocker line on a release build says the Qt location could not be
+        read, and it also said 'telemetry was missing', although the line was logged: an unreadable record is not an absent one."""
+        src = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("Qt location could not be read", src)
+        block = src_slice(src, "$validationFailures = @()", "if ($RequireCpuSettled")
+        self.assertRegex(block, r"if \(\$null -eq \$visualState -and -not \$visualStateLine\) \{\s*\$validationFailures \+= \"GUI visual state telemetry was missing")
+        self.assertEqual(len(re.findall(r"GUI visual state record was unreadable \(the gate could not read the record body", block)), 1)
+        self.assertEqual(len(re.findall(r"A Look Assist record was unreadable \(the gate could not read the record body", block)), 1)
+        self.assertRegex(src, r"playback_smoke\.gl_probe row\(s\) were unreadable \(the gate could not read the record body")
 
     # TB-01: the scan must be linear in the number of body groups. Root cause measured on 310c6f48: Regex.Match(string, int) and
     # [string]::CompareOrdinal(strA, indexA, strB, indexB, length) cost O(line length) per call in this runtime, so a line of n groups cost O(n^2).
@@ -2230,6 +2384,9 @@ class LogRecordBodyParityTests(unittest.TestCase):
             "  conform_key  = @($pre, ' gui_fps_status_text=\"Playback: 24 fps (59.94 -> 24)\"', '')\n"
             # r3: ONE writer-shaped raw reason whose text holds n DLL-path groups, then the anchor -- every ` (` is a candidate inside the raw span
             "  raw_dll      = @($visual, ' AMaZE DLL load failed (C:/k/a.dll): m', $anchor)\n"
+            # r5: ONE writer-shaped raw renderer whose text holds n GL_RENDERER groups, then the fallback key and the anchor
+            "  raw_renderer = @(($visual -replace 'gpu_amaze_texture_present_fallback_reason=GPU', 'gpu_amaze_texture_present_renderer=OpenGL'), ' (NVIDIA x)', (' gpu_amaze_texture_present_fallback_reason=GPU' + $anchor))\n"
+            "  processing   = @($pre, ' playback_processing_reason=transform (upside down) enabled', '')\n"
             "}\n"
             "$out = @(foreach ($name in $classes.Keys) { $row = [ordered]@{ name = $name }; $c = $classes[$name]\n"
             "  foreach ($n in 400, 1600) {\n"
@@ -2239,7 +2396,7 @@ class LogRecordBodyParityTests(unittest.TestCase):
             "      if ($sw.Elapsed.TotalMilliseconds -lt $best) { $best = $sw.Elapsed.TotalMilliseconds } }\n"
             "    $row[\"n$n\"] = $best }\n"
             "  $row })", [], timeout=600)
-        self.assertEqual({row["name"] for row in got}, {"reject_group", "quoted_paren", "conform_miss", "conform_key", "raw_dll"})
+        self.assertEqual({row["name"] for row in got}, {"reject_group", "quoted_paren", "conform_miss", "conform_key", "raw_dll", "raw_renderer", "processing"})
         for row in got:
             with self.subTest(cls=row["name"]):
                 # 4x the input: linear is ~4x, quadratic ~16x. The floor keeps a sub-10 ms baseline from turning noise into a ratio.
