@@ -904,7 +904,7 @@ TEST(BatchWorkerPool, ACensusThatNeverEndsWholeNeverConfirmsTheTree)
         hold, never);
     ASSERT_TRUE(!whole);
     ASSERT_EQ((int)BatchWorkerPool::censusReads, reads);
-    ASSERT_TRUE(!held.contains(9000));
+    ASSERT_TRUE(!held.contains(9000u));
     ASSERT_TRUE(!BatchWorkerPool::treeGone(true, false, QVector<void*>()));
     ASSERT_TRUE(BatchWorkerPool::treeGone(false, false, QVector<void*>()));
     ASSERT_TRUE(!BatchWorkerPool::treeGone(false, true, QVector<void*>()));

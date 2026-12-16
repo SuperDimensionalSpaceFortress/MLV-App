@@ -115,7 +115,7 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
                                || ( processLeftMs > 0 && process->waitForFinished( processLeftMs ) );
         /* Gone means the job counts no active process and every census handle is signaled (BatchManager cleans scratch
          * folders after this returns), inside what is left of the same waitMs. */
-        const bool treeGone = waitForTree( waitMs, elapsedMs,
+        const bool treeConfirmed = waitForTree( waitMs, elapsedMs,
                                            [&child]( const std::function<bool()> &spent ) {
                                                const bool active = treeAlive( child );
                                                if( active && !spent() ) trackMembers( child, spent );
@@ -123,7 +123,7 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
                                            },
                                            []( int ms ) { QThread::msleep( static_cast<unsigned long>( ms ) ); } );
         closeTree( child );
-        if( !procFinished || !treeGone )
+        if( !procFinished || !treeConfirmed )
         {
             allExited = false;
             if( !procFinished && process->state() != QProcess::NotRunning )
