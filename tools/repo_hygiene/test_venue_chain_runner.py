@@ -3371,6 +3371,70 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual(wrong, [])
         self.assertGreater(sum(1 for g in got if g["backends"]), 30)
 
+    def test_r6_p11_a1_an_explicit_backend_is_planned_as_its_canonical_name_for_every_spelling_the_callers_admit(self) -> None:
+        """r6 (adversary pass 11 A1 on c51d89ee): with an explicit backend the set planner carried the CALLER's spelling into the cell. Invoke-VenueLeg and the lease batch pass
+        their ValidateSet spelling ('c'+U+00AD+'pu', 'CPU' pass ValidateSet('cuda','cpu')), so the leg graded by $spec.criteria.<role>.<that spelling>, found no block and
+        disagreed with the validator, which grades the backend the run derived (canonical). The planner now maps the selection to its canonical name the way ValidateSet and the
+        chain do (the one of cuda, cpu that -eq it) and selects specs by the receipt membership rule on THAT name. Differential (rule 4): 42 generated backend lists x 10 selections
+        against an exact oracle (canonical = the selection with U+00AD dropped, lower-cased, when that is cuda or cpu; listed = a member equals it once U+00AD is dropped, case
+        counts): exactly one cell carrying the canonical name when listed, DVE_LEGSET_INVALID otherwise (a selection with no canonical name included)."""
+        shy = "­"
+        spellings = ["cpu", "CPU", "Cpu", f"c{shy}pu", "cuda", "CUDA"]
+        lists = [[a] for a in spellings] + [[a, b] for a in spellings for b in spellings]
+        selections = ["cpu", "CPU", "Cpu", f"c{shy}pu", f"C{shy}PU", "cuda", "CUDA", f"cu{shy}da", "gl", "cp"]
+        base = Path(tempfile.mkdtemp(prefix="p11a1-planner-", dir=self.case))
+        (base / "legs").mkdir()
+        (base / "legsets").mkdir()
+        cases = []
+        for k, bl in enumerate(lists):
+            leg = f"case-{k}"
+            spec = {**json.loads(self.specs[0].read_text(encoding="utf-8")), "legId": leg, "backends": bl, "clipId": "M16-1243"}
+            (base / "legs" / f"{leg}.json").write_text(json.dumps(spec), encoding="utf-8")
+            (base / "legsets" / f"set-{k}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": f"set-{k}", "card": spec["card"], "clipId": "M16-1243",
+                                                                        "legs": [f"legs/{leg}.json"]}), encoding="utf-8")
+            for sel in selections:
+                cases.append({"k": k, "sel": sel, "set": str(base / "legsets" / f"set-{k}.json")})
+        (base / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+                  f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"$out = foreach ($c in @([IO.File]::ReadAllText('{base / 'cases.json'}') | ConvertFrom-Json)) {{\n"
+                  "    try { $p = Get-DvLegSetPlan -LegSetPath $c.set -Backend $c.sel; [pscustomobject]@{ k = $c.k; sel = $c.sel; backends = @($p.plan | ForEach-Object { [string]$_.backend }); cells = @($p.cells | ForEach-Object { [string]$_.cellId }); err = '' } }\n"
+                  "    catch { [pscustomobject]@{ k = $c.k; sel = $c.sel; backends = @(); cells = @(); err = $_.Exception.Message } }\n"
+                  "}\n"
+                  "ConvertTo-Json -InputObject @($out) -Compress -Depth 4")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got), len(cases))
+        wrong = []
+        for g in got:
+            plain = g["sel"].replace(shy, "").lower()
+            canon = plain if plain in ("cuda", "cpu") else None
+            listed = canon is not None and any(e.replace(shy, "") == canon for e in lists[g["k"]])
+            if listed and (g["backends"] != [canon] or g["err"] or not all(c.startswith(canon + "-") for c in g["cells"])):
+                wrong.append((lists[g["k"]], g["sel"], g["backends"], g["cells"], g["err"][:80]))
+            if not listed and (g["backends"] or "DVE_LEGSET_INVALID" not in g["err"]):
+                wrong.append((lists[g["k"]], g["sel"], g["backends"], g["cells"], g["err"][:80]))
+        self.assertEqual(wrong, [])
+        self.assertGreater(sum(1 for g in got if g["backends"]), 100)
+
+    def test_r6_p11_a1_invoke_venue_leg_plans_the_canonical_backend_for_an_admitted_spelling(self) -> None:
+        """r6 (adversary pass 11 A1, its input end to end through a set caller): Invoke-VenueLeg -LegSet display-matrix -PlanOnly -Backend <spelling> plans every entry under
+        the canonical backend for each spelling its ValidateSet admits ('c'+U+00AD+'pu', 'CPU', 'cpu'), so each leg child gets -Backend cpu and grades the criteria the
+        validator grades. Plan-only: nothing is generated, probed or submitted."""
+        leg = "'" + str(DV / "Invoke-VenueLeg.ps1").replace("'", "''") + "'"
+        for expr in ("('c' + [char]0x00AD + 'pu')", "'CPU'", "'cpu'"):
+            with self.subTest(backend=expr):
+                cmd = f"& {leg} -LegSet display-matrix -PlanOnly -Backend {expr}; exit $LASTEXITCODE"
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=300, stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                plan = [l for l in r.stdout.splitlines() if l.startswith("DVE_PLAN ")]
+                self.assertGreater(len(plan), 0, r.stdout + r.stderr)
+                self.assertEqual([l for l in plan if " backend=cpu " not in l or " cell=cpu-" not in l], [], r.stdout)
+
     def test_r5_p9_a1_a_self_erasing_script_block_default_is_still_refused(self) -> None:
         """r5 (adversary pass 9 A1 on f9f3ea3a): a script-block default runs while the binder applies it, so
         'Invoke-VenueChain.ps1:NoSupplementary' = { Clear-Variable -Name PSDefaultParameterValues -Scope Global; $true } bound -NoSupplementary and left an empty table

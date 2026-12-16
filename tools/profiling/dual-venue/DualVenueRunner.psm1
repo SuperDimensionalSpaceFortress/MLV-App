@@ -3097,7 +3097,18 @@ function Get-DvLegSetPlan {
     # case-insensitive -notin), so a spec listing ["CPU", "cpu"] made only a CPU cell, and the canonical cpu the chain and the lease batch pass found none (exit 2). An
     # explicit backend is now its own one cell backend, and a spec has a cell for it exactly when it lists it by the receipt's membership rule (Test-DvLegSpecBackend), so
     # the plan, the offer and the receipt validator agree on which specs list it.
+    # r6 (adversary pass 11 A1 on c51d89ee): the explicit backend is planned under its CANONICAL name. Invoke-VenueLeg and the lease batch pass their ValidateSet spelling
+    # ('c' + U+00AD + 'pu' and 'CPU' pass ValidateSet('cuda', 'cpu')), and a cell carrying it made the leg grade $spec.criteria.<role>.<that spelling> (no block) while the
+    # validator grades the backend the run derived. The selection maps to the one of cuda, cpu (the schema's enum) that -eq it, as ValidateSet and the chain's own
+    # canonicalisation do (a plain foreach: no pipeline cmdlet for a caller's defaults to reach); none is a typed refusal. Specs are then selected by the receipt membership
+    # rule on that name, and every cell, cellId and plan entry carries it.
     $explicit = -not [string]::IsNullOrEmpty($Backend)
+    if ($explicit) {
+        $canonBackend = $null
+        foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $Backend) { $canonBackend = $cb; break } }
+        if ($null -eq $canonBackend) { throw "DVE_LEGSET_INVALID backend '$Backend' is not one of cuda, cpu" }
+        $Backend = [string]$canonBackend
+    }
     $backends = [System.Collections.Generic.List[string]]::new()
     if ($explicit) { $backends.Add($Backend) }
     else { foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } } }
