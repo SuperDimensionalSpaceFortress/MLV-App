@@ -1423,7 +1423,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ Expire\(\); return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        self.assertRegex(wait_for, r"while \(true\) \{\s*bool wallSeen = false;\s*int left = expired \? 0 : LeftMs\(out wallSeen\);\s*if \(left <= 0\) \{ Expire\(wallSeen\); return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1474,9 +1474,14 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("volatile bool expired;", bound)
         # r6 (fast-suites on ee00c85c): r4 (e18544ba) added the caller's monotonic end to the same sticky check
         # r6 (adversary 3c75e363 A4): expiry goes through Expire(), which also records whether the wall-clock end had passed; still sticky
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\) \|\| MonoPast\(monoEnd\)\) \{ Expire\(\); return true; \}")
-        self.assertIn("void Expire() { lock (gate) { if (!expired) { byWall = Past(notAfter); expired = true; } } }", bound)
-        self.assertRegex(bound, r"if \(left <= 0\) \{ Expire\(\); return false; \}")   # r6 (3c75e363 A4): through Expire(), still sticky
+        # r6 (adversary ea5dccb5 A1): the reading that expired the bound is the one recorded (passed in), never a second wall-clock reading inside Expire
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*bool wall = Past\(notAfter\);\s*"
+                                r"if \(sw\.ElapsedMilliseconds >= capMs \|\| wall \|\| MonoPast\(monoEnd\)\) \{ Expire\(wall\); return true; \}")
+        self.assertIn("void Expire(bool wallSeen) { lock (gate) { if (!expired) { byWall = wallSeen; expired = true; } } }", bound)
+        expire = bound[bound.index("void Expire(bool wallSeen)"):]
+        self.assertNotIn("Past(", expire[:expire.index("\n")], "Expire must not read the wall clock again")
+        self.assertRegex(bound, r"long wallLeft = \(notAfter - DateTime\.UtcNow\.Ticks\) / TimeSpan\.TicksPerMillisecond; wallSeen = wallLeft <= 0;")
+        self.assertRegex(bound, r"if \(left <= 0\) \{ Expire\(wallSeen\); return false; \}")   # r6 (3c75e363 A4, ea5dccb5 A1): through Expire, still sticky
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
         """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
@@ -2361,6 +2366,37 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                     self.assertEqual(res["error"], "", res)
         native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         self.assertIn("if (Past(notAfterTicks)) { byWall = true; return 2; }", native)
+
+    def test_vpgvp1_r6_ea5dccb5_a3_a_failed_read_the_caller_resumed_from_past_its_room_is_a_timeout(self) -> None:
+        """adversary pass ea5dccb5 A3: a generator read that FAILED (a sharing violation) at once, whose caller was suspended after the return and resumed past its room,
+        was answered GENERATOR_UNREADABLE (chain exit 2) after the caller's deadline instead of the timeout. A failed read is now judged after the clock, as a lift is.
+        Swept on the load's fake clock: the suspension 0, 10, 29.9, 30.5, 31, 60 s under a 30 s cap with no deadline, and 0, 5, 9.9, 10.5, 11 s under a cap of 30 s
+        with the caller's end 12 s away (10 s of room after its 2 s reserve): under the room the refusal stands; at or past it the timeout, deadline when the end was nearer."""
+        rows = [(s, None) for s in (0.0, 10.0, 29.9, 30.5, 31.0, 60.0)] + [(s, 12.0) for s in (0.0, 5.0, 9.9, 10.5, 11.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({s!r}, {'$null' if na is None else repr(na)})" for s, na in rows) + ")) { "
+                "$s = & $m { param($susp, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp }; $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "$global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp); "
+                "[pscustomobject]@{ state = 'FAILED'; bytes = $null; error = 'The process cannot access the file (sweep)'; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row[0] $row[1]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (susp, na), res in zip(rows, got):
+            room = 30.0 if na is None else min(30.0, na - 2.0)
+            with self.subTest(suspended=susp, end=na):
+                if susp >= room:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertFalse(res["timeout"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_UNREADABLE"), res)
 
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""
