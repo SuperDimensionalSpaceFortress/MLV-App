@@ -2577,6 +2577,64 @@ class ParkedSplitTests(unittest.TestCase):
                     self.assertIn("must name a regular file", self.refused(root, *argv))
         self.assertEqual(sorted(p.name for p in root.iterdir()), ["folder.md", "q.json"])
 
+    def test_r3_p5_a3_an_unreadable_main_is_never_un_split(self) -> None:
+        """r3 pass 5 A3: a bare --out whose main file could not be read was taken as 'no pointer' and rendered the single file."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        before = (out.read_bytes(), parked.read_bytes())
+        real_read, state = Path.read_bytes, {"n": 0}
+
+        def read_bytes(self_path):
+            if self_path == out and state["n"] == 0:
+                state["n"] += 1
+                raise PermissionError("denied (test)")
+            return real_read(self_path)
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            code, err = self.bare(out)
+        self.assertEqual(code, 2)
+        self.assertIn("to find the parked file it points at", err)
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+
+    def test_r3_p5_a5_an_extended_prefix_stays_when_the_plain_spelling_is_another_file(self) -> None:
+        """r3 pass 5 A5: '\\\\?\\C:\\x\\parked.md.' (trailing dot, literal) and 'C:\\x\\parked.md' are two files; the prefix stays."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        root = self.tmp_root()
+        self.assertEqual(str(render_roadmap._resolve(Path("\\\\?\\" + str(root / "parked.md.")))), "\\\\?\\" + str(root / "parked.md."))
+        self.assertEqual(str(render_roadmap._resolve(Path("\\\\?\\" + str(root / "parked.md")))), str(root / "parked.md"))
+
+    def test_r3_p5_a6_the_resolved_name_is_checked_too(self) -> None:
+        """r3 pass 5 A6: a plain link name resolving to a name with no link text (not UTF-8, a control character) passed."""
+        root = self.tmp_root()
+        for bad in ("p\udcff.md", "p\nq.md"):
+            with self.subTest(bad=repr(bad)), mock.patch.object(
+                    render_roadmap, "_resolve", lambda p, bad=bad: root / bad if Path(p).name == "alias.md" else Path(os.path.realpath(p))):
+                err = self.refused(root, "--out", str(root / "roadmap.md"), "--parked-out", str(root / "alias.md"))
+                self.assertIn("resolves to", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r3_p5_a7_a_sigint_during_the_final_read_back_is_held_until_the_pair_is_written(self) -> None:
+        """r3 pass 5 A7: SIGINT was held only inside the rollback; one at the final read-back escaped. It is held for the whole write."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        newer = self.board(12)
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        real_read, state = Path.read_bytes, {"sent": False}
+
+        def read_bytes(self_path):
+            data = real_read(self_path)
+            if self_path == out and data == render_roadmap.render_split(newer)[0].encode("utf-8") and not state["sent"]:
+                state["sent"] = True
+                signal.raise_signal(signal.SIGINT)   # Ctrl+C during the final read-back
+            return data
+        err, handler_before = io.StringIO(), signal.getsignal(signal.SIGINT)
+        with mock.patch.object(Path, "read_bytes", read_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertTrue(state["sent"])
+        self.assertEqual((out.read_bytes().decode("utf-8"), parked.read_bytes().decode("utf-8")), render_roadmap.render_split(newer))
+        self.assertIn("written in full or restored", err.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGINT), handler_before)
+
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()
         (root / "q.json").write_text(json.dumps(dict(self.EMPTY, rows=[row("OPEN-A", "queued", "2026-09-01", priority=True)])),

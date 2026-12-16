@@ -52,6 +52,13 @@ PARKED_PATH = REPO_ROOT / "docs" / "roadmap-parked.md"
 PARKED_BUDGET_BYTES = 25000
 PARKED_LINK = "[roadmap-parked.md](roadmap-parked.md)"
 PARKED_HEADING_LINE = "\n## Parked with reason\n"
+SPLIT_GENERATED_FROM_RX = re.compile(r"^generated_from: (\S+(?: \S+)?)$", re.MULTILINE)
+
+
+def _read_lf(path: Path) -> str:
+    """The file's text as the renderer compares it (r3 pass 5 A8): UTF-8, CRLF read as LF and nothing else, so a bare CR stays a CR.
+    read_text's universal newlines turned a bare CR into LF, and the digest then matched a file the renderer calls stale."""
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
 # (r3 A8, A9) the whole parked section of docs/roadmap.md: one pointer line carrying the sha256 of docs/roadmap-parked.md's LF text
 POINTER_RX = re.compile(r"\nListed in " + re.escape(PARKED_LINK) + r", rendered from the same `card-queue\.json` snapshot in the same "
                         r"run \(sha256 ([0-9a-f]{64})\)\.\n")
@@ -99,8 +106,9 @@ class RoadmapQueueParityTests(unittest.TestCase):
             self.assertIn(heading, text)
 
     def test_parked_file_size_budget(self) -> None:
+        # (r3 pass 5 A9) the renderer's measure: the file as a CRLF checkout has it, on every host (st_size is LF on a Linux runner)
         self.assertLessEqual(
-            PARKED_PATH.stat().st_size,
+            len(_read_lf(PARKED_PATH).replace("\n", "\r\n").encode("utf-8")),
             PARKED_BUDGET_BYTES,
             "docs/roadmap-parked.md is over budget even at the renderer's narrowest note width; the parked backlog needs a new split",
         )
@@ -108,7 +116,7 @@ class RoadmapQueueParityTests(unittest.TestCase):
     def test_parked_section_is_its_own_file_rendered_in_the_same_run(self) -> None:
         """The roadmap points at the parked file and carries the sha256 of its text, so a one-sided re-render, or a pair mixed from two
         renders with the same generated_from second, is caught (ROADMAP-RENDER-PARKED-SPLIT-1 r3 A9)."""
-        self.assert_split_pair(ROADMAP_PATH.read_text(encoding="utf-8"), PARKED_PATH.read_text(encoding="utf-8"))
+        self.assert_split_pair(_read_lf(ROADMAP_PATH), _read_lf(PARKED_PATH))
 
     def assert_split_pair(self, text: str, parked: str) -> None:
         """(r3 A8) The heading is located as its physical line, never as a substring (a scope note may hold the words), and the main
@@ -119,10 +127,12 @@ class RoadmapQueueParityTests(unittest.TestCase):
                             "a parked row is left in docs/roadmap.md: render with --parked-out docs/roadmap-parked.md")
         pointer = POINTER_RX.fullmatch(tail)
         self.assertIsNotNone(pointer, "the parked section of docs/roadmap.md must be the one pointer line, got %r" % tail[:300])
+        self.assertNotIn("\r", text + parked, "a CR the renderer never writes (r3 pass 5 A8: read with _read_lf, not universal newlines)")
         self.assertEqual(pointer.group(1), hashlib.sha256(parked.encode("utf-8")).hexdigest(),
                          "docs/roadmap-parked.md is not the file rendered with docs/roadmap.md: re-render both")
-        self.assertEqual(GENERATED_FROM_RX.findall(parked), GENERATED_FROM_RX.findall(text))
-        self.assertEqual(len(GENERATED_FROM_RX.findall(parked)), 1)
+        # (r3 pass 5 A10) any stamp the renderer accepts (date only, an offset, a space separator), not only the Z form
+        self.assertEqual(SPLIT_GENERATED_FROM_RX.findall(parked), SPLIT_GENERATED_FROM_RX.findall(text))
+        self.assertEqual(len(SPLIT_GENERATED_FROM_RX.findall(parked)), 1)
         self.assertIn("tools/coordination/render_roadmap.py", parked)
         self.assertEqual(parked.count(PARKED_HEADING_LINE), 1)
         self.assertIn("gitignored", parked)
@@ -142,6 +152,23 @@ class RoadmapQueueParityTests(unittest.TestCase):
             self.assert_split_pair(main + "- OWNER-1 (P-1, owner ask, done): shipped\n", parked)
         with self.assertRaises(AssertionError):
             self.assert_split_pair(main.replace("## Parked with reason\n\nListed", "## Parked with reasons\n\nListed"), parked)
+        with self.assertRaises(AssertionError):   # r3 pass 5 A8: a bare CR the renderer never writes
+            self.assert_split_pair(main, parked[:-1] + "\r")
+        for stamp in ("2026-12-16", "2026-12-16T09:00:00-05:00", "2026-12-16 14:00:00Z"):   # r3 pass 5 A10: every accepted stamp
+            with self.subTest(stamp=stamp):
+                p = parked.replace("2026-12-16T14:00:00Z", stamp)
+                m = main.replace("2026-12-16T14:00:00Z", stamp).replace(hashlib.sha256(parked.encode("utf-8")).hexdigest(),
+                                                                       hashlib.sha256(p.encode("utf-8")).hexdigest())
+                self.assert_split_pair(m, p)
+
+    def test_r3_the_parked_budget_is_the_crlf_measure(self) -> None:
+        """r3 pass 5 A9: 24499 LF bytes are 25001 CRLF bytes, over the renderer's budget; st_size on an LF checkout passed them."""
+        self.assertEqual(len(("a\n" * 3).replace("\n", "\r\n").encode("utf-8")), 9)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "p.md"
+        path.write_bytes(b"a\r\nb\rc\n")
+        self.assertEqual(_read_lf(path), "a\nb\rc\n")
 
     def test_roadmap_states_macos_compilation_is_not_deferred(self) -> None:
         """sol r1 blocker on #670: the rendered roadmap must say compilation is NOT deferred."""

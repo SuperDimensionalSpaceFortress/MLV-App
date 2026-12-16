@@ -625,10 +625,15 @@ def _resolve(path: Path) -> Path:
     kept as written, a Windows extended-length prefix dropped where the plain form says the same. main() checks identities on these
     paths and _write_all writes these same paths, so a link changed between the check and the write cannot redirect a write."""
     text = os.path.realpath(path)
+    plain = None
     if text.startswith("\\\\?\\UNC\\"):
-        text = "\\\\" + text[8:]
+        plain = "\\\\" + text[8:]
     elif text.startswith("\\\\?\\") and text[5:6] == ":":
-        text = text[4:]
+        plain = text[4:]
+    # (pass 5 A5) only when the plain spelling names the same path: Win32 parsing trims a trailing '.' or space and maps a device name,
+    # so '\\?\C:\x\parked.md.' (literal) and 'C:\x\parked.md' are two files; such a path keeps its prefix
+    if plain is not None and os.path.normcase(os.path.abspath(plain)) == os.path.normcase(plain):
+        text = plain
     return Path(text)
 
 
@@ -729,6 +734,25 @@ def _write_all(files: list) -> None:
     interrupt neither skips a restore nor the message; it is re-raised after them. After a clean write both files are read back: a writer
     that changed either one makes this run exit 2. One board writer renders the pair (the hub); the digest in the main file's pointer
     (parked_digest) is what lets the parity test and --check refuse any committed pair that was not written together."""
+    # (pass 5 A7) SIGINT is held for the whole write, not from inside the rollback: an interrupt at the handler's installation or at the
+    # final read-back escaped with the files half restored. A held Ctrl+C is raised once the pair is written in full or restored.
+    deferred = []
+    try:
+        held = signal.signal(signal.SIGINT, lambda _signum, _frame: deferred.append(KeyboardInterrupt()))
+    except (ValueError, OSError, AttributeError):   # not the main thread: nothing to hold
+        held = None
+    try:
+        _write_held(files, deferred)
+    finally:
+        if held is not None:
+            signal.signal(signal.SIGINT, held)
+    if deferred:
+        print("render_roadmap: interrupted; every output was written in full or restored before stopping", file=sys.stderr)
+        raise deferred[0]
+
+
+def _write_held(files: list, deferred: list) -> None:
+    """_write_all's body, run while SIGINT is held (`deferred` collects the held interrupts)."""
     names = ", ".join(str(shown) for shown, _r, _t in files)
     targets = [(resolved, text.encode("utf-8")) for _shown, resolved, text in files]
     old = []
@@ -752,57 +776,49 @@ def _write_all(files: list) -> None:
             attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
             target.write_bytes(data)
     except BaseException as exc:
-        deferred = []
-        try:
-            held = signal.signal(signal.SIGINT, lambda _signum, _frame: deferred.append(KeyboardInterrupt()))
-        except (ValueError, OSError, AttributeError):   # not the main thread: nothing to hold
-            held = None
-        try:
-            interrupts = [] if isinstance(exc, OSError) else [exc]
-            changed, unverified, foreign = [], [], []
-            for i in reversed(range(attempted)):
-                try:
-                    target, before = targets[i][0], old[i]
-                    if _compare(target, before) != "same" and not _this_run_wrote(target, targets[i][1]):
-                        foreign.append(str(files[i][0]))   # another writer's bytes: never overwritten with this run's backup
-                        continue
-                    if _compare(target, before) != "same":
-                        if before is None:
-                            try:
-                                target.unlink()
-                            except FileNotFoundError:
-                                pass
-                        else:
-                            target.write_bytes(before)
-                except BaseException as again:   # an OSError, or an interrupt the handler did not hold: the others are still restored
-                    if not isinstance(again, OSError):
-                        interrupts.append(again)
-                try:
-                    state = _compare(targets[i][0], old[i])
-                except BaseException as again:
+        interrupts = [] if isinstance(exc, OSError) else [exc]   # an interrupt the handler could not hold (not the main thread)
+        changed, unverified, foreign = [], [], []
+        for i in reversed(range(attempted)):
+            try:
+                target, before = targets[i][0], old[i]
+                if _compare(target, before) != "same" and not _this_run_wrote(target, targets[i][1]):
+                    foreign.append(str(files[i][0]))   # another writer's bytes: never overwritten with this run's backup
+                    continue
+                if _compare(target, before) != "same":
+                    if before is None:
+                        try:
+                            target.unlink()
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        target.write_bytes(before)
+            except BaseException as again:   # an OSError, or an interrupt the handler did not hold: the others are still restored
+                if not isinstance(again, OSError):
                     interrupts.append(again)
-                    state = "unknown"
-                if state == "differs":
-                    changed.append(str(files[i][0]))
-                elif state == "unknown":
-                    unverified.append(str(files[i][0]))
-            why = str(exc) or type(exc).__name__   # a bare KeyboardInterrupt has no text
-            if changed or unverified:
-                left = (["CHANGED " + ", ".join(changed)] if changed else []) + (
-                    ["UNVERIFIED (cannot be read back) " + ", ".join(unverified)] if unverified else [])
-                message = "could not write %s (%s), and restoring the old bytes failed: %s" % (names, why, "; ".join(left))
-            else:
-                message = "could not write %s (%s); no output file was changed" % (names, why)
-            if foreign:
-                message += "; left as another writer wrote them (not restored): %s" % ", ".join(foreign)
-            interrupts += deferred
-            if interrupts:
-                print("render_roadmap: " + message, file=sys.stderr)
-        finally:
-            if held is not None:
-                signal.signal(signal.SIGINT, held)
+            try:
+                state = _compare(targets[i][0], old[i])
+            except BaseException as again:
+                interrupts.append(again)
+                state = "unknown"
+            if state == "differs":
+                changed.append(str(files[i][0]))
+            elif state == "unknown":
+                unverified.append(str(files[i][0]))
+        why = str(exc) or type(exc).__name__   # a bare KeyboardInterrupt has no text
+        if changed or unverified:
+            left = (["CHANGED " + ", ".join(changed)] if changed else []) + (
+                ["UNVERIFIED (cannot be read back) " + ", ".join(unverified)] if unverified else [])
+            message = "could not write %s (%s), and restoring the old bytes failed: %s" % (names, why, "; ".join(left))
+        else:
+            message = "could not write %s (%s); no output file was changed" % (names, why)
+        if foreign:
+            message += "; left as another writer wrote them (not restored): %s" % ", ".join(foreign)
         if interrupts:
+            print("render_roadmap: " + message, file=sys.stderr)
             raise interrupts[0]
+        if deferred:   # a held Ctrl+C: the message first, then _write_all raises it
+            print("render_roadmap: " + message, file=sys.stderr)
+            return
         _die(message)
     for (target, data), (shown, _r, _t) in zip(targets, files):
         if _compare(target, data) != "same":
@@ -814,8 +830,11 @@ def _pointed_companion(main_resolved: Path) -> "Path | None":
     unreadable or holds no pointer line."""
     try:
         text = main_resolved.read_bytes().decode("utf-8").replace("\r\n", "\n")
-    except (OSError, UnicodeDecodeError):
+    except FileNotFoundError:
         return None
+    except (OSError, UnicodeDecodeError) as exc:   # (pass 5 A3) unreadable is not "no pointer": a split main must never be un-split
+        _die("cannot read %s to find the parked file it points at (%s); pass --parked-out, or remove it to render a single file; no "
+             "output file was changed" % (main_resolved, exc))
     m = POINTER_DEST_RX.search(text)
     return main_resolved.parent / unquote(m.group(1)) if m else None
 
@@ -1060,6 +1079,8 @@ def main(argv: list[str] | None = None) -> int:
         if _name_problem(value):   # (r3 A3) an NTFS stream spelling of another output passes no identity check
             ap.error("%s must name a plain file: %r %s" % (flag, str(value), _name_problem(value)))
         resolved = _resolve(value)
+        if _name_problem(resolved):   # (pass 5 A6) a link with a plain name can resolve to a name with no link text
+            ap.error("%s must name a plain file: %s resolves to %r, which %s" % (flag, value, str(resolved), _name_problem(resolved)))
         if _target_problem(resolved):
             ap.error("%s must name a regular file: %s %s" % (flag, value, _target_problem(resolved)))
         return resolved
