@@ -143,16 +143,20 @@ public static class VenueLegSpecNative {
             }
             return BoundLeftMs(capMs, sw.ElapsedMilliseconds, notAfter, DateTime.UtcNow.Ticks, monoEnd, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out wall);
         }
-        // r8 (adversary d91632bc A1): the judgement and its latch, with the gate taken for AT MOST one wait slice (never an unbounded lock: a holder paused inside its
-        // judgement would hold the caller past both ends). A judge that cannot take the gate in that slice judges on its own reading and, when the bound is spent, gives
-        // up without the gate (abandoned). 0 = over; otherwise what is left (ms).
+        // r8 (adversary d91632bc A1): the judgement and its latch, never an unbounded lock on the gate (a holder paused inside its judgement would hold the caller past
+        // both ends). A judge that cannot take the gate judges on its own reading and, when the bound is spent, gives up without the gate (abandoned). 0 = over;
+        // otherwise what is left (ms).
+        // r8 (adversary f8a4916f A1): the gate is only TRIED, never waited for (a wait for it after a task slice answered a slice late); f8a4916f A2: inside the gate a
+        // give-up is checked before AND after the judgement, so a judgement that ran while its caller gave up (a worker paused inside it, then a wall clock stepped back)
+        // is never live again and never relabels the give-up
         int JudgeAndLatch() {
             bool wall;
             int left;
-            if (System.Threading.Monitor.TryEnter(gate, WaitSliceMs)) {
+            if (System.Threading.Monitor.TryEnter(gate)) {
                 try {
-                    if (expired) { return 0; }
+                    if (expired || abandoned) { return 0; }
                     left = Judge(out wall);
+                    if (abandoned) { return 0; }
                     if (left <= 0) { byWall = wall; expired = true; }
                     return left;
                 } finally { System.Threading.Monitor.Exit(gate); }

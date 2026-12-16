@@ -1485,8 +1485,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r8 (d91632bc A1): the gate is taken for at most one wait slice; a judge that cannot take it gives up without it (abandoned, as sticky as expired)
         self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired \|\| abandoned\) \{ return true; \}\s*return JudgeAndLatch\(\) <= 0;")
         latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
-        self.assertRegex(latch, r"if \(System\.Threading\.Monitor\.TryEnter\(gate, WaitSliceMs\)\) \{\s*try \{\s*if \(expired\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
-                                r"if \(left <= 0\) \{ byWall = wall; expired = true; \}")
+        # (f8a4916f A1, A2, same round: the gate is only tried, and a give-up is checked before and after the judgement)
+        self.assertRegex(latch, r"if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
+                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ byWall = wall; expired = true; \}")
         self.assertRegex(latch, r"if \(left <= 0\) \{ abandonedWall = wall; abandoned = true; \}")
         self.assertNotIn("lock (gate)", bound, "an unbounded lock on the gate remains")
         self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 1, "the bound reads the wall clock in one place (Judge)")
@@ -2537,8 +2538,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         # (d91632bc A1, same round: the gate is taken by Monitor.TryEnter for at most one wait slice, in JudgeAndLatch, which Over() and WaitFor both go through)
         over = bound[bound.index("int JudgeAndLatch() {"):bound.index("public void Check(")]
-        self.assertRegex(over, r"^int JudgeAndLatch\(\) \{\s*bool wall;\s*int left;\s*if \(System\.Threading\.Monitor\.TryEnter\(gate, WaitSliceMs\)\) \{\s*try \{\s*"
-                               r"if \(expired\) \{ return 0; \}\s*left = Judge\(out wall\);", "the judgement reads a clock outside the latch")
+        self.assertRegex(over, r"^int JudgeAndLatch\(\) \{\s*bool wall;\s*int left;\s*if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*"
+                               r"if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);", "the judgement reads a clock outside the latch")
         self.assertNotIn("Past(", over)
         wait_for = bound[bound.index("public bool WaitFor("):]
         self.assertIn("int left = JudgeAndLatch();", wait_for)
