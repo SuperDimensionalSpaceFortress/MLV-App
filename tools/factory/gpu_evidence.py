@@ -7,6 +7,7 @@ import math
 import os
 import platform
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -92,6 +93,8 @@ def profile_ok(p, gpu, sha, compressed, max_ms=None):
         stage = p['stages'][k]
         value = stage['avg_ms']
         upper = max_ms if max_ms is not None else 86400000.0
+        if max_ms is not None and stage['avg_ms'] * 16 > upper:
+            raise ValueError('stage exceeds trial duration ' + k)
         require(stage.get('samples') in (None, 16) and ('samples' not in stage or stage['samples'] == 16), 'incomplete timing ' + k)
         require(type(value) in (int, float) and (type(value) is int or math.isfinite(value)) and 0 < value <= upper, 'invalid timing ' + k)
 
@@ -473,6 +476,8 @@ def assess(plan, folder):
     else:
         summary = None
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
+        if ((folder / 'mesh.log').exists() or (folder / 'oracles.log').exists()) and not (folder / 'mesh-run.json').is_file():
+            return 'reconcile', 'occupied mesh request'
         if summary is not None:
             if summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0:
                 return 'reconcile', 'baseline disagrees with non-measurement status'
@@ -539,11 +544,12 @@ def publish(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise ValueError('reparse point target: ' + str(path))
-    tmp = path.with_suffix('.tmp')
-    if tmp.is_symlink():
-        raise ValueError('reparse point temp: ' + str(tmp))
-    tmp.write_text(json.dumps(value, indent=2) + '\n')
-    tmp.replace(path)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    if tmp.exists() or tmp.is_symlink():
+        tmp.unlink()
+    with tmp.open('xb') as stream:
+        stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
+    os.replace(tmp, path)
 
 
 def scan(state, repo, before, head):
@@ -575,9 +581,10 @@ def scan(state, repo, before, head):
                 if 'preview' in plan['cases'] and ref.is_file():
                     path.parent.mkdir(parents=True, exist_ok=True)
                     copy = path.parent / ref.name
-                    if copy.is_symlink():
-                        raise ValueError('reparse point target: ' + str(copy))
-                    copy.write_bytes(ref.read_bytes())
+                    if copy.exists() or copy.is_symlink():
+                        raise ValueError('existing reference target: ' + str(copy))
+                    with copy.open('xb') as stream:
+                        stream.write(ref.read_bytes())
                     plan['reference_sha256'] = digest(copy)
                 publish(path, plan)
     return affected(paths)

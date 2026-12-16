@@ -133,7 +133,8 @@ def verify_export(text, pins):
     require(re.fullmatch('[a-f0-9]{40}', pins['source']), 'source')
     lines = text.splitlines()
     require(single(lines, 'HOST ').split()[0].lower() == host, 'wrong hardware')
-    require(any(s.startswith('DEVICE ') and 'NVIDIA' in s and 'driver=' in s for s in lines),
+    device_lines = [s for s in lines if s.startswith('DEVICE ')]
+    require(len(device_lines) == 1 and re.match(r'^DEVICE NVIDIA\b.*\bdriver=\S+', device_lines[0]) is not None,
             'NVIDIA driver record')
     require(not re.search(r'GPU_FALLBACK|ATTRCUDA_OWNER_VIEW_LEFT|'
             r'\[BATCH\] ERROR|NO_MEASUREMENT', text), 'incomplete or failed job')
