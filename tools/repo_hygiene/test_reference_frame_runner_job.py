@@ -630,7 +630,7 @@ class GeneratorTests(_GeneratorCase):
     def test_a_recon_value_that_equals_off_or_on_only_under_a_culture_compare_is_refused(self) -> None:
         # adversary A1 on d9f7baaa: PowerShell's -cnotin / -ceq compare culture-aware and ignore a zero-width character, so 'off'+U+200B passed the check
         # and its raw spelling reached the identity and result.json. The check is ordinal: only the exact bytes 'off' and 'on' are accepted.
-        for label, value in (("off-zwsp", "off​"), ("on-zwsp", "on​"), ("zwsp-off", "​off"), ("off-soft-hyphen", "of­f")):
+        for label, value in (("off-zwsp", "off\u200b"), ("on-zwsp", "on\u200b"), ("zwsp-off", "\u200boff"), ("off-soft-hyphen", "of\u00adf")):
             proc, out = self.generate(f"recon-culture-{label}", "-GpuPlaybackRecon", value)
             self.refused(proc, "REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID")
             self.assertFalse(out.exists(), f"{value!r}: a refused value left a job behind")
@@ -643,7 +643,7 @@ class GeneratorTests(_GeneratorCase):
         spec_path = clone / "tools" / "gates" / "output-budget.json"
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         profile = next(p for p in spec["profiles"] if p["id"] == "wb_locked")
-        profile["playbackProcessing"] = profile["playbackProcessing"] + "​"
+        profile["playbackProcessing"] = profile["playbackProcessing"] + "\u200b"
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-a", "-m", "spec"], check=True)
         out = self.tmp / "processing-zwsp.job.ps1"
