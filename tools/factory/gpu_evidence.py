@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 if __package__:
@@ -255,6 +256,39 @@ def _parse_utc(value):
     return dt
 
 
+def _check_png(raw_png, expected_w, expected_h):
+    require(raw_png.startswith(b'\x89PNG\r\n\x1a\n'), 'preview screenshot file mismatch')
+    pos = 8
+    idat = bytearray()
+    saw_ihdr = False
+    saw_iend = False
+    while pos + 12 <= len(raw_png):
+        length, ctype = struct.unpack_from('>I4s', raw_png, pos)
+        end = pos + 12 + length
+        require(end <= len(raw_png), 'preview screenshot file mismatch')
+        crc_actual = zlib.crc32(raw_png[pos + 4:pos + 8 + length]) & 0xFFFFFFFF
+        crc_expected, = struct.unpack_from('>I', raw_png, pos + 8 + length)
+        require(crc_actual == crc_expected, 'preview screenshot file mismatch')
+        payload = raw_png[pos + 8:pos + 8 + length]
+        if not saw_ihdr:
+            require(ctype == b'IHDR' and length == 13, 'preview screenshot file mismatch')
+            w, h = struct.unpack_from('>II', payload, 0)
+            require((w, h) == (expected_w, expected_h), 'preview screenshot file mismatch')
+            saw_ihdr = True
+        elif ctype == b'IDAT':
+            idat.extend(payload)
+        elif ctype == b'IEND':
+            require(length == 0 and end == len(raw_png), 'preview screenshot file mismatch')
+            saw_iend = True
+        pos = end
+    require(saw_ihdr and saw_iend and pos == len(raw_png) and len(idat) > 0, 'preview screenshot file mismatch')
+    try:
+        raw_pixels = zlib.decompress(bytes(idat))
+    except zlib.error as exc:
+        raise ValueError('preview screenshot file mismatch') from exc
+    require(len(raw_pixels) >= expected_h * (expected_w + 1), 'preview screenshot file mismatch')
+
+
 def _is_occupied_dir(folder):
     return (any((folder / name).exists() for name in (
             'mesh.log', 'oracles.log', 'mesh-run.json', 'matrix.json',
@@ -302,13 +336,8 @@ def check_modules(folder, binding, plan, row):
             out_path = Path(capture['outputPath'])
             require(out_path.is_file(), 'missing preview screenshot file')
             raw_png = out_path.read_bytes()
-            require(raw_png.startswith(b'\x89PNG\r\n\x1a\n')
-                    and len(raw_png) >= 45
-                    and raw_png[12:16] == b'IHDR'
-                    and b'IDAT' in raw_png
-                    and raw_png.endswith(b'\x00\x00\x00\x00IEND\xaeB`\x82')
-                    and struct.unpack('>II', raw_png[16:24]) == (row['display_width'], row['display_height'])
-                    and hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
+            _check_png(raw_png, row['display_width'], row['display_height'])
+            require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
     gpu_summary = (gui.get('gpu_summary')
                    or gui.get('log', {}).get('gpuSummary')
