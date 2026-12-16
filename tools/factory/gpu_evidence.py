@@ -326,11 +326,17 @@ def _check_png(raw_png, expected_w, expected_h):
 
 
 def _is_occupied_dir(folder):
+    known_meta = {
+        'request.json', 'result.json', 'assessment.json', 'binding.json',
+        'venue-baseline.json', 'recon-manifest.json', 'preview-reference.json',
+    }
     return (any((folder / name).exists() for name in (
             'mesh.log', 'oracles.log', 'mesh-run.json', 'matrix.json',
             'amaze-lossless-saved-cpu.json', 'long.log', 'timings.json', 'input.MLV'))
             or any(folder.glob('preview-*.receipt.json'))
-            or any(folder.glob('preview-*.modules.json')))
+            or any(folder.glob('preview-*.modules.json'))
+            or any(p.name not in known_meta and re.match(r'^(amaze|mean)-(lossless|uncompressed)-', p.name)
+                   for p in folder.iterdir() if p.is_file()))
 
 
 def check_modules(folder, binding, plan, row):
@@ -376,9 +382,15 @@ def check_modules(folder, binding, plan, row):
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
-    gpu_summary = (gui.get('gpu_summary')
-                   or gui.get('log', {}).get('gpuSummary')
-                   or gui.get('log', {}).get('summary', {}).get('gpu_summary'))
+    gpu_summary_candidates = [s for s in (
+        gui.get('gpu_summary'),
+        gui.get('log', {}).get('gpuSummary'),
+        gui.get('log', {}).get('summary', {}).get('gpu_summary'),
+    ) if isinstance(s, dict)]
+    if len(gpu_summary_candidates) > 1:
+        require(all(s == gpu_summary_candidates[0] for s in gpu_summary_candidates[1:]),
+                'conflicting preview gpu_summary')
+    gpu_summary = gpu_summary_candidates[0] if gpu_summary_candidates else None
     if isinstance(gpu_summary, dict):
         if row['cuda_frames'] > 0:
             cpu_frames = gpu_summary.get('cpu_frames', 0)
@@ -544,7 +556,8 @@ def assess(plan, folder):
             return 'reconcile', 'no terminal receipt after 24 hours'
         return 'pending', 'no terminal receipt'
     result = json.loads(terminal.read_text())
-    require(all(result[k] == plan[k] for k in ('source', 'host', 'attempt', 'cases')), 'wrong request')
+    require(_is_strict_int(result.get('attempt'))
+            and all(result[k] == plan[k] for k in ('source', 'host', 'attempt', 'cases')), 'wrong request')
     status = result['status']
     if status in ('unknown', 'timeout') or result.get('running') is not False:
         return 'reconcile', 'unknown execution state'
