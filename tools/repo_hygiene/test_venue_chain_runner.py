@@ -1384,9 +1384,10 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertIn("OPENED_AFTER exit=" + ("2" if route == "usage" else "0"), r.stdout, r.stdout + r.stderr)
 
     def test_child_write_identity_a_write_open_that_meets_the_hold_is_refused_by_identity_not_failed(self) -> None:
-        """VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: Write-VenueChainOutput / Open-VenueChainOutput on a hard link to a HELD judged spec meet a sharing violation before their
-        identity check; it is REFUSED, never FAILED (which the chain throws on). r1 (adversary f3d63252 A2/A3): with judged specs, ANY sharing violation on the write open is
-        REFUSED at once, with no second lookup by name (which could see a renamed name or stall); a failure that is no sharing violation stays FAILED."""
+        """VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: Write-VenueChainOutput / Open-VenueChainOutput on a hard link to a HELD judged spec are REFUSED, never FAILED (which the chain
+        throws on). r4 (adversary ae16279d A6; cf51e35c A1): the answer is judged on the file object the write goes through: an existing name is opened once, attribute access
+        only (a held spec opens too), its identity is compared, and the write handle is re-opened from that same object, so a sharing violation is never read as the refusal
+        and no second lookup by name classifies it. A failure that is no spec (a missing folder) stays FAILED."""
         spec = self.case / "spec-cwi-open.json"
         spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-open"}), encoding="utf-8")
         link = self.case / "cwi-open-link.log"
@@ -1490,19 +1491,56 @@ class VenueChainRunnerTests(unittest.TestCase):
     def test_child_write_identity_r3_a1_the_write_handle_is_taken_by_the_open_that_creates_the_file(self) -> None:
         """adversary ae16279d A1: OpenWriteChecked created an absent output on an ATTRIBUTE-only handle (OPEN_ALWAYS, access 0x80) and re-opened it for writing afterwards
         (ReOpenFile GENERIC_WRITE), so a reader that took the new file FileAccess.Read / FileShare.Read in between made the write fail (an empty chain.log left, the first append
-        thrown); the base's FileStream held write access from the creating open. Structural row (the interleaving cannot be scheduled from a test): the first open requests
-        GENERIC_WRITE with OPEN_ALWAYS, the identity is read and compared on THAT handle before the stream is made, and no write re-open remains."""
+        thrown); the base's FileStream held write access from the creating open. Structural row (the interleaving cannot be scheduled from a test): every open that may
+        CREATE the file (OPEN_ALWAYS) is a write open, and every other open is OPEN_EXISTING (it never creates); a write re-open comes only from that OPEN_EXISTING handle.
+        r4 pass 5 (adversary cf51e35c A2): the creating write open asks for GENERIC_WRITE EXACTLY, the base's access (a DACL granting write alone still opens it)."""
         native = self.native_source()
         start = native.find("static FileStream OpenWriteChecked(")
         self.assertGreaterEqual(start, 0)
         body = native[start:native.index("\n    }\n", start)]
-        opens = re.findall(r"CreateFileW\((\w+), (0x[0-9a-fA-F]+)u, (\d+)u, IntPtr\.Zero, (\d+)u,", body)
+        opens = re.findall(r"(\w+) = CreateFileW\((\w+), (0x[0-9a-fA-F]+)u, (\d+)u, IntPtr\.Zero, (\d+)u,", body)
         self.assertTrue(opens, body)
-        self.assertEqual(opens[0][1:], ("0x40000080", "7", "4"), "the open that may create the file does not hold write access (GENERIC_WRITE | FILE_READ_ATTRIBUTES, share 7, OPEN_ALWAYS)")
-        self.assertNotRegex(native, r"ReOpenFile\([^;]*0x40000000u", "a write re-open after a non-writing creating open remains")
-        i_info, i_cmp, i_fs = body.index("GetFileInformationByHandle(w,"), body.index("string.Equals(s, key"), body.index("new FileStream(w, FileAccess.Write)")
-        self.assertLess(i_info, i_cmp)
-        self.assertLess(i_cmp, i_fs)
+        for var, _, access, share, disposition in opens:
+            if disposition == "4":
+                self.assertEqual((access, share), ("0x40000000", "7"), f"the open that may create the file ({var}) is not the base's write open (GENERIC_WRITE exactly, share 7)")
+            else:
+                self.assertEqual(disposition, "3", f"an open that is no write open ({var}) may create the file")
+        existing = [var for var, _, _, _, d in opens if d == "3"]
+        for m in re.finditer(r"ReOpenFile\((\w+), 0x40000000u", body):
+            self.assertIn(m.group(1), existing, "a write re-open from a handle whose open may have created the file")
+
+    def test_child_write_identity_r4_a1_a_write_open_is_judged_on_the_file_object_it_writes_through(self) -> None:
+        """adversary cf51e35c A1: after a sharing violation, a SECOND open of the name (JudgedAt) decided REFUSED vs FAILED, so a junction re-pointed between the two opens had
+        the answer judged on another file (a real log failure suppressed, or a held-spec collision thrown). Structural row (the re-point cannot be scheduled from a test): no
+        classifying lookup remains; the refusal is set only right after an identity read on the handle the write goes through (the existing file's attribute handle, from which
+        the write handle is re-opened, or the base's write handle itself), and a sharing violation on the creating open restarts the whole open instead of concluding anything."""
+        native = self.native_source()
+        self.assertNotIn("JudgedAt(", native)
+        start = native.index("static FileStream OpenWriteChecked(")
+        body = native[start:native.index("\n    }\n", start)]
+        keys = re.findall(r"string key = HandleKey\((\w+), path\);\s*if \(IsJudged\(key, specKeys\)\) \{ refusal = ", body)
+        self.assertEqual(sorted(keys), ["a", "w"], body)
+        self.assertEqual(body.count("refusal = \"'\""), 2, "a refusal set anywhere but right after an identity read on the writing file object")
+        self.assertRegex(body, r"if \(IsJudged\(key, specKeys\)\) \{ refusal = [^\n]*\n\s*SafeFileHandle rw = ReOpenFile\(a, 0x40000000u")
+        self.assertRegex(body, r"if \(code == 32 && round < 3\) \{ continue; \}")
+        # behaviour on this host: an unrelated held output is FAILED, a hard link to the held spec REFUSED, an absent output created and written
+        spec = self.case / "spec-cwi-r4a1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r4a1"}), encoding="utf-8")
+        other = self.case / "r4a1-other.log"
+        other.write_text("held", encoding="utf-8")
+        link = self.case / "r4a1-link.log"
+        os.link(spec, link)
+        fresh = self.case / "r4a1-fresh.log"
+        body = (f"$h = Read-VenueLegSpecBytesHeld -Path '{spec}' -BoundSec 10; "
+                f"$lock = [IO.File]::Open('{other}', 'Open', 'Read', 'Read'); "
+                f"$o = Write-VenueChainOutput -Path '{other}' -Text 'x' -Append -SpecKeys @($h.identity); $lock.Dispose(); "
+                f"$l = Write-VenueChainOutput -Path '{link}' -Text 'x' -Append -SpecKeys @($h.identity); "
+                f"$f = Write-VenueChainOutput -Path '{fresh}' -Text 'new' -Append -SpecKeys @($h.identity); "
+                "$h.hold.Dispose(); "
+                "ConvertTo-Json -Compress -InputObject @([string]$o.state, [string]$l.state, [string]$f.state)")
+        self.assertEqual(self.preflight(body), ["FAILED", "REFUSED", "WRITTEN"])
+        self.assertEqual(fresh.read_text(encoding="utf-8"), "new")
+        self.assertEqual(other.read_text(encoding="utf-8"), "held")
 
     def test_child_write_identity_r3_a2_every_raw_kernel32_path_gets_the_long_path_prefix(self) -> None:
         """adversary ae16279d A2: CreateFileW took the path unprefixed, so with LongPathsEnabled=0 a -ChainLog of 260 characters or more failed before CHAIN_START where the base's
@@ -1584,6 +1622,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         native = self.native_source()
         hold = native[native.index("public static int HoldWithin("):native.index("static FileStream OpenWriteChecked(")]
         self.assertRegex(hold, r"sink\.Add\(got\);[\s\S]*hold = got;\s*return 0;")
+        # r4 pass 5 (adversary cf51e35c A3): a registration that waited past the bound is TIMEOUT (the hold leaves the sink and is disposed), never a late OK
+        self.assertRegex(hold, r"sink\.Add\(got\);[^\n]*\n\s*if \(b\.Over\(\)\) \{ try \{ sink\.Remove\(got\); \} catch \(Exception\) \{ \} got\.Dispose\(\); return 2; \}")
 
     @staticmethod
     def holdwithin_gaps(native: str) -> list[str]:

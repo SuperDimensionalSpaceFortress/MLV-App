@@ -125,6 +125,9 @@ public static class VenueLegSpecNative {
         SafeFileHandle got = (SafeFileHandle)t.Result[2];
         if (sink != null) {
             try { sink.Add(got); } catch (Exception e) { got.Dispose(); error = "the held read could not register its handle: " + e.Message; return 1; }
+            // r4 pass 5 (adversary cf51e35c A3): a registration that waited (a synchronized sink another thread held) past the bound is TIMEOUT: the hold leaves the sink and
+            // is disposed here, never handed back as OK after the deadline
+            if (b.Over()) { try { sink.Remove(got); } catch (Exception) { } got.Dispose(); return 2; }
         }
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1]; hold = got;
         return 0;
@@ -136,41 +139,56 @@ public static class VenueLegSpecNative {
     // as well), created when absent as the write open did (OPEN_ALWAYS), links followed as the write open followed them. A judged spec is REFUSED there. Otherwise the write
     // handle is re-opened from that SAME file object (ReOpenFile: no lookup by name), so a sharing violation it meets is a file that is no judged spec: FAILED, as on the base.
     // r4 (adversary ae16279d A1): that attribute-first open CREATED an absent file with no write access, so a reader taking it FileShare.Read before the write re-open made the
-    // write fail (an empty file left, the first append thrown), where the base's FileStream held write access from the creating open. The write handle is therefore taken AT
-    // the open that creates the file again (OPEN_ALWAYS, GENERIC_WRITE plus FILE_READ_ATTRIBUTES for the identity; share read, write and delete as FileShare.ReadWrite |
-    // FileShare.Delete), and the identity is read from that SAME handle: a judged spec is REFUSED there before a byte is written (OPEN_ALWAYS never truncates; the caller
-    // truncates only after this returns). Only when that open meets a sharing violation (a held judged spec refuses every write open) is the identity at the name read on an
-    // attribute-only handle (which takes no part in share checks): a judged spec is REFUSED, anything else is FAILED with the write open's own error. That lookup writes
-    // nothing either way; it only names the answer. A2: the path reaches CreateFileW with the extended prefix the base's FileStream gave a long path (Ext).
+    // write fail (an empty file left, the first append thrown), where the base's FileStream held write access from the creating open. r4 pass 5 (adversary cf51e35c A1, A2):
+    // a sharing violation classified by a SECOND open of the name judged whatever the name reached by then (a re-pointed junction), and a creating open that asked for
+    // FILE_READ_ATTRIBUTES on top of GENERIC_WRITE failed where a DACL grants write alone. So every answer is now judged on the file object the write goes through:
+    //   1. An EXISTING file is opened OPEN_EXISTING (never creates) with attribute access only (no part in share checks, so a held spec opens too); its identity is read
+    //      on that handle, a judged spec is REFUSED there, and otherwise the write handle is re-opened from that SAME file object (ReOpenFile, no lookup by name), so a
+    //      sharing violation it meets belongs to the identified file, which is no judged spec: FAILED, the base's answer.
+    //   2. When the name opens no existing file that way (absent, or attribute access denied), the base's own open is made: GENERIC_WRITE exactly, OPEN_ALWAYS (an absent
+    //      file is created WITH write access), share read, write and delete as FileShare.ReadWrite | FileShare.Delete, and the identity is read on that handle as the base read
+    //      it; a judged spec is REFUSED before a byte is written (OPEN_ALWAYS never truncates; the caller truncates only after this returns).
+    //   3. A sharing violation at step 2 means a file appeared at the name and someone holds it: nothing is concluded from that rejected open; the whole open starts again at
+    //      step 1, which judges the file now there on its own handle (at most 3 rounds, then FAILED with the sharing violation, the base's answer).
+    // A2: the path reaches CreateFileW with the extended prefix the base's FileStream gave a long path (Ext).
     static FileStream OpenWriteChecked(string path, bool append, string[] specKeys, out string refusal) {
         refusal = null;
         string native = Ext(path);
-        SafeFileHandle w = CreateFileW(native, 0x40000080u, 7u, IntPtr.Zero, 4u, 0u, IntPtr.Zero);
-        if (w.IsInvalid) {
-            int code = Marshal.GetLastWin32Error(); w.Dispose();
-            if (code == 32) { string held = JudgedAt(native, specKeys); if (held != null) { refusal = "'" + path + "' is a judged leg spec (file identity " + held + ")"; return null; } }
-            throw new Win32Exception(code, "'" + path + "' could not be opened for writing");
+        for (int round = 1; ; round++) {
+            SafeFileHandle a = CreateFileW(native, 0x80u, 7u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);   // 1: an existing file, attribute access, OPEN_EXISTING
+            if (!a.IsInvalid) {
+                using (a) {
+                    string key = HandleKey(a, path);
+                    if (IsJudged(key, specKeys)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return null; }
+                    SafeFileHandle rw = ReOpenFile(a, 0x40000000u, 7u, 0u);   // GENERIC_WRITE from the SAME file object
+                    if (rw.IsInvalid) { int rcode = Marshal.GetLastWin32Error(); rw.Dispose(); throw new Win32Exception(rcode, "'" + path + "' could not be opened for writing"); }
+                    return WriteStream(rw, append);
+                }
+            }
+            a.Dispose();
+            SafeFileHandle w = CreateFileW(native, 0x40000000u, 7u, IntPtr.Zero, 4u, 0u, IntPtr.Zero);   // 2: the base's open, GENERIC_WRITE, OPEN_ALWAYS
+            if (w.IsInvalid) {
+                int code = Marshal.GetLastWin32Error(); w.Dispose();
+                if (code == 32 && round < 3) { continue; }   // 3: judge the file now at the name on its own handle
+                throw new Win32Exception(code, "'" + path + "' could not be opened for writing");
+            }
+            try {
+                string key = HandleKey(w, path);
+                if (IsJudged(key, specKeys)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; w.Dispose(); return null; }
+            } catch { w.Dispose(); throw; }
+            return WriteStream(w, append);
         }
+    }
+    static bool IsJudged(string key, string[] specKeys) {
+        foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { return true; } }
+        return false;
+    }
+    static FileStream WriteStream(SafeFileHandle w, bool append) {
         try {
-            ByHandleFileInformation info;
-            if (!GetFileInformationByHandle(w, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
-            string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; w.Dispose(); return null; } }
             FileStream fs = new FileStream(w, FileAccess.Write);
             if (append) { fs.Seek(0, SeekOrigin.End); }
             return fs;
         } catch { w.Dispose(); throw; }
-    }
-    // r4 (A1): the judged identity the name reaches now, read on an attribute-only handle (OPEN_EXISTING, links followed), or null (none, or it cannot be read)
-    static string JudgedAt(string native, string[] specKeys) {
-        using (SafeFileHandle a = CreateFileW(native, 0x80u, 7u, IntPtr.Zero, 3u, 0u, IntPtr.Zero)) {
-            if (a.IsInvalid) { return null; }
-            ByHandleFileInformation info;
-            if (!GetFileInformationByHandle(a, out info)) { return null; }
-            string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { return key; } }
-            return null;
-        }
     }
     // r4 (adversary ae16279d A2): the spelling a raw kernel32 call is given, as .NET's own file APIs give it (PathInternal.EnsureExtendedPrefixIfNeeded): a full path of
     // MAX_PATH (260) characters or more, or one ending in a period or a space, gets the \\?\ (UNC: \\?\UNC\) prefix, so it opens with LongPathsEnabled=0 as the base's
