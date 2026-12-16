@@ -180,22 +180,28 @@ bool BatchWorkerPool::treeAlive( const Child &child )
 bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
                                   const std::function<void( quint32 pid )> &hold, const std::function<bool()> &spent )
 {
-    /* RED (r7, adversary 1159b71c A1/A2): the 1159b71c loop as it was, behind the seam: no spent() check, the capacity
-     * grows to what the job said plus 16, and a census that never ends whole is reported whole. */
-    Q_UNUSED( spent );
+    /* r7 (adversary 1159b71c A1): no read and no hold starts once the wait is spent; a census cut short is not whole.
+     * A2: only a read that ends Whole makes the census whole; a Short read's pids are held first, then the job is asked
+     * again with room for twice what it said it holds (never more than censusMaxCapacity). */
     quint32 capacity = censusFirstCapacity;
     QVector<quint32> pids;
     for( int attempt = 0; attempt < censusReads; ++attempt )
     {
+        if( spent() ) return false;
         pids.clear();
         quint32 assigned = 0;
         const CensusRead answer = read( capacity, pids, assigned );
-        if( answer == CensusRead::Failed ) return true;
-        for( quint32 pid : pids ) hold( pid );
+        if( answer == CensusRead::Failed ) return false;
+        for( quint32 pid : pids )
+        {
+            if( spent() ) return false;
+            hold( pid );
+        }
         if( answer == CensusRead::Whole ) return true;
-        capacity = assigned > capacity ? assigned + 16 : capacity * 2;
+        const quint64 next = 2ull * qMax( assigned, capacity );
+        capacity = next > quint64( censusMaxCapacity ) ? quint32( censusMaxCapacity ) : quint32( next );
     }
-    return true;
+    return false;
 }
 
 bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
@@ -256,8 +262,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
 
 bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
 {
-    Q_UNUSED( censusLost ); /* RED (r7, adversary 1159b71c A2): the 1159b71c rule, a lost census is not looked at */
-    return treeSettled( jobHasActiveProcesses, memberHandles );
+    return !censusLost && treeSettled( jobHasActiveProcesses, memberHandles ); /* r7 (adversary 1159b71c A2) */
 }
 
 bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
