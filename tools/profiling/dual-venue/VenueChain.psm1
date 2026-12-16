@@ -916,7 +916,7 @@ function Get-VenueSupplementarySpecSkip {
     # letter case is ignored (cpu against a spec's ["CPU"]) can never yield valid evidence and takes no claim or probe. The chain hands this helper the canonical spelling
     # (Invoke-VenueChain.ps1 maps -Backend CPU to cpu before planning), which is what closed A8: a CPU chain is offered exactly where a cpu chain is.
     # r1 continuation (adversary A1 on 671d374b): `-cnotcontains` was not ordinal. It converts the right side to each element's type (backends:[true] held 'cpu') and compares
-    # strings by culture, which ignores U+00AD (backends:["c­pu"] held 'cpu'). A member is now a STRING element equal to the backend byte for byte.
+    # strings by culture, which ignores U+00AD (backends:["c" + U+00AD + "pu"] held 'cpu'). A member is now a STRING element equal to the backend byte for byte.
     if ($backends.Count -gt 0 -and @($backends | Where-Object { $_ -is [string] -and [string]::Equals($_, [string]$b, [StringComparison]::Ordinal) }).Count -eq 0) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary -and $b) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
