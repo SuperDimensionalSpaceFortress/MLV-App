@@ -40,6 +40,11 @@ VENUES = DV / "venues.json"
 PWSH = shutil.which("pwsh")
 requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32", "needs pwsh on Windows")
 
+
+def psq(value: object) -> str:
+    """The text of `value` for the inside of a single-quoted PowerShell literal: a path such as C:\\Users\\O'Neil\\Temp keeps its apostrophe (doubled), it does not end the literal."""
+    return str(value).replace("'", "''")
+
 SHA = "a" * 40
 SHORT = SHA[:12]
 MANIFEST_BYTES = b'{"sourceCommit": "' + SHA.encode() + b'"}\n'
@@ -751,7 +756,7 @@ class VenueBaselineTests(unittest.TestCase):
             self.skipTest("cannot deny access to the marker: " + " ".join(r.stdout + r.stderr for r in made))
         # the precondition is judged by the probe the script uses (os.stat answers through another route and succeeds): .NET must see an access-denied error, not a missing file
         probe = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                                f"try {{ [void][IO.File]::GetAttributes('{marker}'); 'READABLE' }} catch {{ $e = $_.Exception.InnerException; if ($null -eq $e) {{ $e = $_.Exception }}; $e.GetType().Name }}"],
+                                f"try {{ [void][IO.File]::GetAttributes('{psq(marker)}'); 'READABLE' }} catch {{ $e = $_.Exception.InnerException; if ($null -eq $e) {{ $e = $_.Exception }}; $e.GetType().Name }}"],
                                capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
         if probe.stdout.strip() != "UnauthorizedAccessException":
             self.skipTest("the deny entry does not make the marker unreadable on this host: " + probe.stdout.strip())
@@ -762,27 +767,65 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertIn("cannot be judged", p.stdout)
         self.assertNotIn("BASELINE_PLAN", p.stdout)
 
-    def test_lease_batch_receipt_root_1_adv_a1_r2_the_retained_trend_path_is_built_from_the_parent_that_was_certified_and_probed(self) -> None:
-        # adversary r1 pass 3 A2 (introduced, major): the parent that is certified and probed for an ordinary-file ancestor was not provably the parent of the path RETAINED (`$TrendFile = $trendCert`): the
-        # trend file's directory could change between the steps (a junction A -> B, then A replaced by a file) and the script kept `A\trend.jsonl`. The retained path is built FROM the certified parent.
-        # The script's own admission block is run against a helper that answers as the swap would: the full path certifies as A\trend.jsonl, the parent judged afterwards answers B.
-        text = BASELINE.read_text(encoding="utf-8")
-        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", text)
+    def trend_admission(self, a_dir: Path, answers: dict) -> subprocess.CompletedProcess:
+        """Run the script's OWN trend admission block (from `$trendCert = Test-DvLocalReceiptRoot` to its `$TrendFile = ...` assignment) with -TrendFile `<a_dir>\\trend.jsonl` against a locality helper that
+        answers as `answers` says (path -> the certificate it returns; any other path certifies as itself), so a directory swapped between the script's certificates can be driven deterministically.
+        Prints `RETAINED <the path the script keeps>`; Stop-Baseline throws `STOP <reason> <detail>`."""
+        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", BASELINE.read_text(encoding="utf-8"))
         self.assertIsNotNone(m, "the trend admission block was not found")
-        a_dir = self.state / "swap-a"
-        b_dir = self.state / "swap-b"
-        b_dir.mkdir(parents=True)
+        cases = "".join(f"if ($Path -ceq '{psq(k)}') {{ return '{psq(v)}' }}; " for k, v in answers.items())
         script = (
             "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
-            f"function Test-DvLocalReceiptRoot {{ param($Path) if ($Path -ceq '{a_dir}\\trend.jsonl') {{ return '{a_dir}\\trend.jsonl' }}; if ($Path -ceq '{a_dir}') {{ return '{b_dir}' }}; return $Path }}\n"
+            f"function Test-DvLocalReceiptRoot {{ param($Path) {cases}return $Path }}\n"
             "function Test-DvUnderClaudeState { $true }\n"
-            f"$TrendFile = '{a_dir}\\trend.jsonl'; $RunDir = '{self.run_dir}'\n"
+            f"$TrendFile = '{psq(a_dir / 'trend.jsonl')}'; $RunDir = '{psq(self.run_dir)}'\n"
             + m.group(0) + "\n"
             "'RETAINED ' + $TrendFile\n"
         )
-        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertEqual(out.stdout.strip(), f"RETAINED {b_dir}\\trend.jsonl")
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_the_retained_trend_path_is_built_from_the_parent_that_was_certified_and_probed(self) -> None:
+        # adversary r1 pass 3 A2 (introduced, major): the parent that is certified and probed for an ordinary-file ancestor was not provably the parent of the path RETAINED (`$TrendFile = $trendCert`): the
+        # trend file's directory could change between the steps (a junction A -> B, then A replaced by a file) and the script kept `A\trend.jsonl`. The retained path is built FROM the certified parent.
+        # The helper answers as the swap would: the full path certifies as A\trend.jsonl, the parent judged afterwards answers B. The directory sits under a name with an apostrophe (adversary r2 A8: a temp path
+        # such as C:\Users\O'Neil\Temp must reach PowerShell quoted, not break its parse).
+        for label, root in {"plain": self.state, "apostrophe-in-the-temp-path": self.state / "o'neil"}.items():
+            with self.subTest(label):
+                a_dir = root / "swap-a"
+                b_dir = root / "swap-b"
+                b_dir.mkdir(parents=True)
+                out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(b_dir)})
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.strip(), f"RETAINED {b_dir}\\trend.jsonl")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_the_assembled_trend_path_is_certified_as_a_whole_and_keeps_its_probed_parent(self) -> None:
+        # adversary r2 pass 4 A2 (introduced, major): the path built from the probed parent (B) had a leaf that was only ever examined under A, and was never certified itself: with B\trend.jsonl a FILE symlink to
+        # C\trend.jsonl the append followed it into C, a directory nobody probed. The assembled path is certified as a whole, and a certificate whose parent is not the probed parent (a link followed away) refuses.
+        a_dir = self.state / "swap-a"
+        b_dir = self.state / "swap-b"
+        c_dir = self.state / "swap-c"
+        b_dir.mkdir(parents=True)
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(b_dir), str(b_dir / "trend.jsonl"): str(c_dir / "trend.jsonl")})
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("STOP USAGE", out.stdout + out.stderr)
+        self.assertNotIn("RETAINED", out.stdout)
+        # a certificate that stays in the probed parent is kept as the retained path
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(b_dir)})
+        self.assertEqual(out.stdout.strip(), f"RETAINED {b_dir}\\trend.jsonl", out.stdout + out.stderr)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_a_path_on_a_drive_that_is_not_there_is_planned_not_a_raw_powershell_error(self) -> None:
+        # adversary r2 pass 4 A1 (introduced, major): Join-Path resolves the PowerShell DRIVE of its first argument and throws DriveNotFound for a drive letter that has no volume, while the locality helper admits such a
+        # path (it rejects only a network drive): the trend admission ended in a raw terminating error before BASELINE_EXIT / BASELINE_PLAN. The base reached the plan with the same input.
+        # (-RunDir on such a drive ends in the same raw error at the plan's own `Join-Path $RunDir "chain-$b"`, which the base has too: that sibling is OPEN in the round summary, not pinned here.)
+        letter = next((c for c in "ZYXWVUTSRQPONM" if not os.path.exists(f"{c}:\\")), None)
+        if letter is None:
+            self.skipTest("every probe drive letter is in use")
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = f"{letter}:\\receipt-fixture\\.claude-state\\trend.jsonl"
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertTrue("BASELINE_PLAN" in p.stdout or "BASELINE_EXIT" in p.stdout, "no typed outcome: " + p.stdout + p.stderr)
+        self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
+        self.assertNotIn("Cannot find drive", p.stdout + p.stderr)
 
     # ---------------------------------------------------------------- the cap
     def test_total_wall_clock_cap_kills_a_chain_that_never_returns(self) -> None:

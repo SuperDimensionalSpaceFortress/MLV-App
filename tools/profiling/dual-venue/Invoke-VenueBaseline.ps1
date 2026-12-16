@@ -224,7 +224,12 @@ $runDirCert = Test-DvLocalReceiptRoot -Path $RunDir
 if (-not $runDirCert) { Stop-Baseline 'USAGE' '-RunDir must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
 # r4 A2: write to the path that was certified. r2 (adversary pass 3 A2): the trend file is retained as the leaf UNDER THE PARENT THAT WAS CERTIFIED AND PROBED above, not as the full path certified earlier, so the directory
 # that was judged is, by construction, the directory the rows are appended in (a directory swapped between the two certificates cannot be kept).
-$TrendFile = Join-Path $trendParentCert $trendLeaf; $RunDir = $runDirCert
+# r2 (adversary pass 4 A2): the path assembled that way is itself certified as a whole (its leaf was only ever examined under the directory it came from: a file link at the leaf would send the append somewhere
+# nobody probed), and the certificate must still sit in the probed parent, else a link was followed away from it. r2 (adversary pass 4 A1): the join is a STRING join: Join-Path resolves the PowerShell DRIVE of its
+# first argument and throws a raw DriveNotFound for a drive letter with no volume, which the locality helper admits (it rejects only a network drive).
+$trendFinal = Test-DvLocalReceiptRoot -Path ([IO.Path]::Combine($trendParentCert, $trendLeaf))
+if (-not $trendFinal -or -not [string]::Equals([IO.Path]::GetDirectoryName($trendFinal), $trendParentCert, [StringComparison]::OrdinalIgnoreCase)) { Stop-Baseline 'USAGE' '-TrendFile does not stay inside the directory that was judged (a link at the file name leads out of it): the rows are appended only where the .claude-state check ran' }
+$TrendFile = $trendFinal; $RunDir = $runDirCert
 
 $legs = [System.Collections.Generic.List[object]]::new()
 foreach ($rel in $StandardLegs) {
