@@ -430,6 +430,85 @@ class GeneratorTests(_GeneratorCase):
                 self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
                 self.assertFalse(out.exists())
 
+    def test_a_tooling_capture_script_that_cannot_bind_an_argument_the_job_passes_is_refused(self) -> None:
+        # adversary A1 on cc0944cb, its own inputs (a [ValidateRange(10, 29)] on -Seconds the job passes 30 to; an [Alias('ExtraEnv')] on -SettleMs beside the
+        # real -ExtraEnv, a ParameterNameConflictsWithAlias at binding), and the rest of its class: the check covers EVERY argument the job passes, and a
+        # mandatory parameter the job never passes would stop binding too. Each is refused at generation, typed, with no job written.
+        clone = self.tmp / "bindall-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/profiling/capture-reference-frame.ps1"
+        text = (clone / rel).read_bytes().decode("utf-8")
+        cases = (("adversary-seconds-range", "[int]$Seconds = 30,", "[ValidateRange(10, 29)][int]$Seconds = 29,"),
+                 ("adversary-alias-extra-env", "[int]$SettleMs = 3000,", "[Alias('ExtraEnv')][int]$SettleMs = 3000,"),
+                 ("presented-frames-range", "[int]$PresentedFrames = -1,", "[ValidateRange(0, 100000)][int]$PresentedFrames = 0,"),
+                 ("profile-id-set", "[string]$ProfileId = 'shipping-default',", "[ValidateSet('shipping-default')][string]$ProfileId = 'shipping-default',"),
+                 ("commit-pattern", "[string]$Commit = '',", "[ValidatePattern('^x')][string]$Commit = '',"),
+                 ("new-mandatory-parameter", "[string]$Commit = '',", "[string]$Commit = '',\n    [Parameter(Mandatory = $true)][string]$Venue,"),
+                 ("common-parameter-name", "[int]$SettleMs = 3000,", "[int]$ErrorAction = 3000,"))
+        for label, anchor, replacement in cases:
+            with self.subTest(label=label):
+                self.assertEqual(text.count(anchor), 1, f"mutation anchor vanished: {anchor}")
+                proc, out = self._generate_at_committed_tools(clone, rel, text.replace(anchor, replacement).encode("utf-8"), f"bindall-{label}")
+                self.refused(proc, "REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE")
+                self.assertFalse(out.exists())
+
+    def test_bytes_that_are_not_the_committed_blob_are_refused_before_they_are_hashed_read_or_validated(self) -> None:
+        # adversary A3 on cc0944cb: the spec's bytes were written to a temp file, hashed there, and re-read from that pathname (by PowerShell, then again by
+        # Python), so other bytes than the committed blob could supply the hash, the values or the validation. The generator now reads each blob ONCE into memory
+        # and proves those bytes ARE the committed blob (git's own object id over them) before it uses them. A git replace ref is the deterministic stand-in for
+        # "the bytes read are not the blob the commit names": git cat-file returns the replacement while the commit's tree still names the original.
+        clone = self.tmp / "replace-repo"
+        self.clone_fixture_repo(clone, self.head)
+        for label, rel, code in (("spec", "tools/gates/output-budget.json", "REFERENCE_FRAME_GATE_SPEC_UNRESOLVED"),
+                                 ("capture", "tools/profiling/capture-reference-frame.ps1", "REFERENCE_FRAME_BUNDLE_BLOB_MISMATCH")):
+            with self.subTest(label=label):
+                original = _git("rev-parse", f"HEAD:{rel}", cwd=clone).decode().strip()
+                data = (clone / rel).read_bytes()
+                stand_in = data.replace(b"\n", b"\n ", 1) if label == "capture" else data.replace(b'"profiles"', b' "profiles"', 1)
+                self.assertNotEqual(stand_in, data)
+                replacement = subprocess.run(["git", "-C", str(clone), "hash-object", "-w", "--stdin"], input=stand_in, capture_output=True, check=True).stdout.decode().strip()
+                subprocess.run(["git", "-C", str(clone), "replace", "-f", original, replacement], check=True)
+                try:
+                    self.assertEqual(subprocess.run(["git", "-C", str(clone), "cat-file", "blob", original], capture_output=True, check=True).stdout, stand_in,
+                                     "git did not honour the replace ref: this fixture no longer stands in for other bytes")
+                    out = self.tmp / f"replace-{label}.job.ps1"
+                    proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                                 "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
+                    self.refused(proc, code)
+                    self.assertFalse(out.exists())
+                finally:
+                    subprocess.run(["git", "-C", str(clone), "replace", "-d", original], check=True)
+
+    def test_the_canonical_validator_reads_the_committed_bytes_from_memory_and_never_from_a_path(self) -> None:
+        # adversary A3 on cc0944cb (the reopen) and A6 (the import's bytecode write): the validator is handed the in-memory bytes on stdin, never a pathname,
+        # and runs with -B, so it writes no __pycache__ into the generator's checkout
+        text = GENERATOR.read_text(encoding="utf-8")
+        calls = [line for line in text.splitlines() if "validate_spec(" in line and "o.load_json" in line]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("sys.stdin", calls[0])
+        self.assertIn("'-B'", calls[0])
+        self.assertNotIn("$specTemp", calls[0])
+        self.assertNotIn("sys.argv[2]", calls[0])
+
+    def test_a_refusal_is_typed_even_when_the_caller_turns_native_exit_codes_into_errors(self) -> None:
+        # adversary A4 on cc0944cb, its own input: $PSNativeCommandUseErrorActionPreference = $true in the session that runs the generator made the validator's
+        # non-zero exit throw before the typed exit-21 check. The generator pins the preference off for its own native calls.
+        clone = self.tmp / "nativepref-repo"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/gates/output-budget.json"
+        pristine = (clone / rel).read_text(encoding="utf-8")
+
+        def expected_quality_2(spec, profile, clip):
+            profile["expectedQualityMode"] = 2
+        (clone / rel).write_bytes(self._spec_text(pristine, expected_quality_2))
+        subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-a", "-m", "eq2"], check=True)
+        out = self.tmp / "nativepref.job.ps1"
+        command = (f"$PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; & {_q(str(GENERATOR))} -SourceCommit {self.head} "
+                   f"-BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} -OutFile {_q(str(out))}; exit $LASTEXITCODE")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command])
+        self.refused(proc, "REFERENCE_FRAME_GATE_SPEC_INVALID")
+        self.assertFalse(out.exists())
+
     def test_verify_only_accepts_the_pinned_bundle_and_writes_nothing(self) -> None:
         out = self.emitted_file("verify")
         before = set(self.tmp.iterdir())
@@ -619,8 +698,12 @@ class GeneratorTests(_GeneratorCase):
         self.assertIn("-StartFrame $StartFrame", invocation)
         self.assertIn("-ProfileId $GateProfileId", invocation)
         block = job[job.index(invocation):job.index("$captureOutput =")]
-        for needle in ("-DisableLookAssist", "-PlaybackProcessing $PlaybackProcessing", "MLVAPP_PLAYBACK_QUALITY_MODE"):
+        # r3 (adversary A2 on cc0944cb): each recorded value is passed explicitly, the switch with its value and the processing mode even when it is ''
+        for needle in ("' -DisableLookAssist:$true'", "' -DisableLookAssist:$false'", "-PlaybackProcessing '$PlaybackProcessing'", "-PresentedFrames $PresentedFrames",
+                       "MLVAPP_PLAYBACK_QUALITY_MODE"):
             self.assertIn(needle, block)
+        for omitted_when in ("if ($PlaybackProcessing -ne '')", "if ($PresentedFrames -ge 0)", "if ($DisableLookAssist) { $captureCommand"):
+            self.assertNotIn(omitted_when, block, "a recorded value is still left to the capture script's default")
         # the one capture invocation runs the script out of the verified bundle, never a copy found on the venue
         self.assertIn("$bundleCapture = Join-Path $BundleDir 'capture-reference-frame.ps1'", job)
 
@@ -667,7 +750,8 @@ class GeneratorTests(_GeneratorCase):
         explicit_off = self.generate_job("recon-off", "-GpuPlaybackRecon", "off")
         self.assertEqual(default, explicit_off, "an explicit 'off' is not the default job")
         self.assertIn("$GpuPlaybackRecon = 'off'", default)
-        self.assertEqual(re.findall(r"MLVAPP_GPU_PLAYBACK_RECON\w*", default), ["MLVAPP_GPU_PLAYBACK_RECON"], "an 'off' job emits recon text beyond the off value")
+        # r3 (adversary A5 on cc0944cb): the off value twice, in the -ExtraEnv request and in the job's own process environment, and nothing else
+        self.assertEqual(re.findall(r"MLVAPP_GPU_PLAYBACK_RECON\w*", default), ["MLVAPP_GPU_PLAYBACK_RECON"] * 2, "an 'off' job emits recon text beyond the off value")
         for on_only in ("$GpuPlaybackRecon = 'on'", "$reconEvidence", "capture-staging", "$reconDllLiteral"):
             self.assertNotIn(on_only, default)
         self.assertIn("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'", self.capture_block(default))
@@ -679,9 +763,13 @@ class GeneratorTests(_GeneratorCase):
         default = self.emitted()
         # (read_text turns the file's CRLF into LF, so the seams are written with LF)
         for seam in ("$DisableLookAssist = $true\n$GpuPlaybackRecon = 'off'\n$Seconds = 30\n",
-                     "$captureCommand += \" -PresentedFrames $PresentedFrames\" }\n        $extraEnvPairs = @(\"MLVAPP_GPU_PLAYBACK_RECON = '0'\", \"MLVAPP_GPU_EXPORT = '0'\")\n"
+                     # r3: the explicit arguments (adversary A2 on cc0944cb) and the off values in the job's own process (adversary A5 on cc0944cb)
+                     "$captureCommand += \" -PlaybackProcessing '$PlaybackProcessing' -PresentedFrames $PresentedFrames\"\n"
+                     "        $extraEnvPairs = @(\"MLVAPP_GPU_PLAYBACK_RECON = '0'\", \"MLVAPP_GPU_EXPORT = '0'\")\n"
                      "        if ($QualityMode -ne '') { $extraEnvPairs = @(\"MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'\") + $extraEnvPairs }\n"
-                     "        $captureCommand += \" -ExtraEnv @{ $($extraEnvPairs -join '; ') }\"\n        # FAIL CLOSED",
+                     "        $captureCommand += \" -ExtraEnv @{ $($extraEnvPairs -join '; ') }\"\n"
+                     "        # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)\n"
+                     "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
                      "$candidateInvalidMarker = $null\n$candidateQuarantined = $null\nif ($viewsChanged -and (Test-Path -LiteralPath $candidatePath -PathType Leaf)) {\n",
                      "captureParameters = [ordered]@{ seconds = $Seconds; presentedFrames = $PresentedFrames; gpuPlaybackRecon = $GpuPlaybackRecon }\n",
@@ -697,6 +785,8 @@ class GeneratorTests(_GeneratorCase):
         self.assertIn("MLVAPP_GPU_PLAYBACK_RECON = '0'", block)
         self.assertIn("MLVAPP_GPU_EXPORT = '0'", block)   # adversary A1 on fb67a3b2: the raw worker's own GPU recon switch
         self.assertEqual(block.count("-ExtraEnv"), 1, block)
+        # r3 (adversary A5 on cc0944cb): and set in the job's own process, which the capture and the app inherit whatever the capture does with the hashtable
+        self.assertIn("$env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'", block)
         self.assertIn("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'", block)
         for on_only in ("MLVAPP_GPU_PLAYBACK_RECON = '1'", "MLVAPP_GPU_PLAYBACK_RECON_BACKEND", "MLVAPP_GPU_PLAYBACK_RECON_DLL", "$reconDll"):
             self.assertNotIn(on_only, block)
@@ -1664,6 +1754,63 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "on")
 
+    def capture_swap(self, anchor: str, replacement: str) -> tuple[str, str]:
+        """An edit of the emitted job that swaps its bundled capture script for the committed one with `anchor` replaced (its baked sha256 too, so the job's
+        own bundle verification passes): the stand-in for a tooling commit whose capture script the generator's static check cannot judge."""
+        committed = _git("show", f"{self.head}:{CLOSURE[0]}")
+        text = committed.decode("utf-8")
+        self.assertEqual(text.count(anchor), 1, f"capture mutation anchor vanished: {anchor}")
+        mutated = text.replace(anchor, replacement).encode("utf-8")
+        old = f"sha256 = '{hashlib.sha256(committed).hexdigest()}'; base64 = '{base64.b64encode(committed).decode('ascii')}'"
+        new = f"sha256 = '{hashlib.sha256(mutated).hexdigest()}'; base64 = '{base64.b64encode(mutated).decode('ascii')}'"
+        return old, new
+
+    def test_an_off_job_sets_the_recon_off_for_the_app_even_when_the_capture_script_drops_the_off_values(self) -> None:
+        # adversary A5 on cc0944cb, its own input: the capture declares [hashtable]$ExtraEnv (so the static check passes) but applies only the quality mode,
+        # and the venue's environment carries the recon ON. The off values were only REQUESTED of the capture through -ExtraEnv; the job now sets them in its
+        # own process before it launches the capture, so the capture's child (the app) inherits them whatever the capture does with -ExtraEnv.
+        probe = self.tmp / "recon-off-dropped-env.txt"
+        drop = self.capture_swap("foreach ($k in $ExtraEnv.Keys) {", "foreach ($k in @($ExtraEnv.Keys | Where-Object { $_ -ceq 'MLVAPP_PLAYBACK_QUALITY_MODE' })) {")
+        ran, pub, *_ = self.run_stand_in_capture("reconoff-dropped", more_edits=(drop,), env_probe=probe, inherited_env=self.AMBIENT_RECON_ON)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        env = self.probed_env(probe)
+        self.assertEqual((env.get("MLVAPP_GPU_PLAYBACK_RECON"), env.get("MLVAPP_GPU_EXPORT")), ("0", "0"),
+                         f"an 'off' job whose capture dropped the off values let the venue's ambient recon reach the app: {env}")
+        result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "off")
+
+    def test_every_value_the_job_records_reaches_the_capture_whatever_the_capture_scripts_defaults(self) -> None:
+        # adversary A2 on cc0944cb, its own inputs: the job OMITTED -DisableLookAssist when the profile said false and -PresentedFrames when it was -1 (auto), so a
+        # capture script's default ([switch]$DisableLookAssist = $true, [int]$PresentedFrames = 0) decided what the app ran while result.json recorded the job's
+        # value. Every value the job records is now passed explicitly.
+        cases = (("look-assist-false", ("$DisableLookAssist = $true", "$DisableLookAssist = $false"), ("[switch]$DisableLookAssist,", "[switch]$DisableLookAssist = $true,"),
+                  lambda argv: "--no-look-assist" not in argv),
+                 ("presented-frames-auto", None, ("[int]$PresentedFrames = -1,", "[int]$PresentedFrames = 0,"),
+                  lambda argv: "--presented-frames" in argv and argv[argv.index("--presented-frames") + 1] != "0"))
+        for label, job_edit, capture_edit, holds in cases:
+            with self.subTest(label=label):
+                self.agent = self.tmp / f"agent-a2-{label}"
+                (self.agent / "cache").mkdir(parents=True)
+                edits = (self.capture_swap(*capture_edit),) + ((job_edit,) if job_edit else ())
+                ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"a2-{label}", more_edits=edits)
+                self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+                argv = json.loads(args_file.read_text(encoding="utf-8"))
+                self.assertTrue(holds(argv), f"the app ran a configuration other than the one the job records: {argv}")
+
+    def test_a_failed_capture_keeps_its_code_when_the_caller_turns_native_exit_codes_into_errors(self) -> None:
+        # adversary A4 on cc0944cb (the emitted job is a sibling of the generator): with $PSNativeCommandUseErrorActionPreference = $true in the session that runs
+        # the job, the capture's non-zero exit threw before the job read it. The job pins the preference off, so the capture's own code is still the job's exit.
+        data = b"synthetic-footage-0123456789"
+        ran, _ = self.run_with_synthetic_part("nativepref", data=data, declared_length=len(data), declared_sha=hashlib.sha256(data).hexdigest())
+        self.assertEqual(ran.returncode, 42, ran.stdout + ran.stderr)
+        job = self.tmp / "nativepref.job.ps1"
+        shutil.rmtree(self.agent / "outbox", ignore_errors=True)
+        shutil.rmtree(self.agent / "work", ignore_errors=True)
+        command = f"$PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; & {_q(str(job))}; exit $LASTEXITCODE"
+        ran = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command])
+        self.assertEqual(ran.returncode, 42, ran.stdout + ran.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_CAPTURE_FAILED EXIT=42 CAPTURE_EXIT=42", ran.stdout)
+
     # --- r4 (CoS 81b6c553 P2): the emitted job itself refuses a receipt profile, before anything is written or launched ---------------------------
     def test_an_emitted_job_carrying_a_receipt_profile_refuses_before_anything_is_written_or_launched(self) -> None:
         out = self.job_for_this_agent(self.stage_build(), "receiptjob")
@@ -2187,8 +2334,11 @@ foreach ($case in @([IO.File]::ReadAllText($InputPath) | ConvertFrom-Json)) {
     if ($Call -ceq 'Read-ReferenceFrameGateSpec') {
         $r = Read-ReferenceFrameGateSpec -Bytes $bytes -ProfileId ([string]$case.profile) -ClipId ([string]$case.clip)
         $results.Add([ordered]@{ ok = [bool]$r.ok; code = [string]$r.code; startFrame = $r.startFrame; processing = $r.processing; qualityMode = $r.qualityMode; disableLookAssist = $r.disableLookAssist })
+    } elseif ($Call -ceq 'Get-ReferenceFrameGitBlobId') {
+        $results.Add([ordered]@{ id = [string](Get-ReferenceFrameGitBlobId -Bytes $bytes) })
     } else {
-        $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameCaptureParameters -Text ([Text.Encoding]::UTF8.GetString($bytes)) -StartFrame ([int]$case.startFrame) -PlaybackProcessing ([string]$case.processing)) })
+        $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameCaptureParameters -Text ([Text.Encoding]::UTF8.GetString($bytes)) -StartFrame ([int]$case.startFrame) -PlaybackProcessing ([string]$case.processing) `
+            -Seconds ([int]$case.seconds) -PresentedFrames ([int]$case.presentedFrames) -Commit ([string]$case.commit) -ProfileId ([string]$case.profile)) })
     }
 }
 [IO.File]::WriteAllText($OutputPath, (ConvertTo-Json -InputObject @($results) -Depth 4))
@@ -2345,6 +2495,25 @@ class GateSpecReaderDifferentialTests(unittest.TestCase):
         self.assertGreater(accepted, 20)
         self.assertGreater(refused, 200)
 
+    def test_the_blob_proof_is_git_s_own_object_id_over_the_bytes_read(self) -> None:
+        # adversary A3 on cc0944cb (FIX-ROUND-CLASS-SWEEP-1 item 4): the proof that the bytes in memory ARE the committed blob is git's object id, so it is checked
+        # against exact oracles over generated inputs -- hashlib over git's object header, and git hash-object itself for a sample -- including the empty blob,
+        # CRLF, NUL bytes, a BOM and lengths across the decimal-width boundaries of the header.
+        import random
+        rng = random.Random(20261216)
+        inputs = [b"", b"\n", b"\r\n", b"\x00", b"\xef\xbb\xbf{}", self.pristine.encode("utf-8"), self.render()]
+        inputs += [bytes(rng.randrange(256) for _ in range(n)) for n in (1, 9, 10, 11, 99, 100, 101, 999, 1000, 1001, 4096)]
+        inputs += [rng.choice((b"\r\n", b"\n", b"\x00", b"a")) * rng.randrange(1, 300) for _ in range(20)]
+        payloads = [{"b64": base64.b64encode(data).decode("ascii")} for data in inputs]
+        results = _run_generator_functions(self.tmp, "Get-ReferenceFrameGitBlobId", "Get-ReferenceFrameGitBlobId", payloads)
+        self.assertEqual(len(results), len(inputs))
+        for index, (data, got) in enumerate(zip(inputs, results)):
+            with self.subTest(index=index, length=len(data)):
+                self.assertEqual(got["id"], hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest())
+                if index < 8:
+                    git_id = subprocess.run(["git", "hash-object", "--stdin"], input=data, capture_output=True, check=True).stdout.decode().strip()
+                    self.assertEqual(got["id"], git_id)
+
 
 @requires_pwsh
 class CaptureScriptParameterCheckTests(unittest.TestCase):
@@ -2361,14 +2530,42 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
 
-    def variants(self) -> list[tuple[str, str, bool]]:
+    def variants(self) -> list[tuple]:
         cases = [(label, body, expected, 120, "subset") for label, body, expected in self.declaration_variants()]
         text = self.text
+        # adversary A1 on cc0944cb, its own inputs, and the rest of its class: EVERY argument the job passes must bind its value, and nothing else in the param
+        # block may stop the binding (an alias that collides, a parameter named like a common parameter, a mandatory parameter the job never passes)
+        cases += [("adversary-A1-seconds-range", text.replace("[int]$Seconds = 30,", "[ValidateRange(10, 29)][int]$Seconds = 29,"), False, 120, "subset"),
+                  ("seconds-range-holding-the-value", text.replace("[int]$Seconds = 30,", "[ValidateRange(10, 30)][int]$Seconds = 29,"), True, 120, "subset"),
+                  ("adversary-A1-alias-extra-env", text.replace("[int]$SettleMs = 3000,", "[Alias('ExtraEnv')][int]$SettleMs = 3000,"), False, 120, "subset"),
+                  ("alias-by-its-full-type-name", text.replace("[int]$SettleMs = 3000,", "[System.Management.Automation.AliasAttribute('ExtraEnv')][int]$SettleMs = 3000,"), False, 120, "subset"),
+                  ("unresolvable-attribute", text.replace("[int]$SettleMs = 3000,", "[NoSuchAttributeAnywhere()][int]$SettleMs = 3000,"), False, 120, "subset"),
+                  ("validate-range-on-an-unpassed-parameter",text.replace("[int]$SettleMs = 3000,", "[ValidateRange(0, 10)][int]$SettleMs = 3000,"), True, 120, "subset"),
+                  ("alias-on-a-passed-parameter", text.replace("[Parameter(Mandatory = $true)][string]$Clip,", "[Parameter(Mandatory = $true)][Alias('Input')][string]$Clip,"), False, 120, "subset"),
+                  ("presented-frames-range-without-auto", text.replace("[int]$PresentedFrames = -1,", "[ValidateRange(0, 100000)][int]$PresentedFrames = 0,"), False, 120, "subset"),
+                  ("profile-id-set-without-the-profile", text.replace("[string]$ProfileId = 'shipping-default',", "[ValidateSet('shipping-default')][string]$ProfileId = 'shipping-default',"), False, 120, "subset"),
+                  ("profile-id-set-with-the-profile", text.replace("[string]$ProfileId = 'shipping-default',", "[ValidateSet('shipping-default', 'wb_locked')][string]$ProfileId = 'shipping-default',"), True, 120, "subset"),
+                  ("commit-pattern", text.replace("[string]$Commit = '',", "[ValidatePattern('^x')][string]$Commit = '',"), False, 120, "subset"),
+                  ("exe-validate-script", text.replace("[Parameter(Mandatory = $true)][string]$Exe,", "[Parameter(Mandatory = $true)][ValidateScript({ $false })][string]$Exe,"), False, 120, "subset"),
+                  ("seconds-wrong-type", text.replace("[int]$Seconds = 30,", "[byte]$Seconds = 30,"), False, 120, "subset"),
+                  ("new-mandatory-parameter", text.replace("[string]$Commit = '',", "[string]$Commit = '',\n    [Parameter(Mandatory = $true)][string]$Venue,"), False, 120, "subset"),
+                  ("new-optional-parameter", text.replace("[string]$Commit = '',", "[string]$Commit = '',\n    [string]$Venue = '',"), True, 120, "subset"),
+                  ("parameter-set-on-a-passed-parameter", text.replace("[Parameter(Mandatory = $true)][string]$Exe,", "[Parameter(Mandatory = $true, ParameterSetName = 'a')][string]$Exe,"), False, 120, "subset"),
+                  ("common-parameter-name", text.replace("[int]$SettleMs = 3000,", "[int]$ErrorAction = 3000,"), False, 120, "subset"),
+                  ("common-parameter-alias-name", text.replace("[int]$SettleMs = 3000,", "[int]$ea = 3000,"), False, 120, "subset"),
+                  ("cmdlet-binding-with-arguments", text.replace("[CmdletBinding()]", "[CmdletBinding(SupportsShouldProcess = $true)]"), False, 120, "subset"),
+                  # a parsable script whose dynamicparam block can add parameters the check never sees (the body moves into an end block)
+                  ("dynamic-param-block", text.replace("[hashtable]$ExtraEnv = @{}\n)\n", "[hashtable]$ExtraEnv = @{}\n)\ndynamicparam { }\nend {\n", 1) + "\n}\n", False, 120, "subset")]
+        # adversary A2 on cc0944cb: the job now passes -PlaybackProcessing even when the profile's mode is '' (it no longer leaves it to the default), so the
+        # set must admit '' then, and a mandatory -PlaybackProcessing cannot bind ''
+        cases += [("set-without-the-empty-mode-when-none-is-passed", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('auto', 'receipt', 'subset')]"), False, 120, ""),
+                  ("mandatory-processing-when-none-is-passed", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')][string]$PlaybackProcessing", "[Parameter(Mandatory = $true)][ValidateSet('', 'auto', 'receipt', 'subset')][string]$PlaybackProcessing"), False, 120, "")]
         # adversary A3 on 11337b8f, its own input, and the rest of its class: an attribute that can refuse the value the job hands the parameter
         cases += [("adversary-A3-validatescript", text.replace("[hashtable]$ExtraEnv = @{}", "[ValidateScript({ $_.Count -le 1 })][hashtable]$ExtraEnv = @{}"), False, 120, "subset"),
                   ("validatecount-on-extraenv", text.replace("[hashtable]$ExtraEnv = @{}", "[ValidateCount(0, 1)][hashtable]$ExtraEnv = @{}"), False, 120, "subset"),
                   ("allownull-on-extraenv", text.replace("[hashtable]$ExtraEnv = @{}", "[AllowNull()][hashtable]$ExtraEnv = @{}"), False, 120, "subset"),
-                  ("mandatory-look-assist", text.replace("[switch]$DisableLookAssist,", "[Parameter(Mandatory = $true)][switch]$DisableLookAssist,"), False, 120, "subset"),
+                  # r3 (adversary A2 on cc0944cb): the job now always passes -DisableLookAssist:$true or :$false, so a mandatory switch binds
+                  ("mandatory-look-assist", text.replace("[switch]$DisableLookAssist,", "[Parameter(Mandatory = $true)][switch]$DisableLookAssist,"), True, 120, "subset"),
                   ("range-excludes-start-frame", text.replace("[ValidateRange(0, 2147483647)]", "[ValidateRange(0, 100)]"), False, 120, "subset"),
                   ("range-includes-start-frame", text.replace("[ValidateRange(0, 2147483647)]", "[ValidateRange(0, 100)]"), True, 80, "subset"),
                   ("range-from-a-variable", text.replace("[ValidateRange(0, 2147483647)]", "[ValidateRange(0, $max)]"), False, 120, "subset"),
@@ -2407,7 +2604,9 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         for label, body, *_ in cases:
             if label != "committed":
                 self.assertNotEqual(body, self.text, f"{label}: mutation anchor vanished")
-        payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii"), "startFrame": start, "processing": processing}
+        # the job's other values: -Seconds 30, -PresentedFrames -1 (auto), a 40-hex -Commit and the wb_locked -ProfileId
+        payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii"), "startFrame": start, "processing": processing,
+                     "seconds": 30, "presentedFrames": -1, "commit": "0123456789abcdef0123456789abcdef01234567", "profile": "wb_locked"}
                     for _, body, _, start, processing in cases]
         results = _run_generator_functions(self.tmp, "Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
         self.assertEqual(len(results), len(cases))

@@ -96,6 +96,11 @@
 # into displayed HQ Dual ISO frames whatever the playback switch says). A tooling commit whose capture script has no [hashtable]$ExtraEnv is refused
 # (REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE), since every job now hands it one. 'off' is recorded the way 'on' is: the identity carries gpuPlaybackRecon=off (so a fixed 'off' job never
 # shares a work tree or an outbox with a job emitted before this card, whose capture may have inherited the recon) and result.json captureParameters.gpuPlaybackRecon.
+# r3 (adversary A5 on cc0944cb): -ExtraEnv only REQUESTS the off values of the capture script, so an 'off' job also sets both switches to '0' in its OWN process before
+# it launches the capture; the capture's process and the app inherit them whatever the capture does with -ExtraEnv. The boundary that remains is the tooling commit's
+# own code: a capture script that itself sets a switch back ON is not an ambient leak but the pinned tooling's behaviour (its bytes are in the bundle digest, and so
+# in the job identity). r3 (adversary A2 on cc0944cb): every value the job records (-DisableLookAssist, -PlaybackProcessing, -PresentedFrames, and the rest) is
+# passed explicitly, never left to the capture's default, and the generator refuses a capture script that would not BIND every one of them.
 #
 # NOT COVERED HERE (named, not hidden): no display wake and no PresentMon. If the venue's display is asleep the capture fails
 # visibly (typed, non-zero) rather than producing a frame; the live run is OUTPUT-BUDGET-KNOWN-GOOD-PROPOSAL-2.
@@ -150,6 +155,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Every native call here (git, the Python validator and resolver) reads $LASTEXITCODE itself and turns a failure into a typed refusal. A caller's
+# $PSNativeCommandUseErrorActionPreference = $true would make a non-zero exit THROW first (with Stop above), so a refusal became an untyped error (adversary A4
+# on cc0944cb). Pinned off for this script's own scope.
+$PSNativeCommandUseErrorActionPreference = $false
 
 foreach ($seam in 'ConsentPath', 'VenueTablePath') {
     if ($PSBoundParameters.ContainsKey($seam) -and -not $OfflineTestMode) {
@@ -280,34 +289,53 @@ function Resolve-ReferenceFramePython {
     return @($launcher.Source, '-3')
 }
 
+# git's own object id of a blob holding exactly these bytes: sha1 over the header 'blob <decimal length>' NUL, then the bytes. Equal to the id the commit's tree
+# names = these bytes ARE the committed blob (the repository's object format is SHA-1: Resolve-AttrCudaCommittedBlobId accepts only a 40-hex id).
+function Get-ReferenceFrameGitBlobId([byte[]]$Bytes) {
+    if ($null -eq $Bytes) { $Bytes = [byte[]]::new(0) }
+    $header = [Text.Encoding]::ASCII.GetBytes("blob $($Bytes.Length)`0")
+    $object = [byte[]]::new($header.Length + $Bytes.Length)
+    [Array]::Copy($header, 0, $object, 0, $header.Length)
+    [Array]::Copy($Bytes, 0, $object, $header.Length, $Bytes.Length)
+    return [Convert]::ToHexString([Security.Cryptography.SHA1]::HashData($object)).ToLowerInvariant()
+}
+
+# ONE READ, PROVEN, THEN MEMORY ONLY (adversary A3 on cc0944cb). A committed blob reaches this generator through a temp file (Save-AttrCudaCommittedBlobBytes
+# streams git's raw stdout into it), and a pathname can be rewritten between any two reads of it: the spec used to be hashed there, re-read by PowerShell, and
+# reopened by Python, so three reads could see three contents. Each blob is now read ONCE into memory, those bytes are proven to BE the committed blob (their git
+# object id equals the id the commit's tree names), and everything after -- the sha256 the job records, the reader, the canonical validator, the bundle's text
+# check and its base64 -- uses only those bytes. A file the proof fails on (rewritten, or not the blob at all) is refused, typed.
 # The WHOLE spec must then pass the canonical validator itself (adversary A2 on 11337b8f): the reader above reads only the fields this job uses, so a spec
 # validate_spec refuses for a field the job does not read (wb_locked.expectedQualityMode 2 beside qualityMode '1') was emitted under that spec's hash. The
-# validator is this checkout's tools/gates/output_budget.py (load_json + validate_spec) run on the committed bytes, the blob saved to $specTemp, before
-# that file is removed; any refusal is REFERENCE_FRAME_GATE_SPEC_INVALID. The reader runs first, so each field keeps its own typed code.
+# validator is this checkout's tools/gates/output_budget.py (load_json + validate_spec), handed the proven bytes on STDIN (base64; load_json reads its
+# argument's read_bytes(), so it is given an object whose read_bytes() returns them) and run with -B, so the import writes no bytecode into this checkout
+# (adversary A6 on cc0944cb); any refusal is REFERENCE_FRAME_GATE_SPEC_INVALID. The reader runs first, so each field keeps its own typed code.
 $canonicalGatesDir = Join-Path $PSScriptRoot '..\..\gates'
 if (-not (Test-Path -LiteralPath (Join-Path $canonicalGatesDir 'output_budget.py') -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_GATE_VALIDATOR_MISSING' }
 $canonicalGatesDir = (Resolve-Path -LiteralPath $canonicalGatesDir).Path
 $specRelativePath = 'tools/gates/output-budget.json'
 $specBytes = $null
-$specSha256 = $null
+$specBlob = $null
 $specTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-spec-$([Guid]::NewGuid().ToString('N')).tmp"
 try {
     try {
         $specBlob = Resolve-AttrCudaCommittedBlobId -RepoRoot $RepoRoot -Commit $ToolsCommit -RepoRelativePath $specRelativePath
-        $specSha256 = Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $specBlob -Destination $specTemp
+        [void](Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $specBlob -Destination $specTemp)
         $specBytes = [IO.File]::ReadAllBytes($specTemp)
     } catch {
         Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_UNRESOLVED'
     }
-    $gateSpec = Read-ReferenceFrameGateSpec -Bytes $specBytes -ProfileId $GateProfile -ClipId $ClipId
-    if (-not $gateSpec.ok) { Stop-Refused ([string]$gateSpec.code) }
-    $pythonCommand = @(Resolve-ReferenceFramePython)
-    $pythonArgs = @($pythonCommand | Select-Object -Skip 1)
-    [void](& $pythonCommand[0] @pythonArgs '-I' '-c' 'import sys; sys.path.insert(0, sys.argv[1]); import output_budget as o; o.validate_spec(o.load_json(o.Path(sys.argv[2])))' $canonicalGatesDir $specTemp 2>&1)
-    if ($LASTEXITCODE -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
 } finally {
     if (Test-Path -LiteralPath $specTemp) { Remove-Item -LiteralPath $specTemp -Force -ErrorAction SilentlyContinue }
 }
+if (-not [string]::Equals((Get-ReferenceFrameGitBlobId -Bytes $specBytes), [string]$specBlob, [StringComparison]::Ordinal)) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_UNRESOLVED' }
+$specSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($specBytes)).ToLowerInvariant()
+$gateSpec = Read-ReferenceFrameGateSpec -Bytes $specBytes -ProfileId $GateProfile -ClipId $ClipId
+if (-not $gateSpec.ok) { Stop-Refused ([string]$gateSpec.code) }
+$pythonCommand = @(Resolve-ReferenceFramePython)
+$pythonArgs = @($pythonCommand | Select-Object -Skip 1)
+[void]([Convert]::ToBase64String($specBytes) | & $pythonCommand[0] @pythonArgs '-I' '-B' '-c' "import sys, base64; sys.path.insert(0, sys.argv[1]); import output_budget as o; d = base64.b64decode(sys.stdin.read().strip(), validate=True); B = type('B', (), {'read_bytes': lambda s: d, '__str__': lambda s: 'committed spec'}); o.validate_spec(o.load_json(B()))" $canonicalGatesDir 2>&1)
+if ($LASTEXITCODE -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
 
 $gateStartFrame = [int]$gateSpec.startFrame
 $gateProcessing = [string]$gateSpec.processing
@@ -352,40 +380,81 @@ $closure = @(Resolve-AttrCudaSmokeRunnerClosure -RepoRoot $RepoRoot -Commit $Too
 
 function ConvertTo-ReferenceFramePsLiteral([string]$Value) { "'" + $Value.Replace("'", "''") + "'" }
 
-# The capture script must DECLARE every argument the job passes, in its script-level param block and in the type the job hands it: -StartFrame [int],
-# -DisableLookAssist [switch], -PlaybackProcessing [string], and -ExtraEnv [hashtable] (every job hands it one; an 'off' job sets the recon switches off).
+# The capture script must DECLARE, and BIND, EVERY argument the job passes. The job passes the same eleven every time (header: 'off' SETS THE RECON OFF; and
+# adversary A2 on cc0944cb: a value the job records is never left to the capture's default): -Exe, -Clip, -OutDir (venue paths), -Commit, -ProfileId, -Seconds,
+# -StartFrame, -PresentedFrames, -DisableLookAssist:$true|$false, -PlaybackProcessing (even ''), and -ExtraEnv.
 # The script is read by the PowerShell parser, never by a text match (adversary A1 on 70af5ced: a regex over the raw text matched a comment
 # '# Former parameter: [hashtable]$ExtraEnv', so a job was emitted whose -ExtraEnv would not bind). A script that does not parse is refused too.
-# Names compare case-insensitively, as parameter binding does.
-# Each of the four must also BIND the value the job hands it (adversary A3 on 11337b8f: [ValidateScript({ $_.Count -le 1 })][hashtable]$ExtraEnv passed the
-# name and type check, and the job's two- or three-key hashtable then failed validation before the capture started). The check runs no tooling code, so it
-# admits only attributes whose effect it can decide from the parsed text: one type constraint each, a [ValidateRange(<int>, <int>)] on -StartFrame that
-# includes $StartFrame, a [ValidateSet('<string>', ...)] on -PlaybackProcessing that holds $PlaybackProcessing exactly (the job passes it only when it is not
-# ''), and nothing else on any of the four (no ValidateScript, ValidateCount, transformation, AllowNull, Parameter or named attribute argument).
-function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [string]$PlaybackProcessing) {
+# Names compare case-insensitively, as parameter binding does. The check runs no tooling code, so it admits only what it can decide from the parsed text
+# (adversary A3 on 11337b8f, a ValidateScript; adversary A1 on cc0944cb, a ValidateRange on -Seconds and an alias colliding with -ExtraEnv):
+#  - the param block: no dynamicparam block, and no attribute but a bare [CmdletBinding()];
+#  - every declared parameter: no [Alias] (an alias can collide with any name the job passes), and no name of a common parameter or its alias;
+#  - each of the eleven: declared exactly once, with exactly one type constraint, of the type the job hands it; besides it only [Parameter()] whose one
+#    named argument may be Mandatory (not when the job's value is ''), [ValidateRange(<int>, <int>)] holding the job's value (the int arguments), and
+#    [ValidateSet('<string>', ...)] holding the job's value exactly (-Commit, -ProfileId, -PlaybackProcessing); the three venue paths admit no validation;
+#  - every other parameter: no [Parameter] attribute (a mandatory one the job never passes stops binding; a parameter set can make it ambiguous). Its other
+#    attributes and its default shape only a value the job never hands it, which the bundle digest in the job's identity pins.
+function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [string]$PlaybackProcessing, [int]$Seconds, [int]$PresentedFrames, [string]$Commit, [string]$ProfileId) {
     $parseTokens = $null
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
-    if (@($parseErrors).Count -ne 0 -or $null -eq $scriptAst.ParamBlock) { return $false }
+    if (@($parseErrors).Count -ne 0 -or $null -eq $scriptAst.ParamBlock -or $null -ne $scriptAst.DynamicParamBlock) { return $false }
+    # an attribute is judged by the type PowerShell resolves it to (so [Alias()], [AliasAttribute()] and [System.Management.Automation.Alias()] are one), and
+    # one that resolves to no type is refused: the script would not even start
+    foreach ($attribute in @($scriptAst.ParamBlock.Attributes)) {
+        if ($attribute -isnot [System.Management.Automation.Language.AttributeAst] -or $attribute.TypeName.GetReflectionAttributeType() -ne [System.Management.Automation.CmdletBindingAttribute] -or
+            @($attribute.PositionalArguments).Count -ne 0 -or @($attribute.NamedArguments).Count -ne 0) { return $false }
+    }
+    # name, the type the job hands it, the value it hands it ($null = known only on the venue, or a switch / hashtable with no validation to judge)
+    $passed = @(@('Exe', [string], $null), @('Clip', [string], $null), @('OutDir', [string], $null), @('Commit', [string], $Commit), @('ProfileId', [string], $ProfileId),
+                @('Seconds', [int], $Seconds), @('StartFrame', [int], $StartFrame), @('PresentedFrames', [int], $PresentedFrames), @('DisableLookAssist', [switch], $null),
+                @('PlaybackProcessing', [string], $PlaybackProcessing), @('ExtraEnv', [hashtable], $null))
+    $common = @('Verbose', 'Debug', 'ErrorAction', 'WarningAction', 'InformationAction', 'ProgressAction', 'ErrorVariable', 'WarningVariable', 'InformationVariable',
+                'OutVariable', 'OutBuffer', 'PipelineVariable', 'WhatIf', 'Confirm', 'vb', 'db', 'ea', 'wa', 'infa', 'proga', 'ev', 'wv', 'iv', 'ov', 'ob', 'pv', 'wi', 'cf')
     $declared = @($scriptAst.ParamBlock.Parameters)
-    foreach ($needed in @(@('StartFrame', [int], 'ValidateRange'), @('DisableLookAssist', [switch], ''), @('PlaybackProcessing', [string], 'ValidateSet'), @('ExtraEnv', [hashtable], ''))) {
-        $matching = @($declared | Where-Object { [string]::Equals($_.Name.VariablePath.UserPath, [string]$needed[0], [StringComparison]::OrdinalIgnoreCase) })
-        if ($matching.Count -ne 1 -or $matching[0].StaticType -ne $needed[1]) { return $false }
-        $typeConstraints = @($matching[0].Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
-        $attributes = @($matching[0].Attributes | Where-Object { $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] })
-        if ($typeConstraints.Count -ne 1) { return $false }
+    foreach ($needed in $passed) {
+        if (@($declared | Where-Object { [string]::Equals($_.Name.VariablePath.UserPath, [string]$needed[0], [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return $false }
+    }
+    foreach ($parameter in $declared) {
+        $name = [string]$parameter.Name.VariablePath.UserPath
+        if (@($common | Where-Object { [string]::Equals($_, $name, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) { return $false }
+        $needed = $null
+        foreach ($candidate in $passed) { if ([string]::Equals([string]$candidate[0], $name, [StringComparison]::OrdinalIgnoreCase)) { $needed = $candidate } }
+        $typeConstraints = @($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
+        $attributes = @($parameter.Attributes | Where-Object { $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] })
+        if ($null -ne $needed -and ($typeConstraints.Count -ne 1 -or $parameter.StaticType -ne $needed[1])) { return $false }
         foreach ($attribute in $attributes) {
-            if ($attribute -isnot [System.Management.Automation.Language.AttributeAst] -or [string]$needed[2] -eq '' -or @($attribute.NamedArguments).Count -ne 0) { return $false }
-            if (-not [string]::Equals($attribute.TypeName.FullName, [string]$needed[2], [StringComparison]::OrdinalIgnoreCase)) { return $false }
+            if ($attribute -isnot [System.Management.Automation.Language.AttributeAst]) { return $false }
+            $kind = $attribute.TypeName.GetReflectionAttributeType()
+            if ($null -eq $kind -or $kind -eq [System.Management.Automation.AliasAttribute]) { return $false }
+            if ($null -eq $needed) {
+                if ($kind -eq [System.Management.Automation.ParameterAttribute]) { return $false }
+                continue
+            }
             $arguments = @($attribute.PositionalArguments)
-            if ([string]$needed[2] -ceq 'ValidateRange') {
+            $value = $needed[2]
+            if ($kind -eq [System.Management.Automation.ParameterAttribute]) {
+                if ($arguments.Count -ne 0) { return $false }
+                foreach ($named in @($attribute.NamedArguments)) {
+                    if (-not [string]::Equals($named.ArgumentName, 'Mandatory', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+                    $isTrue = $named.ExpressionOmitted -or ($named.Argument -is [System.Management.Automation.Language.VariableExpressionAst] -and [string]::Equals($named.Argument.VariablePath.UserPath, 'true', [StringComparison]::OrdinalIgnoreCase))
+                    $isFalse = $named.Argument -is [System.Management.Automation.Language.VariableExpressionAst] -and [string]::Equals($named.Argument.VariablePath.UserPath, 'false', [StringComparison]::OrdinalIgnoreCase)
+                    if (-not ($isTrue -or $isFalse)) { return $false }
+                    if ($isTrue -and $value -is [string] -and $value -eq '') { return $false }
+                }
+                continue
+            }
+            if (@($attribute.NamedArguments).Count -ne 0) { return $false }
+            if ($kind -eq [System.Management.Automation.ValidateRangeAttribute] -and $needed[1] -eq [int]) {
                 if ($arguments.Count -ne 2) { return $false }
                 foreach ($bound in $arguments) { if ($bound -isnot [System.Management.Automation.Language.ConstantExpressionAst] -or $bound.Value -isnot [int]) { return $false } }
-                if ($StartFrame -lt $arguments[0].Value -or $StartFrame -gt $arguments[1].Value) { return $false }
-            } else {
+                if ([int]$value -lt $arguments[0].Value -or [int]$value -gt $arguments[1].Value) { return $false }
+            } elseif ($kind -eq [System.Management.Automation.ValidateSetAttribute] -and $needed[1] -eq [string] -and $null -ne $value) {
                 if ($arguments.Count -eq 0) { return $false }
                 foreach ($member in $arguments) { if ($member -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return $false } }
-                if ($PlaybackProcessing -ne '' -and @($arguments | Where-Object { [string]::Equals($_.Value, $PlaybackProcessing, [StringComparison]::Ordinal) }).Count -eq 0) { return $false }
+                if (@($arguments | Where-Object { [string]::Equals($_.Value, [string]$value, [StringComparison]::Ordinal) }).Count -eq 0) { return $false }
+            } else {
+                return $false
             }
         }
     }
@@ -402,17 +471,26 @@ try {
         $local = Join-Path $bundleTemp $entry.name
         $saved = Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $entry.blobId -Destination $local
         if ($saved -ne $entry.sha256) { throw "ATTRCUDA_BLOB_SHA_MALFORMED re-saved bytes for $($entry.name) hash to $saved, expected $($entry.sha256)" }
+        # ONE READ, PROVEN, THEN MEMORY ONLY (above; adversary A3 on cc0944cb, sibling): the text check and the base64 the job carries are the same in-memory
+        # bytes, proven to be the committed blob and to hash to the sha256 the job bakes beside them.
+        $entryBytes = [IO.File]::ReadAllBytes($local)
+        if (-not [string]::Equals((Get-ReferenceFrameGitBlobId -Bytes $entryBytes), [string]$entry.blobId, [StringComparison]::Ordinal) -or
+            -not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($entryBytes)).ToLowerInvariant(), [string]$entry.sha256, [StringComparison]::Ordinal)) {
+            Stop-Refused 'REFERENCE_FRAME_BUNDLE_BLOB_MISMATCH'
+        }
         # Completeness tripwire (the AST census Assert-AttrCudaClosureComplete cannot be used here: it does not classify the capture
         # script's own app launch, and its pinned exclusions live in a module this card does not touch). Every sibling the capture
         # script loads through $PSScriptRoot must be a bundle member, or the job would die at its own first load line on the venue.
         if ($entry.name -ceq 'capture-reference-frame.ps1') {
-            # The tooling commit must carry the gate-profile arguments the job passes; one that predates them would die at parameter binding on the venue.
-            if (-not (Test-ReferenceFrameCaptureParameters -Text ([IO.File]::ReadAllText($local)) -StartFrame $gateStartFrame -PlaybackProcessing $gateProcessing)) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE' }
-            foreach ($loaded in [regex]::Matches([IO.File]::ReadAllText($local), "Join-Path \`$PSScriptRoot '([^']+)'")) {
+            # decoded the way [IO.File]::ReadAllText decodes (UTF-8 unless a byte-order mark says otherwise, the mark itself dropped)
+            $entryText = [IO.StreamReader]::new([IO.MemoryStream]::new($entryBytes), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
+            # The tooling commit must carry, and bind, every argument the job passes; one that does not would die at parameter binding on the venue.
+            if (-not (Test-ReferenceFrameCaptureParameters -Text $entryText -StartFrame $gateStartFrame -PlaybackProcessing $gateProcessing -Seconds $Seconds -PresentedFrames $PresentedFrames -Commit $SourceCommit -ProfileId $GateProfile)) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE' }
+            foreach ($loaded in [regex]::Matches($entryText, "Join-Path \`$PSScriptRoot '([^']+)'")) {
                 if (@($closure | Where-Object { $_.name -ceq $loaded.Groups[1].Value }).Count -eq 0) { Stop-Refused 'REFERENCE_FRAME_BUNDLE_INCOMPLETE' }
             }
         }
-        $bundleLines += "    [pscustomobject]@{ name = $(ConvertTo-ReferenceFramePsLiteral $entry.name); sha256 = '$($entry.sha256)'; base64 = '$([Convert]::ToBase64String([IO.File]::ReadAllBytes($local)))' }"
+        $bundleLines += "    [pscustomobject]@{ name = $(ConvertTo-ReferenceFramePsLiteral $entry.name); sha256 = '$($entry.sha256)'; base64 = '$([Convert]::ToBase64String($entryBytes))' }"
     }
 } finally {
     if (Test-Path -LiteralPath $bundleTemp) { Remove-Item -LiteralPath $bundleTemp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -511,10 +589,16 @@ $reconObjectRoot = ''
 # Adversary A1 on fb67a3b2: the raw worker has a GPU reconstruction switch of its own, MLVAPP_GPU_EXPORT (llrawproc.c llrawproc_gpu_export_enabled; with it on, the HQ
 # Dual ISO frame path runs the CUDA recon and shows its result whatever the playback switch says, PlaybackBackendPolicy.h kRawWorkerGpuSwitchEnvName), so it is set
 # off too ('0' is off there, llrawproc_env_truthy_value); with it off, MLVAPP_GPU_EXPORT_TRUSTED / _BACKEND / _DLL request nothing.
+# Adversary A5 on cc0944cb: -ExtraEnv only REQUESTS the values of the capture script, which a tooling commit can declare and still not apply (it can set only some
+# keys, say), and the static check cannot see that. So the job also sets both switches to '0' in its OWN process before it launches the capture: the capture's
+# process and the app it starts inherit this environment, so the venue's ambient value is gone whatever the capture does with -ExtraEnv.
 $captureExtraEnv = @'
 $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         if ($QualityMode -ne '') { $extraEnvPairs = @("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'") + $extraEnvPairs }
         $captureCommand += " -ExtraEnv @{ $($extraEnvPairs -join '; ') }"
+        # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)
+        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
+        $env:MLVAPP_GPU_EXPORT = '0'
 '@.TrimEnd()
 if ($GpuPlaybackRecon -ceq 'on') {
     $reconResultEvidence = "`r`n    gpuReconEvidence = `$reconEvidence`r`n    captureStaging = `$captureStaging"
@@ -702,6 +786,8 @@ $template = @'
 param([switch]$VerifyOnly)
 
 $ErrorActionPreference = 'Stop'
+# the capture's exit code is read from $LASTEXITCODE; a caller's $PSNativeCommandUseErrorActionPreference = $true must not turn it into a throw (adversary A4 on cc0944cb)
+$PSNativeCommandUseErrorActionPreference = $false
 $JobId = '__JOB_ID__'
 $JobIdentitySha256 = '__JOB_IDENTITY_SHA256__'
 $AgentRoot = '__AGENT_ROOT__'
@@ -962,9 +1048,10 @@ try {
         $captureOut = Join-Path $Pub 'capture'__GPU_RECON_STAGE__
         [void](New-AttrCudaDirectory -Path $captureOut)
         $captureCommand = "& '$bundleCapture' -Exe '$exePath' -Clip '$clipPath' -OutDir '$captureOut' -Commit '$SourceCommit' -ProfileId $GateProfileId -Seconds $Seconds -StartFrame $StartFrame"
-        if ($DisableLookAssist) { $captureCommand += ' -DisableLookAssist' }
-        if ($PlaybackProcessing -ne '') { $captureCommand += " -PlaybackProcessing $PlaybackProcessing" }
-        if ($PresentedFrames -ge 0) { $captureCommand += " -PresentedFrames $PresentedFrames" }
+        # every value this job records is PASSED, never left to the capture script's default (adversary A2 on cc0944cb): a default of the tooling commit's
+        # capture (-DisableLookAssist = $true, -PresentedFrames = 0) used to decide what the app ran while result.json recorded the job's value
+        $captureCommand += $(if ($DisableLookAssist) { ' -DisableLookAssist:$true' } else { ' -DisableLookAssist:$false' })
+        $captureCommand += " -PlaybackProcessing '$PlaybackProcessing' -PresentedFrames $PresentedFrames"
         __CAPTURE_EXTRA_ENV__
         # FAIL CLOSED: a statement-terminating error inside the capture command (a parameter that does not bind, say) leaves $LASTEXITCODE null,
         # and `exit $null` is exit 0 -- a capture that never ran must never read as one that passed. 70 = the capture command produced no exit code.
