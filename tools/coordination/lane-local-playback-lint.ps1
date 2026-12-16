@@ -335,8 +335,6 @@ function Get-LintClauses {
         $flat.Add($sp)
     }
     $clauses = New-Object System.Collections.Generic.List[object]
-    # FP-2 (A1): the non-comma boundary Test-CoveredPiece reads; a restored clause holding one carries no restored prohibition onward
-    $boundaryRx = Get-LintRegex '[^\w\s.\-,]|(?<!\S)[.\-]+(?!\S)'
     $prev = $null
     $head = $null
     $group = 0
@@ -363,36 +361,31 @@ function Get-LintClauses {
         if ($restored) { $strong = $true }
         # A complement is judged on its own words: being the object of "without" negates nothing here (only the E2 shape exempts a marker).
         $from = if ($sp.NoInherit) { $head } else { $prev }
-        # H2: a restored prohibition reaches a CLEAN verbless continuation only, and that continuation carries the restored origin on, so
-        # a clause with a launch verb of its own (even after "or", even past an intervening clause: 7d8a4f99 A2) or one that names
-        # playback / a launcher ("..., never start the overlay then <app> <mode> <clip>": 7d8a4f99 A3) is judged on its own words.
+        # H2: a restored prohibition covers its own span only -- the head and, when it is covered, the head's own comma piece
+        # (InheritRestored below). FP-2 r3 (adversary 804419f4 A1, A6): it NEVER travels past a separator or contrast cut. A lexical clean
+        # check cannot tell a verbless continuation from one led by an unlisted verb ("Inspect the logs, never launch MLVApp, then
+        # double-click its icon locally." -- `double-click` is no launch verb), so a clause after a cut is judged on its own words and on
+        # its source's OWN negation, as on master. This also retires the separator-gap scan (A6: a growing prefix copy per clause).
         $inherit = (-not $hasVerb -or $sp.Disjunct) -and $from
         if ($inherit) {
             $fromOwn = [bool]$from.OwnStrong
-            # FP-2 (adversary 010bd2f8 A1): a restored prohibition stops at its first non-comma boundary (a closing bracket, a divider):
-            # a source whose text holds one (RestoredStop) carries no restored prohibition onward ("Run MLVApp (graphics only, never start
-            # the overlay) then locally." -- `locally` belongs to the outer launch)
-            # r2 fix 1 (adversary 2d708792 A1): the separator cut between the source and this clause counts too -- a divider the
-            # separator consumed ("..., never start the overlay - locally.") is a non-comma boundary as well
-            $gapStop = ($from.End -le $start) -and $boundaryRx.IsMatch($Sentence.Substring([int]$from.End, $start - [int]$from.End))
-            if ($from.Restored -and ($from.RestoredStop -or $gapStop -or -not (Test-CoveredPiece -Text $text -LaunchVerb $LaunchVerb -PlaybackWord $PlaybackWord -Incident $Incident -Locality $Locality))) {
-                # the restored origin stops here; the source's own negation travels as on master
+            if ([bool]$from.Restored) {
+                # the restored origin stops at the cut; the source's own negation travels as on master
                 $strong = $strong -or $fromOwn; $ownStrong = $ownStrong -or $fromOwn; $weak = $weak -or $from.Weak
             } else {
-                $strong = $strong -or $from.Strong; $ownStrong = $ownStrong -or $fromOwn; $weak = $weak -or $from.Weak; $restored = $restored -or [bool]$from.Restored
+                $strong = $strong -or $from.Strong; $ownStrong = $ownStrong -or $fromOwn; $weak = $weak -or $from.Weak
             }
         }
         # r2 fix 1 (adversary b233531b A5): the clean comma piece of a restored prohibition inherited from the head above, as on master, and
         # also carries the prohibition it continues (", never launch MLVApp, on this host.")
         if ($sp.InheritRestored) { $restored = $true; $strong = $true }
         if ($sp.Contrast) { $head = $prev }
-        $restoredStop = $restored -and $boundaryRx.IsMatch($text)
-        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified); Restored = $restored; OwnStrong = $ownStrong; RestoredStop = $restoredStop }
+        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified); Restored = $restored; OwnStrong = $ownStrong }
         $clauses.Add($c)
         $prev = $c
     }
     if ($clauses.Count -eq 0) {
-        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified); Restored = $false; OwnStrong = [bool]($Sentence -match $StrongNeg); RestoredStop = $false })
+        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified); Restored = $false; OwnStrong = [bool]($Sentence -match $StrongNeg) })
     }
     return $clauses.ToArray()
 }
@@ -449,7 +442,18 @@ function Test-ComplementObject {
     }
     # r2 fix 1 (adversary 2d708792 A2): the run names ONE launch -- at most one executable / script / shell token -- so a second
     # "<app>.exe <mode> <clip>" glued after the first is no part of the one prohibition the cut consumed
-    if (@((Get-LintRegex '(?i)\.(?:exe|ps1)(?![\w])|(?<![\w\-])(?:pwsh|powershell)(?![\w\-])').Matches($rest.Substring(0, $runEnd))).Count -gt 1) { return $false }
+    # FP-2 r3 (adversary 804419f4 A3): an APP token is any run token that names the app or a launcher (an .exe / .ps1 / pwsh token, or a
+    # playback word spelling MLVApp: "MLVAppRelease" with no extension is a launch too); a MODE token is any other playback word or any
+    # flag (a token led by '-'). The run holds at most ONE of each ("MLVApp.exe --gui-smoke-playback take01.dat", "MLVApp playback"), so
+    # "... take01.dat MLVAppRelease --profile-playback take02.dat" restores nothing. Fail closed: a doubtful token counts.
+    $appRx = Get-LintRegex '(?i)\.(?:exe|ps1)(?![\w])|(?<![\w\-])(?:pwsh|powershell)(?![\w\-])|(?<![\w\-])MLVApp'
+    $apps = 0; $modes = 0
+    foreach ($tm in (Get-LintRegex '\S+').Matches($rest.Substring(0, $runEnd))) {
+        if ($tm.Value.StartsWith('-')) { $modes++ }
+        elseif ($appRx.IsMatch($tm.Value)) { $apps++ }
+        elseif ($playRx.IsMatch($tm.Value)) { $modes++ }
+    }
+    if ($apps -gt 1 -or $modes -gt 1) { return $false }
     # ... and, as before, the first of them opens the object (nothing but white space before it: "never start the <app>.exe" restores nothing)
     $first = -1
     foreach ($rx in @($playRx, $launcherRx)) {
@@ -484,7 +488,8 @@ function Test-InertTail {
 # verb, no playback word, no launcher token (.exe / .ps1 / pwsh / powershell / a --mode flag) and no ';'. ", on this host" is clean;
 # ", next: <app> <mode> <clip>" and "then playback on this host" are not. Fail closed: an empty pattern matches everything.
 # r2 fix 1 (adversary b233531b A3, A4): it reads white-space-normalised text (`kick  off` is a launch verb) and refuses the incident
-# phrase ("where a desktop session exists") as well; an absent incident pattern fails closed.
+# phrase ("where a desktop session exists") as well; an absent incident pattern fails closed. FP-2 r3 (804419f4 A2): the caller passes the
+# incident LEAD ($incidentLead, "where a desktop"), so a piece that holds only the start of the phrase is not clean either.
 function Test-CleanContinuation {
     param([string]$Text, [string]$LaunchVerb, [string]$PlaybackWord, [string]$Incident = '')
     if (-not $LaunchVerb -or -not $PlaybackWord -or -not $Incident -or $Text.Contains(';')) { return $false }
@@ -518,14 +523,31 @@ function Test-RealSentenceStart {
     # a [string] parameter turns $null into '' -- an empty previous piece / line means none (no piece is ever empty: the caller skips them)
     param([string]$Piece, [string]$PrevPiece, [string]$PrevLine)
     if (-not (Get-LintRegex '\A\P{L}*\p{Lu}').IsMatch($Piece)) { return $false }
-    if ($PrevPiece) { return -not (Test-AbbreviationEnd -Text $PrevPiece) }
+    # FP-2 r3 (adversary 804419f4 A4): the previous piece / line must END a sentence (Test-SentenceEndToken) -- "Double-click ..." does not
+    if ($PrevPiece) { return (Test-SentenceEndToken -Text $PrevPiece) -and -not (Test-AbbreviationEnd -Text $PrevPiece) }
     $pl = $PrevLine.Trim()
     if (-not $pl -or $pl -match '\A#{1,6}\s') { return $true }
     # r2 fix 1 (adversary 2d708792 A4): no unanchored scan over the line (a run of white space or closers was re-read from every start):
     # trim the closers once, then read the last character
     $core = $pl.TrimEnd([char[]]@(' ', "`t", '"', "'", '`', ')', ']', '}', '*', '_', [char]0x2019, [char]0x201D))
     if (-not $core -or '.!?'.IndexOf($core[$core.Length - 1]) -lt 0) { return $false }
+    if (-not (Test-SentenceEndToken -Text $pl)) { return $false }
     return -not (Test-AbbreviationEnd -Text $core)
+}
+
+# FP-2 r3 (adversary 804419f4 A4): the text ends a sentence only when its LAST white-space token (one backward scan, as in
+# Test-AbbreviationEnd) ends in a LETTER, then optional closers (brackets, quotes, emphasis), then ONE [.!?], then optional closers. An
+# ellipsis ("..." or U+2026), a punctuation-only token ("-", "...") and a digit before the mark ("r19.") end nothing. Fail closed: when
+# in doubt, no sentence end (the bare and label status leads then discount nothing, as on master).
+function Test-SentenceEndToken {
+    param([string]$Text)
+    $t = $Text.TrimEnd()
+    $i = $t.Length - 1
+    while ($i -ge 0 -and -not [char]::IsWhiteSpace($t[$i])) { $i-- }
+    $tok = $t.Substring($i + 1)
+    if ($tok.IndexOf([char]0x2026) -ge 0) { return $false }
+    $closers = '[)\]}"''`*_' + [string][char]0x2019 + [string][char]0x201D + ']*'
+    return (Get-LintRegex ('\p{L}' + $closers + '[.!?]' + $closers + '\z')).IsMatch($tok)
 }
 
 # FP-2 r2 fix 1 (adversary 2d708792 A3, A4): the text ends in an abbreviation -- its LAST white-space token (found by one backward scan,
@@ -970,8 +992,13 @@ function Get-LintPatternSet {
     $contrastWords = ConvertTo-LintAlternation -Words @($lists.ContrastWords)
     $contrast = "(?i),\s*(?:not|never)${e}|(?:,\s*)?${b}(?:${contrastWords})${e}|(?<!${b}(?:${auxiliary})\s+)${b}not${e}"
     $incident = '(?i)(?<![\w\-"''`])where\s+an?\s+(gui|desktop|display)(\s+desktop)?\s+session' + $e + '[^.\n]{0,100}' + $b + 'exists?' + $e
+    # FP-2 r3 (adversary 804419f4 A2): the incident phrase's LEAD, which a piece a restored prohibition covers may not hold at all
+    # (Test-CleanContinuation): a covered piece can end inside the phrase ("..., next: where a desktop session and the clip exist." -- the
+    # cut at `and` leaves the piece "where a desktop session", which the whole-phrase pattern never matches). Broader than the phrase:
+    # no quote exemption, no `session` needed.
+    $incidentLead = "(?i)${b}where\s+an?\s+(?:gui|desktop|display)${e}"
     $localMarker = "(?i)${b}locally${e}"
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+virtual-ten${e}"
+    $hostMarker ="(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+virtual-ten${e}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"
@@ -1058,7 +1085,11 @@ function Get-LintPatternSet {
     # r2 fix 2 (adversary d90333f9 A3): the relative holds exactly ONE word after that|which, of a closed shape: a round tag (r19), a
     # capitalised name (Dot, O'Neil) or a RelativeSubjectPronouns member. CASE-SENSITIVE: "that need kept open here" is no subject.
     # FP-2 (adversary 010bd2f8 A5): a name holds at least one lower-case letter, so an all-capitals word ("NEED", "SHOULD") is no subject.
-    $relativeSubject = "\A(?:r\d+|\p{Lu}(?=[\w'${rsq}\-]*\p{Ll})[\w'${rsq}\-]*|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
+    # FP-2 r3 (adversary 804419f4 A5): a name is no word of a CLOSED predicate list in any case -- a ComplementPredicateWords member, an
+    # auxiliary / modal, a want-or-need verb, a status verb or a launch verb ("that Need kept open here" is "that [we] need kept open").
+    $notName = ConvertTo-LintAlternation -Words (@($lists.ComplementPredicateWords) + @($auxiliary -split '\|') + @($lists.StatusVerbs) + @($lists.RelativeStatusVerbs) + @($lists.LaunchVerbs) +
+        @('need', 'needs', 'want', 'wants', 'wish', 'wishes', 'require', 'requires', 'expect', 'expects', 'prefer', 'prefers', 'like', 'likes', 'ask', 'asks', 'demand', 'demands', 'ought', 'got', 'please', 'let', 'lets', 'make', 'makes', 'still', 'also', 'just', 'now', 'then', 'all', 'both'))
+    $relativeSubject = "\A(?:r\d+|(?!(?i:${notName})\z)\p{Lu}(?=[\w'${rsq}\-]*\p{Ll})[\w'${rsq}\-]*|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
     # H2 (Test-NegatedComplement): the BASE forms of the launch verbs (no -s / -ing / -ed form), the only lead of a negated imperative complement.
     $baseLead = ConvertTo-LintAlternation -Words @($lists.LaunchVerbs | Where-Object { $_ -notmatch '(?:s|ing|ed)$' })
     # r2 (adversary f040fb63 A3, Test-NounLeadComplement): `of` directly after the lead (r2 fix 2, d90333f9 A4: the same base-form lead
@@ -1192,7 +1223,7 @@ function Get-LintPatternSet {
     $set = @{
         Separator = $separator; Contrast = $contrast; LaunchVerb = $launchVerb; StrongNeg = $strongNeg; WeakNeg = $weakNeg
         VenueQualified = $venueQualified; PlaybackWord = $playbackWord; VenueLocus = $venueLocus; RoutingLocally = $routingLocally
-        Incident = $incident; LocalMarker = $localMarker; HostMarker = $hostMarker; HereMarker = $hereMarker
+        Incident = $incident; IncidentLead = $incidentLead; LocalMarker = $localMarker; HostMarker = $hostMarker; HereMarker = $hereMarker
         HostDefeaters = $hostDefeaters; HostDefeatersLaunch = $hostDefeatersLaunch
         CompilePiece = $compilePiece; DriveTail = $driveTail; DriveBare = $driveBare; DriveNext = $driveNext; LaunchObject = $launchObject
         MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost; StatusShape = $statusShape; NegatedLead = $negatedLead; StatusLead = $statusLead; NounLead = $nounLead; RelativeStatus = $relativeStatus; RelativeSubject = $relativeSubject; Locality = $locality
@@ -1280,7 +1311,7 @@ function Get-LocalPlaybackPromptFindings {
             $triggered = $neighbourMode
             if (-not $triggered) { foreach ($rx in $triggers) { if ($rx.IsMatch($s)) { $triggered = $true; break } } }
             if (-not $triggered) { continue }
-            $clauses = @(Get-LintClauses -Sentence $s -Separator $separator -Contrast $contrast -LaunchVerb $launchVerb -StrongNeg $strongNeg -WeakNeg $weakNeg -VenueQualified $venueQualified -NegatedLead $patterns.NegatedLead -PlaybackWord $playbackWord -NounLead $patterns.NounLead -Incident $patterns.Incident -Locality $patterns.Locality)
+            $clauses = @(Get-LintClauses -Sentence $s -Separator $separator -Contrast $contrast -LaunchVerb $launchVerb -StrongNeg $strongNeg -WeakNeg $weakNeg -VenueQualified $venueQualified -NegatedLead $patterns.NegatedLead -PlaybackWord $playbackWord -NounLead $patterns.NounLead -Incident $patterns.IncidentLead -Locality $patterns.Locality)
             # Playback test per semicolon group: "Build MLVApp; run the tests on this host" is two instructions, as it was when ';' split sentences.
             $groupFirst = @{}
             $groupLast = @{}

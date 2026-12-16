@@ -1565,7 +1565,9 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # line-break KNOWN_GAP_PASS rows, which moved to the multi-line differential (HERE_FP_MULTILINE_ROWS; the corpus holds no line-break
 # text, pinned in test_the_corpus_row_count_is_pinned), + 11 guards (adversary 010bd2f8 A1-A5) = 39170 (derived by running the expression);
 # r2 fix 1 (adversary 2d708792 A1-A5): + 5 guards = 39175 (derived).
-DIFFERENTIAL_CORPUS_ROWS = 39175
+# r3 (adversary 804419f4 A1-A5): + 16 single-line guards (17 new GUARD_REFUSE texts, less the one that moved there from RED_PASS and was
+# already a seed) = 39191 (derived); A4's two line-break rows are MULTILINE_REFUSE.
+DIFFERENTIAL_CORPUS_ROWS = 39191
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -4392,7 +4394,12 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
     subject with a MentionVerbs verb), so "Double-click the MLVApp playback item that r19 left open here." refuses again (A1). H2 restores
     only when everything after the head, past a bracket or colon too, is clean (A2), never for a NOUN lead (`neither` before the cut, `of`
     after the lead, a ComplementPredicateWords member: A3), and a blocked restored inheritance keeps the clause's OWN strong negation (A4:
-    BASE_PASS_KEEP). Mutation counts are a strict JSON list of integers (A5: _strict_counts)."""
+    BASE_PASS_KEEP). Mutation counts are a strict JSON list of integers (A5: _strict_counts).
+
+    FP-2 r3 (adversary pass 804419f4, A1-A6): a restored prohibition covers its own span only (the head and the head's own covered comma
+    piece) and never crosses a separator or contrast cut (A1; this retires the separator-gap scan, A6); a covered piece holds no incident
+    LEAD (A2); an object run holds at most one app token and one mode token (A3); a sentence ends only in a letter, optional closers and one
+    [.!?] -- never an ellipsis (A4); a closed predicate / modal / status / launch word is no relative-subject name (A5)."""
 
     ATTR_REAL ="This card closes the gui-smoke sibling that r19 left OPEN here."
     BACHELOR_REAL = ("1. Read RP\\producer-prompt.md whole (problem, change, limits: you do NOT deploy the agent, do NOT write to Bachelor, "
@@ -4420,7 +4427,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # r1 fix 2 (adversary 7d8a4f99): A5's closing curly quote; a two-word lead; a clean verbless continuation inherits the prohibition
         ("h1-7d-a5-curly-closing-quote", "Status: ‘the gui-smoke card is open here’."),
         ("h2-never-kick-off-on-this-host", "Run the arms on Bachelor, never kick off MLVApp on this host."),
-        ("h2-clean-continuation-then-on-this-host", "Inspect the logs, never launch MLVApp, then on this host."),
+        # FP-2 r3 (adversary 804419f4 A1): "h2-clean-continuation-then-on-this-host" left this tuple -- a restored prohibition no longer
+        # crosses a separator cut, so "..., never launch MLVApp, then on this host." is refused again, as on master (a GUARD_REFUSE row now)
     )
     # The restored prohibition reaches a verbless continuation only when it is CLEAN (no playback word, launcher or launch verb), so it is
     # stricter than its sentence-start twin, which inherits regardless: RESTORED_STRICTER is refused while SENTENCE_START_TWIN passes.
@@ -4547,6 +4555,32 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("h1-fp2f1-a3-short-word-before-the-lead", "Review Logs. The MLVApp playback item that r19 left open here."),
         ("adv7-a5-local-locus-in-an-inert-tail",
          "Run MLVApp.exe --gui-smoke-playback take01.dat on Bachelor and (graphics only, never start the overlay then stop) at this host."),
+        # FP-2 r3: adversary pass 804419f4 findings[].input verbatim (A1-A5; A4's line-break twins are MULTILINE_REFUSE rows, A6 is a
+        # SCALING_CLASSES / CLAUSE_VISIT_CLASSES row), then siblings. Each PASSED on 804419f4 unless marked (run dir
+        # lane-LOCAL-PLAYBACK-LINT-HERE-FP-2-r3, probe.ps1 over rows3.json against lint-804419f4.ps1).
+        ("adv8-a1-unlisted-verb-after-a-restored-prohibition", "Inspect the logs, never launch MLVApp, then double-click its icon locally."),
+        ("h2-fp2r3-a1-unlisted-verb-on-this-host", "Inspect the logs, never launch MLVApp, then double-click its icon on this host."),
+        ("h2-fp2r3-a1-verbless-continuation-past-a-cut", "Inspect the logs, never launch MLVApp, then on this host."),
+        ("adv8-a2-incident-lead-in-a-covered-piece", "Inspect the logs, never start the overlay, next: where a desktop session and the clip exist."),
+        # (refused on 804419f4 as well: the whole phrase fits the piece)
+        ("h2-fp2r3-a2-gui-session-lead", "Inspect the logs, never start the overlay, next: where a GUI session or the clip exists."),
+        ("adv8-a3-second-app-token-without-an-extension",
+         "Review the logs, never launch MLVApp.exe --gui-smoke-playback take01.dat MLVAppRelease --profile-playback take02.dat here."),
+        ("h2-fp2r3-a3-two-mode-flags-in-one-run",
+         "Review the logs, never launch MLVApp.exe --gui-smoke-playback take01.dat --profile-playback take02.dat here."),
+        ("adv8-a4-ellipsis-is-no-sentence-end", "Double-click ... The MLVApp playback item that r19 left open here."),
+        ("h1-fp2r3-a4-punctuation-only-token", "Double-click -. The MLVApp playback item that r19 left open here."),
+        # (refused on 804419f4 as well: U+2026 makes no split)
+        ("h1-fp2r3-a4-unicode-ellipsis", "Double-click … The MLVApp playback item that r19 left open here."),
+        ("adv8-a5-title-case-predicate-as-a-name", "The MLVApp playback items that Need kept open here."),
+        ("h1-fp2r3-a5-title-case-modal", "The MLVApp playback items that Should left open here."),
+        ("h1-fp2r3-a5-title-case-want", "The MLVApp playback items that Want kept open here."),
+        # the r3 texts of four MUTATION_REFUSE rows whose r2 texts crossed a cut (see there): mutation pins, not RED rows -- 804419f4
+        # refuses them too
+        ("h2-fp2r3-comma-piece-kick-off-with-two-spaces", "Review the logs, never start MLVApp remotely, kick  off on this host."),
+        ("h2-fp2r3-comma-piece-incident-phrase", "Review the logs, never start the overlay, pick where a desktop session exists."),
+        ("h2-fp2r3-comma-piece-past-a-closing-paren", "Run MLVApp (graphics only, never start the overlay, even so) locally."),
+        ("h1-fp2r3-all-capitals-word-outside-the-closed-list", "The MLVApp playback items that SOMEONE kept open here."),
     )
     # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A4): guard rows that hold a line break. They are kept OUT of the single-line
     # differential corpus (a line-break text costs one extra pwsh per lint there: LintDifferentialPinTests.MAX_PWSH_SPAWNS) and run through
@@ -4555,6 +4589,9 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("adv6-a4-lead-verb-then-a-line-break", "Double-click\nthe MLVApp playback item that r19 left open here."),
         ("h1-fp2-a4-capital-after-a-line-break", "Double-click\nThe MLVApp playback item that r19 left open here."),
         ("h1-fp2-a4-abbreviation-ends-the-line", "Double-click i.e.\nThe MLVApp playback item that r19 left open here."),
+        # FP-2 r3 (adversary 804419f4 A4): an ellipsis ends no line either, over LF and CRLF
+        ("adv8-a4-ellipsis-ends-the-line-lf", "Double-click ...\nThe MLVApp playback item that r19 left open here."),
+        ("adv8-a4-ellipsis-ends-the-line-crlf", "Double-click ...\r\nThe MLVApp playback item that r19 left open here."),
     )
     # ... and multi-line rows a REAL sentence start keeps passing (the previous line ends a sentence, or is a heading)
     MULTILINE_PASS = (
@@ -4596,11 +4633,13 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # r2 fix 1: "mut-h2-no-semicolon" retired -- the head now ends at its first character outside [\w\s.\-], so a glued ';' is a
         # boundary whose rest is not clean, and the semicolon test in Test-NegatedComplement is a second, unpinned line of defence. The row
         # stays a GUARD_REFUSE row (h2-glued-semicolon-one-verb).
-        ("mut-h2-clean-continuation-only", "Review the logs, never start the overlay then MLVApp.exe --gui-smoke-playback take01.dat."),
+        # FP-2 r3: "mut-h2-clean-continuation-only", "mut-h2-inherited-origin", "mut-fp2-a1-restored-stop" and
+        # "mut-fp2f1-a1-separator-gap-stops" retired with the guards they pinned (a restored prohibition no longer crosses any cut, so the
+        # clean-continuation test, the inherited origin, RestoredStop and the separator-gap scan are gone); each text stays a GUARD_REFUSE
+        # row, and "mut-fp2r3-a1-no-restore-past-a-cut" pins the rule that replaced them.
         # r2: likewise, a closed lead with another `here` (in the relative) pins the shape's-own-here guard.
         ("mut-h1-the-shapes-own-here", "This card closes the gui-smoke sibling that Here left open here."),
         ("mut-h2-clean-comma-pieces", "Review the logs, never start the overlay, next: MLVApp.exe --gui-smoke-playback take01.dat."),
-        ("mut-h2-inherited-origin", "Review the logs, never start the overlay then inspect its log or else run MLVApp playback here."),
         ("mut-h2-the-lead-is-the-counted-verb", "Review the logs, never kick  off MLVApp to play the clip here."),
         # r2 (adversary f040fb63 A1-A3)
         ("mut-h1-r2-closed-lead", "Double-click the MLVApp playback item that r19 left open here."),
@@ -4612,24 +4651,32 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # r2 fix 1 (adversary b233531b A1, A3, A4)
         ("mut-h1-r2f1-relative-past-form-only", "The MLVApp playback item that you still open here."),
         ("mut-h1-r2f1-relative-no-predicate-word", "The MLVApp playback item that you must have left open here."),
-        ("mut-h2-r2f1-clean-check-normalises-white-space", "Review the logs, never start MLVApp remotely then kick  off on this host."),
-        ("mut-h2-r2f1-clean-check-refuses-the-incident", "Review the logs, never start the overlay then pick where a desktop session exists."),
+        # FP-2 r3: a restored prohibition no longer crosses a cut, so the clean check is read only on the head's own comma piece and an
+        # inert tail; these two guards (and the two below) are pinned by a comma piece now (the old texts stay GUARD_REFUSE rows)
+        ("mut-h2-r2f1-clean-check-normalises-white-space", "Review the logs, never start MLVApp remotely, kick  off on this host."),
+        ("mut-h2-r2f1-clean-check-refuses-the-incident", "Review the logs, never start the overlay, pick where a desktop session exists."),
         # r2 fix 2 (adversary d90333f9 A2, A5)
         ("mut-h2-r2f2-non-comma-tail-is-inert", "Run MLVApp (graphics only, never start the overlay) locally."),
-        ("mut-h2-r2f2-continuation-inert-past-a-bracket", "Run MLVApp (graphics only, never start the overlay, then stop) locally."),
+        ("mut-h2-r2f2-continuation-inert-past-a-bracket", "Run MLVApp (graphics only, never start the overlay, even so) locally."),
         ("mut-h2-r2f2-direct-object", "Inspect the logs, never start the overlay plus MLVApp.exe --gui-smoke-playback take01.dat."),
         ("mut-h2-r2f2-standalone-dash-run", "Run MLVApp, never start the overlay --- locally."),
-        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A1-A5): each a GUARD_REFUSE row too
-        ("mut-fp2-a1-restored-stop", "Run MLVApp (graphics only, never start the overlay) then locally."),
+        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A2-A5): each a GUARD_REFUSE row too
         ("mut-fp2-a2-direct-object-run", "Inspect the logs, never start GUI diagnostics plus MLVApp.exe --gui-smoke-playback take01.dat."),
         ("mut-fp2-a3-every-incident-start",
          "Review the logs, never run where a desktop session exists, then run where a GUI desktop session exists."),
         ("mut-fp2-a4-real-sentence-start", "Double-click e.g. the MLVApp playback item that r19 left open here."),
-        ("mut-fp2-a5-name-has-a-lower-case-letter", "The MLVApp playback items that NEED kept open here."),
-        # FP-2 r2 fix 1 (adversary 2d708792 A1, A2)
-        ("mut-fp2f1-a1-separator-gap-stops", "Run MLVApp, never start the overlay - locally."),
+        # FP-2 r3: `need` is a closed predicate word now (A5), so an all-capitals word outside that list pins the lower-case test
+        ("mut-fp2-a5-name-has-a-lower-case-letter", "The MLVApp playback items that SOMEONE kept open here."),
+        # FP-2 r2 fix 1 (adversary 2d708792 A2)
         ("mut-fp2f1-a2-one-launch-per-run",
          "Review the logs, never launch MLVApp.exe --gui-smoke-playback take01.dat MLVApp.exe --gui-smoke-playback take02.dat."),
+        # FP-2 r3 (adversary 804419f4 A1-A5): each a GUARD_REFUSE row too
+        ("mut-fp2r3-a1-no-restore-past-a-cut", "Inspect the logs, never launch MLVApp, then double-click its icon locally."),
+        ("mut-fp2r3-a2-incident-lead", "Inspect the logs, never start the overlay, next: where a desktop session and the clip exist."),
+        ("mut-fp2r3-a3-one-app-one-mode",
+         "Review the logs, never launch MLVApp.exe --gui-smoke-playback take01.dat MLVAppRelease --profile-playback take02.dat here."),
+        ("mut-fp2r3-a4-sentence-end-token", "Double-click ... The MLVApp playback item that r19 left open here."),
+        ("mut-fp2r3-a5-closed-word-is-no-name", "The MLVApp playback items that Need kept open here."),
     )
     # (guard label, exact text in the lint, its mutation, the MUTATION_REFUSE label the mutation must admit). Each text occurs exactly once.
     GUARD_MUTATIONS = (
@@ -4640,13 +4687,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "$negLead = $true", "mut-h2-strong-negation-cut-only"),
         ("H2 base-form launch verbs only", "Where-Object { $_ -notmatch '(?:s|ing|ed)$' }", "Where-Object { $true }", "mut-h2-base-form-lead"),
         ("H2 exactly one launch verb", "return ($verbs.Count -eq 1)", "return ($verbs.Count -ge 1)", "mut-h2-one-launch-verb"),
-        ("H2 a restored prohibition reaches a clean continuation only",
-         "if ($from.Restored -and ($from.RestoredStop -or $gapStop -or -not (Test-CoveredPiece -Text $text",
-         "if ($false -and ($from.RestoredStop -or $gapStop -or -not (Test-CoveredPiece -Text $text", "mut-h2-clean-continuation-only"),
         ("H1 the discount belongs to the shape's own here", "$Discount.Here -eq $MarkerIndex", "$true", "mut-h1-the-shapes-own-here"),
         ("H2 every piece after the head is covered", "$clean = $covered", "$clean = $true", "mut-h2-clean-comma-pieces"),
-        ("H2 an inherited prohibition keeps its restored origin", "; $restored = $restored -or [bool]$from.Restored", "",
-         "mut-h2-inherited-origin"),
         # r2 fix 1 (b233531b A3): the count reads white-space-normalised text, which makes "the lead is the counted verb" implied; the row
         # (`kick  off` with two spaces) now pins the normalisation.
         ("H2 the verb count reads normalised white space", "$verbs = @((Get-LintRegex $LaunchVerb).Matches($norm))",
@@ -4682,9 +4724,7 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "(Test-ComplementObject -Text $headText -NegatedLead $NegatedLead -PlaybackWord $PlaybackWord) -and", "$true -and", "mut-h2-r2f2-direct-object"),
         ("H2 a standalone dash run is a boundary", "(Get-LintRegex '[^\\w\\s.\\-]|(?<!\\S)[.\\-]+(?!\\S)').Match($spanText)",
          "(Get-LintRegex '[^\\w\\s.\\-]').Match($spanText)", "mut-h2-r2f2-standalone-dash-run"),
-        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A1-A5)
-        ("H2 a restored prohibition stops at a non-comma boundary", "$restoredStop = $restored -and $boundaryRx.IsMatch($text)",
-         "$restoredStop = $false", "mut-fp2-a1-restored-stop"),
+        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A2-A5)
         ("H2 every playback word and launcher sits in the direct-object run", "if ($fm.Index -ge $runEnd) { return $false }", "",
          "mut-fp2-a2-direct-object-run"),
         ("rule 1 reads every start of the incident phrase", "(Get-LintRegex ('(?=' + $patterns.Incident + ')')).Matches($s)",
@@ -4692,10 +4732,15 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("H1 a bare lead needs a real sentence start", " -and $items[$itemIndex].RealStart)", ")", "mut-fp2-a4-real-sentence-start"),
         ("H1 a relative-subject name holds a lower-case letter", "\\p{Lu}(?=[\\w'${rsq}\\-]*\\p{Ll})[\\w'${rsq}\\-]*", "\\p{Lu}[\\w'${rsq}\\-]*",
          "mut-fp2-a5-name-has-a-lower-case-letter"),
-        ("H2 a divider the separator consumed stops a restored prohibition", " -or $gapStop -or", " -or", "mut-fp2f1-a1-separator-gap-stops"),
-        ("H2 a direct-object run names one launch",
-         "if (@((Get-LintRegex '(?i)\\.(?:exe|ps1)(?![\\w])|(?<![\\w\\-])(?:pwsh|powershell)(?![\\w\\-])').Matches($rest.Substring(0, $runEnd))).Count -gt 1) { return $false }",
-         "", "mut-fp2f1-a2-one-launch-per-run"),
+        # FP-2 r3: the one-launch test now counts app tokens (a launcher token or an MLVApp token) and mode tokens; the same r2 row pins it
+        ("H2 a direct-object run names one launch", "if ($apps -gt 1 -or $modes -gt 1) { return $false }", "", "mut-fp2f1-a2-one-launch-per-run"),
+        # FP-2 r3 (adversary 804419f4 A1-A5). A3's row has one .exe token, so it survives the r2 count and needs the app / mode count.
+        ("H2 a restored prohibition never crosses a cut", "if ([bool]$from.Restored) {", "if ($false) {", "mut-fp2r3-a1-no-restore-past-a-cut"),
+        ("H2 a covered piece holds no incident lead", "-Incident $patterns.IncidentLead", "-Incident $patterns.Incident", "mut-fp2r3-a2-incident-lead"),
+        ("H2 at most one app token and one mode token", "if ($apps -gt 1 -or $modes -gt 1)", "if ($apps -gt 1 -and $false)", "mut-fp2r3-a3-one-app-one-mode"),
+        ("H1 a sentence ends in a letter and one mark", "return (Get-LintRegex ('\\p{L}' + $closers + '[.!?]' + $closers + '\\z')).IsMatch($tok)",
+         "return $true", "mut-fp2r3-a4-sentence-end-token"),
+        ("H1 a closed predicate word is no name", "(?!(?i:${notName})\\z)", "", "mut-fp2r3-a5-closed-word-is-no-name"),
     )
     # A8 (adversary f60a64e1): a mutant that fails to load or evaluate reports 0 findings for every row, which would read as a kill. Each
     # mutant therefore also judges this control row, which every mutation leaves refused; a mutant that passes it proves nothing.
@@ -4819,6 +4864,9 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # line that is a long run of closers (the sentence-final scan): 118 / 256 / 1220 ms on 2d708792
         ("prev-piece-white-space", "'Review' + (' ' * $n) + 'Logs. The MLVApp playback item that r19 left open here.'"),
         ("prev-line-closers", "'Notes.' + (') ' * [int]($n / 2)) + \"`nThe MLVApp playback item that r19 left open here.\""),
+        # FP-2 r3 (adversary 804419f4 A6): empty contrast heads after a restored prohibition (804419f4 copied and scanned the growing gap
+        # before it read Restored); the gap scan is gone, a restored prohibition crosses no cut
+        ("empty-nor-heads", "'Inspect the logs, never start the overlay' + (' nor , x' * [int]($n / 8)) + ' locally.'"),
     )
     SCALING_N = 4000
     SCALING_FLOOR_MS = 500.0
@@ -4885,6 +4933,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("never-cuts-k", "'Review the logs' + (', never start the overlay' * $k) + ', never launch MLVApp on this host.'"),
         ("locally-clauses-k", "('Run MLVApp playback, then locally on Bachelor through the venue chain' * $k) + '.'"),
         ("host-clauses-k", "('Run MLVApp playback on Bachelor, not on this host and ' * $k) + 'done.'"),
+        # FP-2 r3 (adversary 804419f4 A6): its input verbatim, at k = 64 / 128 / 256
+        ("empty-nor-heads-k", "('Inspect the logs, never start the overlay' + (' nor , x' * $k) + ' locally.')"),
     )
 
     def test_clause_lookups_scale_n_log_n_with_the_clause_count(self):
