@@ -720,14 +720,27 @@ try {
     try {
         if ($expectGeneratorSha) {
             $lockedShas = [Collections.Generic.List[string]]::new()
+            # r4 (adversary pass 6 A3): EVERY file of the kind's contract, from the preflight's own list (Get-VenueGeneratorContractPaths: the generator, the time-budget module,
+            # the length gate, then the dependents the generator loads by name during generation), this leg's -GeneratorScript first
+            Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Function Get-VenueGeneratorContractPaths, Get-VenueContractPathReparse -DisableNameChecking
+            $contractPaths = @(Get-VenueGeneratorContractPaths -Kind $(if ($isExport) { 'export' } else { 'playback' }))
+            $contractPaths[0] = [IO.Path]::GetFullPath($GeneratorScript)
             try {
-                foreach ($gf in @($GeneratorScript, (Join-Path $here '..\bachelor\AttrCudaArtifacts.psm1'), (Join-Path $here '..\gui-smoke-length-gate.ps1'))) {
-                    $fs = [IO.FileStream]::new([IO.Path]::GetFullPath($gf), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                foreach ($gf in $contractPaths) {
+                    $fs = [IO.FileStream]::new($gf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
                     $generatorLocks.Add($fs)
                     $lockedShas.Add(([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($fs)) -replace '-', '').ToLowerInvariant())
                 }
+                # r4 (adversary pass 4c2f7edb A5): with every file held, no component of its path below the checkout may be a link: the handle holds the link's TARGET, so a link
+                # re-pointed after this hash would hand the generator other bytes by name. A plain path holding an open file can no longer be renamed or replaced.
+                # (a -GeneratorScript outside the checkout, an offline fixture, is judged on the file itself)
+                $repoRootFull = [IO.Path]::GetFullPath((Join-Path $here '..\..\..')).TrimEnd('\', '/')
+                foreach ($gf in $contractPaths) {
+                    $underRoot = $gf.StartsWith($repoRootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
+                    if (Get-VenueContractPathReparse -Path $gf -Root $(if ($underRoot) { $repoRootFull } else { [IO.Path]::GetDirectoryName($gf) })) { $lockedShas.Clear(); break }
+                }
             } catch { $lockedShas.Clear() }
-            $lockedDigest = $(if ($lockedShas.Count -eq 3) {
+            $lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count) {
                 ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((@($lockedShas | ForEach-Object { $_ + "`n" }) -join '')))) -replace '-', '').ToLowerInvariant()
             } else { '' })
             if ($lockedDigest -cne $expectGeneratorSha.ToLowerInvariant()) { Stop-Refused 'DVE_GENERATOR_CHANGED' }

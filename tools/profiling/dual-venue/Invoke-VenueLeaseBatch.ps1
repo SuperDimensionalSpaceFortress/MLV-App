@@ -1406,7 +1406,24 @@ function Get-InputContentRefusal {
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
             $specBound = $(if ($null -ne $script:guardBudget) { $script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds } else { Get-SpecReadBoundSec })
             $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
-            if ($legPlanMode) {
+            if ($legPlanMode -and $g.specSha256) {
+                # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r4 (adversary pass 6 A5, 4c2f7edb A2): ONE bounded read of the spec. Bytes equal to the judged ones were judged in
+                # full by the preflight (the generator contract included) and are not judged again, so this guard reads no generator file: an unchanged spec is never refused
+                # LEG_SPEC_INVALID because a generator file was share-locked after the lease opened, and a cold generator load never holds the claim past -DeadlineUtc. Changed
+                # bytes keep r20's order: master's typed refusals FIRST (LEG_SPEC_INVALID, BAD_BACKEND; judged on these same bytes, without the generator contract), else
+                # SPEC_CHANGED_AFTER_PREFLIGHT -- a refusal either way, so the generator's own judgement of bytes no leg will run is not needed.
+                $specRead = Read-SpecBytesWithin $g.path $specBound
+                if ($specRead.state -ceq 'TIMEOUT') { return $noAnswerHit }
+                if ($specRead.state -cne 'OK') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'LEG_SPEC_INVALID'; why = "'$($g.path)' is not a JSON object" } }   # as Get-LegSpecRefusal
+                $nowSha = Get-BytesSha256 $specRead.bytes
+                if ($nowSha -cne [string]$g.specSha256) {
+                    if (-not (Get-Command Get-VenueLegSpecRefusal -ErrorAction Ignore)) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone
+                    $nowText = [Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF)
+                    $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $g.path -Backend $g.backend -PlannedLegType (Get-VenuePlannedLegType -SpecText $nowText) -NoGeneratorContract
+                    if ($rf.code) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$rf.code; why = [string]$rf.message } }
+                    return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $nowSha, judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" }
+                }
+            } elseif ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
                 # changed in the wait into one the leg would throw on is LEG_SPEC_INVALID (or BAD_BACKEND) as on master; only a spec that is still runnable but is not the judged bytes
                 # is SPEC_CHANGED_AFTER_PREFLIGHT. Both come from ONE bounded read (Get-LegSpecRefusal answers '' with the sha256 of the bytes it judged), so no second read can differ.

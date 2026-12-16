@@ -1683,8 +1683,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         line = args_log.read_text(encoding="utf-8").splitlines()[0].split()
         bachelor = DV.parent / "bachelor"
-        # r2 adversary pass 3 A6: the digest covers the generator AND the two files every generator loads (the time-budget module, the length gate)
-        shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1"]
+        # r2 adversary pass 3 A6: the digest covers the generator AND the two files every generator loads (the time-budget module, the length gate); r4 (pass 6 A3): and
+        # AttrCudaOwnerFootage.psm1, which the playback generator embeds by name during generation
+        shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1"]
         flag, gen = "-ExpectPlaybackGeneratorSha256", "playback-attr-3-cuda-job.ps1"
         self.assertIn(flag, line)
         text = "".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [bachelor / gen, *shared])
@@ -1713,7 +1714,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(body.count("Read-VenueLegSpecBytesWithin"), 1)
         # r3 (adversary pass 4 A4): the end is no longer one wall-clock instant; the room is re-judged on a monotonic clock before every read and after every parse. The
         # behaviour is swept on a fake clock in test_vpgvp1_r3_a4_a8_the_load_room_sweep_on_a_fake_clock; here only that every read and every kept parse asks the room first.
-        self.assertEqual(body.count("$r = & $room"), 4, body)   # before each read, after a timeout, after each parse, after the lift (r3 pass 5 A3)
+        # before each read, after a timeout, after each parse, after the lift (r3 pass 5 A3), and before a lift refusal is answered (r4 pass 6 A4)
+        self.assertEqual(body.count("$r = & $room"), 5, body)
         self.assertLess(body.index("$room = {"), body.index("foreach ($k in $keys)"))
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         for fn in ("function Get-BatchNotAfterUtc", "function Get-SpecReadBoundSec"):
@@ -1737,10 +1739,11 @@ $global:ParseMemo = @{}
     $script:SweepOrigParse = ${function:ConvertTo-VenueGeneratorContract}
     # the fake reader: answers after its row's read time on the fake clock, or gives up at its bound / its absolute end (whichever is sooner), as the native reader does
     Set-Item function:script:Read-VenueLegSpecBytesWithin {
-        param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
+        param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0)
         $fc = $global:FC; $i = [int]$fc.i; $fc.i = $i + 1; $fc.cur = $i
         $na = $(if ($null -eq $NotAfterUtc) { $null } else { ([datetime]$NotAfterUtc - $fc.w0).TotalSeconds })
-        $fc.log.Add([pscustomobject]@{ bound = $BoundSec; na = $na; leaf = [IO.Path]::GetFileName($Path) })
+        # r4 (adversary pass 6 A2): mono = the read carries a monotonic end that has not passed yet (a real Stopwatch instant: the fake clock does not move it)
+        $fc.log.Add([pscustomobject]@{ bound = $BoundSec; na = $na; leaf = [IO.Path]::GetFileName($Path); mono = ($MonoEndTimestamp -gt [Diagnostics.Stopwatch]::GetTimestamp()) })
         $lim = $BoundSec
         if ($null -ne $NotAfterUtc) { $lim = [Math]::Min($lim, ([datetime]$NotAfterUtc - $fc.w).TotalSeconds) }
         $r = [double]$fc.read[$i]
@@ -1765,6 +1768,8 @@ $global:ParseMemo = @{}
         $fc = $global:FC; $top = ([int]$fc.depth -eq 0); $fc.depth = [int]$fc.depth + 1
         try { $v = & $script:SweepOrigConst -Ast $Ast } finally { $fc.depth = [int]$fc.depth - 1 }
         if ($top) { $t = [double]$fc.tail; $fc.m += $t; $fc.w = $fc.w.AddSeconds($t) }
+        # r4 (adversary pass 6 A4): a lift that fails (a constant that is not one) after its time
+        if ($top -and $fc.liftThrow) { throw 'not a numeric constant expression: (sweep)' }
         $v
     }
 }
@@ -1772,7 +1777,8 @@ $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
 $res = [Collections.Generic.List[object]]::new()
 foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
     $global:FC = @{ i = 0; cur = 0; m = 0.0; w0 = $w0; w = $w0; read = @($row.read); parse = @($row.parse); step = [double]$row.step; log = [Collections.Generic.List[object]]::new()
-        depth = 0; tail = $(if ($null -ne $row.PSObject.Properties['tail']) { [double]$row.tail } else { 0.0 }) }
+        depth = 0; tail = $(if ($null -ne $row.PSObject.Properties['tail']) { [double]$row.tail } else { 0.0 })
+        liftThrow = ($null -ne $row.PSObject.Properties['liftThrow'] -and [bool]$row.liftThrow) }
     $naV = $null
     if ($row.naKind -ceq 'sec') { $naV = $w0.AddSeconds([double]$row.na) } elseif ($row.naKind -ceq 'bogus') { $naV = 'bogus' } elseif ($row.naKind -ceq 'mintick') { $naV = [datetime]::new(1, [DateTimeKind]::Utc) }
     $o = & $m { param($na, $cap, $kind)
@@ -1785,48 +1791,60 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
 """
 
     @staticmethod
-    def a4_oracle(cap: float, na_kind: str, na: float, read: list, parse: list, step: float, tail: float = 0.0) -> tuple:
+    def a4_oracle(cap: float, na_kind: str, na: float, read: list, parse: list, step: float, tail: float = 0.0, lift_throw: bool = False) -> tuple:
         """The load's room, exactly: a monotonic allowance of `cap` s from the call (a wall-clock step moves none of it) and, with a caller's end, the wall-clock time to
-        that end less the 2 s reserve. A read starts only with room, is granted the room as its bound AND (r3 pass 5 A3) the wall-clock instant that room ends as its
-        absolute end (so a read the scheduler opens late is refused at the open; with a caller's end this is never past that end less the reserve); a file is kept only
-        when room is left after its parse, and the load answers only when room is left after the lift that follows the last parse (three constants, `tail` s each).
-        deadline = the caller's end, not the cap, is the nearer limit at the moment the load stops. An end that cannot be read is one already passed (no read)."""
+        that end less the 2 s reserve. A read starts only with room and is granted the room as its bound; r4 (adversary pass 6 A2): its absolute WALL-CLOCK end is the
+        caller's own end less the reserve (none without one; r3's instant derived from the room was moved by a wall-clock step and expired healthy reads), and its
+        MONOTONIC end is the instant the room ends (checked apart: `mono` in the log). r4 (pass 6 A3): five files for playback (the generator, the time-budget module, the
+        length gate, AttrCudaOwnerFootage.psm1 -- hashed only, never parsed -- and the smoke runner). A file is kept only when room is left after its parse, and the load
+        answers only when room is left after the lift that follows the last parse (three constants, `tail` s each). r4 (pass 6 A4): a lift that FAILS (its first constant,
+        after `tail` s) is judged after the clock too: no room left is the timeout, else the unreadable refusal ("unreadable"). deadline = the caller's end, not the cap,
+        is the nearer limit at the moment the load stops. An end that cannot be read is one already passed (no read)."""
         if na_kind in ("bogus", "mintick"):
             return ("timeout", True, [])
         cap = max(0.0, min(3600.0, cap))
         dl = na if na_kind == "sec" else None
         m = w = 0.0
         reads = []
+        hash_only = {3}
 
         def room():
             cap_left = cap - m
             dl_left = math.inf if dl is None else dl - w - 2.0
             return min(cap_left, dl_left), dl_left <= cap_left
 
-        for i in range(4):
+        for i in range(len(read)):
             left, by_dl = room()
             if left <= 0:
                 return ("timeout", by_dl, reads)
-            reads.append((left, w + left))
+            reads.append((left, None if dl is None else dl - 2.0))
             lim = left
             if read[i] >= lim:
                 adv = max(0.0, lim)
                 m += adv
                 w += adv
                 return ("timeout", room()[1], reads)
-            m += read[i] + parse[i]
-            w += read[i] + parse[i]
+            cost = read[i] + (0.0 if i in hash_only else parse[i])
+            m += cost
+            w += cost
             if i == 0:
                 w += step
             left, by_dl = room()
             if left <= 0:
                 return ("timeout", by_dl, reads)
-        m += 3 * tail
-        w += 3 * tail
+        lift = tail if lift_throw else 3 * tail
+        m += lift
+        w += lift
         left, by_dl = room()
         if left <= 0:
             return ("timeout", by_dl, reads)
-        return ("ok", False, reads)
+        return ("unreadable" if lift_throw else "ok", False, reads)
+
+    @staticmethod
+    def a4_five(read: list, parse: list) -> tuple:
+        """r4 (pass 6 A3): a four-file schedule (generator, budget module, length gate, smoke runner) as the five reads the playback load now makes: the hashed-only
+        AttrCudaOwnerFootage.psm1 (0.05 s, no parse) fourth, the smoke runner last."""
+        return read[:3] + [0.05] + read[3:], parse[:3] + [0.0] + parse[3:]
 
     def run_a4_sweep(self, rows: list) -> list:
         script = self.case / "a4-sweep.ps1"
@@ -1857,24 +1875,35 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         }
         rows = []
         for name, sched in schedules.items():
-            read, parse = sched[0], sched[1]
+            read, parse = self.a4_five(sched[0], sched[1])
             tail = sched[2] if len(sched) > 2 else 0.0
             for step in (-60.0, 0.0, 60.0):
                 for cap in (30.0, 10.0):
                     for na_kind, na in (("none", 0.0), ("sec", 300.0), ("sec", 40.0), ("sec", 4.0), ("sec", 1.0), ("sec", -5.0)):
                         rows.append({"name": name, "read": read, "parse": parse, "step": step, "cap": cap, "naKind": na_kind, "na": na, "kind": "playback", "tail": tail})
+        # r4 (adversary pass 6 A4): a lift that fails after 0, 3 or 9 s, against caps 30 and 10 s and the caller's ends: late = the timeout, in time = unreadable
+        lift_read, lift_parse = self.a4_five([0.5] * 4, [0.1] * 4)
+        for tail in (0.0, 3.0, 9.0):
+            for cap in (30.0, 10.0):
+                for na_kind, na in (("none", 0.0), ("sec", 300.0), ("sec", 13.0), ("sec", 7.0)):   # (no end at exactly the cap: a tie is decided by float noise)
+                    rows.append({"name": f"lift-throw-{tail}", "read": lift_read, "parse": lift_parse, "step": 0.0, "cap": cap, "naKind": na_kind, "na": na, "kind": "playback",
+                                 "tail": tail, "liftThrow": True})
+        five_read, five_parse = self.a4_five([0.5] * 4, [0.1] * 4)
         for na_kind in ("bogus", "mintick"):
-            rows.append({"name": "a8", "read": [0.5] * 4, "parse": [0.1] * 4, "step": 0.0, "cap": 30.0, "naKind": na_kind, "na": 0.0, "kind": "playback"})
-        rows.append({"name": "cap0", "read": [0.5] * 4, "parse": [0.1] * 4, "step": 0.0, "cap": 0.0, "naKind": "none", "na": 0.0, "kind": "playback"})
+            rows.append({"name": "a8", "read": five_read, "parse": five_parse, "step": 0.0, "cap": 30.0, "naKind": na_kind, "na": 0.0, "kind": "playback"})
+        rows.append({"name": "cap0", "read": five_read, "parse": five_parse, "step": 0.0, "cap": 0.0, "naKind": "none", "na": 0.0, "kind": "playback"})
         got = self.run_a4_sweep(rows)
         outcomes = set()
         for row, res in zip(rows, got):
-            status, by_dl, reads = self.a4_oracle(row["cap"], row["naKind"], row["na"], row["read"], row["parse"], row["step"], row.get("tail", 0.0))
+            status, by_dl, reads = self.a4_oracle(row["cap"], row["naKind"], row["na"], row["read"], row["parse"], row["step"], row.get("tail", 0.0), row.get("liftThrow", False))
             outcomes.add((status, by_dl))
             with self.subTest(name=row["name"], step=row["step"], cap=row["cap"], na=(row["naKind"], row["na"])):
                 self.assertFalse(res["err"].startswith("THROW"), res)
                 if status == "ok":
                     self.assertEqual((res["err"], res["timeout"]), ("", False), res)
+                elif status == "unreadable":
+                    self.assertEqual(res["timeout"], False, res)
+                    self.assertTrue(res["err"].startswith("GENERATOR_UNREADABLE"), res)
                 else:
                     self.assertTrue(res["timeout"], res)
                     self.assertTrue(res["err"].startswith("GENERATOR_READ_TIMEOUT"), res)
@@ -1887,8 +1916,9 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                         self.assertIsNone(entry["na"])
                     else:
                         self.assertAlmostEqual(entry["na"], na, delta=1e-6)
-        # both outcomes and both limits occur on the sweep
-        self.assertTrue({("ok", False), ("timeout", True), ("timeout", False)} <= outcomes, outcomes)
+                    self.assertTrue(entry["mono"], entry)   # r4 pass 6 A2: every read carries its room's monotonic end
+        # both outcomes and both limits occur on the sweep, and a failed lift both in time and late
+        self.assertTrue({("ok", False), ("timeout", True), ("timeout", False), ("unreadable", False)} <= outcomes, outcomes)
 
     def test_vpgvp1_r3_p5_a4_the_lifted_constants_survive_set_variable_defaults(self) -> None:
         """r3 adversary pass 5 A4 (DISTINGUISHED, this test is the evidence): the finding said an in-process caller's $PSDefaultParameterValues ('Set-Variable:Exclude' =
@@ -1941,7 +1971,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
     $a = & $m { param($planned)
         $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null
         $orig = ${function:Read-VenueLegSpecBytesWithin}
-        Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null) $global:Opened.Add([IO.Path]::GetFileName($Path)); & $orig -Path $Path -BoundSec $BoundSec -NotAfterUtc $NotAfterUtc }.GetNewClosure()
+        Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) $global:Opened.Add([IO.Path]::GetFileName($Path)); $mono = @{}; if ($MonoEndTimestamp) { $mono['MonoEndTimestamp'] = $MonoEndTimestamp }; & $orig -Path $Path -BoundSec $BoundSec -NotAfterUtc $NotAfterUtc @mono }.GetNewClosure()
         try { @(Get-VenueGeneratorShaArgs -PlannedLegType $planned) } finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig } } ([string]$row.planned)
     $res.Add([pscustomobject]@{ args = @($a); opened = @($global:Opened) })
 }
@@ -1956,12 +1986,18 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         got = json.loads(out.read_text(encoding="utf-8-sig"))
         bachelor = DV.parent / "bachelor"
         shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1"]
+        # r4 (adversary pass 6 A3): the dependents each generator loads by name during generation, after the three: AttrCudaOwnerFootage.psm1 (both), and for export the
+        # playback generator (its template) and DualVenueRunner.psm1 (reparsed)
+        extras = {"playback-attr-3-cuda-job.ps1": [bachelor / "AttrCudaOwnerFootage.psm1"],
+                  "export-stage-job.ps1": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1"]}
 
         def digest(gen: str) -> str:
-            return hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [bachelor / gen, *shared]).encode("utf-8")).hexdigest()
+            files = [bachelor / gen, *shared, *extras[gen]]
+            return hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in files).encode("utf-8")).hexdigest()
 
+        # the file each kind must never open: a playback leg never the export generator (r3 pass 4 A3); an export leg never the smoke runner (it judges no pace ceiling)
         want = {"playback": ("-ExpectPlaybackGeneratorSha256", "playback-attr-3-cuda-job.ps1", "export-stage-job.ps1"),
-                "export": ("-ExpectExportGeneratorSha256", "export-stage-job.ps1", "playback-attr-3-cuda-job.ps1")}
+                "export": ("-ExpectExportGeneratorSha256", "export-stage-job.ps1", "run-release-gui-smoke.ps1")}
         for row, res in zip(rows, got):
             kind = "export" if row["planned"] == "export" else "playback"
             flag, gen, other = want[kind]
@@ -1976,6 +2012,116 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         self.assertIn("Get-VenueGeneratorShaArgs -PlannedLegType $PlannedLegType", chain)
         self.assertNotIn("@('export', '-ExpectExportGeneratorSha256')", chain + batch)
         self.assertIn("Get-VenueGeneratorShaArgs -PlannedLegType $gType", batch)
+
+    def test_vpgvp1_r4_a2_a_read_never_opens_after_its_monotonic_end(self) -> None:
+        """r3 adversary pass 6 A2 (case 2): the loader sampled its room, and a caller suspended before the native read started a FRESH relative bound there, so a wall clock
+        stepped back let the read open after the room it was granted had ended. The read now carries the room's end on the MONOTONIC clock: past it no file is opened,
+        whatever the relative bound and the wall clock say. Swept over the monotonic end (passed by 5 s, 1 s, 1 ms; ahead by 30 s, none) with a 30 s bound and no wall end,
+        on a file held FileShare.None (an open that started would answer FAILED, a sharing violation; one never started answers TIMEOUT at once)."""
+        f = self.case / "r4-a2.bin"
+        f.write_bytes(b"{}")
+        got = self.preflight(
+            "$ErrorActionPreference = 'Stop'; $fq = [Diagnostics.Stopwatch]::Frequency; $res = [ordered]@{}; "
+            f"$h = [IO.FileStream]::new('{f}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); "
+            "try { foreach ($off in @(-5.0, -1.0, -0.001, 30.0)) { $sw = [Diagnostics.Stopwatch]::StartNew(); "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30 -MonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() + [long]($off * $fq)); "
+            "$res[[string]$off] = @{ state = $r.state; ms = $sw.ElapsedMilliseconds } } } finally { $h.Dispose() }; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30 -MonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() - $fq); $res['released-passed'] = @{{ state = $r.state; ms = 0 }}; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30 -MonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $fq); $res['released-ahead'] = @{{ state = $r.state; ms = 0 }}; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30; $res['released-none'] = @{{ state = $r.state; ms = 0 }}; "
+            "[pscustomobject]$res | ConvertTo-Json -Compress -Depth 3")
+        for off in ("-5", "-1", "-0.001"):
+            with self.subTest(off=off):
+                self.assertEqual(got[off]["state"], "TIMEOUT", got)
+                self.assertLess(got[off]["ms"], 1000, got)
+        self.assertEqual(got["30"]["state"], "FAILED", got)   # control: an end ahead lets the open start (the lock refuses it)
+        self.assertEqual(got["released-passed"]["state"], "TIMEOUT", got)
+        self.assertEqual((got["released-ahead"]["state"], got["released-none"]["state"]), ("OK", "OK"), got)
+        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = mod[mod.index("function Get-VenueGeneratorContractSet"):mod.index("function Get-VenueGeneratorContractDigest")]
+        self.assertIn("-NotAfterUtc $readNotAfter -MonoEndTimestamp $r.monoEnd", body)
+        self.assertNotIn("$r.wall.AddSeconds($r.left)", body)
+
+    def test_vpgvp1_r4_a5_the_guard_rejudges_only_changed_bytes_and_never_reads_a_generator(self) -> None:
+        """r3 adversary pass 6 A5 and pass 4c2f7edb A2: the lease batch's content guard re-ran the FULL predicate in a fresh runspace, so it cold-loaded the generator
+        contract under the claim (no deadline there: held it ~54 s past -DeadlineUtc on a stalled smoke runner) and, after the lease opened, a share-locked unchanged
+        generator turned an unchanged spec into LEG_SPEC_INVALID and charged the lease. The guard now compares the spec's bytes with the judged ones first; only changed
+        bytes are judged again, by -NoGeneratorContract (master's typed refusals, no generator file). Behaviour: with every generator file held FileShare.None, the
+        predicate under -NoGeneratorContract opens none of them and still answers the spec-only refusals (schema, backend) and '' for the shipped cpu spec."""
+        shipped = DV / "legs" / "m16-1243-cpu-reduced-fullscreen-s2.json"
+        bad_schema = self.case / "r4-a5-schema.json"
+        bad_schema.write_text(json.dumps({**json.loads(shipped.read_text(encoding="utf-8")), "schema": "nope"}), encoding="utf-8")
+        bad_backend = self.case / "r4-a5-backend.json"
+        bad_backend.write_text(json.dumps({**json.loads(shipped.read_text(encoding="utf-8")), "backends": ["cuda"]}), encoding="utf-8")
+        bachelor = DV.parent / "bachelor"
+        held = [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "export-stage-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1",
+                DV.parent / "run-release-gui-smoke.ps1", bachelor / "AttrCudaOwnerFootage.psm1"]
+        opens = "; ".join(f"$hs.Add([IO.FileStream]::new('{p}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None))" for p in held)
+        got = self.preflight(
+            "$hs = [Collections.Generic.List[IO.FileStream]]::new(); " + opens + "; "
+            "try { $o = [ordered]@{}; "
+            f"foreach ($p in @('{shipped}', '{bad_schema}', '{bad_backend}')) {{ $r = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes($p)) -Path 'x' -Backend 'cpu' -PlannedLegType 'playback' -NoGeneratorContract; $o[[IO.Path]::GetFileName($p)] = [string]$r.code }}; "
+            "$full = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes("
+            f"'{shipped}')) -Path 'x' -Backend 'cpu' -PlannedLegType 'playback'; $o['full'] = [string]$full.code; $o['fullWhy'] = [string]$full.reason "
+            "} finally { foreach ($h in $hs) { $h.Dispose() } }; [pscustomobject]$o | ConvertTo-Json -Compress")
+        self.assertEqual(got[shipped.name], "", got)
+        self.assertEqual(got[bad_schema.name], "LEG_SPEC_INVALID", got)
+        self.assertEqual(got[bad_backend.name], "BAD_BACKEND", got)
+        # control: the FULL predicate does read the generator files, so the held ones refuse it (the r3 guard's failure)
+        self.assertEqual(got["full"], "LEG_SPEC_INVALID", got)
+        self.assertIn("GENERATOR_UNREADABLE", got["fullWhy"], got)
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        at = batch.index("function Get-InputContentRefusal")
+        guard = batch[at:batch.index("} elseif ($g.kind -ceq 'build') {", at)]
+        branch = guard[guard.index("if ($legPlanMode -and $g.specSha256) {"):guard.index("} elseif ($legPlanMode) {")]
+        self.assertLess(branch.index("if ($nowSha -cne [string]$g.specSha256) {"), branch.index("Get-VenueLegSpecRefusal"))
+        self.assertIn("-NoGeneratorContract", branch)
+        self.assertNotIn("Get-LegSpecRefusal ", branch)
+
+    def test_vpgvp1_r4_4c2f7edb_a5_a_link_in_a_contract_path_is_found_and_a_held_path_cannot_move(self) -> None:
+        """r3 adversary pass 4c2f7edb A5: the leg held each contract file open, but the handle holds a link's TARGET, so a junction or symlink re-pointed after the hash
+        handed the generator other bytes by name. The leg now refuses (DVE_GENERATOR_CHANGED) when any component of a contract path below the checkout is a reparse point
+        (Get-VenueContractPathReparse), asked with every file held. Evidence for the rest: a plain folder that holds a held file cannot be renamed (so it cannot be swapped
+        for a link), and the file itself cannot be deleted."""
+        root = self.case / "r4-reparse"
+        real = root / "real" / "sub"
+        real.mkdir(parents=True)
+        (real / "gen.ps1").write_text("param()\n", encoding="utf-8")
+        got = self.preflight(
+            f"$j = New-Item -ItemType Junction -Path '{root / 'link'}' -Target '{root / 'real'}'; $o = [ordered]@{{}}; "
+            f"$o['viaLink'] = Get-VenueContractPathReparse -Path '{root / 'link' / 'sub' / 'gen.ps1'}' -Root '{root}'; "
+            f"$o['plain'] = Get-VenueContractPathReparse -Path '{real / 'gen.ps1'}' -Root '{root}'; "
+            f"$o['outside'] = Get-VenueContractPathReparse -Path '{real / 'gen.ps1'}' -Root '{root / 'elsewhere'}'; "
+            f"$h = [IO.FileStream]::new('{real / 'gen.ps1'}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); "
+            f"try {{ $o['rename'] = try {{ [IO.Directory]::Move('{real}', '{root / 'real' / 'moved'}'); 'MOVED' }} catch {{ 'REFUSED' }}; "
+            f"$o['delete'] = try {{ [IO.File]::Delete('{real / 'gen.ps1'}'); 'DELETED' }} catch {{ 'REFUSED' }} }} finally {{ $h.Dispose() }}; "
+            "[pscustomobject]$o | ConvertTo-Json -Compress")
+        self.assertTrue(got["viaLink"].endswith("link"), got)
+        self.assertEqual(got["plain"], "", got)
+        self.assertNotEqual(got["outside"], "", got)
+        self.assertEqual((got["rename"], got["delete"]), ("REFUSED", "REFUSED"), got)
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("Get-VenueContractPathReparse -Path $gf", leg)
+        self.assertLess(leg.index("Get-VenueContractPathReparse -Path $gf"), leg.index("$lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count)"))
+
+    def test_vpgvp1_r4_a3_the_leg_locks_the_preflights_contract_list(self) -> None:
+        """r3 adversary pass 6 A3: the leg hashed and held three files, while the export generator also opens the playback generator (its template), reparses
+        DualVenueRunner.psm1 and embeds AttrCudaOwnerFootage.psm1 by name (and playback embeds the latter), so a dependent replaced after the preflight ran unjudged.
+        Both now take ONE list (Get-VenueGeneratorContractPaths); pinned here to every file each generator names beside its own folder."""
+        got = self.preflight("[pscustomobject]@{ playback = @(Get-VenueGeneratorContractPaths -Kind playback); export = @(Get-VenueGeneratorContractPaths -Kind export) } | ConvertTo-Json -Compress")
+        bachelor = DV.parent / "bachelor"
+        want = {"playback": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1"],
+                "export": [bachelor / "export-stage-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "playback-attr-3-cuda-job.ps1",
+                           bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1"]}
+        for kind, files in want.items():
+            with self.subTest(kind):
+                self.assertEqual([Path(p).resolve() for p in got[kind]], [f.resolve() for f in files])
+        export_gen = (bachelor / "export-stage-job.ps1").read_text(encoding="utf-8")
+        for name in ("playback-attr-3-cuda-job.ps1", "AttrCudaOwnerFootage.psm1", "DualVenueRunner.psm1", "AttrCudaArtifacts.psm1", "gui-smoke-length-gate.ps1"):
+            self.assertIn(name, export_gen)
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("$contractPaths = @(Get-VenueGeneratorContractPaths -Kind", leg)
+        self.assertIn("$lockedShas.Count -eq $contractPaths.Count", leg)
 
     def test_vpgvp1_r3_a5_the_batch_deadline_survives_get_variable_defaults(self) -> None:
         """r2 adversary pass 4 A5: the batch read its deadline through Get-Variable, so an in-process caller's $PSDefaultParameterValues['Get-Variable:Exclude'] = 'deadline'
