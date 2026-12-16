@@ -89,11 +89,11 @@ class OutputIdentityTests(unittest.TestCase):
             real_publish = gpm.publish
             seen = {}
 
-            def interleaved(real_out, doc):
+            def interleaved(real_out, *args):
                 if "b" not in seen:
                     seen["b"] = None                                          # B's own publish goes straight through
                     seen["b"] = cli.run_quiet(cli.argv(tmp, bad, ev, out))   # B starts while A is running
-                real_publish(real_out, doc)
+                real_publish(real_out, *args)
 
             with mock.patch.object(gpm, "publish", interleaved):
                 code_a, _ = cli.run_quiet(cli.argv(tmp, req, ev, out))

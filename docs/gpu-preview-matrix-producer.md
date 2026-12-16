@@ -49,9 +49,12 @@ Only M16-1243 and M16-1456 are accepted. The blanket record is deliberately not 
 **Freshness.** `challenge` runs after `binding.json` exists and before the session is launched.
 It creates `<session>.challenge.json` once, with an exclusive create. The file holds a random
 nonce and the sha256 of the exact `request.json` and `binding.json` bytes it was issued for.
-`challenge` refuses once `result.json` or the session's evidence file exists. It checks both
-again after the write: if either appeared while it was issuing, it withdraws the challenge. A
-failed write withdraws it too, so a retry starts clean.
+`challenge` refuses once `result.json` or the session's evidence file exists. It writes and
+syncs the challenge under a private staging name, checks both again, and only then gives it its
+name with one atomic link that never replaces. A failed write never leaves a challenge, so a
+retry starts clean. A staging file left by a crash is an unknown evidence entry, which
+`assemble` refuses. The challenge also binds the request directory (as a hash, never a path), so
+a copy challenged under another state root with byte-identical request files does not verify.
 
 `request.json` must be a scanner request: `attempt` is 1, 2 or 3, and `cases` is a list of
 distinct `mesh`, `export` and `preview` that includes `preview`. Anything else is refused as
@@ -78,7 +81,13 @@ that runs cold, warm, seek, pause and aba, and `noreadback-s<scale>.jsonl` for t
 no-readback process, each optionally with `-<n>` before `.jsonl` for a further attempt. The name's
 scale must equal `requested_scale`. The evidence directory holds only these files and their
 `.challenge.json` files, spelled exactly in lower case. Any other entry (another case or
-extension, a stray file, a directory) is refused and claims every cell. It holds one JSON object per line,
+extension, a stray file, a directory, a challenge that is not a plain file) is refused and
+claims every cell. A challenge whose session left no file is `ORPHAN_CHALLENGE` and claims that
+session's cells. Cold, warm, seek, pause and aba of one scale must come from one main file
+(`SPLIT_PROCESS` otherwise). No two files may report the same pid. One digest may show only one
+frame identity across all files of the venue. A seek must follow at least one presentation.
+Every `readback`-route presentation must be counted in its phase's processing readbacks
+(`READBACK_UNCOUNTED`). It holds one JSON object per line,
 separated by LF, ending with LF. Blank lines and repeated keys are refused. Line 1 is the session
 record, with exactly these keys:
 
@@ -172,8 +181,10 @@ Exit codes:
   (a repeated key, a torn line), or has no readable scale claims every cell. A damaged file
   therefore voids the venue's matrix until it is moved out of the evidence directory.
 - Only one `assemble` runs per output at a time. A second one refuses `OUTPUT_LOCKED` and touches
-  nothing. The lock is an OS lock on a file in the temp directory, so it ends with its process,
-  even on a crash.
+  nothing. The lock is an OS lock on `<output>.lock` beside the output, the same file for every
+  process whatever its environment. It ends with its process, even on a crash. Held open, it
+  also pins the output directory on Windows. The directory's identity is checked again before
+  the old output is removed and before the publish (`OUTPUT_MOVED`).
 - 2: usage error.
 
 The consent registry is always read from the producer's own checkout. There is no repository
@@ -190,11 +201,14 @@ directory, given or resolved. It also refuses an output that:
 - is the same file as an input, or sits inside an input directory. This is compared by file
   identity (device and file number), not by spelling, so a Windows alias or a hard link of an
   input is refused. The inputs include the implicit ones: `request.json`, `binding.json`, the
-  consent registry, and everything under the producer checkout's `tools/` and `.git`.
+  consent registry, everything under the producer checkout's `tools/` and `.git`, and the git
+  dir and common dir git names for it (a linked worktree's real state).
 
 Every file it reads (request, binding, challenge, evidence, the consent registry's working copy)
 must be a plain file with no second name, opened through a handle proven to be that same file.
-Clip parts are checked the same way, except that a second name is allowed.
+Clip parts are checked the same way, except that a second name is allowed. They are held open
+while the protected content check reads them by name, and each name must still be the held file
+afterwards.
 
 It writes through a fresh, exclusively created staging file in the resolved output directory,
 then one replace.

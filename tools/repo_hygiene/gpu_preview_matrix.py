@@ -56,6 +56,7 @@ CHALLENGE_SUFFIX = ".challenge.json"
 STREAM_DOMAIN = b"mlvapp.preview-stream.v1\0"
 SCALES = (1, 2, 4, 8)
 MODES = ("cold", "warm", "seek", "pause", "aba", "no-readback")
+MAIN_MODES = MODES[:5]
 ALL_CELLS = frozenset((s, m) for s in SCALES for m in MODES)
 HOSTS = ("bachelor", "ultra-magnus")
 CONSENTED_CLIPS = ("M16-1243", "M16-1456")
@@ -153,7 +154,11 @@ def _no_duplicate_keys(pairs):
 
 
 def _loads(text: str):
-    return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
+    except RecursionError:
+        # nesting deep enough to exhaust the parser is malformed input, refused on the typed path like any other
+        raise ValueError("JSON nesting too deep") from None
 
 
 # --------------------------------------------------------------------------------------------- plain-file reads
@@ -191,12 +196,28 @@ def _open_plain(path: Path, code: str, what: str, single_name: bool = True):
         now = os.fstat(fh.fileno())
         refuse(_ident(now) == _ident(before) and (not single_name or now.st_nlink == 1), "SELF_SIGNED",
                f"{what} changed identity while it was opened")
+        # with the handle open, the name is re-resolved: a parent redirected between the checks and the open would
+        # resolve into the redirect's target, which must still be outside approved and still be this very file
+        after = path.resolve()
+        _not_approved(after, what)
+        refuse(_ident(_stat_or_none(after) or now) == _ident(now) and _stat_or_none(after) is not None, "SELF_SIGNED",
+               f"{what} changed identity while it was opened")
         yield fh
 
 
 def _read_plain(path: Path, code: str, what: str) -> bytes:
     with _open_plain(path, code, what) as fh:
-        return fh.read()
+        try:
+            return fh.read()
+        except OSError:
+            raise Refusal(code, f"{what} could not be read") from None
+
+
+def _stat_or_none(path: Path):
+    try:
+        return os.stat(path)
+    except (OSError, ValueError):
+        return None
 
 
 # --------------------------------------------------------------------------------------------- display dimensions
@@ -324,11 +345,19 @@ def verified_clip(clip_id: str, parts: list[Path], table=None) -> dict:
     then each part is read once more as one stream whose length and sha256 must equal the frozen table's, and the
     header, token and frame count come from those very bytes. ``table`` exists for fixture tests."""
     shown = _show(clip_id)
-    for part in parts:
-        _plain_stat(part, "FOOTAGE_NOT_VERIFIED", "a clip part", single_name=False)   # before the gate reads it
     gate = _gates_module()
     table = gate.load_consent_table() if table is None else table
-    result = gate.verify(clip_id, [str(p) for p in parts], table=table)
+    with contextlib.ExitStack() as held:
+        # every part is opened as a checked plain file and HELD open while the protected gate reads it by name: on
+        # Windows an open file pins its directory (it cannot be renamed or replaced by a junction), and on every
+        # platform each name must still be the held file once the gate returns
+        handles = [held.enter_context(_open_plain(p, "FOOTAGE_NOT_VERIFIED", "a clip part", single_name=False))
+                   for p in parts]
+        result = gate.verify(clip_id, [str(p) for p in parts], table=table)
+        for part, fh in zip(parts, handles):
+            now = _stat_or_none(part)
+            refuse(now is not None and _ident(now) == _ident(os.fstat(fh.fileno())), "FOOTAGE_NOT_VERIFIED",
+                   f"{shown} part changed identity while the content check read it")
     refuse(result.ok, "FOOTAGE_NOT_VERIFIED", f"{shown} content check {_show(result.status)}")
     expected_parts = list(table["clips"][clip_id])
     refuse(len(expected_parts) == len(parts), "FOOTAGE_NOT_VERIFIED", f"{shown} part count")
@@ -495,6 +524,8 @@ def check_session_identity(session: dict, binding: dict, host: str, clips: dict,
     expected_clips = {slot: c["token"] for slot, c in clips.items()}
     refuse(head["clips"] == expected_clips, "CROSS_CLIP", f"{name} clip slots are not the CLI's consented A and B")
     nonce = nonces.get(name)
+    if isinstance(nonce, Refusal):
+        raise nonce            # the challenge's own refusal (stale, malformed, unreadable), not a generic one
     refuse(nonce is not None, "UNCHALLENGED", f"{name} was never issued a challenge for this request and binding")
     refuse(head["nonce"] == nonce, "STALE_EVIDENCE", f"{name} does not carry its issued nonce")
     stream = hashlib.sha256(STREAM_DOMAIN + nonce.encode("ascii") + b"\0" + session["covered"]).hexdigest()
@@ -512,7 +543,10 @@ def _check_process_role(session: dict, phases: list[dict], pid_count: dict) -> N
     name = session["name"]
     role = SESSION_NAME.fullmatch(name).group(1)
     modes = [ph["mode"] for ph in phases]
+    refuse(pid_count.get(session["head"]["pid"], 0) == 1, "SHARED_PROCESS", f"{name} reports the pid of another file")
     if role == "noreadback":
+        refuse(pid_count.get(None, 0) == 0, "SHARED_PROCESS",
+               f"{name}: an unusable evidence file's pid cannot be read, so the arm's own process is unproven")
         refuse(modes == ["no-readback"], "SHARED_PROCESS", f"{name} must hold only the no-readback phase")
         start = phases[0]["start"]
         refuse(start["processing_readbacks"] == 0 and start["capture_readbacks"] == 0, "SHARED_PROCESS",
@@ -622,7 +656,8 @@ def _phases(session: dict, clips: dict) -> list[dict]:
             loaded = token
         elif kind == "seek":
             _uint(ev.get("target_frame"), "BAD_EVIDENCE", "seek target_frame", hi=clips_by_token[loaded]["frames"] - 1)
-            refuse(type(ev.get("request_serial")) is int and ev["request_serial"] == last_serial, "STALE_PRESENT",
+            refuse(type(ev.get("request_serial")) is int and ev["request_serial"] == last_serial and last_serial >= 1,
+                   "STALE_PRESENT",
                    f"{session['name']} seek request_serial {_show(ev.get('request_serial'))} is not the last "
                    f"presented serial {last_serial}")
             ev["_clip"] = loaded
@@ -686,6 +721,11 @@ def build_row(scale: int, mode: str, phase: dict, clips_by_token: dict) -> dict:
     if mode == "no-readback":
         refuse(processing == 0 and capture == 0, "READBACK",
                f"no-readback s{scale} processing={processing} capture={capture}")
+    # a CUDA readback presentation is CUDA reconstruction read back into a host image: every one in the phase
+    # (the pause lead-in included, since the counters are phase-scoped) must be counted as a processing readback
+    counted = sum(1 for e in phase["events"] if e.get("kind") == "present" and e.get("route") == "readback")
+    refuse(processing >= counted, "READBACK_UNCOUNTED",
+           f"{mode} s{scale} presented {counted} readback frames but counted {processing} processing readbacks")
     chain = hashlib.sha256(("mlvapp.preview-row.v1\n" + "\n".join(
         f"{t} {d}" for t, d in zip(trace, digests))).encode("ascii")).hexdigest()
     return {"scale": scale, "mode": mode, "actual_scale": actual, "frames": len(presents),
@@ -763,9 +803,10 @@ SHAPE_ERRORS = (ValueError, TypeError, AttributeError, KeyError, IndexError)
 
 
 def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces: dict,
-             other_claims: list = ()) -> tuple[list[dict], list[dict]]:
+             other_claims: list = (), other_pids: list = ()) -> tuple[list[dict], list[dict]]:
     """Return (rows, refusals). A refusal names the (scale, mode) it costs; rows hold only proven cells.
-    ``other_claims`` are the lenient claims of evidence files that could not be read or parsed."""
+    ``other_claims`` are the claims of evidence files that could not be read or parsed, ``other_pids`` their pids
+    (None when a file's pid cannot be read). A ``nonces`` value may be the Refusal its challenge raised."""
     clips_by_token = {c["token"]: c for c in clips.values()}
     refusals: list[dict] = []
     counts: dict[tuple, int] = {}
@@ -778,11 +819,12 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
         refusals.append({"scale": scale, "mode": mode, "code": "DUPLICATE",
                          "detail": f"DUPLICATE: {mode} s{scale} is claimed {counts[(scale, mode)]} times"})
     cells: dict[tuple[int, str], tuple[dict, dict]] = {}
+    # the pid census counts every file, the unusable ones too (None: a file whose pid cannot be read)
     pid_count: dict = {}
-    for session in sessions:
-        pid = session["head"].get("pid")
-        if type(pid) is int:
-            pid_count[pid] = pid_count.get(pid, 0) + 1
+    for pid in [s["head"].get("pid") for s in sessions] + list(other_pids):
+        key = pid if type(pid) is int else None
+        pid_count[key] = pid_count.get(key, 0) + 1
+    valid = []
     for session in sessions:
         try:
             check_session_identity(session, binding, host, clips, nonces)
@@ -793,11 +835,36 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
             r = _shape(exc)
             refusals.append({"session": _safe_name(session["name"]), "code": r.code, "detail": str(r)})
             continue
+        valid.append((session, phases))
+    # one image, one frame identity, across every process of the venue (not only within a file)
+    owner: dict[str, tuple[str, str]] = {}
+    conflicted: set[str] = set()
+    for session, _ in valid:
+        for ev in session["events"]:
+            if ev.get("kind") == "present":
+                ident = f"{ev['clip']}:{ev['frame']}"
+                first = owner.setdefault(ev["digest"]["sha256"], (ident, session["name"]))
+                if first[0] != ident:
+                    conflicted.update((first[1], session["name"]))
+    for session, phases in valid:
+        if session["name"] in conflicted:
+            refusals.append({"session": session["name"], "code": "UNCHANGED_IMAGE",
+                             "detail": f"UNCHANGED_IMAGE: {session['name']} shows one image as two frame identities "
+                                       "across sessions"})
+            continue
         scale = session["head"]["requested_scale"]
         for ph in phases:
             key = (scale, ph["mode"])
             if key not in duplicates:
                 cells[key] = (session, ph)
+    # cold, warm, seek, pause and aba of one scale come from one main process
+    for scale in SCALES:
+        names = {cells[(scale, m)][0]["name"] for m in MAIN_MODES if (scale, m) in cells}
+        if len(names) > 1:
+            for m in MAIN_MODES:
+                if cells.pop((scale, m), None) is not None:
+                    refusals.append({"scale": scale, "mode": m, "code": "SPLIT_PROCESS",
+                                     "detail": f"SPLIT_PROCESS: s{scale} main modes come from {len(names)} processes"})
     rows = []
     cold_by_scale: dict[int, tuple[str, dict, dict]] = {}
     for (scale, mode), (session, ph) in sorted(cells.items(), key=lambda kv: (kv[0][0], MODES.index(kv[0][1]))):
@@ -838,19 +905,26 @@ def _not_approved(path: Path, what: str) -> None:
         refuse(p.name.lower() != "preview-reference.json", "SELF_SIGNED", f"the producer never touches a reference ({what})")
 
 
-def _stat_or_none(path: Path):
-    try:
-        return os.stat(path)
-    except (OSError, ValueError):
-        return None
-
-
 def implicit_inputs(request: Path, evidence: Path) -> tuple[list[Path], list[Path]]:
     """(files, directories) the producer reads without being told to: the request and binding, the committed consent
     registry and the protected gate and table it imports (everything under the producer checkout's tools/ and .git)."""
     files = [request / "request.json", request / "binding.json", REPO / CONSENT_PATH]
-    dirs = [request, evidence, REPO / "tools", REPO / ".git"]
+    dirs = [request, evidence, REPO / "tools", REPO / ".git"] + _git_dirs(REPO)
     return files, dirs
+
+
+def _git_dirs(repo: Path) -> list[Path]:
+    """The directories git itself uses for the producer checkout: in a linked worktree ``.git`` is a pointer file and
+    the real state lives in the worktree's git dir and the shared common dir, both of which committed_consent reads.
+    If git cannot name them, the checkout's parent chain cannot be told apart from them, so the whole repo counts."""
+    try:
+        out = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "rev-parse",
+                                       "--absolute-git-dir", "--git-common-dir"], timeout=30, env=_git_env(),
+                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return [repo]
+    found = [Path(line.strip()) for line in out.splitlines() if line.strip()]
+    return [p if p.is_absolute() else (repo / p) for p in found] or [repo]
 
 
 def _check_out(out: Path, files: list[Path], dirs: list[Path]) -> Path:
@@ -881,16 +955,35 @@ def _check_out(out: Path, files: list[Path], dirs: list[Path]) -> Path:
             or os.path.normcase(str(item.resolve())) in ancestor_names
         refuse(not inside and (out_st is None or st is None or _ident(st) != _ident(out_st)), "INPUT_OVERWRITE",
                "the output may not sit in an input directory")
+    lock_st = _stat_or_none(lock_path(real))
+    refuse(lock_st is None or all(st is None or _ident(st) != _ident(lock_st) for st in map(_stat_or_none, files)),
+           "INPUT_OVERWRITE", "the output lock may not be an input")
     return real
+
+
+def _same_dir(real_out: Path, proven: tuple[int, int]) -> None:
+    """The output directory is still the one proven under the lock: same resolved spelling, same identity."""
+    now = real_out.parent.resolve()
+    st = _stat_or_none(now)
+    refuse(os.path.normcase(str(now)) == os.path.normcase(str(real_out.parent)) and st is not None
+           and _ident(st) == proven, "OUTPUT_MOVED", "the output directory changed after it was checked")
+
+
+def lock_path(real_out: Path) -> Path:
+    return real_out.parent / (real_out.name + ".lock")
 
 
 @contextlib.contextmanager
 def output_lock(real_out: Path):
-    """One assembly per output at a time. The lock is an OS byte-range lock on a file outside the output directory
-    (keyed by the resolved output path), so it is released when its process ends, even on a crash, and a stale lock
-    never blocks a retry. A second assembly on the same output refuses OUTPUT_LOCKED and touches nothing."""
-    key = hashlib.sha256(os.path.normcase(str(real_out)).encode("utf-8")).hexdigest()[:32]
-    path = Path(tempfile.gettempdir()) / f"mlvapp-preview-matrix-{key}.lock"
+    """One assembly per output at a time. The lock is an OS byte-range lock on ``<output>.lock`` beside the output,
+    so every process names the same file whatever its environment, and the lock ends with its process, even on a
+    crash, so a stale lock never blocks a retry. Held open, it also pins the output directory on Windows (a directory
+    with an open file cannot be renamed or replaced by a junction). A second assembly refuses OUTPUT_LOCKED."""
+    path = lock_path(real_out)
+    real_out.parent.mkdir(parents=True, exist_ok=True)
+    _not_approved(path.parent.resolve() / path.name, "output lock")
+    refuse(not path.is_symlink() and not (path.exists() and not path.is_file()), "SELF_SIGNED",
+           "the output lock must be a plain file")
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
     try:
         try:
@@ -907,15 +1000,17 @@ def output_lock(real_out: Path):
         os.close(fd)   # closing the handle releases the lock
 
 
-def publish(real_out: Path, doc: dict) -> None:
-    """Atomic: a fresh, exclusively created staging file in the resolved output directory, then one replace."""
-    real_out.parent.mkdir(parents=True, exist_ok=True)
-    parent = real_out.parent.resolve()
+def publish(real_out: Path, doc: dict, proven_dir: tuple[int, int]) -> None:
+    """Atomic: a fresh, exclusively created staging file in the output directory proven under the lock (re-proven
+    before the staging file is created and again before the replace), then one replace."""
+    _same_dir(real_out, proven_dir)
+    parent = real_out.parent
     _not_approved(parent / real_out.name, "output")
     fd, staging = tempfile.mkstemp(prefix=".preview-matrix-", suffix=".partial", dir=str(parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(doc, indent=2) + "\n")
+        _same_dir(real_out, proven_dir)
         os.replace(staging, parent / real_out.name)
     except BaseException:
         try:
@@ -960,13 +1055,22 @@ def _challenge_path(evidence: Path, session: str) -> Path:
     return evidence / (session + CHALLENGE_SUFFIX)
 
 
-def load_nonce(evidence: Path, session: str, request_sha: str, binding_sha: str) -> str:
+def request_instance(request: Path) -> str:
+    """Which request a challenge was issued for, beyond its bytes: two scanner state roots can hold byte-identical
+    request.json and binding.json, so the challenge also binds the resolved request directory (as a hash: no path is
+    written anywhere)."""
+    text = os.path.normcase(str(request.resolve()))
+    return hashlib.sha256(b"mlvapp.preview-request-dir.v1\0" + text.encode("utf-8")).hexdigest()
+
+
+def load_nonce(evidence: Path, session: str, request_sha: str, binding_sha: str, request_dir_sha: str) -> str:
     path = _challenge_path(evidence, session)
     doc, _ = _read_json_bytes(path, "UNCHALLENGED", f"{session} challenge")
     refuse(doc.get("schema") == CHALLENGE_SCHEMA and doc.get("session") == session and isinstance(doc.get("nonce"), str)
            and HEX32.fullmatch(doc["nonce"]) is not None, "UNCHALLENGED", f"{session} challenge is malformed")
-    refuse(doc.get("request_sha256") == request_sha and doc.get("binding_sha256") == binding_sha, "STALE_EVIDENCE",
-           f"{session} was challenged for another request, attempt or binding")
+    refuse(doc.get("request_sha256") == request_sha and doc.get("binding_sha256") == binding_sha
+           and doc.get("request_dir_sha256") == request_dir_sha, "STALE_EVIDENCE",
+           f"{session} was challenged for another request, attempt, binding or request directory")
     return doc["nonce"]
 
 
@@ -995,24 +1099,33 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     refuse(why is None, "LATE_CHALLENGE", why or "")
     nonce = secrets.token_hex(16)
     doc = {"schema": CHALLENGE_SCHEMA, "session": session, "nonce": nonce, "request_sha256": request_sha,
-           "binding_sha256": binding_sha}
+           "binding_sha256": binding_sha, "request_dir_sha256": request_instance(request)}
     path = _challenge_path(real, session)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
-    except FileExistsError:
-        raise Refusal("BAD_EVIDENCE", f"{session} was already issued a challenge") from None
+    refuse(not os.path.lexists(path), "BAD_EVIDENCE", f"{session} was already issued a challenge")
+    # written and synced under a private staging name, checked, and only then given its name with one atomic link
+    # that never replaces: a failed write or a late result never leaves a challenge behind, so a retry starts clean
+    # (a staging file a crash leaves behind is an unknown evidence entry, refused by assemble, never a challenge)
+    fd, staging = tempfile.mkstemp(prefix="." + session + ".", suffix=".issuing", dir=str(real))
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write((json.dumps(doc) + "\n").encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
         why = late()
-        # a result or the session's evidence appeared while issuing: the challenge would postdate it, so withdraw it
         refuse(why is None, "LATE_CHALLENGE", f"while the challenge was issued: {why}")
-    except BaseException:
+        try:
+            os.link(staging, path)
+        except FileExistsError:
+            raise Refusal("BAD_EVIDENCE", f"{session} was already issued a challenge") from None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(staging)
+    why = late()
+    if why is not None:
+        # a result or the session's evidence appeared in the instant of the link: withdraw the challenge
         with contextlib.suppress(OSError):
             os.unlink(path)
-        raise
+        raise Refusal("LATE_CHALLENGE", f"while the challenge was issued: {why}")
     return nonce
 
 
@@ -1028,31 +1141,65 @@ def _read_sessions(evidence: Path) -> tuple[list[dict], list[dict], list]:
     The directory holds only <session>.jsonl and <session>.jsonl.challenge.json, both spelled exactly (lower case). Any
     other entry -- another case or extension, a stray file, a directory -- is refused and claims every cell, never
     skipped. A link, a second name, or a file resolving outside the directory or under approved is never read."""
-    sessions, refusals, other_claims = [], [], []
+    sessions, refusals, other_claims, other_pids = [], [], [], []
     real = evidence.resolve()
-    for path in sorted(real.iterdir()):
-        if CHALLENGE_NAME.fullmatch(path.name):
-            continue      # read by load_nonce for its own session only
+    entries = sorted(real.iterdir())
+    present = {p.name for p in entries}
+
+    def unusable(name: str, code: str, detail: str, claims, pid=None) -> None:
+        refusals.append({"session": name, "code": code, "detail": detail})
+        other_claims.append(claims)
+        other_pids.append(pid)
+
+    for path in entries:
         name = _safe_name(path.name)
+        challenge = CHALLENGE_NAME.fullmatch(path.name)
+        if challenge:
+            # a challenge is read by load_nonce for its own session; here it must be a plain file whose session exists
+            try:
+                _plain_stat(path, "UNREADABLE", "a challenge file")
+            except Refusal as r:
+                unusable("<challenge>", r.code, str(r), ALL_CELLS)
+                continue
+            session_name = path.name[:-len(CHALLENGE_SUFFIX)]
+            if session_name not in present:
+                unusable(session_name, "ORPHAN_CHALLENGE",
+                         f"ORPHAN_CHALLENGE: {session_name} was challenged but left no evidence", _role_cells(session_name))
+            continue
         try:
             refuse(SESSION_NAME.fullmatch(path.name) is not None, "UNKNOWN_EVIDENCE",
                    "an evidence directory entry is not a session file or its challenge")
             raw = _read_plain(path, "UNREADABLE", "an evidence file")
         except Refusal as r:
-            refusals.append({"session": name, "code": r.code, "detail": str(r)})
-            other_claims.append(ALL_CELLS)
+            unusable(name, r.code, str(r), ALL_CELLS)
             continue
         except OSError as exc:
-            refusals.append({"session": name, "code": "UNREADABLE", "detail": f"UNREADABLE: errno={exc.errno}"})
-            other_claims.append(ALL_CELLS)
+            unusable(name, "UNREADABLE", f"UNREADABLE: errno={exc.errno}", ALL_CELLS)
             continue
         try:
             sessions.append(parse_session(path.name, raw))
         except SHAPE_ERRORS as exc:
             r = _shape(exc)
-            refusals.append({"session": name, "code": r.code, "detail": str(r)})
-            other_claims.append(claims_from_raw(raw) if SESSION_NAME.fullmatch(path.name) else ALL_CELLS)
-    return sessions, refusals, other_claims
+            unusable(name, r.code, str(r), claims_from_raw(raw), _pid_from_raw(raw))
+    return sessions, refusals, other_claims, other_pids
+
+
+def _role_cells(session_name: str) -> frozenset:
+    """The cells a session of this name would claim: the five main modes, or the no-readback arm, at its scale."""
+    m = SESSION_NAME.fullmatch(session_name)
+    scale = int(m.group(2))
+    modes = ("no-readback",) if m.group(1) == "noreadback" else MAIN_MODES
+    return frozenset((scale, mode) for mode in modes)
+
+
+def _pid_from_raw(raw: bytes):
+    """The pid in an unusable file's first line, or None when it cannot be read (then no arm can prove it is alone)."""
+    try:
+        head = _loads(raw.split(b"\n", 1)[0].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    pid = head.get("pid") if isinstance(head, dict) else None
+    return pid if type(pid) is int else None
 
 
 def run(args, footage_table=None) -> int:
@@ -1063,15 +1210,17 @@ def run(args, footage_table=None) -> int:
         # identity is re-proven under the lock, then the earlier result is removed: whatever happens next, a stale
         # result never survives a rerun, and no other assembly can publish into this output until this one has
         real_out = _check_out(real_out, files + parts, dirs)
+        proven_dir = _ident(os.stat(real_out.parent))
         if real_out.exists():
+            _same_dir(real_out, proven_dir)
             try:
                 os.unlink(real_out)
             except OSError as exc:
                 raise Refusal("OUTPUT_LOCKED", f"the earlier output cannot be removed (errno={exc.errno})") from None
-        return _run_locked(args, real_out, footage_table)
+        return _run_locked(args, real_out, footage_table, proven_dir)
 
 
-def _run_locked(args, real_out: Path, footage_table) -> int:
+def _run_locked(args, real_out: Path, footage_table, proven_dir: tuple[int, int]) -> int:
     base = {"schema": OUTPUT_SCHEMA, "status": "refused", "running": False, "preview": [], "refusals": []}
     try:
         _not_approved(args.evidence, "evidence")
@@ -1088,14 +1237,16 @@ def _run_locked(args, real_out: Path, footage_table) -> int:
         refuse(set(clips) == set(SLOTS) and clips["A"]["clip_id"] != clips["B"]["clip_id"]
                and clips["A"]["token"] != clips["B"]["token"], "CLIP_REUSE",
                "the matrix needs two different consented clips in slots A and B")
-        sessions, refusals, other_claims = _read_sessions(args.evidence)
+        sessions, refusals, other_claims, other_pids = _read_sessions(args.evidence)
+        request_dir_sha = request_instance(args.request)
         nonces = {}
         for s in sessions:
             try:
-                nonces[s["name"]] = load_nonce(args.evidence.resolve(), s["name"], request_sha, binding_sha)
-            except Refusal:
-                pass   # assemble refuses the session as UNCHALLENGED or STALE_EVIDENCE through its missing nonce
-        rows, more = assemble(sessions, binding, host, clips, nonces, other_claims)
+                nonces[s["name"]] = load_nonce(args.evidence.resolve(), s["name"], request_sha, binding_sha,
+                                               request_dir_sha)
+            except Refusal as r:
+                nonces[s["name"]] = r     # assemble refuses that session alone, with this reason
+        rows, more = assemble(sessions, binding, host, clips, nonces, other_claims, other_pids)
     except (Refusal, OSError, subprocess.SubprocessError, UnicodeDecodeError) + SHAPE_ERRORS as exc:
         if isinstance(exc, Refusal):
             r = exc
@@ -1104,7 +1255,7 @@ def _run_locked(args, real_out: Path, footage_table) -> int:
         else:
             r = Refusal("BAD_INPUT", f"input refused ({type(exc).__name__})")
         base["refusals"].append({"code": r.code, "detail": str(r)})
-        publish(real_out, base)
+        publish(real_out, base, proven_dir)
         print("REFUSED " + str(r), file=sys.stderr)
         return 1
     refusals += more
@@ -1115,7 +1266,7 @@ def _run_locked(args, real_out: Path, footage_table) -> int:
                       for s, c in sorted(clips.items())},
                evidence=[{"file": s["name"], "sha256": s["sha256"]} for s in sessions],
                preview=rows, refusals=refusals)
-    publish(real_out, doc)
+    publish(real_out, doc, proven_dir)
     for r in refusals:
         print("REFUSED " + r["detail"], file=sys.stderr)
     print(f"preview matrix: {len(rows)}/24 rows proven, status={doc['status']}")

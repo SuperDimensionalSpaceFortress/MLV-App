@@ -550,7 +550,9 @@ class NegativeControlTests(unittest.TestCase):
 
     def test_stale_frame_after_seek(self):
         world = good_world()
-        presents(find(world, "main-s2.jsonl"), "seek")[0]["frame"] = 12
+        stale = presents(find(world, "main-s2.jsonl"), "seek")[0]
+        stale["frame"] = 12
+        stale["digest"]["sha256"] = pixels(A, 12, 1)       # a stale frame shows its own pixels
         self.refused(world, "STALE_PRESENT", 2, "seek")
 
     def test_seek_target_never_presented(self):
@@ -937,7 +939,8 @@ class CommandLineTests(unittest.TestCase):
         for s in world:
             (ev / (s.name + gpm.CHALLENGE_SUFFIX)).write_text(json.dumps({
                 "schema": gpm.CHALLENGE_SCHEMA, "session": s.name, "nonce": nonce_for(s.name),
-                "request_sha256": request_sha, "binding_sha256": binding_sha}))
+                "request_sha256": request_sha, "binding_sha256": binding_sha,
+                "request_dir_sha256": gpm.request_instance(req)}))
 
     def argv(self, tmp, req, ev, out, b_id="M16-1456"):
         return ["assemble", "--request", str(req), "--evidence", str(ev), "--clip", f"A=M16-1243={tmp / 'a.bin'}",
@@ -1008,7 +1011,8 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, out))[0], 1)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["preview"], [])
-            self.assertIn("UNCHALLENGED", {r["code"] for r in doc["refusals"]})
+            # the challenge's own reason is reported (r2 pass-4 A10), not a generic UNCHALLENGED
+            self.assertIn("STALE_EVIDENCE", {r["code"] for r in doc["refusals"]})
 
     def test_P2_A5_malformed_claims_publish_a_typed_refusal(self):
         for field in ("phase", "requested_scale"):
@@ -1199,7 +1203,9 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(self.run_quiet(self.argv(tmp, req, ev, scratch / "matrix.txt"))[0], 0)
             self.assertEqual(ref.read_text(), "REFERENCE")
             self.assertEqual((scratch / "matrix.tmp").read_text(), "REFERENCE")
-            self.assertEqual(sorted(p.name for p in scratch.iterdir()), ["matrix.json", "matrix.tmp", "matrix.txt"])
+            # no staging file is left; each output keeps its <output>.lock beside it (an OS lock, released on exit)
+            self.assertEqual(sorted(p.name for p in scratch.iterdir()),
+                             ["matrix.json", "matrix.json.lock", "matrix.tmp", "matrix.txt", "matrix.txt.lock"])
             try:
                 (scratch / "alias.json").symlink_to(tmp / "elsewhere.json")
             except OSError:
