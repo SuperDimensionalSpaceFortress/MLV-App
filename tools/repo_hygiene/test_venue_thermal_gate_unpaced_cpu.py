@@ -473,7 +473,8 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertEqual((row["startHeatGate"], b["thermalWaits"]), ("ADMITTED_AFTER_WAIT", 1), row)
         self.assertRegex(self.log(), r"decision=ADMITTED_AFTER_WAIT .* uncounted=False legClass=unpaced-cpu\r?\n", "r2 (fable r1 H2): the soft-hyphen spelling is classed as the cpu leg it runs as")
         runner = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
-        self.assertIn("@('cuda', 'cpu') | Where-Object { $_ -eq $be }", runner, "one canonical-name resolution in the class test, the single place every leg's backend is classified")
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A3 sibling): the same culture-aware -eq resolution, as a plain foreach (no pipeline a caller default can empty)
+        self.assertIn("foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $be) { $beCanon = $cb; break } }", runner, "one canonical-name resolution in the class test, the single place every leg's backend is classified")
 
     _tree_with_agent_idle = tvlb.VenueLeaseBatchRunnerTests._tree_with_agent_idle
     _patch_tree_runner = tvlb.VenueLeaseBatchRunnerTests._patch_tree_runner
