@@ -97,6 +97,10 @@ def profile_ok(p, gpu, sha, compressed, max_ms=None):
             raise ValueError('stage exceeds trial duration ' + k)
         require(stage.get('samples') in (None, 16) and ('samples' not in stage or stage['samples'] == 16), 'incomplete timing ' + k)
         require(type(value) in (int, float) and (type(value) is int or math.isfinite(value)) and 0 < value <= upper, 'invalid timing ' + k)
+    frame_total = p['stages']['frame_total_ms']['avg_ms']
+    require(p['stages']['llrawproc_dual_iso_ms']['avg_ms'] <= frame_total * 1.05 + 1e-6
+            and p['stages']['raw_read_decode_unpack_ms']['avg_ms'] <= frame_total * 1.05 + 1e-6,
+            'stage exceeds frame total')
 
 
 def _read_verified(path, expected_sha256):
@@ -169,10 +173,14 @@ def check_mesh(log):
 
 
 def check_oracles(log):
+    lines = log.splitlines()
+    require(not any(line.startswith('[FAIL]') for line in lines), 'failed oracle')
     for case in ORACLES:
-        require(log.splitlines().count('[PASS] DualIsoPipeline.' + case) == 1, 'oracle ' + case)
-    require(len(re.findall(r'^\[SUMMARY\] tests=2 assertions=[1-9]\d* skipped=0 failed=0$',
-                           log, re.M)) == 1, 'oracle summary')
+        require(lines.count('[PASS] DualIsoPipeline.' + case) == 1, 'oracle ' + case)
+    summaries = [line for line in lines if line.startswith('[SUMMARY] ')]
+    require(len(summaries) == 1
+            and re.fullmatch(r'\[SUMMARY\] tests=2 assertions=[1-9]\d* skipped=0 failed=0', summaries[0]) is not None,
+            'oracle summary')
 
 
 def check_preview(rows, baseline):
@@ -302,9 +310,9 @@ def check_modules(folder, binding, plan, row):
                     and struct.unpack('>II', raw_png[16:24]) == (row['display_width'], row['display_height'])
                     and hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
-    gpu_summary = gui.get('gpu_summary') or gui.get('log', {}).get('summary', {}).get('gpu_summary')
-    if row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
-        require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
+    gpu_summary = (gui.get('gpu_summary')
+                   or gui.get('log', {}).get('gpuSummary')
+                   or gui.get('log', {}).get('summary', {}).get('gpu_summary'))
     if isinstance(gpu_summary, dict):
         if row['cuda_frames'] > 0:
             cpu_frames = gpu_summary.get('cpu_frames', 0)
@@ -341,6 +349,13 @@ def check_modules(folder, binding, plan, row):
             and modules['scale'] == row['scale'] and modules['mode'] == row['mode']
             and modules['exe'] == app['sha256'].lower() == binding['exe']
             and app['embeddedCommit'] == plan['source'] and app['dirty'] == 0, 'preview process mismatch')
+    if 'display_hash' in row:
+        require(isinstance(capture.get('outputPath'), str) and bool(capture['outputPath']),
+                'missing preview screenshot path')
+        if row['cuda_frames'] > 0:
+            require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
+    elif row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
+        require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
     for key in ('dll', 'debayer'):
         require(modules[key] == binding[key] or (not row['cuda_frames'] and modules[key] is None),
                 'wrong preview module ' + key)
@@ -514,6 +529,8 @@ def assess(plan, folder):
         return 'repair', 'retain original failure and reproduce'
     if summary is not None:
         if summary['reason'] == 'NO_MEASUREMENT':
+            if _is_occupied_dir(folder):
+                return 'reconcile', 'occupied request directory'
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(summary['exitCode'] == 0 and summary['reason'] == 'OK' and
                 summary['measuredRows'] > 0, 'invalid baseline')
