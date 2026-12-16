@@ -2209,14 +2209,21 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # -cne: the id's "-lb<12 hex>" ending) and never for any batch's close job (Test-LeaseBatchCloseJobId returns before it). A why that is not that one string (padded, null,
         # an array, empty, spaced), names a job of THIS batch, or names a close job is a contradiction the writer cannot produce: no evidence, nothing ends
         # adversary-2db2556b.json A1, adversary-dbbb696e.json A1/A9: the id is an inbox file's base name, so it may hold spaces anywhere ("mix42 ba", "mix42 "), but never a
-        # character no file name has (\ / : * " < > |; '?' stays: the writer prints any non-ASCII byte as '?') and is never blank. The own-batch and close-job rules are read on
-        # the id with its outer spaces trimmed, so a padded spelling of this batch's job or of a close job is still no evidence (fails closed)
-        if (-not ($Rec.why -is [string] -and $Rec.why -cmatch '\Ajob=([\x20-\x7E]+)\z')) { return $null }
-        $jid = $Matches[1]
-        if ([string]::IsNullOrWhiteSpace($jid) -or $jid -cmatch '[\\/:*"<>|]') { return $null }
-        $jt = $jid.Trim(' ')
-        if ($jt -cmatch '-lb([0-9a-f]{12})\z' -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)) { return $null }
-        if ($jt -cmatch '\Alease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}\z') { return $null }
+        # character no file name has (\ / : * " < > |; '?' stays: the writer prints any non-ASCII byte as '?').
+        # r5 (adversary-1af4fe24.json A1-A3): the id is judged by the AGENT's own rules on the LITERAL id, never a trimmed one. The agent's id is $Job.BaseName less '.job'
+        # (Invoke-QueuedJob), untrimmed, and Get-LeaseBatchToken / Test-LeaseBatchCloseJobId read it as it is, so "leg-lb<this token> " (a space before .job.ps1) and
+        # " lease-batch-close-c-lb<other>" are ordinary gated jobs of no batch and end the lease as other-job (A1). Its characters are any a file name may hold: the writer's
+        # ConvertTo-Json escapes U+0085, U+2028 and U+2029 (and a control character) as ASCII \u text, so its '?' replacement leaves them and the JSON read hands them back;
+        # only C0 controls and \ / : * " < > | are refused (A2). It is never empty (Sync-LeaseBatchForJob's -JobId is Mandatory: an empty id fails at binding; an id of spaces
+        # binds), and "<id>.job.ps1" fits one file name component (255 UTF-16 units on NTFS, as Get-MaxNameComponent reads it: the id is at most 247; the writer's '?' for a
+        # non-ASCII unit keeps the length) (A3)
+        if (-not ($Rec.why -is [string] -and $Rec.why.StartsWith('job=', [StringComparison]::Ordinal))) { return $null }
+        $jid = $Rec.why.Substring(4)
+        if ($jid.Length -lt 1 -or $jid.Length -gt (255 - '.job.ps1'.Length) -or $jid -cmatch '[\x00-\x1F\\/:*"<>|]') { return $null }
+        # the agent's two regexes, verbatim (ultra-magnus-agent.ps1 Get-LeaseBatchToken, Test-LeaseBatchCloseJobId); '$' there also matches before a final newline, which the
+        # control-character rule above has already refused
+        if ($jid -cmatch '-lb([0-9a-f]{12})$' -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)) { return $null }
+        if ($jid -cmatch '^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$') { return $null }
     }
     $Rec
 }
@@ -2325,6 +2332,7 @@ function Set-BatchLeaseIdleEnded($B, $Ie, [string]$LegName, [string]$DetailTail,
     if ($null -ne $script:leaseEnd -and $null -ne $script:leaseStartUtc -and $script:leaseEnd -lt $script:leaseStartUtc) { $script:leaseEnd = $script:leaseStartUtc; $B.leaseEndUtc = $script:leaseEnd.ToString('o') }
     $what = "the agent released lease $($B.leaseId) as idle (endedUtc=$($Ie.endedUtc) heldSec=$($Ie.heldSec) why=$($Ie.why)) $DetailTail"
     $B.endReason = 'LEASE_IDLE_ENDED'
+    $script:agentEndTyped = $Ie   # r5 (adversary-1af4fe24.json A4): the record this end was typed from, attached at the close as it is
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (sol r3b A4 sibling): the agent's text stays on one physical line, in the detail and the line, as Set-BatchLeaseAgentEnded's
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
     $g = @{}; foreach ($k in 'endedUtc', 'heldSec') { $g[$k] = ([string]$Ie.$k) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' }
@@ -2369,9 +2377,10 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     if ($null -ne $script:leaseEnd -and $null -ne $script:leaseStartUtc -and $script:leaseEnd -lt $script:leaseStartUtc) { $script:leaseEnd = $script:leaseStartUtc; $B.leaseEndUtc = $script:leaseEnd.ToString('o') }
     # the agent's instant as ISO UTC (ConvertFrom-Json hands a DateTime back, which interpolates in a culture format with no zone and no fraction); as published when unreadable
     $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { $f.endedUtc })
-    $rel = $(if ($released) { "release=confirmed wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)" } else { "release UNCONFIRMED (wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)): the venue may still be held, the lease's end is not moved" })
+    $rel = $(if ($released) { "release=confirmed wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)" } else { "release UNCONFIRMED (wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)): the venue may still be held, the agent's endedUtc does not move the lease's end" })
     $what = "the agent ended lease $($B.leaseId) (endReason=$($f.endReason) endedUtc=$aeText heldSec=$($f.heldSec) why=$($f.why); $rel) $DetailTail"
     $B.endReason = $cls
+    $script:agentEndTyped = $Ae   # r5 (adversary-1af4fe24.json A4): the record this end was typed from, attached at the close as it is
     # r4 (sol r3b A4): the WHOLE detail is one physical line, the text it is appended to too (an off-lease leg's $leaseWhy carries the leg result's raw leaseId, slotContinuity
     # and error ahead of the sanitized tail)
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
@@ -2871,6 +2880,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
     $op = $null; $leaseStartUtc = $null; $openSubmitUtc = $null; $openLive = $null; $cr = $null; $inFlightLeg = $null
     $openSubmitTs = 0L; $openResultTs = $null   # r4 (adversary r4 A1): monotonic instants of the open's submit and of its result's return (the idle anchor, Get-AgentJobEndTs)
     $script:agentEndReadUtc = $null   # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: per batch (Get-LeaseAgentEnd's read instant, Set-BatchLeaseAgentEnded's clamp bound)
+    $script:agentEndTyped = $null     # r5 (adversary-1af4fe24.json A4): per batch, the agent record this batch's end was typed from (the close attaches it, never a later read)
     # r5 (key3 F1): the try opens IMMEDIATELY after the keeper starts, so every throw from here on ends with the keeper stopped, the claim released and the batch
     # receipt written (the finally), and as a typed exit 12 (the catch). A throw outside it left the keeper runspace renewing the claim of a process that had died.
     try {
@@ -3583,7 +3593,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $b.closeJobId = "lease-batch-close-$stamp-lb$token"
             $cl = Submit-AgentJob $b.closeJobId "Write-Output 'LEASE_BATCH_CLOSE token=$token'" 60 300
             $b.closeOutcome = $cl.outcome
-            if ($b.leaseId) {
+            # r5 (adversary-1af4fe24.json A4): a batch whose end was typed from an agent record attaches THAT record, never a second read of the receipt: a file that changed
+            # in between (gone: ABSENT; another usable line first: demoted) attached evidence that contradicted the typed end
+            if ($null -ne $script:agentEndTyped) { $b.agent = $script:agentEndTyped }
+            elseif ($b.leaseId) {
                 # r4 (adversary-dbbb696e.json A2): the attached record is the first line Test-LeaseAgentEndUsable accepts (the one the batch's end was typed from), else the
                 # first line, as on base
                 $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $token -LeaseId $b.leaseId -All

@@ -1777,11 +1777,17 @@ function Read-VenueLeaseBatchReceipt {
     #>
     param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [switch]$All)
     $path = $AgentShare.TrimEnd('\') + '\logs\lease-batch-' + $Token + '.jsonl'
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllLines($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
-    # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r5 (adversary-1af4fe24.json A5): the worker stamps the instant ReadAllLines returned (this host's clock, the same process) as
+    # its FIRST output, before any line, so the stamp is taken on the read's own thread: never after the caller's wake, EndInvoke and the worker's disposal, where a caller
+    # descheduled after the answer moved the clamp bound past the read
+    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $l = [IO.File]::ReadAllLines($args[0]); [DateTime]::UtcNow; $l } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
+    # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock.
+    # r5 (A5): the worker's own stamp when it gave one; this caller's clock only for an answer with no read in it (no answer, or the file absent)
     $readUtc = [DateTime]::UtcNow
+    $vals = @($r.value)
+    if ($r.answered -and $vals.Count -gt 0 -and $vals[0] -is [DateTime]) { $readUtc = [DateTime]$vals[0]; $vals = @($vals | Select-Object -Skip 1) }
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; records = @(); readUtc = $readUtc; error = $r.error } }
-    $lines = @($r.value | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    $lines = @($vals | ForEach-Object { [string]$_ } | Where-Object { $_ })
     if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); readUtc = $readUtc; error = $null } }
     $found = [System.Collections.Generic.List[object]]::new()
     foreach ($line in $lines) {

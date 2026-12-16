@@ -462,6 +462,18 @@ if ($JobId -like 'lease-batch-close-*') {
     # r5b: the cancel files already present when the close was submitted
     Add-Content -LiteralPath (Join-Path $AgentShare 'fake-close-cancels.txt') -Value ("{0} {1}" -f $JobId, (@(Get-ChildItem -LiteralPath (Join-Path $AgentShare 'cancel') -Filter '*.cancel' -Name) -join ','))
     if ((Pick $env:FAKE_CLOSE_MODES $c 'ok') -eq 'timeout') { throw "UNRESOLVED: $JobId (fake) was not taken by the agent before -MaxQueueWaitSec" }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r5 (adversary-1af4fe24.json A4): FAKE_CLOSE_RECEIPT per close: keep (default) | absent (the receipt file is gone after the
+    # batch's end was typed and before the close-time read) | demoted (it now holds one usable demoted line for the same lease)
+    $crm = (Pick $env:FAKE_CLOSE_RECEIPT $c 'keep')
+    if ($crm -ne 'keep' -and $JobId -match '-lb([0-9a-f]{12})$') {
+        $rf = Join-Path (Join-Path $AgentShare 'logs') "lease-batch-$($Matches[1]).jsonl"
+        $old = $(if (Test-Path -LiteralPath $rf) { @(Get-Content -LiteralPath $rf | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() })
+        Remove-Item -LiteralPath $rf -Force -ErrorAction SilentlyContinue
+        if ($crm -eq 'demoted' -and $old.Count -gt 0) {
+            Set-Content -LiteralPath $rf -Value (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $old[0].token; leaseId = $old[0].leaseId; endReason = 'demoted'; why = '99s between successful renews'; endedUtc = '2026-12-15T07:21:09.0000000Z'; wrapperRc = '0'; releaseRc = '0' }) | ConvertTo-Json -Compress)
+        }
+        return [pscustomobject]@{ jobId = $JobId; exitCode = 0; endedUtc = $now.ToString('o'); admission = [pscustomobject]@{ label = 'exempt-light' }; stdout = 'LEASE_BATCH_CLOSE' }
+    }
     $logs = Join-Path $AgentShare 'logs'
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
     if ($st.token -eq $token) {
@@ -2212,16 +2224,23 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # -cne) and never for any batch's close job (Test-LeaseBatchCloseJobId returns first). A padded, null, array, empty or spaced why, this batch's job, and any close job
         # id are no evidence: nothing ends. A foreign job and another batch's ordinary job still type FOREIGN_JOB_IN_LEASE.
         tok = "0123456789ab"
+        # r5 (adversary-1af4fe24.json A1): the agent reads its id LITERALLY (no trim), so "leg-lb<tok> " (a space before .job.ps1) is no job of this batch and
+        # " lease-batch-close-..." / "lease-batch-close-... " no close job: genuine other-job ends. A2: a JSON-escaped U+2028 / U+2029 / U+0085 (and DEL) is a file-name
+        # character the writer hands back. A3: "<id>.job.ps1" over 255 characters is no file name. An id of spaces binds the agent's Mandatory -JobId; an empty one does not.
         cases = {
-            "padded": (f"job=leg-lb{tok} ", None), "lead_space": (" job=mix42-ba-picture106-02a08be", None), "null": (None, None), "array": ([f"job=leg-lb{tok}"], None),
+            "padded": (f"job=leg-lb{tok} ", "FOREIGN_JOB_IN_LEASE"), "lead_space": (" job=mix42-ba-picture106-02a08be", None), "null": (None, None), "array": ([f"job=leg-lb{tok}"], None),
+            "a1_lead_close": ("job= lease-batch-close-c-lbffffffffffff", "FOREIGN_JOB_IN_LEASE"),
+            "a2_u2028": ("job=mix 42", "FOREIGN_JOB_IN_LEASE"), "a2_u2029": ("job=mix 42", "FOREIGN_JOB_IN_LEASE"), "a2_u0085": ("job=mix\u008542", "FOREIGN_JOB_IN_LEASE"),
+            "a2_del": ("job=mix\u007f42", "FOREIGN_JOB_IN_LEASE"), "a2_nonascii": ("job=mixé42", "FOREIGN_JOB_IN_LEASE"), "a2_nul": ("job=mix\u000042", None),
+            "a3_248": ("job=" + "a" * 248, None), "a3_247": ("job=" + "a" * 247, "FOREIGN_JOB_IN_LEASE"),
             "array_foreign": (["job=mix42-ba-picture106-02a08be"], None), "empty": ("job=", None), "nojob": ("mix42-ba-picture106-02a08be", None),
             # adversary-2db2556b.json A1: an inbox job "mix42 ba.job.ps1" is a genuine foreign job (a space inside the id); padding at either end is not
             "spaced": ("job=mix42 ba", "FOREIGN_JOB_IN_LEASE"), "one_char": ("job=x", "FOREIGN_JOB_IN_LEASE"), "spaced_own": (f"job=leg a-lb{tok}", None),
             # adversary-dbbb696e.json A1: an inbox file "mix42 .job.ps1" gives the id "mix42 " (a space at either end is a genuine foreign job); A9: a character no file name
             # has (/ \ : * " < > |) or a blank id is not; a padded spelling of this batch's job or of a close job stays no evidence (read on the trimmed id)
             "lead_space_id": ("job= mix42", "FOREIGN_JOB_IN_LEASE"), "trail_space_id": ("job=mix42 ", "FOREIGN_JOB_IN_LEASE"), "qmark": ("job=mix?42", "FOREIGN_JOB_IN_LEASE"),
-            "slash": ("job=alpha/beta", None), "backslash": ("job=alpha\\beta", None), "colon": ("job=c:x", None), "pipe": ("job=a|b", None), "blank": ("job=   ", None),
-            "lead_pad_own": (f"job= leg-lb{tok}", None), "pad_close": ("job=lease-batch-close-c-lbffffffffffff ", None),
+            "slash": ("job=alpha/beta", None), "backslash": ("job=alpha\\beta", None), "colon": ("job=c:x", None), "pipe": ("job=a|b", None), "blank": ("job=   ", "FOREIGN_JOB_IN_LEASE"),
+            "lead_pad_own": (f"job= leg-lb{tok}", None), "pad_close": ("job=lease-batch-close-c-lbffffffffffff ", "FOREIGN_JOB_IN_LEASE"),
             "own_close": (f"job=lease-batch-close-20261215T071214Z-lb{tok}", None), "other_close": ("job=lease-batch-close-c-lbffffffffffff", None),
             "own": (f"job=dve-leg-a-lb{tok}", None), "tab": ("job=mix42\tba", None),
             "foreign": ("job=mix42-ba-picture106-02a08be", "FOREIGN_JOB_IN_LEASE"), "other_token": ("job=dve-leg-a-lbffffffffffff", "FOREIGN_JOB_IN_LEASE"),
@@ -2262,7 +2281,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "schema_then_valid": [ln(schema="other.v1"), ln()],
             "own_then_valid": [ln(why=f"job=dve-leg-a-lb{tok}"), ln()],
             "array_then_valid": [ln(endReason=["other-job"]), ln()],
-            "padded_then_demoted": [ln(why=f"job=leg-lb{tok} "), ln(endReason="demoted")],
+            "padded_then_demoted": [ln(why=f"job= leg-lb{tok}"), ln(endReason="demoted")],
             "rejected_only": [ln(schema="other.v1"), ln(why=f"job=dve-leg-a-lb{tok}")],
             "valid": [ln()],
         }
@@ -2327,6 +2346,100 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         end = [l for l in self._log_lines() if " BATCH_END batch=1 " in l]
         self.assertEqual(len(end), 1, self._log_lines())
         self.assertIn(" agentEnd=other-job", end[0])
+
+    def test_foreign_job_admit_r5_adv10_a4_the_close_attaches_the_typed_record_when_the_receipt_changed(self) -> None:
+        # adversary-1af4fe24.json A4: the batch end is typed from the probe's read (other-job), then the receipt file disappears (or holds a usable demoted line) before the
+        # close-time read. The close re-read the file and attached {state: ABSENT} (BATCH_END agentEnd= empty) or the demoted record (agentEnd=demoted) beside
+        # FOREIGN_JOB_IN_LEASE. The attached record is the one the end was typed from.
+        for mode in ("absent", "demoted"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], **{**self.FJ_R1, "FAKE_CLOSE_RECEIPT": f"{mode},keep"})
+                b1, _b2 = self._assert_agent_end_then_leg_in_next_batch(r, "FOREIGN_JOB_IN_LEASE", self.FJ_R1_LEASE)
+                self.assertEqual((b1["agent"].get("endReason"), b1["agent"].get("why"), b1["agent"].get("endedUtc")),
+                                 ("other-job", "job=mix42-ba-picture106-02a08be", "2026-12-15T07:21:07.078Z"), b1["agent"])
+                end = [l for l in self._log_lines() if " BATCH_END batch=1 " in l]
+                self.assertEqual(len(end), 1, self._log_lines())
+                self.assertIn(" agentEnd=other-job", end[0])
+
+    def test_foreign_job_admit_r5_adv10_a5_the_read_instant_is_stamped_by_the_read_not_after_the_callers_wake(self) -> None:
+        # adversary-1af4fe24.json A5: Read-VenueLeaseBatchReceipt took readUtc after Invoke-VenueBoundedRead returned (its wake, EndInvoke and the worker's disposal), so a
+        # caller descheduled after the worker answered moved the clamp bound past the read. The bounded read is wrapped (in the module's own scope) to stall 400 ms after it
+        # returns: readUtc is no later than that return, for a FOUND read through the REAL reader from a receipt file.
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        (case / "share" / "logs").mkdir(parents=True)
+        tok = "0123456789ab"
+        (case / "share" / "logs" / f"lease-batch-{tok}.jsonl").write_text(json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job",
+                                                                                    "why": "job=x", "endedUtc": "2026-12-15T07:05:03.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) + "\n", encoding="ascii")
+        script = (
+            f"$m = Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking -PassThru\n"
+            "& $m { $script:origRead = ${function:Invoke-VenueBoundedRead}\n"
+            "  function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec) $r = & $script:origRead -ScriptText $ScriptText -Argument $Argument -TimeoutSec $TimeoutSec; $script:innerUtc = [DateTime]::UtcNow; [Threading.Thread]::Sleep(400); $r } }\n"
+            f"$ar = Read-VenueLeaseBatchReceipt -AgentShare '{psq(case / 'share')}' -Token '{tok}' -LeaseId 'L1' -All\n"
+            "$inner = & $m { $script:innerUtc }\n"
+            "[ordered]@{ state = $ar.state; n = @($ar.records).Count; readType = $ar.readUtc.GetType().Name; readNotAfterReturn = ($ar.readUtc -le $inner); lagMs = [int]($ar.readUtc - $inner).TotalMilliseconds } | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual((got["state"], got["n"], got["readType"], got["readNotAfterReturn"]), ("FOUND", 1, "DateTime", True), got)
+
+    @staticmethod
+    def _r5_other_job_oracle(why: str, tok: str) -> bool:
+        # the agent's identity rules on the LITERAL id (ultra-magnus-agent.ps1 Invoke-QueuedJob, Sync-LeaseBatchForJob, Get-LeaseBatchToken, Test-LeaseBatchCloseJobId): a
+        # receipt the writer can produce for a gated job of another batch. Python's '$' matches before a final newline as .NET's does.
+        if not why.startswith("job="):
+            return False
+        jid = why[4:]
+        if not jid or len(jid) + len(".job.ps1") > 255 or any(ord(c) < 0x20 or c in '\\/:*"<>|' for c in jid):
+            return False
+        m = re.search(r"-lb([0-9a-f]{12})$", jid)
+        if m and m.group(1) == tok:
+            return False
+        return re.match(r"^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$", jid) is None
+
+    def test_foreign_job_admit_r5_adv10_a1_a3_the_other_job_id_rule_is_the_agents_differential(self) -> None:
+        # adversary-1af4fe24.json A1-A3 (FIX-ROUND-CLASS-SWEEP-1 item 4): generated other-job why values (spaces at either end and inside, this batch's and another batch's
+        # suffix, close-job prefixes, file-name-illegal and control characters, U+0085/U+2028/U+2029/DEL/non-ASCII, '?', lengths around the 247-character bound) go through the
+        # receipt line as the agent's writer would publish it (JSON with ASCII escapes) and Get-LeaseAgentEnd, checked against the agent-rule oracle above.
+        import random
+        rnd = random.Random(110605)
+        tok = "0123456789ab"
+        parts = ["mix42", "leg", " ", "  ", "a", "-", ".", "_", "?", "\u2028", "\u2029", "\u0085", "\u007f", "\u00e9", "\t", "\n", "/", ":", "|", '"', "*", "<", "\\",
+                 f"-lb{tok}", "-lbffffffffffff", "lease-batch-close-c", "lease-batch-close-20261215T071214Z", "-lbFFFFFFFFFFFF"]
+        whys: list[str] = []
+        for _ in range(400):
+            k = rnd.randrange(0, 6)
+            jid = "".join(rnd.choice(parts) for _ in range(k))
+            if rnd.random() < 0.15:
+                jid = "a" * rnd.choice([245, 246, 247, 248, 249]) + rnd.choice(["", f"-lb{tok}", " "])
+            whys.append("job=" + jid if rnd.random() < 0.95 else jid)
+        for edge in (f"leg-lb{tok} ", f" leg-lb{tok}", " lease-batch-close-c-lbffffffffffff", "lease-batch-close-c-lbffffffffffff ", "lease-batch-close-c-lbffffffffffff",
+                     f"lease-batch-close-c-lb{tok}", "mix\u202842", "a" * 247, "a" * 248, "   ", "", f"leg-lb{tok}\n"):
+            whys.append("job=" + edge)
+        want = [self._r5_other_job_oracle(w, tok) for w in whys]
+        self.assertGreater(sum(want), 60)
+        self.assertGreater(len(want) - sum(want), 60)
+        lines = [json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job", "why": w,
+                             "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) for w in whys]
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
+        lf.write_text(json.dumps(lines), encoding="ascii")
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            f"$lines = [IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json\n"
+            "$AgentShare = 'X:\\none'; $res = [Collections.Generic.List[bool]]::new()\n"
+            "foreach ($l in $lines) { $script:line = [string]$l\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $r = $script:line | ConvertFrom-Json; [pscustomobject]@{ state = 'FOUND'; record = $r; records = @([pscustomobject]@{ record = $r; line = $script:line }); error = $null } }\n"
+            f"  $ae = Get-LeaseAgentEnd '{tok}' 'L1'\n"
+            "  $res.Add($null -ne $ae -and (Get-LeaseAgentEndClass $ae) -ceq 'FOREIGN_JOB_IN_LEASE') }\n"
+            "ConvertTo-Json -InputObject $res.ToArray() -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(len(got), len(whys))
+        bad = [(w, g, x) for w, g, x in zip(whys, got, want) if g != x]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(whys)} disagree with the agent-rule oracle")
 
     def test_foreign_job_admit_r4_adv9_a3_the_clamp_bound_is_the_readers_own_read_instant(self) -> None:
         # adversary-dbbb696e.json A3: the read instant was sampled after the lines were parsed, so a runner paused after the share read moved the bound past the read. The bound
