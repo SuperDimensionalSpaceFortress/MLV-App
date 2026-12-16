@@ -513,7 +513,7 @@ $script:VenueOwnerFootageModulePath = Join-Path $PSScriptRoot '..\bachelor\AttrC
 $script:VenueDualVenueRunnerPath = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
 # r5 (adversary 47e72337 A3): and the code and data each generator runs or reads by name during generation, outside the folder: the owner-clip resolver both run as a child
 # (playback-attr-3-cuda-job.ps1 :608/:758, export-stage-job.ps1 :547/:566), the verifier it imports (resolve_consented_clip.py :40) and the consent table both load by path
-# (resolve_consented_clip.py :42/:267, verify_consented_footage.py :39/:77), and for playback the venue table (playback-attr-3-cuda-job.ps1 :534). Hashed only.
+# (resolve_consented_clip.py :42/:267, verify_consented_footage.py :39/:77), and the venue table (playback-attr-3-cuda-job.ps1 :534; export through that template). Hashed only.
 $script:VenueConsentResolverPath = Join-Path $PSScriptRoot '..\..\gates\resolve_consented_clip.py'
 $script:VenueConsentVerifierPath = Join-Path $PSScriptRoot '..\..\gates\verify_consented_footage.py'
 $script:VenueConsentTablePath = Join-Path $PSScriptRoot '..\..\hooks\mlv-never-authorized.py'
@@ -522,7 +522,8 @@ $script:VenueTablePath = Join-Path $PSScriptRoot 'venues.json'
 # The smoke runner is read for playback (its declaration is judged) but is not in the digest: the generator reads it from git at -SourceCommit, not from this file.
 $script:VenueGeneratorContractKeys = @{
     playback = @('playback', 'timeBudgetModule', 'lengthGate', 'ownerFootage', 'consentResolver', 'consentVerifier', 'consentTable', 'venueTable')
-    export   = @('export', 'timeBudgetModule', 'lengthGate', 'playback', 'ownerFootage', 'dualVenueRunner', 'consentResolver', 'consentVerifier', 'consentTable')
+    # r5 (adversary pass 3c75e363 A1): export reads the venue table too (export-stage-job.ps1 :547/:559 run the playback template's table read)
+    export   = @('export', 'timeBudgetModule', 'lengthGate', 'playback', 'ownerFootage', 'dualVenueRunner', 'consentResolver', 'consentVerifier', 'consentTable', 'venueTable')
 }
 $script:VenueGeneratorHashOnlyKeys = @('ownerFootage', 'dualVenueRunner', 'consentResolver', 'consentVerifier', 'consentTable', 'venueTable')
 function Get-VenueGeneratorContractPaths {

@@ -2003,7 +2003,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         # r5 (adversary 47e72337 A3): then the resolver, its verifier, the consent table, and (playback) the venue table
         consent = [DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py", DV.parent.parent / "hooks" / "mlv-never-authorized.py"]
         extras = {"playback-attr-3-cuda-job.ps1": [bachelor / "AttrCudaOwnerFootage.psm1", *consent, DV / "venues.json"],
-                  "export-stage-job.ps1": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent]}
+                  "export-stage-job.ps1": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent,
+                                           DV / "venues.json"]}   # (r5 pass 3c75e363 A1)
 
         def digest(gen: str) -> str:
             files = [bachelor / gen, *shared, *extras[gen]]
@@ -2137,7 +2138,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         self.assertEqual(got["full"], "LEG_SPEC_INVALID", got)
         self.assertIn("DUAL_VENUE_QUALITY_MODE_CPU_ONLY", got["fullWhy"], got)
         self.assertEqual((got["ex"], got["pb"]), (got["exWant"], got["pbWant"]), got)
-        self.assertEqual(len(got["ex"]), 9)   # r5 (47e72337 A3): six, then the resolver, its verifier and the consent table
+        self.assertEqual(len(got["ex"]), 10)   # r5 (47e72337 A3; pass 3c75e363 A1): six, then the resolver, its verifier, the consent table and the venue table
         self.assertRegex(got["dEx"], r"^[0-9a-f]{64}$")
         self.assertEqual(got["dEx"], got["dExWant"])
 
@@ -2152,7 +2153,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         want = {"playback": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1",
                              *consent, DV / "venues.json"],
                 "export": [bachelor / "export-stage-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "playback-attr-3-cuda-job.ps1",
-                           bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent]}
+                           bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent, DV / "venues.json"]}
         for kind, files in want.items():
             with self.subTest(kind):
                 self.assertEqual([Path(p).resolve() for p in got[kind]], [f.resolve() for f in files])
@@ -2192,7 +2193,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         files = {"resolve_consented_clip.py": (tools / "gates" / "resolve_consented_clip.py", ("playback", "export")),
                  "verify_consented_footage.py": (tools / "gates" / "verify_consented_footage.py", ("playback", "export")),
                  "mlv-never-authorized.py": (tools / "hooks" / "mlv-never-authorized.py", ("playback", "export")),
-                 "venues.json": (DV / "venues.json", ("playback",))}
+                 # r5 pass 3c75e363 A1: the export generator reads the venue table too (export-stage-job.ps1 :547/:559 run the playback template's table read)
+                 "venues.json": (DV / "venues.json", ("playback", "export"))}
         for leaf, (path, kinds) in files.items():
             got = self.preflight(
                 f"$h = [IO.FileStream]::new('{path}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); $o = [ordered]@{{}}; "
