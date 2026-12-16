@@ -1991,7 +1991,8 @@ def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict],
     is refused, never skipped. Offline (`snapshot_ct` set), an item whose ids the fixture lacks is FRESHNESS_UNKNOWN when any of
     them was carried under another key on the drain's first-parent line after the snapshot (B2, A2): the drain may have published
     that version since. What offline CANNOT see: a card written onto the bus by hand after the snapshot under an id a tracked,
-    never-re-keyed item also carries; FACTORY_BUS_CLONE sees it, and the drain's own validator refuses it before any push.
+    never-re-keyed item also carries, whenever that item was committed; FACTORY_BUS_CLONE sees it, and the drain's own validator
+    refuses it before any push (pinned by test_a_card_hand_published_after_the_snapshot_is_the_clone_route_s_and_the_offline_limit_is_pinned).
     `ref` is resolved once, so every read is of one commit (A10). Unparseable items are other tests' business."""
     seen: dict[str, str] = {}
     problems: list[str] = []
@@ -2353,3 +2354,42 @@ def test_published_as_on_any_target_and_any_path_is_a_listed_retirement_or_refus
     problems = tracked_card_id_problems(mod, project, "HEAD", {}, set(), retired=RETIRED_CARDS, snapshot_ct=None)
     assert [p.split(" ")[0] for p in problems] == ["PUBLISHED_AS_NOT_A_LISTED_RETIREMENT"] and nested in problems[0]
     assert reads == [git(project, "rev-parse", "HEAD")]
+
+
+def test_a_card_hand_published_after_the_snapshot_is_the_clone_route_s_and_the_offline_limit_is_pinned(tmp_path):
+    """Adversary c101e679 A1 (DISTINGUISH, pinned): a tracked card committed at 1797200000 and, after the fixture's snapshot
+    (bus_committed_at), written onto the bus by hand with no `outbox:<key>` marker. The fixture predates that write, so offline
+    the guard is clean: no data it holds says otherwise, and the same is true of a card committed AFTER the snapshot, so the
+    commit time cannot be the dividing line. Failing closed on every card the fixture lacks would refuse every PR that files a
+    card, since a card reaches the bus only after its own merge. The clone route reads the bus tip and names the duplicate
+    (CARD_ID_ALREADY_ON_BUS) before any drain, and a drain-published copy (its key on the tip) stays clean."""
+    cfg = json.loads((REPO_ROOT / "doctrine-outbox.config.json").read_text(encoding="utf-8"))
+    project = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(project)], check=True, capture_output=True, text=True)
+    commit(project, {cfg["tool_rel"]: "# the tool\n", "doctrine-outbox.config.json": json.dumps(cfg),
+                     f"{cfg['outbox_dir']}/README.md": "# outbox\n"}, "init\n", env=dated(time.time() - 1797100000))
+    mod = load_tool(project / "doctrine-outbox.config.json")
+    probe_id = f"{mod.PROJECT}/sol-freshness-probe"
+    path = f"{cfg['outbox_dir']}/20261216-sol-freshness-probe.md"
+    commit(project, {path: f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n---\n"
+                           f"## {probe_id}\nrule: a rule.\n"}, "file it\n", env=dated(time.time() - 1797200000))
+    [it] = [i for i in mod.load_outbox_items(project, "HEAD") if i["path"] == path]
+    key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
+    meta = load_bus_card_ids_fixture()
+    assert probe_id not in meta["cards"] and meta["bus_committed_at"] > 1797200000
+
+    def codes(on_bus: dict, bus_keys: set, snapshot_ct: int | None) -> list[str]:
+        return [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, bus_keys, retired={},
+                                                                  snapshot_ct=snapshot_ct)]
+
+    offline = _bus_cards_on_record(mod, meta, "")
+    assert codes(offline[0], offline[1], offline[3]) == []   # the stated offline limit: the snapshot cannot hold a later write
+    fake_meta, bus = _fake_bus(meta)
+    bus.tip_text = bus.pinned + f"\n## {probe_id}\nrule: a rule, written by hand.\n"
+    bus.history += f"commit {'f' * 40}\n+## {probe_id}\n"
+    on_bus, bus_keys, _tip, snapshot_ct = _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    assert on_bus[probe_id] == {"keys": [], "first_in": "f" * 40} and snapshot_ct is None
+    assert codes(on_bus, bus_keys, snapshot_ct) == ["CARD_ID_ALREADY_ON_BUS"]
+    bus.tip_text = bus.pinned + f"\n## {probe_id}\nrule: a rule.\n- **Outbox:** outbox:{key} mlv-app:0\n"
+    on_bus, bus_keys, _tip, snapshot_ct = _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    assert key in bus_keys and codes(on_bus, bus_keys, snapshot_ct) == []
