@@ -1102,9 +1102,17 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
            "binding_sha256": binding_sha, "request_dir_sha256": request_instance(request)}
     path = _challenge_path(real, session)
     refuse(not os.path.lexists(path), "BAD_EVIDENCE", f"{session} was already issued a challenge")
-    # written and synced under a private staging name, checked, and only then given its name with one atomic link
-    # that never replaces: a failed write or a late result never leaves a challenge behind, so a retry starts clean
-    # (a staging file a crash leaves behind is an unknown evidence entry, refused by assemble, never a challenge)
+    # a staging file an earlier failed issue left behind is removed first; if it cannot be, nothing is issued
+    for leftover in real.iterdir():
+        if leftover.name.startswith("." + session + ".") and leftover.name.endswith(".issuing"):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                raise Refusal("STAGING_LEFTOVER", f"{session} has a staging file from a failed issue that cannot be "
+                                                  "removed yet") from None
+    # written and synced under a private staging name, checked, and only then given its name by one atomic step that
+    # never replaces: on Windows a rename (no second name, nothing left behind); elsewhere a link, then the staging
+    # name is removed, and if it cannot be, the challenge is withdrawn. A failed write never leaves a challenge.
     fd, staging = tempfile.mkstemp(prefix="." + session + ".", suffix=".issuing", dir=str(real))
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -1114,12 +1122,23 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
         why = late()
         refuse(why is None, "LATE_CHALLENGE", f"while the challenge was issued: {why}")
         try:
-            os.link(staging, path)
+            if os.name == "nt":
+                os.rename(staging, path)          # refuses an existing destination on Windows
+            else:
+                os.link(staging, path)
         except FileExistsError:
             raise Refusal("BAD_EVIDENCE", f"{session} was already issued a challenge") from None
-    finally:
+        if os.name != "nt":
+            try:
+                os.unlink(staging)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+                raise Refusal("STAGING_LEFTOVER", f"{session} challenge kept a second name; withdrawn") from None
+    except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(staging)
+        raise
     why = late()
     if why is not None:
         # a result or the session's evidence appeared in the instant of the link: withdraw the challenge
