@@ -4287,6 +4287,9 @@ function Write-LeaseBatchReceipt {
         requests = $Batch.requests; refusals = @($Batch.refusals)
         renews = [ordered]@{ intervalSec = $LeaseRenewSec; starts = $l.renewStarts; ok = $l.renewsOk; failures = $l.renewFailures; slow = $l.renewSlow; maxGapSec = $l.renewMaxGapSec; okMaxGapSec = (Get-QuietLeaseRenewOkGapSec -Lease $l); staleSec = $script:LeaseRenewStaleSec }
         endReason = $Reason; why = $Why; releaseRc = $(if ($null -ne $Stop) { [string]$Stop.releaseRc } else { $null }); wrapperRc = $(if ($null -ne $Stop) { [string]$Stop.rc } else { $null }); agentPid = $PID
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r6 (adversary-18da6038.json A2): the job patterns this agent is RUNNING with (Get-GateExemptClass), so a reader judges the
+        # job a why names (other-job, mode-status, close-queued, ...) as this agent classified it, an override included, never by the script's defaults
+        gateExemptJobPattern = $GateExemptJobPattern; gateStageJobPattern = $GateStageJobPattern
     }
     try {
         $line = (([pscustomobject]$rec) | ConvertTo-Json -Compress -Depth 6) -replace '[^\x20-\x7E]', '?'
