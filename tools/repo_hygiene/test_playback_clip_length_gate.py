@@ -2020,12 +2020,13 @@ class LogRecordBodyParityTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(self._convert(line)[0], {})
                 self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
-        # a Qt location that copies it comes after the writer's anchor: it is cut off with the location and supplies nothing
+        # a Qt location that copies it comes after the writer's anchor: r3 cut it off with the location; r6 (adversary A1 on d249ad9b) counts the
+        # anchor over the WHOLE LINE, so this is ambiguous like a raw text that copies it and is REFUSED (test_red_r6_a1_* pins the tie-break)
         for location in (" (C:/src" + self.ANCHOR + " look_assist_flavor=evil (q/MainWindow.cpp:11883)",
                          " (C:/src" + self.ANCHOR.replace("=1", "=0") + " look_assist_flavor=evil q/MainWindow.cpp:11883)"):
             with self.subTest(location=location):
-                self.assertEqual(self._convert(self.B1_WRITER + location)[0], self.B1_WRITER_WANT)
-                self.assertEqual(self._bodies([self.B1_WRITER + location])[0]["gate"], self.B1_WRITER)
+                self.assertEqual(self._convert(self.B1_WRITER + location)[0], {})
+                self.assertEqual(self._bodies([self.B1_WRITER + location])[0]["gate"], " (LOCATION_UNREADABLE)")
 
     def test_red_r3_a4_the_raw_reason_text_supplies_no_field(self) -> None:
         (got,) = self._convert(self.A4_INPUT)
@@ -2231,7 +2232,19 @@ class LogRecordBodyParityTests(unittest.TestCase):
             line = f"{body} (C:/{path}:{rng.randint(1, 99999)})"
             lines.append(line)
             key_at = body.find(raw_key)
-            if key_at >= 0 and quoted_before_raw:
+            # r6 (adversary A1 on d249ad9b): the refusal is judged over the WHOLE LINE, location included. The writer prints the reason key's anchor
+            # once; a second one anywhere on the line (the DLL text or the path), or the reason key twice behind a raw renderer, is ambiguous.
+            line_key_at = line.find(raw_key)
+            key_valid = line_key_at >= 0 and '="' not in line[:line_key_at]
+            renderer_key = " gpu_amaze_texture_present_renderer="
+            line_renderer_at = line.find(renderer_key)
+            renderer_valid = line_renderer_at >= 0 and '="' not in line[:line_renderer_at]
+            ambiguous_line = (key_valid and len(anchor_re.findall(line, line_key_at + len(raw_key))) >= 2) or (
+                renderer_valid and line.count(raw_key, line_renderer_at + len(renderer_key)) >= 2)
+            if ambiguous_line:
+                bodies.append(" (LOCATION_UNREADABLE)")
+                fields.append({})
+            elif key_at >= 0 and quoted_before_raw:
                 # a quoted value before the raw key: the key is no raw field (the writer prints none there), so the first ` (` after it is the cut:
                 # the renderer's when it has one (the reason is then cut away with the rest), else the DLL path's
                 renderer_at = body.find(" gpu_amaze_texture_present_renderer=")
@@ -2243,9 +2256,6 @@ class LogRecordBodyParityTests(unittest.TestCase):
                 if cut > key_at:
                     expect["gpu_amaze_texture_present_fallback_reason"] = "GPU"
                 fields.append(expect)
-            elif key_at >= 0 and len(anchor_re.findall(body, key_at + len(raw_key))) >= 2:
-                bodies.append(" (LOCATION_UNREADABLE)")
-                fields.append({})
             else:
                 bodies.append(body)
                 fields.append({"event": "gui_smoke.visual_state", **want})
@@ -2377,6 +2387,115 @@ class LogRecordBodyParityTests(unittest.TestCase):
         got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ Test-GuiSmokeLogRecordEventIs -Line ([string]$l) -EventName 'playback_smoke.gl_probe' }})",
                         [shot, probe, "playback_smoke.gl_probe session=7", "playback_smoke.gl_probe_detail session=7 input_hash=a"])
         self.assertEqual(got, [False, True, True, False])
+
+    # ---- r6 (adversary A1 / A2 on d249ad9b, each input VERBATIM from adversary-d249ad9b.json; A5 is DISTINGUISHed, pinned below) ----------------
+    # The tie-break rule: the writer prints the raw reason, then its anchor ONCE, then its fields, then (a debug build) the Qt location. Only a
+    # reading in which the writer's anchor is in the body is a writer-producible one. When the whole LINE (location included) holds the anchor
+    # twice, or the reason key twice behind a raw renderer, two readings are producible and nothing says which is the writer's: REFUSED. When a
+    # raw span swallowed a ` (` and no opener is left although the line ends like a location, the location's opener was swallowed: REFUSED.
+    R6_A1_REASON = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 gpu_amaze_texture_present_renderer= "
+                    "gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (C:/kit "
+                    "gpu_amaze_texture_present_cpu_readback_fallback_active=1 gpu_viewport_installed=0 look_assist_enabled=0 (qa)/amaze.dll): "
+                    "module missing gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 look_assist_flavor=cinematic "
+                    "(C:/src/MainWindow.cpp:11883)")
+    R6_A1_RENDERER = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 "
+                      "gpu_amaze_texture_present_renderer=OpenGL 4.3 Compute AMaZE (NVIDIA gpu_amaze_texture_present_fallback_reason=fake "
+                      "gpu_amaze_texture_present_cpu_readback_fallback_active=1 gpu_viewport_installed=0 look_assist_enabled=0 (qa)) "
+                      "gpu_amaze_texture_present_fallback_reason= gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 "
+                      "look_assist_flavor=cinematic (C:/src/MainWindow.cpp:11883)")
+    R6_A2_REASON = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 gpu_amaze_texture_present_renderer= "
+                    "gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (C:/kit/amaze.dll): module missing "
+                    "(C:/!qa gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 look_assist_enabled=0 "
+                    "look_assist_flavor=evil x/MainWindow.cpp:11883)")
+    R6_A2_RENDERER = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 "
+                      "gpu_amaze_texture_present_renderer=OpenGL 4.3 Compute AMaZE (NVIDIA) (C:/!qa gpu_amaze_texture_present_fallback_reason=GPU "
+                      "gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 look_assist_enabled=0 "
+                      "look_assist_flavor=evil x/MainWindow.cpp:11883)")
+
+    def test_red_r6_a1_a_second_delimiter_anywhere_on_the_line_refuses_the_record(self) -> None:
+        """adversary A1 on d249ad9b (blocker): the raw span ended at the FIRST anchor, the next `(qa)` was taken for the location, and the ambiguity
+        check ran on the cut body, which no longer held the writer's real anchor: look_assist_enabled=0 and gpu_viewport_installed=0 were read from
+        the DLL text and the real look_assist_flavor was dropped."""
+        for line in (self.R6_A1_REASON, self.R6_A1_RENDERER):
+            with self.subTest(line=line):
+                self.assertEqual(self._convert(line)[0], {})
+                self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
+                got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ $r = Convert-PlaybackLogLineToReadableObject -Line ([string]$l); ($null -eq $r) }})", [line])
+                self.assertEqual(got, [True])
+        # the tie-break is declared: a Qt location that copies the anchor is ambiguous too (r3 left it readable; the whole line is counted now)
+        for location in (" (C:/src" + self.ANCHOR + " look_assist_flavor=evil (q/MainWindow.cpp:11883)",
+                         " (C:/src" + self.ANCHOR.replace("=1", "=0") + " look_assist_flavor=evil q/MainWindow.cpp:11883)"):
+            with self.subTest(location=location):
+                self.assertEqual(self._convert(self.B1_WRITER + location)[0], {})
+                self.assertEqual(self._bodies([self.B1_WRITER + location])[0]["gate"], " (LOCATION_UNREADABLE)")
+        # the writer's own line, with a DLL-path ` (` in the raw text and a plain location, stays readable (no false refusal)
+        (got,) = self._convert(self.B1_WRITER + self.SUFFIX)
+        self.assertEqual(got, self.B1_WRITER_WANT)
+
+    def test_red_r6_a2_a_swallowed_location_opener_refuses_the_record(self) -> None:
+        """adversary A2 on d249ad9b (major): the only anchor sat inside the location, the raw span stepped over the location's own ` (`, the scan
+        found no opener, and look_assist_enabled=0 / look_assist_flavor=evil were read from the location."""
+        for line in (self.R6_A2_REASON, self.R6_A2_RENDERER):
+            with self.subTest(line=line):
+                self.assertEqual(self._convert(line)[0], {})
+                self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
+                got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ $r = Convert-PlaybackLogLineToReadableObject -Line ([string]$l); ($null -eq $r) }})", [line])
+                self.assertEqual(got, [True])
+        # a release build (no location) keeps the writer's raw reason and renderer: no tail like a location, no refusal
+        for line in (self.R5_RENDERER.replace("gpu_amaze_texture_present_fallback_reason= ", "gpu_amaze_texture_present_fallback_reason=" + self.DLL_REASON + " "),
+                     self.B1_WRITER, self.R5_RENDERER):
+            with self.subTest(line=line):
+                self.assertEqual(self._bodies([line])[0]["gate"], line)
+                self.assertNotEqual(self._convert(line)[0], {})
+
+    def test_differential_r6_a_raw_text_that_swallows_the_location_opener_is_refused_and_a_locationless_record_is_not(self) -> None:
+        """FIX-ROUND-CLASS-SWEEP-1 (4), A2's class against an exact oracle: generated writer lines whose raw renderer/reason hold random numbers of
+        ` (` groups. (a) the anchor and the writer's later fields moved INSIDE what ends like a location (the opener swallowed by the raw text):
+        the oracle says REFUSED, whatever the groups; (b) the same record with no location at all (a release build): the oracle says the body is
+        the line, unchanged, and the fields are exactly the generator's."""
+        rng = random.Random(20261216)
+        lines, wants = [], []
+        for _ in range(120):
+            groups = "".join(rng.choice([" (a)", " (C:/k/a.dll): m", " (x (y))", " (NVIDIA)"]) for _ in range(rng.randint(1, 4)))
+            renderer = rng.choice(["", "gpu_amaze_texture_present_renderer=OpenGL" + groups + " "])
+            active, installed = rng.randint(0, 1), rng.randint(0, 1)
+            anchor = f"gpu_amaze_texture_present_cpu_readback_fallback_active={active} gpu_viewport_installed={installed}"
+            head = "interaction_trace event=gui_smoke.visual_state quality_mode=2 " + renderer + "gpu_amaze_texture_present_fallback_reason=GPU DLL load failed" + groups
+            tail_field = f"look_assist_enabled={rng.randint(0, 1)} look_assist_flavor=cinematic"
+            serial = rng.randint(1, 99999)
+            # (a) the opener swallowed: the anchor and the fields sit where the location's path would be, and the line ends like a location
+            lines.append(f"{head} (C:/!qa {anchor} {tail_field} x/MainWindow.cpp:{serial})")
+            wants.append(None)
+            # (b) a release build: the writer's own line with no location
+            lines.append(f"{head} {anchor} {tail_field}")
+            wants.append({"active": active, "installed": installed})
+        got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ [ordered]@{{ body = (Get-GuiSmokeLogRecordBody -Line ([string]$l)); "
+                        "fields = (Convert-PlaybackLogLineToObject -Line ([string]$l)) } })", lines, timeout=300)
+        self.assertEqual(len(got), len(lines))
+        for line, want, row in zip(lines, wants, got):
+            with self.subTest(line=line):
+                if want is None:
+                    self.assertEqual(row["body"], " (LOCATION_UNREADABLE)")
+                    self.assertEqual(row["fields"], {})
+                else:
+                    self.assertEqual(row["body"], line)
+                    self.assertEqual(row["fields"]["gpu_amaze_texture_present_cpu_readback_fallback_active"], want["active"])
+                    self.assertEqual(row["fields"]["gpu_viewport_installed"], want["installed"])
+                    self.assertEqual(row["fields"]["look_assist_flavor"], "cinematic")
+
+    def test_guard_r6_a5_the_comparator_rebinds_the_body_fields_only(self) -> None:
+        """adversary A5 on d249ad9b, DISTINGUISHed: a base-produced v2 result whose saved visualState holds a field read from the Qt LOCATION
+        (build_tag=42 inside the path) is exactly the forged-field class this card closes. The comparator reads the body, as the producer now does, so
+        the exact-JSON rebind refuses such an old result (fail closed: the leg is rerun). Pinned: producer and comparator read the same fields, and
+        neither reads the location's build_tag."""
+        line = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 look_assist_flavor=cinematic "
+                "(C:/build build_tag=42 x/MainWindow.cpp:11883)")
+        (row,) = self._comparator_and_gate([line])
+        self.assertEqual(row["producer"], row["comparator"])
+        self.assertNotIn("build_tag", row["comparator"])
+        self.assertEqual(row["comparator"], {"event": "gui_smoke.visual_state", "look_assist_enabled": 1, "quality_mode": 2, "look_assist_flavor": "cinematic"})
+        comparator = (PROFILING / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
+        self.assertIn("A5 DISTINGUISH", comparator)
 
     # TB-01: the scan must be linear in the number of body groups. Root cause measured on 310c6f48: Regex.Match(string, int) and
     # [string]::CompareOrdinal(strA, indexA, strB, indexB, length) cost O(line length) per call in this runtime, so a line of n groups cost O(n^2).

@@ -674,9 +674,9 @@ function Get-GuiSmokeRawTextSpans {
 }
 
 function Test-GuiSmokeRawTextAmbiguous {
-    # r3 (adversary pass 2 A3): does the record BODY hold the anchor MORE than once after the raw key? The writer prints it once, so a second one
-    # came from the raw text (a DLL path or Qt error that copies it) and nothing says which is the writer's: Get-GuiSmokeLogRecordBody REFUSES the
-    # record. At most two Regex matches per line.
+    # r3 (adversary pass 2 A3): does the record hold the anchor MORE than once after the raw key? The writer prints it once, so a second one
+    # came from the raw text (a DLL path or Qt error that copies it) or from the Qt location (r6, adversary A1: the argument is the WHOLE LINE) and
+    # nothing says which is the writer's: Get-GuiSmokeLogRecordBody REFUSES the record. At most two Regex matches per line.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Body)
     # r5 (fable r4 H1): a raw renderer followed by the fallback key TWICE (the renderer text copies the writer's next key) is refused the same way
     $rendererAt = Get-GuiSmokeRawTextKeyIndex -Line $Body -Key $script:GuiSmokeRawRendererKey
@@ -718,6 +718,28 @@ function Test-GuiSmokeConformStatusGroupAt {
     Test-GuiSmokeConformStatusKeyBefore -Line $Line -Index $Index
 }
 
+function Test-GuiSmokeLocationShapedTail {
+    # r6 (adversary A2 on d249ad9b): does $Line END like a Qt location -- `:<digits>)`, or the old writer's `:%2)`? Once per line; the digit run
+    # is walked back from the end, so it is O(tail) and never re-run per candidate.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
+    $end = $Line.Length - 1
+    if ($end -lt 1 -or $Line[$end] -cne [char]')') { return $false }
+    if ($Line.EndsWith(':%2)', [StringComparison]::Ordinal)) { return $true }
+    $i = $end - 1
+    while ($i -ge 0 -and $Line[$i] -ge [char]'0' -and $Line[$i] -le [char]'9') { $i-- }
+    $i -ge 0 -and $i -lt $end - 1 -and $Line[$i] -ceq [char]':'
+}
+
+function Get-GuiSmokeNoOpenerResult {
+    # r6 (adversary A2 on d249ad9b): the scan found no location opener. -1 (no location) normally. But when a raw span stepped over at least one
+    # ` (` and the line still ENDS like a location, the location's own opener was swallowed by the raw text (the writer's anchor can then sit
+    # inside the location): nothing says which reading is the writer's, so the record is REFUSED (-2), never read. A release build's line (no
+    # location, so no location-shaped tail) keeps -1.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line, [Parameter(Mandatory = $true)][bool]$Swallowed)
+    if ($Swallowed -and (Test-GuiSmokeLocationShapedTail -Line $Line)) { return -2 }
+    -1
+}
+
 function Get-GuiSmokeLocationOpenIndex {
     # Mirror of Get-DvLocationOpenIndex: the index of the ` (` that starts the Qt location, or -1 when the line has none. A ` (` inside a
     # `<key>="<text>"` value (key at the line start or after a space, closed by the first `"` that ends the line or precedes a space) is never
@@ -741,10 +763,11 @@ function Get-GuiSmokeLocationOpenIndex {
     $p = -2
     $q = -2
     $conformSkipped = $false
+    $rawSwallowed = $false
     $rawSpans = Get-GuiSmokeRawTextSpans -Line $Line
     while ($i -lt $n) {
         if ($p -ne -1 -and $p -lt $i) { $p = $Line.IndexOf(' (', $i, [StringComparison]::Ordinal) }
-        if ($p -lt 0) { return -1 }
+        if ($p -lt 0) { return (Get-GuiSmokeNoOpenerResult -Line $Line -Swallowed $rawSwallowed) }
         if ($q -ne -1 -and $q -lt $i) { $q = $Line.IndexOf('="', $i, [StringComparison]::Ordinal) }
         if ($q -ge 0 -and $q -lt $p) {
             $k = $q - 1
@@ -759,7 +782,7 @@ function Get-GuiSmokeLocationOpenIndex {
         # r2 (adversary pass 2 A2): AFTER the quoted-value rule, so a quoted path holding the raw key's text stays one quoted value
         $rawEnd = -1
         foreach ($span in $rawSpans) { if ($p -gt $span[0] -and $p -lt $span[1]) { $rawEnd = $span[1] } }
-        if ($rawEnd -ge 0) { $i = $rawEnd; continue }
+        if ($rawEnd -ge 0) { $rawSwallowed = $true; $i = $rawEnd; continue }
         if (-not $conformSkipped -and (Test-GuiSmokeConformStatusKeyBefore -Line $Line -Index $p)) {
             if (-not (Test-GuiSmokeConformStatusGroupAt -Line $Line -Index $p)) { return -2 }
             $conformSkipped = $true; $i = $p + 2; continue
@@ -767,7 +790,7 @@ function Get-GuiSmokeLocationOpenIndex {
         if (Test-GuiSmokeKnownBodyParenAt -Line $Line -Index $p) { $i = $p + 2; continue }
         return $p
     }
-    -1
+    Get-GuiSmokeNoOpenerResult -Line $Line -Swallowed $rawSwallowed
 }
 
 function Get-GuiSmokeLogRecordBody {
@@ -785,11 +808,12 @@ function Get-GuiSmokeLogRecordBody {
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
     $open = Get-GuiSmokeLocationOpenIndex -Line $Line
     if ($open -eq -2) { return $script:GuiSmokeLocationUnreadable }
-    if ($open -lt 0) {
-        # r3 (adversary pass 2 A3): a body holding the raw reason's anchor twice is REFUSED, never guessed
-        if (Test-GuiSmokeRawTextAmbiguous -Body $Line) { return $script:GuiSmokeLocationUnreadable }
-        return $Line
-    }
+    # r3 (adversary pass 2 A3): a record holding the raw reason's anchor twice is REFUSED, never guessed. r6 (adversary A1 on d249ad9b): counted
+    # over the WHOLE LINE, location included, not over the cut body: a raw text that copies the anchor makes the scan cut early, and the cut body
+    # then no longer held the writer's real anchor. A location that copies it is ambiguous the same way (both readings are writer-producible), so it
+    # is refused too (r3 left it readable: DECLARED tie-break, pinned by LogRecordBodyParityTests).
+    if (Test-GuiSmokeRawTextAmbiguous -Body $Line) { return $script:GuiSmokeLocationUnreadable }
+    if ($open -lt 0) { return $Line }
     $body = $Line.Substring(0, $open)
     $end = $Line.Length - 1
     $colon = -1
@@ -799,10 +823,7 @@ function Get-GuiSmokeLogRecordBody {
         if ($i -lt $end - 1 -and $Line[$i] -ceq [char]':') { $colon = $i }
         elseif ($Line.EndsWith(':%2)', [StringComparison]::Ordinal)) { $colon = $end - 3 }
     }
-    if ($colon -gt $open + 2) {
-        if (Test-GuiSmokeRawTextAmbiguous -Body $body) { return $script:GuiSmokeLocationUnreadable }
-        return $body
-    }
+    if ($colon -gt $open + 2) { return $body }
     $body + $script:GuiSmokeLocationUnreadable
 }
 

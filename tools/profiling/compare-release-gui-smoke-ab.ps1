@@ -468,6 +468,10 @@ function Get-LegEvidenceBinding {
         throw "$Name clip path does not match its --input argument."
     }
 
+    # A5 DISTINGUISH (adversary A5 on d249ad9b): these reparses read the record BODY, as the producer now does, so an OLD saved v2 result whose
+    # visualState holds a field read from the Qt LOCATION (build_tag=42 inside the path) no longer rebinds and the exact-JSON check below throws.
+    # That is the intended direction: such a field is the forged-field class this card closes, and a comparator that accepted it (or that accepted
+    # saved fields beyond what the raw line's body yields) would let an edited result carry unbound fields. The leg is rerun; nothing is forged.
     $summary = Convert-PlaybackLogLineToObject `
         -Line ([string](Get-NestedValue $Smoke "log.raw.summary"))
     $visualState = Convert-PlaybackLogLineToObject `
