@@ -250,7 +250,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits = 0L; constantVisits = 0L }
+$script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits = 0L; constantVisits = 0L; prefixIndexWork = 0L }
 # r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
 $script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r5 (pass 7 A1): Get-LiteralTextSummary's per-node memo.
@@ -478,6 +478,18 @@ function Get-UnwrappedOperand($Ast, [ref]$PassedCast) {
             if ($null -ne $PassedCast) { $PassedCast.Value = $true }
             $Ast = $Ast.Child; continue
         }
+        break
+    }
+    return $Ast
+}
+
+function Get-GroupedOperand($Ast) {
+    # The expression inside any parentheses and one-statement pipeline around $Ast, and nothing else looked through (Get-UnwrappedOperand also
+    # opens $( ), @( ) and a [string] cast, which a script block literal's classification must not follow).
+    while ($true) {
+        if ($Ast -is [System.Management.Automation.Language.ParenExpressionAst]) { $Ast = $Ast.Pipeline; continue }
+        if ($Ast -is [System.Management.Automation.Language.PipelineAst] -and $Ast.PipelineElements.Count -eq 1) { $Ast = $Ast.PipelineElements[0]; continue }
+        if ($Ast -is [System.Management.Automation.Language.CommandExpressionAst] -and $Ast.Redirections.Count -eq 0) { $Ast = $Ast.Expression; continue }
         break
     }
     return $Ast
@@ -1094,8 +1106,8 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
     $problems = [System.Collections.Generic.List[string]]::new()
     # r2 (r1 pass 3 A8): an alias command is recognised through the -Prefix values too (`Import-Module ... -Prefix Review; Set-ReviewAlias`),
     # the tree's own (read with the map so far) and, once the modules' aliases are read, every -ModulePath module's.
-    $censusPrefixes = @(@((Read-TreeImportPrefixes $Top $map $wildcard).list) + @($script:censusModulePrefixes))
-    $censusIndex = New-PrefixLengthIndex @($censusPrefixes | Where-Object { $_ })
+    # r8 (sol r7 P9-A5/A6): the modules' prefixes are one trie built once (Get-CensusModuleIndex); this tree's own go in an overlay.
+    $censusIndex = New-OverlayPrefixIndex (Get-CensusModuleIndex) @((Read-TreeImportPrefixes $Top $map $wildcard).list)
     $nodes = @($Top.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -or $x -is [System.Management.Automation.Language.AssignmentStatementAst] -or
                                         $x -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $x -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -or
                                         $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
@@ -1295,7 +1307,7 @@ function Resolve-NameThroughContext($Command, [string]$Name) {
     # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 E5: and every name an Import-Module -Prefix of the file or of a -ModulePath module maps it back to
     # (`Import-Module Microsoft.PowerShell.Utility -Prefix X; Set-XVariable ...` runs Set-Variable), aliases followed again.
     $prefixes = Get-CommandPrefixes $Command
-    if ($prefixes.list.Count -eq 0) { return $names }
+    if ($prefixes.count -eq 0) { return $names }
     $all = [System.Collections.Generic.HashSet[string]]::new([string[]]$names)
     foreach ($unprefixed in @(Get-UnprefixedNames $names $prefixes.byLength)) {
         foreach ($resolved in @(Resolve-CommandNames $unprefixed $context.map $context.wildcard)) { [void]$all.Add($resolved) }
@@ -1699,6 +1711,8 @@ $script:bindingClosureMemo = [System.Collections.Generic.Dictionary[object, obje
 $script:providerFunctionWrites = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:mergedPrefixes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:censusModulePrefixes = @()
+$script:censusModuleIndex = $null
+$script:censusModuleIndexFor = $null
 $script:topLevelFunctionEnds = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:otherBindingIndexes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:engineRouteMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -1753,45 +1767,110 @@ function Get-CommandPrefixes($Ast) {
     # r2 (r1 pass 3 A9): every tree's own prefixes are read with that tree's OWN alias context (Get-AliasContext: a module is read with the
     # imported aliases and every alias it defines, function bodies included), so the answer does not depend on which tree asks first.
     # r2 (r1 pass 3 A17): the merged answer is cached per tree and indexed by prefix length (Get-UnprefixedNames).
+    # r8 (sol r7 P9-A5/A6): the modules' share of the answer is the same for every tree, so it is read ONCE (Get-ModulePrefixBase: their
+    # prefixes, the trie of them, and whether any of their names peels past the limit), and a tree adds only its OWN prefixes to it as an
+    # overlay. n sources next to a module of n -Prefix imports no longer rebuild the module's n prefixes n times.
     $top = Get-TreeTop $Ast
     if ($script:mergedPrefixes.ContainsKey($top)) { return $script:mergedPrefixes[$top] }
+    $base = Get-ModulePrefixBase
+    $context = Get-AliasContext $top
+    $own = Get-TreeImportPrefixes $top $context.map $context.wildcard
+    $problem = if ($own.problem) { [string]$own.problem } else { [string]$base.problem }
+    $isModule = @($script:prefixModuleAsts | Where-Object { [object]::ReferenceEquals($_, $top) }).Count -gt 0
+    $ownPrefixes = @(if (-not $isModule) { $own.list | Where-Object { -not $base.set.Contains($_) } })
+    $byLength = New-OverlayPrefixIndex $base.index $ownPrefixes
+    $count = $base.list.Count + $ownPrefixes.Count
+    # r3 (r2 pass 5 A1): every name these trees can hand Get-UnprefixedNames -- each command's literal name and each alias name and
+    # target -- is peeled once here, bounded; one that reaches past $script:prefixPeelLimit names makes the prefixes unreadable.
+    # The tree's own names are peeled here; the modules' names once per overlay (identical own prefixes share the answer).
+    if (-not $problem -and $count -gt 0) {
+        if (-not $isModule) { $problem = Get-PrefixPeelProblem $top $byLength }
+        if (-not $problem) {
+            if ($ownPrefixes.Count -eq 0) { $problem = $base.peelProblem }
+            else {
+                $overlayKey = (@($ownPrefixes | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique) -join "`0")
+                if (-not $script:overlayPeelProblems.ContainsKey($overlayKey)) {
+                    $found = ''
+                    foreach ($tree in @($script:prefixModuleAsts)) { $found = Get-PrefixPeelProblem $tree $byLength; if ($found) { break } }
+                    $script:overlayPeelProblems[$overlayKey] = $found
+                }
+                $problem = $script:overlayPeelProblems[$overlayKey]
+            }
+        }
+    }
+    $merged = @{ count = $count; problem = [string]$problem; byLength = $byLength }
+    $script:mergedPrefixes[$top] = $merged
+    return $merged
+}
+
+$script:modulePrefixBase = $null
+$script:modulePrefixBaseFor = $null
+$script:overlayPeelProblems = @{}
+
+function Get-ModulePrefixBase {
+    # The -ModulePath modules' -Prefix values read once: set, list (first-seen order), the first problem, the trie of them, and the first
+    # module name that peels past the limit under them alone. Rebuilt only if the module list the scan holds is replaced.
+    if ($null -ne $script:modulePrefixBase -and [object]::ReferenceEquals($script:modulePrefixBaseFor, $script:prefixModuleAsts)) { return $script:modulePrefixBase }
     $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $list = [System.Collections.Generic.List[string]]::new()
     $problem = ''
-    $trees = @(@($top) + @($script:prefixModuleAsts | Where-Object { -not [object]::ReferenceEquals($_, $top) }))
-    foreach ($tree in $trees) {
+    foreach ($tree in @($script:prefixModuleAsts)) {
         $context = Get-AliasContext $tree
         $treeEntry = Get-TreeImportPrefixes $tree $context.map $context.wildcard
-        foreach ($p in $treeEntry.list) { if ($set.Add($p)) { $list.Add($p) } }
-        if (-not $problem -and $treeEntry.problem) { $problem = $treeEntry.problem }
+        foreach ($p in $treeEntry.list) { $script:scanCost.prefixIndexWork++; if ($set.Add($p)) { $list.Add($p) } }
+        if (-not $problem -and $treeEntry.problem) { $problem = [string]$treeEntry.problem }
     }
-    $byLength = New-PrefixLengthIndex $list
-    # r3 (r2 pass 5 A1): every name these trees can hand Get-UnprefixedNames -- each command's literal name and each alias name and
-    # target -- is peeled once here, bounded; one that reaches past $script:prefixPeelLimit names makes the prefixes unreadable.
+    $index = New-PrefixLengthIndex $list
+    $peelProblem = ''
     if (-not $problem -and $list.Count -gt 0) {
-        foreach ($tree in $trees) {
-            $context = Get-AliasContext $tree
-            $candidates = [System.Collections.Generic.List[string]]::new()
-            foreach ($command in @($tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) { $candidates.Add((Get-LiteralCommandName $command)) }
-            foreach ($key in @($context.map.Keys)) { $candidates.Add([string]$key); foreach ($target in @($context.map[$key])) { $candidates.Add([string]$target) } }
-            foreach ($target in @($context.wildcard)) { $candidates.Add([string]$target) }
-            foreach ($candidate in $candidates) {
-                if ([string]::IsNullOrEmpty($candidate)) { continue }
-                $script:prefixPeelOverflow = $false
-                $null = Get-UnprefixedNames @(Get-BareCommandName $candidate) $byLength
-                if ($script:prefixPeelOverflow) {
-                    $shown = if ($candidate.Length -gt 60) { $candidate.Substring(0, 60) + '...' } else { $candidate }
-                    $problem = "names a -Prefix that peels the command name '$shown' into more than $($script:prefixPeelLimit) names"
-                    break
-                }
-            }
-            $script:prefixPeelOverflow = $false
-            if ($problem) { break }
+        foreach ($tree in @($script:prefixModuleAsts)) { $peelProblem = Get-PrefixPeelProblem $tree $index; if ($peelProblem) { break } }
+    }
+    $base = @{ set = $set; list = $list; problem = $problem; index = $index; peelProblem = $peelProblem }
+    $script:modulePrefixBase = $base
+    $script:modulePrefixBaseFor = $script:prefixModuleAsts
+    return $base
+}
+
+function Get-PrefixPeelProblem($Tree, $Index) {
+    # '' when every name $Tree can hand Get-UnprefixedNames peels within the limit under $Index, else the -Prefix problem naming the first
+    # that does not.
+    $context = Get-AliasContext $Tree
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($command in @($Tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) { $candidates.Add((Get-LiteralCommandName $command)) }
+    foreach ($key in @($context.map.Keys)) { $candidates.Add([string]$key); foreach ($target in @($context.map[$key])) { $candidates.Add([string]$target) } }
+    foreach ($target in @($context.wildcard)) { $candidates.Add([string]$target) }
+    $problem = ''
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrEmpty($candidate)) { continue }
+        $script:scanCost.prefixIndexWork++
+        $script:prefixPeelOverflow = $false
+        $null = Get-UnprefixedNames @(Get-BareCommandName $candidate) $Index
+        if ($script:prefixPeelOverflow) {
+            $shown = if ($candidate.Length -gt 60) { $candidate.Substring(0, 60) + '...' } else { $candidate }
+            $problem = "names a -Prefix that peels the command name '$shown' into more than $($script:prefixPeelLimit) names"
+            break
         }
     }
-    $merged = @{ list = $list; problem = $problem; byLength = $byLength }
-    $script:mergedPrefixes[$top] = $merged
-    return $merged
+    $script:prefixPeelOverflow = $false
+    return $problem
+}
+
+function Get-CensusModuleIndex {
+    # The trie of the -ModulePath modules' prefixes as the alias census reads them ($script:censusModulePrefixes), rebuilt only when that
+    # list is replaced (the scan assigns it once, after the modules' aliases are read).
+    if ($null -eq $script:censusModuleIndex -or -not [object]::ReferenceEquals($script:censusModuleIndexFor, $script:censusModulePrefixes)) {
+        $script:censusModuleIndex = New-PrefixLengthIndex @($script:censusModulePrefixes | Where-Object { $_ })
+        $script:censusModuleIndexFor = $script:censusModulePrefixes
+    }
+    return $script:censusModuleIndex
+}
+
+function New-OverlayPrefixIndex($Base, $Extra) {
+    # $Base's trie plus a small trie of $Extra, walked together (Get-UnprefixedNames); $Base itself when there is nothing to add.
+    $extraPrefixes = @($Extra | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($extraPrefixes.Count -eq 0) { return $Base }
+    $own = New-PrefixLengthIndex $extraPrefixes
+    return @{ kind = 'prefix-trie'; root = $Base.root; extra = $own.root }
 }
 
 function New-PrefixLengthIndex($Prefixes) {
@@ -1802,6 +1881,7 @@ function New-PrefixLengthIndex($Prefixes) {
     $root = @{ next = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal); end = $false }
     foreach ($p in $Prefixes) {
         if ([string]::IsNullOrEmpty($p)) { continue }
+        $script:scanCost.prefixIndexWork++
         $node = $root
         for ($at = 0; $at -lt $p.Length; ) {
             $key = Get-PrefixTrieKey $p $at
@@ -1815,7 +1895,7 @@ function New-PrefixLengthIndex($Prefixes) {
         }
         $node.end = $true
     }
-    return @{ kind = 'prefix-trie'; root = $root }
+    return @{ kind = 'prefix-trie'; root = $root; extra = $null }
 }
 
 function Get-PrefixTrieKey([string]$Text, [int]$At) {
@@ -1845,10 +1925,10 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
         # r5 (pass 7 A7): a -Prefix is put before the noun of a Verb-Noun command, but before the WHOLE name of a dashless one, and a
         # prefix may itself hold a dash (`-Prefix 'Review-'` makes Review-ReadFixture of the dashless alias ReadFixture). So a dashed name
         # is peeled after its first dash AND from its start; the peel limit counts both walks together.
-        $reachedTotal = 0
+        # r8 (sol r7 P9-A4): the limit counts DISTINCT names. The two walks of a dashed name (after its first dash, from its start) can reach
+        # the same name ('X-X-Date' is both 'X-' + 'X-Date' and 'X-Date' + ...), and counting each visit refused a name that reaches few.
+        $distinct = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $starts = @(if ($dash -ge 0) { $dash + 1; 0 } else { 0 })
-        # Each walk counts its own unpeeled offset 0, which names no new command; the limit is on the names the peels reach.
-        $allowance = $script:prefixPeelLimit + $starts.Count - 1
         foreach ($start in $starts) {
         $head = $original.Substring(0, $start)
         $reached = [System.Collections.Generic.HashSet[int]]::new()
@@ -1857,25 +1937,33 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
         while ($pending.Count -gt 0) {
             $offset = $pending.Dequeue()
             if (-not $reached.Add($offset)) { continue }
-            $reachedTotal++
-            if ($offset -gt 0) { [void]$seen.Add(($head + $original.Substring($start + $offset)).ToLowerInvariant()) }
-            # The limit is per ORIGINAL name, the unit Get-CommandPrefixes checks, so names that each stay under it are never cut short
-            # because several of them were peeled in one call.
-            if ($reachedTotal -gt $allowance) { $script:prefixPeelOverflow = $true; return @($seen) }
+            if ($offset -gt 0) {
+                $peeled = ($head + $original.Substring($start + $offset)).ToLowerInvariant()
+                [void]$seen.Add($peeled)
+                # The limit is per ORIGINAL name, the unit Get-CommandPrefixes checks, so names that each stay under it are never cut short
+                # because several of them were peeled in one call. A walk reaches each of its offsets once, so a name past the limit is
+                # found after at most the limit plus one more per walk.
+                if ($distinct.Add($peeled) -and $distinct.Count -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
+            }
             $rest = $original.Length - $start - $offset
             # r5 (pass 6 A3): one trie walk from this offset; every prefix that ends strictly before the end of the name is a peel. The
             # walk stops at the first character no prefix continues with, so it costs at most min(rest, longest prefix) steps.
+            # r8: an index may be an overlay (New-OverlayPrefixIndex): the shared module prefixes' trie and a small one of the tree's own
+            # prefixes, walked together, so a tree's own prefixes never copy the shared ones into a trie of its own.
             $node = $index.root
+            $extraNode = $index.extra
             $depth = 0
-            while ($depth -lt $rest) {
+            while ($depth -lt $rest -and ($null -ne $node -or $null -ne $extraNode)) {
                 $key = Get-PrefixTrieKey $original ($start + $offset + $depth)
                 if ($depth + $key.Length -ge $rest) { break }
                 $script:scanCost.prefixSteps++
                 $child = $null
-                if (-not $node.next.TryGetValue($key, [ref]$child)) { break }
-                $node = $child
+                if ($null -ne $node -and $node.next.TryGetValue($key, [ref]$child)) { $node = $child } else { $node = $null }
+                $extraChild = $null
+                if ($null -ne $extraNode -and $extraNode.next.TryGetValue($key, [ref]$extraChild)) { $extraNode = $extraChild } else { $extraNode = $null }
+                if ($null -eq $node -and $null -eq $extraNode) { break }
                 $depth += $key.Length
-                if ($node.end) { $pending.Enqueue($offset + $depth) }
+                if (($null -ne $node -and $node.end) -or ($null -ne $extraNode -and $extraNode.end)) { $pending.Enqueue($offset + $depth) }
             }
         }
         }
@@ -2088,6 +2176,7 @@ function Get-RouteCandidates($Root) {
     if ($script:routeCensus.ContainsKey($Root)) { return $script:routeCensus[$Root] }
     $census = @{ global = $false; nodes = [System.Collections.Generic.List[object]]::new(); general = [System.Collections.Generic.List[object]]::new()
                  byName = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+                 byPrefix = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase); maxPrefix = 0
                  order = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
     $script:routeCensus[$Root] = $census
     if ((Get-AliasContext $Root).problem -or (Get-CommandPrefixes $Root).problem) { $census.global = $true; return $census }
@@ -2095,6 +2184,7 @@ function Get-RouteCandidates($Root) {
     foreach ($n in @($Root.FindAll({ param($x) $true }, $true))) {
         $candidate = $false
         $bucketKeys = $null
+        $prefixKey = $null
         if ($n -is [System.Management.Automation.Language.CommandAst]) {
             $names = @(Get-ResolvedCommandNames $n)
             if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) { $candidate = $true; $bucketKeys = Get-ConstantVariableCommandNames $n $names }
@@ -2127,6 +2217,10 @@ function Get-RouteCandidates($Root) {
                 # r5 (pass 7 A9): any printable-ASCII tail with no wildcard ('*', '?', '[', ']', '`') and none of the characters
                 # Test-VariableTailReaches reads as computed ('$', '(', '\', '/') is a plain -like equality ('unrelated-00' included).
                 if ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[*?\[\]`$(\\/]') { $bucketKeys = @($tail) }
+                # r8 (sol r7 P9-A5): a tail of printable ASCII whose only wildcards are '*' and '?' (no class, escape or computed part) after a
+                # literal head matches exactly the names that start with that head, so it is filed under the head (byPrefix) and a name reads
+                # it only when the name starts with the head. A tail that starts with a wildcard has no head and stays general.
+                elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '^([^*?]+)[*?]') { $prefixKey = $Matches[1] }
             }
         }
         elseif ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) {
@@ -2146,6 +2240,12 @@ function Get-RouteCandidates($Root) {
         if (-not $candidate) { continue }
         $census.order[$n] = $census.nodes.Count
         $census.nodes.Add($n)
+        if ($null -ne $prefixKey) {
+            if (-not $census.byPrefix.ContainsKey($prefixKey)) { $census.byPrefix[$prefixKey] = [System.Collections.Generic.List[object]]::new() }
+            $census.byPrefix[$prefixKey].Add($n)
+            if ($prefixKey.Length -gt $census.maxPrefix) { $census.maxPrefix = $prefixKey.Length }
+            continue
+        }
         if ($null -eq $bucketKeys) { $census.general.Add($n); continue }
         foreach ($key in $bucketKeys) {
             if (-not $census.byName.ContainsKey($key)) { $census.byName[$key] = [System.Collections.Generic.List[object]]::new() }
@@ -2198,16 +2298,42 @@ function Get-EngineVariableRoute($Root, [string]$Name) {
     # r5 (pass 6 A2): the buckets are keyed by ASCII names (letters, digits, '_'), compared ordinal-ignore-case, while a route compares by
     # -like; a name outside that alphabet (a Kelvin sign, a dotless i) could -like-match a bucket it does not equal, so it reads every
     # candidate in tree order (census.nodes), the r2 behaviour.
-    $plainName = $Name -cmatch '^[A-Za-z0-9_]*$'
-    if ($plainName -and -not $census.global -and -not $census.byName.TryGetValue($Name, [ref]$own) -and $census.general.Count -eq 0) { return '' }
+    # r8 (sol r7 P9-A5): the keys are printable ASCII (pass 7 A9 widened them past letters, digits and '_'), so a name is bucketed when it is
+    # ASCII: `${c-0001}` is read through its own bucket and the wildcard heads it starts with, not through every candidate in the tree.
+    $plainName = $Name -cmatch '^[\x00-\x7F]*$'
     if (-not $script:engineRouteMemo.ContainsKey($Root)) { $script:engineRouteMemo[$Root] = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase) }
     $memo = $script:engineRouteMemo[$Root]
+    if (-not $memo.ContainsKey($Name) -and $plainName -and -not $census.global) {
+        $own = Get-RouteBucketNodes $census $Name
+        if ($null -eq $own -and $census.general.Count -eq 0) { return '' }
+    }
     if (-not $memo.ContainsKey($Name)) {
         $memo[$Name] = if ($census.global) { [string](Get-VariableRouteBinding $Root $Name -SkipEscape) }
                        elseif (-not $plainName) { [string](Get-VariableRouteBinding $Root $Name -SkipEscape -Nodes $census.nodes) }
                        else { [string](Get-VariableRouteBinding $Root $Name -SkipEscape -Nodes (Merge-RouteCandidates $census $own)) }
     }
     return $memo[$Name]
+}
+
+function Get-RouteBucketNodes($Census, [string]$Name) {
+    # The census candidates filed for one ASCII name, in tree order and without repeats: its own bucket (byName) and every wildcard-head
+    # bucket (byPrefix) whose head the name starts with, or $null when there are none. One probe per leading length up to the longest head.
+    $lists = [System.Collections.Generic.List[object]]::new()
+    $bucket = $null
+    $script:scanCost.routeNodes++
+    if ($Census.byName.TryGetValue($Name, [ref]$bucket)) { $lists.Add($bucket) }
+    $longest = [Math]::Min($Name.Length, [int]$Census.maxPrefix)
+    for ($length = 1; $length -le $longest; $length++) {
+        $script:scanCost.routeNodes++
+        if ($Census.byPrefix.TryGetValue($Name.Substring(0, $length), [ref]$bucket)) { $lists.Add($bucket) }
+    }
+    if ($lists.Count -eq 0) { return $null }
+    if ($lists.Count -eq 1) { return , $lists[0] }
+    $merged = [System.Collections.Generic.List[object]]::new()
+    foreach ($list in $lists) { foreach ($node in $list) { $merged.Add($node) } }
+    $merged.Sort([System.Comparison[object]]{ param($a, $b) $Census.order[$a].CompareTo($Census.order[$b]) })
+    for ($i = $merged.Count - 1; $i -gt 0; $i--) { if ([object]::ReferenceEquals($merged[$i], $merged[$i - 1])) { $merged.RemoveAt($i) } }
+    return , $merged
 }
 
 function Merge-RouteCandidates($Census, $Own) {
@@ -2539,8 +2665,12 @@ function Get-EngineRuntimeSite($Node, $Root) {
         return ''
     }
     # r1 adversary A1 sibling: a string converted to a script block (`[scriptblock]$p`, `$p -as [scriptblock]`) is runtime code too.
+    # r8 (sol r7 P8-A7): the child is read through parentheses and a one-statement pipeline, as the job-argument and typed-store checks read
+    # their operands, so `[scriptblock]({ 7 })` keeps the classification of `[scriptblock]{ 7 }`. Only grouping is looked through: a cast, a
+    # list, a sub-expression or any command on the way is still not a literal.
+    $castChild = if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst]) { Get-GroupedOperand $Node.Child } else { $null }
     if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Node.Type.TypeName.FullName -match $script:engineScriptBlockTypePattern -and
-        $Node.Child -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+        $castChild -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
         $inner = $Node
         while ($inner -is [System.Management.Automation.Language.AttributedExpressionAst]) { $inner = $inner.Child }
         $parent = $Node.Parent
@@ -3263,9 +3393,22 @@ function Get-RepoRelativePath([string]$Path) {
 # The -ModulePath modules, parsed and their top-level aliases read BEFORE any template is scanned (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1
 # adversary A4): a template's command names are read through the modules' Import-Module -Prefix values (E5), and S4 reads the modules'
 # AttrCudaModulePath bindings, so neither may depend on whether -SpliceSource was given.
-$moduleTexts = [ordered]@{}
-$moduleFullPaths = @{}
-$moduleAsts = [ordered]@{}
+# r8 (sol r7 P9-A7): the maps are keyed ORDINALLY. `[ordered]@{}` and `@{}` compare keys ignoring case, so on a case-sensitive directory
+# A.psm1 and a.psm1 were one entry and the later file's bytes answered for both; two files are two modules unless they are one path.
+function New-ModuleMap { return , [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal) }
+
+function Select-ModuleKeysByFullPath($Keys, $FullPaths, [string]$Path) {
+    # The module key(s) a call's literal -ModulePath names. An exact (ordinal) spelling of a supplied path wins: on a case-sensitive file
+    # system that is the only file the extractor reads. Otherwise a spelling that differs only by case is the same file on a case-insensitive
+    # one, so it matches ignoring case, and when that matches more than one supplied path the call is ambiguous (the caller refuses it).
+    $exact = @($Keys | Where-Object { [string]::Equals([string]$FullPaths[$_], $Path, [StringComparison]::Ordinal) })
+    if ($exact.Count -eq 1) { return $exact }
+    return @($Keys | Where-Object { [string]::Equals([string]$FullPaths[$_], $Path, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+$moduleTexts = New-ModuleMap
+$moduleFullPaths = New-ModuleMap
+$moduleAsts = New-ModuleMap
 $moduleParseErrors = [System.Collections.Generic.List[object]]::new()
 foreach ($modulePath in $ModulePath) {
     $key = Get-RepoRelativePath $modulePath
@@ -3602,7 +3745,7 @@ if ($SpliceSource.Count -gt 0) {
             Add-SpliceFinding $key $moduleDefaults.Ast.Extent.StartLineNumber '' $key "the module refers to `$PSDefaultParameterValues ($($moduleDefaults.Reason)), whose defaults can bind any extractor call's -ModulePath or -Name at run time" 'unproven-binding'
         }
     }
-    $entries = [ordered]@{}
+    $entries = New-ModuleMap
     # The module the extractor reads when a call names no -ModulePath is the module that defines the extractor
     # ($script:AttrCudaModulePath). When no -ModulePath module defines it (a fixture), every module is a candidate.
     # Found by parsing, not by text, so a comment or a here-string that merely contains the definition does not count.
@@ -3621,8 +3764,9 @@ if ($SpliceSource.Count -gt 0) {
                 }
                 'path' {
                     # By FULL path: a same-named file in another directory is a different module.
-                    $candidates = @($moduleTexts.Keys | Where-Object { $moduleFullPaths[$_] -ieq $site.bind.path })
-                    if ($candidates.Count -ne 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which is not a scanner -ModulePath module" }
+                    $candidates = @(Select-ModuleKeysByFullPath @($moduleTexts.Keys) $moduleFullPaths ([string]$site.bind.path))
+                    if ($candidates.Count -gt 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which matches more than one scanner -ModulePath module ($($candidates -join ', ')) when case is ignored, so the file it reads is ambiguous" }
+                    elseif ($candidates.Count -ne 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which is not a scanner -ModulePath module" }
                 }
             }
             # <Module>\Get-AttrCudaEmbeddedFunctionSource runs THAT module's extractor. Only the real extractor module

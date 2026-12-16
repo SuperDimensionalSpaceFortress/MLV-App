@@ -3150,6 +3150,192 @@ class SplicedBodyScanGuardContractTests(unittest.TestCase):
         self.assertEqual(sorted({Path(f["source"]).name for f in spliced["splicedViolations"] if (f["rule"], f["token"]) == ("splice", "parse")}), broken)
 
 
+def peeled_name_count(name: str, prefixes: list[str]) -> int:
+    """Exact oracle for the scanner's -Prefix peel (Get-UnprefixedNames): the number of DISTINCT names, the original aside, a chain of
+    Import-Module -Prefix renames maps `name` back to. A dashed name is peeled after its first dash and from its start; a prefix is a peel
+    only when it ends strictly before the end of what is left; names are compared ignoring case."""
+    dash = name.find("-")
+    starts = [dash + 1, 0] if dash >= 0 else [0]
+    seen: set[str] = set()
+    for start in starts:
+        head, tail = name[:start], name[start:]
+        offsets, queue = {0}, [0]
+        while queue:
+            at = queue.pop()
+            rest = tail[at:]
+            for prefix in prefixes:
+                if len(prefix) < len(rest) and rest.lower().startswith(prefix.lower()) and at + len(prefix) not in offsets:
+                    offsets.add(at + len(prefix))
+                    queue.append(at + len(prefix))
+        seen.update((head + tail[at:]).lower() for at in offsets)
+    seen.discard(name.lower())
+    return len(seen)
+
+
+@requires_pwsh
+@unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
+class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
+    """r8, sol r7 (on 636811b8): P9-A4 the peel limit counts DISTINCT names; P8-A7 a parenthesized script block literal stays a literal;
+    P9-A7 two -ModulePath files whose names differ only by case stay two modules; P9-A5/A6 the route proof and the prefix preprocessing
+    scale linearly in each supported input class (operation COUNTS through -CostCounters, at n, 2n and 4n)."""
+
+    CALL = "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n"
+
+    @staticmethod
+    def call_tokens(result: dict, leaf: str) -> list[str]:
+        return [f["token"] for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f["source"].endswith(leaf)]
+
+    def scan_rows(self, rows: dict, prefix: str) -> dict:
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, body in rows.items():
+                (td / f"{label}.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{label}.ps1" for label in rows])
+
+    def test_r8_p9_a4_the_peel_limit_counts_distinct_names_against_an_exact_oracle(self) -> None:
+        """P9-A4 verbatim: prefix X- and a command name of 33 copies of X- then Date reaches 33 distinct names, but the two walks (after the
+        first dash and from the start) each counted them and the splice was refused at 66 visits. Property: names built from the prefixes
+        around the limit of 64, checked against peeled_name_count. A name past the limit is refused (unproven-binding); one at or under
+        it binds. The literal verbatim input and its 32-copy control are rows too."""
+        import random
+        rng = random.Random(8)
+        cases = [("X-", ["X-"], "X-" * k + "Date") for k in (1, 32, 33, 40, 63, 64, 65, 70)]
+        cases += [("Ab", ["Ab"], "Ab" * k + "Date") for k in (32, 64, 65)]
+        for index in range(10):
+            tokens = [rng.choice(["X-", "Y-", "XY-"]) for _ in range(rng.randint(18, 40))]
+            cases.append(("XY", ["X-", "Y-", "XY-"], "".join(tokens) + "Date"))
+        rows, expected = {}, {}
+        for index, (_, prefixes, name) in enumerate(cases):
+            leaf = f"p{index:02d}"
+            rows[leaf] = "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix {p}\n" for p in prefixes) + f"{name}\n"
+            expected[leaf] = ["unproven-binding"] if peeled_name_count(name, prefixes) > ENGINE_PEEL_LIMIT else []
+        self.assertIn(["unproven-binding"], expected.values(), "the generator should reach the limit")
+        self.assertIn([], expected.values())
+        result = self.scan_rows(rows, "attr3-r8-a4-")
+        wrong = sorted((leaf, peeled_name_count(cases[int(leaf[1:])][2], cases[int(leaf[1:])][1]), self.call_tokens(result, f"{leaf}.ps1"), want)
+                       for leaf, want in expected.items() if self.call_tokens(result, f"{leaf}.ps1") != want)
+        self.assertEqual(wrong, [], "rows whose verdict differs from the oracle (row, distinct names, got, expected):\n" + "\n".join(map(str, wrong)))
+
+    def test_r8_p8_a7_a_parenthesized_script_block_literal_keeps_its_classification(self) -> None:
+        """P8-A7 verbatim: `$v = [scriptblock]({ 7 })` is the literal `[scriptblock]{ 7 }` PowerShell accepts both, but the scan looked
+        only at the cast's immediate child. Controls that stay runtime code: text, a computed value, a [string] cast on the way, a list."""
+        rows = {
+            "bare": ("$v = [scriptblock]{ 7 }\n", []),
+            "paren": ("$v = [scriptblock]({ 7 })\n", []),
+            "paren3": ("$v = [scriptblock]((({ 7 })))\n", []),
+            "typed-paren": ("[scriptblock]$v = ({ 7 })\n", []),
+            "text": ("$v = [scriptblock]('Write-Output 7')\n", ["unproven-binding"]),
+            "computed": ("$p = Get-Random\n$v = [scriptblock]($p)\n", ["unproven-binding"]),
+            "string-cast": ("$v = [scriptblock]([string]{ 7 })\n", ["unproven-binding"]),
+            "list": ("$v = [scriptblock](({ 7 }), 'x')\n", ["unproven-binding"]),
+            "sub-expression": ("$v = [scriptblock]$({ 7 })\n", ["unproven-binding"]),
+        }
+        result = self.scan_rows({label: body for label, (body, _) in rows.items()}, "attr3-r8-a7-")
+        for label, (_, want) in rows.items():
+            with self.subTest(row=label):
+                self.assertEqual(self.call_tokens(result, f"{label}.ps1"), want, describe(result["splicedViolations"]))
+
+    @staticmethod
+    def scanner_function_script(names: list[str]) -> str:
+        """pwsh text that defines the named scanner functions (read from the scanner's own source by its parser), for a pure-logic probe."""
+        return ("$t = $null; $e = $null\n"
+                f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCANNER}', [ref]$t, [ref]$e)\n"
+                f"foreach ($n in @({', '.join(repr(n) for n in names)})) {{\n"
+                "  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)\n"
+                "  if ($null -eq $f) { throw \"the scanner defines no function $n\" }\n"
+                "  . ([scriptblock]::Create($f.Extent.Text))\n}\n")
+
+    def test_r8_p9_a7_module_files_that_differ_only_by_case_stay_two_modules(self) -> None:
+        """P9-A7 (pure logic, so it needs no case-sensitive directory): the module maps hold A.psm1 and a.psm1 as two entries, a call that
+        names one spelling binds that file, and a spelling that matches both only by ignoring case is ambiguous (no candidate)."""
+        script = self.scanner_function_script(["New-ModuleMap", "Select-ModuleKeysByFullPath"]) + (
+            "$texts = New-ModuleMap; $paths = New-ModuleMap\n"
+            "$texts['tools/A.psm1'] = 'one'; $paths['tools/A.psm1'] = 'C:\\x\\A.psm1'\n"
+            "$texts['tools/a.psm1'] = 'two'; $paths['tools/a.psm1'] = 'C:\\x\\a.psm1'\n"
+            "[ordered]@{ count = $texts.Count; first = @(Select-ModuleKeysByFullPath $texts.Keys $paths 'C:\\x\\A.psm1'); second = @(Select-ModuleKeysByFullPath $texts.Keys $paths 'C:\\x\\a.psm1')\n"
+            "  folded = @(Select-ModuleKeysByFullPath $texts.Keys $paths 'C:\\x\\A.PSM1'); other = @(Select-ModuleKeysByFullPath $texts.Keys $paths 'C:\\y\\A.psm1') } | ConvertTo-Json -Compress\n")
+        with tempfile.TemporaryDirectory(prefix="attr3-r8-a7mod-") as tmp:
+            probe = _long_path(Path(tmp)) / "probe.ps1"
+            probe.write_text(script, encoding="utf-8")
+            proc = run_bounded([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], PROBE_TIMEOUT_SECONDS)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertEqual(got, {"count": 2, "first": ["tools/A.psm1"], "second": ["tools/a.psm1"], "folded": ["tools/A.psm1", "tools/a.psm1"], "other": []})
+
+    def test_r8_p9_a7_two_case_distinct_module_files_bind_by_their_own_bytes(self) -> None:
+        """P9-A7 verbatim, on a real case-sensitive directory when this host lets the test enable one (it needs a privilege some hosts
+        withhold; the pure-logic test above carries the rule where it cannot): Probe is `1` in A.psm1 and `2` in a.psm1."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r8-a7fs-") as tmp:
+            td = _long_path(Path(tmp))
+            enabled = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(td), "enable"], capture_output=True, text=True, timeout=60, creationflags=_NO_WINDOW)
+            if enabled.returncode != 0:
+                self.skipTest("this host cannot enable a case-sensitive directory: " + (enabled.stdout + enabled.stderr).strip()[:120])
+            (td / "A.psm1").write_text("function Probe { 1 }\n", encoding="utf-8")
+            (td / "a.psm1").write_text("function Probe { Invoke-Expression 'x' }\n", encoding="utf-8")
+            (td / "src.ps1").write_text(f"Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'A.psm1'}'\n", encoding="utf-8")
+            result = run_scan(modules=[td / "A.psm1", td / "a.psm1"], splice_sources=[td / "src.ps1"])
+        self.assertEqual([(Path(s["module"]).name, s["name"]) for s in result["spliced"]], [("A.psm1", "Probe")], describe(result["splicedViolations"]))
+
+    def count_for(self, build, label: str, counters: tuple[str, ...], sizes=(1, 2, 4)) -> list[int]:
+        """The counter above an empty scan of the same shape, at n, 2n and 4n (ENGINE_COUNT_N), through -CostCounters."""
+        results = []
+        with tempfile.TemporaryDirectory(prefix=f"attr3-r8-{label}-") as tmp:
+            td = _long_path(Path(tmp))
+            empty = None
+            for size in (0,) + tuple(m * ENGINE_COUNT_N for m in sizes):
+                run_dir = td / f"n{size}"
+                run_dir.mkdir()
+                modules, sources = build(run_dir, size)
+                counts = run_scan(modules=modules, splice_sources=sources, cost_counters=True)["costCounters"]
+                total = sum(int(counts[c]) for c in counters)
+                if empty is None:
+                    empty = total
+                else:
+                    results.append(total - empty)
+        return results
+
+    def test_r8_p9_a5_a6_route_and_prefix_work_grows_linearly_in_each_supported_input_class(self) -> None:
+        """P9-A5/A6 (TB-01): n distinct hyphenated carrier names `${c-NNNN} = Get-Command Get-Date` next to n distinct 'variable:unrelated<i>'
+        strings (and next to n wildcard strings 'variable:wild<i>*'), and n splice sources next to a module with n -Prefix imports. The
+        route proof read every unrelated string for every carrier (2500 / 10000 / 40000 at 50 / 100 / 200); the prefix preprocessing rebuilt
+        the module prefixes' index for every source. Counts at n, 2n and 4n may grow by at most the doubling and quadrupling ratios."""
+        def route(strings):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                body = "".join(strings(i) for i in range(1, size + 1)) + "".join(f"${{c-{i:04d}}} = Get-Command Get-Date\n" for i in range(1, size + 1))
+                (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def many_sources(run_dir, size):
+            prefixes = "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix P{i:04d}\n" for i in range(1, size + 1))
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]) + prefixes, encoding="utf-8")
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text("Get-Date\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
+        def many_sources_own_prefix(run_dir, size):
+            prefixes = "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix P{i:04d}\n" for i in range(1, size + 1))
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]) + prefixes, encoding="utf-8")
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text(f"Import-Module Microsoft.PowerShell.Utility -Prefix Own{i:04d}\nGet-Date\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
+        shapes = {
+            "route-plain": (route(lambda i: f"$null = 'variable:unrelated{i:04d}'\n"), ("routeNodes",)),
+            "route-wildcard": (route(lambda i: f"$null = 'variable:wild{i:04d}*'\n"), ("routeNodes",)),
+            "prefix-shared": (many_sources, ("prefixIndexWork", "prefixSteps")),
+            "prefix-own": (many_sources_own_prefix, ("prefixIndexWork", "prefixSteps")),
+        }
+        for label, (build, counters) in shapes.items():
+            with self.subTest(shape=label):
+                counts = self.count_for(build, label, counters)
+                self.assertGreater(counts[0], 0, f"{label}: the seam counted nothing at n={ENGINE_COUNT_N}")
+                self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+                self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+
+
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
 
