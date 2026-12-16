@@ -138,9 +138,10 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         process->disconnect( this );
         QElapsedTimer clock; /* adversary b18048d4 A2: one waitMs per child, for its process and its tree together */
         clock.start();
-        killTree( child );
-        process->kill();
         const auto elapsedMs = [&clock]() { return ( clock.nsecsElapsed() + 999999 ) / 1000000; }; /* whole ms, rounded up */
+        /* r3 (adversary bd5845f5 A2): the kill census is inside the same waitMs; one cut short leaves the tree unproven */
+        killTree( child, [&]() { return treeWaitBudgetMs( waitMs, elapsedMs() ) <= 0; } );
+        process->kill();
         const bool procFinished = process->state() == QProcess::NotRunning
                                || process->waitForFinished( treeWaitBudgetMs( waitMs, elapsedMs() ) );
         /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: gone means every process of the tree is signaled, not only that the
@@ -169,16 +170,19 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
     return allExited;
 }
 
-void BatchWorkerPool::killTree( Child &child )
+void BatchWorkerPool::killTree( Child &child, const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN
     /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: a handle to every live process of the tree is taken while each still
      * runs, so the slot can wait for each to be signaled (settledNow). One that joins later is named on the job's port. */
-    freezeJob( child.job ); /* adversary b44b6d63 A1: no process joins between this census and TerminateJobObject */
-    trackMembers( child, []() { return false; } ); /* the kill census is never cut short */
+    const bool frozen = freezeJob( child.job ); /* adversary b44b6d63 A1: no process joins between this census and TerminateJobObject */
+    const bool censusComplete = trackMembers( child, spent );
+    /* r3 (adversary bd5845f5 A3/A4, A2 sibling): a census the freeze did not close, or one that lost a pid, backs nothing */
+    if( !killCensusHolds( frozen, censusComplete ) ) child.unproven = true;
     /* 0xf291 is the exit code QProcess::kill uses, which QProcess reports as a crash exit */
     if( child.job ) TerminateJobObject( static_cast<HANDLE>( child.job ), 0xf291 );
 #else
+    Q_UNUSED( spent );
     /* The child leads its own group (main.cpp exitWithBatchParent). Before it does, it has started nothing. */
     if( child.pid > 1 ) ::kill( -child.pid, SIGKILL );
 #endif
@@ -202,10 +206,11 @@ bool BatchWorkerPool::treeAlive( const Child &child )
 #endif
 }
 
-BatchWorkerPool::MemberCheck BatchWorkerPool::addMember( Child &child, quint32 pid )
+BatchWorkerPool::MemberCheck BatchWorkerPool::addMember( Child &child, quint32 pid, const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN
     if( child.memberPids.contains( pid ) ) return MemberCheck::Held; /* a held handle keeps its pid from being reused */
+    if( spent() ) return MemberCheck::Undecided; /* r3 (adversary bd5845f5 A2): no substep starts once the wait is spent */
     try
     {
         /* adversary b18048d4 A3: the only allocation, made before a handle is open, so the appends below cannot throw */
@@ -216,13 +221,20 @@ BatchWorkerPool::MemberCheck BatchWorkerPool::addMember( Child &child, quint32 p
     {
         return MemberCheck::Undecided; /* out of memory: undecided, asked again */
     }
+    if( spent() ) return MemberCheck::Undecided;
     HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
     if( !h )
     {
         const DWORD error = GetLastError();
+        if( spent() ) return MemberCheck::Undecided;
         bool inCensus = false;
         const bool censusKnown = error == ERROR_ACCESS_DENIED && censusLists( static_cast<HANDLE>( child.job ), pid, &inCensus );
         return openFailure( error, censusKnown, inCensus ); /* adversary b44b6d63 A2 */
+    }
+    if( spent() )
+    {
+        CloseHandle( h );
+        return MemberCheck::Undecided;
     }
     BOOL in = FALSE;
     if( !IsProcessInJob( h, static_cast<HANDLE>( child.job ), &in ) )
@@ -241,13 +253,24 @@ BatchWorkerPool::MemberCheck BatchWorkerPool::addMember( Child &child, quint32 p
 #else
     Q_UNUSED( child );
     Q_UNUSED( pid );
+    Q_UNUSED( spent );
     return MemberCheck::Gone;
 #endif
 }
 
-BatchWorkerPool::MemberCheck BatchWorkerPool::decideMember( void *child, quint32 pid )
+namespace {
+/* r3 (adversary bd5845f5 A2): what decideMember needs to ask one pending name: the child and the probe's spent() */
+struct DecideContext
 {
-    return addMember( *static_cast<Child *>( child ), pid );
+    void *child;
+    const std::function<bool()> *spent;
+};
+}
+
+BatchWorkerPool::MemberCheck BatchWorkerPool::decideMember( void *context, quint32 pid )
+{
+    const DecideContext *c = static_cast<const DecideContext *>( context );
+    return addMember( *static_cast<Child *>( c->child ), pid, *c->spent );
 }
 
 bool BatchWorkerPool::pendingAdd( PendingNames &pending, quint32 pid )
@@ -264,30 +287,41 @@ bool BatchWorkerPool::pendingAdd( PendingNames &pending, quint32 pid )
 
 bool BatchWorkerPool::killCensusHolds( bool frozen, bool censusComplete )
 {
-    Q_UNUSED( frozen );
-    Q_UNUSED( censusComplete );
-    return true;
+    /* r3 (adversary bd5845f5 A3/A4, A2 sibling): an unfrozen job may take in a process after the census, and a census
+     * that did not hold, decide or keep every pid it listed has lost one; neither proves what the tree holds. */
+    return frozen && censusComplete;
 }
 
 bool BatchWorkerPool::shouldAskName( const PendingNames &pending, quint32 pid, bool unproven )
 {
-    Q_UNUSED( pending );
-    Q_UNUSED( pid );
-    Q_UNUSED( unproven );
+    /* r3 (adversary bd5845f5 A5): a kept name is asked by pendingRetry, once per probe, with its attempts; asked again
+     * here it would be asked twice, and once dropped it could come back at attempt 0. An unproven tree asks nothing. */
+    if( unproven ) return false;
+    for( int i = 0; i < pending.count; ++i )
+        if( pending.pid[i] == pid ) return false;
     return true;
 }
 
 bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                                    const std::function<bool()> &spent )
 {
-    Q_UNUSED( spent );
-    return treeSettled( jobHasActiveProcesses, memberHandles );
+    /* r3 (adversary bd5845f5 A2): one spent() check before each handle poll; none starts once the wait is spent */
+    if( jobHasActiveProcesses || spent() ) return false;
+#ifdef Q_OS_WIN
+    for( int i = 0; i < memberHandles.size(); ++i )
+    {
+        if( i > 0 && spent() ) return false;
+        if( WaitForSingleObject( static_cast<HANDLE>( memberHandles[i] ), 0 ) != WAIT_OBJECT_0 ) return false; /* fail closed */
+    }
+#else
+    Q_UNUSED( memberHandles );
+#endif
+    return true;
 }
 
 bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide )( void *context, quint32 pid ), void *context,
                                     const std::function<bool()> &spent, bool *unproven )
 {
-    Q_UNUSED( unproven );
     /* Adversary b44b6d63 A2: each kept name is asked once per probe, and one still undecided after maxAttempts asks is
      * dropped, so a pid that a process outside the job now holds keeps the slot for a bounded number of probes only. */
     int i = 0;
@@ -295,11 +329,15 @@ bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide
     {
         if( spent() ) return false; /* A3: no further ask once the wait is spent */
         const MemberCheck answer = decide( context, pending.pid[i] );
+        if( answer == MemberCheck::Undecided && spent() ) return false; /* r3 A2: an ask cut short by the wait counts nothing */
         if( answer == MemberCheck::Undecided && ++pending.attempts[i] < PendingNames::maxAttempts )
         {
             ++i;
             continue;
         }
+        /* r3 (adversary bd5845f5 A1): a name dropped undecided is no evidence that its process is gone; the tree it
+         * names stays unproven and is never confirmed (the asks still end here, as b44b6d63 A2 asked). */
+        if( answer == MemberCheck::Undecided && unproven ) *unproven = true;
         --pending.count; /* decided, or out of attempts: it leaves (the last entry takes its place) */
         pending.pid[i] = pending.pid[pending.count];
         pending.attempts[i] = pending.attempts[pending.count];
@@ -339,13 +377,15 @@ bool BatchWorkerPool::freezeJob( void *job )
 #endif
 }
 
-void BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
+bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN
     /* The job's live processes (its census, nested jobs included), each held while it still runs: lossless for what is
      * alive now. What joins later, or has already left the active count, is named on the job's port (readNews). Adversary
-     * b18048d4 A3: nothing here throws into a kill or a shutdown. */
-    if( !child.job ) return;
+     * b18048d4 A3: nothing here throws into a kill or a shutdown. r3 (adversary bd5845f5): returns whether every pid the
+     * census listed was held, decided or kept before the wait was spent (A2: no retry or ask starts after it; A4: a pid
+     * the full pending list refuses leaves the tree unproven, since no later census need list it again). */
+    if( !child.job ) return true;
     HANDLE job = static_cast<HANDLE>( child.job );
     std::vector<char> buffer;
     JOBOBJECT_BASIC_PROCESS_ID_LIST *list = nullptr;
@@ -354,6 +394,11 @@ void BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
         DWORD capacity = 64;
         for( int attempt = 0; attempt < 8; ++attempt )
         {
+            if( spent() )
+            {
+                list = nullptr;
+                break;
+            }
             buffer.assign( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
             list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
             if( QueryInformationJobObject( job, JobObjectBasicProcessIdList, list, static_cast<DWORD>( buffer.size() ), nullptr ) )
@@ -366,24 +411,36 @@ void BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
             /* The list holds what fit; the tree may grow between calls, so it is asked again with room for all of it. */
             const DWORD needed = list->NumberOfAssignedProcesses;
             capacity = needed > capacity ? needed + 16 : capacity * 2;
+            list = nullptr; /* r3: eight short reads are no census */
         }
     }
     catch( ... )
     {
         list = nullptr;
     }
-    if( !list ) return; /* the port still names every member */
+    if( !list ) return false; /* the port still names every member; the caller decides what an unread census costs */
     for( DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i )
     {
-        if( spent() ) return; /* adversary b44b6d63 A3: the next probe takes the census again */
+        if( spent() ) return false; /* adversary b44b6d63 A3: the next probe takes the census again */
         const quint32 pid = static_cast<quint32>( list->ProcessIdList[i] );
-        /* Adversary b44b6d63 A4: an undecided one is kept (fixed storage) and asked again; when the list is full, the next
-         * census, which lists it while it is alive, asks again. */
-        if( addMember( child, pid ) == MemberCheck::Undecided ) pendingAdd( child.pending, pid );
+        if( !shouldAskName( child.pending, pid, child.unproven ) ) continue; /* r3 A5: kept, asked by pendingRetry */
+        /* Adversary b44b6d63 A4: an undecided one is kept (fixed storage) and asked again. r3 (adversary bd5845f5 A4): one
+         * the full list refuses is lost to every later step, so the tree is unproven. */
+        if( addMember( child, pid, spent ) == MemberCheck::Undecided )
+        {
+            if( spent() ) return false;
+            if( !pendingAdd( child.pending, pid ) )
+            {
+                child.unproven = true;
+                return false;
+            }
+        }
     }
+    return true;
 #else
     Q_UNUSED( child );
     Q_UNUSED( spent );
+    return true;
 #endif
 }
 
@@ -397,7 +454,8 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
      * after the kill, never before it; the rest is read on the next call. Returns true once nothing is left to read.
      * Adversary b44b6d63 A2/A4: a name that cannot be decided yet is kept in child.pending (fixed storage) and asked again
      * on each call, a bounded number of times; it is never put back on the port. A3: no step starts once spent(). */
-    bool pendingClear = pendingRetry( child.pending, &decideMember, &child, spent );
+    DecideContext context = { &child, &spent };
+    bool pendingClear = pendingRetry( child.pending, &decideMember, &context, spent, &child.unproven );
     if( !child.port || spent() ) return pendingClear && !spent();
     HANDLE port = static_cast<HANDLE>( child.port );
     for( int n = 0; n < 256; ++n )
@@ -408,11 +466,23 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
         ULONG_PTR key = 0;
         LPOVERLAPPED overlapped = nullptr;
         if( !GetQueuedCompletionStatus( port, &message, &key, &overlapped, 0 ) )
-            return pendingClear && overlapped == nullptr; /* nothing dequeued: the port is empty (or can tell nothing more) */
+        {
+            /* nothing dequeued. r3 (adversary bd5845f5 A6): only WAIT_TIMEOUT says the port is empty; any other error
+             * proves nothing, so the tree is not confirmed on it. */
+            const DWORD error = GetLastError();
+            return pendingClear && overlapped == nullptr && error == WAIT_TIMEOUT;
+        }
         if( message != JOB_OBJECT_MSG_NEW_PROCESS ) continue;
         const quint32 pid = static_cast<quint32>( reinterpret_cast<ULONG_PTR>( overlapped ) );
-        if( addMember( child, pid ) == MemberCheck::Undecided )
+        if( child.unproven ) continue; /* r3 A5: nothing is asked or kept for an unproven tree */
+        if( !shouldAskName( child.pending, pid, child.unproven ) ) /* r3 A5: kept, and asked this probe by pendingRetry */
         {
+            pendingClear = false;
+            continue;
+        }
+        if( addMember( child, pid, spent ) == MemberCheck::Undecided )
+        {
+            if( spent() ) return false; /* r3 A2: the name is kept below only when the ask was not cut short */
             pendingAdd( child.pending, pid ); /* room was checked above, so it is kept */
             pendingClear = false;
             continue;
@@ -434,13 +504,14 @@ bool BatchWorkerPool::settledNow( Child &child, const std::function<bool()> &spe
      * are complete once read; the tree is gone when every process held is signaled (the count drops before that).
      * Adversary b44b6d63 A3: each step starts only while the wait is not spent. */
     if( spent() ) return false;
+    if( child.unproven ) return false; /* r3 (adversary bd5845f5 A1/A3/A4): lost track of a possible member, never confirmed */
     if( treeAlive( child ) )
     {
         trackMembers( child, spent );
         return false;
     }
-    if( spent() || !readNews( child, spent ) || spent() ) return false;
-    return treeSettled( false, child.members );
+    if( spent() || !readNews( child, spent ) || spent() || child.unproven ) return false;
+    return treeSettled( false, child.members, spent ); /* r3 A2: no handle poll once spent */
 }
 
 bool BatchWorkerPool::jobPending( quint32 activeProcesses, quint32 totalProcesses, quint32 membersSeen )
@@ -500,6 +571,7 @@ void BatchWorkerPool::closeTree( Child &child )
     child.port = nullptr;
     child.membersSeen = 0;
     child.pending = PendingNames();
+    child.unproven = false;
     child.job = nullptr;
     child.pid = 0;
 }
@@ -719,7 +791,7 @@ void BatchWorkerPool::stop( const QString &jobId )
     /* A console child ignores WM_CLOSE on Windows; kill is the only stop that always lands. A CDNG job
      * resumes from the frames already on disk (--resume), so nothing finished is lost. r6 (adversary b5b3d699 A3): the
      * whole tree, so a rendered export's encoder stops with it. */
-    killTree( it.value() );
+    killTree( it.value(), []() { return false; } ); /* no deadline here: the slot is held until the tree is gone */
     it.value().process->kill();
 }
 
@@ -785,7 +857,7 @@ void BatchWorkerPool::finish( const QString &jobId, int exitCode, QProcess::Exit
     it.value().exited = true;
     it.value().exitCode = exitCode;
     it.value().exitStatus = status;
-    killTree( it.value() ); /* r6 A3: a crashed child's encoder too; nothing it started outlives the job */
+    killTree( it.value(), []() { return false; } ); /* r6 A3: a crashed child's encoder too; nothing it started outlives the job */
     drainStdout( jobId, true );
     drainStderr( jobId, true );
     settle( jobId );

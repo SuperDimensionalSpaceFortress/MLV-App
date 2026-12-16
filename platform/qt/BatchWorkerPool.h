@@ -172,15 +172,19 @@ private:
         void *port = nullptr;
         quint32 membersSeen = 0;
         PendingNames pending; /* adversary b44b6d63 A2/A4: names not yet decided, asked again on each probe */
+        /* r3 (adversary bd5845f5 A1/A3/A4): the pool lost track of a possible member (a name dropped undecided, a job it
+         * could not freeze before the kill census, a census pid it could not keep, a kill census cut short). Sticky: the
+         * tree is never confirmed gone, so the slot stays held and stopAndWaitAll reports it not exited. */
+        bool unproven = false;
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
         QProcess::ExitStatus exitStatus = QProcess::CrashExit;
     };
 
-    static void killTree( Child &child );
-    static void trackMembers( Child &child, const std::function<bool()> &spent );
-    static MemberCheck addMember( Child &child, quint32 pid );
+    static void killTree( Child &child, const std::function<bool()> &spent );
+    static bool trackMembers( Child &child, const std::function<bool()> &spent );
+    static MemberCheck addMember( Child &child, quint32 pid, const std::function<bool()> &spent );
     static MemberCheck decideMember( void *child, quint32 pid );
     static bool readNews( Child &child, const std::function<bool()> &spent );
     static bool settledNow( Child &child, const std::function<bool()> &spent );
