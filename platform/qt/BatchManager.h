@@ -56,12 +56,6 @@ public:
      * *refused names the first such folder. A missing folder is nothing to delete and returns true. */
     static bool removeFolderKeepingLinks( const QString &folder, QString *refused = nullptr );
 
-    /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 r5 (adversary 9ed5ad9f A3, d1a4e189 A5, fb56930b A2): whether a
-     * verification's scratch folder may be deleted. Not once the pool has given back a tree unconfirmed
-     * (BatchWorkerPool::treeLost): a process of that tree may still write under the scratch root, so the folder is kept,
-     * as shutdown keeps it when a child did not confirm exit (public for tests). */
-    static bool mayCleanProofScratch( bool poolTreeLost ) { return !poolTreeLost; }
-
     BatchJobStore &store() { return m_store; }
     const BatchJobStore &store() const { return m_store; }
     BatchWorkerPool &pool() { return m_pool; }
