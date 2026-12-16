@@ -936,7 +936,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             aplan = dict(source=SHA, host='bachelor', attempt=1, cases=['mesh'])
             (aroot).mkdir()
             (aroot / 'mesh.log').write_text('partial')
-            self.assertEqual(gate.assess(aplan, aroot), ('reconcile', 'occupied mesh request'))
+            self.assertEqual(gate.assess(aplan, aroot), ('reconcile', 'occupied request directory'))
             (aroot / 'mesh.log').unlink()
             gate.publish(aroot / 'result.json', dict(source=SHA, host='bachelor', attempt=1, cases=['mesh'],
                                                     status='busy', running=False, runDir=str(aroot)))

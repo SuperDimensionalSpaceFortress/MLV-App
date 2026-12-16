@@ -256,11 +256,35 @@ def check_modules(folder, binding, plan, row):
         observed_scale = gui.get('log', {}).get('summary', {}).get('scale_active_last')
     if observed_scale is not None:
         require(observed_scale == row['actual_scale'], 'preview receipt scale mismatch')
-    capture_image = gui.get('screenshot', {}).get('capture', {}).get('image')
+    capture = gui.get('screenshot', {}).get('capture', {})
+    capture_image = capture.get('image') if isinstance(capture, dict) else None
     if isinstance(capture_image, dict) and 'display_hash' in row:
-        require(capture_image.get('sha256') == row['display_hash'], 'preview receipt screenshot hash mismatch')
+        img_sha = capture_image.get('sha256')
+        require(isinstance(img_sha, str) and img_sha.lower() == row['display_hash'],
+                'preview receipt screenshot hash mismatch')
         require(capture_image.get('width') == row['display_width']
-                and capture_image.get('height') == row['display_height'], 'preview receipt screenshot dimensions mismatch')
+                and capture_image.get('height') == row['display_height'],
+                'preview receipt screenshot dimensions mismatch')
+        if isinstance(capture.get('outputPath'), str) and capture['outputPath']:
+            out_path = Path(capture['outputPath'])
+            require(out_path.is_file(), 'missing preview screenshot file')
+            raw_png = out_path.read_bytes()
+            require(raw_png.startswith(b'\x89PNG\r\n\x1a\n')
+                    and hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
+                    'preview screenshot file mismatch')
+    gpu_summary = gui.get('gpu_summary') or gui.get('log', {}).get('summary', {}).get('gpu_summary')
+    if isinstance(gpu_summary, dict):
+        if row['cuda_frames'] > 0:
+            require(gpu_summary.get('cpu_frames', 0) == 0, 'preview used cpu fallback')
+            gpu_total = sum(gpu_summary.get(k, 0) for k in (
+                'gpu_preview_frames', 'gpu_recon_readback_frames',
+                'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames'))
+            require(gpu_total >= row['frames'], 'preview missing cuda frames')
+        if row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
+            require(gpu_summary.get('gpu_texture_readback_frames', 0) == 0
+                    and gpu_summary.get('gpu_recon_readback_frames', 0) == 0
+                    and gpu_summary.get('gpu_texture_no_readback_frames', 0) >= row['frames'],
+                    'preview no-readback used readback')
     if 'displayWidth' in validation or 'displayHeight' in validation:
         require(validation.get('displayWidth') == row['display_width']
                 and validation.get('displayHeight') == row['display_height'], 'preview receipt dimensions mismatch')
@@ -325,7 +349,9 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
         require(json.loads(path.read_text()) == binding, 'binding already exists with other evidence')
         return
     require(not (folder / 'result.json').exists(), 'late binding')
-    publish(path, binding)
+    _reject_reparse_point(folder, path)
+    with path.open('xb') as stream:
+        stream.write((json.dumps(binding, indent=2) + '\n').encode('utf-8'))
 
 
 def mesh_identity(folder, binding, plan):
@@ -369,6 +395,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
             child.check_returncode()
             record[name] = hashlib.sha256(child.stdout).hexdigest()
     require(all(digest(p) == record[k] for k, p in files.items()) and
+            (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
             record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
     publish(folder / 'mesh-run.json', record)
 
@@ -378,13 +405,14 @@ def assess(plan, folder):
     terminal = folder / 'result.json'
     baseline = folder / 'venue-baseline.json'
     if not terminal.is_file():
-        if any((folder / name).exists() for name in ('mesh.log', 'oracles.log', 'mesh-run.json')):
-            return 'reconcile', 'occupied mesh request'
         if baseline.is_file():
-            summary = json.loads(baseline.read_text(encoding='utf-8-sig'))
-            if any(c.get('timedOut') and c.get('killAttempted') and not c.get('terminationConfirmed')
-                   for c in summary.get('chains', ())):
-                return 'reconcile', 'unresolved termination in venue baseline'
+            return 'reconcile', 'venue baseline exists without terminal receipt'
+        if (any((folder / name).exists() for name in (
+                'mesh.log', 'oracles.log', 'mesh-run.json', 'matrix.json',
+                'amaze-lossless-saved-cpu.json', 'long.log', 'timings.json', 'input.MLV'))
+                or any(folder.glob('preview-*.receipt.json'))
+                or any(folder.glob('preview-*.modules.json'))):
+            return 'reconcile', 'occupied request directory'
         if any(time.time() - marker.stat().st_mtime > 86400 for marker in folder.glob('GPU-BENCH-*.sent')):
             return 'reconcile', 'no terminal receipt after 24 hours'
         return 'pending', 'no terminal receipt'

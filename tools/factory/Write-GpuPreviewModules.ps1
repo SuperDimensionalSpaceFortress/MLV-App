@@ -18,11 +18,13 @@ try {
     if ((Split-Path $exe -Leaf) -notmatch '^MLVApp(-[a-f0-9]+)?\.exe$') { throw 'Unexpected preview process' }
     $modeLower = $Mode.ToLowerInvariant()
     $record = [ordered]@{
-        host=$hostName; attempt=$request.attempt; pid=$process.Id; scale=$Scale; mode=$modeLower
+        host=$hostName; attempt=$request.attempt; pid=$process.Id
+        scale=$Scale; mode=$modeLower
         binding=(Get-FileHash -LiteralPath $binding).Hash.ToLowerInvariant()
         exe=(Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
         observedUtc=[datetime]::UtcNow.ToString('o'); dll=$null; debayer=$null
     }
+    if ($process.StartTime) { $record['processCreationTimeUtc'] = $process.StartTime.ToUniversalTime().ToString('o') }
     $modules = $process.Modules
     foreach ($key in 'dll','debayer') {
         $name = if ($key -eq 'dll') { 'igpu_recon_cuda.dll' } else { 'igpu_amaze_debayer_cuda.dll' }
