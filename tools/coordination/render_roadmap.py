@@ -830,9 +830,9 @@ def _pointed_companion(main_resolved: Path) -> "Path | None":
     unreadable or holds no pointer line."""
     try:
         text = main_resolved.read_bytes().decode("utf-8").replace("\r\n", "\n")
-    except FileNotFoundError:
+    except (FileNotFoundError, UnicodeDecodeError):   # absent, or bytes no render wrote (not UTF-8): no pointer (r4 advisory A3 status)
         return None
-    except (OSError, UnicodeDecodeError) as exc:   # (pass 5 A3) unreadable is not "no pointer": a split main must never be un-split
+    except OSError as exc:   # (pass 5 A3) unreadable is not "no pointer": a split main must never be un-split
         _die("cannot read %s to find the parked file it points at (%s); pass --parked-out, or remove it to render a single file; no "
              "output file was changed" % (main_resolved, exc))
     m = POINTER_DEST_RX.search(text)
