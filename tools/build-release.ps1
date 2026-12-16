@@ -112,7 +112,8 @@ elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != H
 
 function Enter-BuildPackageLock {
     param([Parameter(Mandatory = $true)][string]$DestPath)
-    $full = [IO.Path]::GetFullPath($DestPath)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)
+    $full = [IO.Path]::GetFullPath($full)
     try {
         $fso = New-Object -ComObject Scripting.FileSystemObject
         $full = [string]$fso.GetFolder($full).Path
@@ -164,7 +165,8 @@ $dest = (Resolve-Path -LiteralPath $dest).Path
 # the first payload change so a failed rebuild cannot advertise the old kit.
 $priorManifest = Join-Path $dest 'build-manifest.json'
 if (Test-Path -LiteralPath $priorManifest) {
-    $history = Join-Path ([IO.Path]::GetFullPath($OutRoot)) '.manifest-history'
+    $outFull = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutRoot))
+    $history = Join-Path $outFull '.manifest-history'
     [void][IO.Directory]::CreateDirectory($history)
     [IO.File]::Move($priorManifest, (Join-Path $history "$tag-$([guid]::NewGuid()).json"))
 }

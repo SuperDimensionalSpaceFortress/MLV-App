@@ -91,8 +91,8 @@ def fixture(folder, binding, attempt=None):
     expected_id = dict(source=binding['source'], exe=binding['exe'],
                        dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper())
     actual_id = dict(data['identity'])
-    if 'attempt' in actual_id or (attempt is not None and 'attempt' in actual_id):
-        require(attempt is not None and actual_id.pop('attempt') == attempt, 'wrong attempt')
+    if attempt is not None:
+        require(actual_id.pop('attempt', None) == attempt, 'wrong attempt')
     require(actual_id == expected_id, 'build or host')
     expected = {'amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')}
     expected.update(('amaze-uncompressed-saved', 'mean-lossless-saved', 'mean-uncompressed-saved'))
@@ -133,6 +133,7 @@ def fixture(folder, binding, attempt=None):
 
 def check_mesh(log):
     require(log.count('[dll_test] factory mesh 20 byte-identical repeats PASS') == 1 and
+            re.search(r'\[dll_test\] RESULT: PASS\s*$', log, re.M) is not None and
             log.count('[dll_test] RESULT: PASS') == 1 and 'RESULT: FAIL' not in log, 'mesh harness')
     rows = [r for r in log.splitlines() if r.startswith('repeat 1920 x 512 hint=')]
     require(len(rows) == 3, 'mesh case count')

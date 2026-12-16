@@ -92,7 +92,7 @@ def main():
     ap.add_argument('--out', required=True, type=Path)
     ap.add_argument('--clip', type=Path, default=HERE.parents[1] / 'tests/fixtures/clips/large_dual_iso.mlv')
     ap.add_argument('--cpu-only', action='store_true', help='local diagnostic, never GPU evidence')
-    ap.add_argument('--attempt', type=int)
+    ap.add_argument('--attempt', type=int, default=1)
     args = ap.parse_args()
     app, root = args.exe.resolve(), args.out.resolve()
     require(re.fullmatch('[0-9a-f]{40}', args.source), 'full source SHA required')
