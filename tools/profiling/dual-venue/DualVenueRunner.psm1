@@ -5736,23 +5736,40 @@ function Get-DvExportWallContainmentProblem {
 # bracket entry/exit time the worker's own clock does not see, so it is judged as a SYSTEMATIC gap: more than a tenth of the frames (adversary A1: a mean let ONE 2000 ms scheduler pause in the
 # bracket and the producer void a 480-frame run whose children were exact; a pause is a few frames, a forged or mis-wired total is most of them). Same tolerance as every pair (5 % + 1 ms).
 # The worker's own total (llrawproc_total_ms, dng.c:588, adversary A4) is the exact identity, on the worker's one clock, so when a frame carries it, it agrees with the children either way, per frame.
-# A frame that does not carry the total is not judged against it: llrawproc_ms is an optional total and a stage the app did not run is permitted absent. A frame that lacks some of the eight children is still
-# held to what it DOES carry (r2, sol r1 B2): the present children are a lower bound on the sum, so they must still fit inside llrawproc_ms and inside the worker's llrawproc_total_ms; only the
-# "total longer than its children" direction needs all eight.
+# A frame that does not carry the total is not judged against it: llrawproc_ms is an optional total, and a frame without it is outside every rule below (the whole group may be absent).
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 (opus r1 H2 / fable r1 H1, the TYPED ABSENCE RULE): beside the bracket the eight sum members are NOT optional. dng.c writes them on every frame that carries
+# llrawproc_ms: each of the four bracket sites calls export_profile_note_llrawproc_breakdown right after export_profile_stage_end(..., EXPORT_PROFILE_LLRAWPROC, ...) (dng.c ~:2767-2769, :2866-2867,
+# :2947-2948, :3025-3026), export_profile_stage_set sets the stage_mask bit even for a 0 value (~:579-589, :624-626), and the per-frame writer (~:1449-1455) emits every masked stage. So a frame
+# that carries llrawproc_ms and LACKS the property of one of the seven timed children or llrawproc_other_ms is a typed evidence problem (EXPORT_STAGE_SUM_UNDERIVABLE): "the bracket is longer
+# than its children" cannot be judged on it, and is never taken as passed. An absent member is never imputed as 0 and such a frame is never counted in $judged. A member that is PRESENT but
+# not a conforming timing is EXPORT_RECORD_INVALID (Test-DvExportCdngProfileRecords) and is not counted again here. llrawproc_total_ms stays optional. The present children are still a lower
+# bound (r2, sol r1 B2): they must fit inside llrawproc_ms and inside the worker's llrawproc_total_ms, so a frame missing a member is still judged in the over-the-container directions.
 $script:ExportCdngLlrawprocTimedChildren = @('llrawproc_dark_frame', 'llrawproc_vertical_stripes', 'llrawproc_focus_pixels', 'llrawproc_bad_pixels', 'llrawproc_pattern_noise', 'llrawproc_dual_iso', 'llrawproc_chroma_smooth')
 
 function Get-DvExportCdngTotalFrameProblems {
-    # $Frames: the successful profile frame records. Returns the typed problems (zero to four): EXPORT_STAGE_CONTAINMENT_MISMATCH (the total past producer_frame_ms on some frame, or the worker's llrawproc_total_ms past the bracket that wraps it) and
-    # EXPORT_STAGE_SUM_MISMATCH (the seven timed children plus llrawproc_other_ms past llrawproc_ms on some frame, llrawproc_ms past that sum on more than a tenth of the frames, or the worker's
-    # llrawproc_total_ms apart from that sum on some frame).
+    # $Frames: the successful profile frame records. Returns the typed problems (zero to five): EXPORT_STAGE_CONTAINMENT_MISMATCH (the total past producer_frame_ms on some frame, or the worker's llrawproc_total_ms past the bracket that wraps it),
+    # EXPORT_STAGE_SUM_MISMATCH (the seven timed children plus llrawproc_other_ms past llrawproc_ms on some frame, llrawproc_ms past that sum on more than a tenth of the judged frames, or the worker's
+    # llrawproc_total_ms apart from that sum on some frame) and EXPORT_STAGE_SUM_UNDERIVABLE (a frame that carries llrawproc_ms lacks one of the eight sum members: the typed absence rule above).
     param($Frames)
     $past = [System.Collections.Generic.List[string]]::new(); $beyond = [System.Collections.Generic.List[string]]::new(); $longer = [System.Collections.Generic.List[string]]::new()
     $worker = [System.Collections.Generic.List[string]]::new(); $workerOut = [System.Collections.Generic.List[string]]::new()
     $judged = 0
+    # (R1, the typed absence rule: the frames that carry the llrawproc_ms PROPERTY, those of them that lack a sum member's PROPERTY, the members lacked (in table order) and the first lack)
+    $sumMembers = @(@($script:ExportCdngLlrawprocTimedChildren) + 'llrawproc_other' | ForEach-Object { "${_}_ms" })
+    $bracketed = 0; $lacking = 0; $lackedFields = [System.Collections.Generic.List[string]]::new(); $firstLack = $null
     # (every comparison is Test-DvExportBeyondTolerance: unrounded decimal arithmetic against the exact limit plus one epsilon; the figures are [decimal] throughout. Adversary pass A2 on 62dff0fa; sol r2 B1.)
     $timing = { param($frame, $field) $v = Get-DvProp $frame $field; if ($null -ne $frame.PSObject.Properties[$field] -and $null -eq (Get-DvExportTimingProblem $v)) { [decimal][double]$v } else { $null } }
     foreach ($frame in @($Frames)) {
         $at = Get-DvProp $frame 'frame_index'
+        if ($null -ne $frame.PSObject.Properties['llrawproc_ms']) {
+            $bracketed++
+            $absent = @($sumMembers | Where-Object { $null -eq $frame.PSObject.Properties[$_] })
+            if ($absent.Count -gt 0) {
+                $lacking++
+                foreach ($a in $absent) { if (-not $lackedFields.Contains($a)) { $lackedFields.Add($a) } }
+                if ($null -eq $firstLack) { $firstLack = "frame_index $at lacks $($absent[0])" }
+            }
+        }
         $total = & $timing $frame 'llrawproc_ms'
         $producer = & $timing $frame 'producer_frame_ms'
         if ($null -ne $total -and $null -ne $producer -and (Test-DvExportBeyondTolerance $total $producer)) {
@@ -5789,6 +5806,11 @@ function Get-DvExportCdngTotalFrameProblems {
         "EXPORT_STAGE_SUM_MISMATCH: $($longer.Count) of $judged frame(s) publish an llrawproc_ms longer than the seven timed children plus llrawproc_other_ms it totals (first: $($longer[0])), so the published llrawproc total is not the work its children measured"
     }
     if ($worker.Count -gt 0) { "EXPORT_STAGE_SUM_MISMATCH: $($worker.Count) frame(s) publish a worker llrawproc_total_ms that is not the sum of the llrawproc children it totals (first: $($worker[0])), so the published llrawproc timings are not one measurement" }
+    if ($lacking -gt 0) {
+        # (the members in table order, so the text is the same whichever frame lacked one first)
+        $fieldList = @($sumMembers | Where-Object { $lackedFields.Contains($_) }) -join ', '
+        "EXPORT_STAGE_SUM_UNDERIVABLE: $lacking of $bracketed frame(s) that carry llrawproc_ms lack $fieldList (first: $firstLack); the producer writes the seven timed children and llrawproc_other_ms beside every llrawproc_ms bracket (dng.c export_profile_note_llrawproc_breakdown), so `"the bracket is longer than its children`" cannot be judged and is never taken as passed"
+    }
 }
 
 function Get-DvExportInt64($Value) {
