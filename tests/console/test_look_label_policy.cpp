@@ -284,6 +284,12 @@ TEST(LookLabelPolicy, EquivalentIdentityGradationAndNegativeLighteningStayUngrad
     ASSERT_FALSE(negativeLighten.hasFixedColorGrade());
     negativeLighten.setLightening(1);
     ASSERT_TRUE(negativeLighten.hasFixedColorGrade());
+
+    ReceiptSettings clampedVignette;
+    clampedVignette.setVignetteStrength(50);
+    clampedVignette.setVignetteRadius(80);
+    clampedVignette.setVignetteShape(200);
+    ASSERT_TRUE(clampedVignette.hasFixedColorGrade());
 }
 
 TEST(LookLabelPolicy, TextPerFlavor)

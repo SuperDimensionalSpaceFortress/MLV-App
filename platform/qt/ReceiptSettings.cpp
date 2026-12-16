@@ -280,7 +280,7 @@ bool ReceiptSettings::hasFixedColorGrade( bool mcraw, bool lutLoaded,
             (m_transferFunction != defaults.m_transferFunction || m_gamut != defaults.m_gamut)) ||
            m_agx != defaults.m_agx ||
            m_toningStrength ||
-           (m_vignetteStrength && m_vignetteRadius * (500 + qMax( 0, m_vignetteShape )) < 50000) ||
+           (m_vignetteStrength && m_vignetteRadius * (500 + qBound( 0, m_vignetteShape, 100 )) < 50000) ||
            (m_lutEnabled && m_lutStrength && lutLoaded) ||
            (m_filterEnabled && m_filterStrength > 0) ||
            (m_isGradientEnabled && (outsideOneStep( m_gradientExposure ) ||

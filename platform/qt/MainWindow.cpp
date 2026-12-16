@@ -12402,9 +12402,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                     i, options.contactSheetFrames, m_playRequiredSourceFrames ) ) );
         }
         m_contactSheetPendingGrabs.clear();
-        m_contactSheetAllGrabTotalMs = 0.0;
-        m_contactSheetAllGrabMaxMs = 0.0;
-        m_contactSheetAllGrabCount = 0;
+        m_contactSheetAllGrabs.clear();
         m_contactSheetDeferredCandidate = {};
         m_contactSheetCaptureNextTargetIndex = 0;
         m_contactSheetCaptureStartFrame = ui->horizontalSliderPosition->value();
@@ -13787,16 +13785,31 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                 }
                 if( !frameOk && contactSheetError.isEmpty() )
                     contactSheetError = QStringLiteral( "frame %1 write failed" ).arg( index );
-                contactSheetGrabTotalMs += grab.grabMs;
-                contactSheetGrabMaxMs = qMax( contactSheetGrabMaxMs, grab.grabMs );
-                if( inMeasuredInterval ) ++contactSheetGrabsInMeasured;
+                if( inMeasuredInterval )
+                {
+                    contactSheetGrabTotalMs += grab.grabMs;
+                    contactSheetGrabMaxMs = qMax( contactSheetGrabMaxMs, grab.grabMs );
+                    ++contactSheetGrabsInMeasured;
+                }
                 inPassDisplayFrames.append( frameJson.value( QStringLiteral("display_frame") ).toInt() );
             }
-            if( m_contactSheetAllGrabCount > contactSheetGrabsInMeasured )
+            double allInMeasuredTotalMs = 0.0;
+            double allInMeasuredMaxMs = 0.0;
+            int allInMeasuredCount = 0;
+            for( const ContactSheetGrabRecord &rec : m_contactSheetAllGrabs )
             {
-                contactSheetGrabTotalMs = m_contactSheetAllGrabTotalMs;
-                contactSheetGrabMaxMs = qMax( contactSheetGrabMaxMs, m_contactSheetAllGrabMaxMs );
-                contactSheetGrabsInMeasured = m_contactSheetAllGrabCount;
+                if( rec.elapsedMs <= contactSheetMeasuredElapsedMs )
+                {
+                    allInMeasuredTotalMs += rec.grabMs;
+                    allInMeasuredMaxMs = qMax( allInMeasuredMaxMs, rec.grabMs );
+                    ++allInMeasuredCount;
+                }
+            }
+            if( allInMeasuredCount > contactSheetGrabsInMeasured )
+            {
+                contactSheetGrabTotalMs = allInMeasuredTotalMs;
+                contactSheetGrabMaxMs = qMax( contactSheetGrabMaxMs, allInMeasuredMaxMs );
+                contactSheetGrabsInMeasured = allInMeasuredCount;
             }
             if( contactSheetError.isEmpty() ) contactSheetError = m_contactSheetCaptureError;
             if( m_contactSheetPendingGrabs.size() < options.contactSheetFrames && contactSheetError.isEmpty() )
@@ -13805,9 +13818,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                     .arg( m_contactSheetPendingGrabs.size() ).arg( options.contactSheetFrames );
             }
             m_contactSheetPendingGrabs.clear();
-        m_contactSheetAllGrabTotalMs = 0.0;
-        m_contactSheetAllGrabMaxMs = 0.0;
-        m_contactSheetAllGrabCount = 0;
+            m_contactSheetAllGrabs.clear();
             // The paired seek capture renders the SAME frames the in-pass sheet shows, unless an explicit
             // --contact-sheet-seek-frames list overrides them (below, in both modes).
             if( inPassDisplayFrames.size() == options.contactSheetFrames )
@@ -17003,12 +17014,18 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             stabDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &stabDynamicState );
                     }
+                    bool stabRenderOk = false;
                     {
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
-                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        stabRenderOk = getMlvProcessedFrame16WithStatus( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() ) != 0;
                     }
                     m_pRenderThread->unlock();
+                    if( !stabRenderOk )
+                    {
+                        stabWriteFailed = true;
+                        break;
+                    }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -17037,12 +17054,18 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             stabDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &stabDynamicState );
                     }
+                    bool stabRenderOk = false;
                     {
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
-                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        stabRenderOk = getMlvProcessedFrame16WithStatus( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() ) != 0;
                     }
                     m_pRenderThread->unlock();
+                    if( !stabRenderOk )
+                    {
+                        stabWriteFailed = true;
+                        break;
+                    }
 
                     //Write to pipe
                     if( !stabPipeline.writeAll(
@@ -17636,12 +17659,18 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             pipeDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &pipeDynamicState );
                     }
+                    bool pipeRenderOk = false;
                     {
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
-                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        pipeRenderOk = getMlvProcessedFrame16WithStatus( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() ) != 0;
                     }
                     m_pRenderThread->unlock();
+                    if( !pipeRenderOk )
+                    {
+                        streamWriteFailed = true;
+                        break;
+                    }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -17667,12 +17696,18 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             pipeDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &pipeDynamicState );
                     }
+                    bool pipeRenderOk = false;
                     {
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
-                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        pipeRenderOk = getMlvProcessedFrame16WithStatus( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() ) != 0;
                     }
                     m_pRenderThread->unlock();
+                    if( !pipeRenderOk )
+                    {
+                        streamWriteFailed = true;
+                        break;
+                    }
 
                     //Write to pipe
                     if( !writeFrame( imgBuffer, frameSize ) ) streamWriteFailed = true;
@@ -18224,7 +18259,11 @@ void MainWindow::startExportAVFoundation(QString fileName)
             {
                 ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                     avfDynamicActive, m_pProcessingObject );
-                getMlvProcessedFrame16( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() );
+                if( !getMlvProcessedFrame16WithStatus( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() ) )
+                {
+                    m_exportAbortPressed = true;
+                    break;
+                }
             }
             if( scaled )
             {
@@ -35121,21 +35160,53 @@ void MainWindow::notePlaybackSmokePainted( uint64_t serial )
                   && !m_contactSheetCaptureUnpaced
                   && m_contactSheetCaptureNextTargetIndex < m_contactSheetCaptureTargetMs.size()
                   && m_contactSheetDeferredCandidate.serial == serial
-                  && !m_contactSheetDeferredCandidate.image.isNull()
                   && m_contactSheetRate.confirmedMs
                          >= m_contactSheetCaptureTargetMs.at( m_contactSheetCaptureNextTargetIndex ) )
             {
                 const int i = m_contactSheetCaptureNextTargetIndex;
                 ContactSheetPendingGrab committed = m_contactSheetDeferredCandidate;
-                committed.sidecar.insert( QStringLiteral("index"), i );
-                committed.sidecar.insert( QStringLiteral("target_ms"),
-                    static_cast<double>( m_contactSheetCaptureTargetMs.at( i ) ) );
-                committed.sidecar.insert( QStringLiteral("target_source_frames"),
-                    static_cast<double>( m_contactSheetCaptureTargetSourceFrames.value( i ) ) );
-                committed.sidecar.insert( QStringLiteral("path"),
-                    QStringLiteral("frame-%1.png").arg( i, 2, 10, QLatin1Char('0') ) );
-                bindContactSheetPaint( committed.sidecar );
-                m_contactSheetPendingGrabs.append( committed );
+                if( committed.image.isNull() )
+                {
+                    QString grabbedSource;
+                    QString grabbedReason;
+                    quint64 grabbedSerial = committed.serial;
+                    double grabbedMs = 0.0;
+                    const bool frameOk = grabContactSheetFrameImage(
+                        &committed.image, &grabbedSource, &grabbedReason,
+                        &grabbedSerial, &grabbedMs, paintElapsedMs );
+                    if( frameOk )
+                    {
+                        committed.serial = grabbedSerial;
+                        committed.grabMs = grabbedMs;
+                        committed.grabElapsedMs = paintElapsedMs;
+                        committed.sidecar.insert( QStringLiteral("serial"), static_cast<double>( grabbedSerial ) );
+                        committed.sidecar.insert( QStringLiteral("elapsed_ms"), static_cast<double>( paintElapsedMs ) );
+                        committed.sidecar.insert( QStringLiteral("grab_ms"), grabbedMs );
+                        committed.sidecar.insert( QStringLiteral("texture_source"), grabbedSource );
+                    }
+                    else
+                    {
+                        committed.image = QImage();
+                        if( m_contactSheetCaptureError.isEmpty() )
+                        {
+                            m_contactSheetCaptureError = QStringLiteral(
+                                "frame %1 capture failed (reason=%2)" )
+                                .arg( i ).arg( grabbedReason );
+                        }
+                    }
+                }
+                if( !committed.image.isNull() )
+                {
+                    committed.sidecar.insert( QStringLiteral("index"), i );
+                    committed.sidecar.insert( QStringLiteral("target_ms"),
+                        static_cast<double>( m_contactSheetCaptureTargetMs.at( i ) ) );
+                    committed.sidecar.insert( QStringLiteral("target_source_frames"),
+                        static_cast<double>( m_contactSheetCaptureTargetSourceFrames.value( i ) ) );
+                    committed.sidecar.insert( QStringLiteral("path"),
+                        QStringLiteral("frame-%1.png").arg( i, 2, 10, QLatin1Char('0') ) );
+                    bindContactSheetPaint( committed.sidecar );
+                    m_contactSheetPendingGrabs.append( committed );
+                }
                 m_contactSheetDeferredCandidate = {};
                 ++m_contactSheetCaptureNextTargetIndex;
                 if( m_contactSheetCaptureNextTargetIndex >= m_contactSheetCaptureTargetMs.size() )
@@ -38278,6 +38349,9 @@ void MainWindow::noteContactSheetPresentedFrame(
     const qint64 targetCheckMs = alreadyConfirmedPaint
         ? m_contactSheetRate.confirmedMs
         : m_contactSheetRate.targetTimeMs( readyFrame.requestSerial, grabElapsedMs );
+    const bool beforeTarget =
+        !m_contactSheetCaptureUnpaced
+        && targetCheckMs < m_contactSheetCaptureTargetMs.at( m_contactSheetCaptureNextTargetIndex );
     if( m_contactSheetCaptureUnpaced )
     {
         if( !playback_frame_range::contactSheetInPassTargetDue(
@@ -38287,15 +38361,9 @@ void MainWindow::noteContactSheetPresentedFrame(
                 grabConsumedSourceFrames,
                 m_contactSheetCaptureTargetSourceFrames.value( m_contactSheetCaptureNextTargetIndex ) ) ) return;
     }
-    else if( targetCheckMs
-             < m_contactSheetCaptureTargetMs.at( m_contactSheetCaptureNextTargetIndex ) ) return;
+    else if( beforeTarget && alreadyConfirmedPaint ) return;
 
     const int i = m_contactSheetCaptureNextTargetIndex;
-    // The readback below runs on the GUI thread inside the measured interval: it is timed and
-    // reported, and nothing else (no PNG encode, no file I/O) happens here.
-    QElapsedTimer grabTimer;
-    grabTimer.start();
-
     const QJsonObject &timing = readyFrame.stageTimingTelemetry;
     const GpuPlaybackPipelineStatus contactFramePipelineStatus =
         mainWindowGpuPlaybackPipelineStatus(
@@ -38311,68 +38379,12 @@ void MainWindow::noteContactSheetPresentedFrame(
     QString contactFrameSource = QStringLiteral("app_internal_viewport_grab");
     QString contactFrameReadbackReason;
     quint64 contactFramePresentedSerial = readyFrame.requestSerial;
-    // H2: when the GPU window is the active presentation path, its readback is the ONLY
-    // source allowed to stand for "the frame the playback path actually presented" -- a
-    // failed grab, or one whose own serial disagrees with the frame this hook was told is
-    // ready, must fail closed for this tile rather than silently substitute a viewport/pixmap
-    // grab (a different, non-GPU-window-proven source) under the same playback_path=true claim.
-    bool gpuWindowGrabFailedClosed = false;
-    if( GpuDisplayWindow::isActive() )
-    {
-        quint64 grabbedSerial = 0;
-        bool grabbedSerialValid = false;
-        if( !GpuDisplayWindow::grabPresentedFramebufferIfActive(
-                &contactFrameImage, &contactFrameReadbackReason,
-                &grabbedSerial, &grabbedSerialValid )
-         || contactFrameImage.isNull() )
-        {
-            contactFrameImage = QImage();
-            gpuWindowGrabFailedClosed = true;
-            if( contactFrameReadbackReason.isEmpty() )
-                contactFrameReadbackReason = QStringLiteral("gpu_window_grab_failed");
-        }
-        else if( grabbedSerialValid && grabbedSerial != readyFrame.requestSerial )
-        {
-            contactFrameImage = QImage();
-            gpuWindowGrabFailedClosed = true;
-            contactFrameReadbackReason = QStringLiteral(
-                "gpu_window_grab_serial_mismatch grabbed=%1 ready=%2" )
-                .arg( grabbedSerial ).arg( readyFrame.requestSerial );
-        }
-        else
-        {
-            contactFrameSource = QStringLiteral("gl_window_framebuffer_readback");
-            if( grabbedSerialValid ) contactFramePresentedSerial = grabbedSerial;
-        }
-    }
-    if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()
-     && ( GpuDisplayViewport::isTexturePresentationActive( ui->graphicsView )
-       || GpuDisplayViewport::hasPresentedGpuReconTexture( ui->graphicsView ) )
-     && ui->graphicsView && ui->graphicsView->viewport() )
-    {
-        contactFrameImage = grabGraphicsViewportOffscreen().toImage();
-        contactFrameSource = QStringLiteral("app_internal_gl_viewport_grab");
-    }
-    if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull() && m_pGraphicsItem )
-    {
-        contactFrameImage = m_pGraphicsItem->pixmap().toImage();
-        contactFrameSource = QStringLiteral("app_internal_presented_pixmap");
-    }
-    if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()
-     && ui->graphicsView && ui->graphicsView->viewport() )
-    {
-        contactFrameImage = grabGraphicsViewportOffscreen().toImage();
-        contactFrameSource = QStringLiteral("app_internal_viewport_grab");
-    }
-
-    const double grabMs = static_cast<double>( grabTimer.nsecsElapsed() ) / 1000000.0;
-    m_contactSheetAllGrabTotalMs += grabMs;
-    m_contactSheetAllGrabMaxMs = qMax( m_contactSheetAllGrabMaxMs, grabMs );
-    ++m_contactSheetAllGrabCount;
-    m_playbackSlipHistogram.noteGrab( grabMs );   // slip_summary: this grab lands in the next present's interval
-    m_playbackPresentTrace.noteGrab( grabMs );
-    const bool frameOk = !gpuWindowGrabFailedClosed
-        && !contactFrameImage.isNull();
+    double grabMs = 0.0;
+    const bool frameOk = beforeTarget
+        ? false
+        : grabContactSheetFrameImage(
+              &contactFrameImage, &contactFrameSource, &contactFrameReadbackReason,
+              &contactFramePresentedSerial, &grabMs, grabElapsedMs );
 
     // H3: the sidecar's own "path" field is never an absolute local path -- just the basename,
     // relative to this capture's own directory (frames_dir). The composer resolves the image
@@ -38439,7 +38451,7 @@ void MainWindow::noteContactSheetPresentedFrame(
     const bool paintConfirmedNow = alreadyConfirmedPaint
         || (m_contactSheetRate.confirmedSerial == contactFramePresentedSerial
             && m_contactSheetRate.confirmedMs >= m_contactSheetCaptureTargetMs.at( i ));
-    if( m_contactSheetCaptureUnpaced || paintConfirmedNow )
+    if( !beforeTarget && (m_contactSheetCaptureUnpaced || paintConfirmedNow) )
     {
         if( paintConfirmedNow && !alreadyConfirmedPaint )
         {
@@ -38469,7 +38481,7 @@ void MainWindow::noteContactSheetPresentedFrame(
     }
     else
     {
-        if( frameOk )
+        if( frameOk || beforeTarget )
         {
             m_contactSheetDeferredCandidate.serial = contactFramePresentedSerial;
             m_contactSheetDeferredCandidate.image = contactFrameImage;
@@ -38482,6 +38494,80 @@ void MainWindow::noteContactSheetPresentedFrame(
             m_contactSheetDeferredCandidate = {};
         }
     }
+}
+
+bool MainWindow::grabContactSheetFrameImage(
+    QImage *imageOut, QString *sourceOut, QString *reasonOut,
+    quint64 *presentedSerialOut, double *grabMsOut, qint64 grabElapsedMs )
+{
+    QElapsedTimer grabTimer;
+    grabTimer.start();
+
+    QImage contactFrameImage;
+    QString contactFrameSource = QStringLiteral("app_internal_viewport_grab");
+    QString contactFrameReadbackReason;
+    quint64 contactFramePresentedSerial = presentedSerialOut ? *presentedSerialOut : 0;
+    const quint64 expectedSerial = contactFramePresentedSerial;
+    bool gpuWindowGrabFailedClosed = false;
+    if( GpuDisplayWindow::isActive() )
+    {
+        quint64 grabbedSerial = 0;
+        bool grabbedSerialValid = false;
+        if( !GpuDisplayWindow::grabPresentedFramebufferIfActive(
+                &contactFrameImage, &contactFrameReadbackReason,
+                &grabbedSerial, &grabbedSerialValid )
+         || contactFrameImage.isNull() )
+        {
+            contactFrameImage = QImage();
+            gpuWindowGrabFailedClosed = true;
+            if( contactFrameReadbackReason.isEmpty() )
+                contactFrameReadbackReason = QStringLiteral("gpu_window_grab_failed");
+        }
+        else if( grabbedSerialValid && expectedSerial != 0 && grabbedSerial != expectedSerial )
+        {
+            contactFrameImage = QImage();
+            gpuWindowGrabFailedClosed = true;
+            contactFrameReadbackReason = QStringLiteral(
+                "gpu_window_grab_serial_mismatch grabbed=%1 ready=%2" )
+                .arg( grabbedSerial ).arg( expectedSerial );
+        }
+        else
+        {
+            contactFrameSource = QStringLiteral("gl_window_framebuffer_readback");
+            if( grabbedSerialValid ) contactFramePresentedSerial = grabbedSerial;
+        }
+    }
+    if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()
+     && ( GpuDisplayViewport::isTexturePresentationActive( ui->graphicsView )
+       || GpuDisplayViewport::hasPresentedGpuReconTexture( ui->graphicsView ) )
+     && ui->graphicsView && ui->graphicsView->viewport() )
+    {
+        contactFrameImage = grabGraphicsViewportOffscreen().toImage();
+        contactFrameSource = QStringLiteral("app_internal_gl_viewport_grab");
+    }
+    if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull() && m_pGraphicsItem )
+    {
+        contactFrameImage = m_pGraphicsItem->pixmap().toImage();
+        contactFrameSource = QStringLiteral("app_internal_presented_pixmap");
+    }
+    if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()
+     && ui->graphicsView && ui->graphicsView->viewport() )
+    {
+        contactFrameImage = grabGraphicsViewportOffscreen().toImage();
+        contactFrameSource = QStringLiteral("app_internal_viewport_grab");
+    }
+
+    const double grabMs = static_cast<double>( grabTimer.nsecsElapsed() ) / 1000000.0;
+    m_contactSheetAllGrabs.append( { grabElapsedMs, grabMs } );
+    m_playbackSlipHistogram.noteGrab( grabMs );
+    m_playbackPresentTrace.noteGrab( grabMs );
+
+    if( imageOut ) *imageOut = contactFrameImage;
+    if( sourceOut ) *sourceOut = contactFrameSource;
+    if( reasonOut ) *reasonOut = contactFrameReadbackReason;
+    if( presentedSerialOut ) *presentedSerialOut = contactFramePresentedSerial;
+    if( grabMsOut ) *grabMsOut = grabMs;
+    return !gpuWindowGrabFailedClosed && !contactFrameImage.isNull();
 }
 
 void MainWindow::bindContactSheetPaint( QJsonObject &sidecar )

@@ -9551,13 +9551,19 @@ static int getMlvProcessedFrame16_with_scale(mlvObject_t * video,
 }
 
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */
-void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)
+int getMlvProcessedFrame16WithStatus(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)
 {
     /* r5 (adversary 22d1a0a7 A1): the render entry (BatchRunner.cpp export loop, CdngSequenceExport.cpp, the GUI
      * exports). Every llrawproc run this thread makes inside the call carries the render-decode mark. */
     ++g_mlv_render_decode_depth;
-    getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, 1, 1, 0);
+    const int ok = getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, 1, 1, 0);
     --g_mlv_render_decode_depth;
+    return ok;
+}
+
+void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)
+{
+    (void)getMlvProcessedFrame16WithStatus(video, frameIndex, outputFrame, threads);
 }
 
 /* Phase 4A: scale-aware variant. The pipeline still renders at full

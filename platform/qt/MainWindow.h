@@ -1715,6 +1715,9 @@ private:
     // only reads the presented framebuffer back (timed) and parks the image + sidecar here; the
     // PNG encode and every file write happen after the measured Play has stopped.
     void bindContactSheetPaint( QJsonObject &sidecar );
+    bool grabContactSheetFrameImage(
+        QImage *imageOut, QString *sourceOut, QString *reasonOut,
+        quint64 *presentedSerialOut, double *grabMsOut, qint64 grabElapsedMs );
     struct ContactSheetPendingGrab
     {
         quint64 serial = 0;
@@ -1730,9 +1733,12 @@ private:
     QVector<qint64> m_contactSheetCaptureTargetSourceFrames;
     bool m_contactSheetCaptureUnpaced = false;
     QVector<ContactSheetPendingGrab> m_contactSheetPendingGrabs;
-    double m_contactSheetAllGrabTotalMs = 0.0;
-    double m_contactSheetAllGrabMaxMs = 0.0;
-    int m_contactSheetAllGrabCount = 0;
+    struct ContactSheetGrabRecord
+    {
+        qint64 elapsedMs = 0;
+        double grabMs = 0.0;
+    };
+    QVector<ContactSheetGrabRecord> m_contactSheetAllGrabs;
     ContactSheetPendingGrab m_contactSheetDeferredCandidate;
     int m_contactSheetCaptureNextTargetIndex = 0;
     int m_contactSheetCaptureStartFrame = 0;

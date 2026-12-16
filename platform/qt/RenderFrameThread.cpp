@@ -5043,6 +5043,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
     uint32_t resolvedSourceFrame = sourceFrameFor( slot.frameNumber );
     int64_t badFrameRedraws = 0;   /* r1 pass-2 A1: a damaged SPAN may need several steps back to an intact frame */
 bad_frame_redraw:
+    slot.renderFailed = false;
     const uint32_t frameNumber = resolvedSourceFrame;
     /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
      * frame; otherwise this draw renders the source itself (no zeroed or foreign pixels under a good frame's key).

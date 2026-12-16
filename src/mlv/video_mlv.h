@@ -220,6 +220,7 @@ int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t * video, const process
 void getMlvProcessedFrame8(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
 int getMlvProcessedFrame8WithStatus(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);
+int getMlvProcessedFrame16WithStatus(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12, TEST SEAM ONLY (tests/pipeline/test_dual_iso_applied_stage_log.cpp):
  * the hook runs on the writing thread after each write a llrawproc stage group makes to the stage-timing stream
  * (NULL, the default, runs nothing); the note writes one group (llrawproc, llrawproc_dual_iso, the outcome marker
