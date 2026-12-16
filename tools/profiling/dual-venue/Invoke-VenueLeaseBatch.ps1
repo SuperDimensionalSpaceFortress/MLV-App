@@ -2216,16 +2216,56 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # ConvertTo-Json escapes U+0085, U+2028 and U+2029 (and a control character) as ASCII \u text, so its '?' replacement leaves them and the JSON read hands them back;
         # only C0 controls and \ / : * " < > | are refused (A2). It is never empty (Sync-LeaseBatchForJob's -JobId is Mandatory: an empty id fails at binding; an id of spaces
         # binds), and "<id>.job.ps1" fits one file name component (255 UTF-16 units on NTFS, as Get-MaxNameComponent reads it: the id is at most 247; the writer's '?' for a
-        # non-ASCII unit keeps the length) (A3)
-        if (-not ($Rec.why -is [string] -and $Rec.why.StartsWith('job=', [StringComparison]::Ordinal))) { return $null }
-        $jid = $Rec.why.Substring(4)
-        if ($jid.Length -lt 1 -or $jid.Length -gt (255 - '.job.ps1'.Length) -or $jid -cmatch '[\x00-\x1F\\/:*"<>|]') { return $null }
-        # the agent's two regexes, verbatim (ultra-magnus-agent.ps1 Get-LeaseBatchToken, Test-LeaseBatchCloseJobId); '$' there also matches before a final newline, which the
-        # control-character rule above has already refused
-        if ($jid -cmatch '-lb([0-9a-f]{12})$' -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)) { return $null }
-        if ($jid -cmatch '^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$') { return $null }
+        # non-ASCII unit keeps the length) (A3): Get-AgentReceiptJobId. r5 (adversary-dcf55b69.json A2): nor a light or stage job (Test-AgentLightJobId)
+        $jid = Get-AgentReceiptJobId $Rec.why ''
+        if ($null -eq $jid -or (Test-AgentOwnBatchJobId $jid $Token) -or (Test-AgentCloseJobId $jid) -or (Test-AgentLightJobId $jid)) { return $null }
+        return $Rec
+    }
+    # r5 (adversary-dcf55b69.json A2 and its class): every reason the agent writes for ONE job it classified agrees with that classification (Sync-LeaseBatchForJob,
+    # Use-LeaseBatchForJob), or the line is no evidence and the scan goes on to the next one. closed: only the close job of THIS batch (a close job of another token
+    # returns without ending anything). mode-<mode>: "job=<id>" of a gated job (a close, light or stage job returns before the mode check). close-queued: "job=<id> found
+    # its batch's close job queued; not reused" for a job of THIS batch (Use-LeaseBatchForJob runs it after the token check). other-job (above): a gated job of no batch,
+    # another batch, never a light or stage job (Get-GateExemptClass returns first).
+    $r = [string]$Rec.endReason
+    if ([string]::Equals($r, 'closed', [StringComparison]::Ordinal)) {
+        $jid = Get-AgentReceiptJobId $Rec.why ''
+        if ($null -eq $jid -or -not (Test-AgentCloseJobId $jid) -or -not (Test-AgentOwnBatchJobId $jid $Token)) { return $null }
+    } elseif ($r.StartsWith('mode-', [StringComparison]::Ordinal)) {
+        $jid = Get-AgentReceiptJobId $Rec.why ''
+        if ($null -eq $jid -or (Test-AgentCloseJobId $jid) -or (Test-AgentLightJobId $jid)) { return $null }
+    } elseif ([string]::Equals($r, 'close-queued', [StringComparison]::Ordinal)) {
+        $jid = Get-AgentReceiptJobId $Rec.why " found its batch's close job queued; not reused"
+        if ($null -eq $jid -or -not (Test-AgentOwnBatchJobId $jid $Token)) { return $null }
     }
     $Rec
+}
+
+function Get-AgentReceiptJobId($Why, [string]$Tail) {
+    # r5 (adversary-1af4fe24.json A1-A3): the job id of an agent receipt's why, which the agent writes as "job=<id><Tail>" (Sync-LeaseBatchForJob, Use-LeaseBatchForJob),
+    # LITERAL (never trimmed: the agent's id is $Job.BaseName less '.job', untrimmed). $null when the why is not one string of that shape, or the id is no inbox file's base
+    # name: empty (the agent's -JobId is Mandatory), a C0 control or \ / : * " < > | in it ('?' stays: the writer prints a non-ASCII byte as '?'; U+0085, U+2028, U+2029 come
+    # back from its ConvertTo-Json \u escapes), or "<id>.job.ps1" longer than one NTFS name component (255 UTF-16 units: the id is at most 247).
+    if ($Why -isnot [string] -or -not $Why.StartsWith('job=', [StringComparison]::Ordinal) -or -not $Why.EndsWith($Tail, [StringComparison]::Ordinal) -or $Why.Length -lt 4 + $Tail.Length) { return $null }
+    $jid = $Why.Substring(4, $Why.Length - 4 - $Tail.Length)
+    if ($jid.Length -lt 1 -or $jid.Length -gt (255 - '.job.ps1'.Length) -or $jid -cmatch '[\x00-\x1F\\/:*"<>|]') { return $null }
+    $jid
+}
+
+# r5: the agent's own classification of a job id, its regexes VERBATIM (ultra-magnus-agent.ps1; pinned equal by test_venue_lease_batch.py). '$' there also matches before a
+# final newline, which Get-AgentReceiptJobId's control-character rule has already refused.
+function Test-AgentOwnBatchJobId([string]$JobId, [string]$Token) {
+    # Get-LeaseBatchToken -ceq the batch's token
+    ($JobId -cmatch '-lb([0-9a-f]{12})$') -and [string]::Equals($Matches[1], $Token, [StringComparison]::Ordinal)
+}
+function Test-AgentCloseJobId([string]$JobId) {
+    # Test-LeaseBatchCloseJobId
+    $JobId -cmatch '^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$'
+}
+function Test-AgentLightJobId([string]$JobId) {
+    # Get-GateExemptClass with the agent's DEFAULTS: light (-GateExemptJobPattern, matched ignoring case as the agent's -match is) or stage ($script:StageGrammarDefault, which
+    # -GateStageJobPattern can only narrow). An agent run with a wider exempt pattern can name a job light that this reads as gated (the end is then still read as other-job).
+    ($JobId -match '^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$') -or
+    ($JobId -cmatch '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\z')
 }
 
 function ConvertFrom-AgentIsoInstant($Value) {
@@ -2336,7 +2376,7 @@ function Set-BatchLeaseIdleEnded($B, $Ie, [string]$LegName, [string]$DetailTail,
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (sol r3b A4 sibling): the agent's text stays on one physical line, in the detail and the line, as Set-BatchLeaseAgentEnded's
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
     $g = @{}; foreach ($k in 'endedUtc', 'heldSec') { $g[$k] = ([string]$Ie.$k) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' }
-    LogBest "LEASE_IDLE_ENDED batch=$($B.batch) leg=$LegName lease=$($B.leaseId -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') endedUtc=$($g.endedUtc) heldSec=$($g.heldSec) ($LogWhy)"
+    LogBest "LEASE_IDLE_ENDED batch=$($B.batch) leg=$($LegName -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') lease=$($B.leaseId -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') endedUtc=$($g.endedUtc) heldSec=$($g.heldSec) ($LogWhy)"
 }
 
 function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail, [string]$LogWhy, [switch]$AppendDetail) {
@@ -2385,7 +2425,7 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # and error ahead of the sanitized tail)
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
     $tag = $(if ($cls -ceq 'FOREIGN_JOB_IN_LEASE') { "foreignJob=$($f.why)" } else { "agentReason=$($f.endReason)" })
-    LogBest "$cls batch=$($B.batch) leg=$LegName lease=$(([string]$B.leaseId) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') endedUtc=$aeText heldSec=$($f.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
+    LogBest "$cls batch=$($B.batch) leg=$($LegName -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') lease=$(([string]$B.leaseId) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') endedUtc=$aeText heldSec=$($f.heldSec) $tag release=$(if ($released) { 'confirmed' } else { 'unconfirmed' }) ($LogWhy)"
 }
 
 # r4 (Grok G6 on #817): the run's own in-lease waits are checked against the agent's idle bound BEFORE any lease is asked for (the agent script's default here: the running
@@ -3418,8 +3458,13 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $agentStop = $(if ($null -ne $ja -and $null -ne $ja.leaseStop) { [string]$ja.leaseStop.reason } else { $null })
                 # r4 (adversary r4 A2 sibling): the idle record is kept, so the batch end below types it through Set-BatchLeaseIdleEnded (the clamp and the log line too)
                 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: any agent end of the batch lease (Get-LeaseAgentEndClass): idle, other-job (FOREIGN_JOB_IN_LEASE) or another (LEASE_AGENT_ENDED)
-                $legIe = $(if (-not $agentStop -and -not $onLease) { Get-LeaseAgentEnd $token ([string]$b.leaseId) } else { $null })
-                $leaseClass = $(if ($agentStop) { switch ($agentStop) { 'lease-end' { 'LEASE_EXPIRED' } 'demoted' { 'LEASE_DEMOTED' } default { 'LEASE_LOST' } } }
+                # r5 (adversary-dcf55b69.json A1): a leaseStop is the stop of the lease the leg's JOB held. It says how THIS batch's lease ended only when that is this batch's
+                # lease (ordinal, as $onLease): a stop of a fresh lease the leg took after the agent ended this one (another job's end, then the leg's own lease demoted) says
+                # nothing of it, so this lease's own receipt is read and, when it is evidence, types the end (FOREIGN_JOB_IN_LEASE, LEASE_AGENT_ENDED, LEASE_IDLE_ENDED)
+                $stopOnBatchLease = ($agentStop -and $null -ne $jobLease -and -not [string]::IsNullOrWhiteSpace([string]$b.leaseId) -and [string]::Equals($jobLease, [string]$b.leaseId, [StringComparison]::Ordinal))
+                $legIe = $(if (-not $stopOnBatchLease -and -not $onLease) { Get-LeaseAgentEnd $token ([string]$b.leaseId) } else { $null })
+                $leaseClass = $(if ($null -ne $legIe) { Get-LeaseAgentEndClass $legIe }
+                    elseif ($agentStop) { switch ($agentStop) { 'lease-end' { 'LEASE_EXPIRED' } 'demoted' { 'LEASE_DEMOTED' } default { 'LEASE_LOST' } } }
                     elseif (-not $onLease) { $(if ($null -ne $legIe) { Get-LeaseAgentEndClass $legIe } else { 'LEASE_LOST' }) } elseif ($null -eq $gap) { 'LEASE_RENEW_UNKNOWN' } elseif ($gap -gt $RenewGapMaxSec) { 'LEASE_DEMOTED' } else { $null })
                 $leaseWhy = "jobId=$legJobId result=$($jr.state)$(if ($withdraw) { " withdraw=$withdraw" }) jobLease=$jobLease slotContinuity=$(if ($ja) { $ja.slotContinuity }) renewOkMaxGapSec=$(if ($null -ne $gap) { $gap } else { 'UNKNOWN' })$(if ($agentStop) { " leaseStop=$agentStop" })$(if ($jr.error) { " error=$($jr.error)" })" -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'   # r4 (sol r3b A4): the leg result's raw leaseId, slotContinuity and error stay on one line in every event that prints it (the end detail, LEG RAN, RETRY_IN_LEASE)
                 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 (adversary-3e8ec199.json A5, adversary-3bfddea5.json A2, adversary-48823ce9.json A2): the detail states what is KNOWN of the

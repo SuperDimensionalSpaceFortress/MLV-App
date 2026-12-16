@@ -2127,7 +2127,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     # r4 (sol r3b on 589d08c2, pass 7 A1-A4 and pass 3 A5): the runner functions these unit tests load from the runner's AST (a name the code under test lacks is skipped, so
     # the same script runs RED on the older head)
     R4_LOAD = ("foreach ($n in 'ConvertTo-AgentUtc', 'ConvertFrom-AgentIsoInstant', 'Get-JsonRawStringMember', 'Test-LeaseAgentEndUsable', 'Get-LeaseAgentEnd', 'Get-LeaseAgentEndClass',"
-               " 'Set-BatchLeaseAgentEnded') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Set-BatchLeaseAgentEnded', 'Get-AgentReceiptJobId', 'Test-AgentOwnBatchJobId', 'Test-AgentCloseJobId', 'Test-AgentLightJobId') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
@@ -2233,6 +2233,17 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a2_u2028": ("job=mix 42", "FOREIGN_JOB_IN_LEASE"), "a2_u2029": ("job=mix 42", "FOREIGN_JOB_IN_LEASE"), "a2_u0085": ("job=mix\u008542", "FOREIGN_JOB_IN_LEASE"),
             "a2_del": ("job=mix\u007f42", "FOREIGN_JOB_IN_LEASE"), "a2_nonascii": ("job=mixé42", "FOREIGN_JOB_IN_LEASE"), "a2_nul": ("job=mix\u000042", None),
             "a3_248": ("job=" + "a" * 248, None), "a3_247": ("job=" + "a" * 247, "FOREIGN_JOB_IN_LEASE"),
+            # adversary-dcf55b69.json A2 and its class: each reason agrees with the agent's classification of the job it names (Sync-LeaseBatchForJob, Use-LeaseBatchForJob).
+            # closed: only this batch's own close job; other-job and mode-*: never a light (exempt pattern, matched ignoring case), stage or close job; close-queued: this batch's job
+            "p11_closed_other_close": ("job=lease-batch-close-c-lbffffffffffff", None, "closed"), "closed_own_close": (f"job=lease-batch-close-c-lb{tok}", "LEASE_AGENT_ENDED", "closed"),
+            "closed_nowhy": (None, None, "closed"), "closed_own_job": (f"job=leg-lb{tok}", None, "closed"),
+            "p11_light": ("job=venue-quiet-probe-caps-fixture", None), "light_upper": ("job=VENUE-Quiet-Probe-x", None), "light_swap": ("job=agent-swap-1", None),
+            "light_health": ("job=dve-bachelor-health", None), "stage": (f"job=attr3-stage-smoke-runner-{tok}-{tok}", None),
+            "not_light_suffix": ("job=x-venue-quiet-probe-1", "FOREIGN_JOB_IN_LEASE"), "not_health": ("job=dve-a b-health", "FOREIGN_JOB_IN_LEASE"),
+            "mode_gated": ("job=mix42-ba-picture106-02a08be", "LEASE_AGENT_ENDED", "mode-exclusive"), "mode_own": (f"job=leg-lb{tok}", "LEASE_AGENT_ENDED", "mode-exclusive"),
+            "mode_light": ("job=venue-quiet-probe-x", None, "mode-exclusive"), "mode_close": (f"job=lease-batch-close-c-lb{tok}", None, "mode-exclusive"), "mode_nowhy": ("x", None, "mode-exclusive"),
+            "cq_own": (f"job=leg-lb{tok} found its batch's close job queued; not reused", "LEASE_AGENT_ENDED", "close-queued"),
+            "cq_other": ("job=leg-lbffffffffffff found its batch's close job queued; not reused", None, "close-queued"), "cq_bare": (f"job=leg-lb{tok}", None, "close-queued"),
             "array_foreign": (["job=mix42-ba-picture106-02a08be"], None), "empty": ("job=", None), "nojob": ("mix42-ba-picture106-02a08be", None),
             # adversary-2db2556b.json A1: an inbox job "mix42 ba.job.ps1" is a genuine foreign job (a space inside the id); padding at either end is not
             "spaced": ("job=mix42 ba", "FOREIGN_JOB_IN_LEASE"), "one_char": ("job=x", "FOREIGN_JOB_IN_LEASE"), "spaced_own": (f"job=leg a-lb{tok}", None),
@@ -2253,7 +2264,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                                 "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) for k, v in cases.items()}
         script = (
             f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
-            f"$lines = '{json.dumps(lines)}' | ConvertFrom-Json\n"
+            f"$lines = '{json.dumps(lines).replace(chr(39), chr(39) * 2)}' | ConvertFrom-Json\n"
             "$AgentShare = 'X:\\none'; $out = [ordered]@{}\n"
             "foreach ($p in $lines.PSObject.Properties) { $script:line = [string]$p.Value\n"
             "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $r = $script:line | ConvertFrom-Json; [pscustomobject]@{ state = 'FOUND'; record = $r; records = @([pscustomobject]@{ record = $r; line = $script:line }); error = $null } }\n"
@@ -2284,8 +2295,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "padded_then_demoted": [ln(why=f"job= leg-lb{tok}"), ln(endReason="demoted")],
             "rejected_only": [ln(schema="other.v1"), ln(why=f"job=dve-leg-a-lb{tok}")],
             "valid": [ln()],
+            # adversary-dcf55b69.json A2: a contradictory first line (closed for another batch's close job, other-job for a light job) leaves the later genuine one visible
+            "closed_other_then_valid": [ln(endReason="closed", why="job=lease-batch-close-c-lbffffffffffff"), ln()],
+            "light_then_valid": [ln(why="job=venue-quiet-probe-caps-fixture"), ln()],
         }
-        want = {"schema_then_valid": "FOREIGN_JOB_IN_LEASE", "own_then_valid": "FOREIGN_JOB_IN_LEASE", "array_then_valid": "FOREIGN_JOB_IN_LEASE",
+        want = {"closed_other_then_valid": "FOREIGN_JOB_IN_LEASE", "light_then_valid": "FOREIGN_JOB_IN_LEASE",
+                "schema_then_valid": "FOREIGN_JOB_IN_LEASE", "own_then_valid": "FOREIGN_JOB_IN_LEASE", "array_then_valid": "FOREIGN_JOB_IN_LEASE",
                 "padded_then_demoted": "LEASE_AGENT_ENDED", "rejected_only": None, "valid": "FOREIGN_JOB_IN_LEASE"}
         for k, ls in files.items():
             (case / f"{k}.jsonl").write_text("\n".join(ls) + "\n", encoding="ascii")
@@ -2391,12 +2406,19 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         if not why.startswith("job="):
             return False
         jid = why[4:]
-        if not jid or len(jid) + len(".job.ps1") > 255 or any(ord(c) < 0x20 or c in '\\/:*"<>|' for c in jid):
+        # adversary-dcf55b69.json A7: a file name component is measured in UTF-16 units (an astral character is two), as .NET's Length is
+        units = len(jid.encode("utf-16-le")) // 2
+        if not jid or units + len(".job.ps1") > 255 or any(ord(c) < 0x20 or c in '\\/:*"<>|' for c in jid):
             return False
         m = re.search(r"-lb([0-9a-f]{12})$", jid)
         if m and m.group(1) == tok:
             return False
-        return re.match(r"^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$", jid) is None
+        if re.match(r"^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$", jid) is not None:
+            return False
+        # adversary-dcf55b69.json A2: Get-GateExemptClass with the agent's defaults: light (-match, ignoring case) or stage (case-sensitive, \z)
+        if re.search(r"^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$", jid, re.IGNORECASE):
+            return False
+        return re.search(r"^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\Z", jid) is None
 
     def test_foreign_job_admit_r5_adv10_a1_a3_the_other_job_id_rule_is_the_agents_differential(self) -> None:
         # adversary-1af4fe24.json A1-A3 (FIX-ROUND-CLASS-SWEEP-1 item 4): generated other-job why values (spaces at either end and inside, this batch's and another batch's
@@ -2406,16 +2428,21 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         rnd = random.Random(110605)
         tok = "0123456789ab"
         parts = ["mix42", "leg", " ", "  ", "a", "-", ".", "_", "?", "\u2028", "\u2029", "\u0085", "\u007f", "\u00e9", "\t", "\n", "/", ":", "|", '"', "*", "<", "\\",
-                 f"-lb{tok}", "-lbffffffffffff", "lease-batch-close-c", "lease-batch-close-20261215T071214Z", "-lbFFFFFFFFFFFF"]
+                 f"-lb{tok}", "-lbffffffffffff", "lease-batch-close-c", "lease-batch-close-20261215T071214Z", "-lbFFFFFFFFFFFF",
+                 # adversary-dcf55b69.json A2: light and stage ids (any case for the exempt pattern); A7: an astral character (two UTF-16 units)
+                 "venue-quiet-probe-", "VENUE-Quiet-Probe-", "agent-swap-", "dve-", "-health", f"attr3-stage-smoke-runner-{tok}-{tok}", "\U0001F600"]
         whys: list[str] = []
         for _ in range(400):
             k = rnd.randrange(0, 6)
             jid = "".join(rnd.choice(parts) for _ in range(k))
             if rnd.random() < 0.15:
                 jid = "a" * rnd.choice([245, 246, 247, 248, 249]) + rnd.choice(["", f"-lb{tok}", " "])
+            elif rnd.random() < 0.06:
+                jid = "\U0001F600" * rnd.choice([122, 123, 124, 125])
             whys.append("job=" + jid if rnd.random() < 0.95 else jid)
         for edge in (f"leg-lb{tok} ", f" leg-lb{tok}", " lease-batch-close-c-lbffffffffffff", "lease-batch-close-c-lbffffffffffff ", "lease-batch-close-c-lbffffffffffff",
-                     f"lease-batch-close-c-lb{tok}", "mix\u202842", "a" * 247, "a" * 248, "   ", "", f"leg-lb{tok}\n"):
+                     f"lease-batch-close-c-lb{tok}", "mix\u202842", "a" * 247, "a" * 248, "   ", "", f"leg-lb{tok}\n",
+                     "venue-quiet-probe-caps-fixture", "dve-x-health", "\U0001F600" * 123, "\U0001F600" * 124):
             whys.append("job=" + edge)
         want = [self._r5_other_job_oracle(w, tok) for w in whys]
         self.assertGreater(sum(want), 60)
@@ -2440,6 +2467,42 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(len(got), len(whys))
         bad = [(w, g, x) for w, g, x in zip(whys, got, want) if g != x]
         self.assertEqual(bad, [], f"{len(bad)} of {len(whys)} disagree with the agent-rule oracle")
+
+    def test_foreign_job_admit_r5_adv11_a1_a_stop_of_a_replacement_lease_never_types_this_lease_end(self) -> None:
+        # adversary-dcf55b69.json A1: the agent ended this batch's lease for a foreign job (its receipt is readable), then the leg took a FRESH lease L2 under the same token
+        # and the agent stopped the leg's job on L2 (leaseStop demoted, slotContinuity lost). The off-lease check typed the batch LEASE_DEMOTED from L2's stop and never read
+        # this lease's receipt. A stop of another lease says nothing of this one: this lease's own receipt types the end. Controls: the same stop on THIS batch's lease stays
+        # LEASE_DEMOTED (base), and an idle receipt behind an L2 stop is LEASE_IDLE_ENDED.
+        cases = [("L2", "other-job", "FOREIGN_JOB_IN_LEASE"), ("L2", "idle", "LEASE_IDLE_ENDED"), ("", "other-job", "LEASE_DEMOTED")]
+        for leg_lease, reason, want in cases:
+            with self.subTest(leg_lease=leg_lease, reason=reason):
+                self.setUp()
+                env = {"FAKE_LEG_STOPS": "demoted", "FAKE_LEG_AGENT_END": "1", "FAKE_AE_REASON": reason, "FAKE_AE_WHY": "job=foreign-a" if reason == "other-job" else "no job for 301s > 300s"}
+                if leg_lease:
+                    env["FAKE_LEG_LEASE_ID"] = leg_lease
+                r = self.run_batch(self.specs[:1], **env)
+                b1 = self.batches()[0]
+                self.assertEqual(b1["endReason"], want, (b1, r.stdout[-2000:], r.stderr[-2000:]))
+                if want != "LEASE_DEMOTED":
+                    self.assertEqual(b1["agent"].get("endReason"), reason, b1["agent"])
+                    end = [l for l in self._log_lines() if " BATCH_END batch=1 " in l]
+                    self.assertEqual(len(end), 1, self._log_lines())
+                    self.assertIn(f" agentEnd={reason}", end[0])
+
+    def test_foreign_job_admit_r5_adv11_a2_the_light_and_close_rules_are_the_agents_defaults_verbatim(self) -> None:
+        # adversary-dcf55b69.json A2: the runner's copy of the agent's job classification (Test-AgentLightJobId, Test-AgentCloseJobId, Test-AgentOwnBatchJobId) is the agent
+        # script's own text: its -GateExemptJobPattern and -GateStageJobPattern defaults, $script:StageGrammarDefault, and the two lease-batch regexes
+        agent = (DV.parent / "bachelor" / "ultra-magnus-agent.ps1").read_text(encoding="utf-8")
+        runner = RUNNER.read_text(encoding="utf-8")
+        exempt = re.search(r"\[string\]\$GateExemptJobPattern = '([^']*)'", agent).group(1)
+        stage_param = re.search(r"\[string\]\$GateStageJobPattern = '([^']*)'", agent).group(1)
+        stage_default = re.search(r"\$script:StageGrammarDefault = '([^']*)'", agent).group(1)
+        self.assertEqual(stage_param, stage_default)
+        self.assertIn(f"$JobId -match '{exempt}'", runner)
+        self.assertIn(f"$JobId -cmatch '{stage_default}'", runner)
+        for rx in ("'-lb([0-9a-f]{12})$'", "'^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$'"):
+            self.assertIn(rx, agent)
+            self.assertIn(f"$JobId -cmatch {rx}", runner)
 
     def test_foreign_job_admit_r4_adv9_a3_the_clamp_bound_is_the_readers_own_read_instant(self) -> None:
         # adversary-dbbb696e.json A3: the read instant was sampled after the lines were parsed, so a runner paused after the share read moved the bound past the read. The bound
