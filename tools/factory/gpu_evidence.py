@@ -40,6 +40,9 @@ def affected(paths):
         if p.startswith('pixel_maps/') and p.endswith('.fpm'):
             cases.update(('mesh', 'export', 'preview'))
             continue
+        if p.startswith('tools/profiling/dual-venue/legs/') and p.endswith('.json'):
+            cases.add('preview')
+            continue
         if not p.startswith(('src/', 'platform/qt/', 'tools/gpu/', 'tools/profiling/',
                              'tools/factory/', 'tests/pipeline/')):
             continue
@@ -47,6 +50,8 @@ def affected(paths):
                            '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml',
                            '.map', '.ui', '.qrc', '.fpm')):
             continue
+        if p.startswith('platform/qt/avir/') or p == 'platform/qt/zebrathresholds.h':
+            cases.add('preview')
         if p.startswith('platform/qt/') and p.endswith(('.pri', '.pro')):
             cases.update(('mesh', 'export', 'preview'))
         if p.startswith('platform/qt/') and p.endswith(('.ui', '.qrc')):
@@ -84,8 +89,10 @@ def profile_ok(p, gpu, sha, compressed, max_ms=None):
                 all(r['gpu_export_' + k] is gpu for k in ('attempted', 'replaced', 'trusted')),
                 'wrong backend frame ' + str(i))
     for k in ('frame_total_ms', 'llrawproc_dual_iso_ms', 'raw_read_decode_unpack_ms'):
-        value = p['stages'][k]['avg_ms']
+        stage = p['stages'][k]
+        value = stage['avg_ms']
         upper = max_ms if max_ms is not None else 86400000.0
+        require(stage.get('samples') in (None, 16) and ('samples' not in stage or stage['samples'] == 16), 'incomplete timing ' + k)
         require(type(value) in (int, float) and (type(value) is int or math.isfinite(value)) and 0 < value <= upper, 'invalid timing ' + k)
 
 
@@ -270,6 +277,9 @@ def check_modules(folder, binding, plan, row):
             require(out_path.is_file(), 'missing preview screenshot file')
             raw_png = out_path.read_bytes()
             require(raw_png.startswith(b'\x89PNG\r\n\x1a\n')
+                    and len(raw_png) >= 24
+                    and raw_png[12:16] == b'IHDR'
+                    and struct.unpack('>II', raw_png[16:24]) == (row['display_width'], row['display_height'])
                     and hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
     gpu_summary = gui.get('gpu_summary') or gui.get('log', {}).get('summary', {}).get('gpu_summary')
@@ -463,8 +473,14 @@ def assess(plan, folder):
     else:
         summary = None
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
-        if summary is not None and (summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0):
-            return 'reconcile', 'baseline disagrees with non-measurement status'
+        if summary is not None:
+            if summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0:
+                return 'reconcile', 'baseline disagrees with non-measurement status'
+            if (summary.get('buildManifestSha256') and not result.get('buildManifestSha256')) or (
+                    result.get('buildManifestSha256') and not summary.get('buildManifestSha256')):
+                return 'reconcile', 'venue baseline build identity incomplete'
+            if summary.get('reason') != 'AGENT_BUSY' and not chains:
+                return 'reconcile', 'missing venue process history'
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'

@@ -51,17 +51,23 @@ def read_tags(path):
     tags = {}
     strip_offsets = None
     strip_counts = None
+    meta_ranges = []
     for i in range(count):
         tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
         if tag == 273:
             require(strip_offsets is None, 'duplicate DNG strip offsets')
             strip_offsets = _read_u32_array(buf, kind, n, offset)
+            if n * 4 > 4:
+                meta_ranges.append((offset, offset + n * 4))
         elif tag == 279:
             require(strip_counts is None, 'duplicate DNG strip counts')
             strip_counts = _read_u32_array(buf, kind, n, offset)
+            if n * 4 > 4:
+                meta_ranges.append((offset, offset + n * 4))
         elif tag in layout:
             require(tag not in tags and (kind, n) == layout[tag], 'DNG tag layout')
             require(offset + 8 * n <= len(buf), 'truncated DNG rationals')
+            meta_ranges.append((offset, offset + 8 * n))
             fmt = '<ii' if kind == 10 else '<II'
             pairs = [struct.unpack_from(fmt, buf, offset + 8 * j) for j in range(n)]
             require(all(b != 0 for _, b in pairs), 'zero DNG denominator')
@@ -70,9 +76,11 @@ def read_tags(path):
     require(strip_offsets and strip_counts and len(strip_offsets) == len(strip_counts),
             'missing DNG image strips')
     ifd_end = table + 2 + 12 * count + 4
+    meta_ranges.append((table, ifd_end))
     for off, cnt in zip(strip_offsets, strip_counts):
         require(cnt > 0 and off >= 8 and off + cnt <= file_size
-                and not (off < ifd_end and off + cnt > table), 'truncated DNG image strip')
+                and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
+                'truncated DNG image strip')
     return tags
 
 
