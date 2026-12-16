@@ -184,7 +184,9 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
 {
     /* r7 (adversary 1159b71c A1): no read and no hold starts once the wait is spent; a census cut short is not whole.
      * A2: only a read that ends Whole makes the census whole; a Short read's pids are held first, then the job is asked
-     * again with room for twice what it said it holds (never more than censusMaxCapacity). */
+     * again with room for twice what it said it holds (never more than censusMaxCapacity). r8 (adversary 5b052375 A2): a
+     * Failed read, or a Whole one with an undecided pid, is asked again too, so one that fails once does not lose the
+     * tree; every attempt counts against censusReads. */
     quint32 capacity = censusFirstCapacity;
     QVector<quint32> pids;
     for( int attempt = 0; attempt < censusReads; ++attempt )
@@ -193,13 +195,15 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         pids.clear();
         quint32 assigned = 0;
         const CensusRead answer = read( capacity, pids, assigned );
-        if( answer == CensusRead::Failed ) return false;
+        if( answer == CensusRead::Failed ) continue; /* r8 (adversary 5b052375 A2): ask again, inside censusReads */
+        bool decided = true;
         for( quint32 pid : pids )
         {
             if( spent() ) return false;
-            if( !hold( pid ) ) return false; /* r7 (adversary 2354944c A2/A3): undecided, or cut short */
+            if( !hold( pid ) ) decided = false; /* r7 (2354944c A2/A3) undecided, or cut short; r8 (A2): ask again */
         }
-        if( answer == CensusRead::Whole ) return true;
+        if( answer == CensusRead::Whole && decided ) return !spent(); /* r8 (5b052375 A3): one that ended late is not whole */
+        if( answer == CensusRead::Whole ) continue;
         const quint64 next = 2ull * qMax( assigned, capacity );
         capacity = next > quint64( censusMaxCapacity ) ? quint32( censusMaxCapacity ) : quint32( next );
     }

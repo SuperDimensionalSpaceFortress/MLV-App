@@ -78,8 +78,10 @@ public:
      * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold
      * before the job is asked again with room for all (twice what it said it holds), at most censusReads reads. hold
      * answers whether it decided the pid (pidCheck); r7 (adversary 2354944c A2/A3) an undecided pid, or a check cut short
-     * by the deadline, makes the census not whole. Returns true only when a read ended Whole and every pid of it was
-     * decided. No read and no hold starts once spent(). */
+     * by the deadline, makes that read not whole. r8 (adversary 5b052375 A2): a Failed read, or a Whole one with an
+     * undecided pid, is asked again (same capacity), so a query or an open that fails once does not lose the tree; every
+     * attempt counts against censusReads. Returns true only when a read ended Whole, every pid of it was decided, and the
+     * wait was not spent when it ended (r8, advisory 5b052375 A3). No read and no hold starts once spent(). */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
@@ -182,7 +184,10 @@ private:
      *  (r3) an output-alias or fresh-id restart of a job on the same output; the pool keys nothing by output.
      * Not new here, and not closed by it either: a member that had already left the active count before the first
      * census (it was exiting on its own when the kill came) is listed by no census; the base code did not wait for it
-     * either. The same card closes it. */
+     * either. The same card closes it.
+     * HELD BY DESIGN (hub ruling r7 B): a first kill census none of whose censusReads attempts ends whole loses the tree,
+     * and its slot stays held: once the kill has run, no later census can list a member that already left the active
+     * count, so nothing could prove it signaled. A query or an open that fails once is asked again (r8). */
     static void killTree( Child &child, const std::function<bool()> &spent );
     static bool trackMembers( Child &child, const std::function<bool()> &spent );
     static bool treeAlive( const Child &child );
