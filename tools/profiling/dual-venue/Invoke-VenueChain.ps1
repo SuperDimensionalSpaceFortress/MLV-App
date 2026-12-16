@@ -131,6 +131,20 @@ $PSNativeCommandUseErrorActionPreference = $false
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A3 on 91cbc8d2): `& Invoke-VenueChain.ps1` also inherits its caller's $PSDefaultParameterValues, and a caller's
 # 'Select-Object:Skip' = 1 emptied every `... | Select-Object -First 1` here (-Backend cpu was BAD_BACKEND; a quiet probe's verdict line read as none). This script's cmdlets
 # take no caller default: an empty table in the script scope shadows the caller's.
+# r3 (adversary pass 7 A2 on 3ed29590): the table also binds THIS script's parameters before its body runs ('Invoke-VenueChain.ps1:NoSupplementary' = $true), which no
+# reset can undo. A caller default that names one of its parameters is refused before anything runs (plain loops: no cmdlet reads the table here).
+if ($PSDefaultParameterValues -and $PSDefaultParameterValues['Disabled'] -ne $true) {
+    foreach ($dk in @($PSDefaultParameterValues.Keys)) {
+        $dParts = ([string]$dk).Split([char]':', 2)
+        if ($dParts.Count -ne 2) { continue }
+        $dCmd = $dParts[0].Trim(); $dParam = $dParts[1].Trim()
+        if (-not ('Invoke-VenueChain.ps1' -like $dCmd -or 'Invoke-VenueChain' -like $dCmd -or $MyInvocation.MyCommand.Path -like $dCmd)) { continue }
+        if ($MyInvocation.MyCommand.Parameters.ContainsKey($dParam)) {
+            [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT the caller's `$PSDefaultParameterValues entry '$dk' would set this script's -$dParam; pass it explicitly or remove the entry; no probe or claim is taken")
+            exit 2
+        }
+    }
+}
 $PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
@@ -280,6 +294,9 @@ if ($LegSet) {
     # below is bound to it with -ExpectSpecSha256, so bytes swapped in after planning (a committed visual twin's) are refused by the leg, never run in the planned speed slot
     foreach ($e in $sp.plan) {
         $ePlanned = $(if ($null -ne $e.PSObject.Properties['plannedLegType']) { $e.PSObject.Properties['plannedLegType'].Value } else { $null })
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 7 A1 on 3ed29590): the set planner selects cells with a culture-aware match, so a cell keeps the SPEC's spelling
+        # ("c" + U+00AD + "pu") under -Backend CPU and was offered, censused and launched under it. An explicit backend is the canonical one everywhere from here on.
+        if ($Backend) { $e = [pscustomobject]@{ seq = $e.seq; legId = $e.legId; specPath = $e.specPath; specSha256 = $e.specSha256; backend = $Backend } }
         # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8, r1 A2, as the lease batch's -LegSet route): one bounded read of the entry's path; its bytes must be the ones the planner
         # judged (SPEC_CHANGED_AFTER_PREFLIGHT otherwise), and they must pass the leg's own refusals before any probe or claim. Their text is kept for the supplementary offer (A5).
         $eRead = Read-PlanSpec ([string]$e.specPath)
