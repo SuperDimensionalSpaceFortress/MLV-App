@@ -3234,6 +3234,78 @@ class CdngTotalContainmentTests(unittest.TestCase):
                 self.assertEqual(row["outcome"], "INVALID", row)
                 self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: ") and f in p for p in row["problems"]), row)
 
+    def test_r2_r3a_a_duplicate_member_or_a_timing_outside_the_writers_number_form_is_typed_under_empty_and_shipped_criteria(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5) and R3a (adversary A6), the reader both the writer and the receipt re-derivation use. R2: ConvertFrom-Json keeps only the
+        LAST of two members of one name, so frame 7's `"llrawproc_total_ms":"900","llrawproc_total_ms":40` read the 40 and PASSED (the string the record schema refuses was never seen),
+        and a manifest naming count twice read its last. The strict reader (ConvertFrom-DvStrictJsonBytes) refuses both, typed in the document's own code family. R3a: dng.c prints every
+        frame timing with %.6f, so a timing in another number form is no record the writer wrote: -1e-400 parsed to -0 and passed the sign check. Each row read PASS on a2469c5c."""
+        dup_profile = cdng_total_profile(per_frame={7: {"llrawproc_total_ms": 40.0}}).replace('"llrawproc_total_ms": 40.0', '"llrawproc_total_ms": "900", "llrawproc_total_ms": 40', 1)
+        dup_manifest = output_manifest(30).replace('"count": 30', '"count": 999, "count": 30', 1)
+        # (a clip that ran no llrawproc stage, dualIsoExpected=false, the shipped control no_llrawproc_stage_at_all, with frame 7's worker total written as -1e-400)
+        neg_zero = cdng_total_profile(drop_llrawproc=True, per_frame={7: {"llrawproc_total_ms": 12345.0}}).replace('"llrawproc_total_ms": 12345.0', '"llrawproc_total_ms": -1e-400', 1)
+        self.assertEqual((dup_profile.count('"llrawproc_total_ms"'), dup_manifest.count('"count"'), neg_zero.count("-1e-400")), (2, 2, 1))
+        bad = (("r2_profile_names_a_member_twice", dict(profile=dup_profile), RECORD_INVALID, "export-profile.json names a member twice in one object"),
+               ("r2_manifest_names_a_member_twice", dict(manifest=dup_manifest), "EXPORT_OUTPUT_MISMATCH", "output-manifest.json names a member twice in one object"),
+               ("r3a_a_timing_that_parses_to_negative_zero", dict(profile=neg_zero, dualIsoExpected=False), RECORD_INVALID, "llrawproc_total_ms is not in the writer's number form"))
+        # (controls: the writer's own form, the shipped fixture, and an exponent on a member that is no frame timing, which the form rule does not read)
+        exp_outside = cdng_total_profile().replace('"frame_count": 30', '"frame_count": 30, "build_ms": 1e-3', 1)
+        controls = (("normal", cdng_case(profile=cdng_total_profile())), ("integer_timings_in_writer_form", cdng_case(profile=cdng_total_profile().replace('"raw_read_ms": 4.0', '"raw_read_ms": 4'))),
+                    ("an_exponent_outside_the_frame_records", cdng_case(profile=exp_outside)))
+        cases = []
+        for _n, over, _code, _needle in bad:
+            cases.append(cdng_case(criteria=[], **over))
+            cases.append(cdng_case(**over))
+        proc, got = evidence_cases(cases + [c for _n, c in controls])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), len(cases) + len(controls), (len(got), proc.stderr[-3000:]))
+        for n, (name, _over, code, needle) in enumerate(bad):
+            for which, row in (("empty criteria", got[2 * n]), ("shipped criteria", got[2 * n + 1])):
+                with self.subTest(case=name, criteria=which):
+                    self.assertEqual(row["outcome"], "INVALID", row)
+                    self.assertTrue(any(p.startswith(code + ": ") and needle in p for p in row["problems"]), row["problems"])
+        for (name, _c), row in zip(controls, got[len(cases):]):
+            with self.subTest(control=name):
+                self.assertEqual((row["problems"], row["outcome"]), ([], "PASS"), row["problems"])
+
+    def test_r3b_a_stage_log_figure_past_the_ceiling_by_less_than_a_double_holds_is_typed(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3b (adversary A6): Get-DvExportTimingProblem compared the stage log's EXACT [decimal] figure after a [double] cast, and 86400000.000000001
+        rounds onto the 24 h ceiling as a double. The literal record (one line on frame 7) and the same figure as the SUM of two conforming records of one stage on one frame (each
+        inside the ceiling; the reader adds a frame's repeated records) are each a timing past the ceiling. processed16_total is the outermost per-frame stage, so nothing else contains it,
+        and the batch wall (1000000 s) holds it."""
+        def log(frame7_total: list[str]) -> str:
+            out = []
+            for i in range(30):
+                for name, ms in (("raw_uint16_disk_read", 3.0), ("raw_uint16_decompress", 5.0), ("raw_uint16", 9.0), ("llrawproc", 20.0),
+                                 ("debayered_frame", 40.0), ("processing", 15.0), ("processed16_total", 56.0)):
+                    if i == 7 and name == "processed16_total":
+                        out += [f"[mlv-stage-timing] frame=7 stage=processed16_total ms={t}" for t in frame7_total]
+                    else:
+                        out.append(f"[mlv-stage-timing] frame={i} stage={name} ms={ms:.6f}")
+            return "\n".join(out) + "\n"
+        wide = batch_log(30, verified=30, elapsed=1000000.0)
+        literal = log(["86400000.000000001"])
+        summed = log(["86399999.000000001", "0.999999999"])
+        control = log(["86399999.000000001", "0.999999998"])
+        proc, got = evidence_cases([prores_case(stage=s, batch=wide, criteria=[]) for s in (literal, summed, control)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), 3, (len(got), proc.stderr[-3000:]))
+        # (the literal record was already held on its own [decimal] in Test-DvExportStageLogRecords on a2469c5c; the SUM of a frame's records went through the [double] cast and read PASS)
+        for name, row in (("literal_record", got[0]), ("sum_of_two_records", got[1])):
+            with self.subTest(case=name):
+                self.assertEqual(row["outcome"], "INVALID", row["problems"])
+                self.assertTrue(any(p.startswith(RECORD_INVALID + ": ") and "ceiling" in p for p in row["problems"]), row["problems"])
+        with self.subTest(control="sum_exactly_at_the_ceiling"):
+            self.assertEqual((got[2]["problems"], got[2]["outcome"]), ([], "PASS"), got[2]["problems"])
+        # the function's own contract: a [decimal] is judged as the decimal it is (a value past the ceiling or below 0 by less than a double holds), never after a [double] cast
+        proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n"
+                                  "@(& $m { foreach ($t in '86400000.000000001', '86400000.000000000', '-0.0000000000000000000000000001', '0') { [string](Get-DvExportTimingProblem ([decimal]::Parse($t, [Globalization.CultureInfo]::InvariantCulture))) } }) "
+                                  "| ConvertTo-Json -Compress -AsArray")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertIn("ceiling", got[0])
+        self.assertEqual(got[1], "")
+        self.assertIn("negative", got[2])
+        self.assertEqual(got[3], "")
+
     def test_the_rendered_path_gates_read_unrounded_means_so_a_log_at_the_tolerance_is_not_rejected(self) -> None:
         """r2 B3 (sol r1 INV-5), the rendered sibling of the CDNG case: 29 frames of processed16_total 40 / debayered_frame 43 (processing 0) and one frame a hair inside the 5 % + 1 ms
         tolerance. The means (40.0000093, 43.0000098) are AT the tolerance; rounded to 6 places before the gate they read EXPORT_STAGE_CONTAINMENT_MISMATCH. One frame genuinely past it is
@@ -3927,6 +3999,56 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                 got = self.validate(r, spec, evidence_dir=str(work))
                 self.assertEqual(got["status"], "INVALID", got)
                 self.assertTrue(any(code in x and needle in x for x in got["reasons"]), got)
+
+    def test_r2_a_member_named_twice_in_a_published_export_document_is_typed_at_write_and_in_the_receipt_rederivation(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): ConvertFrom-Json keeps only the LAST of two members of one name, so a summary.json naming venue twice, a manifest naming
+        count twice or a profile frame naming llrawproc_total_ms twice read as the last one and PASSED. Writer (Invoke-VenueLeg, summary.json: EVIDENCE_UNPARSABLE; the profile
+        and manifest through the shared reader) and validator (a good receipt whose hashed document is rewritten, every claim updated) each type it, never PASS / VERIFIED."""
+        spec = self.export_spec(maxframes=30)
+        summary_dup = ('"venue": "bachelor"', '"venue": "ultra-magnus", "venue": "bachelor"')
+        dup_profile = cdng_total_profile(self.sha, per_frame={7: {"llrawproc_total_ms": 40.0}}).replace('"llrawproc_total_ms": 40.0', '"llrawproc_total_ms": "900", "llrawproc_total_ms": 40', 1)
+        dup_manifest = output_manifest(30).replace('"count": 30', '"count": 999, "count": 30', 1)
+        with self.subTest(document="summary.json", via="writer"):
+            self.write_export_artifacts(30)
+            s = (self.artifacts / "summary.json").read_text(encoding="utf-8")
+            self.assertEqual(s.count(summary_dup[0]), 1)
+            (self.artifacts / "summary.json").write_text(s.replace(*summary_dup), encoding="utf-8")
+            proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+            self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+            self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+            self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json", receipt["outcomeDetail"])
+        for doc, kw, code in (("export-profile.json", dict(profile_text=dup_profile), RECORD_INVALID), ("output-manifest.json", dict(manifest=dup_manifest), "EXPORT_OUTPUT_MISMATCH")):
+            with self.subTest(document=doc, via="writer"):
+                self.write_export_artifacts(30, **kw)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(f"{code}: {doc} names a member twice in one object", receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "PASS", good["outcomeDetail"])
+        self.assertEqual(self.validate(good, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        evdir = Path(good["evidence"]["localEvidenceDir"])
+        summary_text = (evdir / "export" / "summary.json").read_text(encoding="utf-8")
+        for doc, text, code in (("summary.json", summary_text.replace(*summary_dup), "EVIDENCE_UNPARSABLE: export/summary.json names a member twice in one object"),
+                                ("export-profile.json", dup_profile, "EXPORT_RECORD_INVALID: export-profile.json names a member twice in one object"),
+                                ("output-manifest.json", dup_manifest, "EXPORT_OUTPUT_MISMATCH: output-manifest.json names a member twice in one object")):
+            with self.subTest(document=doc, via="validator"):
+                self.assertNotEqual(text, (evdir / "export" / doc).read_text(encoding="utf-8"))
+                work = self.tmp / f"ev-r2-{doc}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(evdir, work)
+                raw = text.encode("utf-8")
+                (work / "export" / doc).write_bytes(raw)
+                r = json.loads(json.dumps(good))
+                r["export"]["files"][doc] = hashlib.sha256(raw).hexdigest()
+                if doc == "summary.json" and r["evidence"].get("summaryJsonSha256"):
+                    r["evidence"]["summaryJsonSha256"] = hashlib.sha256(raw).hexdigest()
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertTrue(any(code in x for x in got["reasons"]), got)
 
     def test_a_profile_missing_on_a_captured_run_is_invalid(self) -> None:
         spec = self.export_spec(maxframes=30)
