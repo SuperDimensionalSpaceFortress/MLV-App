@@ -3581,6 +3581,7 @@ void RenderFrameThread::publishRenderedSlot( int slotIndex,
                                  m_frameSlots[slotIndex].requestSerial,
                                  "phase3-render-failed-idle" );
         }
+        enqueueSlotRetainedBayerReleaseLocked( m_frameSlots[slotIndex] );
         m_frameSlots[slotIndex].ready = false;
         m_frameSlots[slotIndex].presenting = false;
         m_frameSlots[slotIndex].phase3Mode = Phase3Mode::Disabled;

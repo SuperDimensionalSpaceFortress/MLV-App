@@ -17902,7 +17902,7 @@ void MainWindow::startExportCdng(QString fileName)
     const double cdngEntryExpStops = m_pProcessingObject ? m_pProcessingObject->exposure_stops : 0.0;
     const double cdngEntryKelvin = m_pProcessingObject ? processingGetWhiteBalanceKelvin( m_pProcessingObject ) : 6000.0;
     const double cdngEntryTint = m_pProcessingObject ? processingGetWhiteBalanceTint( m_pProcessingObject ) : 0.0;
-    CdngSequenceExport::exportCdngSequence(
+    const auto cdngResult = CdngSequenceExport::exportCdngSequence(
         m_pMlvObject,
         exportOutDir,
         exportBaseName,
@@ -17921,6 +17921,7 @@ void MainWindow::startExportCdng(QString fileName)
         nullptr,
         nullptr,
         cdngDynamicActive ? &cdngDynamicCurve : nullptr );
+    if( !cdngResult.success && !m_exportAbortPressed ) m_exportFailed = true;
     if( cdngDynamicActive && m_pProcessingObject )
     {
         processingSetExposureStops( m_pProcessingObject, cdngEntryExpStops );
@@ -18313,7 +18314,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
     freeAVEncoder(encoder);
 
     //Audio
-    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed )
+    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed && !m_exportFailed )
     {
         QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
         writeMlvAudioToWaveCut( m_pMlvObject, wavFileName.toUtf8().data(), m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut() );
@@ -35177,37 +35178,49 @@ void MainWindow::notePlaybackSmokePainted( uint64_t serial )
             {
                 const int i = m_contactSheetCaptureNextTargetIndex;
                 ContactSheetPendingGrab committed = m_contactSheetDeferredCandidate;
+                m_contactSheetDeferredCandidate = {};
+                ++m_contactSheetCaptureNextTargetIndex;
+                if( m_contactSheetCaptureNextTargetIndex >= m_contactSheetCaptureTargetMs.size() )
+                    m_contactSheetCaptureActive = false;
                 if( committed.image.isNull() )
                 {
-                    QString grabbedSource;
-                    QString grabbedReason;
-                    quint64 grabbedSerial = committed.serial;
-                    double grabbedMs = 0.0;
-                    const bool frameOk = grabContactSheetFrameImage(
-                        &committed.image, &grabbedSource, &grabbedReason,
-                        &grabbedSerial, &grabbedMs, paintElapsedMs );
-                    if( frameOk )
-                    {
-                        committed.serial = grabbedSerial;
-                        committed.grabMs = grabbedMs;
-                        committed.grabElapsedMs = paintElapsedMs;
-                        committed.sidecar.insert( QStringLiteral("serial"), static_cast<double>( grabbedSerial ) );
-                        committed.sidecar.insert( QStringLiteral("elapsed_ms"), static_cast<double>( paintElapsedMs ) );
-                        committed.sidecar.insert( QStringLiteral("grab_ms"), grabbedMs );
-                        committed.sidecar.insert( QStringLiteral("texture_source"), grabbedSource );
-                    }
-                    else
-                    {
-                        committed.image = QImage();
-                        if( m_contactSheetCaptureError.isEmpty() )
+                    // Defer grab out of paintGL() so GPU window readback never re-enters paintGL() or self-deadlocks g_activeMutex.
+                    QTimer::singleShot( 0, this, [this, committed, i, paintElapsedMs]() mutable {
+                        QString grabbedSource;
+                        QString grabbedReason;
+                        quint64 grabbedSerial = committed.serial;
+                        double grabbedMs = 0.0;
+                        const bool frameOk = grabContactSheetFrameImage(
+                            &committed.image, &grabbedSource, &grabbedReason,
+                            &grabbedSerial, &grabbedMs, paintElapsedMs );
+                        if( frameOk )
+                        {
+                            committed.serial = grabbedSerial;
+                            committed.grabMs = grabbedMs;
+                            committed.grabElapsedMs = paintElapsedMs;
+                            committed.sidecar.insert( QStringLiteral("serial"), static_cast<double>( grabbedSerial ) );
+                            committed.sidecar.insert( QStringLiteral("elapsed_ms"), static_cast<double>( paintElapsedMs ) );
+                            committed.sidecar.insert( QStringLiteral("grab_ms"), grabbedMs );
+                            committed.sidecar.insert( QStringLiteral("texture_source"), grabbedSource );
+                            committed.sidecar.insert( QStringLiteral("index"), i );
+                            committed.sidecar.insert( QStringLiteral("target_ms"),
+                                static_cast<double>( m_contactSheetCaptureTargetMs.at( i ) ) );
+                            committed.sidecar.insert( QStringLiteral("target_source_frames"),
+                                static_cast<double>( m_contactSheetCaptureTargetSourceFrames.value( i ) ) );
+                            committed.sidecar.insert( QStringLiteral("path"),
+                                QStringLiteral("frame-%1.png").arg( i, 2, 10, QLatin1Char('0') ) );
+                            bindContactSheetPaint( committed.sidecar );
+                            m_contactSheetPendingGrabs.append( committed );
+                        }
+                        else if( m_contactSheetCaptureError.isEmpty() )
                         {
                             m_contactSheetCaptureError = QStringLiteral(
                                 "frame %1 capture failed (reason=%2)" )
                                 .arg( i ).arg( grabbedReason );
                         }
-                    }
+                    } );
                 }
-                if( !committed.image.isNull() )
+                else
                 {
                     committed.sidecar.insert( QStringLiteral("index"), i );
                     committed.sidecar.insert( QStringLiteral("target_ms"),
@@ -35219,10 +35232,6 @@ void MainWindow::notePlaybackSmokePainted( uint64_t serial )
                     bindContactSheetPaint( committed.sidecar );
                     m_contactSheetPendingGrabs.append( committed );
                 }
-                m_contactSheetDeferredCandidate = {};
-                ++m_contactSheetCaptureNextTargetIndex;
-                if( m_contactSheetCaptureNextTargetIndex >= m_contactSheetCaptureTargetMs.size() )
-                    m_contactSheetCaptureActive = false;
             }
         }
     }
