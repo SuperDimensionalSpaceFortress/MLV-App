@@ -40,8 +40,11 @@ of another kind is tooling churn and is counted on a single line there. Any othe
 Split (ROADMAP-RENDER-PARKED-SPLIT-1): the tracked roadmap is rendered with `--parked-out docs/roadmap-parked.md`. The "Parked with
 reason" section then goes to that file (own header, own generated_from line, own PARKED_BUDGET_BYTES budget, notes cut to the widest
 PARKED_NOTE_WIDTHS entry that fits) and docs/roadmap.md keeps the heading with one pointer line, so its size does not grow with the
-parked backlog. The tier is chosen by the main file's size. `--check` then compares both files. Without --parked-out the output is
-the single file it always was (the hub's untracked live copy).
+parked backlog. The tier is the single file's (render()), so docs/roadmap.md above that heading is the single file's text. `--check`
+then compares both files. Without --parked-out, an existing <out stem>-parked<out suffix> beside --out is used as the parked file
+(a split pair stays split); with none, the output is the single file it always was (the hub's untracked live copy). --out and
+--parked-out must be distinct files on one volume, and neither may be the --card-queue file (exit 2). Both files are written or
+neither is.
 
 Usage:
     py -3 tools/coordination/render_roadmap.py --card-queue <card-queue.json> --out docs/roadmap.md --parked-out docs/roadmap-parked.md
@@ -79,6 +82,7 @@ from fractions import Fraction   # exact instants: a rational number has no prec
 import math
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 SCHEMA = "mlv-app/card-queue/v1"
 KINDS = ("product", "playback")
@@ -340,7 +344,7 @@ def render(data: dict) -> str:
 
 def _choose(data: dict, fits) -> "object":
     """The first render tier whose text `fits`, as a callable `tier(note_max=NOTE_MAX) -> text` (ROADMAP-RENDER-PARKED-SPLIT-1). render()
-    is this chain with the whole-text budget measure, unchanged; render_split() runs the same chain measuring the main file only.
+    is this chain with the whole-text budget measure, unchanged; render_split() takes the same tier and re-renders its parked notes.
     note_max only cuts the notes of the "Parked with reason" lines, so it never changes the text above that heading."""
     for cap in range(OWNER_LIST_MAX, -1, -1):
         tier = lambda note_max=NOTE_MAX, cap=cap: _render(data, cap, note_max=note_max)
@@ -546,9 +550,13 @@ def _render(data: dict, cap: int, collapsed: bool = False, note_max: int = NOTE_
 
 # ROADMAP-RENDER-PARKED-SPLIT-1: the parked backlog grows every day and every product/playback park is listed (never dropped), so a
 # single tracked file outgrew ROADMAP_BUDGET_BYTES (25487 B on 2026-12-16). With --parked-out the "Parked with reason" section is written
-# to its own file and the main file keeps the heading and one pointer line, so the main file's size no longer depends on the parked count.
+# to its own file and the main file keeps the heading and one pointer line. The tier is the one render() picks for the single file
+# (r2 adversary A1): the main file above the parked heading is the single file's text byte for byte, so a consumer that renders the single
+# file (the hub's drift detector, the hourly live copy) reads the same open table and notes as the tracked main file. Once the parked
+# backlog pushes the single file past the budget, that tier stops changing with the parked count (parks outside the drain window).
 # The parked file has its own budget (docs/22 working-tier soft cap); its notes are cut to the widest PARKED_NOTE_WIDTHS entry that fits.
-# Past the narrowest width every row is still written and the file is over budget: the parity test turns red, nothing is dropped.
+# Past the narrowest width the file is over budget and the parity test turns red. The note cut never drops a line; which lines the section
+# holds (the OWNER_LIST_MAX cap on resolved owner asks, the collapsed tier) is render()'s choice, unchanged by the split (r2 A4).
 PARKED_HEADING = "## Parked with reason"
 PARKED_BUDGET_BYTES = 25000
 PARKED_NOTE_WIDTHS = (NOTE_MAX, 100, 60, 30)
@@ -556,9 +564,9 @@ PARKED_HEADER = """\
 # MLV-App parked product cards
 
 Rendered by `tools/coordination/render_roadmap.py` from the board's `card-queue.json`
-(gitignored, absent from hosted checkouts) in the same run as [%(main)s](%(main)s),
+(gitignored, absent from hosted checkouts) in the same run as %(main)s,
 whose "Parked with reason" section this is. Do not edit by hand: re-render both files.
-Park notes are cut to %(width)d characters so this file stays within %(budget)d bytes.
+Park notes are cut to %(width)d characters against this file's %(budget)d-byte budget.
 """
 
 
@@ -572,31 +580,80 @@ def _split_at_parked(text: str) -> tuple:
     return text[:i], text[i:]
 
 
+def _md_link(rel: str) -> str:
+    """A Markdown link to the relative path `rel` (r2 A8): the label escapes the characters that end or open a label, and the
+    destination is percent-encoded, so a space, '#', '(' or ')' in a file or folder name still makes a working link."""
+    label = re.sub(r"([\\\[\]])", r"\\\1", rel)
+    return "[%s](%s)" % (label, quote(rel, safe="/-._~"))
+
+
 def _main_text(head: str, parked_link: str) -> str:
-    return "%s%s\n\nListed in [%s](%s), rendered from the same `card-queue.json` snapshot in the same run.\n" % (
-        head, PARKED_HEADING, parked_link, parked_link)
+    return "%s%s\n\nListed in %s, rendered from the same `card-queue.json` snapshot in the same run.\n" % (
+        head, PARKED_HEADING, _md_link(parked_link))
 
 
 def render_split(data: dict, parked_link: str = "roadmap-parked.md", main_link: str = "roadmap.md") -> tuple:
-    """(main text, parked text) for --parked-out. The tier is chosen by the main file's size alone (the same chain as render()); the
-    parked file is that tier's "Parked with reason" section, every line of it, under its own header and generated_from line."""
-    def main_fits(text: str) -> bool:
-        return _budget_size(_main_text(_split_at_parked(text)[0], parked_link)) <= ROADMAP_BUDGET_BYTES
-
-    tier = _choose(data, main_fits)
+    """(main text, parked text) for --parked-out; the links are relative paths. The tier is render()'s (r2 A1): the main file is the
+    single file's text up to the "Parked with reason" heading plus one pointer line, and the parked file is that tier's section, every
+    line of it, under its own header and generated_from line, with the notes cut to the widest PARKED_NOTE_WIDTHS entry that fits."""
+    tier = _choose(data, lambda text: _budget_size(text) <= ROADMAP_BUDGET_BYTES)
     main = _main_text(_split_at_parked(tier())[0], parked_link)
     for width in PARKED_NOTE_WIDTHS:
         section = _split_at_parked(tier(note_max=width))[1]
         parked = "%s\ngenerated_from: %s\n\n%s" % (
-            PARKED_HEADER % {"main": main_link, "width": width, "budget": PARKED_BUDGET_BYTES}, data["generated_utc"], section)
+            PARKED_HEADER % {"main": _md_link(main_link), "width": width, "budget": PARKED_BUDGET_BYTES}, data["generated_utc"], section)
         if _budget_size(parked) <= PARKED_BUDGET_BYTES:
             break
     return main, parked
 
 
 def _link(target: Path, from_file: Path) -> str:
-    """The relative markdown link from from_file to target (forward slashes)."""
+    """The relative path from from_file's folder to target (forward slashes). ValueError when there is none (another volume)."""
     return os.path.relpath(os.path.abspath(target), os.path.dirname(os.path.abspath(from_file))).replace(os.sep, "/")
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    """True when a and b name one file: the same spelling (case-folded on Windows) or, when both exist, one file on disk (a hard link,
+    a symlink, an 8.3 alias; r2 A5)."""
+    if os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b)):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _write_all(files: list) -> None:
+    """Write every (path, text) or change none of them (r2 A6). Each text is staged in a new file beside its target, and the old bytes
+    of every target are read, before any target changes; the targets are then replaced in order, and when a later replace fails the
+    earlier targets get their old bytes back (or are removed when they did not exist), so a failure never leaves the new main file with
+    an old parked file. One board writer renders the pair; two concurrent renders into one pair are not serialized."""
+    staged, done = [], []
+    try:
+        for path, text in files:
+            tmp = path.with_name(".%s.render-%d.tmp" % (path.name, os.getpid()))
+            staged.append(tmp)
+            tmp.write_bytes(text.encode("utf-8"))
+        old = [path.read_bytes() if path.exists() else None for path, _ in files]
+        try:
+            for (path, _), tmp, before in zip(files, staged, old):
+                os.replace(tmp, path)
+                done.append((path, before))
+        except OSError:
+            for path, before in reversed(done):
+                if before is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(before)
+            raise
+    except OSError as exc:
+        _die("could not write %s (%s); no output file was changed" % (", ".join(str(p) for p, _ in files), exc))
+    finally:
+        for tmp in staged:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _stale(path: Path, text: str) -> str:
@@ -814,7 +871,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, help="the roadmap file to write or check (required unless --drain-line)")
     ap.add_argument("--parked-out", type=Path,
                     help="write the 'Parked with reason' section to this file and a pointer to it in --out "
-                         "(the tracked docs/roadmap.md is rendered with --parked-out docs/roadmap-parked.md)")
+                         "(the tracked docs/roadmap.md is rendered with --parked-out docs/roadmap-parked.md). Without it, "
+                         "an existing <out stem>-parked<out suffix> beside --out is used, so a split pair stays split")
     ap.add_argument("--check", action="store_true", help="exit 1 when --out (or --parked-out) differs; write nothing")
     ap.add_argument("--drain-line", action="store_true",
                     help="print the one-line drain summary for the board snapshot; write nothing")
@@ -826,14 +884,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.out is None:
         ap.error("--out is required unless --drain-line")
-    if args.parked_out is not None:
-        if os.path.normcase(os.path.abspath(args.parked_out)) == os.path.normcase(os.path.abspath(args.out)):
+    if _same_file(args.out, args.card_queue):   # (r2 A5 sibling, pre-existing) the render would overwrite the queue it was read from
+        ap.error("--out must name a different file than --card-queue")
+    parked_out = args.parked_out
+    if parked_out is None:   # (r2 A2) a bare --out on a split pair (the old single-file command) re-renders the pair, never un-splits it
+        companion = args.out.with_name(args.out.stem + "-parked" + args.out.suffix)
+        if companion.is_file():
+            parked_out = companion
+    if parked_out is not None:
+        if _same_file(parked_out, args.out):
             ap.error("--parked-out must name a different file than --out")
-        main_text, parked_text = render_split(data, _link(args.parked_out, args.out), _link(args.out, args.parked_out))
-        files = [(args.out, main_text), (args.parked_out, parked_text)]
+        if _same_file(parked_out, args.card_queue):
+            ap.error("--parked-out must name a different file than --card-queue")
+        try:
+            links = (_link(parked_out, args.out), _link(args.out, parked_out))
+        except ValueError:   # (r2 A7) os.path.relpath across two volumes
+            ap.error("--out and --parked-out need a relative link between them (same volume): %s, %s" % (args.out, parked_out))
+        main_text, parked_text = render_split(data, *links)
+        files = [(args.out, main_text), (parked_out, parked_text)]
         if _budget_size(parked_text) > PARKED_BUDGET_BYTES:
-            print("render_roadmap: warning: %s is over its %d-byte budget at the narrowest note width %d; every row is kept" % (
-                args.parked_out, PARKED_BUDGET_BYTES, PARKED_NOTE_WIDTHS[-1]), file=sys.stderr)
+            print("render_roadmap: warning: %s is over its %d-byte budget at the narrowest note width %d; the note cut dropped "
+                  "no line" % (parked_out, PARKED_BUDGET_BYTES, PARKED_NOTE_WIDTHS[-1]), file=sys.stderr)
     else:
         files = [(args.out, render(data))]
     if args.check:
@@ -841,8 +912,7 @@ def main(argv: list[str] | None = None) -> int:
         for p in problems:
             print(p, file=sys.stderr)
         return 1 if problems else 0
-    for path, text in files:
-        path.write_bytes(text.encode("utf-8"))
+    _write_all(files)
     return 0
 
 

@@ -12,6 +12,7 @@ import copy
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "render_roadmap.py"
@@ -1824,11 +1826,13 @@ class ParkedSplitTests(unittest.TestCase):
     GENERATED = "2026-12-16T14:00:00Z"
     OLD = "2026-09-01T00:00:00Z"   # outside the 7-day window, so parked rows move no drain count
 
-    def board(self, parked_n: int, note_len: int = 140, open_n: int = 30, owner_parked_n: int = 0) -> dict:
+    def board(self, parked_n: int, note_len: int = 140, open_n: int = 30, owner_parked_n: int = 0, owner_open_n: int = 0) -> dict:
         rows = [row("OPEN-PRODUCT-CARD-%03d" % i, "queued", self.OLD) for i in range(open_n)]
         rows += [row("PARKED-PRODUCT-CARD-WITH-A-LONG-ID-%04d" % i, "parked", self.OLD,
                      notes=("parked because " + "x" * note_len)[:note_len]) for i in range(parked_n)]
         rows += [row("OWNER-ASK-%02d" % i, "parked", self.OLD, origin="owner", notes="owed " + "y" * 90) for i in range(owner_parked_n)]
+        rows += [row("OWNER-OPEN-%02d" % i, "queued", self.OLD, kind="hub-tooling", priority=1, origin="owner")
+                 for i in range(owner_open_n)]
         return {"schema": "mlv-app/card-queue/v1", "generated_utc": self.GENERATED, "rows": rows, "scope_notes": [SCOPE_NOTE]}
 
     def run_main(self, data: dict, *extra: str) -> tuple:
@@ -1874,10 +1878,13 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
 
     def test_the_main_file_does_not_grow_with_the_parked_backlog(self) -> None:
-        small, _ = render_roadmap.render_split(self.board(10))
-        large, _ = render_roadmap.render_split(self.board(1000))
-        self.assertEqual(small, large)
-        self.assertLessEqual(render_roadmap._budget_size(large), ROADMAP_BUDGET_BYTES)
+        """Once the parked backlog pushes the single file past its budget the tier stops changing, so the main file is constant."""
+        mains = [render_roadmap.render_split(self.board(n, owner_open_n=10))[0] for n in (150, 1000, 3000)]
+        self.assertEqual(mains[0], mains[1])
+        self.assertEqual(mains[1], mains[2])
+        for n in (0, 10, 60, 150, 1000):
+            with self.subTest(parked_n=n):
+                self.assertLessEqual(render_roadmap._budget_size(render_roadmap.render_split(self.board(n))[0]), ROADMAP_BUDGET_BYTES)
 
     def test_parked_notes_shrink_to_the_widest_width_that_fits_and_no_row_is_dropped(self) -> None:
         for parked_n, width in ((60, 140), (150, 100), (250, 30)):
@@ -1906,13 +1913,18 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(len(GENERATED_FROM_LINE_RX.findall(parked_text)), 1)
         self.assertIn("generated_from: 2026-10-23T12:00:00Z\n", parked_text)
 
-    def test_the_tier_is_chosen_by_the_main_file_so_owner_asks_stay_listed(self) -> None:
-        data = self.board(150, owner_parked_n=render_roadmap.OWNER_LIST_MAX)
-        self.assertNotIn("OWNER-ASK-00", render_roadmap.render(data))   # the single file had to collapse the owner list
-        main_text, _ = render_roadmap.render_split(data)
-        owed = main_text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
-        for i in range(render_roadmap.OWNER_LIST_MAX):
-            self.assertIn("OWNER-ASK-%02d" % i, owed)
+    def test_a1_the_main_file_is_the_single_file_above_the_parked_heading(self) -> None:
+        """r2 adversary A1: the hub's drift detector renders the SINGLE file and counts its open table against the tracked main file.
+        A split whose tier was chosen by the main file's size kept open owner rows the collapsed single file drops: permanent false
+        drift. The split now takes render()'s tier, so everything above the parked heading is the single file's text."""
+        boards = [load_fixture(), self.board(10, owner_open_n=26), self.board(150, owner_open_n=26),
+                  self.board(150, owner_parked_n=render_roadmap.OWNER_LIST_MAX, owner_open_n=26), self.board(1000, owner_open_n=26)]
+        for i, data in enumerate(boards):
+            with self.subTest(board=i):
+                single_head = render_roadmap.render(data).split("\n## Parked with reason\n")[0]
+                main_head = render_roadmap.render_split(data)[0].split("\n## Parked with reason\n")[0]
+                self.assertEqual(main_head, single_head)
+                self.assertEqual(sorted(table_cards(main_head)), sorted(table_cards(single_head)))
 
     def test_check_fails_when_either_file_drifts_or_is_missing(self) -> None:
         code, out, parked, err = self.run_main(self.board(150))
@@ -1937,11 +1949,113 @@ class ParkedSplitTests(unittest.TestCase):
         out.write_bytes(out.read_bytes() + b"extra\n")
         self.assertEqual(self.cli_again(out, parked, "--check")[0], 1)
 
-    def test_a_single_file_check_on_a_split_roadmap_is_stale_not_silent(self) -> None:
+    def bare(self, out: Path, *extra: str) -> tuple:
+        """main() with --out only (the old single-file command): (exit code, stderr)."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), *extra])
+            except SystemExit as exc:
+                code = exc.code
+        return code, err.getvalue()
+
+    def test_a2_a_bare_out_on_a_split_pair_re_renders_the_pair(self) -> None:
+        """r2 adversary A2: the old single-file command (no --parked-out) on docs/roadmap.md restored the inline parked section and left
+        the companion stale. With roadmap-parked.md beside --out it is the parked file, so the pair stays split and in step."""
         code, out, parked, err = self.run_main(self.board(150))
         self.assertEqual(code, 0, err)
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--check"]), 1)
+        self.assertEqual(self.bare(out, "--check")[0], 0)
+        newer = self.board(151)
+        newer["generated_utc"] = "2026-12-16T15:00:00Z"
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        self.assertEqual(self.bare(out, "--check")[0], 1)
+        code, err = self.bare(out)
+        self.assertEqual(code, 0, err)
+        main_text, parked_text = out.read_bytes().decode("utf-8"), parked.read_bytes().decode("utf-8")
+        self.assertEqual((main_text, parked_text), render_roadmap.render_split(newer))
+        self.assert_every_row_discoverable(newer, main_text, parked_text)
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+
+    def test_a_single_file_check_on_a_split_roadmap_is_stale_not_silent(self) -> None:
+        """With no companion beside --out, a bare --check against a split main file still reads stale."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        parked.unlink()
+        self.assertEqual(self.bare(out, "--check")[0], 1)
+
+    def test_a5_no_output_may_be_the_queue_or_the_other_output(self) -> None:
+        """r2 adversary A5: --parked-out naming the queue overwrote it with Markdown, and two hard-linked names passed the spelling
+        check and wrote one file twice. Both refuse (exit 2) and change nothing; so does the pre-existing --out == --card-queue."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        q = out.parent / "q.json"
+        before = {p: p.read_bytes() for p in (q, out, parked)}
+        link = out.parent / "linked.md"
+        os.link(out, link)
+        for argv in (["--out", str(out), "--parked-out", str(q)], ["--out", str(q)], ["--out", str(q), "--parked-out", str(parked)],
+                     ["--out", str(out), "--parked-out", str(link)]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    render_roadmap.main(["--card-queue", str(q), *argv])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("must name a different file", err.getvalue())
+                self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    def test_a6_a_failed_second_write_changes_neither_file(self) -> None:
+        """r2 adversary A6: main was written before parked, so a parked write that failed left the new main with the old parked file."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        newer = self.board(152)
+        newer["generated_utc"] = "2026-12-16T15:00:00Z"
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        before = (out.read_bytes(), parked.read_bytes())
+        real_replace, calls = os.replace, []
+
+        def replace_failing_second(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise PermissionError("denied (test)")
+            return real_replace(src, dst)
+
+        with mock.patch.object(render_roadmap.os, "replace", replace_failing_second):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("no output file was changed", err)
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+        self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"], "no temp file left")
+
+    def cli_again_code(self, out: Path, parked: Path, *extra: str) -> tuple:
+        """cli_again, with a SystemExit (a _die or argparse refusal) read as its exit code: (exit code, stderr)."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked),
+                                            *extra])
+            except SystemExit as exc:
+                code = exc.code
+        return code, err.getvalue()
+
+    def test_a7_outputs_with_no_relative_link_are_a_typed_refusal(self) -> None:
+        """r2 adversary A7: os.path.relpath raises ValueError across Windows volumes; that was a traceback, not exit 2."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out, parked = Path(tmp.name) / "roadmap.md", Path(tmp.name) / "roadmap-parked.md"
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_link", side_effect=ValueError("path is on mount 'D:', start on mount 'C:'")), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("same volume", err.getvalue())
+        self.assertFalse(out.exists() or parked.exists())
+
+    def test_a8_links_to_paths_with_spaces_and_hashes_work(self) -> None:
+        """r2 adversary A8: '[../parked dir/roadmap #1.md](../parked dir/roadmap #1.md)' is not a Markdown link (space, '#')."""
+        main_text, parked_text = render_roadmap.render_split(load_fixture(), "../parked dir/roadmap #1.md", "../main dir/a(b).md")
+        self.assertIn("Listed in [../parked dir/roadmap #1.md](../parked%20dir/roadmap%20%231.md),", main_text)
+        self.assertIn("[../main dir/a(b).md](../main%20dir/a%28b%29.md)", parked_text)
+        self.assertEqual(render_roadmap._md_link("a]b[c\\.md"), "[a\\]b\\[c\\\\.md](a%5Db%5Bc%5C.md)")
+        self.assertEqual(render_roadmap._md_link("roadmap-parked.md"), "[roadmap-parked.md](roadmap-parked.md)")
 
     def test_parked_out_must_differ_from_out(self) -> None:
         tmp = tempfile.TemporaryDirectory()
