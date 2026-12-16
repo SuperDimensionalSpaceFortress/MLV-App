@@ -3042,7 +3042,9 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             (spec(["c­pu"]), "'cpu'"), (spec(["cpu"]), "'cpu'"), (spec(["cuda", "cpu"]), "'cpu'"), (spec(["cpu"]), "''"),   # it binds each: offered
             (spec([True]), "''"), (spec([1]), "'1'"), (spec(["cpu"]), shy),   # bound, but no block under that key: never offered either
         ]
-        want = ["BACKEND_NOT_IN_SPEC"] * 3 + ["NONE"] * 4 + ["NO_SUPPLEMENTARY_CRITERIA"] * 3
+        # r6 (adversary pass 13 A1 on 25daff76): a member is a backend only when it IS one string, so [true] under '' (its first backend, "True") and [1] under '1' are
+        # BACKEND_NOT_IN_SPEC now (they were bound by the [string] cast and then found no block); the U+00AD row still finds no block
+        want = ["BACKEND_NOT_IN_SPEC"] * 3 + ["NONE"] * 4 + ["BACKEND_NOT_IN_SPEC"] * 2 + ["NO_SUPPLEMENTARY_CRITERIA"]
         self.assertEqual(self._skip_many(rows), want)
 
     def _pwsh_script(self, name: str, body: str, timeout: int = 180) -> list:
@@ -3077,7 +3079,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             p = self.case / f"r3a1-{i}.json"
             p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "r3a1", "backends": backends, "criteria": {"acceptance": {}, "supplementary": {"cpu": [], "cuda": []}}}), encoding="utf-8")
             lines.append(f"$b = {ps(backend)}; $r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend $b; $spec = [IO.File]::ReadAllText('{p}') | ConvertFrom-Json; "
-                         "$specBackends = @(); if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @($spec.backends | ForEach-Object { [string]$_ }) }; "
+                         # r6 (adversary pass 13 A1): the oracle keeps only members that ARE one string (it cast every member with [string] up to r6, so [["cpu"]] bound cpu)
+                         "$specBackends = @(); if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @(foreach ($m in @($spec.backends)) { if ($m -is [string]) { $m } }) }; "
                          "\"$($r -ceq 'BACKEND_NOT_IN_SPEC') $($b -cnotin $specBackends)\"")
         out = self._pwsh_script("r3a1.ps1", "\n".join(lines) + "\n")
         self.assertEqual(len(out), len(rows), out[-3:])
@@ -3515,6 +3518,76 @@ $out | ConvertTo-Json -Compress -Depth 3
                 f"$p = Get-DvLegSetPlan -LegSetPath '{DV / 'legsets' / 'display-matrix.json'}' -Backend cpu\n"
                 "'types=' + ((@($p.cells | ForEach-Object { [string]$_.plannedLegType }) | Sort-Object -Unique) -join ',') + ' export=' + @($p.cells | Where-Object { $_.cellId -like '*-export-*' }).Count")
         self.assertEqual(pwsh_text(plan).strip().splitlines()[-1], "types=playback export=0")
+
+    def test_r6_p13_a1_a_backend_member_that_is_not_one_string_is_listed_by_no_reader(self) -> None:
+        """r6 (adversary pass 13 A1 on 25daff76): Test-DvLegSpecBackend cast each member with [string], so backends [["cpu"]] listed cpu: the planner (explicit backend) and the
+        offer admitted a spec the leg preflight refuses BAD_BACKEND. A member is a backend only when it IS one string. Generated members (strings, nested arrays, objects,
+        booleans, numbers, null) against the exact oracle (isinstance str and equal once U+00AD is dropped): the membership function, the offer and the planner agree with it."""
+        shy = "­"
+        members = ["cpu", f"c{shy}pu", "CPU", ["cpu"], [["cpu"]], ["cpu", "cuda"], {"cpu": 1}, True, 1, None, "cuda", ""]
+        tmpl = json.loads(self.specs[0].read_text(encoding="utf-8"))
+        base = Path(tempfile.mkdtemp(prefix="p13a1-", dir=self.case))
+        (base / "legs").mkdir()
+        (base / "legsets").mkdir()
+        rows = []
+        for k, m in enumerate(members):
+            leg = f"m{k}"
+            spec = {**tmpl, "legId": leg, "backends": [m], "clipId": "M16-1243",
+                    "criteria": {**tmpl.get("criteria", {}), "supplementary": {"cpu": []}}}
+            (base / "legs" / f"{leg}.json").write_text(json.dumps(spec), encoding="utf-8")
+            (base / "legsets" / f"set-{k}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": f"set-{k}", "card": tmpl["card"], "clipId": "M16-1243",
+                                                                        "legs": [f"legs/{leg}.json"]}), encoding="utf-8")
+            rows.append({"k": k, "spec": str(base / "legs" / f"{leg}.json"), "set": str(base / "legsets" / f"set-{k}.json")})
+        (base / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force -DisableNameChecking\n"
+                  f"Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+                  f"$out = foreach ($r in @([IO.File]::ReadAllText('{base / 'rows.json'}') | ConvertFrom-Json)) {{\n"
+                  "    $t = [IO.File]::ReadAllText($r.spec)\n"
+                  "    $fn = [bool](Test-DvLegSpecBackend -Spec ($t | ConvertFrom-Json) -Backend cpu)\n"
+                  "    $skip = [string](Get-VenueSupplementarySpecSkip -SpecPath unused -SpecText $t -Backend cpu)\n"
+                  "    $planned = try { @((Get-DvLegSetPlan -LegSetPath $r.set -Backend cpu).plan).Count -gt 0 } catch { $false }\n"
+                  "    [pscustomobject]@{ k = $r.k; fn = $fn; offer = ($skip -ne 'BACKEND_NOT_IN_SPEC'); planned = $planned }\n"
+                  "}\n"
+                  "ConvertTo-Json -InputObject @($out) -Compress")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        wrong = []
+        for g in got:
+            m = members[g["k"]]
+            want = isinstance(m, str) and m.replace(shy, "") == "cpu"
+            # (a falsy member, null or "", is dropped by the offer before its membership test: pre-existing, ADVISORY 25daff76-A8; the function and the planner are pinned)
+            want_offer = g["offer"] if m in (None, "") else want
+            if (g["fn"], g["offer"], g["planned"]) != (want, want_offer, want):
+                wrong.append((m, g))
+        self.assertEqual(wrong, [])
+
+    def test_r6_p13_a2_a_failed_helper_import_is_retried_once_the_sibling_is_there(self) -> None:
+        """r6 (adversary pass 13 A2 on 25daff76): the module flag was set after a module-qualified Import-Module that, under ErrorActionPreference Continue, failed without
+        terminating, so a sibling that was missing once stayed missing for the session. The flag is set only after an import that succeeded (-ErrorAction Stop), so a later
+        call imports and answers. Both directions: the planner without VenueChain.psm1, the offer without DualVenueRunner.psm1."""
+        mods = [p for p in DV.glob("*.psm1")]
+        for withheld, call in (("VenueChain.psm1", "plan"), ("DualVenueRunner.psm1", "offer")):
+            with self.subTest(withheld=withheld):
+                d = Path(tempfile.mkdtemp(prefix="p13a2-", dir=self.case))
+                for p in mods:
+                    if p.name != withheld:
+                        shutil.copy2(p, d / p.name)
+                importer = "DualVenueRunner.psm1" if call == "plan" else "VenueChain.psm1"
+                body = (f"$p = Get-DvLegSetPlan -LegSetPath '{DV / 'legsets' / 'display-matrix.json'}' -Backend cpu; 'R=' + ((@($p.cells | ForEach-Object {{ [string]$_.plannedLegType }}) | Sort-Object -Unique) -join ',')"
+                        if call == "plan" else
+                        "'R=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{\"backends\":[\"cpu\"],\"criteria\":{\"supplementary\":{\"cpu\":[]}}}')")
+                script = ("$ErrorActionPreference = 'Continue'\n"
+                          f"Import-Module '{d / importer}' -Force -DisableNameChecking\n"
+                          f"try {{ {body} }} catch {{ 'FIRST_THREW' }}\n"
+                          f"Copy-Item -LiteralPath '{DV / withheld}' -Destination '{d / withheld}'\n"
+                          f"try {{ {body} }} catch {{ 'SECOND_THREW ' + $_.Exception.Message }}\n")
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=300, stdin=subprocess.DEVNULL)
+                last = [l for l in r.stdout.splitlines() if l.startswith(("R=", "SECOND_THREW", "FIRST_THREW"))]
+                self.assertEqual(last[-1], "R=playback" if call == "plan" else "R=", r.stdout + r.stderr)
 
     def test_r6_p11_a1_invoke_venue_leg_plans_the_canonical_backend_for_an_admitted_spelling(self) -> None:
         """r6 (adversary pass 11 A1, its input end to end through a set caller): Invoke-VenueLeg -LegSet display-matrix -PlanOnly -Backend <spelling> plans every entry under

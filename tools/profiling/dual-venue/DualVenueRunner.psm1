@@ -254,7 +254,9 @@ function Test-DvLegSpecBackend {
     # "c" + U+00AD + "pu" bound a cpu receipt but was never offered. This is the validator's former inline test, unchanged; a plain foreach (no pipeline cmdlet).
     param($Spec, [AllowNull()][AllowEmptyString()][string]$Backend)
     if ($null -eq $Spec -or $null -eq $Spec.PSObject.Properties['backends']) { return $false }
-    foreach ($e in @($Spec.backends)) { if ($Backend -ceq [string]$e) { return $true } }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r6 (adversary pass 13 A1 on 25daff76): a member is a backend only when it IS one string. [string] of a nested ["cpu"] read "cpu", so the
+    # planner and the offer admitted a spec the leg preflight refuses BAD_BACKEND (the schema's items are enum strings).
+    foreach ($e in @($Spec.backends)) { if ($e -is [string] -and $Backend -ceq $e) { return $true } }
     return $false
 }
 
@@ -3078,7 +3080,8 @@ function Get-DvLegSetPlan {
         # command of that name": a caller's global function of the same name satisfied that test and answered for the strict reader. The module-scope import is what the
         # name resolves to here (module scope is searched before global).
         if (-not $script:DvPlannedLegTypeImported) {
-            Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking
+            # (pass 13 A2: -ErrorAction Stop, so a failed import throws and never sets the flag; a later call imports again)
+            Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop
             $script:DvPlannedLegTypeImported = $true
         }
         $specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText

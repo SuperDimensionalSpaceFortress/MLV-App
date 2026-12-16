@@ -933,7 +933,8 @@ function Get-VenueSupplementarySpecSkip {
         # r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no command of that name": a caller's
         # global function of the same name satisfied that test and answered for the validator's rule. The module-scope import is what the name resolves to here.
         if (-not $script:VenueDvMembershipImported) {
-            Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1') -Function Test-DvLegSpecBackend -DisableNameChecking
+            # (pass 13 A2: -ErrorAction Stop, so a failed import throws and never sets the flag; a later call imports again)
+            Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1') -Function Test-DvLegSpecBackend -DisableNameChecking -ErrorAction Stop
             $script:VenueDvMembershipImported = $true
         }
         if (-not (Test-DvLegSpecBackend -Spec $spec -Backend $b)) { return 'BACKEND_NOT_IN_SPEC' }
