@@ -60,12 +60,14 @@ public:
     static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                              const std::function<bool()> &spent );
     /* r8 (adversary f75cc0e5 A3): whether count members are all signaled, signaled(i) being member i's zero-time wait.
-     * Stops at the first one that is not; no wait starts once spent(), and the answer is then false (public for tests). */
+     * Stops at the first one that is not; no wait starts once spent(), and the answer is then false, also when there was
+     * nothing to wait for or the last wait ended after it (r8, advisory 5e4e1ad5 A5) (public for tests). */
     static bool membersSignaled( int count, const std::function<bool( int i )> &signaled, const std::function<bool()> &spent );
     /* r7 (adversary 1159b71c A2): the release rule. A tree whose kill census did not end whole (censusLost) is never
      * gone: a member it left out may still run. It is held, like a tree whose accounting cannot be read (treeAlive), and
-     * stopAndWaitAll reports it not exited. Otherwise treeSettled decides (public for tests). */
-    static bool treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+     * stopAndWaitAll reports it not exited. r8 (adversary 5e4e1ad5 A1/A2): nor is a tree that owes a pid (pidsOwed): one
+     * a census listed but could not decide (takeCensus owed). Otherwise treeSettled decides (public for tests). */
+    static bool treeGone( bool censusLost, bool pidsOwed, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                           const std::function<bool()> &spent );
     /* r8 (adversary f75cc0e5 A2): the kill-census latch. Returns the tree's censusLost after one more kill census that
      * ended whole or not (thisWhole), given censusLost so far and whether an earlier kill census of the tree ended whole
@@ -77,21 +79,26 @@ public:
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
      * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold
      * before the job is asked again with room for all (twice what it said it holds), at most censusReads reads. hold
-     * answers whether it decided the pid (pidCheck); r7 (adversary 2354944c A2/A3) an undecided pid, or a check cut short
-     * by the deadline, makes that read not whole. r8 (adversary 5b052375 A2): a Failed read, or a Whole one with an
-     * undecided pid, is asked again (same capacity), so a query or an open that fails once does not lose the tree; every
-     * attempt counts against censusReads. Returns true only when a read ended Whole, every pid of it was decided, and the
-     * wait was not spent when it ended (r8, advisory 5b052375 A3). No read and no hold starts once spent(). */
+     * answers whether it decided the pid (pidCheck). r8 (adversary 5e4e1ad5 A1/A2): owed is the tree's pids that a census
+     * listed and could not decide (an open denied, a membership unread, a check that threw or was cut short). Every owed
+     * pid is handed to hold again on every attempt, listed or not, and leaves owed only once decided; an undecided pid
+     * joins it. A pid that leaves the job's list is not decided by that, since it may be exiting and still unsignaled.
+     * r8 (adversary 5b052375 A2, 5e4e1ad5 A3): a Failed read, a read that throws, or a Whole read that leaves a pid owed is
+     * asked again (same capacity) while attempts remain, so a query, an allocation or an open that fails once does not
+     * lose the tree; a hold that throws leaves its pid owed. Returns true when a read ended Whole (the job's list was
+     * whole) and the wait was not spent when the census ended (r8, advisory 5b052375 A3); what it could not decide stays
+     * in owed either way. No read and no hold starts once spent(). */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
-                            const std::function<bool( quint32 pid )> &hold, const std::function<bool()> &spent );
+                            const std::function<bool( quint32 pid )> &hold, const std::function<bool()> &spent,
+                            QVector<quint32> &owed );
     /* r7 (adversary 2354944c A3): what one census pid's check says. opened: OpenProcess(SYNCHRONIZE |
      * PROCESS_QUERY_LIMITED_INFORMATION) gave a handle, else openError is its GetLastError(); membershipRead:
      * IsProcessInJob answered, inJob its answer. Held: a handle to a live member. Gone: ERROR_INVALID_PARAMETER, the
      * process object is freed (so it was signaled). Other: the pid now names a process outside the job (residual r2).
-     * Undecided: anything else (access denied, a failed IsProcessInJob): it may be a member, so the census is not whole
-     * (public for tests). */
+     * Undecided: anything else (access denied, a failed IsProcessInJob): it may be a member, so it is owed (takeCensus)
+     * and the tree is not gone until a later check decides it (public for tests). */
     enum class PidCheck { Held, Gone, Other, Undecided };
     static PidCheck pidCheck( bool opened, unsigned long openError, bool membershipRead, bool inJob );
     /* What is left of one child's stopAndWaitAll wait once elapsedMs of it are spent: the child's process wait and its
@@ -162,6 +169,7 @@ private:
         QVector<quint32> memberPids;
         bool censusLost = false; /* r7 (adversary 1159b71c A2): a kill census did not end whole; never confirmed gone */
         bool killCensusWhole = false; /* r8 (adversary f75cc0e5 A2): a kill census of this tree ended whole */
+        QVector<quint32> owedPids; /* r8 (adversary 5e4e1ad5 A1/A2): listed by a census, not yet decided (takeCensus) */
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
@@ -172,7 +180,9 @@ private:
      * settle()/stopAndWaitAll probe while the job still counts an active process, trackMembers takes a census of the
      * job (JobObjectBasicProcessIdList) and holds a SYNCHRONIZE handle to each listed pid that OpenProcess opens and
      * IsProcessInJob confirms. The slot is given back only when the job counts no active process AND every held handle
-     * is signaled, and the first kill census ended whole (treeGone, killCensusLatch); stopAndWaitAll does the same inside
+     * is signaled, the first kill census ended whole (treeGone, killCensusLatch), and no listed pid is still undecided
+     * (owedPids; each census, also one taken once the job counts no active process, checks them again); stopAndWaitAll
+     * does the same inside
      * its one waitMs per child, and starts no census step and no handle wait once that wait is spent (takeCensus,
      * membersSignaled).
      * ACCEPTED RESIDUALS (documented, not defects of this rule; card BATCH-WORKER-POOL-HANDLE-MEMBERSHIP-1 closes them by
@@ -185,9 +195,11 @@ private:
      * Not new here, and not closed by it either: a member that had already left the active count before the first
      * census (it was exiting on its own when the kill came) is listed by no census; the base code did not wait for it
      * either. The same card closes it.
-     * HELD BY DESIGN (hub ruling r7 B): a first kill census none of whose censusReads attempts ends whole loses the tree,
-     * and its slot stays held: once the kill has run, no later census can list a member that already left the active
-     * count, so nothing could prove it signaled. A query or an open that fails once is asked again (r8). */
+     * HELD BY DESIGN (hub ruling r7 B): a first kill census none of whose censusReads reads lists the job whole loses the
+     * tree, and its slot stays held: once the kill has run, no later census can list a member that already left the
+     * active count, so nothing could prove it signaled. A query that fails once is asked again (r8). A pid that stays
+     * undecided (its open denied for as long as its process object lives) holds the slot until a check decides it; an
+     * exited process whose object is freed answers ERROR_INVALID_PARAMETER and is then Gone. */
     static void killTree( Child &child, const std::function<bool()> &spent );
     static bool trackMembers( Child &child, const std::function<bool()> &spent );
     static bool treeAlive( const Child &child );

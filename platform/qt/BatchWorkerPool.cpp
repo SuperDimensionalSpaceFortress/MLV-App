@@ -119,7 +119,8 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
                                            [&child]( const std::function<bool()> &spent ) {
                                                const bool active = treeAlive( child );
                                                if( active && !spent() ) trackMembers( child, spent );
-                                               return !spent() && treeGone( child.censusLost, active, child.members, spent );
+                                               return !spent() && treeGone( child.censusLost, !child.owedPids.isEmpty(), active,
+                                                                            child.members, spent );
                                            },
                                            []( int ms ) { QThread::msleep( static_cast<unsigned long>( ms ) ); } );
         closeTree( child );
@@ -180,8 +181,10 @@ bool BatchWorkerPool::treeAlive( const Child &child )
 }
 
 bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
-                                  const std::function<bool( quint32 pid )> &hold, const std::function<bool()> &spent )
+                                  const std::function<bool( quint32 pid )> &hold, const std::function<bool()> &spent,
+                                  QVector<quint32> &owed )
 {
+    Q_UNUSED( owed ); /* r8 RED: the 5e4e1ad5 census, nothing owed */
     /* r7 (adversary 1159b71c A1): no read and no hold starts once the wait is spent; a census cut short is not whole.
      * A2: only a read that ends Whole makes the census whole; a Short read's pids are held first, then the job is asked
      * again with room for twice what it said it holds (never more than censusMaxCapacity). r8 (adversary 5b052375 A2): a
@@ -262,7 +265,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
     };
     try
     {
-        return takeCensus( read, hold, spent );
+        return takeCensus( read, hold, spent, child.owedPids );
     }
     catch( ... )
     {
@@ -290,9 +293,10 @@ bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool 
     return censusLost || ( !thisWhole && !earlierWhole );
 }
 
-bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+bool BatchWorkerPool::treeGone( bool censusLost, bool pidsOwed, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                                 const std::function<bool()> &spent )
 {
+    Q_UNUSED( pidsOwed ); /* r8 RED: the 5e4e1ad5 release rule */
     return !censusLost && treeSettled( jobHasActiveProcesses, memberHandles, spent ); /* r7 (adversary 1159b71c A2) */
 }
 
@@ -354,6 +358,7 @@ void BatchWorkerPool::closeTree( Child &child )
     child.memberPids.clear();
     child.censusLost = false;
     child.killCensusWhole = false;
+    child.owedPids.clear();
     child.job = nullptr;
     child.pid = 0;
 }
@@ -649,7 +654,8 @@ void BatchWorkerPool::settle( const QString &jobId )
      * ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then. */
     const bool active = treeAlive( it.value() );
     if( active ) trackMembers( it.value(), []() { return false; } );
-    if( !treeGone( it.value().censusLost, active, it.value().members, []() { return false; } ) ) /* r7 (adversary 1159b71c A2) */
+    if( !treeGone( it.value().censusLost, !it.value().owedPids.isEmpty(), active, it.value().members,
+                   []() { return false; } ) ) /* r7 (adversary 1159b71c A2); r8 (adversary 5e4e1ad5 A1/A2) */
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;
