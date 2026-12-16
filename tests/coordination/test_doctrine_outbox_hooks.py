@@ -15,6 +15,7 @@ Named mutations (each turns the named test red, then is reverted):
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -1800,7 +1801,7 @@ def test_a_ledger_whose_stat_is_denied_is_unreadable_not_absent_for_the_default_
 # with no bus clone; FACTORY_BUS_CLONE, when set, is checked AGAINST the fixture and its tip's cards are added to it.
 BUS_CARD_IDS_FIXTURE = RUNNER_FIXTURE_DIR / "bus-card-ids.mlv-app.fdbdef36.json"
 _BUS_KEY_RE = re.compile(r"outbox:([0-9a-f]{16})")   # the drain's key_on_bus is a substring test for `outbox:<key>` anywhere (A5)
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX40_RE = re.compile(r"[0-9a-f]{40}")   # always .fullmatch: `$` admits a trailing LF (adversary df8c3bdc A14)
 
 
 def card_ids(text: str, ws: str) -> list[str]:
@@ -1809,28 +1810,36 @@ def card_ids(text: str, ws: str) -> list[str]:
     return [row[3:].strip(ws) for row in text.replace("\r\n", "\n").split("\n") if row.startswith("## ")]
 
 
-def bus_card_keys(cards_md: str, ws: str) -> tuple[dict[str, list[str]], set[str]]:
-    """({card id: [every outbox key in its rows]}, every outbox key anywhere in the file): a card runs from its `## ` row to the
-    next one, read as card_ids reads it."""
-    cards: dict[str, list[str]] = {}
+def _bus_card_rows(cards_md: str, ws: str) -> list[tuple[str | None, str]]:
+    """(the id of the card the row is in, or None outside every card, the row) for each LF row, with the card extents of the bus
+    validator (validate-cards.mjs parseCardsFile): a card runs from its `## ` row, which is in it, up to the next `## ` row or
+    the next row that opens `no-card:`, which closes it and is in no card (adversary df8c3bdc A8)."""
+    rows: list[tuple[str | None, str]] = []
     current = None
     for row in cards_md.replace("\r\n", "\n").split("\n"):
         if row.startswith("## "):
             current = row[3:].strip(ws)
+        elif row.startswith("no-card:"):
+            current = None
+        rows.append((current, row))
+    return rows
+
+
+def bus_card_keys(cards_md: str, ws: str) -> tuple[dict[str, list[str]], set[str]]:
+    """({card id: [every outbox key in its rows]}, every outbox key anywhere in the file), each card's rows as _bus_card_rows reads
+    them, its id read as card_ids reads one."""
+    cards: dict[str, list[str]] = {}
+    for current, row in _bus_card_rows(cards_md, ws):
+        if current is not None:
             cards.setdefault(current, [])
-        elif current is not None:
             cards[current] += [k for k in _BUS_KEY_RE.findall(row) if k not in cards[current]]
     return cards, set(_BUS_KEY_RE.findall(cards_md))
 
 
-def bus_keys_before_cards(cards_md: str) -> set[str]:
-    """Every outbox key in the rows before the file's first `## ` row: the keys outside every card."""
-    keys: set[str] = set()
-    for row in cards_md.replace("\r\n", "\n").split("\n"):
-        if row.startswith("## "):
-            break
-        keys |= set(_BUS_KEY_RE.findall(row))
-    return keys
+def bus_keys_outside_cards(cards_md: str) -> set[str]:
+    """Every outbox key in a row outside every card (_bus_card_rows): before the first card, and in a `no-card:` row and the rows
+    after it up to the next card (adversary df8c3bdc A8). Which card a row is in never depends on its id's whitespace."""
+    return {k for current, row in _bus_card_rows(cards_md, "") if current is None for k in _BUS_KEY_RE.findall(row)}
 
 
 # The closed set of retirements (Sol r1 B1): item path -> (the bus commit that first added its cards, every card id its body
@@ -1861,11 +1870,45 @@ def load_bus_card_ids_fixture(raw: bytes | None = None) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
+# What every git read the guard makes (bus clone and project alike) runs with, after every inherited GIT_* variable is dropped:
+# GIT_NO_LAZY_FETCH=1, so a partial clone missing an object fails the read instead of fetching and storing it (A7);
+# GIT_NO_REPLACE_OBJECTS=1, so a refs/replace/<sha> cannot swap the tree or blob a named commit reads as (adversary df8c3bdc A10);
+# GIT_TRACE2*=0, which outranks a trace2 target set in the user's or system git config, so no read writes a trace file (A11).
+GUARD_GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0",
+                 "GIT_TRACE2_PERF": "0"}
+
+
 def _bus_git_env() -> dict[str, str]:
     """The environment for a git read of the bus clone: every inherited GIT_* variable dropped, so an inherited GIT_DIR,
-    GIT_INDEX_FILE or GIT_TRACE* can neither redirect the read nor make it write a trace file (Sol r1 T-01), and
-    GIT_NO_LAZY_FETCH=1 set, so a partial clone missing an object fails the read instead of fetching and storing it (A7)."""
-    return {**{k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}, "GIT_NO_LAZY_FETCH": "1"}
+    GIT_INDEX_FILE or GIT_TRACE* can neither redirect the read nor make it write a trace file (Sol r1 T-01), then GUARD_GIT_ENV."""
+    return {**{k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}, **GUARD_GIT_ENV}
+
+
+@contextlib.contextmanager
+def _guard_git_environ():
+    """os.environ as _bus_git_env builds it, for the tool's own git calls (they read os.environ), restored on the way out."""
+    saved = dict(os.environ)
+    try:
+        for name in [k for k in os.environ if k.upper().startswith("GIT_")]:
+            del os.environ[name]
+        os.environ.update(GUARD_GIT_ENV)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def _git_bool_true_or_unknown(value: str | None) -> bool:
+    """True unless git reads the config `value` as false (None: a key with no `=`, which git reads as true). False is only what
+    git_config_bool reads as false: false, no, off, the empty string, or an integer that is zero (optional sign, 0x hex or decimal
+    digits, an optional k/m/g unit). Anything git refuses to read reads as true here: unknown is never "not a promisor" (A5)."""
+    if value is None:
+        return True
+    v = value.lower()
+    if v in ("false", "no", "off", ""):
+        return False
+    number = re.fullmatch(r"[-+]?(?:0x([0-9a-f]+)|([0-9]+))[kmg]?", v)
+    return number is None or set(number.group(1) or number.group(2)) != {"0"}
 
 
 def _bus_git(clone: str, *args: str) -> str | None:
@@ -1880,7 +1923,7 @@ def bus_first_added(log_text: str, ws: str) -> dict[str, str]:
     first: dict[str, str] = {}
     current = ""
     for row in log_text.split("\n"):
-        if row.startswith("commit ") and _HEX40_RE.match(row[7:].strip()):
+        if row.startswith("commit ") and _HEX40_RE.fullmatch(row[7:].strip()):
             current = row[7:].strip()
         elif row.startswith("+## ") and current:
             first.setdefault(row[4:].strip(ws), current)
@@ -1895,14 +1938,15 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     first_in is re-derived from the clone's own history of the file and must agree (B3), and the tip's cards are added with their
     derived first_in (B4). The snapshot time is None once a tip was read: the tip, not the snapshot, then says what is on the bus."""
     meta = meta if meta is not None else load_bus_card_ids_fixture()
-    assert _HEX40_RE.match(meta.get("bus_sha") or "") and meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name, "fixture bus_sha"
+    # every width check is a fullmatch: `$` admits a trailing LF (adversary df8c3bdc A14)
+    assert isinstance(meta.get("bus_sha"), str) and _HEX40_RE.fullmatch(meta["bus_sha"]) and meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name, "fixture bus_sha"
     assert meta.get("path") == mod.CARDS_TARGET, f"fixture path {meta.get('path')!r} is not {mod.CARDS_TARGET}"
-    assert re.match(r"^[0-9a-f]{64}$", meta.get("sha256_lf") or ""), "fixture sha256_lf"
+    assert isinstance(meta.get("sha256_lf"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["sha256_lf"]), "fixture sha256_lf"
     assert type(meta.get("bus_committed_at")) is int and 0 < meta["bus_committed_at"] < 2 ** 32, "fixture bus_committed_at"
-    key_ok = re.compile(r"^[0-9a-f]{16}$").match
+    key_ok = re.compile(r"[0-9a-f]{16}").fullmatch
     assert isinstance(meta.get("keys_outside_cards"), list) and all(
         isinstance(k, str) and key_ok(k) for k in meta["keys_outside_cards"]), "fixture keys_outside_cards"
-    assert meta.get("cards") and all(_HEX40_RE.match(v.get("first_in") or "") and isinstance(v.get("keys"), list)
+    assert meta.get("cards") and all(isinstance(v.get("first_in"), str) and _HEX40_RE.fullmatch(v["first_in"]) and isinstance(v.get("keys"), list)
                                      and all(isinstance(k, str) and key_ok(k) for k in v["keys"])
                                      for v in meta["cards"].values()), "fixture cards"
     cards = {k: {"keys": list(v["keys"]), "first_in": v["first_in"]} for k, v in meta["cards"].items()}
@@ -1915,8 +1959,11 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     # git older than 2.44, so such a clone is refused before the first object read, whatever git runs (adversary 82669b17 A6)
     cfg = run_git(clone, "config", "--list")
     assert cfg is not None, f"FACTORY_BUS_CLONE={clone!r}: its git config does not read; unread is not a full clone"
-    promisor = [row for row in cfg.lower().split("\n") if row.startswith("extensions.partialclone=")
-                or re.match(r"^remote\..*\.(promisor=true|partialclonefilter=)", row)]
+    # each row is `key=value`, or a bare `key` for a key with no value; a promisor flag is read as git reads a bool (yes, on, 1, a
+    # bare key are all true: adversary df8c3bdc A5), and any partialclone or partialclonefilter key at all is a partial clone
+    config_rows = [row.partition("=") for row in cfg.lower().split("\n") if row]
+    promisor = [k + s + v for k, s, v in config_rows if k.startswith("extensions.partialclone") or (k.startswith("remote.") and (
+        k.endswith(".partialclonefilter") or (k.endswith(".promisor") and _git_bool_true_or_unknown(v if s else None))))]
     assert not promisor, f"FACTORY_BUS_CLONE={clone!r} is a partial clone ({promisor}); use a full clone of the bus"
     pinned = run_git(clone, "show", f"{meta['bus_sha']}:{meta['path']}")
     assert pinned is not None, f"FACTORY_BUS_CLONE={clone!r} holds no {meta['path']} at {meta['bus_sha']}"
@@ -1924,28 +1971,32 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     pinned_cards, pinned_keys = bus_card_keys(pinned, mod._JS_WS_CHARS)
     assert pinned_cards == {k: v["keys"] for k, v in cards.items()}, f"{BUS_CARD_IDS_FIXTURE.name} does not match the bus at {meta['bus_sha']}"
     assert pinned_keys == all_keys, f"{BUS_CARD_IDS_FIXTURE.name} keys_outside_cards does not match the bus at {meta['bus_sha']}"
-    # and each key where the fixture says it is: the keys before the first card are exactly keys_outside_cards (A9)
-    assert bus_keys_before_cards(pinned) == set(meta["keys_outside_cards"]), (
-        f"{BUS_CARD_IDS_FIXTURE.name} keys_outside_cards does not match the bus at {meta['bus_sha']} (keys before the first card)")
+    # and each key where the fixture says it is: the keys outside every card are exactly keys_outside_cards (A9, df8c3bdc A8)
+    assert bus_keys_outside_cards(pinned) == set(meta["keys_outside_cards"]), (
+        f"{BUS_CARD_IDS_FIXTURE.name} keys_outside_cards does not match the bus at {meta['bus_sha']} (keys outside every card)")
     ct = (run_git(clone, "show", "-s", "--format=%ct", meta["bus_sha"]) or "").strip()
     assert ct == str(meta["bus_committed_at"]), f"fixture bus_committed_at {meta['bus_committed_at']} is not {meta['bus_sha'][:8]}'s commit time {ct!r}"
-    # origin/master when the clone HAS that ref, else master: a present ref that does not resolve fails, and never falls through
-    # to an older local master (adversary 82669b17 A7)
+    # origin/master when the clone has an origin remote, lists that ref, or holds it as a symbolic ref, else master: a present
+    # ref that does not resolve fails, and never falls through to an older local master (adversary 82669b17 A7). for-each-ref
+    # silently drops a dangling or broken ref, so its absence from that list alone is not absence (adversary df8c3bdc A6).
     refs = run_git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/master", "refs/heads/master")
     assert refs is not None, f"FACTORY_BUS_CLONE={clone!r}: its refs do not read; unread is not empty"
     present = refs.split()
-    ref = next((r for r in ("refs/remotes/origin/master", "refs/heads/master") if r in present), "")
+    has_origin = (any(k == "remote.origin.url" for k, _s, _v in config_rows) or "refs/remotes/origin/master" in present
+                  or run_git(clone, "symbolic-ref", "--quiet", "refs/remotes/origin/master") is not None)
+    ref = "refs/remotes/origin/master" if has_origin else next((r for r in ("refs/heads/master",) if r in present), "")
     assert ref, f"FACTORY_BUS_CLONE={clone!r}: neither origin/master nor master resolves; unread is not empty"
     tip = (run_git(clone, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
-    assert _HEX40_RE.match(tip), f"FACTORY_BUS_CLONE={clone!r}: {ref} is present but does not resolve to a commit; unread is not empty"
+    assert _HEX40_RE.fullmatch(tip), f"FACTORY_BUS_CLONE={clone!r}: {ref} is present but does not resolve to a commit; unread is not empty"
     # the tip replaces the snapshot only when it is at least as new (A6)
     assert run_git(clone, "merge-base", "--is-ancestor", meta["bus_sha"], tip) is not None, (
         f"FACTORY_BUS_CLONE={clone!r}: its tip {tip[:12]} does not contain the fixture's {meta['bus_sha'][:12]}; fetch the clone")
     newer = run_git(clone, "show", f"{tip}:{meta['path']}")
     assert newer is not None, f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} does not read {meta['path']}; unread is not empty"
     # a heading first written in a merge resolution is in the merge's diff against its first parent (A8); topo order, so a parent
-    # is always read before its child
-    history = run_git(clone, "log", "--reverse", "--topo-order", "--diff-merges=first-parent", "--format=commit %H", "-p",
+    # is always read before its child; --text, so a `-diff` or `binary` attribute cannot turn the patch into "Binary files
+    # differ" and hide every added heading (adversary df8c3bdc A12)
+    history = run_git(clone, "log", "--reverse", "--topo-order", "--diff-merges=first-parent", "--format=commit %H", "-p", "--text",
                       "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", tip, "--", meta["path"])
     assert history is not None, f"FACTORY_BUS_CLONE={clone!r}: the history of {meta['path']} at {tip[:12]} does not read"
     derived = bus_first_added(history, mod._JS_WS_CHARS)
@@ -1958,83 +2009,75 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     return tip_cards, newer_keys, tip, None
 
 
-# One git grep's -e arguments stay under this many characters, far below the Windows command-line limit (32767), so any number of
-# pending ids is read in batches instead of failing before git starts (adversary 82669b17 A8).
-GREP_PATTERN_BUDGET = 8000
-
-
-def _historical_card_key(mod, repo: Path, sha: str, path: str) -> tuple[str, list[str]] | None:
-    """(the key the drain would have rendered, the card ids it would have appended) for the item at `path` as committed at `sha`;
-    None when that version is not a cards item the drain would publish (it does not parse, or targets another file: A3). A
-    version that does not READ is an assertion, never None: an unread blob cannot say the key held (A4)."""
-    rc, text, err, lone_cr = mod.git_show_item_text(repo, f"{sha}:{path}")
-    assert rc == 0, f"git show {sha[:12]}:{path} failed ({rc}: {err.strip()}): an unread version is not an unchanged key"
-    try:
-        item = mod.parse_item(text if text.endswith("\n") else text + "\n", lone_cr)
-    except mod.Refusal:
-        return None   # the drain refuses a version it cannot parse, so it never published that one
-    if item["meta"]["target"] != mod.CARDS_TARGET:
-        return None
-    src = item["meta"]["source_commit"]
-    if src == "PENDING":
-        src = mod.added_in(repo, sha, path) or "PENDING"
-    return mod.idempotency_key(src, item["meta"]["target"], item["body"]), card_ids(item["body"], mod._JS_WS_CHARS)
-
-
-def _grep_batches(ids: list[str], budget: int = GREP_PATTERN_BUDGET) -> list[list[str]]:
-    """`ids` cut into runs whose `-e <id>` arguments together stay within `budget` characters (one id per run at the least)."""
-    batches: list[list[str]] = [[]]
-    used = 0
-    for card_id in ids:
-        cost = len(card_id) + 4
-        if batches[-1] and used + cost > budget:
-            batches.append([])
-            used = 0
-        batches[-1].append(card_id)
-        used += cost
-    return [b for b in batches if b]
+def _outbox_versions_since(mod, repo: Path, sha: str, since: int) -> list[str]:
+    """The outbox versions the drain could have published after `since`, each named by the newest first-parent commit that
+    touched the outbox at or before the commit carrying it: for EVERY first-parent commit of `sha` dated after `since` (one that
+    did not touch the outbox still carries its ancestor's version: adversary df8c3bdc A2), plus the version the newest commit
+    dated at or before `since` carries. Commit times need not fall along the line, so none of this stops at the first old one
+    (82669b17 A2). Newest first."""
+    touching = mod.git(repo, "log", "--first-parent", "--format=%H", sha, "--", mod.OUTBOX_DIR).split()
+    line = [r.split() for r in mod.git(repo, "log", "--first-parent", "--format=%H %ct", sha).splitlines() if r.strip()]
+    # The guard asks only for a sha whose outbox holds a pending item, so its first-parent line and the outbox's own history are
+    # never empty: an empty read is a read that failed, never "no version since" (the old grep rc assert's job; hub ruling
+    # HUB-TICK 20261216T1900Z).
+    assert touching and line, (f"git log --first-parent {sha[:12]} read {len(line)} commits, {len(touching)} of them touching "
+                               f"{mod.OUTBOX_DIR}: an unread history is not an unchanged key")
+    touched = set(touching)
+    carried: dict[str, str | None] = {}
+    last: str | None = None
+    for commit_sha, _ct in reversed(line):
+        last = commit_sha if commit_sha in touched else last
+        carried[commit_sha] = last
+    versions: list[str] = []
+    baseline = False
+    for commit_sha, ct in line:
+        if int(ct) > since or not baseline:
+            baseline = baseline or int(ct) <= since
+            version = carried[commit_sha]
+            if version is not None and version not in versions:
+                versions.append(version)
+    return versions
 
 
 def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since: int) -> dict[str, str]:
     """{card id: why} for each id in `pending` ({id: the key the drain renders for it now}) that some outbox cards item carried
-    under a DIFFERENT key on the first-parent line of `sha` (the line the drain publishes from) after `since`: every first-parent
-    commit touching the outbox whose commit time is after `since`, wherever it sits in the line (commit times need not fall
-    along it: A2), and the newest one at or before it. Read by id, not by path, so an edit merged after the snapshot (its own
-    commit dated earlier) and a card re-filed at a new path are both seen (A2). The grep is a fixed-string search for the bare
-    id, so a heading the bus validator trims to that id (`##  id`, a trailing U+FEFF) is found too, and card_ids then reads each
-    hit as the validator does (A1). An id whose key held throughout was, in every version the drain could have published since
-    the snapshot, under the current key."""
-    rows = [r.split() for r in mod.git(repo, "log", "--first-parent", "--format=%H %ct", sha, "--", mod.OUTBOX_DIR).splitlines() if r.strip()]
-    window: list[str] = []
-    newest_at_or_before = False
-    for commit_sha, ct in rows:
-        if int(ct) > since:
-            window.append(commit_sha)
-        elif not newest_at_or_before:
-            window.append(commit_sha)
-            newest_at_or_before = True
+    under a DIFFERENT key in a version the drain could have published after `since` (_outbox_versions_since). Each version is
+    read with the drain's own loader (mod.load_outbox_items), so the drain's exclusions hold (kernel-filing, README, a bad item
+    name, a sent dir: df8c3bdc A3), a blob that does not read raises GitError instead of reading as no hit (df8c3bdc A1,
+    82669b17 A4), paths are NUL-delimited (df8c3bdc A7) and no id travels on a command line (82669b17 A8, df8c3bdc A9). An item
+    another target holds (82669b17 A3), one the drain refuses, and a `published_as` retirement (the drain verifies those, never
+    appends them) carry no card. Read by id, not by path, so a card re-filed at a new path is seen; card_ids reads each heading
+    as the bus validator does, so `##  id` is the same card (82669b17 A1)."""
     stale: dict[str, str] = {}
-    for commit_sha in window:
-        hits: set[str] = set()
-        for batch in _grep_batches(sorted(pending)):
-            grep = ["grep", "-l", "-F"] + [a for card_id in batch for a in ("-e", card_id)] + [commit_sha, "--", mod.OUTBOX_DIR]
-            rc, out, err = mod.git_try(repo, *grep)
-            assert rc in (0, 1), f"git grep at {commit_sha[:12]}: {err}"
-            hits |= {hit.split(":", 1)[1] if hit.startswith(commit_sha + ":") else hit for hit in out.splitlines() if hit}
-        for path in sorted(hits):
-            then = _historical_card_key(mod, repo, commit_sha, path)
-            if then is None:
+    for version in _outbox_versions_since(mod, repo, sha, since):
+        items = mod.load_outbox_items(repo, version)
+        # every version is read whole or not at all: the loader raises GitError on a blob that does not read, and anything but a
+        # list back is a read that did not happen (the old unread-blob assert's job; hub ruling HUB-TICK 20261216T1900Z)
+        assert isinstance(items, list), f"the outbox at {version[:12]} did not read ({items!r}): an unread version is not an unchanged key"
+        for it in items:
+            if "error" in it or it["item"]["meta"]["target"] != mod.CARDS_TARGET or it["item"]["meta"].get("published_as"):
                 continue
-            key, ids = then
-            for card_id in ids:
+            key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
+            for card_id in card_ids(it["item"]["body"], mod._JS_WS_CHARS):
                 if card_id in pending and key != pending[card_id] and card_id not in stale:
-                    stale[card_id] = f"{path} at {commit_sha[:12]} carried it under key {key}, not {pending[card_id]}"
+                    stale[card_id] = f"{it['path']} at {version[:12]} carried it under key {key}, not {pending[card_id]}"
     return stale
 
 
 def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str], *,
                              retired: dict[str, tuple[str, tuple[str, ...]]], snapshot_ct: int | None,
                              clone: str = "", tip: str = "") -> list[str]:
+    """_tracked_card_id_problems_in_env with every git the tool runs for it (project reads and verify_published_as's clone reads)
+    under the guard's git environment (_guard_git_environ), whoever calls it: a refs/replace object cannot swap the tree it
+    judges (adversary df8c3bdc A10) and a configured trace2 target gets no trace (A11)."""
+    with _guard_git_environ():
+        return _tracked_card_id_problems_in_env(mod, repo, ref, on_bus, bus_keys, retired=retired, snapshot_ct=snapshot_ct,
+                                                clone=clone, tip=tip)
+
+
+def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str], *,
+                                     retired: dict[str, tuple[str, tuple[str, ...]]], snapshot_ct: int | None,
+                                     clone: str = "", tip: str = "") -> list[str]:
     """Each committed cards item on `ref` the drain would refuse as a duplicate card id, named: an id two cards share (in two
     items or one), or an item with no `published_as` whose key is not on the bus while one of its ids is (the drain would append
     it again). A `published_as` is admitted only on an item `retired` lists with that exact claim and id list (B1), and must name
@@ -2122,11 +2165,15 @@ def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict],
 def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds(monkeypatch):
     """Guard of DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1: the drain's duplicate-card-id refusal, run over the committed
     doctrine-outbox/ tree (HEAD) against the bus's card ids. RED on a2469c5c (three edited, already-published cards). No
-    inherited GIT_* variable reaches any git the guard runs, the tool's included (A5), and none of them lazy-fetches (A7)."""
+    inherited GIT_* variable reaches any git the guard runs, the tool's included (A5), and every one runs under GUARD_GIT_ENV: none
+    lazy-fetches (A7), follows a replace ref or writes a trace (df8c3bdc A10, A11). A partial project clone on a git too old to
+    honour GIT_NO_LAZY_FETCH is refused by the tool's own check before any read (df8c3bdc A5 sibling)."""
     for name in [k for k in os.environ if k.upper().startswith("GIT_")]:
         monkeypatch.delenv(name)
-    monkeypatch.setenv("GIT_NO_LAZY_FETCH", "1")
+    for name, value in GUARD_GIT_ENV.items():
+        monkeypatch.setenv(name, value)
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    mod.require_no_lazy_fetch_honoured(REPO_ROOT)
     clone = os.environ.get("FACTORY_BUS_CLONE", "")
     on_bus, bus_keys, tip, snapshot_ct = _bus_cards_on_record(mod, clone=clone)
     problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, retired=RETIRED_CARDS,
@@ -2169,6 +2216,8 @@ class _FakeBus:
     def __call__(self, _clone: str, *args: str) -> str | None:
         if args[0] == "config":
             return self.config
+        if args[0] == "symbolic-ref":
+            return None   # no symbolic origin/master: the fake's refs are plain refs
         if args[0] == "for-each-ref":
             if self.refs is not None:
                 return "".join(f"{r}\n" for r in self.refs)
@@ -2282,8 +2331,8 @@ def test_the_bus_git_reads_drop_every_inherited_git_variable(tmp_path, monkeypat
     monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "nowhere"))
     monkeypatch.setenv("GIT_TRACE", str(tmp_path / "trace.txt"))
-    assert [k for k in _bus_git_env() if k.upper().startswith("GIT_")] == ["GIT_NO_LAZY_FETCH"]
-    assert _bus_git_env()["GIT_NO_LAZY_FETCH"] == "1"
+    assert sorted(k for k in _bus_git_env() if k.upper().startswith("GIT_")) == sorted(GUARD_GIT_ENV)
+    assert _bus_git_env()["GIT_NO_LAZY_FETCH"] == "1" and _bus_git_env()["GIT_NO_REPLACE_OBJECTS"] == "1"
     assert (_bus_git(str(clone), "rev-parse", "--git-dir") or "").strip() == ".git"
     assert not trace.exists() and not (tmp_path / "trace.txt").exists()
 
@@ -2527,7 +2576,7 @@ def test_r4_an_unread_historical_version_and_a_working_tree_config_are_refused(t
     commit(project, {path: _r4_card(mod, probe, "New rule.")}, "new\n", env=dated(time.time() - (R4_SNAPSHOT + 976)))
     real = mod.git_show_item_text
     mod.git_show_item_text = lambda repo, spec: (128, "", "sharing violation", False) if spec.startswith(old) else real(repo, spec)
-    with pytest.raises(AssertionError, match="unread"):
+    with pytest.raises(mod.GitError, match="sharing violation"):   # the drain's loader raises; since r5 the scan reads through it
         _r4_codes(mod, project)
     mod.git_show_item_text = real
 
@@ -2544,15 +2593,15 @@ def test_r4_an_unread_historical_version_and_a_working_tree_config_are_refused(t
     assert _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project) == ["CARD_FRESHNESS_UNKNOWN"]
 
 
-def test_r4_any_number_of_pending_ids_is_read_within_the_command_line_limit(tmp_path):
+def test_r4_any_number_of_pending_ids_is_read_within_the_command_line_limit(tmp_path, monkeypatch):
     """A8: 403 pending ids of 60 `a`s and a four-digit suffix: no git command the guard runs is longer than the Windows limit
-    (32767), and the answer is a verdict, not WinError 206."""
+    (32767), and the answer is a verdict, not WinError 206. Every command the tool starts is measured (since r5 the scan reads
+    through the drain's loader, not git_try)."""
     project, cfg, mod = _r4_project(tmp_path, "a8")
     pending = {f"{mod.PROJECT}/{'a' * 60}{n:04d}": "0" * 16 for n in range(403)}
-    lengths: list[int] = []
-    real = mod.git_try
-    mod.git_try = lambda repo, *args, **kw: lengths.append(sum(len(a) + 1 for a in args)) or real(repo, *args, **kw)
-    assert _ids_rekeyed_since(mod, project, git(project, "rev-parse", "HEAD"), pending, 0) == {}
+    head = git(project, "rev-parse", "HEAD")
+    lengths = _record_command_lengths(mod, monkeypatch)
+    assert _ids_rekeyed_since(mod, project, head, pending, 0) == {}
     assert lengths and max(lengths) < 16384   # half the Windows limit (32767): room for quoting and the git path
 
 
@@ -2595,12 +2644,317 @@ def test_r4_the_clone_reader_refuses_a_partial_clone_a_dead_origin_and_a_moved_o
         _bus_cards_on_record(mod, fake_meta, "clone", bus)
 
 
-def test_r4_grep_batches_cover_every_id_once_within_the_budget():
-    """The batching A8 rests on, over generated id lists: every id once, in order, and no batch over budget unless it is one id."""
-    for n in (0, 1, 2, 50, 403, 1000):
-        for width in (1, 20, 64, 300):
-            ids = [f"mlv-app/{'b' * width}{i:04d}" for i in range(n)]
-            for budget in (100, 1000, 8000):
-                batches = _grep_batches(ids, budget)
-                assert [i for b in batches for i in b] == ids
-                assert all(len(b) == 1 or sum(len(i) + 4 for i in b) <= budget for b in batches)
+def test_r5_outbox_versions_since_reads_every_carried_version_once_on_generated_lines():
+    """The reader the freshness scan rests on since r5 (it replaces the grep batching of 82669b17 A8, so no id is on a command
+    line), over 500 generated first-parent lines: commit times on both sides of the cutoff and random outbox-touching commits.
+    Oracle, a forward scan: a commit's version is the first touching commit at or after it toward the root; the window is every
+    commit dated after the cutoff plus the first one dated at or before it; the answer is those versions, newest first, once
+    each. A line with no touching commit is an unread history (assert), never an empty answer."""
+    import random
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    rng = random.Random(20261216)
+    since = 1000
+    for case in range(500):
+        line = [(f"{case:08x}{i:032x}", rng.choice([since - 2, since - 1, since, since + 1, since + 2])) for i in range(rng.randint(1, 12))]
+        touching = [c for c, _ct in line if rng.random() < 0.4]
+        mod.git = lambda _repo, *args, line=line, touching=touching, **_kw: (
+            "\n".join(touching) if args[-2] == "--" else "\n".join(f"{c} {ct}" for c, ct in line))
+        first_old = next((i for i, (_c, ct) in enumerate(line) if ct <= since), None)
+        window = sorted({i for i, (_c, ct) in enumerate(line) if ct > since} | ({first_old} if first_old is not None else set()))
+        want: list[str] = []
+        for i in window:
+            version = next((c for c, _ct in line[i:] if c in touching), None)
+            if version is not None and version not in want:
+                want.append(version)
+        if not touching:
+            with pytest.raises(AssertionError, match="unread history"):
+                _outbox_versions_since(mod, Path("."), line[0][0], since)
+            continue
+        got = _outbox_versions_since(mod, Path("."), line[0][0], since)
+        assert got == want
+        assert len(got) == len(set(got)) and set(got) <= set(touching)
+
+
+# ---------- adversary pass df8c3bdc (A1-A3, A5-A12, A14): the literal inputs, RED on e5a45d10 ----------
+
+R5_CUTOFF = R4_SNAPSHOT - BUS_SNAPSHOT_SKEW_SEC
+VALIDATE_CARDS_MJS = Path(__file__).resolve().parent / "fixtures" / "bus-validate-cards" / "validate-cards.mjs"
+
+
+def _at(ct: int) -> dict[str, str]:
+    """A commit dated exactly at `ct` (dated() drifts by the time the call takes)."""
+    return {"GIT_AUTHOR_DATE": f"{ct} +0000", "GIT_COMMITTER_DATE": f"{ct} +0000"}
+
+
+def _record_command_lengths(mod, monkeypatch) -> list[int]:
+    """The character count of every command line the tool module starts, through a subprocess shim on that module only."""
+    import types
+    lengths: list[int] = []
+    real = subprocess.run
+
+    def run(argv, *args, **kwargs):
+        lengths.append(len(subprocess.list2cmdline([str(a) for a in argv])))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "subprocess", types.SimpleNamespace(**{**vars(subprocess), "run": run}))
+    return lengths
+
+
+def test_r5_a1_a_historical_blob_that_does_not_read_fails_the_guard(tmp_path):
+    """df8c3bdc A1: after the snapshot a card is filed with `rule: old` and edited to `rule: new` at HEAD; the old version's blob is
+    gone from the object store while its commit and tree still read. The guard raises; a blob git cannot read is never a miss."""
+    project, cfg, mod = _r4_project(tmp_path, "r5a1")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    probe = f"## {mod.PROJECT}/sol-probe"
+    old = commit(project, {path: _r4_card(mod, probe, "rule: old.")}, "old\n", env=_at(R4_SNAPSHOT + 975))
+    commit(project, {path: _r4_card(mod, probe, "rule: new.")}, "new\n", env=_at(R4_SNAPSHOT + 976))
+    blob = git(project, "rev-parse", f"{old}:{path}")
+    loose = project / ".git" / "objects" / blob[:2] / blob[2:]
+    os.chmod(loose, 0o644)
+    loose.unlink()
+    with pytest.raises(mod.GitError):
+        _r4_codes(mod, project)
+
+
+def test_r5_a2_a_first_parent_commit_that_left_the_outbox_alone_still_carries_the_old_version(tmp_path):
+    """df8c3bdc A2: A (cutoff - 1) files the card with `rule: old`; B (snapshot + 1) changes only docs/note.md and so still carries
+    A's version, which the drain could publish after the snapshot; C, B's child and HEAD, is dated exactly at the cutoff and
+    changes the card to `rule: new`."""
+    project, cfg, mod = _r4_project(tmp_path, "r5a2")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    probe = f"## {mod.PROJECT}/sol-probe"
+    commit(project, {path: _r4_card(mod, probe, "rule: old.")}, "A\n", env=_at(R5_CUTOFF - 1))
+    commit(project, {"docs/note.md": "a note\n"}, "B\n", env=_at(R4_SNAPSHOT + 1))
+    commit(project, {path: _r4_card(mod, probe, "rule: new.")}, "C\n", env=_at(R5_CUTOFF))
+    assert _r4_codes(mod, project) == ["CARD_FRESHNESS_UNKNOWN"]
+
+
+def test_r5_a3_only_a_version_the_drain_would_publish_to_cards_is_a_version_of_the_card(tmp_path):
+    """df8c3bdc A3: an older cards item with the same id under kernel-filing/, as the outbox README.md, under a name the drain
+    refuses, or carrying a `published_as` retirement, was never appended by the drain; the id's first filing at the drain's
+    own path afterwards is clean."""
+    for name, rel, extra in (("kernel", "kernel-filing/20261216-sol-probe.md", ""), ("readme", "README.md", ""),
+                             ("badname", "Sol_Probe.md", ""), ("claim", "20261215-sol-probe-claim.md", f"published_as: {'a' * 40}\n")):
+        project, cfg, mod = _r4_project(tmp_path, f"r5a3-{name}")
+        probe = f"## {mod.PROJECT}/sol-probe"
+        old_path = f"{cfg['outbox_dir']}/{rel}"
+        commit(project, {old_path: f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n{extra}---\n"
+                                   f"{probe}\nrule: old.\n"}, "old\n", env=_at(R4_SNAPSHOT + 3))
+        git(project, "rm", "-q", old_path)
+        commit(project, {f"{cfg['outbox_dir']}/20261216-sol-probe.md": _r4_card(mod, probe, "rule: new.")}, "file\n",
+               env=_at(R4_SNAPSHOT + 4))
+        assert (name, _r4_codes(mod, project)) == (name, [])
+
+
+def test_r5_a7_a_non_ascii_item_path_is_read_back(tmp_path, monkeypatch):
+    """df8c3bdc A7: with core.quotePath=true (git's default), a fresh unchanged card at doctrine-outbox/café/... is read, not
+    refused because a quoted path was asked for literally."""
+    project, cfg, mod = _r4_project(tmp_path, "r5a7")
+    commit(project, {f"{cfg['outbox_dir']}/café/20261216-sol-probe.md": _r4_card(mod, f"## {mod.PROJECT}/sol-probe", "rule: fresh.")},
+           "fresh\n", env=_at(R4_SNAPSHOT + 975))
+    for k, v in {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.quotePath", "GIT_CONFIG_VALUE_0": "true"}.items():
+        monkeypatch.setenv(k, v)
+    assert _r4_codes(mod, project) == []
+
+
+def test_r5_a9_an_over_long_second_heading_gets_a_verdict_within_the_command_line_limit(tmp_path, monkeypatch):
+    """df8c3bdc A9: a cards item whose second heading is `## mlv-app/` and 33,000 `a`s; no id is in the snapshot. No command the
+    guard starts is longer than half the Windows limit (32767), and the answer is a verdict, not WinError 206."""
+    project, cfg, mod = _r4_project(tmp_path, "r5a9")
+    commit(project, {f"{cfg['outbox_dir']}/20261216-sol-probe.md":
+                     _r4_card(mod, f"## {mod.PROJECT}/sol-probe", f"rule: a.\n## {mod.PROJECT}/{'a' * 33000}")}, "long\n",
+           env=_at(R4_SNAPSHOT + 975))
+    lengths = _record_command_lengths(mod, monkeypatch)
+    assert _r4_codes(mod, project) == []
+    assert lengths and max(lengths) < 16384
+
+
+def test_r5_a5_a_promisor_remote_is_refused_in_every_spelling_git_reads_as_true():
+    """df8c3bdc A5: remote.origin.promisor = yes, on, 1, TRUE, 2 or with no value is a partial clone; false, no, off, 0 and an
+    empty value are not."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    for row in ("remote.origin.promisor=yes", "remote.origin.promisor=on", "remote.origin.promisor=1", "remote.origin.promisor",
+                "remote.origin.promisor=TRUE", "remote.origin.promisor=2", "remote.fork.partialclonefilter=blob:none"):
+        fake_meta, bus = _fake_bus(meta)
+        bus.tip_text = bus.pinned
+        bus.config = f"core.bare=false\n{row}\n"
+        with pytest.raises(AssertionError, match="partial clone"):
+            _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    for row in ("remote.origin.promisor=false", "remote.origin.promisor=no", "remote.origin.promisor=off",
+                "remote.origin.promisor=0", "remote.origin.promisor="):
+        fake_meta, bus = _fake_bus(meta)
+        bus.tip_text = bus.pinned
+        bus.config = f"core.bare=false\n{row}\n"
+        assert _bus_cards_on_record(mod, fake_meta, "clone", bus)[2] == bus.tip
+
+
+def test_r5_a6_a_dangling_or_absent_origin_master_refuses_the_clone_route(tmp_path):
+    """df8c3bdc A6: a real clone whose refs/remotes/origin/master is a symbolic ref to an absent ref (for-each-ref drops it) and
+    whose local master reads; and a clone with an origin remote but no origin/master. Neither falls back to master."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    real = tmp_path / "bus"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(real)], check=True, capture_output=True, text=True)
+    commit(real, {"README.md": "bus\n"}, "init\n")
+    for origin_url, symref in (("", True), ("remote.origin.url=https://example.invalid/bus.git\n", False)):
+        if symref:
+            git(real, "symbolic-ref", "refs/remotes/origin/master", "refs/remotes/origin/gone")
+        else:
+            git(real, "update-ref", "-d", "--no-deref", "refs/remotes/origin/master")
+        fake_meta, bus = _fake_bus(meta)
+        bus.tip_text = bus.pinned
+        bus.config = "core.bare=false\n" + origin_url
+
+        def run_git(clone: str, *args: str, bus=bus) -> str | None:
+            return _bus_git(str(real), *args) if args[0] in ("for-each-ref", "symbolic-ref", "rev-parse") else bus(clone, *args)
+
+        with pytest.raises(AssertionError, match="origin/master is present but does not resolve"):
+            _bus_cards_on_record(mod, fake_meta, "clone", run_git)
+
+
+def test_r5_a10_a_replace_ref_cannot_swap_the_tree_either_route_reads(tmp_path):
+    """df8c3bdc A10: H adds a card whose id the bus holds under another key; refs/replace/H points at its parent P. The guard
+    reads H's tree and names the duplicate; a bus read of H's file reads H's bytes."""
+    project, cfg, mod = _r4_project(tmp_path, "r5a10")
+    parent = git(project, "rev-parse", "HEAD")
+    head = commit(project, {f"{cfg['outbox_dir']}/20261216-replace-probe.md": _r4_card(mod, f"## {EX3}", "rule: a new body.")}, "H\n")
+    git(project, "replace", head, parent)
+    problems = tracked_card_id_problems(mod, project, "HEAD", {EX3: {"keys": ["0" * 16], "first_in": "b" * 40}}, {"0" * 16},
+                                        retired={}, snapshot_ct=None)
+    assert [p.split(" ")[0] for p in problems] == ["CARD_ID_ALREADY_ON_BUS"]
+    assert _bus_git(str(project), "show", f"{head}:{cfg['outbox_dir']}/20261216-replace-probe.md") is not None
+
+
+def test_r5_a11_a_global_trace2_target_gets_no_trace_from_either_route(tmp_path, monkeypatch):
+    """df8c3bdc A11: a global git config naming trace2 normal, event and perf targets, and no GIT_TRACE* variable. A bus read and
+    the guard's project reads write no trace file; the control (plain git with that config) does, so the config is live."""
+    project, cfg, mod = _r4_project(tmp_path, "r5a11")
+    home = tmp_path / "home"
+    home.mkdir()
+    traces = {n: tmp_path / f"trace-{n}.txt" for n in ("normal", "event", "perf")}
+    (home / ".gitconfig").write_text("[trace2]\n" + "".join(f"\t{n}Target = {p.as_posix()}\n" for n, p in traces.items()),
+                                     encoding="utf-8")
+    for name in [k for k in os.environ if k.upper().startswith("GIT_") or k.upper() == "XDG_CONFIG_HOME"]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    subprocess.run(["git", "-C", str(project), "rev-parse", "--git-dir"], check=True, capture_output=True)
+    assert all(p.exists() for p in traces.values()), "control: the global trace2 config is not read on this host"
+    for p in traces.values():
+        p.unlink()
+    assert (_bus_git(str(project), "rev-parse", "--git-dir") or "").strip() == ".git"
+    tracked_card_id_problems(mod, project, "HEAD", {}, set(), retired={}, snapshot_ct=None)
+    assert [n for n, p in traces.items() if p.exists()] == []
+
+
+def test_r5_a12_a_binary_diff_attribute_does_not_hide_a_heading_addition(tmp_path):
+    """df8c3bdc A12: the bus clone's info/attributes marks the cards file `-diff`; its history still shows the commit that added
+    each heading, so first_in is re-derived, never falsely refused."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    real = tmp_path / "bus"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(real)], check=True, capture_output=True, text=True)
+    added = commit(real, {meta["path"]: "## mlv-app/text-probe\nrule: a.\n"}, "add\n")
+    (real / ".git" / "info").mkdir(exist_ok=True)
+    (real / ".git" / "info" / "attributes").write_text(f"{meta['path']} -diff\n", encoding="utf-8")
+    fake_meta, bus = _fake_bus({**meta, "keys_outside_cards": [], "cards": {"mlv-app/text-probe": {"keys": [], "first_in": added}}})
+    bus.tip_text = bus.pinned
+
+    def run_git(clone: str, *args: str) -> str | None:
+        return _bus_git(str(real), *[added if a == bus.tip else a for a in args]) if args[0] == "log" else bus(clone, *args)
+
+    assert _bus_cards_on_record(mod, fake_meta, "clone", run_git)[0]["mlv-app/text-probe"]["first_in"] == added
+
+
+def test_r5_a14_manifest_fields_match_their_declared_widths_exactly():
+    """df8c3bdc A14: a bus_sha, sha256_lf, first_in or key with a trailing LF is refused (fullmatch, not `$`)."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    ex3 = meta["cards"][EX3]
+    for bad in ({"bus_sha": meta["bus_sha"] + "\n"}, {"sha256_lf": meta["sha256_lf"] + "\n"},
+                {"keys_outside_cards": ["0123456789abcdef\n"]},
+                {"cards": {**meta["cards"], EX3: {**ex3, "first_in": ex3["first_in"] + "\n"}}},
+                {"cards": {**meta["cards"], EX3: {**ex3, "keys": [k + "\n" for k in ex3["keys"]] or ["0123456789abcdef\n"]}}}):
+        with pytest.raises(AssertionError):
+            _bus_cards_on_record(mod, {**meta, **bad}, "")
+
+
+def test_r5_a8_a_no_card_row_closes_the_card_as_the_bus_validator_does():
+    """df8c3bdc A8: after the last card's fields, `no-card: T1 historical outbox:0123456789abcdef`. The validator closes the card
+    at that row, so the key is outside every card."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    text = "## mlv-app/x\nrule: a.\nno-card: T1 historical outbox:0123456789abcdef\n"
+    assert bus_card_keys(text, mod._JS_WS_CHARS) == ({"mlv-app/x": []}, {"0123456789abcdef"})
+    assert bus_keys_outside_cards(text) == {"0123456789abcdef"}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
+def test_r5_a8_card_key_attribution_matches_the_bus_validator_on_generated_files():
+    """df8c3bdc A8, differential: 400 generated cards files (headings, fields, bold notes, `no-card:` rows, blank rows, a `# `
+    title, free text; keys anywhere) against the vendored validate-cards.mjs's own card extents (parseCardsFile line..endLine).
+    Each card's keys and the keys outside every card are exactly the oracle's."""
+    import random
+    ws = load_tool(REPO_ROOT / "doctrine-outbox.config.json")._JS_WS_CHARS
+    rng = random.Random(20261216)
+    texts: list[str] = []
+    for _ in range(400):
+        rows: list[str] = []
+        for n in range(rng.randint(0, 14)):
+            key = "".join(rng.choice("0123456789abcdef") for _ in range(16))
+            rows.append(rng.choice([
+                f"## mlv-app/c{n}", f"##  mlv-app/c{n}", f"## mlv-app/c{n} outbox:{key}", f"rule: r outbox:{key}",
+                f"- **Outbox:** outbox:{key} mlv-app:0", f"no-card: T{n + 1} reason outbox:{key}", f"no-card:x outbox:{key}",
+                "", "   ", f"# Title outbox:{key}", f"free text outbox:{key}", f"  continued outbox:{key}", "rule: plain"]))
+        texts.append("\n".join(rows) + rng.choice(["", "\n", "\r\n"]))
+    script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
+              "const texts = JSON.parse(readFileSync(0, 'utf8'));\n"
+              "process.stdout.write(JSON.stringify(texts.map((t) => parseCardsFile(t, 'mlv-app', ['mlv-app']).cards"
+              ".map((c) => [c.id, c.line, c.endLine]))));\n")
+    result = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script], input=json.dumps(texts),
+                            capture_output=True, text=True, encoding="utf-8", timeout=180)
+    assert result.returncode == 0, result.stderr
+    for text, extents in zip(texts, json.loads(result.stdout)):
+        rows = text.replace("\r\n", "\n").split("\n")
+        covered: set[int] = set()
+        want: dict[str, list[str]] = {}
+        for card_id, line, end in extents:
+            want.setdefault(card_id, [])
+            for i in range(line - 1, end):
+                covered.add(i)
+                want[card_id] += [k for k in _BUS_KEY_RE.findall(rows[i]) if k not in want[card_id]]
+        outside = {k for i, row in enumerate(rows) if i not in covered for k in _BUS_KEY_RE.findall(row)}
+        cards, keys = bus_card_keys(text, ws)
+        assert (text, cards, bus_keys_outside_cards(text)) == (text, want, outside)
+        assert keys == set(_BUS_KEY_RE.findall(text))
+
+
+def test_r5_a5_the_promisor_flag_reads_true_wherever_git_does_on_generated_values(tmp_path):
+    """df8c3bdc A5, differential against git itself: each generated remote.origin.promisor value is written with git config, read
+    back through `git config --list` as the clone reader reads it, and compared with git's own typed read (`--type=bool`).
+    Wherever git reads true, or refuses the value, the reader reads true (a promisor is never missed); git's false spellings
+    read false; a key with no value reads true."""
+    import random
+    repo = tmp_path / "cfg"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True, text=True)
+    rng = random.Random(20261216)
+    values = ["true", "false", "yes", "no", "on", "off", "1", "0", "2", "-1", "+0", "00", "0x0", "0x1", "0X10", "08", "1k", "0k",
+              "0g", "maybe", "", " 0", "0 ", "tRuE", "Off", "0x", "+", "-0", "007", "1m"]
+    values += ["".join(rng.choice("01xk+- a9") for _ in range(rng.randint(1, 4))) for _ in range(50)]
+
+    def listed(name: str) -> str | None:
+        [row] = [r for r in (_bus_git(str(repo), "config", "--local", "--list") or "").lower().split("\n") if r.partition("=")[0] == name]
+        key, sep, value = row.partition("=")
+        return value if sep else None
+
+    for value in values:
+        git(repo, "config", "--", "remote.origin.promisor", value)   # `--`: a value may start with `-`
+        typed = subprocess.run(["git", "-C", str(repo), "config", "--type=bool", "remote.origin.promisor"], capture_output=True, text=True)
+        if typed.returncode != 0 or typed.stdout.strip() == "true":
+            assert _git_bool_true_or_unknown(listed("remote.origin.promisor")), (value, typed.stdout, typed.stderr)
+    for value in ("false", "no", "off", "", "0", "0x0", "-0", "000", "0k"):
+        git(repo, "config", "--", "remote.origin.promisor", value)
+        assert not _git_bool_true_or_unknown(listed("remote.origin.promisor")), value
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as cfg:
+        cfg.write('[remote "bare"]\n\tpromisor\n')
+    assert git(repo, "config", "--type=bool", "remote.bare.promisor") == "true" and _git_bool_true_or_unknown(listed("remote.bare.promisor"))
