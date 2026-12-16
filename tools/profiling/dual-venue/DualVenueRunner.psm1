@@ -3087,8 +3087,11 @@ function Get-DvLegSetPlan {
             $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
             foreach ($dvM in @(Microsoft.PowerShell.Core\Get-Module -All)) { [void]$dvLoaded.Add($dvM) }
             $dvMods = @(Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru)
+            # (pass 15 A1 on 0c3164f1: a caller's -Prefix preload lists the exports under prefixed names, so the proof is the command this module's scope resolves: a
+            # function OF the imported module, never a caller's function of the same name)
+            $dvCmd = $ExecutionContext.InvokeCommand.GetCommand('Get-VenuePlannedLegType', [System.Management.Automation.CommandTypes]::Function)
             $dvHas = $false
-            foreach ($dvM in $dvMods) { if ($null -ne $dvM -and $dvM.ExportedFunctions.ContainsKey('Get-VenuePlannedLegType')) { $dvHas = $true } }
+            if ($null -ne $dvCmd -and $null -ne $dvCmd.Module) { foreach ($dvM in $dvMods) { if ([object]::ReferenceEquals($dvCmd.Module, $dvM)) { $dvHas = $true } } }
             if (-not $dvHas) {
                 foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
                 throw "VENUE_HELPER_MISSING $(Join-Path $PSScriptRoot 'VenueChain.psm1') exports no Get-VenuePlannedLegType (a sibling from another revision?); the planned leg type cannot be judged, so the set is not planned"

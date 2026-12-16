@@ -3733,6 +3733,48 @@ $out | ConvertTo-Json -Compress -Depth 3
                         self.assertEqual(lines[1], "R=playback" if call == "plan" else "R=", r.stdout + r.stderr)
                         self.assertEqual(lines[2], "STUB=False", r.stdout + r.stderr)
 
+    def test_r7_p15_a1_a_caller_preload_under_a_prefix_never_reads_as_a_missing_helper(self) -> None:
+        """r7 (adversary pass 15 A1 on 0c3164f1): the r7 pass-14 check asked the imported module's ExportedFunctions for the helper's NAME, but a module the caller had
+        loaded with -Prefix lists its exports under the prefixed names, while the filtered import still installs the unprefixed helper here. The intact sibling was refused
+        VENUE_HELPER_MISSING. The check is now that the helper, resolved from this module's scope, is a command OF the imported module. The adversary's input in both
+        directions (prefixed preload of the sibling, then the importer), and a control without the prefix."""
+        offer = "'R=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{\"backends\":[\"cpu\"],\"criteria\":{\"supplementary\":{\"cpu\":[]}}}')"
+        plan = (f"$p = Get-DvLegSetPlan -LegSetPath '{DV / 'legsets' / 'display-matrix.json'}' -Backend cpu; "
+                "'R=' + ((@($p.cells | ForEach-Object { [string]$_.plannedLegType }) | Sort-Object -Unique) -join ',')")
+        for sibling, importer, body, want in (("VenueChain.psm1", "DualVenueRunner.psm1", plan, "R=playback"), ("DualVenueRunner.psm1", "VenueChain.psm1", offer, "R=")):
+            for prefix in (" -Prefix Review", ""):
+                with self.subTest(sibling=sibling, prefix=prefix):
+                    script = (f"Import-Module '{DV / sibling}' -DisableNameChecking{prefix}\n"
+                              f"Import-Module '{DV / importer}' -DisableNameChecking\n"
+                              f"try {{ {body} }} catch {{ 'THREW ' + $_.Exception.Message }}\n")
+                    r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+                    lines = [l for l in r.stdout.splitlines() if l.startswith(("R=", "THREW"))]
+                    self.assertEqual(lines, [want], r.stdout + r.stderr)
+
+    def test_r7_p15_a2_a_missing_offer_helper_is_a_typed_skip_and_the_bachelor_leg_runs(self) -> None:
+        """r7 (adversary pass 15 A2 on 0c3164f1): the chain's output census judged eligibility (Get-VenueSupplementarySpecSkip) outside Invoke-Supplementary's catch, so a
+        mixed-revision DualVenueRunner.psm1 without Test-DvLegSpecBackend made the census throw VENUE_HELPER_MISSING and the chain ended before CHAIN_START: no Bachelor
+        leg, no typed skip. The census now counts an entry whose eligibility throws as one that may be offered (its outputs are listed: fail closed), and the run-time offer,
+        inside the catch, records the typed SUPPLEMENTARY_ERROR skip. The fixture is the runner with its siblings, DualVenueRunner.psm1 no longer exporting the helper."""
+        runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
+        dvr = runner.parent / "DualVenueRunner.psm1"
+        text = dvr.read_text(encoding="utf-8")
+        anchor = "Export-ModuleMember -Function Test-DvOrdinalIn, Test-DvLegSpecBackend, "
+        self.assertEqual(text.count(anchor), 1)
+        dvr.write_text(text.replace(anchor, "Export-ModuleMember -Function Test-DvOrdinalIn, "), encoding="utf-8")
+        rd = self.case / "lane-P15A2"
+        r = self.run_chain(rd, [self.specs[0]], runner=runner)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor")], r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual([l["status"] for l in res["legs"]], ["RAN"])
+        sup = res["supplementary"]
+        self.assertEqual([(s["status"], s["reason"]) for s in sup], [("SKIPPED", "SUPPLEMENTARY_ERROR")], sup)
+        self.assertIn("VENUE_HELPER_MISSING", sup[0]["detail"])
+        self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed for an offer nobody could judge")
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
         The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""

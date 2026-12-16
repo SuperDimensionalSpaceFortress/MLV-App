@@ -941,8 +941,12 @@ function Get-VenueSupplementarySpecSkip {
             $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
             foreach ($dvM in @(Microsoft.PowerShell.Core\Get-Module -All)) { [void]$dvLoaded.Add($dvM) }
             $dvMods = @(Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1') -Function Test-DvLegSpecBackend -DisableNameChecking -ErrorAction Stop -PassThru)
+            # (pass 15 A1 on 0c3164f1: a module the caller loaded with -Prefix lists its exports under the PREFIXED names while this filtered import still installs the
+            # unprefixed helper here, so a name lookup in ExportedFunctions refused an intact sibling. The proof is the command itself: the helper this module's scope
+            # resolves is a function OF the imported module, never a caller's function of the same name.)
+            $dvCmd = $ExecutionContext.InvokeCommand.GetCommand('Test-DvLegSpecBackend', [System.Management.Automation.CommandTypes]::Function)
             $dvHas = $false
-            foreach ($dvM in $dvMods) { if ($null -ne $dvM -and $dvM.ExportedFunctions.ContainsKey('Test-DvLegSpecBackend')) { $dvHas = $true } }
+            if ($null -ne $dvCmd -and $null -ne $dvCmd.Module) { foreach ($dvM in $dvMods) { if ([object]::ReferenceEquals($dvCmd.Module, $dvM)) { $dvHas = $true } } }
             if (-not $dvHas) {
                 foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
                 throw "VENUE_HELPER_MISSING $(Join-Path $PSScriptRoot 'DualVenueRunner.psm1') exports no Test-DvLegSpecBackend (a sibling from another revision?); the offer's backend membership cannot be judged, so no spec is offered"

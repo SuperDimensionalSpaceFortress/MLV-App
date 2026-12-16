@@ -440,6 +440,13 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
     $fs
 }
 
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r7 (adversary pass 15 A2 on 0c3164f1): the census below judged eligibility outside Invoke-Supplementary's catch, so an offer helper that
+# throws (VENUE_HELPER_MISSING: a sibling module from another revision) ended the chain before CHAIN_START, losing the Bachelor legs and the typed skip. For the census an
+# entry whose eligibility throws MAY be offered (its ultra-magnus outputs are listed: fail closed); the run-time offer judges it again inside the catch, where the same
+# throw is one typed SUPPLEMENTARY_ERROR skip and the Bachelor legs run.
+function Test-ChainSuppCensusEligible([object]$Entry) {
+    try { return (-not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$Entry.spec) -Backend ([string]$Entry.backend) -SpecText ([string]$Entry.specText))) } catch { return $true }
+}
 $chainLogSafe = $false
 if (-not $planDeadlineHit) {
     $guardSpecs = [System.Collections.Generic.List[string]]::new()
@@ -451,7 +458,7 @@ if (-not $planDeadlineHit) {
     $ticketDirs = @($(if (-not [bool]$NoTicket) { Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir }))
     # r2 adversary A3: ultra-magnus's claim file is an output only when a planned leg can be offered there (its planned text has the supplementary block for its backend), and its
     # ticket folder never is (the supplementary path only READS ultra-magnus tickets; its claim request takes no ticket)
-    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and @($plan | Where-Object { -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)) }).Count -gt 0)
+    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and @($plan | Where-Object { Test-ChainSuppCensusEligible $_ }).Count -gt 0)
     if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
     # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png
     # r2 adversary pass 2 A1: each folder has its OWN names (a pattern never applies to another folder), and <RunDir>\chain.log is no output unless it IS -ChainLog (in -OutputFiles)
@@ -489,7 +496,7 @@ if (-not $planDeadlineHit) {
             $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
             $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
             $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
-            $entrySupp = ($suppPossible -and -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)))
+            $entrySupp = ($suppPossible -and (Test-ChainSuppCensusEligible $_))
             $venueAlt = (@($Venue) + $(if ($entrySupp) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
             if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }); venues = $venueAlt } }
         })
