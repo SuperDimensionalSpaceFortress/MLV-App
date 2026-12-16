@@ -2221,10 +2221,13 @@ param([string]$Src, [string]$Rows, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $t = $null; $e = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
-foreach ($n in 'Get-LegSpecRefusal', 'Get-ScalarLegShapeRefusal', 'Get-BytesSha256') {
+foreach ($n in 'Get-LegSpecRefusal', 'Get-ScalarLegShapeRefusal', 'Get-BytesSha256', 'Get-SpecReadMonoEnd') {
     $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n }.GetNewClosure(), $true)
+    if ($null -eq $f) { continue }   # (r6: the RED run on a tree without Get-SpecReadMonoEnd)
     . ([scriptblock]::Create($f.Extent.Text))
 }
+# r6 (adversary 3c75e363 A2): the fake monotonic instant the spec preflight samples before its bound; the load's absolute end must be derived from it
+function Get-SpecReadTimestamp { [long]$global:FC.t0 }
 # the fake clock: the spec read costs its row's time; the room now is min(120 s cap, the deadline's room less what has passed), as Get-SpecReadBoundSec computes it
 function New-SpecReadClock { $o = [pscustomobject]@{}; $o | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds([double]$global:FC.m) }; $o }
 function Get-SpecReadBoundSec { [Math]::Min(120.0, [double]$global:FC.room - [double]$global:FC.m) }
@@ -2234,8 +2237,8 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     $global:FC.m += [double]$global:FC.read
     [pscustomobject]@{ state = 'OK'; bytes = [Text.Encoding]::UTF8.GetBytes('{}'); error = '' }
 }
-function Get-VenueLegSpecRefusal { param([byte[]]$Bytes, [string]$Path, [string]$Backend, [string]$PlannedLegType, $NotAfterUtc, [double]$GeneratorReadBoundSec)
-    $global:FC.gen = $GeneratorReadBoundSec; @{ code = ''; reason = ''; judged = $false; sha256 = '' } }
+function Get-VenueLegSpecRefusal { param([byte[]]$Bytes, [string]$Path, [string]$Backend, [string]$PlannedLegType, $NotAfterUtc, [double]$GeneratorReadBoundSec, [long]$GeneratorMonoEndTimestamp = 0)
+    $global:FC.gen = $GeneratorReadBoundSec; $global:FC.mono = $GeneratorMonoEndTimestamp; @{ code = ''; reason = ''; judged = $false; sha256 = '' } }
 function Get-VenuePlannedLegType { param([string]$SpecText) 'playback' }
 function Get-BatchNotAfterUtc { $null }
 function Get-SpecDigestKey([string]$Path) { $Path }
@@ -2244,9 +2247,9 @@ $script:SpecShapeSha256 = @{}
 $Backend = 'cpu'
 $res = [Collections.Generic.List[object]]::new()
 foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
-    $global:FC = @{ m = 0.0; room = [double]$row.room; read = [double]$row.read; specBound = $null; gen = $null }
+    $global:FC = @{ m = 0.0; room = [double]$row.room; read = [double]$row.read; specBound = $null; gen = $null; t0 = [long]$row.t0; mono = $null }
     $code = $(if ($row.route -ceq 'plan') { (@(Get-LegSpecRefusal 'x.json' 'cpu' ([double]$row.bound)))[0] } else { [string](Get-ScalarLegShapeRefusal 'x.json' 'cpu') })
-    $res.Add([pscustomobject]@{ code = [string]$code; specBound = $global:FC.specBound; gen = $global:FC.gen })
+    $res.Add([pscustomobject]@{ code = [string]$code; specBound = $global:FC.specBound; gen = $global:FC.gen; mono = $global:FC.mono; freq = [Diagnostics.Stopwatch]::Frequency })
 }
 [IO.File]::WriteAllText($Out, (ConvertTo-Json -Depth 3 -Compress -InputObject @($res)))
 """
@@ -2262,7 +2265,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             for bound in ((-1.0, 30.0, 200.0) if route == "plan" else (-1.0,)):
                 for room in (600.0, 130.0, 60.0, 5.0):
                     for read in (0.0, 0.5, 4.9, 10.0, 29.5, 59.0, 110.0, 119.5, 125.0):
-                        rows.append({"route": route, "bound": bound, "room": room, "read": read})
+                        rows.append({"route": route, "bound": bound, "room": room, "read": read, "t0": 10**12 + 7 * len(rows)})
         script = self.case / "r5-a5.ps1"
         script.write_text(self.R5_A5_SWEEP_PS, encoding="utf-8")
         rows_file = self.case / "r5-a5-rows.json"
@@ -2285,9 +2288,47 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 else:
                     loaded += 1
                     self.assertAlmostEqual(res["gen"], spec_bound - row["read"], delta=1e-9, msg=res)
+                    # r6 (adversary 3c75e363 A2): and the ABSOLUTE monotonic end of the same bound, from the instant sampled before it (exact integer oracle), so a
+                    # pause between the remainder and the load's own clock is never handed back to the load
+                    want = 1 if spec_bound <= 0 else row["t0"] + math.floor(Fraction(min(3600.0, spec_bound)) * res["freq"])
+                    self.assertEqual(res["mono"], want, res)
         self.assertTrue(timed_out and loaded, (timed_out, loaded))
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertIn("'New-SpecReadClock'", batch[batch.index("$script:GuardWorkerFunctions = @("):batch.index("$script:GuardWorker = {")])
+
+    def test_vpgvp1_r6_a2_the_generator_load_never_reads_past_the_callers_absolute_end(self) -> None:
+        """adversary pass 3c75e363 A2: the lease batch handed the generator load what was left of its spec read's bound as a RELATIVE bound, which the load restarted on its
+        own Stopwatch, so a caller paused between that sample and the load got the pause back. The load now also takes the caller's ABSOLUTE monotonic end
+        (-MonoEndTimestamp; Get-VenueLegSpecRefusal -GeneratorMonoEndTimestamp) and reads nothing at or after it, whatever its relative bound says. Swept across the end:
+        an end 100, 30, 1, 0.05 s in the past or at the call (a paused caller) is a timeout of the bound (never the deadline) with no file read, under a relative bound of
+        30 s; an end 20, 60, 3599 s ahead, and none (0), loads. Real files, fresh module state per point, no sleeps."""
+        offsets = (-100.0, -30.0, -1.0, -0.05, 0.0, 20.0, 60.0, 3599.0, None)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $f = [double][Diagnostics.Stopwatch]::Frequency; $o = [Collections.Generic.List[object]]::new(); "
+                f"foreach ($x in @({', '.join('$null' if x is None else repr(x) for x in offsets)})) {{ "
+                "$s = & $m { param($x, $f) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; "
+                "$end = $(if ($null -eq $x) { 0L } else { [Diagnostics.Stopwatch]::GetTimestamp() + [long][Math]::Floor($x * $f) }); "
+                "$r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -MonoEndTimestamp $end; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline; read = $script:VenueGeneratorFiles.Count } } $x $f; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(offsets))
+        for x, res in zip(offsets, got):
+            with self.subTest(offset=x):
+                if x is not None and x <= 0:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertFalse(res["deadline"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertEqual(res["read"], 0, "a file was read at or after the caller's absolute end")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertFalse(res["timeout"], res)
+        # the same end through the shared predicate the lease batch calls: the typed GENERATOR_READ_TIMEOUT, not a deadline
+        p = self.case / "judged-r6-a2.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rf = self.preflight("$m = Get-Module VenueLegSpecPreflight; & $m { $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                            f"$b = [IO.File]::ReadAllBytes('{p}'); Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend cuda -PlannedLegType playback -GeneratorReadBoundSec 30 "
+                            "-GeneratorMonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() - [Diagnostics.Stopwatch]::Frequency) | Select-Object code, deadline | ConvertTo-Json -Compress")
+        self.assertEqual(rf, {"code": "GENERATOR_READ_TIMEOUT", "deadline": False})
 
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""
