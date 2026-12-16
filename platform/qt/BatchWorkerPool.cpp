@@ -118,7 +118,9 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         const bool treeConfirmed = waitForTree( waitMs, elapsedMs,
                                            [&child]( const std::function<bool()> &spent ) {
                                                const bool active = treeAlive( child );
-                                               if( active && !spent() ) trackMembers( child, spent );
+                                               /* r8 (adversary 5e4e1ad5 A1/A2): owed pids are checked again, also with
+                                                * no active process */
+                                               if( ( active || !child.owedPids.isEmpty() ) && !spent() ) trackMembers( child, spent );
                                                return !spent() && treeGone( child.censusLost, !child.owedPids.isEmpty(), active,
                                                                             child.members, spent );
                                            },
@@ -184,33 +186,61 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
                                   const std::function<bool( quint32 pid )> &hold, const std::function<bool()> &spent,
                                   QVector<quint32> &owed )
 {
-    Q_UNUSED( owed ); /* r8 RED: the 5e4e1ad5 census, nothing owed */
     /* r7 (adversary 1159b71c A1): no read and no hold starts once the wait is spent; a census cut short is not whole.
-     * A2: only a read that ends Whole makes the census whole; a Short read's pids are held first, then the job is asked
-     * again with room for twice what it said it holds (never more than censusMaxCapacity). r8 (adversary 5b052375 A2): a
-     * Failed read, or a Whole one with an undecided pid, is asked again too, so one that fails once does not lose the
-     * tree; every attempt counts against censusReads. */
+     * A2: only a read that ends Whole lists the job whole; a Short read's pids are held first, then the job is asked
+     * again with room for twice what it said it holds (never more than censusMaxCapacity). r8 (adversary 5b052375 A2,
+     * 5e4e1ad5 A3): a Failed or throwing read, or a Whole one that leaves a pid owed, is asked again too; every attempt
+     * counts against censusReads. r8 (adversary 5e4e1ad5 A1/A2): every owed pid is checked again on every attempt,
+     * listed or not, and leaves owed only once decided; nothing listed is ever dropped undecided. */
     quint32 capacity = censusFirstCapacity;
     QVector<quint32> pids;
+    bool listed = false;
     for( int attempt = 0; attempt < censusReads; ++attempt )
     {
         if( spent() ) return false;
         pids.clear();
         quint32 assigned = 0;
-        const CensusRead answer = read( capacity, pids, assigned );
-        if( answer == CensusRead::Failed ) continue; /* r8 (adversary 5b052375 A2): ask again, inside censusReads */
-        bool decided = true;
-        for( quint32 pid : pids )
+        CensusRead answer = CensusRead::Failed;
+        try
         {
-            if( spent() ) return false;
-            if( !hold( pid ) ) decided = false; /* r7 (2354944c A2/A3) undecided, or cut short; r8 (A2): ask again */
+            answer = read( capacity, pids, assigned );
         }
-        if( answer == CensusRead::Whole && decided ) return !spent(); /* r8 (5b052375 A3): one that ended late is not whole */
+        catch( ... )
+        {
+            answer = CensusRead::Failed; /* r8 (adversary 5e4e1ad5 A3): out of memory once: ask again */
+        }
+        if( answer == CensusRead::Failed ) continue;
+        if( answer == CensusRead::Whole ) listed = true;
+        QVector<quint32> check = owed;
+        for( quint32 pid : pids )
+            if( !check.contains( pid ) ) check.append( pid );
+        QVector<quint32> undecided;
+        for( int i = 0; i < check.size(); ++i )
+        {
+            if( spent() )
+            {
+                for( int j = i; j < check.size(); ++j ) undecided.append( check[j] ); /* cut short: owed, never dropped */
+                owed = undecided;
+                return false;
+            }
+            bool decided = false;
+            try
+            {
+                decided = hold( check[i] );
+            }
+            catch( ... )
+            {
+                decided = false; /* r8 (adversary 5e4e1ad5 A3): a check that threw leaves its pid owed */
+            }
+            if( !decided ) undecided.append( check[i] ); /* r7 (2354944c A2/A3): undecided, or cut short */
+        }
+        owed = undecided;
+        if( answer == CensusRead::Whole && owed.isEmpty() ) break;
         if( answer == CensusRead::Whole ) continue;
         const quint64 next = 2ull * qMax( assigned, capacity );
         capacity = next > quint64( censusMaxCapacity ) ? quint32( censusMaxCapacity ) : quint32( next );
     }
-    return false;
+    return listed && !spent(); /* r8 (advisory 5b052375 A3): a census that ended after the wait is not whole */
 }
 
 bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
@@ -296,8 +326,8 @@ bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool 
 bool BatchWorkerPool::treeGone( bool censusLost, bool pidsOwed, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                                 const std::function<bool()> &spent )
 {
-    Q_UNUSED( pidsOwed ); /* r8 RED: the 5e4e1ad5 release rule */
-    return !censusLost && treeSettled( jobHasActiveProcesses, memberHandles, spent ); /* r7 (adversary 1159b71c A2) */
+    /* r7 (adversary 1159b71c A2): a lost census; r8 (adversary 5e4e1ad5 A1/A2): a listed pid not yet decided */
+    return !censusLost && !pidsOwed && treeSettled( jobHasActiveProcesses, memberHandles, spent );
 }
 
 bool BatchWorkerPool::membersSignaled( int count, const std::function<bool( int i )> &signaled,
@@ -306,7 +336,7 @@ bool BatchWorkerPool::membersSignaled( int count, const std::function<bool( int 
     /* r8 (adversary f75cc0e5 A3): spent() is asked before every wait, so none starts once the shared wait is spent */
     for( int i = 0; i < count; ++i )
         if( spent() || !signaled( i ) ) return false; /* fail closed */
-    return true;
+    return !spent(); /* r8 (advisory 5e4e1ad5 A5): nothing is confirmed once the wait is spent */
 }
 
 bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
@@ -653,7 +683,7 @@ void BatchWorkerPool::settle( const QString &jobId )
      * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every census handle signaled, not only the job's
      * ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then. */
     const bool active = treeAlive( it.value() );
-    if( active ) trackMembers( it.value(), []() { return false; } );
+    if( active || !it.value().owedPids.isEmpty() ) trackMembers( it.value(), []() { return false; } ); /* r8 (5e4e1ad5 A1/A2) */
     if( !treeGone( it.value().censusLost, !it.value().owedPids.isEmpty(), active, it.value().members,
                    []() { return false; } ) ) /* r7 (adversary 1159b71c A2); r8 (adversary 5e4e1ad5 A1/A2) */
     {
