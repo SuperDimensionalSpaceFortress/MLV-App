@@ -92,7 +92,9 @@
 # an 'off' job, whose capture then ran on the GPU under the 'off' identity. An 'off' job therefore hands the capture MLVAPP_GPU_PLAYBACK_RECON = '0' in its ONE
 # -ExtraEnv (beside the profile's quality mode). '0' and not an empty value: the app reads '0' as off (MainWindow.cpp playback_recon_requested_by_environment,
 # RenderFrameThread.cpp gpuPlaybackReconEnvRequested), while an EMPTY value falls back to the OpenGL compute route. With the switch at '0' an ambient
-# MLVAPP_GPU_PLAYBACK_RECON_BACKEND / _DLL requests no recon. 'off' is recorded the way 'on' is: the identity carries gpuPlaybackRecon=off (so a fixed 'off' job never
+# MLVAPP_GPU_PLAYBACK_RECON_BACKEND / _DLL requests no recon. The raw worker's own GPU recon switch, MLVAPP_GPU_EXPORT, is set to '0' beside it (it runs CUDA recon
+# into displayed HQ Dual ISO frames whatever the playback switch says). A tooling commit whose capture script has no [hashtable]$ExtraEnv is refused
+# (REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE), since every job now hands it one. 'off' is recorded the way 'on' is: the identity carries gpuPlaybackRecon=off (so a fixed 'off' job never
 # shares a work tree or an outbox with a job emitted before this card, whose capture may have inherited the recon) and result.json captureParameters.gpuPlaybackRecon.
 #
 # NOT COVERED HERE (named, not hidden): no display wake and no PresentMon. If the venue's display is asleep the capture fails
@@ -216,12 +218,17 @@ if ($null -eq $gateProfileSpec) { Stop-Refused 'REFERENCE_FRAME_GATE_PROFILE_UNK
 if ([string]$gateProfileSpec.playbackProcessing -ceq 'receipt' -or $null -ne $gateProfileSpec.PSObject.Properties['receipt']) { Stop-Refused 'REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED' }
 $specClip = @($spec.clips | Where-Object { [string]$_.id -ceq $ClipId }) | Select-Object -First 1
 if ($null -eq $specClip) { Stop-Refused 'REFERENCE_FRAME_CLIP_NOT_IN_GATE_SPEC' }
+# Each field is read in the JSON TYPE the canonical validator admits (adversary A2 on fb67a3b2): a [string] cast would turn ["subset"] into 'subset' and null, [],
+# {} or an absent key into '', so a malformed spec would be baked and reported as if it named an admitted value. startFrame must be a JSON integer, and
+# playbackProcessing and qualityMode JSON strings (present); the value checks are ordinal (Test-ReferenceFrameOrdinalMember) or anchored at \z.
 $gateStartFrame = 0
-if (-not [int]::TryParse([string]$specClip.startFrame, [ref]$gateStartFrame) -or $gateStartFrame -lt 0) { Stop-Refused 'REFERENCE_FRAME_GATE_START_FRAME_INVALID' }
+if (($specClip.startFrame -isnot [long] -and $specClip.startFrame -isnot [int]) -or -not [int]::TryParse([string]$specClip.startFrame, [ref]$gateStartFrame) -or $gateStartFrame -lt 0) { Stop-Refused 'REFERENCE_FRAME_GATE_START_FRAME_INVALID' }
+if ($null -eq $gateProfileSpec.PSObject.Properties['playbackProcessing'] -or $gateProfileSpec.playbackProcessing -isnot [string]) { Stop-Refused 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' }
 $gateProcessing = [string]$gateProfileSpec.playbackProcessing
 if (-not (Test-ReferenceFrameOrdinalMember $gateProcessing @('', 'auto', 'subset'))) { Stop-Refused 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' }
+if ($null -eq $gateProfileSpec.PSObject.Properties['qualityMode'] -or $gateProfileSpec.qualityMode -isnot [string]) { Stop-Refused 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' }
 $gateQualityMode = [string]$gateProfileSpec.qualityMode
-if ($gateQualityMode -cnotmatch '^[0-9]{0,2}$') { Stop-Refused 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' }
+if ($gateQualityMode -cnotmatch '^[0-9]{0,2}\z') { Stop-Refused 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' }
 if ($gateProfileSpec.disableLookAssist -isnot [bool]) { Stop-Refused 'REFERENCE_FRAME_GATE_LOOK_ASSIST_INVALID' }
 $disableLookAssistLiteral = if ([bool]$gateProfileSpec.disableLookAssist) { '$true' } else { '$false' }
 
@@ -288,7 +295,8 @@ try {
         if ($entry.name -ceq 'capture-reference-frame.ps1') {
             # The tooling commit must carry the gate-profile arguments the job passes; one that predates them would die at parameter binding on the venue.
             $captureText = [IO.File]::ReadAllText($local)
-            foreach ($needed in '\[int\]\$StartFrame', '\[switch\]\$DisableLookAssist', '\[string\]\$PlaybackProcessing') {
+            # [hashtable]$ExtraEnv too (adversary A3 on fb67a3b2): every job hands the capture -ExtraEnv now (an 'off' job sets the recon switches off)
+            foreach ($needed in '\[int\]\$StartFrame', '\[switch\]\$DisableLookAssist', '\[string\]\$PlaybackProcessing', '\[hashtable\]\$ExtraEnv') {
                 if ($captureText -cnotmatch $needed) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE' }
             }
             foreach ($loaded in [regex]::Matches([IO.File]::ReadAllText($local), "Join-Path \`$PSScriptRoot '([^']+)'")) {
@@ -391,8 +399,11 @@ $reconRelease = ''
 $reconObjectRoot = ''
 # 'off': the recon switch at the app's explicit off value, in the ONE -ExtraEnv beside the profile's quality mode, so an ambient MLVAPP_GPU_PLAYBACK_RECON in the
 # venue's environment can never reach the app (header: 'off' SETS THE RECON OFF FOR THE APP CHILD)
+# Adversary A1 on fb67a3b2: the raw worker has a GPU reconstruction switch of its own, MLVAPP_GPU_EXPORT (llrawproc.c llrawproc_gpu_export_enabled; with it on, the HQ
+# Dual ISO frame path runs the CUDA recon and shows its result whatever the playback switch says, PlaybackBackendPolicy.h kRawWorkerGpuSwitchEnvName), so it is set
+# off too ('0' is off there, llrawproc_env_truthy_value); with it off, MLVAPP_GPU_EXPORT_TRUSTED / _BACKEND / _DLL request nothing.
 $captureExtraEnv = @'
-$extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'")
+$extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         if ($QualityMode -ne '') { $extraEnvPairs = @("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'") + $extraEnvPairs }
         $captureCommand += " -ExtraEnv @{ $($extraEnvPairs -join '; ') }"
 '@.TrimEnd()
@@ -402,7 +413,8 @@ if ($GpuPlaybackRecon -ceq 'on') {
     # not proven cannot be indexed by a reader whatever later step fails (the voiding layers and result.json are all best effort).
     $reconStage = "`r`n        `$captureOut = Join-Path `$Work 'capture-staging'"
     # r5 (adversary A1 on ac80ede1): the 225 path's stamp needs an object-root manifest too (the recon block's own stamp carries the same guard inline). Only
-    # an 'on' job emits it, so an 'off' job stays byte-identical to the base; the 225 path on an 'off' job is the base's and is not changed by this card.
+    # an 'on' job emits it, so an 'off' job's 225 seam is the base's text and is not changed by this card (the rest of an 'off' job changed with
+    # REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1: the declaration, the recon-off -ExtraEnv, the result.json parameter and the identity line).
     $reconObjectRoot = "`r`n        if (`$candidateDoc -isnot [System.Management.Automation.PSCustomObject]) { throw 'MANIFEST_ROOT_NOT_AN_OBJECT' }"
     $reconRelease = @'
 # GPU PLAYBACK RECON (r4, key blocker B1; r7, key blockers B1 and B2): the capture ran in $Work\capture-staging, outside every outbox, so it is not indexable by
