@@ -6469,7 +6469,9 @@ for index in range(count):
 
     def test_bridge_process_status_marks_wrapper_reconnected_after_host_scoped_tool_proof(self) -> None:
         bridge = AgentBridge(self.state_dir)
-        now = datetime.now(timezone.utc)
+        # The restart is exactly at midnight UTC. Running CI in the first nine
+        # minutes of the day used to put it on the previous date.
+        now = datetime(2026, 12, 14, 0, 9, tzinfo=timezone.utc)
         launch_at = (now - timedelta(minutes=10)).isoformat(timespec="seconds")
         restart_at = (now - timedelta(minutes=9)).isoformat(timespec="seconds")
         tool_at = (now - timedelta(minutes=8)).isoformat(timespec="seconds")
@@ -6507,7 +6509,8 @@ for index in range(count):
             },
         )
 
-        with patch("agent_bridge.is_process_alive", return_value=True):
+        with patch("agent_bridge.is_process_alive", return_value=True), patch("agent_bridge.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
             status = bridge.bridge_process_status()
 
         reconnect = status.data["mcp_reconnect"]
@@ -6517,6 +6520,19 @@ for index in range(count):
         self.assertEqual(reconnect["host_scoped_tool_proof_count"], 1)
         self.assertEqual(reconnect["inner_pid"], 222)
         self.assertEqual(reconnect["inner_restart_count_today"], 1)
+
+    def test_bridge_restart_count_excludes_previous_utc_day(self) -> None:
+        bridge = AgentBridge(self.state_dir)
+        now = datetime(2026, 12, 14, 0, 8, 53, tzinfo=timezone.utc)
+        midnight = now.replace(minute=0, second=0)
+        for when, expected in ((midnight - timedelta(seconds=1), 0), (midnight, 1)):
+            with self.subTest(when=when):
+                append_jsonl(
+                    self.state_dir / "messages.jsonl",
+                    {"action": "mcp_server_self_restarted", "timestamp": when.isoformat(), "accepted": True},
+                )
+                summary = bridge._mcp_reconnect_summary(now, [])
+                self.assertEqual(summary["inner_restart_count_today"], expected)
 
     def test_bridge_process_status_ignores_legacy_or_wrong_wrapper_tool_activity_for_reconnect_proof(self) -> None:
         bridge = AgentBridge(self.state_dir)
