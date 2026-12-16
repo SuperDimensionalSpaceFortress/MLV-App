@@ -2968,6 +2968,8 @@ function Get-DvLookAssistEvidence {
 # A LEG SET is a tracked list of committed leg specs that one run executes together. The set does not define legs: every cell is still an ordinary committed leg spec (so every receipt
 # is bound to a committed spec by its sha256, exactly as for a single leg), and the set only says which specs make up the matrix, and in what order a run walks them.
 $script:LegSetSchema = 'mlv-app/dual-venue-legset/v1'
+# r6 (adversary pass 12 A1): set once Get-DvLegSetPlan has imported VenueChain.psm1's Get-VenuePlannedLegType into this module's scope (initialised: Set-StrictMode Latest)
+$script:DvPlannedLegTypeImported = $false
 $script:LegSetsRelativeDir = 'tools/profiling/dual-venue/legsets'
 
 function Test-DvVisualTwinName {
@@ -3072,8 +3074,12 @@ function Get-DvLegSetPlan {
         # strict reader the chain, the baseline, the leg job and the batch judge by (Get-VenuePlannedLegType: one JSON walk, a repeated member anywhere in any spelling is 'unknown') said
         # unknown. The planned type is now that ONE function's answer for these bytes; every consumer of plannedLegType (Invoke-VenueChain, Invoke-VenueLeg, Invoke-VenueBaseline's
         # chain rows) takes it from this plan, so none can disagree with the strict reader.
-        if (-not (Get-Command -Name Get-VenuePlannedLegType -ErrorAction SilentlyContinue)) {
-            Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no
+        # command of that name": a caller's global function of the same name satisfied that test and answered for the strict reader. The module-scope import is what the
+        # name resolves to here (module scope is searched before global).
+        if (-not $script:DvPlannedLegTypeImported) {
+            Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking
+            $script:DvPlannedLegTypeImported = $true
         }
         $specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A6, NARROWED): a spec the strict reader types 'unknown' (a repeated member in any spelling, not one JSON
@@ -3109,24 +3115,41 @@ function Get-DvLegSetPlan {
         if ($null -eq $canonBackend) { throw "DVE_LEGSET_INVALID backend '$Backend' is not one of cuda, cpu" }
         $Backend = [string]$canonBackend
     }
+    # r6 (adversary pass 12 A2 on 8693e430): the WHOLE set is validated first, every backend's cells with unique ids, as base did before its backend filter. An explicit
+    # backend that built only its own cells planned a set whose other backend made one cell twice (cuda-fullscreen-s1 from two cuda specs under -Backend cpu).
+    $newCell = {
+        param($s, [string]$b)
+        $mode = $(if ($null -ne (Get-DvProp $s.spec 'displayMode')) { [string]$s.spec.displayMode } else { 'fullscreen' })
+        # EXPORT-VENUE-LEG-1: an export leg plays nothing and has no display mode; its cell is its format, so both formats of one clip are two cells
+        $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
+        [pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType }
+    }
     $backends = [System.Collections.Generic.List[string]]::new()
-    if ($explicit) { $backends.Add($Backend) }
-    else { foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } } }
+    foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } }
     $cells = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
     foreach ($b in $backends) {
         foreach ($s in $specs) {
-            if ($explicit) { if (-not (Test-DvLegSpecBackend -Spec $s.spec -Backend $b)) { continue } }
-            elseif ($b -notin @($s.spec.backends)) { continue }
-            $mode = $(if ($null -ne (Get-DvProp $s.spec 'displayMode')) { [string]$s.spec.displayMode } else { 'fullscreen' })
-            # EXPORT-VENUE-LEG-1: an export leg plays nothing and has no display mode; its cell is its format, so both formats of one clip are two cells
-            $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
-            if ($seen.ContainsKey($cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $cellId" }
-            $seen[$cellId] = $true
-            $cells.Add([pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType })
+            if ($b -notin @($s.spec.backends)) { continue }
+            $cell = & $newCell $s $b
+            if ($seen.ContainsKey($cell.cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $($cell.cellId)" }
+            $seen[$cell.cellId] = $true
+            $cells.Add($cell)
         }
     }
-    $cellList = @($cells | Where-Object { [string]::IsNullOrEmpty($Backend) -or $_.backend -ceq $Backend })
+    if ($explicit) {
+        # the explicit backend's cells: the specs that list it by the receipt membership rule, each cell carrying the canonical name
+        $cells = [System.Collections.Generic.List[object]]::new()
+        $seen = @{}
+        foreach ($s in $specs) {
+            if (-not (Test-DvLegSpecBackend -Spec $s.spec -Backend $Backend)) { continue }
+            $cell = & $newCell $s $Backend
+            if ($seen.ContainsKey($cell.cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $($cell.cellId)" }
+            $seen[$cell.cellId] = $true
+            $cells.Add($cell)
+        }
+    }
+    $cellList = @($cells | Where-Object { -not $explicit -or $_.backend -ceq $Backend })
     if ($cellList.Count -eq 0) { throw "DVE_LEGSET_INVALID the set has no cell for backend '$Backend'" }
     $plan = [System.Collections.Generic.List[object]]::new()
     $seq = 0

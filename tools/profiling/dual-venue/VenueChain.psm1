@@ -45,6 +45,8 @@
 Import-Module (Join-Path $PSScriptRoot 'VenueRawJson.psm1') -DisableNameChecking
 
 $script:ClaimSchema = 'mlv-app/venue-claim/v1'
+# r6 (adversary pass 12 A1): set once Get-VenueSupplementarySpecSkip has imported DualVenueRunner.psm1's Test-DvLegSpecBackend into this module's scope
+$script:VenueDvMembershipImported = $false
 $script:UnreadableGraceSec = 30
 $script:PidStartToleranceSec = 2
 
@@ -928,8 +930,11 @@ function Get-VenueSupplementarySpecSkip {
     # r3 (adversary pass 5 A1 on 91cbc8d2): the r1 ordinal rule then refused what the validator binds (backends:["c" + U+00AD + "pu"] with cpu). The test is now the validator's
     # own function, DualVenueRunner.psm1 Test-DvLegSpecBackend (one function, never a copy), so the offer and the binding can never disagree.
     if ($backends.Count -gt 0) {
-        if (-not (Get-Command -Name Test-DvLegSpecBackend -ErrorAction SilentlyContinue)) {
-            Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1') -Function Test-DvLegSpecBackend -DisableNameChecking
+        # r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no command of that name": a caller's
+        # global function of the same name satisfied that test and answered for the validator's rule. The module-scope import is what the name resolves to here.
+        if (-not $script:VenueDvMembershipImported) {
+            Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1') -Function Test-DvLegSpecBackend -DisableNameChecking
+            $script:VenueDvMembershipImported = $true
         }
         if (-not (Test-DvLegSpecBackend -Spec $spec -Backend $b)) { return 'BACKEND_NOT_IN_SPEC' }
     }

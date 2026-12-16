@@ -3420,6 +3420,102 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual(wrong, [])
         self.assertGreater(sum(1 for g in got if g["backends"]), 100)
 
+    def test_r6_p12_a2_an_explicit_backend_still_refuses_a_set_whose_other_backend_cells_clash(self) -> None:
+        """r6 (adversary pass 12 A2 on 8693e430): with an explicit backend the planner built only that backend's cells, so a set whose OTHER backend made one cell twice
+        (cpu-one [cpu], cuda-one [cuda], cuda-two [cuda]: cuda-fullscreen-s1 twice) planned under -Backend cpu, where base refused it before its backend filter. The whole
+        set is validated first (every backend's cells, unique ids), then the explicit backend's cells are planned. Differential (rule 4): every pair of one-spelling specs over
+        cpu, CPU, c<U+00AD>pu, cuda, CUDA, with the second spec full screen or windowed, under no backend, cpu and cuda, against an exact oracle: the set is refused when the
+        two specs share a backend (case and U+00AD ignored) and a display mode; otherwise an explicit backend plans the specs that list it by the receipt rule, canonically."""
+        shy = "­"
+        spellings = ["cpu", "CPU", f"c{shy}pu", "cuda", "CUDA"]
+        base = Path(tempfile.mkdtemp(prefix="p12a2-planner-", dir=self.case))
+        (base / "legs").mkdir()
+        (base / "legsets").mkdir()
+        tmpl = json.loads(self.specs[0].read_text(encoding="utf-8"))
+        tmpl.pop("displayMode", None)
+        cases, sets = [], []
+        for k, (a, b, windowed) in enumerate((a, b, w) for a in spellings for b in spellings for w in (False, True)):
+            legs = []
+            for j, bl in enumerate((a, b)):
+                leg = f"s{k}-leg{j}"
+                spec = {**tmpl, "legId": leg, "backends": [bl], "clipId": "M16-1243"}
+                if j == 1 and windowed:
+                    spec["displayMode"] = "windowed"
+                (base / "legs" / f"{leg}.json").write_text(json.dumps(spec), encoding="utf-8")
+                legs.append(f"legs/{leg}.json")
+            (base / "legsets" / f"set-{k}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": f"set-{k}", "card": tmpl["card"], "clipId": "M16-1243",
+                                                                        "legs": legs}), encoding="utf-8")
+            sets.append((a, b, windowed))
+            for sel in ("", "cpu", "cuda"):
+                cases.append({"k": k, "sel": sel, "set": str(base / "legsets" / f"set-{k}.json")})
+        # the adversary's own input: three specs, the cuda pair clashing, planned under -Backend cpu
+        for j, (leg, bl) in enumerate((("adv-cpu-one", "cpu"), ("adv-cuda-one", "cuda"), ("adv-cuda-two", "cuda"))):
+            (base / "legs" / f"{leg}.json").write_text(json.dumps({**tmpl, "legId": leg, "backends": [bl], "clipId": "M16-1243"}), encoding="utf-8")
+        (base / "legsets" / "cell-clash.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": "cell-clash", "card": tmpl["card"], "clipId": "M16-1243",
+                                                                       "legs": ["legs/adv-cpu-one.json", "legs/adv-cuda-one.json", "legs/adv-cuda-two.json"]}), encoding="utf-8")
+        cases.append({"k": -1, "sel": "cpu", "set": str(base / "legsets" / "cell-clash.json")})
+        (base / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+                  f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"$out = foreach ($c in @([IO.File]::ReadAllText('{base / 'cases.json'}') | ConvertFrom-Json)) {{\n"
+                  "    try { $p = Get-DvLegSetPlan -LegSetPath $c.set -Backend $c.sel; [pscustomobject]@{ k = $c.k; sel = $c.sel; backends = @($p.plan | ForEach-Object { [string]$_.backend }); err = '' } }\n"
+                  "    catch { [pscustomobject]@{ k = $c.k; sel = $c.sel; backends = @(); err = $_.Exception.Message } }\n"
+                  "}\n"
+                  "ConvertTo-Json -InputObject @($out) -Compress -Depth 4")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got), len(cases))
+        adv = [g for g in got if g["k"] == -1]
+        self.assertEqual(adv[0]["backends"], [], adv)
+        self.assertIn("two legs of the set make the cell cuda-fullscreen-s1", adv[0]["err"], adv)
+        wrong = []
+        for g in (g for g in got if g["k"] >= 0):
+            a, b, windowed = sets[g["k"]]
+            norm = [x.replace(shy, "").lower() for x in (a, b)]
+            clash = norm[0] == norm[1] and not windowed
+            if clash:
+                if g["backends"] or "two legs of the set make the cell" not in g["err"]:
+                    wrong.append((a, b, windowed, g["sel"], g["backends"], g["err"][:80]))
+                continue
+            if not g["sel"]:
+                if g["err"] or len(g["backends"]) != 2:
+                    wrong.append((a, b, windowed, g["sel"], g["backends"], g["err"][:80]))
+                continue
+            n = sum(1 for x in (a, b) if x.replace(shy, "") == g["sel"])
+            if n == 0:
+                if g["backends"] or "DVE_LEGSET_INVALID" not in g["err"]:
+                    wrong.append((a, b, windowed, g["sel"], g["backends"], g["err"][:80]))
+            elif g["err"] or g["backends"] != [g["sel"]] * n:
+                wrong.append((a, b, windowed, g["sel"], g["backends"], g["err"][:80]))
+        self.assertEqual(wrong, [])
+        self.assertGreater(sum(1 for g in got if "two legs of the set make the cell" in g["err"]), 20)
+
+    def test_r6_p12_a1_a_caller_function_of_the_same_name_never_replaces_the_shared_helpers(self) -> None:
+        """r6 (adversary pass 12 A1 on 8693e430): the offer (VenueChain.psm1 Get-VenueSupplementarySpecSkip) and the planner (DualVenueRunner.psm1 Get-DvLegSetPlan) imported
+        their shared helper only when Get-Command found no command of that NAME, so a caller's global function of the same name (Test-DvLegSpecBackend returning $true;
+        Get-VenuePlannedLegType returning 'export') answered instead: a spec listing only "CPU" was offered under cpu, which the receipt validator refuses, and a playback spec
+        was planned as an export cell. Each module now imports its helper into its own scope once, whatever the session already names, and calls that one."""
+        spec = json.loads(self.specs[0].read_text(encoding="utf-8"))
+        spec["backends"] = ["CPU"]
+        sp = self.case / "p12a1-spec.json"
+        sp.write_text(json.dumps(spec), encoding="utf-8")
+        offer = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force -DisableNameChecking\n"
+                 "function global:Test-DvLegSpecBackend { param($Spec, $Backend) $true }\n"
+                 f"Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+                 f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking\n"
+                 f"$t = [IO.File]::ReadAllText('{sp}')\n"
+                 "$r = Get-VenueSupplementarySpecSkip -SpecPath unused -SpecText $t -Backend cpu\n"
+                 "\"skip=$r real=$(DualVenueRunner\\Test-DvLegSpecBackend -Spec ($t | ConvertFrom-Json) -Backend cpu)\"")
+        self.assertEqual(pwsh_text(offer).strip().splitlines()[-1], "skip=BACKEND_NOT_IN_SPEC real=False")
+        plan = ("function global:Get-VenuePlannedLegType { param($SpecText) 'export' }\n"
+                f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force -DisableNameChecking\n"
+                f"$p = Get-DvLegSetPlan -LegSetPath '{DV / 'legsets' / 'display-matrix.json'}' -Backend cpu\n"
+                "'types=' + ((@($p.cells | ForEach-Object { [string]$_.plannedLegType }) | Sort-Object -Unique) -join ',') + ' export=' + @($p.cells | Where-Object { $_.cellId -like '*-export-*' }).Count")
+        self.assertEqual(pwsh_text(plan).strip().splitlines()[-1], "types=playback export=0")
+
     def test_r6_p11_a1_invoke_venue_leg_plans_the_canonical_backend_for_an_admitted_spelling(self) -> None:
         """r6 (adversary pass 11 A1, its input end to end through a set caller): Invoke-VenueLeg -LegSet display-matrix -PlanOnly -Backend <spelling> plans every entry under
         the canonical backend for each spelling its ValidateSet admits ('c'+U+00AD+'pu', 'CPU', 'cpu'), so each leg child gets -Backend cpu and grades the criteria the
