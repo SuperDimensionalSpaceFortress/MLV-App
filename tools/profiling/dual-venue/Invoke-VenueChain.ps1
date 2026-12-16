@@ -143,6 +143,9 @@ function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE 
 # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r1 (adversary f3d63252 A4): the judged specs' holds belong to THIS invocation: released on every exit (the usage refusal and the end), never left
 # to finalization in a host that outlives an in-process call (`& Invoke-VenueChain.ps1`)
 function Close-SpecHolds { if ($script:specHolds) { foreach ($sh in @($script:specHolds)) { try { $sh.Dispose() } catch { $null = $_ } }; $script:specHolds.Clear() } }
+# r4 (adversary ae16279d A3): the registry exists BEFORE the first Stop-Usage can run (a missing script, a stale native type, neither -LegSpec nor -LegSet): under a caller's
+# Set-StrictMode -Version Latest, Close-SpecHolds reading an undefined $script:specHolds threw VariableIsUndefined instead of the usage exit 2
+$specHolds = [System.Collections.Generic.List[object]]::new()   # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: every judged spec's held handle (Read-PlanSpec)
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
@@ -229,7 +232,6 @@ function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text
 # plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
 $specReadCapSec = 120.0
 $planDeadlineHit = $false
-$specHolds = [System.Collections.Generic.List[object]]::new()   # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: every judged spec's held handle (Read-PlanSpec)
 function Read-PlanSpec([string]$Path) {
     # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
     # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
@@ -245,8 +247,9 @@ function Read-PlanSpec([string]$Path) {
     # a name that became a link to a judged spec after the census would have written into it: while it is held, any open for writing, deleting or renaming the judged file,
     # through any name or link, fails with a sharing violation, so the judged FILE keeps its bytes until the chain ends (r1 adversary f3d63252 A1: the file, not a junction on
     # the way to it; a re-pointed folder is still refused by the leg's own -ExpectSpecSha256). Close-SpecHolds releases them on every exit (A4).
-    $planRead = Read-VenueLegSpecBytesHeld -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
-    if ($null -ne $planRead.hold) { $script:specHolds.Add($planRead.hold) }
+    # r4 (adversary ae16279d A4): the native call itself adds the hold to $script:specHolds before it returns, so a pipeline stopped after it still leaves the hold where the
+    # finally's Close-SpecHolds disposes it (no statement between the handle and its registration)
+    $planRead = Read-VenueLegSpecBytesHeld -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline -HoldSink $script:specHolds
     if ($planRead.state -ceq 'TIMEOUT') {
         $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
         return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }

@@ -91,7 +91,10 @@ public static class VenueLegSpecNative {
     // the caller holds it no process can open the file for writing, delete it, rename it or replace it, by this name or by any other (a hard link, symlink, junction or 8.3
     // spelling reaches the same file object, and share modes are checked per file). The caller disposes the hold. A hold the caller gave up waiting for is disposed when its
     // worker ends (never left open). Same codes as ReadWithin: 0 OK (bytes, identity, hold), 1 FAILED (error), 2 TIMEOUT.
-    public static int HoldWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity, out SafeFileHandle hold) {
+    // r4 (adversary ae16279d A4): sink is the caller's registry of holds (the chain's $specHolds, which its finally disposes). A held handle is added to it HERE, inside this one
+    // call, before the call returns: a pipeline stopped after the call returned (between statements of the caller) can no longer leave a live hold that no finally can see,
+    // because there is no step between the handle existing and the registry naming it. A sink that refuses it disposes the hold (FAILED). sink null: the caller owns hold alone.
+    public static int HoldWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, System.Collections.IList sink, out byte[] bytes, out string error, out string identity, out SafeFileHandle hold) {
         bytes = null; error = null; identity = null; hold = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
         Bound b = new Bound(timeoutMs, notAfterTicks);
@@ -119,7 +122,11 @@ public static class VenueLegSpecNative {
         try { if (!b.WaitFor(t)) { drop(); return 2; } }
         catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         if (b.Over()) { drop(); return 2; }
-        bytes = (byte[])t.Result[0]; identity = (string)t.Result[1]; hold = (SafeFileHandle)t.Result[2];
+        SafeFileHandle got = (SafeFileHandle)t.Result[2];
+        if (sink != null) {
+            try { sink.Add(got); } catch (Exception e) { got.Dispose(); error = "the held read could not register its handle: " + e.Message; return 1; }
+        }
+        bytes = (byte[])t.Result[0]; identity = (string)t.Result[1]; hold = got;
         return 0;
     }
     // VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: while the caller holds its judged specs (HoldWithin), a WRITE open of a name that became a link to one fails with a sharing violation
@@ -128,20 +135,58 @@ public static class VenueLegSpecNative {
     // spec refusal. The identity is therefore read FIRST, on a handle with attribute access only (FILE_READ_ATTRIBUTES takes no part in share checks, so it opens a held spec
     // as well), created when absent as the write open did (OPEN_ALWAYS), links followed as the write open followed them. A judged spec is REFUSED there. Otherwise the write
     // handle is re-opened from that SAME file object (ReOpenFile: no lookup by name), so a sharing violation it meets is a file that is no judged spec: FAILED, as on the base.
+    // r4 (adversary ae16279d A1): that attribute-first open CREATED an absent file with no write access, so a reader taking it FileShare.Read before the write re-open made the
+    // write fail (an empty file left, the first append thrown), where the base's FileStream held write access from the creating open. The write handle is therefore taken AT
+    // the open that creates the file again (OPEN_ALWAYS, GENERIC_WRITE plus FILE_READ_ATTRIBUTES for the identity; share read, write and delete as FileShare.ReadWrite |
+    // FileShare.Delete), and the identity is read from that SAME handle: a judged spec is REFUSED there before a byte is written (OPEN_ALWAYS never truncates; the caller
+    // truncates only after this returns). Only when that open meets a sharing violation (a held judged spec refuses every write open) is the identity at the name read on an
+    // attribute-only handle (which takes no part in share checks): a judged spec is REFUSED, anything else is FAILED with the write open's own error. That lookup writes
+    // nothing either way; it only names the answer. A2: the path reaches CreateFileW with the extended prefix the base's FileStream gave a long path (Ext).
     static FileStream OpenWriteChecked(string path, bool append, string[] specKeys, out string refusal) {
         refusal = null;
-        using (SafeFileHandle a = CreateFileW(path, 0x80u, 7u, IntPtr.Zero, 4u, 0u, IntPtr.Zero)) {
-            if (a.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot open '" + path + "'"); }
+        string native = Ext(path);
+        SafeFileHandle w = CreateFileW(native, 0x40000080u, 7u, IntPtr.Zero, 4u, 0u, IntPtr.Zero);
+        if (w.IsInvalid) {
+            int code = Marshal.GetLastWin32Error(); w.Dispose();
+            if (code == 32) { string held = JudgedAt(native, specKeys); if (held != null) { refusal = "'" + path + "' is a judged leg spec (file identity " + held + ")"; return null; } }
+            throw new Win32Exception(code, "'" + path + "' could not be opened for writing");
+        }
+        try {
             ByHandleFileInformation info;
-            if (!GetFileInformationByHandle(a, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
+            if (!GetFileInformationByHandle(w, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
             string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return null; } }
-            SafeFileHandle w = ReOpenFile(a, 0x40000000u, 7u, 0u);   // GENERIC_WRITE; share read, write and delete, as FileShare.ReadWrite | FileShare.Delete did
-            if (w.IsInvalid) { int code = Marshal.GetLastWin32Error(); w.Dispose(); throw new Win32Exception(code, "'" + path + "' could not be opened for writing"); }
+            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; w.Dispose(); return null; } }
             FileStream fs = new FileStream(w, FileAccess.Write);
             if (append) { fs.Seek(0, SeekOrigin.End); }
             return fs;
+        } catch { w.Dispose(); throw; }
+    }
+    // r4 (A1): the judged identity the name reaches now, read on an attribute-only handle (OPEN_EXISTING, links followed), or null (none, or it cannot be read)
+    static string JudgedAt(string native, string[] specKeys) {
+        using (SafeFileHandle a = CreateFileW(native, 0x80u, 7u, IntPtr.Zero, 3u, 0u, IntPtr.Zero)) {
+            if (a.IsInvalid) { return null; }
+            ByHandleFileInformation info;
+            if (!GetFileInformationByHandle(a, out info)) { return null; }
+            string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+            foreach (string s in specKeys ?? new string[0]) { if (string.Equals(s, key, StringComparison.Ordinal)) { return key; } }
+            return null;
         }
+    }
+    // r4 (adversary ae16279d A2): the spelling a raw kernel32 call is given, as .NET's own file APIs give it (PathInternal.EnsureExtendedPrefixIfNeeded): a full path of
+    // MAX_PATH (260) characters or more, or one ending in a period or a space, gets the \\?\ (UNC: \\?\UNC\) prefix, so it opens with LongPathsEnabled=0 as the base's
+    // FileStream did; any other path is passed as spelled. A path already in \\?\, \\.\ or \??\ form is passed as it is.
+    static string Ext(string path) {
+        if (string.IsNullOrEmpty(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal)) { return path; }
+        string full = Path.GetFullPath(path);
+        char last = full[full.Length - 1];
+        if (full.Length < 260 && last != ' ' && last != '.') { return path; }
+        return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
+    // the inverse for a path a kernel32 call answered in the prefixed form (\\?\UNC\ -> \\, \\?\ -> nothing)
+    static string Unext(string s) {
+        if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { return @"\\" + s.Substring(8); }
+        if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { return s.Substring(4); }
+        return s;
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
@@ -263,7 +308,9 @@ public static class VenueLegSpecNative {
     // checked file. 0 pinned (pin set; the caller disposes it), 1 refused (a spec, a link or a directory at the name; error names it), 3 FAILED (error).
     public static int PinChecked(string path, string[] specKeys, out SafeFileHandle pin, out string error) {
         pin = null; error = null;
-        SafeFileHandle h = CreateFileW(path, 0x81u, 3u, IntPtr.Zero, 4u, 0x00200000u, IntPtr.Zero);
+        string native;
+        try { native = Ext(path); } catch (Exception e) { error = e.Message; return 3; }   // r4 (A2 sibling): a long path opens as FileStream would open it
+        SafeFileHandle h = CreateFileW(native, 0x81u, 3u, IntPtr.Zero, 4u, 0x00200000u, IntPtr.Zero);
         if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); h.Dispose(); error = new Win32Exception(code, "cannot pin '" + path + "'").Message; return 3; }
         try {
             ByHandleFileInformation info;
@@ -344,7 +391,7 @@ public static class VenueLegSpecNative {
             if (j < 0) { return null; }
             if (j > i) {
                 string prefix = full.Substring(0, j);
-                uint a = GetFileAttributesW(prefix);
+                uint a = GetFileAttributesW(Ext(prefix));   // r4 (A2 sibling): a long prefix is read as .NET would read it
                 if (a == 0xFFFFFFFFu) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the attributes of '" + prefix + "'"); }
                 if ((a & 0x400u) != 0) { return prefix; }
             }
@@ -352,11 +399,15 @@ public static class VenueLegSpecNative {
         }
     }
     // the name as spelled with every existing 8.3 short component expanded (no link is followed); the spelling itself when it cannot be expanded
+    // r4 (A2 sibling): a long path is expanded in its prefixed form and answered unprefixed, as FinalPath answers, so the two still compare
     static string LongPath(string path) {
+        string native = Ext(path);
         StringBuilder sb = new StringBuilder(1024);
-        uint n = GetLongPathNameW(path, sb, (uint)sb.Capacity);
-        if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetLongPathNameW(path, sb, (uint)sb.Capacity); }
-        return (n == 0 || n >= sb.Capacity) ? path : sb.ToString(0, (int)n);
+        uint n = GetLongPathNameW(native, sb, (uint)sb.Capacity);
+        if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetLongPathNameW(native, sb, (uint)sb.Capacity); }
+        if (n == 0 || n >= sb.Capacity) { return path; }
+        string s = sb.ToString(0, (int)n);
+        return ReferenceEquals(native, path) ? s : Unext(s);
     }
     [StructLayout(LayoutKind.Sequential)]
     struct FileTime { public uint Low; public uint High; }
@@ -372,7 +423,7 @@ public static class VenueLegSpecNative {
     // (the same rule ReadWithin keeps between its open and HandleKey). Only the bounded census calls it.
     static string Identity(string path, Bound cutoff) {
         cutoff.Check("the identity pass reached its bound");
-        using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+        using (SafeFileHandle h = CreateFileW(Ext(path), 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {   // r4 (A2 sibling): a long path opens as .NET would open it
             if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot open '" + path + "'"); }
             cutoff.Check("the open answered after the identity pass's bound");
             ByHandleFileInformation info;
@@ -445,8 +496,12 @@ function Get-VenueLegSpecNativeStale {
     # r2 (adversary 83d736e1 A3): '' when the process-wide VenueLegSpecNative is the revision this module compiles; otherwise the typed refusal NATIVE_TYPE_STALE (a type
     # cannot be reloaded in a process: the caller refuses before any read, probe or claim instead of throwing a raw missing-method error part way)
     Initialize-VenueLegSpecNative
-    $f = ([type]'VenueLegSpecNative').GetField('SourceSha256')
-    $have = $(if ($null -ne $f) { [string]$f.GetValue($null) } else { '' })
+    # r4 (adversary ae16279d A9): only a PUBLIC STATIC field is this module's revision mark; a stand-in's instance field (or one whose value cannot be read) is no mark at all, so
+    # it is the typed stale refusal, never a GetValue(null) throw before it. (GetFields() with no argument: PowerShell binds the abstract Type.GetField(string, BindingFlags)
+    # as a non-virtual call from a module, which throws BadImageFormatException.)
+    $f = @(([type]'VenueLegSpecNative').GetFields() | Where-Object { $_.IsStatic -and $_.IsPublic -and $_.Name -ceq 'SourceSha256' })[0]
+    $have = ''
+    if ($null -ne $f) { try { $have = [string]$f.GetValue($null) } catch { $have = '' } }
     if ($have -ceq $script:VenueLegSpecNativeSha) { return '' }
     "NATIVE_TYPE_STALE this PowerShell process already compiled another revision of VenueLegSpecNative (source sha256 '$have', this module's '$($script:VenueLegSpecNativeSha)'); a compiled type cannot be replaced in a process, so run the chain in a new pwsh process"
 }
@@ -498,7 +553,9 @@ function Read-VenueLegSpecBytesHeld {
     # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: Read-VenueLegSpecBytesWithin, but the handle the bytes were read through stays OPEN (hold: read access, FileShare.Read) so nothing can
     # write, delete, rename or replace the judged file while the caller holds it, whichever name or link a child writes through. The caller keeps hold for its life (a process
     # exit releases it). state OK (bytes, identity, hold) | FAILED (error) | TIMEOUT.
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
+    # r4 (adversary ae16279d A4): -HoldSink is the caller's registry of holds; the native call adds the hold to it before it returns (no statement between the handle and its
+    # registration that a pipeline stop could land on). Without it the caller owns hold alone.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [System.Collections.IList]$HoldSink = $null)
     Initialize-VenueLegSpecNative
     # r2 (adversary 83d736e1 A3): another revision's type (no HoldWithin, or one with another meaning) is a typed FAILED before any read, never a raw missing-method error
     $stale = Get-VenueLegSpecNativeStale
@@ -506,7 +563,7 @@ function Read-VenueLegSpecBytesHeld {
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null; $id = $null; $h = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' '); identity = ''; hold = $null } }
-    $rc = [VenueLegSpecNative]::HoldWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id, [ref]$h)
+    $rc = [VenueLegSpecNative]::HoldWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $HoldSink, [ref]$b, [ref]$e, [ref]$id, [ref]$h)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; hold = $h }
 }
 
