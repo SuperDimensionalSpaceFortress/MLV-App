@@ -8987,7 +8987,9 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     // Stop finishes the pass in one call (not playing), as the base did in the lambda. This site only CONTINUES that pass
     // (mayStartPass=false): when the curve, base or cache epoch moved (a seek moves the classic-route fallback digest) it ends the
     // pass instead of dropping the cache and restarting from frame 0, which the base never did on a draw (adversary r2 pass 3, A3).
-    if( !dynamicPrewarmContinuedThisDraw && m_dynamicGpuConfigPrewarmSlicer.active() )
+    // A start deferred by a start-capable call (stale base) is carried on here too (adversary r6 pass on ddc974af, A1).
+    if( !dynamicPrewarmContinuedThisDraw
+     && ( m_dynamicGpuConfigPrewarmSlicer.active() || m_dynamicGpuConfigPrewarmSlicer.deferred() ) )
     {
         prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::Draw, false );
     }
@@ -26796,8 +26798,13 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     }
     const bool staleBase = !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen;
     // The any-draw continuation (adversary r2 pass 3, A3): when the identity it would key on is not the pass in progress, or the
-    // cache holds a stale base, it ends the pass and leaves the cache to the unchanged lookup path; it never starts a pass.
-    if( !mayStartPass && ( staleBase || !m_dynamicGpuConfigPrewarmSlicer.continues( curveAndBaseDigest, m_dynamicGpuConfigCacheEpoch ) ) )
+    // cache holds a stale base, it ends the pass and leaves the cache to the unchanged lookup path; it never starts a pass of its
+    // own. A start that a start-capable call DEFERRED for this very identity is the pass in progress (adversary r6 pass on
+    // ddc974af, A1: on the classic route no later draw may start one, and the base walked inside that call): the continuation
+    // carries it on exactly as that call would have, stale-base decision included.
+    const bool keysDeferredStart = m_dynamicGpuConfigPrewarmSlicer.deferredFor( curveAndBaseDigest );
+    if( !mayStartPass && !keysDeferredStart
+     && ( staleBase || !m_dynamicGpuConfigPrewarmSlicer.continues( curveAndBaseDigest, m_dynamicGpuConfigCacheEpoch ) ) )
     {
         abandonDynamicGpuConfigPrewarmPass();
         return;
@@ -26827,12 +26834,15 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // without keying anything and the next call, or the render path's first lookup, drops the stale entries, as in the base.
     // A deferring call is still where the base walked (adversary r5 pass on afae30e5, A2): it ends any cursor (the drop bumps the
     // epoch, so no cursor of the old epoch can continue) and reserves the walk's LRU stamps now, so a render lookup made before
-    // the call that keys the pass ranks above the walk. Every other early return of this function keys nothing for later.
+    // the call that keys the pass ranks above the walk. It is also the recorded start of that pass: its site, and its GUI time
+    // as a slice (Slicer::deferStart; adversary r6 pass on ddc974af, A2). The next call for this identity keys the pass, a
+    // continue-only draw included (A1 above). Every other early return of this function keys nothing for later.
+    const double setupMs = prewarmElapsedMs();
     const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction(
-        staleBase, baseCfg.enabled, playing, prewarmElapsedMs(), dynamic_prewarm::kSliceBudgetMs );
+        staleBase, baseCfg.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs );
     if( staleAction == dynamic_prewarm::StaleBaseAction::Defer )
     {
-        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
+        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.deferStart( curveAndBaseDigest, site, playing, setupMs ) );
         m_dynamicGpuConfigPrewarmStart.reserveAhead( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm );
         return;
     }

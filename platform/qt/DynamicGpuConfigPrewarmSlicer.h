@@ -266,6 +266,16 @@ public:
             m_hasPending = false;
             m_stats = PassStats();
             m_stats.site = site;
+            if( m_deferred && m_deferredDigest == digest )
+            {
+                // The start deferred for this identity is the start of this pass: its site, calls and time (deferStart).
+                m_stats = m_deferredStats;
+                m_deferred = false;
+            }
+            else if( m_deferred )
+            {
+                endDeferredInto( result.endedPasses );
+            }
         }
 
         // A unit of work is one frame evaluation (tupleAt) or one entry build. While playing no unit starts once budgetMs have
@@ -352,13 +362,42 @@ public:
         return result;
     }
 
-    // Drop any pass in progress; returns it (done=false) when one was running.
+    // Drop any pass in progress, and any deferred start; returns them (done=false) when there were any.
     std::vector<PassStats> reset( void )
     {
         std::vector<PassStats> ended;
         if( m_active ) abandonInto( ended );
+        if( m_deferred ) endDeferredInto( ended );
         return ended;
     }
+
+    // A start-capable call for digest that returns before keying its pass (StaleBaseAction::Defer; adversary r6 pass on
+    // ddc974af, A2): it ends any pass in progress (the stale drop bumps the epoch, so none can continue) and any deferred start
+    // of another identity, and becomes the start of the pass for digest: the record of that pass carries the FIRST deferring
+    // call's site and counts every deferring call as a slice (its GUI time, callMs, in total_ms and max_slice_ms), whoever keys
+    // the pass later. A deferred start that never keys ends with a done=0 record like an abandoned pass.
+    std::vector<PassStats> deferStart( uint64_t digest, Site site, bool playing, double callMs )
+    {
+        std::vector<PassStats> ended;
+        if( m_active ) abandonInto( ended );
+        if( m_deferred && m_deferredDigest != digest ) endDeferredInto( ended );
+        if( !m_deferred )
+        {
+            m_deferred = true;
+            m_deferredDigest = digest;
+            m_deferredStats = PassStats();
+            m_deferredStats.site = site;
+        }
+        ++m_deferredStats.slices;
+        m_deferredStats.totalMs += callMs;
+        m_deferredStats.maxSliceMs = std::max( m_deferredStats.maxSliceMs, callMs );
+        if( playing ) m_deferredStats.playing = true;
+        return ended;
+    }
+    // A start deferred for exactly this identity is waiting (the next call for it keys the pass; adversary r6 pass on ddc974af,
+    // A1: a continue-only call may key it too, since it is the pass that call would continue).
+    bool deferredFor( uint64_t digest ) const { return m_deferred && m_deferredDigest == digest; }
+    bool deferred( void ) const { return m_deferred; }
 
     bool active( void ) const { return m_active; }
     // Distinct tuples the pass in progress has visited. Inside the build callback this is the 1-based walk index of the tuple
@@ -380,7 +419,16 @@ private:
         m_nextFrame = 0;
         m_hasPending = false;
     }
+    void endDeferredInto( std::vector<PassStats> &ended )
+    {
+        m_deferredStats.done = false;
+        ended.push_back( m_deferredStats );
+        m_deferred = false;
+    }
 
+    bool m_deferred = false;   // a start-capable call deferred the start of the pass for m_deferredDigest (deferStart)
+    uint64_t m_deferredDigest = 0;
+    PassStats m_deferredStats; // its site, deferring calls and their time
     bool m_active = false;
     bool m_hasPending = false; // evaluated past the budget, not built yet: the next call builds it first
     Tuple m_pending;

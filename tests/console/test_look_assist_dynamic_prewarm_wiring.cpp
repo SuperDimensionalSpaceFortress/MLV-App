@@ -334,8 +334,9 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_FALSE(prewarm.contains(QRegularExpression(QStringLiteral("if\\(\\s*!baseCfg\\.enabled\\s*\\)"))));
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("baseCfg.enabled"))));
     const QRegularExpressionMatch staleAction = QRegularExpression(QStringLiteral(
+        "const double setupMs = prewarmElapsedMs\\(\\);\\s*"
         "const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction\\(\\s*"
-        "staleBase, baseCfg\\.enabled, playing, prewarmElapsedMs\\(\\), dynamic_prewarm::kSliceBudgetMs \\);")).match(prewarm);
+        "staleBase, baseCfg\\.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs \\);")).match(prewarm);
     ASSERT_TRUE(staleAction.hasMatch());
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool staleBase")));
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool playing = ui->actionPlay->isChecked();")));
@@ -366,18 +367,24 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         "dynamicPrewarmContinuedThisDraw = true;"))));
 
     // Site 2b (r2 pass 1, A2; r2 pass 3, A3): a pass in progress resumes on every other draw, but that site only CONTINUES:
-    // mayStartPass=false, so it never starts a pass, never drops the cache and never re-keys the cursor.
+    // mayStartPass=false, so it never starts a pass of its own. It also carries on a start a start-capable call deferred
+    // (r6 pass on ddc974af, A1), keyed only under that same identity.
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "if\\( !dynamicPrewarmContinuedThisDraw && m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\)\\s*\\{\\s*"
+        "if\\( !dynamicPrewarmContinuedThisDraw\\s*"
+        "&& \\( m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\|\\| m_dynamicGpuConfigPrewarmSlicer\\.deferred\\(\\) \\) \\)\\s*\\{\\s*"
         "prewarmDynamicGpuConfigCacheForActiveCurve\\( dynamic_prewarm::Site::Draw, false \\);"))));
 
     // Exactly those call sites (and the definition); no caller is left on a whole-pass entry point.
     ASSERT_EQ(4, static_cast<int>(source.count(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve("))));
 
     // A3: on a continue-only call the identity test (continues(), stale base included) comes before anything that drops the
-    // cache, and failing it ends the pass and returns.
+    // cache, and failing it ends the pass and returns. The one exception is a start deferred for this exact identity
+    // (deferredFor; r6 pass on ddc974af, A1).
+    ASSERT_TRUE(prewarm.contains(QStringLiteral(
+        "const bool keysDeferredStart = m_dynamicGpuConfigPrewarmSlicer.deferredFor( curveAndBaseDigest );")));
     const int continueOnly = prewarm.indexOf(QRegularExpression(QStringLiteral(
-        "if\\( !mayStartPass\\s*&&\\s*\\(\\s*staleBase\\s*\\|\\|\\s*!m_dynamicGpuConfigPrewarmSlicer\\.continues\\( "
+        "if\\( !mayStartPass && !keysDeferredStart\\s*"
+        "&& \\( staleBase \\|\\| !m_dynamicGpuConfigPrewarmSlicer\\.continues\\( "
         "curveAndBaseDigest, m_dynamicGpuConfigCacheEpoch \\) \\) \\)\\s*\\{\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);\\s*"
         "return;")));
     const QRegularExpressionMatch firstClear = prewarmCacheClearRe().match(prewarm);
@@ -387,12 +394,13 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
 
     // Every early return of the prewarm ends a pass in progress with its done=0 record (r2 pass 1, A4), the continue-only exit
     // included. The deferring exit (r5 pass on afae30e5, A2) ends the cursor too, but keeps the walk stamps it reserves for the
-    // call that keys the pass, so it resets the slicer itself instead of abandonDynamicGpuConfigPrewarmPass (which drops them).
+    // call that keys the pass, so it does not call abandonDynamicGpuConfigPrewarmPass (which drops them): Slicer::deferStart
+    // ends the cursor and records this call as the start of the deferred pass (r6 pass on ddc974af, A2).
     ASSERT_EQ(5, static_cast<int>(prewarm.count(QStringLiteral("abandonDynamicGpuConfigPrewarmPass();"))));
     ASSERT_EQ(6, static_cast<int>(prewarm.count(QStringLiteral("return;"))));
     const QRegularExpressionMatch deferExit = QRegularExpression(QStringLiteral(
         "if\\( staleAction == dynamic_prewarm::StaleBaseAction::Defer \\)\\s*\\{\\s*"
-        "logDynamicGpuConfigPrewarmPasses\\( m_dynamicGpuConfigPrewarmSlicer\\.reset\\(\\) \\);\\s*"
+        "logDynamicGpuConfigPrewarmPasses\\( m_dynamicGpuConfigPrewarmSlicer\\.deferStart\\( curveAndBaseDigest, site, playing, setupMs \\) \\);\\s*"
         "m_dynamicGpuConfigPrewarmStart\\.reserveAhead\\( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm \\);\\s*"
         "return;\\s*\\}")).match(prewarm);
     ASSERT_TRUE(deferExit.hasMatch());
