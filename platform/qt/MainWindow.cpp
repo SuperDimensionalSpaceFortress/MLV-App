@@ -26686,14 +26686,18 @@ void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_pre
     }
 }
 
-// CPU-S1-FS-PLAY-FREEZE-940MS-1: while playing (playbackPolicyActive(), the same test the drawFrame call site uses) each call
-// builds entries for at most dynamic_prewarm::kSliceBudgetMs (plus the one entry in progress) and resumes on the next call, so
+// CPU-S1-FS-PLAY-FREEZE-940MS-1: while playing (Play checked) each call evaluates frames and builds entries for at most
+// dynamic_prewarm::kSliceBudgetMs from its entry (plus the one unit in progress) and resumes on the next call, so
 // the sampler completion lambda no longer blocks the GUI thread for the whole curve (~900 ms on M16-1243) and drawFrame carries
 // the pass on one slice per draw. Frames whose tuple is not built yet take the unchanged on-demand miss path in
 // dynamicLookOverrideForFrame. Not playing: one full pass, as before. Walk order, tuples and cached values are unchanged; the
 // prewarmed digest is set only when a pass completes.
 void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site )
 {
+    // The slice budget runs from HERE, so the base-config lookup and a stale-base cache drop below count against it (adversary
+    // r2 pass 2, A2).
+    QElapsedTimer prewarmClock;
+    prewarmClock.start();
     // Every early return ends a pass in progress (one done=0 record), so a curve that went away or turned ineligible never
     // leaves the cursor behind.
     if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
@@ -26736,20 +26740,27 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // Drop entries of a stale base HERE (the same test dynamicOverrideCacheEntry applies on its first lookup), so the epoch the
     // pass is keyed on already reflects it; otherwise the first build of the slice would clear the cache under the new pass and
     // the next slice would restart it for nothing.
+    // While playing, that drop (it frees up to 256 processing clones) is this call's work: no entry build starts after it once
+    // the budget is spent; the pass is keyed now and the next draw continues it.
+    bool droppedStaleBase = false;
     if( !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen )
     {
         m_dynamicGpuConfigCache.clear();
         ++m_dynamicGpuConfigCacheEpoch;
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
+        droppedStaleBase = true;
     }
     const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
-    QElapsedTimer prewarmClock;
-    prewarmClock.start();
-    const dynamic_prewarm::StepResult step = m_dynamicGpuConfigPrewarmSlicer.step(
+    // Budgeted only while Play is checked (the card's test, the same one dynamicLookOverrideForFrame quantizes on): the paused
+    // draw requested on Stop finishes the pass in one call even when a forced headless playback policy keeps
+    // playbackPolicyActive() true (adversary r2 pass 2, A4).
+    const dynamic_prewarm::StepResult step = m_dynamicGpuConfigPrewarmSlicer.stepFrom(
+        0.0,
+        droppedStaleBase,
         curveAndBaseDigest,
         m_dynamicGpuConfigCacheEpoch,
         site,
-        playbackPolicyActive(),
+        ui->actionPlay->isChecked(),
         totalF,
         maxPrewarm,
         dynamic_prewarm::kSliceBudgetMs,

@@ -44,9 +44,18 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         QStringLiteral("void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site )"),
         QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
     ASSERT_FALSE(prewarm.isEmpty());
-    ASSERT_TRUE(prewarm.contains(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.step(")));
+    ASSERT_TRUE(prewarm.contains(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.stepFrom(")));
     ASSERT_TRUE(prewarm.contains(QStringLiteral("m_dynamicGpuConfigCacheEpoch,")));
-    ASSERT_TRUE(prewarm.contains(QStringLiteral("playbackPolicyActive(),")));
+    // Adversary r2 pass 2: budgeted only while Play is checked (A4: Stop finishes the pass even under a forced playback policy),
+    // and the budget clock starts at the top of the prewarm with a stale-base drop counted as the call's work (A2).
+    ASSERT_TRUE(prewarm.contains(QStringLiteral("ui->actionPlay->isChecked(),")));
+    ASSERT_FALSE(prewarm.contains(QStringLiteral("playbackPolicyActive(),")));
+    const int clockStart = prewarm.indexOf(QStringLiteral("prewarmClock.start();"));
+    const int firstEarlyReturn = prewarm.indexOf(QStringLiteral("return;"));
+    ASSERT_TRUE(clockStart > 0);
+    ASSERT_TRUE(firstEarlyReturn > clockStart);
+    ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
+        "stepFrom\\(\\s*0\\.0,\\s*droppedStaleBase,"))));
     ASSERT_TRUE(prewarm.contains(QStringLiteral("dynamic_prewarm::kSliceBudgetMs,")));
     ASSERT_TRUE(prewarm.contains(QStringLiteral("logDynamicGpuConfigPrewarmPasses( step.endedPasses );")));
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
@@ -127,7 +136,7 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
         QStringLiteral("void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site )"),
         QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
     const int staleClear = prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigCache.front().baseConfigGen != baseGen"));
-    const int stepCall = prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.step("));
+    const int stepCall = prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.stepFrom("));
     ASSERT_TRUE(staleClear > 0);
     ASSERT_TRUE(stepCall > staleClear);
 }

@@ -370,6 +370,78 @@ TEST(LookAssistDynamic, PrewarmCacheHitFramesAndASlowFirstEvaluationStayInsideTh
     }
 }
 
+TEST(LookAssistDynamic, PrewarmPriorWorkOfTheCallCountsAgainstTheBudget)
+{
+    // Adversary r2 pass 2, A2: the caller dropped a stale-base cache (12 ms) before the step. That time counts against the 6 ms
+    // budget and as the call's progress: no build starts, the pass is keyed and active, and the next call continues it from
+    // frame 0. The slice's telemetry includes the 12 ms.
+    Slicer slicer;
+    FakeEnv env;
+    env.nowMs = 12.0; // the clock started at 0 when the caller started its work
+    const StepResult spent = slicer.stepFrom( 0.0, true, 0x8888u, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, kBudgetMs,
+                                              &tupleForFrame, env.build(), env.clock() );
+    ASSERT_FALSE( spent.passComplete );
+    ASSERT_TRUE( env.built.empty() );
+    ASSERT_TRUE( slicer.active() );
+    ASSERT_EQ( 0, slicer.nextFrame() );
+    // Prior work inside the budget leaves the rest of it: 2 ms spent, 4 ms builds -> one build starts (at 2 ms; the next would
+    // start at 6 ms, which is the budget).
+    Slicer partial;
+    FakeEnv penv;
+    penv.nowMs = 2.0;
+    ASSERT_FALSE( partial.stepFrom( 0.0, true, 0x9999u, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, kBudgetMs,
+                                    &tupleForFrame, penv.build(), penv.clock() ).passComplete );
+    ASSERT_EQ( static_cast<size_t>( 1 ), penv.built.size() );
+    // The first call keyed the pass; continuing it (prior work none) builds from frame 0 and the full run equals one pass.
+    bool complete = false;
+    int calls = 1;
+    std::vector<PassStats> ended;
+    while( !complete && calls < 10000 )
+    {
+        const StepResult r = stepOnce( slicer, env, 0x8888u, 1u, true );
+        complete = r.passComplete;
+        ended.insert( ended.end(), r.endedPasses.begin(), r.endedPasses.end() );
+        ++calls;
+    }
+    ASSERT_TRUE( complete );
+    const std::vector<Tuple> reference = singlePassReference( &tupleForFrame );
+    ASSERT_EQ( reference.size(), env.built.size() );
+    for( size_t i = 0; i < reference.size(); ++i )
+    {
+        ASSERT_TRUE( reference[i] == env.built[i] );
+    }
+    ASSERT_EQ( static_cast<size_t>( 1 ), ended.size() );
+    ASSERT_EQ( calls, ended[0].slices );
+    ASSERT_TRUE( ended[0].maxSliceMs >= 12.0 );
+    // A pending tuple (evaluated past the budget) is not built when prior work already spent the next call's budget.
+    Slicer pend;
+    double nowMs = 0.0;
+    int evals = 0;
+    std::vector<Tuple> built;
+    const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+    const Slicer::TupleAt slowFirst = [&nowMs, &evals]( int frame ) {
+        nowMs += ( evals++ < 1 ) ? 7.0 : 0.0;
+        return tupleForFrame( frame );
+    };
+    const Slicer::Build build = [&nowMs, &built]( const Tuple &t ) {
+        nowMs += 4.0;
+        built.push_back( t );
+        return true;
+    };
+    ASSERT_FALSE( pend.step( 0xAAAAu, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, kBudgetMs, slowFirst, build, clock )
+                      .passComplete );
+    ASSERT_TRUE( built.empty() );
+    const double callStart = nowMs;
+    nowMs += 10.0;
+    ASSERT_FALSE( pend.stepFrom( callStart, true, 0xAAAAu, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, kBudgetMs, slowFirst,
+                                 build, clock ).passComplete );
+    ASSERT_TRUE( built.empty() );
+    ASSERT_FALSE( pend.step( 0xAAAAu, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, kBudgetMs, slowFirst, build, clock )
+                      .passComplete );
+    ASSERT_FALSE( built.empty() );
+    ASSERT_TRUE( built.front() == tupleForFrame( 0 ) );
+}
+
 TEST(LookAssistDynamic, PrewarmCallThatDoesNoWorkCountsNoSlice)
 {
     // Adversary A7: a call whose walk has nothing to do records no slice and does not mark the pass as played.

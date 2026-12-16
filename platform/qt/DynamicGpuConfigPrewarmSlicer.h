@@ -96,6 +96,25 @@ public:
                      const Build &build,
                      const Clock &clock )
     {
+        return stepFrom( clock(), false, digest, epoch, site, playing, totalFrames, maxTuples, budgetMs, tupleAt, build, clock );
+    }
+
+    // Same, for a caller that already worked for this call since clock value callStartMs (e.g. dropped a stale cache): that time
+    // counts against the budget and is part of the slice's telemetry; priorWork=true also counts it as the call's progress, so
+    // no unit starts once the budget is spent (the pass is still keyed, and the next call continues it).
+    StepResult stepFrom( double callStartMs,
+                         bool priorWork,
+                         uint64_t digest,
+                         uint64_t epoch,
+                         Site site,
+                         bool playing,
+                         int totalFrames,
+                         size_t maxTuples,
+                         double budgetMs,
+                         const TupleAt &tupleAt,
+                         const Build &build,
+                         const Clock &clock )
+    {
         StepResult result;
         if( m_active && ( m_digest != digest || m_epoch != epoch ) )
         {
@@ -116,19 +135,26 @@ public:
         // A unit of work is one frame evaluation (tupleAt) or one entry build. While playing no unit starts once the budget has
         // elapsed, except the first unit of the call, so every call makes progress and a call can overrun the budget by at most
         // one unit. A tuple whose evaluation ended past the budget is kept and built first by the next call (same walk order).
-        const double sliceStart = clock();
-        int unitsThisSlice = 0;
+        const double sliceStart = callStartMs;
+        int unitsThisSlice = priorWork ? 1 : 0;
         bool stoppedByBudget = false;
         const auto pastBudget = [&]() {
             return playing && unitsThisSlice > 0 && ( clock() - sliceStart ) >= budgetMs;
         };
         if( m_hasPending )
         {
-            m_hasPending = false;
-            ++unitsThisSlice;
-            if( build( m_pending ) ) ++m_stats.built;
+            if( pastBudget() )
+            {
+                stoppedByBudget = true; // prior work spent the budget: the pending tuple waits for the next call
+            }
+            else
+            {
+                m_hasPending = false;
+                ++unitsThisSlice;
+                if( build( m_pending ) ) ++m_stats.built;
+            }
         }
-        while( m_nextFrame < totalFrames && m_seen.size() < maxTuples )
+        while( !stoppedByBudget && m_nextFrame < totalFrames && m_seen.size() < maxTuples )
         {
             if( pastBudget() )
             {
