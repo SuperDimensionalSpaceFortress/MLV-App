@@ -178,6 +178,9 @@ TEST(PlaybackLookaheadPublishedReadyWiring, W3TheProbeAndPruneReadNoSlotStateAnd
     QString probe = renderThreadFunction(QStringLiteral("bool RenderFrameThread::hasReadyPlaybackLookaheadFrame("));
     probe.remove(whitespace);
     ASSERT_FALSE(probe.isEmpty());
+    // pass 2 A2: a loop disabled by #if 0 or a block comment kept the text checks green
+    ASSERT_FALSE(probe.contains(QStringLiteral("#if")));
+    ASSERT_FALSE(probe.contains(QStringLiteral("/*")));
     ASSERT_FALSE(probe.contains(QStringLiteral(".state")));
     ASSERT_FALSE(probe.contains(QStringLiteral("phase3Mode")));
     ASSERT_TRUE(probe.contains(QStringLiteral(
@@ -187,6 +190,10 @@ TEST(PlaybackLookaheadPublishedReadyWiring, W3TheProbeAndPruneReadNoSlotStateAnd
 
     QString prune = renderThreadFunction(QStringLiteral("int RenderFrameThread::prunePlaybackLookaheadOutsideForwardWindow("));
     prune.remove(whitespace);
+    ASSERT_FALSE(prune.contains(QStringLiteral("#if")));
+    ASSERT_FALSE(prune.contains(QStringLiteral("/*")));
+    // pass 2 A3: the queued-request loop erases only a request OUTSIDE the window
+    ASSERT_TRUE(prune.contains(QStringLiteral("&&!playbackFrameWithinLookaheadWindow(it->frameNumber,activePlaybackTarget,")));
     const QString release = QStringLiteral("releaseRetiredPlaybackLookaheadSlotsLocked(activeGeneration);");
     const int at = prune.indexOf(release);
     ASSERT_TRUE(at > 0);
@@ -213,6 +220,23 @@ TEST(PlaybackLookaheadWindowPolicy, A1AnInWindowFrameNearIntMaxIsKept)
     // Reversed cut and target outside the cut use the uncapped forward range.
     ASSERT_TRUE(playbackFrameWithinLookaheadWindow(2147483647u, 2147483645, 5, 1, 3, false));
     ASSERT_TRUE(playbackFrameWithinLookaheadWindow(2147483647u, 2147483646, 0, 10, 2, true));
+    // Pass 2 A4: a frame above INT_MAX is compared as its own value, not a wrapped negative int.
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(2147483648u, 2147483646, 5, 1, 2, false));
+    ASSERT_FALSE(playbackFrameWithinLookaheadWindow(2147483649u, 2147483646, 5, 1, 2, false));
+}
+
+// r2 (adversary pass 2 A1 on 25e5a576): 12-frame clip, cut edited from 1-12 to 9-10 mid-play (0-based 8..9) while frame 10
+// sat published in the only slot. The target (8) is inside the new cut and frame 10 is outside it, so the enqueue would never
+// have queued it: it is stale and the prune must release it, with Loop on or off. A target outside the cut keeps the uncapped
+// forward range.
+TEST(PlaybackLookaheadWindowPolicy, A1Pass2AFrameOutsideTheCutOfAnInCutTargetIsReleased)
+{
+    ASSERT_FALSE(playbackFrameWithinLookaheadWindow(10u, 8, 8, 9, 2, true));
+    ASSERT_FALSE(playbackFrameWithinLookaheadWindow(10u, 8, 8, 9, 2, false));
+    ASSERT_FALSE(playbackFrameWithinLookaheadWindow(7u, 8, 8, 9, 2, true));
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(9u, 8, 8, 9, 2, false));
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(8u, 9, 8, 9, 2, true));
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(11u, 10, 8, 9, 2, false));
 }
 
 namespace
@@ -227,7 +251,9 @@ bool lookaheadWindowOracle(int64_t frame, int64_t target, int64_t cutInFrame, in
     const bool reversed = cutOutFrame < cutInFrame;
     const int64_t cutIn = std::max<int64_t>(0, cutInFrame);
     const int64_t cutOut = std::max<int64_t>(cutIn, cutOutFrame);
-    const bool uncapped = reversed || target < cutIn || target > cutOut || frame < cutIn || frame > cutOut;
+    const bool uncapped = reversed || target < cutIn || target > cutOut;
+    // With the target inside the cut, the enqueue never queues a frame outside it (pass 2 A1), so such a frame is stale.
+    if (!uncapped && (frame < cutIn || frame > cutOut)) return false;
     for (int64_t step = 0; step <= depth; ++step) {
         int64_t at = target + step;
         if (!uncapped) {

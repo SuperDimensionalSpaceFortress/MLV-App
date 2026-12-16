@@ -87,12 +87,17 @@ inline bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
 
     const int64_t cutIn = std::max<int64_t>( 0, cutInFrame );
     const int64_t cutOut = std::max<int64_t>( cutIn, cutOutFrame );
-    if( target < cutIn || target > cutOut
-     || frame < cutIn || frame > cutOut )
+    if( target < cutIn || target > cutOut )
     {
         return frame >= target
             && frame <= target + depth;
     }
+    // r2 (adversary pass 2 A1 on 25e5a576): with the target inside the cut, the lookahead enqueue (MainWindow.cpp
+    // queuePlaybackLookaheadRequests) never queues a frame outside it -- it stops at the cut-out without Loop and wraps to the
+    // cut-in with Loop -- so a frame outside the cut is stale (the cut was edited mid-play). It used to read as in-window
+    // through the uncapped forward range, and a published Idle slot there was never released: with one frame slot the next
+    // target could not render.
+    if( frame < cutIn || frame > cutOut ) return false;
 
     if( !loopEnabled )
     {
