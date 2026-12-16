@@ -43,9 +43,12 @@ def read_tags(path):
     file_size = path.stat().st_size
     with path.open('rb') as f:
         buf = f.read(65536)
-    require(buf[:4] == b'II*\x00', 'DNG byte order or header')
+    require(len(buf) >= 8 and buf[:4] == b'II*\x00', 'DNG byte order or header')
     table, = struct.unpack_from('<I', buf, 4)
+    require(8 <= table and table + 2 <= len(buf), 'truncated DNG IFD')
     count, = struct.unpack_from('<H', buf, table)
+    ifd_end = table + 2 + 12 * count + 4
+    require(ifd_end <= len(buf), 'truncated DNG IFD')
     # Match dng.c's IFD types even when all the signed numerators are positive.
     layout = {50730: (10, 1), 50728: (5, 3), 50718: (5, 2)}
     tags = {}
