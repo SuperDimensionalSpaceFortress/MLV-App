@@ -706,7 +706,7 @@ function Get-VenueGeneratorContractSet {
         $wall = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow })
         $capLeft = $cap - $el
         # r6 (3c75e363 A2): the caller's absolute monotonic end is part of the bound (not the deadline), read against the same timestamp
-        if ($MonoEndTimestamp -gt 0) { $capLeft = [Math]::Min($capLeft, ($MonoEndTimestamp - $ts) / [double][Diagnostics.Stopwatch]::Frequency) }
+        if ($MonoEndTimestamp -gt 0) { $capLeft = [Math]::Min([double]$capLeft, ($MonoEndTimestamp - $ts) / [double][Diagnostics.Stopwatch]::Frequency) }
         $dlLeft = $(if ($null -ne $dl) { ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
         $left = [Math]::Min($capLeft, $dlLeft)
         $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $left) * [Diagnostics.Stopwatch]::Frequency) })
