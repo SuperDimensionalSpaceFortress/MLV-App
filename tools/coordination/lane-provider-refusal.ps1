@@ -1007,6 +1007,11 @@ $script:LANE_ROLLOUT_LOOKUP_TEST_PRELUDE = $null
 # elapsed milliseconds of the termination grace at $point ('tree', 'tree-reap', 'single', 'single-wait', 'single-reap').
 # Never read from the environment.
 $script:LANE_BOUNDED_CHILD_GRACE_CLOCK_HOOK = $null
+# NARROWED-1 r5 (hosted CI job 153444396386) test seam, in-process only: a [Threading.ManualResetEventSlim] the queued
+# start waits on AFTER its deadline check and BEFORE Process.Start (a Process.Start that blocks). A test holds it to keep a
+# start running past the caller's wait without racing the wall clock. Read once, when the start is queued. Never read
+# from the environment.
+$script:LANE_BOUNDED_CHILD_START_GATE = $null
 # NARROWED-1 r2 (adversary pass 2 A2): a call that ends this long past TimeoutMs + the grace is recorded (scheduling
 # noise below it is not).
 $script:LANE_BOUNDED_CHILD_OVERRUN_SLACK_MS = 250
@@ -1088,7 +1093,12 @@ function Start-LaneBoundedChildProcess {
         [Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Stopwatch, [Parameter(Mandatory)][double]$UntilMs)
     $x = [System.Linq.Expressions.Expression]
     $start = $x::Call([System.Diagnostics.Process].GetMethod('Start', [Type[]]@([System.Diagnostics.ProcessStartInfo])), $x::Constant($StartInfo))
-    $now = $x::Property($x::Property($x::Constant($Stopwatch), 'Elapsed'), 'TotalMilliseconds')
+    $gate = $script:LANE_BOUNDED_CHILD_START_GATE
+    if ($null -ne $gate) {
+        $gate = [System.Threading.ManualResetEventSlim]$gate
+        $start = $x::Block($x::Call($x::Constant($gate), [System.Threading.ManualResetEventSlim].GetMethod('Wait', [Type]::EmptyTypes)), $start)
+    }
+    $now =$x::Property($x::Property($x::Constant($Stopwatch), 'Elapsed'), 'TotalMilliseconds')
     $gated = $x::Condition($x::LessThan($now, $x::Constant($UntilMs)), $start, $x::Constant($null, [System.Diagnostics.Process]))
     $task = [System.Threading.Tasks.Task[System.Diagnostics.Process]]::new($x::Lambda([Func[System.Diagnostics.Process]], $gated).Compile())
     $task.Start()

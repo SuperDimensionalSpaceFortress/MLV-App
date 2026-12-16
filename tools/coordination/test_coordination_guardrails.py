@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -3805,21 +3806,26 @@ def test_nr1_r2_a2_cleanup_gets_only_what_is_left_of_the_callers_bound(tmp_path)
 def test_nr1_r2_a2_a_start_that_outlives_the_deadline_is_not_waited_for(tmp_path):
     # r2 pass 1 A2 (Process.Start blocks): the start is waited for only for what is left of the deadline; a start still
     # running then is recorded, the call returns null at once, and the child is killed when its start returns.
+    # r5 (same race as hosted CI job 153444396386): a fast runner finished the start before Wait(0), so the start-overran
+    # path was never proven and the assertion allowed either path. The start gate now holds Process.Start until the call
+    # has returned, and the entry must be start-overran.
     pid_file = tmp_path / "r2-start.pid"
     line = _nr1_pwsh(tmp_path, "r2-a2-start.ps1", (
         f". '{REFUSAL_HELPER}'\n"
         "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait' -or $point -ceq 'started') { 1e9 } else { $realMs } }\n"
+        "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate\n"
         f"$cmd = \"[IO.File]::WriteAllText('{pid_file}', [string]`$PID); Start-Sleep 60\"\n"
         "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
-        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', $cmd) -StdinText '' -TimeoutMs 3000 3>$null\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', $cmd) -StdinText '' -TimeoutMs 600000 3>$null\n"
         "$ms = $sw.ElapsedMilliseconds\n"
+        "$gate.Set()\n"
         "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | ForEach-Object { $_.Reason })\n"
         "$deadline = [Diagnostics.Stopwatch]::StartNew(); $alive = $true\n"
         f"while ($deadline.ElapsedMilliseconds -lt 8000) {{ if (Test-Path '{pid_file}') {{ $cp = [int](Get-Content '{pid_file}'); if ($null -eq (Get-Process -Id $cp -ErrorAction SilentlyContinue)) {{ $alive = $false; break }} }} elseif ($deadline.ElapsedMilliseconds -gt 4000) {{ $alive = $false; break }}; [Threading.Thread]::Sleep(100) }}\n"
         "'R=' + [string]($null -eq $r) + '|MS=' + $ms + '|U=' + ($u -join ',') + '|ALIVE=' + $alive\n"))
     f = dict(kv.split("=", 1) for kv in line.split("|"))
     assert f["R"] == "True" and f["ALIVE"] == "False", line
-    assert "start-overran" in f["U"].split(",") or "process-survived-kill" not in f["U"].split(","), line
+    assert f["U"] == "start-overran", line
     assert int(f["MS"]) <= 2000 + 250, line
 
 
@@ -3909,16 +3915,87 @@ def test_nr1_r2p2_a1_a_start_that_begins_after_the_deadline_launches_nothing(tmp
 def test_nr1_r2p2_a1_a_late_start_is_recorded_with_its_real_pid(tmp_path):
     # pass 2 A1: a start still running at the deadline was recorded as pid=0 with no handle. The entry now resolves the
     # child's pid (and keeps its handle) once the start returns.
+    # r5 (hosted CI job 153444396386, R=True|N=0): the start was only ASSUMED to be still running when Wait(0) ran; a fast
+    # runner finished Process.Start first and the call took the ordinary path. The start gate now holds Process.Start
+    # until the call has returned, so the late path is taken every time; PRE proves the entry held pid 0 before the
+    # release. The 600 s deadline keeps the start's own deadline check (real clock) out of reach of a slow pool thread.
     line = _nr1_pwsh(tmp_path, "p2-a1-pid.ps1", (
         f". '{REFUSAL_HELPER}'\n"
         "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait') { 1e9 } else { $realMs } }\n"
-        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 3000 3>$null\n"
+        "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null\n"
         "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+        "$pre = if ($u.Count -eq 1) { [int]$u[0].Pid } else { -1 }\n"
+        "$gate.Set()\n"
         "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt 10000 -and $u.Count -eq 1 -and [int]$u[0].Pid -eq 0) { [Threading.Thread]::Sleep(100) }\n"
         "$pidNow = if ($u.Count -eq 1) { [int]$u[0].Pid } else { -1 }\n"
         "$owned = ($u.Count -eq 1) -and ($null -ne $u[0].Process)\n"
-        "'R=' + [string]($null -eq $r) + '|N=' + $u.Count + '|REASON=' + $(if ($u.Count) { $u[0].Reason }) + '|PID=' + [string]($pidNow -gt 0) + '|OWNED=' + $owned\n"))
-    assert line == "R=True|N=1|REASON=start-overran|PID=True|OWNED=True", line
+        "$dead = $owned -and $u[0].Process.WaitForExit(10000)\n"
+        "'R=' + [string]($null -eq $r) + '|PRE=' + $pre + '|N=' + $u.Count + '|REASON=' + $(if ($u.Count) { $u[0].Reason }) + '|PID=' + [string]($pidNow -gt 0) + '|OWNED=' + $owned + '|DEAD=' + $dead\n"))
+    assert line == "R=True|PRE=0|N=1|REASON=start-overran|PID=True|OWNED=True|DEAD=True", line
+
+
+_R5_START_SWEEP_PS = r"""
+. 'HELPER'
+# Time stands still at $script:fakeMs after the start: every clock read but 'start' returns it.
+$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point)
+    if ($point -ceq 'start') { return $realMs }
+    if ($point -ceq 'start-wait' -and $script:mode -ceq 'done') {
+        $t = $startTask   # Invoke-LaneBoundedChild's local, by PowerShell's dynamic scope
+        if ($null -eq $t) { throw 'no startTask in scope' }
+        if (-not $t.Wait(30000) -or $null -eq $t.Result) { throw 'the start did not launch' }
+        $script:seenPid = [int]$t.Result.Id
+    }
+    return $script:fakeMs }
+$rows = foreach ($sv in @(SWEEP)) {
+    foreach ($mode in @('held', 'done')) {
+        $script:fakeMs = [double]$sv; $script:mode = $mode; $script:seenPid = 0
+        $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Clear()
+        $gate = [Threading.ManualResetEventSlim]::new($mode -cne 'held')
+        $script:LANE_BOUNDED_CHILD_START_GATE = $gate
+        $r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null
+        $script:LANE_BOUNDED_CHILD_START_GATE = $null
+        $late = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | Where-Object { $_.Reason -ceq 'start-overran' })
+        $pre = if ($late.Count -eq 1) { [int]$late[0].Pid } else { -1 }
+        $gate.Set()
+        $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt 10000 -and $late.Count -eq 1 -and [int]$late[0].Pid -eq 0) { [Threading.Thread]::Sleep(50) }
+        $childPid = if ($late.Count -eq 1) { [int]$late[0].Pid } else { $script:seenPid }
+        $dead = $false
+        if ($late.Count -eq 1 -and $null -ne $late[0].Process) { $dead = $late[0].Process.WaitForExit(10000) }
+        elseif ($childPid -gt 0) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt 10000 -and $null -ne (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) { [Threading.Thread]::Sleep(50) }
+            $dead = $null -eq (Get-Process -Id $childPid -ErrorAction SilentlyContinue)
+        }
+        $reasons = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | ForEach-Object { [string]$_.Reason } | Sort-Object) -join '+'
+        '{0}:{1}=R{2},{3},PRE{4},PID{5},DEAD{6}' -f $sv, $mode, [int]($null -eq $r), $(if ($reasons) { $reasons } else { '-' }),
+            $pre, [int]($childPid -gt 0), [int]$dead
+    }
+}
+$rows -join ';'
+"""
+
+
+def test_nr1_r5_start_sweep_across_the_deadline_never_loses_the_child(tmp_path):
+    # r5 TIMING_SWEEP (hosted CI job 153444396386): the clock reading after the start (every point but 'start') swept
+    # across the 600 s deadline (100, 10, 1 and 0.5 ms before it; on it; 0.5 and 1 ms after it) and across the overrun
+    # bound, deadline + 2000 ms grace + 250 ms slack (1 ms before it; on it; 0.5 and 1 ms after it; far past it), against
+    # both extremes of the work inside the wait, Process.Start: HELD past the wait by the start gate (the slowest start),
+    # or DONE before the wait runs (the fastest; the hook waits for the start task). Every row returns null and leaves no
+    # live child. A held start is the one start-overran entry, pid 0 until the release and its real pid after it; a done
+    # start is reaped by the call itself. Past the overrun bound, and only there, a deadline-overrun entry is added. The
+    # fake clock and the gate decide each row, never the wall clock.
+    sweep = ("599900", "599990", "599999", "599999.5", "600000", "600000.5", "600001",
+             "602249", "602250", "602250.5", "602251", "1e9")
+    got = _nr1_pwsh(tmp_path, "r5-sweep.ps1", _R5_START_SWEEP_PS.replace("HELPER", str(REFUSAL_HELPER))
+                    .replace("SWEEP", ", ".join(f"'{s}'" for s in sweep)))
+    want = {}
+    for s in sweep:
+        over = "deadline-overrun" if Fraction(s) > 600000 + 2000 + 250 else ""
+        held = "+".join(x for x in (over, "start-overran") if x)
+        want[f"{s}:held"] = f"R1,{held},PRE0,PID1,DEAD1"
+        want[f"{s}:done"] = f"R1,{over or '-'},PRE-1,PID1,DEAD1"
+    assert dict(r.split("=", 1) for r in got.split(";")) == want, got
 
 
 def test_nr1_r2p2_a2_cleanup_reads_the_callers_clock_on_entry(tmp_path):
