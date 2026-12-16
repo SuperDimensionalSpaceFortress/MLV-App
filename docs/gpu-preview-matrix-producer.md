@@ -54,8 +54,13 @@ syncs the challenge under a private staging name, checks both again, and only th
 name with one atomic rename that never replaces an existing challenge and never makes a second
 name of the file (OWNER-FOOTAGE-NO-HARDLINK-1). On Windows the rename itself refuses an existing
 name; elsewhere the name is first claimed with an exclusive create, and the staging file is
-renamed over that claim. A failed write never leaves a challenge, and a failed rename withdraws
-the claim, so a retry starts clean. A staging file left by a crash is an unknown evidence entry, which
+renamed over that claim. A failed write never leaves a challenge, and any failure after the claim
+exists (the close of the claim, the rename, a late result) withdraws it, so a retry starts clean.
+A withdrawal that itself fails is refused as `CLAIM_NOT_WITHDRAWN` and names the file still there;
+it is never swallowed. Whether `result.json`, the session's evidence or the challenge name exists is
+read by `lstat`: only a missing name is absence, and any other error (`EIO`, `EACCES`) is refused as
+`FRESHNESS_UNREADABLE`, before the stage is written and again after the publish (which withdraws the
+challenge). A staging file left by a crash is an unknown evidence entry, which
 `assemble` refuses. The challenge also binds the request directory (as a hash, never a path), so
 a copy challenged under another state root with byte-identical request files does not verify.
 

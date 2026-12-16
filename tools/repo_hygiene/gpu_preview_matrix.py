@@ -430,7 +430,8 @@ def _registry_shape(registry: dict) -> None:
                "CONSENT_NOT_COMMITTED", "a consent record is null, not exactly the record keys, or not timestamped")
 
 
-UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})")
+# RFC 3339 time-numoffset: hours 00-23, minutes 00-59 (fromisoformat alone would normalise "+00:60" to "+01:00")
+UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 
 
 def _timestamp(value) -> bool:
@@ -814,6 +815,20 @@ def _unchanged_tail(session: dict) -> None:
         refuse(other == ident, "UNCHANGED_IMAGE", f"{session['name']} frames {other} and {ident} share one image")
 
 
+def _census_conflicts(sessions: list[dict]) -> set[str]:
+    """The names of every session that reports a digest which any session reports for another frame identity. The whole
+    census is collected first, so the answer never depends on the order of the sessions."""
+    idents: dict[str, set[str]] = {}
+    users: dict[str, set[str]] = {}
+    for session in sessions:
+        for ev in session["events"]:
+            if ev.get("kind") == "present":
+                sha = ev["digest"]["sha256"]
+                idents.setdefault(sha, set()).add(f"{ev['clip']}:{ev['frame']}")
+                users.setdefault(sha, set()).add(session["name"])
+    return {name for sha, names in users.items() if len(idents[sha]) > 1 for name in names}
+
+
 def _shape(exc: Exception) -> Refusal:
     return exc if isinstance(exc, Refusal) else Refusal("BAD_EVIDENCE", f"malformed evidence ({type(exc).__name__})")
 
@@ -856,15 +871,7 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
             continue
         valid.append((session, phases))
     # one image, one frame identity, across every process of the venue (not only within a file)
-    owner: dict[str, tuple[str, str]] = {}
-    conflicted: set[str] = set()
-    for session, _ in valid:
-        for ev in session["events"]:
-            if ev.get("kind") == "present":
-                ident = f"{ev['clip']}:{ev['frame']}"
-                first = owner.setdefault(ev["digest"]["sha256"], (ident, session["name"]))
-                if first[0] != ident:
-                    conflicted.update((first[1], session["name"]))
+    conflicted = _census_conflicts([session for session, _ in valid])
     for session, phases in valid:
         if session["name"] in conflicted:
             refusals.append({"session": session["name"], "code": "UNCHANGED_IMAGE",
@@ -1075,6 +1082,31 @@ def _challenge_path(evidence: Path, session: str) -> Path:
     return evidence / (session + CHALLENGE_SUFFIX)
 
 
+def _present(path: Path, what: str) -> bool:
+    """Whether an entry exists, by lstat. Only a missing name (or a missing directory above it) is absence: any other
+    error leaves the question unanswered, and an unanswered freshness question is a refusal, never "absent"."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError) as exc:
+        raise Refusal("FRESHNESS_UNREADABLE", f"cannot tell whether {what} exists "
+                                              f"({type(exc).__name__}, errno={getattr(exc, 'errno', None)})") from None
+    return True
+
+
+def _withdraw(path: Path, session: str, why: str) -> None:
+    """Remove the challenge name this issuer made. A name that cannot be removed is reported, never swallowed: the
+    refusal says the file is still there."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise Refusal("CLAIM_NOT_WITHDRAWN", f"{session}: the challenge file this issue made could not be removed "
+                                             f"(errno={exc.errno}) after {why}; remove it before issuing again") from None
+
+
 def request_instance(request: Path) -> str:
     """Which request a challenge was issued for, beyond its bytes: two scanner state roots can hold byte-identical
     request.json and binding.json, so the challenge also binds the resolved request directory (as a hash: no path is
@@ -1106,9 +1138,9 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     _, _, request_sha, binding_sha = load_binding(request)
 
     def late() -> str | None:
-        if os.path.lexists(request / "result.json"):
+        if _present(request / "result.json", "the request's result"):
             return "the request has a result"
-        if os.path.lexists(real / session):
+        if _present(real / session, f"the evidence of {session}"):
             return f"{session} already has evidence"
         return None
 
@@ -1121,7 +1153,8 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     doc = {"schema": CHALLENGE_SCHEMA, "session": session, "nonce": nonce, "request_sha256": request_sha,
            "binding_sha256": binding_sha, "request_dir_sha256": request_instance(request)}
     path = _challenge_path(real, session)
-    refuse(not os.path.lexists(path), "BAD_EVIDENCE", f"{session} was already issued a challenge")
+    refuse(not _present(path, f"the challenge of {session}"), "BAD_EVIDENCE",
+           f"{session} was already issued a challenge")
     # a staging file an earlier failed issue left behind is removed first; if it cannot be, nothing is issued
     for leftover in real.iterdir():
         if leftover.name.startswith("." + session + ".") and leftover.name.endswith(".issuing"):
@@ -1148,26 +1181,28 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
             if os.name == "nt":
                 os.rename(staging, path)          # refuses an existing destination on Windows
             else:
-                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644))
-                claimed = True
+                claim = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                claimed = True                    # the name exists from here on, whether or not the close reports it
+                os.close(claim)
                 os.replace(staging, path)         # atomic over this issuer's own claim
             published = True
         except FileExistsError:
             raise Refusal("BAD_EVIDENCE", f"{session} was already issued a challenge") from None
-    except BaseException:
+    except BaseException as exc:
         with contextlib.suppress(OSError):
             os.unlink(staging)
         if claimed and not published:
             # the rename did not happen, so the name still holds this issuer's empty claim: withdraw it
-            with contextlib.suppress(OSError):
-                os.unlink(path)
+            _withdraw(path, session, type(exc).__name__)
         raise
-    why = late()
-    if why is not None:
-        # a result or the session's evidence appeared in the instant of the link: withdraw the challenge
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        raise Refusal("LATE_CHALLENGE", f"while the challenge was issued: {why}")
+    try:
+        why = late()
+        refuse(why is None, "LATE_CHALLENGE", f"while the challenge was issued: {why}")
+    except Refusal:
+        # a result or the session's evidence appeared in the instant of the publish, or its freshness cannot be read:
+        # the challenge is withdrawn, and a withdrawal that fails is itself the refusal
+        _withdraw(path, session, "a late result or unreadable freshness")
+        raise
     return nonce
 
 
