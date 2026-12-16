@@ -3080,7 +3080,9 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         ]
         good = [ok, {"metric": "m", "op": "gt", "value": 0}, {"metric": "m", "op": "ge", "value": 1.5}, {"metric": "m", "op": "lt", "value": -3},
                 {"metric": "m", "op": "le", "value": 0.25}, {"metric": "m", "op": "eq", "value": "x"}, {"metric": "m", "op": "ne", "value": 3},
-                {"metric": "m", "op": "ne", "value": False}, {"metric": "m", "op": "eq", "value": ""}]
+                {"metric": "m", "op": "ne", "value": False}, {"metric": "m", "op": "eq", "value": ""},
+                # pass 4 (adversary A1 on 0aa9073e): ConvertFrom-Json reads a date-shaped string as [DateTime]; it is still a string value for eq|ne
+                {"metric": "backend", "op": "ne", "value": "2026-11-01T01:30:00-05:00"}, {"metric": "m", "op": "eq", "value": "2026-11-01"}]
         rows = [(spec(c), "'cpu'") for c in bad] + [(spec(ok, c), "'cpu'") for c in bad] + [(spec(c), "'cpu'") for c in good] + [(spec(*good), "''")]
         want = ["NO_SUPPLEMENTARY_CRITERIA"] * (2 * len(bad)) + ["NONE"] * (len(good) + 1)
         self.assertEqual(self._skip_many(rows), want)

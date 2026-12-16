@@ -924,16 +924,19 @@ function Get-VenueSupplementarySpecSkip {
     # r1 (adversary A3 on a08e84db): the block is a JSON LIST of criterion objects ([] is the informational list). null, a scalar, an object or a list holding a non-object
     # ([null]) is no criteria list: Test-DvCriteria drops the nulls and would grade such a leg informational, so it is never offered (and takes no claim or probe)
     if ($block.Value -isnot [array] -or @($block.Value | Where-Object { $_ -isnot [System.Management.Automation.PSCustomObject] }).Count -gt 0) { return 'NO_SUPPLEMENTARY_CRITERIA' }
-    # r1 continuation (adversary A2 on 671d374b): each object must be a criterion Test-DvCriteria can grade. A missing value read as 0 and passed `gt`; an object value threw
-    # in its [double] conversion after the claim and probe. A criterion is {metric: non-blank string, op: eq|ne|gt|ge|lt|le, value: present}, where value is a number for
-    # gt|ge|lt|le and a string, boolean or number for eq|ne (the shapes every committed spec uses). Anything else is no criteria list.
+    # r1 continuation (adversary A2 on 671d374b): each object must be a well-formed criterion. A missing value read as 0 and passed `gt`; an object value threw in
+    # Test-DvCriteria's [double] conversion after the claim and probe. A criterion is {metric: non-blank string, op: eq|ne|gt|ge|lt|le, value: present}, where value is a
+    # number for gt|ge|lt|le and any JSON scalar for eq|ne. Anything else is no criteria list. This checks the SPEC's side only: whether the captured metric is a number is
+    # runtime data the grader owns (an ordered op on a metric the job writes as text fails there exactly as it did on base, and as an acceptance criterion does).
+    # Pass 4 (adversary A1 on 0aa9073e): ConvertFrom-Json reads a date-shaped string as [DateTime], so eq|ne refuse only a non-scalar (null, an object, a list) and
+    # never list the scalar types.
     foreach ($c in @($block.Value)) {
         $m = $c.PSObject.Properties['metric']; $o = $c.PSObject.Properties['op']; $v = $c.PSObject.Properties['value']
         if ($null -eq $m -or $m.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v -or $null -eq $v.Value) { return 'NO_SUPPLEMENTARY_CRITERIA' }
         $num = ($v.Value -is [int] -or $v.Value -is [long] -or $v.Value -is [double] -or $v.Value -is [decimal] -or $v.Value -is [System.Numerics.BigInteger])
         # [Array]::IndexOf compares strings ordinally (-cin would compare by culture, as A1 found for the backend)
         if ([Array]::IndexOf([string[]]@('gt', 'ge', 'lt', 'le'), [string]$o.Value) -ge 0) { if (-not $num) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
-        elseif ([Array]::IndexOf([string[]]@('eq', 'ne'), [string]$o.Value) -ge 0) { if (-not ($num -or $v.Value -is [string] -or $v.Value -is [bool])) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+        elseif ([Array]::IndexOf([string[]]@('eq', 'ne'), [string]$o.Value) -ge 0) { if ($v.Value -is [System.Management.Automation.PSCustomObject] -or ($v.Value -is [System.Collections.IEnumerable] -and $v.Value -isnot [string])) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
         else { return 'NO_SUPPLEMENTARY_CRITERIA' }
     }
     $null
