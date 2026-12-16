@@ -18223,6 +18223,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
     ReceiptApplier::DynamicLookAssistFrameState avfDynamicState;
 
     //Encoder frames
+    bool avfJobFailed = false;
     for( uint64_t frame = ( m_exportQueue.first()->cutIn() - 1 ); frame < m_exportQueue.first()->cutOut(); frame++ )
     {
         if( avfDynamicActive )
@@ -18238,6 +18239,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                     avfDynamicActive, m_pProcessingObject );
                 if( !getMlvProcessedFrame8WithStatus( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() ) )
                 {
+                    avfJobFailed = true;
                     m_exportFailed = true;
                     break;
                 }
@@ -18269,6 +18271,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                     avfDynamicActive, m_pProcessingObject );
                 if( !getMlvProcessedFrame16WithStatus( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() ) )
                 {
+                    avfJobFailed = true;
                     m_exportFailed = true;
                     break;
                 }
@@ -18314,7 +18317,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
     freeAVEncoder(encoder);
 
     //Audio
-    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed && !m_exportFailed )
+    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed && !avfJobFailed )
     {
         QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
         writeMlvAudioToWaveCut( m_pMlvObject, wavFileName.toUtf8().data(), m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut() );
@@ -33785,11 +33788,13 @@ void MainWindow::exportHandler( void )
                 return;
             }
             case ExportOpenFailureAction::ReportAndSkipJob:
+                m_exportFailed = true;
                 QMessageBox::warning( this, tr( "Export" ),
                                       tr( "%1 was not exported: playback was still preparing a frame." )
                                       .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() ) );
                 break;
             case ExportOpenFailureAction::SkipCorruptJob:
+                m_exportFailed = true;
                 break;
             }
             m_exportOpenAbortRetries = 0;
@@ -35185,21 +35190,22 @@ void MainWindow::notePlaybackSmokePainted( uint64_t serial )
                 if( committed.image.isNull() )
                 {
                     // Defer grab out of paintGL() so GPU window readback never re-enters paintGL() or self-deadlocks g_activeMutex.
-                    QTimer::singleShot( 0, this, [this, committed, i, paintElapsedMs]() mutable {
+                    QTimer::singleShot( 0, this, [this, committed, i]() mutable {
                         QString grabbedSource;
                         QString grabbedReason;
                         quint64 grabbedSerial = committed.serial;
                         double grabbedMs = 0.0;
+                        const qint64 grabElapsedMs = m_contactSheetCaptureClock.elapsed();
                         const bool frameOk = grabContactSheetFrameImage(
                             &committed.image, &grabbedSource, &grabbedReason,
-                            &grabbedSerial, &grabbedMs, paintElapsedMs );
+                            &grabbedSerial, &grabbedMs, grabElapsedMs );
                         if( frameOk )
                         {
                             committed.serial = grabbedSerial;
                             committed.grabMs = grabbedMs;
-                            committed.grabElapsedMs = paintElapsedMs;
+                            committed.grabElapsedMs = grabElapsedMs;
                             committed.sidecar.insert( QStringLiteral("serial"), static_cast<double>( grabbedSerial ) );
-                            committed.sidecar.insert( QStringLiteral("elapsed_ms"), static_cast<double>( paintElapsedMs ) );
+                            committed.sidecar.insert( QStringLiteral("elapsed_ms"), static_cast<double>( grabElapsedMs ) );
                             committed.sidecar.insert( QStringLiteral("grab_ms"), grabbedMs );
                             committed.sidecar.insert( QStringLiteral("texture_source"), grabbedSource );
                             committed.sidecar.insert( QStringLiteral("index"), i );
