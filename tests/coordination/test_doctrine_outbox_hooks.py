@@ -1903,8 +1903,8 @@ def _git_bool_true_or_unknown(value: str | None) -> bool:
     git_config_bool reads as false: false, no, off, the empty string, or an integer that is zero (C whitespace, as strtoimax skips
     it, then an optional sign, 0x hex or decimal digits, an optional k/m/g unit: adversary 0ef79dc9 A7). Anything git refuses
     to read reads as true here: unknown is never "not a promisor" (A5)."""
-    if value is None:
-        return True
+    if value is None or not value.isascii():
+        return True   # git compares ASCII only: a non-ASCII value (`0` + U+212A KELVIN SIGN) is one it refuses (dace482c A7)
     v = value.lower()
     if v in ("false", "no", "off", ""):
         return False
@@ -1913,9 +1913,27 @@ def _git_bool_true_or_unknown(value: str | None) -> bool:
 
 
 def _config_records(listing_z: str) -> list[tuple[str, str, str]]:
-    """(key lower-cased, "\\n" or "" for a key with no value, value) for each record of `git config --list -z`: records end in NUL
+    """(key as git prints it, "\\n" or "" for a key with no value, value) for each record of `git config --list -z`: records end in NUL
     and a key ends at the first LF, so a value holding a line feed stays one record (adversary 0ef79dc9 A6)."""
-    return [(k.lower(), s, v) for k, s, v in (record.partition("\n") for record in listing_z.split("\0") if record)]
+    # git prints the section and the name lower-cased and keeps a subsection's case (`remote.Origin.fetch` is not origin's:
+    # adversary dace482c A5), so the key is taken as printed
+    return [(k, s, v) for k, s, v in (record.partition("\n") for record in listing_z.split("\0") if record)]
+
+
+def _ref_stored(clone: str, run_git, ref: str) -> bool:
+    """Whether the files backend stores `ref` at all, readable or not: a loose file, or a packed-refs row naming it. for-each-ref
+    drops a broken ref (`not-a-sha`) silently, so its absence there is not absence (adversary dace482c A6)."""
+    for path in (ref, "packed-refs"):
+        where = (run_git(clone, "rev-parse", "--git-path", path) or "").strip()
+        if not where:
+            continue
+        stored = Path(where) if Path(where).is_absolute() else Path(clone) / where
+        if path == ref and stored.is_file():
+            return True
+        if path == "packed-refs" and stored.is_file() and any(
+                row.rstrip("\r").endswith(f" {ref}") for row in stored.read_text(encoding="utf-8", errors="replace").split("\n")):
+            return True
+    return False
 
 
 def _partial_clone_rows(records: list[tuple[str, str, str]]) -> list[str]:
@@ -1926,9 +1944,10 @@ def _partial_clone_rows(records: list[tuple[str, str, str]]) -> list[str]:
 
 
 def _bus_git(clone: str, *args: str) -> str | None:
-    """stdout of one read-only git command in the bus clone (LF), or None when git fails: unread is never empty."""
+    """stdout of one read-only git command in the bus clone (LF), or None when git fails: unread is never empty. A byte that is not
+    UTF-8 reads as U+FFFD, as the bus validator (Node) and the drain's text reader read it (adversary dace482c A9)."""
     proc = subprocess.run(["git", "-C", clone, *args], capture_output=True, env=_bus_git_env())
-    return proc.stdout.decode("utf-8").replace("\r\n", "\n") if proc.returncode == 0 else None
+    return proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n") if proc.returncode == 0 else None
 
 
 def bus_first_added(log_text: str, ws: str) -> dict[str, str]:
@@ -1997,7 +2016,8 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     present = refs.split()
     # any remote.origin.* key is an origin remote, a fetch-only one included (adversary 0ef79dc9 A8)
     has_origin = (any(k.startswith("remote.origin.") for k, _s, _v in config_rows) or "refs/remotes/origin/master" in present
-                  or run_git(clone, "symbolic-ref", "--quiet", "refs/remotes/origin/master") is not None)
+                  or run_git(clone, "symbolic-ref", "--quiet", "refs/remotes/origin/master") is not None
+                  or _ref_stored(clone, run_git, "refs/remotes/origin/master"))
     ref = "refs/remotes/origin/master" if has_origin else next((r for r in ("refs/heads/master",) if r in present), "")
     assert ref, f"FACTORY_BUS_CLONE={clone!r}: neither origin/master nor master resolves; unread is not empty"
     tip = (run_git(clone, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
@@ -2005,6 +2025,11 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     # the tip replaces the snapshot only when it is at least as new (A6)
     assert run_git(clone, "merge-base", "--is-ancestor", meta["bus_sha"], tip) is not None, (
         f"FACTORY_BUS_CLONE={clone!r}: its tip {tip[:12]} does not contain the fixture's {meta['bus_sha'][:12]}; fetch the clone")
+    # the drain appends only to a regular file (mode 100644 blob), so the tip's entry must be one: an executable blob, a symlink or
+    # a directory is refused, never read as text (adversary dace482c A8)
+    entry = run_git(clone, "ls-tree", tip, "--", meta["path"])
+    assert entry is not None and entry.startswith("100644 blob ") and entry.count("\n") <= 1, (
+        f"FACTORY_BUS_CLONE={clone!r}: {meta['path']} at {tip[:12]} is not a regular file ({(entry or 'unread').strip()!r})")
     newer = run_git(clone, "show", f"{tip}:{meta['path']}")
     assert newer is not None, f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} does not read {meta['path']}; unread is not empty"
     # a heading first written in a merge resolution is in the merge's diff against its first parent (A8); topo order, so a parent
@@ -2130,12 +2155,18 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
         # the version under the config committed with it (adversary 0ef79dc9 A1): `mod` itself when the bytes are sha's
         raw = mod.cat_file_blob(repo, version, mod.CONFIG_NAME)
         vmod = modules[raw] if raw in modules else modules.setdefault(raw, _configured_module(mod, raw, f"{version[:12]}:{mod.CONFIG_NAME}"))
+        # the versions are named by commits touching TODAY's outbox_dir or the config, so a version whose config reads another
+        # outbox_dir has commits this walk cannot see (one touching only that dir): unknown, never clean (adversary dace482c A1)
+        assert vmod.OUTBOX_DIR == mod.OUTBOX_DIR, (
+            f"{mod.CONFIG_NAME} at {version[:12]} sets outbox_dir {vmod.OUTBOX_DIR!r}, not {mod.OUTBOX_DIR!r}: the versions after the "
+            f"snapshot are unknown; set FACTORY_BUS_CLONE, or refresh {BUS_CARD_IDS_FIXTURE.name}")
         items = vmod.load_outbox_items(repo, version)
         # every version is read whole or not at all: the loader raises GitError on a blob that does not read, and anything but a
         # list back is a read that did not happen (the old unread-blob assert's job; hub ruling HUB-TICK 20261216T1900Z)
         assert isinstance(items, list), f"the outbox at {version[:12]} did not read ({items!r}): an unread version is not an unchanged key"
         for it in items:
-            if not _drain_would_offer(vmod, it) or it["item"]["meta"]["target"] != vmod.CARDS_TARGET:
+            # bound for the cards file this guard judges, under that version's config too (adversary dace482c A4)
+            if not _drain_would_offer(vmod, it) or it["item"]["meta"]["target"] not in {vmod.CARDS_TARGET} & {mod.CARDS_TARGET}:
                 continue
             key, _block = vmod.render_block(it["item"], it["source_commit"], vmod.PROJECT)
             for card_id in card_ids(it["item"]["body"], vmod._JS_WS_CHARS):
@@ -2222,6 +2253,8 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
                 if why is not None:
                     problems.append(f"PUBLISHED_AS_UNVERIFIED {it['path']}: {why}")
             continue
+        if not _drain_would_offer(mod, it):
+            continue   # the drain refuses it before it renders a key, so it never reaches the append (adversary dace482c A2)
         key, _block = mod.render_block(item, it["source_commit"], mod.PROJECT)
         if key in bus_keys:
             continue
@@ -2306,6 +2339,10 @@ class _FakeBus:
             return "".join(k + s.replace("=", "\n") + v + "\0" for k, s, v in (r.partition("=") for r in self.config.split("\n") if r))
         if args[0] == "symbolic-ref":
             return None   # no symbolic origin/master: the fake's refs are plain refs
+        if args[0] == "ls-tree":   # the tip's entry for the cards file (tip_entry: mode and type)
+            return f"{getattr(self, 'tip_entry', '100644 blob')} {'0' * 40}\t{args[-1]}\n" if self.tip_text is not None else None
+        if "--git-path" in args:
+            return None   # a fake has no files backend to look in
         if args[0] == "for-each-ref":
             if self.refs is not None:
                 return "".join(f"{r}\n" for r in self.refs)
@@ -3199,3 +3236,89 @@ def test_r5b_a2_a_pre_authored_commit_reaching_the_drained_ref_later_is_the_clon
     on_bus, bus_keys, _tip, snapshot_ct = _bus_cards_on_record(mod, fake_meta, "clone", bus)
     codes = [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, bus_keys, retired={}, snapshot_ct=snapshot_ct)]
     assert codes == ["CARD_ID_ALREADY_ON_BUS"]
+
+
+# ---------- adversary pass dace482c (A1, A2, A4-A9): the literal inputs, RED on dace482c; A3 distinguished (fail closed) ----------
+
+def test_r5c_a1_a_version_whose_config_names_another_outbox_dir_fails_closed(tmp_path):
+    """dace482c A1: A (cutoff - 1) sets outbox_dir old-outbox; B (snapshot + 1) files the card there with `Old rule.`, touching
+    neither today's outbox nor the config; C (snapshot + 2) moves outbox_dir back and files the id with `New rule.`. The
+    version path-limited to today's outbox cannot name B, so the guard fails instead of reading B as A's empty outbox."""
+    project, cfg, mod = _r4_project(tmp_path, "r5c1")
+    commit(project, {"doctrine-outbox.config.json": json.dumps({**cfg, "outbox_dir": "old-outbox"}), "old-outbox/README.md": "# old\n"},
+           "A\n", env=_at(R5_CUTOFF - 1))
+    commit(project, {"old-outbox/20261216-sol-probe.md": _r5b_card(mod, "Old rule.")}, "B\n", env=_at(R4_SNAPSHOT + 1))
+    commit(project, {"doctrine-outbox.config.json": json.dumps(cfg), f"{cfg['outbox_dir']}/20261216-sol-probe.md": _r5b_card(mod, "New rule.")},
+           "C\n", env=_at(R4_SNAPSHOT + 2))
+    with pytest.raises(AssertionError, match="outbox_dir"):
+        _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project)
+
+
+def test_r5c_a2_a_current_item_the_drain_refuses_is_no_duplicate(tmp_path):
+    """dace482c A2: the bus holds the id under the clean original's key; the tracked item now names an email address, which the
+    drain's Law-4 screen refuses before it renders a key, so it never reaches the append and is no duplicate."""
+    project, cfg, mod = _r4_project(tmp_path, "r5c2")
+    commit(project, {f"{cfg['outbox_dir']}/20261216-sol-probe.md": _r5b_card(mod, "Contact nobody@example.invalid.")}, "refused\n")
+    on_bus = {f"{mod.PROJECT}/sol-freshness-probe": {"keys": ["493efaa227c3d244"], "first_in": "a" * 40}}
+    assert tracked_card_id_problems(mod, project, "HEAD", on_bus, {"493efaa227c3d244"}, retired={}, snapshot_ct=None) == []
+
+
+def test_r5c_a4_a_version_bound_for_another_cards_file_is_no_version_of_the_card(tmp_path):
+    """dace482c A4: B (snapshot + 1) configures cards_target specs/mlv-app/legacy-cards.md and files the card there; C (snapshot +
+    2) restores the target. An append to the legacy file cannot put the id into the judged cards file."""
+    project, cfg, mod = _r4_project(tmp_path, "r5c4")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    legacy = f"specs/{mod.PROJECT}/legacy-cards.md"
+    commit(project, {"doctrine-outbox.config.json": json.dumps({**cfg, "cards_target": legacy}),
+                     path: _r5b_card(mod, "Old rule.").replace(mod.CARDS_TARGET, legacy)}, "B\n", env=_at(R4_SNAPSHOT + 1))
+    commit(project, {"doctrine-outbox.config.json": json.dumps(cfg), path: _r5b_card(mod, "Old rule.")}, "C\n", env=_at(R4_SNAPSHOT + 2))
+    assert _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project) == []
+
+
+def test_r5c_a5_a6_only_the_origin_remote_or_a_present_origin_ref_selects_origin_master(tmp_path):
+    """dace482c A5: a fetch-only remote named `Origin` (git keeps the subsection's case) is not `origin`: local master answers.
+    A6: a loose refs/remotes/origin/master holding `not-a-sha` (for-each-ref drops it) is present and broken: refused."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    real = _real_bus_with(tmp_path / "a5", ("remote.Origin.fetch", "+refs/heads/master:refs/remotes/Origin/master"))
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text, bus.refs, bus.unresolvable = bus.pinned, None, {"refs/remotes/origin/master"}
+
+    def a5_git(clone: str, *args: str) -> str | None:
+        return _bus_git(str(real), *args) if args[0] in ("config", "for-each-ref", "symbolic-ref") else bus(clone, *args)
+
+    assert _bus_cards_on_record(mod, fake_meta, "clone", a5_git)[2] == bus.tip
+    broken = _real_bus_with(tmp_path / "a6")
+    (broken / ".git" / "refs" / "remotes" / "origin").mkdir(parents=True)
+    (broken / ".git" / "refs" / "remotes" / "origin" / "master").write_bytes(b"not-a-sha\n")
+
+    def a6_git(clone: str, *args: str) -> str | None:
+        real_read = args[0] in ("config", "for-each-ref", "symbolic-ref") or "--git-path" in args
+        return _bus_git(str(broken), *args) if real_read else bus(clone, *args)
+
+    with pytest.raises(AssertionError, match="origin/master is present but does not resolve"):
+        _bus_cards_on_record(mod, fake_meta, str(broken), a6_git)
+
+
+def test_r5c_a7_a_non_ascii_promisor_value_is_unknown_and_true():
+    """dace482c A7: `0` and U+212A KELVIN SIGN lowercases to `0k` in Python, but git refuses the value: it reads true here."""
+    assert _git_bool_true_or_unknown("0K") and _git_bool_true_or_unknown("ı") and not _git_bool_true_or_unknown("0K")
+
+
+def test_r5c_a8_the_tip_cards_entry_must_be_a_regular_file():
+    """dace482c A8: the tip's cards file as an executable blob (100755) or a directory is refused, never read as text."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    for entry in ("100755 blob", "040000 tree", "120000 blob"):
+        fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+        bus.tip_text, bus.tip_entry = bus.pinned, entry
+        with pytest.raises(AssertionError, match="regular file"):
+            _bus_cards_on_record(mod, fake_meta, "clone", bus)
+
+
+def test_r5c_a9_a_non_utf8_byte_on_the_bus_reads_as_the_validator_reads_it(tmp_path):
+    """dace482c A9: a tip card whose rule holds the byte E9 reads with U+FFFD, as the bus validator and the drain read it, never a
+    UnicodeDecodeError."""
+    real = _real_bus_with(tmp_path)
+    (real / "cards.md").write_bytes(b"## mlv-app/latin1-probe\nrule: R\xe9sum\xe9\n")
+    git(real, "add", "cards.md")
+    git(real, "commit", "-q", "-m", "latin1\n")
+    assert "rule: R�sum�" in (_bus_git(str(real), "show", "HEAD:cards.md") or "")
