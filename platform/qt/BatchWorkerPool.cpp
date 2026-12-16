@@ -282,8 +282,8 @@ BatchWorkerPool::PidCheck BatchWorkerPool::pidCheck( bool opened, unsigned long 
 
 bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole )
 {
-    Q_UNUSED( earlierWhole );
-    return censusLost || !thisWhole; /* r8 RED: the r7 latch, any kill census that is not whole */
+    /* r8 (adversary f75cc0e5 A2): a kill census after a whole one adds nothing the whole one missed (residual r1) */
+    return censusLost || ( !thisWhole && !earlierWhole );
 }
 
 bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
@@ -295,9 +295,9 @@ bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, con
 bool BatchWorkerPool::membersSignaled( int count, const std::function<bool( int i )> &signaled,
                                        const std::function<bool()> &spent )
 {
-    Q_UNUSED( spent ); /* r8 RED: the r7 loop, no deadline check between waits */
+    /* r8 (adversary f75cc0e5 A3): spent() is asked before every wait, so none starts once the shared wait is spent */
     for( int i = 0; i < count; ++i )
-        if( !signaled( i ) ) return false; /* fail closed */
+        if( spent() || !signaled( i ) ) return false; /* fail closed */
     return true;
 }
 
