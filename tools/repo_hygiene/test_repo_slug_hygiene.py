@@ -46,7 +46,6 @@ ALIAS_DEFINITION: dict[str, str] = {
 
 HISTORICAL: dict[str, str] = {
     "tools/gates/payload-provenance-promotion-receipt.schema.json": "schema $id URL; an identifier, not a call",
-    "tools/repo_hygiene/pipeline_golden_provenance.py": "the recorded 2026-08-19 owner approval claim, kept byte-exact",
     "tools/repo_hygiene/test_pipeline_golden_provenance.py": "fixtures of recorded approvals that must stay accepted",
     "tools/repo_hygiene/test_vendored_native_payloads.py": "fixtures of recorded approvals that must stay accepted",
     "tools/repo_hygiene/test_readme_fork_banner.py": "pins the root README wording, which this card did not edit",
