@@ -164,7 +164,11 @@ foreach ($dName in $dBound) {
         exit 2
     }
 }
-if ($null -ne $PSDefaultParameterValues) {
+# r5 (adversary pass 10 A1 on c3436b27): a permitted common parameter's default may REMOVE the table while it binds ({ Remove-Variable -Name PSDefaultParameterValues
+# -Scope Global; $false }), and under a caller's Set-StrictMode a reference to the removed variable throws before the mode body. The table is read through the session
+# state API (no cmdlet, no variable reference), so a removed table is no table.
+$dTable = $ExecutionContext.SessionState.PSVariable.GetValue('PSDefaultParameterValues')
+if ($null -ne $dTable) {
     $dCommon = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($cp in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$dCommon.Add([string]$cp) }
     $dOwn = [System.Collections.Generic.List[string]]::new()
@@ -178,7 +182,7 @@ if ($null -ne $PSDefaultParameterValues) {
     # kept the quotes and matched nothing. The parameter part is the text after SOME ':' of the key: every such remainder, trimmed of whitespace and of every quote kind
     # at both ends, is a candidate, and one that matches (or is not a valid wildcard pattern) refuses. A superset of PowerShell's reading, so it fails closed.
     $dTrim = [char[]]@([char]0x27, [char]0x22, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B, [char]0x201C, [char]0x201D, [char]0x201E)
-    foreach ($dk in @($PSDefaultParameterValues.Keys)) {
+    foreach ($dk in @($dTable.Keys)) {
         $dKey = [string]$dk
         for ($dAt = $dKey.IndexOf([char]':'); $dAt -ge 0; $dAt = $dKey.IndexOf([char]':', $dAt + 1)) {
             $dParam = $dKey.Substring($dAt + 1)

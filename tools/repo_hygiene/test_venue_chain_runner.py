@@ -3215,7 +3215,7 @@ $ErrorActionPreference = 'Stop'
 $stdErr = [Console]::Error
 $runner = $env:R4_DIFF_RUNNER
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$null, [ref]$null)
-$ifs = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$null -ne $PSDefaultParameterValues' })
+$ifs = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$null -ne $dTable' })
 if ($ifs.Count -ne 1) { throw "refusal block count $($ifs.Count)" }
 $text = $ifs[0].Extent.Text
 foreach ($pair in @(@('exit 2', 'return $true'), @('$MyInvocation.MyCommand.Parameters', '$OwnParameters'))) {
@@ -3223,7 +3223,7 @@ foreach ($pair in @(@('exit 2', 'return $true'), @('$MyInvocation.MyCommand.Para
     if ($n -ne 1) { throw "'$($pair[0])' occurs $n times in the refusal block" }
     $text = $text.Replace($pair[0], $pair[1])
 }
-$refused = [scriptblock]::Create('param($OwnParameters, $PSDefaultParameterValues) ' + $text + "`n" + 'return $false')
+$refused = [scriptblock]::Create('param($OwnParameters, $dTable) ' + $text + "`n" + 'return $false')
 $common = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($c in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$common.Add($c) }
 $cmdParams = (Get-Command $runner).Parameters
@@ -3399,6 +3399,24 @@ $out | ConvertTo-Json -Compress -Depth 3
                     self.assertEqual([v for _, v, _ in self.starts()][:1], ["bachelor"], r.stdout + r.stderr)
                 for f in (self.leg_log, self.quiet_log):
                     f.unlink(missing_ok=True)
+
+    def test_r5_p10_a1_a_permitted_default_that_removes_the_table_under_strict_mode_still_reaches_the_mode_body(self) -> None:
+        """r5 (adversary pass 10 A1 on c3436b27): a common parameter's self-erasing default is permitted, but one that REMOVES the table
+        ('Invoke-VenueChain.ps1:Verbose' = { Remove-Variable -Name PSDefaultParameterValues -Scope Global; $false }) under an inherited Set-StrictMode -Version Latest made the
+        scan's `$null -ne $PSDefaultParameterValues` throw VariableIsUndefined before the mode body. The table is read through the session state API, so no table is no
+        table. -ClaimStatus prints the claim status and exits 0; a removed table with no strict mode, and strict mode with no default, are the controls."""
+        claims = Path(tempfile.mkdtemp(prefix="p10a1-claims-", dir=self.case))
+        runner = "'" + str(RUNNER).replace("'", "''") + "'"
+        tail = f"& {runner} -ClaimStatus -Venue bachelor -ClaimDir '{claims}'; exit $LASTEXITCODE"
+        remove = "$PSDefaultParameterValues['Invoke-VenueChain.ps1:Verbose'] = { Remove-Variable -Name PSDefaultParameterValues -Scope Global; $false }; "
+        for name, pre in (("strict+remove", "Set-StrictMode -Version Latest; " + remove), ("remove", remove), ("strict", "Set-StrictMode -Version Latest; ")):
+            with self.subTest(case=name):
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", pre + tail], capture_output=True, text=True, timeout=300, env=self.env(),
+                                   stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("CALLER_DEFAULT", r.stdout + r.stderr)
+                self.assertNotIn("VariableIsUndefined", r.stdout + r.stderr)
+                self.assertNotIn("has not been set", r.stdout + r.stderr)
 
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
