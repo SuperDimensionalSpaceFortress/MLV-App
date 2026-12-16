@@ -4,13 +4,13 @@
   "card": "LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1",
   "legType": "look",
   "clipId": "M16-1456",
-  "playSeconds": 25,
+  "playSeconds": 16,
   "backends": ["cpu"],
   "scaleFactor": 2,
   "displayMode": "fullscreen",
   "generatorArgs": { "telemetryArm": "LIGHT", "cpuQuiescenceThresholdPercent": 95, "qualityMode": "hq", "playbackConform": "off" },
   "timeouts": { "queueWaitSec": 900, "extraClaimedWaitSec": 600 },
-  "look": { "contactSheetFrames": 6, "lookFlavor": "cinematic", "pairedSeek": true, "pairedSeekFrames": [125, 375, 625, 874, 1124, 1374] },
+  "look": { "contactSheetFrames": 6, "lookFlavor": "cinematic", "pairedSeek": true, "pairedSeekFrames": [80, 240, 400, 560, 720, 880] },
   "criteria": {
     "acceptance": {
       "cpu": [

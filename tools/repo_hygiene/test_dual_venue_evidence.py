@@ -369,7 +369,7 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
 # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1: Look Assist Cinematic stills paused at six known frames of each benchmark clip (the same-frame s2 cell with legId, card,
 # clipId and look.pairedSeekFrames changed), measured against the owner's graded JPG sequence at the matched frames. test_dual_venue_paired_seek pins their shape.
 GRADE_CORPUS_LEGS = {f"legs/{clip.lower()}-grade-corpus-look-seek.json": (clip, frames) for clip, frames in (
-    ("M16-1457", [125, 375, 625, 874, 1124, 1374]), ("M16-1456", [125, 375, 625, 874, 1124, 1374]), ("M16-1243", [50, 149, 248, 348, 447, 546]))}
+    ("M16-1457", [125, 375, 625, 874, 1124, 1374]), ("M16-1456", [80, 240, 400, 560, 720, 880]), ("M16-1243", [50, 149, 248, 348, 447, 546]))}
 SHIPPED_LEGS = (*SHIPPED_LEGS, *GRADE_CORPUS_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)

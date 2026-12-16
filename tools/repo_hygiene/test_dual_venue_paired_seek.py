@@ -20,6 +20,7 @@ import zlib
 from pathlib import Path
 
 from tools.repo_hygiene.test_dual_venue_evidence import DV, GRADE_CORPUS_LEGS, STUB_GENERATOR, RunnerHarness, requires_windows_pwsh, run_pwsh
+from tools.repo_hygiene.test_leg_play_seconds_within_clip import KNOWN_CLIP_SOURCE
 from tools.repo_hygiene.test_playback_attr_3_cuda_behaviour import ATTRIBUTION_GENERATOR, MODULE, _run_pwsh_file, requires_pwsh
 
 PARAMS_ANCHOR = "$AutomationSettingsDir,$GpuPreLaunches)"
@@ -1838,7 +1839,8 @@ class SameFrameLegSpecTests(unittest.TestCase):
 # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1: the per-clip played window N (requiredSourceFrames = ceil(playSeconds x native fps), the venue receipts' oracle) and the
 # clip's native rate; the seek list is round(N * (k + 0.5) / 6), k = 0..5 (M16-1243 uses the newest receipt's conformLastFrame + 1 = 596). The two 59.94 fps
 # clips name playbackConform 'off' (test_every_leg_on_the_59_94_fps_clips_names_its_conform_arm: an unnamed arm silently conforms to 24 fps).
-GRADE_CORPUS_WINDOWS = {"M16-1457": (1499, 59.94), "M16-1456": (1499, 59.94), "M16-1243": (596, 23.976)}
+# r1 (adversary A1/A2): M16-1456 is 969 frames (16.17 s at 59.94 fps), so its leg plays 16 s (N = ceil(16 x 59.94) = 960) and every seek frame is under 969.
+GRADE_CORPUS_WINDOWS = {"M16-1457": (1499, 59.94), "M16-1456": (960, 59.94), "M16-1243": (596, 23.976)}
 
 
 @requires_pwsh
@@ -1856,9 +1858,13 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 spec = json.loads(path.read_text(encoding="utf-8"))
                 n, fps = GRADE_CORPUS_WINDOWS[clip]
                 gen_args = dict(source["generatorArgs"], **({"playbackConform": "off"} if fps > 30 else {}))
-                expected = dict(source, legId=path.stem, card="LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1", clipId=clip, generatorArgs=gen_args,
+                play_seconds = round(n / fps)   # the leg's window: 1499 -> 25 s, 960 -> 16 s, 596 -> 25 s
+                expected = dict(source, legId=path.stem, card="LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1", clipId=clip, playSeconds=play_seconds, generatorArgs=gen_args,
                                 look=dict(source["look"], pairedSeekFrames=frames))
-                self.assertEqual(spec, expected, "legId, card, clipId, look.pairedSeekFrames (and a 59.94 fps clip's conform arm) are the only differences")
+                self.assertEqual(spec, expected, "legId, card, clipId, look.pairedSeekFrames (and a 59.94 fps clip's conform arm and window) are the only differences")
+                clip_frames, clip_fps = KNOWN_CLIP_SOURCE[clip]
+                self.assertLessEqual(spec["playSeconds"], clip_frames / clip_fps, "the window fits the clip (adversary A1)")
+                self.assertLess(max(frames), clip_frames, "every seek frame is a frame of the clip (adversary A2)")
                 self.assertEqual(list(spec), list(source), "the source's keys in the source's order")
                 self.assertEqual(list(spec["generatorArgs"]), list(gen_args), "the source's generatorArgs order, playbackConform last")
                 self.assertEqual(spec["look"]["lookFlavor"], "cinematic")
@@ -1868,7 +1874,10 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 self.assertLess(max(frames), spec["playSeconds"] * fps, "inside the measured pass at the clip's native rate")
 
     def test_each_grade_corpus_spec_validates_against_the_leg_schema(self) -> None:
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError:   # adversary A3: the optional validator absent skips, as the shipped-spec schema suite does
+            self.skipTest("jsonschema is not installed")
         schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
         for rel in GRADE_CORPUS_LEGS:
             with self.subTest(leg=rel):
