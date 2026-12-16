@@ -261,7 +261,9 @@ def _check_png(raw_png, expected_w, expected_h):
     pos = 8
     idat = bytearray()
     saw_ihdr = False
+    saw_plte = False
     saw_iend = False
+    need_plte = False
     expected_bytes = None
     stride = None
     while pos + 12 <= len(raw_png):
@@ -276,20 +278,30 @@ def _check_png(raw_png, expected_w, expected_h):
             require(ctype == b'IHDR' and length == 13, 'preview screenshot file mismatch')
             w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack_from('>IIBBBBB', payload, 0)
             channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-            require((w, h) == (expected_w, expected_h) and bit_depth in (1, 2, 4, 8, 16)
-                    and color_type in channels and comp == 0 and filt == 0 and interlace == 0,
+            depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+            require((w, h) == (expected_w, expected_h)
+                    and color_type in depths and bit_depth in depths[color_type]
+                    and comp == 0 and filt == 0 and interlace == 0,
                     'preview screenshot file mismatch')
+            need_plte = (color_type == 3)
             stride = 1 + (w * channels[color_type] * bit_depth + 7) // 8
             expected_bytes = h * stride
             saw_ihdr = True
+        elif ctype == b'PLTE':
+            require(not saw_plte and not idat and not saw_iend and length % 3 == 0 and 3 <= length <= 768,
+                    'preview screenshot file mismatch')
+            saw_plte = True
         elif ctype == b'IDAT':
-            require(not saw_iend, 'preview screenshot file mismatch')
+            require(not saw_iend and (not need_plte or saw_plte), 'preview screenshot file mismatch')
             idat.extend(payload)
         elif ctype == b'IEND':
             require(length == 0 and end == len(raw_png), 'preview screenshot file mismatch')
             saw_iend = True
+        elif (ctype[0] & 0x20) == 0:
+            raise ValueError('preview screenshot file mismatch')
         pos = end
-    require(saw_ihdr and saw_iend and pos == len(raw_png) and len(idat) > 0, 'preview screenshot file mismatch')
+    require(saw_ihdr and saw_iend and (not need_plte or saw_plte) and pos == len(raw_png) and len(idat) > 0,
+            'preview screenshot file mismatch')
     try:
         raw_pixels = zlib.decompress(bytes(idat))
     except zlib.error as exc:
