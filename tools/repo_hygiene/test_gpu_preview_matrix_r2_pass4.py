@@ -29,7 +29,7 @@ def _rows(rows):
 
 def _git(*args, cwd):
     subprocess.run(["git", *args], cwd=str(cwd), check=True, stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gpm._git_env())
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gpm._git_env(), creationflags=gpm._NO_WINDOW)
 
 
 class OutputTests(unittest.TestCase):
@@ -49,7 +49,8 @@ class OutputTests(unittest.TestCase):
             _git("worktree", "add", "-q", "--detach", str(tmp / "linked"), cwd=main)
             linked = tmp / "linked"
             git_dir = Path(subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=str(linked),
-                                                   text=True, env=gpm._git_env()).strip())
+                                                   text=True, env=gpm._git_env(), stdin=subprocess.DEVNULL,
+                                                   creationflags=gpm._NO_WINDOW).strip())
             common = main / ".git"
             with mock.patch.object(gpm, "REPO", linked):
                 for out in (git_dir / "HEAD", common / "config"):

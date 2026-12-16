@@ -8024,6 +8024,10 @@ _CLAIM_CARRIERS_PINNED = (
     # DUAL-VENUE-EVIDENCE-1 r2: the dual-venue runner and its doc name a consented clip id.  Read: none asserts the
     # exclusivity claim (the needle below ran clean over each); they describe the per-venue consent gate.
     "docs/dual-venue-evidence.md",
+    # GPU-PREVIEW-MATRIX-PRODUCER-1 r3: the preview matrix producer and its doc say a clip's frame count is the sum over
+    # its "consented parts" and that slots A and B need two different "consented clips".  Read: neither asserts the
+    # exclusivity claim (the needle below runs clean over each); both describe the producer's own content gate.
+    "docs/gpu-preview-matrix-producer.md",
     "docs/never-authorized.json",
     "tools/gates/resolve_consented_clip.py",
     "tools/gates/verify_consented_footage.py",
@@ -8043,6 +8047,7 @@ _CLAIM_CARRIERS_PINNED = (
     "tools/profiling/dual-venue/New-VenueFlavorPair.ps1",
     "tools/profiling/dual-venue/New-VenueSheetPair.ps1",
     "tools/profiling/dual-venue/leg-spec.schema.json",
+    "tools/repo_hygiene/gpu_preview_matrix.py",
     "tools/repo_hygiene/test_attr3_footage_presence_job.py",
     "tools/repo_hygiene/test_dual_venue_evidence.py",
     "tools/repo_hygiene/test_mlv_never_authorized.py",

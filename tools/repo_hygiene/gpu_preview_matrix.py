@@ -37,6 +37,7 @@ import argparse
 import contextlib
 import datetime
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -49,7 +50,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-SCHEMA = "mlvapp.preview-presentation-evidence.v1"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0  # every git child runs hidden
+
+SCHEMA ="mlvapp.preview-presentation-evidence.v1"
 OUTPUT_SCHEMA = "mlvapp.preview-matrix.v1"
 CHALLENGE_SCHEMA = "mlvapp.preview-challenge.v1"
 CHALLENGE_SUFFIX = ".challenge.json"
@@ -332,12 +335,27 @@ def _hash_with_prefix(path: Path) -> tuple[int, str, bytes]:
     return length, digest.hexdigest(), bytes(prefix)
 
 
+_GATE_MODULE_NAME = "_gpu_preview_matrix_verify_consented_footage"
+
+
 def _gates_module():
-    gates = Path(__file__).resolve().parents[1] / "gates"
-    if str(gates) not in sys.path:
-        sys.path.insert(0, str(gates))
-    import verify_consented_footage  # noqa: E402  (protected tooling, imported by path like its peers)
-    return verify_consented_footage
+    """The protected content gate, loaded ONCE from this checkout's tools/gates by file path under a private module name
+    (the way the gates load their own hook). Never through sys.path: a ``verify_consented_footage`` elsewhere on the
+    path, or one already imported under that name, is never the gate this producer runs."""
+    module = sys.modules.get(_GATE_MODULE_NAME)
+    if module is not None:
+        return module
+    path = Path(__file__).resolve().parents[1] / "gates" / "verify_consented_footage.py"
+    spec = importlib.util.spec_from_file_location(_GATE_MODULE_NAME, str(path))
+    refuse(spec is not None and spec.loader is not None, "FOOTAGE_NOT_VERIFIED", "the content gate cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_GATE_MODULE_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(_GATE_MODULE_NAME, None)
+        raise
+    return module
 
 
 def verified_clip(clip_id: str, parts: list[Path], table=None) -> dict:
@@ -392,7 +410,8 @@ def committed_consent(repo: Path | None = None) -> dict:
     never the working copy and never a caller-chosen repository."""
     repo = REPO if repo is None else repo
     raw = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "show", "HEAD:" + CONSENT_PATH],
-                                  timeout=30, env=_git_env(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                  timeout=30, env=_git_env(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  creationflags=_NO_WINDOW)
     work = _read_plain(repo / CONSENT_PATH, "CONSENT_NOT_COMMITTED", "the consent registry")
     refuse(raw.replace(b"\r\n", b"\n") == work.replace(b"\r\n", b"\n"), "CONSENT_NOT_COMMITTED",
            "working copy of the consent registry differs from HEAD")
@@ -920,7 +939,8 @@ def _git_dirs(repo: Path) -> list[Path]:
     try:
         out = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "rev-parse",
                                        "--absolute-git-dir", "--git-common-dir"], timeout=30, env=_git_env(),
-                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                                      creationflags=_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return [repo]
     found = [Path(line.strip()) for line in out.splitlines() if line.strip()]
