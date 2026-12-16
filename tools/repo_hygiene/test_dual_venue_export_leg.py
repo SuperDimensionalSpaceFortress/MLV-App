@@ -3284,8 +3284,8 @@ class CdngTotalContainmentTests(unittest.TestCase):
             return "\n".join(out) + "\n"
         wide = batch_log(30, verified=30, elapsed=1000000.0)
         literal = log(["86400000.000000001"])
-        summed = log(["86399999.000000001", "0.999999999"])
-        control = log(["86399999.000000001", "0.999999998"])
+        summed = log(["86399999.000000001", "1.000000000"])     # exactly 86400000.000000001; as doubles 86399999.0 + 1.0 = the ceiling
+        control = log(["86399999.000000001", "0.999999999"])    # exactly the ceiling, 86400000.000000000
         proc, got = evidence_cases([prores_case(stage=s, batch=wide, criteria=[]) for s in (literal, summed, control)])
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(len(got), 3, (len(got), proc.stderr[-3000:]))
@@ -4013,10 +4013,16 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
             s = (self.artifacts / "summary.json").read_text(encoding="utf-8")
             self.assertEqual(s.count(summary_dup[0]), 1)
             (self.artifacts / "summary.json").write_text(s.replace(*summary_dup), encoding="utf-8")
-            proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+            # (the harness's identity stamp re-serializes summary.json through Python's json, which keeps only the last member too; an export leg reads no display.venue, so it is skipped here)
+            self.stamp_identity = lambda *_a, **_k: None
+            try:
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+            finally:
+                del self.stamp_identity
             self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+            self.assertIn(summary_dup[1], (Path(receipt["evidence"]["localEvidenceDir"]) / "export" / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
-            self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json", receipt["outcomeDetail"])
+            self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json names a member twice in one object", receipt["outcomeDetail"])
         for doc, kw, code in (("export-profile.json", dict(profile_text=dup_profile), RECORD_INVALID), ("output-manifest.json", dict(manifest=dup_manifest), "EXPORT_OUTPUT_MISMATCH")):
             with self.subTest(document=doc, via="writer"):
                 self.write_export_artifacts(30, **kw)
