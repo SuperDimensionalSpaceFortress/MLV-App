@@ -1333,34 +1333,174 @@ TEST(BatchWorkerPool, AnUnconfirmedReleaseIsReportedAsACrashAndIsNotStartedAgain
                 }
     ASSERT_EQ(16, points);
     QStringList lost;
-    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, QStringLiteral("paused")));
+    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, false, QStringLiteral("paused")));
     lost << QStringLiteral("paused");
-    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(lost, QStringLiteral("paused")));
-    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, QStringLiteral("other")));
+    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(lost, false, QStringLiteral("paused")));
+    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(lost, false, QStringLiteral("other")));
 }
 
-/* r4, adversary 6d317a6a A2 (the json's input): a frozen job whose census lists 8000..8124 (undecided, filling all 32
- * pending entries) and 8128, whose member reserve throws once. The full list makes that census try incomplete; it does not
- * latch the tree unproven, so the next try (8128 now held) makes the census whole and nothing is unproven. */
-TEST(BatchWorkerPool, AFullPendingListMakesTheCensusIncompleteNotUnproven)
+/* r5, adversary 9ed5ad9f A1 (the json's input; it reverses r4's 6d317a6a A2 rule): a frozen job whose census 1 lists
+ * 8000..8124 (undecided, filling all 32 pending entries) and 8128, which the full list refuses. Before census 2, 8128 leaves
+ * the active list while its process object is still unsignaled, and the port never names it; census 2 lists the 32 kept
+ * names only and is whole. A retry that does not list a refused pid says nothing of it, so the refusal latches the tree
+ * unproven at once: it is never confirmed, and its slot goes back only on the bounded unconfirmed hold (settleStep), which
+ * is what now bounds 6d317a6a A2's liveness. A pid already kept is not refused and latches nothing. */
+TEST(BatchWorkerPool, ACensusPidTheFullListRefusedLeavesTheTreeUnprovenEvenIfARetryIsWhole)
 {
     BatchWorkerPool::PendingNames pending;
     for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
         ASSERT_TRUE(BatchWorkerPool::pendingAdd(pending, 8000 + 4 * i));
     bool unproven = false;
+    ASSERT_TRUE(BatchWorkerPool::keepCensusName(pending, 8000, unproven)); /* already kept: no refusal */
+    ASSERT_TRUE(!unproven);
     ASSERT_TRUE(!BatchWorkerPool::keepCensusName(pending, 8128, unproven));
-    ASSERT_TRUE(!unproven);
-    ASSERT_TRUE(BatchWorkerPool::keepCensusName(pending, 8000, unproven)); /* already kept */
-    ASSERT_TRUE(!unproven);
+    ASSERT_TRUE(unproven);
     int censusTries = 0;
     bool frozen = false, complete = false;
     BatchWorkerPool::takeKillCensus([]() { return true; }, [&]() { return ++censusTries >= 2; }, neverSpent, &frozen,
                                     &complete);
     ASSERT_EQ(2, censusTries);
+    ASSERT_TRUE(complete);
     bool held = false;
     BatchWorkerPool::noteKillCensus(held, unproven, frozen, complete);
     ASSERT_TRUE(held);
-    ASSERT_TRUE(!unproven);
+    ASSERT_TRUE(unproven); /* the whole retry does not clear it */
+    typedef BatchWorkerPool::SettleStep S;
+    ASSERT_TRUE(BatchWorkerPool::settleStep(false, unproven, BatchWorkerPool::unprovenHoldMs - 1) == S::Wait);
+    ASSERT_TRUE(BatchWorkerPool::settleStep(false, unproven, BatchWorkerPool::unprovenHoldMs) == S::ReleaseUnconfirmed);
+}
+
+/* r5, adversary 9ed5ad9f A2 (the json's input): stopAndWaitAll(100); at 95 ms the worker has finished, accounting is zero,
+ * pending is empty and every retained handle is signaled. The port holds NEW_PROCESS(4104) twice, then WAIT_TIMEOUT; the
+ * first is decided Gone (87) and recorded. The duplicate is not asked again, and it must not hold the probe either: a
+ * single packet would confirm at 95 ms. Sibling: 4104 kept in pending and decided by pendingRetry, one duplicate queued.
+ * Only a name still kept in pending holds the probe. */
+TEST(BatchWorkerPool, ADuplicateOfADecidedNameNeitherHoldsNorFreesTheTree)
+{
+    BatchWorkerPool::PendingNames pending;
+    ASSERT_TRUE(BatchWorkerPool::noteDecided(pending, 4104));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(pending, 4104, false));
+    ASSERT_TRUE(!BatchWorkerPool::skippedNameHoldsProbe(pending, 4104));
+
+    BatchWorkerPool::PendingNames retried;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(retried, 4104));
+    MemberAsks gone;
+    gone.answer = BatchWorkerPool::MemberCheck::Gone;
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(retried, &askMember, &gone, neverSpent)); /* decided and recorded */
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(retried, 4104, false));
+    ASSERT_TRUE(!BatchWorkerPool::skippedNameHoldsProbe(retried, 4104));
+
+    BatchWorkerPool::PendingNames kept;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(kept, 4104));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(kept, 4104, false));
+    ASSERT_TRUE(BatchWorkerPool::skippedNameHoldsProbe(kept, 4104)); /* still undecided: it holds the probe */
+}
+
+namespace {
+void throwingAppend(QStringList &, const QString &) { throw std::bad_alloc(); }
+int g_closed = 0;
+int g_deleted = 0;
+void countClose(void *) { ++g_closed; }
+void countDelete(void *) { ++g_deleted; }
+}
+
+/* r5, adversary 9ed5ad9f A6 (the json's input): the first pool loss runs in stopAndWaitAll(3000) (the destructor's path) and
+ * the allocation of the first lostJobIds element throws bad_alloc; the same on the async release. Nothing escapes: the
+ * loss is marked unrecorded, and the pool then refuses every job, since the lost one can no longer be told apart. A5's
+ * alias route: the store treats Shot-1 and shot-1 as one job (BatchJobStore::sameJobId), so the guard does too. */
+TEST(BatchWorkerPool, ALostJobRecordThatCannotBeMadeNeverThrowsAndRefusesEveryJob)
+{
+    QStringList lost;
+    bool unrecorded = false;
+    bool threw = false;
+    bool recorded = true;
+    try { recorded = BatchWorkerPool::recordLostJob(lost, unrecorded, QStringLiteral("Shot-1"), &throwingAppend); }
+    catch (...) { threw = true; }
+    ASSERT_TRUE(!threw);
+    ASSERT_TRUE(!recorded);
+    ASSERT_TRUE(unrecorded);
+    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(lost, unrecorded, QStringLiteral("other")));
+
+    QStringList ok;
+    bool okUnrecorded = false;
+    ASSERT_TRUE(BatchWorkerPool::recordLostJob(ok, okUnrecorded, QStringLiteral("Shot-1"), &BatchWorkerPool::appendLostJob));
+    ASSERT_TRUE(!okUnrecorded);
+    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(ok, false, QStringLiteral("Shot-1")));
+    ASSERT_TRUE(!BatchWorkerPool::mayStartAgain(ok, false, QStringLiteral("shot-1")));
+    ASSERT_TRUE(BatchWorkerPool::mayStartAgain(ok, false, QStringLiteral("shot-2")));
+}
+
+/* r5, adversary 9ed5ad9f A6 start() sibling (the json's input): the job and the port are created, then the attribute
+ * storage throws bad_alloc. Whatever start() still holds when it leaves early, by a return or an exception, is closed;
+ * what it handed to the child is not, and the attribute list is always deleted. */
+TEST(BatchWorkerPool, StartReleasesWhatItHoldsWhenItLeavesEarly)
+{
+    int marker[3] = {};
+    g_closed = 0;
+    g_deleted = 0;
+    bool threw = false;
+    try
+    {
+        BatchWorkerPool::StartupHandles held(&countClose, &countDelete);
+        held.job = &marker[0];
+        held.port = &marker[1];
+        throw std::bad_alloc();
+    }
+    catch (const std::bad_alloc &) { threw = true; }
+    ASSERT_TRUE(threw);
+    ASSERT_EQ(2, g_closed);
+    ASSERT_EQ(0, g_deleted);
+
+    g_closed = 0;
+    {
+        BatchWorkerPool::StartupHandles held(&countClose, &countDelete);
+        held.job = &marker[0];
+        held.port = &marker[1];
+        held.attributes = &marker[2];
+    }
+    ASSERT_EQ(2, g_closed);
+    ASSERT_EQ(1, g_deleted);
+
+    g_closed = 0;
+    g_deleted = 0;
+    {
+        BatchWorkerPool::StartupHandles held(&countClose, &countDelete);
+        held.job = &marker[0];
+        held.port = &marker[1];
+        held.attributes = &marker[2];
+        held.handOver();
+    }
+    ASSERT_EQ(0, g_closed);
+    ASSERT_EQ(1, g_deleted);
+}
+
+/* r5, adversary 9ed5ad9f A7 (advisory; the json's input): at the public seam, count = -1, count = 33, decidedCount = -1 or
+ * decidedCount = 33. Each helper refuses a record whose counters are outside the fixed arrays and indexes nothing. */
+TEST(BatchWorkerPool, PendingNamesCountersOutsideTheirArraysAreRefused)
+{
+    const int cap = BatchWorkerPool::PendingNames::capacity;
+    int points = 0;
+    for (int count : { -1, 0, cap, cap + 1 })
+        for (int decided : { -1, 0, cap, cap + 1 })
+        {
+            BatchWorkerPool::PendingNames p;
+            p.count = count;
+            p.decidedCount = decided;
+            const bool valid = count >= 0 && count <= cap && decided >= 0 && decided <= cap;
+            ASSERT_EQ(valid, BatchWorkerPool::countsValid(p));
+            ++points;
+            if (valid) continue;
+            ASSERT_TRUE(!BatchWorkerPool::pendingAdd(p, 4104));
+            ASSERT_TRUE(!BatchWorkerPool::shouldAskName(p, 4104, false));
+            ASSERT_TRUE(!BatchWorkerPool::noteDecided(p, 4104));
+            bool unproven = false;
+            MemberAsks m;
+            ASSERT_TRUE(!BatchWorkerPool::pendingRetry(p, &askMember, &m, neverSpent, &unproven));
+            ASSERT_EQ(0, m.asks);
+            ASSERT_TRUE(unproven);
+            ASSERT_TRUE(BatchWorkerPool::skippedNameHoldsProbe(p, 4104)); /* fails closed */
+        }
+    ASSERT_EQ(16, points);
 }
 
 /* r4, adversary 6d317a6a A3 (the json's input): two NEW_PROCESS(4104) packets in one probe; the first open answers 87

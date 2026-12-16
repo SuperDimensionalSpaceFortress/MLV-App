@@ -141,7 +141,8 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         if( !procFinished || !treeGone )
         {
             allExited = false;
-            m_lostJobIds.append( it.key() ); /* r4 (adversary 6d317a6a A1 sibling): never started again by this pool */
+            /* r4 (adversary 6d317a6a A1 sibling): never started again by this pool */
+            recordLostJob( m_lostJobIds, m_lostUnrecorded, it.key(), &appendLostJob );
             if( !procFinished && process->state() != QProcess::NotRunning )
             {
                 /* ~QProcess() calls kill()+waitForFinished(-1), which would hang shutdown unboundedly
@@ -455,9 +456,40 @@ void BatchWorkerPool::finishedReport( SettleStep step, int exitCode, bool normal
     *reportStopped = confirmed && stopping;
 }
 
-bool BatchWorkerPool::mayStartAgain( const QStringList &lostJobIds, const QString &jobId )
+bool BatchWorkerPool::mayStartAgain( const QStringList &lostJobIds, bool unrecorded, const QString &jobId )
 {
+    Q_UNUSED( unrecorded );
     return !lostJobIds.contains( jobId ); /* r4 (adversary 6d317a6a A1) */
+}
+
+bool BatchWorkerPool::skippedNameHoldsProbe( const PendingNames &pending, quint32 pid )
+{
+    Q_UNUSED( pending );
+    Q_UNUSED( pid );
+    return true;
+}
+
+bool BatchWorkerPool::countsValid( const PendingNames &pending )
+{
+    Q_UNUSED( pending );
+    return true;
+}
+
+bool BatchWorkerPool::recordLostJob( QStringList &lostJobIds, bool &unrecorded, const QString &jobId,
+                                     void ( *append )( QStringList &lostJobIds, const QString &jobId ) )
+{
+    Q_UNUSED( unrecorded );
+    append( lostJobIds, jobId );
+    return true;
+}
+
+void BatchWorkerPool::appendLostJob( QStringList &lostJobIds, const QString &jobId )
+{
+    lostJobIds.append( jobId );
+}
+
+BatchWorkerPool::StartupHandles::~StartupHandles()
+{
 }
 
 bool BatchWorkerPool::noteDecided( PendingNames &pending, quint32 pid )
@@ -580,7 +612,7 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
         if( child.unproven ) continue; /* r3 A5: nothing is asked or kept for an unproven tree */
         if( !shouldAskName( child.pending, pid, child.unproven ) ) /* r3 A5: kept, and asked this probe by pendingRetry */
         {
-            pendingClear = false;
+            if( skippedNameHoldsProbe( child.pending, pid ) ) pendingClear = false;
             continue;
         }
         if( addMember( child, pid, spent ) == MemberCheck::Undecided )
@@ -754,7 +786,7 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
         if( error ) *error = QStringLiteral("job is already running");
         return false;
     }
-    if( !mayStartAgain( m_lostJobIds, jobId ) ) /* r4 (adversary 6d317a6a A1) */
+    if( !mayStartAgain( m_lostJobIds, m_lostUnrecorded, jobId ) ) /* r4 (adversary 6d317a6a A1) */
     {
         if( error ) *error = QStringLiteral("the job's last run could not be confirmed stopped; restart the app to run it again");
         return false;
@@ -998,7 +1030,8 @@ void BatchWorkerPool::settle( const QString &jobId )
     if( step == SettleStep::ReleaseUnconfirmed )
     {
         m_treeLost = true; /* every later stopAndWaitAll reports false, so shutdown keeps its scratch folders */
-        m_lostJobIds.append( jobId ); /* r4 (adversary 6d317a6a A1): never started again by this pool */
+        /* r4 (adversary 6d317a6a A1): never started again by this pool */
+        recordLostJob( m_lostJobIds, m_lostUnrecorded, jobId, &appendLostJob );
         emit jobLog( jobId, QStringLiteral("batch: the job's process tree could not be confirmed gone after %1 ms; its slot "
                                            "is given back unconfirmed").arg( heldMs ) );
     }

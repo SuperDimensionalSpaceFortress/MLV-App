@@ -145,7 +145,7 @@ public:
                                 bool *reportStopped );
     /* r4 (adversary 6d317a6a A1): a job whose tree was given back unconfirmed is not started again by this pool, so a
      * resume never writes beside what may still run of the earlier run (public for tests). */
-    static bool mayStartAgain( const QStringList &lostJobIds, const QString &jobId );
+    static bool mayStartAgain( const QStringList &lostJobIds, bool unrecorded, const QString &jobId );
     /* r4 (adversary 6d317a6a A3): records a name the port decided directly (held or gone) in this probe, so a duplicate is
      * not asked again in it; false once the record is full, and the caller then leaves the rest on the port for the next
      * probe (public for tests). */
@@ -154,6 +154,35 @@ public:
      * census is tried again (takeKillCensus) and noteKillCensus decides; it never latches unproven by itself (public for
      * tests). */
     static bool keepCensusName( PendingNames &pending, quint32 pid, bool &unproven );
+    /* r5 (adversary 9ed5ad9f A2): whether a port name that is not asked again in this probe (shouldAskName said no) keeps
+     * the probe from completing. Only one still kept in pending does; a duplicate of a name already decided in this probe
+     * neither holds nor frees the tree (public for tests). */
+    static bool skippedNameHoldsProbe( const PendingNames &pending, quint32 pid );
+    /* r5 (adversary 9ed5ad9f A7): whether the fixed-storage counters are inside their arrays; every helper that reads
+     * them refuses a record that is not (public for tests). */
+    static bool countsValid( const PendingNames &pending );
+    /* r5 (adversary 9ed5ad9f A6): records a lost job id without letting an allocation failure escape (stopAndWaitAll runs
+     * from the destructor, settle() from a timer). A record that could not be made sets unrecorded, and mayStartAgain then
+     * refuses every job, since the lost one can no longer be told apart. append is the list append (a seam for tests). */
+    static bool recordLostJob( QStringList &lostJobIds, bool &unrecorded, const QString &jobId,
+                               void ( *append )( QStringList &lostJobIds, const QString &jobId ) );
+    static void appendLostJob( QStringList &lostJobIds, const QString &jobId );
+    /* r5 (adversary 9ed5ad9f A6, start() sibling): the job, port and attribute list start() acquires before the child
+     * owns them. Whatever is still held when it goes out of scope (an early return or an exception) is released with
+     * closeHandle and deleteList; handOver() gives them to the child (public for tests, with counting closers). */
+    struct StartupHandles
+    {
+        void *job = nullptr;
+        void *port = nullptr;
+        void *attributes = nullptr;
+        void ( *closeHandle )( void *handle ) = nullptr;
+        void ( *deleteList )( void *attributes ) = nullptr;
+        StartupHandles( void ( *closer )( void * ), void ( *deleter )( void * ) ) : closeHandle( closer ), deleteList( deleter ) {}
+        StartupHandles( const StartupHandles & ) = delete;
+        StartupHandles &operator=( const StartupHandles & ) = delete;
+        ~StartupHandles();
+        void handOver() { job = nullptr; port = nullptr; }
+    };
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
@@ -254,6 +283,7 @@ private:
     QString m_workerLockName;
     bool m_treeLost = false; /* r4 (adversary 247cfe7d A4): a tree was released or shut down unconfirmed */
     QStringList m_lostJobIds; /* r4 (adversary 6d317a6a A1): the jobs whose trees were; mayStartAgain refuses them */
+    bool m_lostUnrecorded = false; /* r5 (adversary 9ed5ad9f A6): a lost id that could not be recorded */
 };
 
 #endif // BATCHWORKERPOOL_H
