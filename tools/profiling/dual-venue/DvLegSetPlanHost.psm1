@@ -22,7 +22,11 @@ if ($latch.IsEmpty) {
     # (r5, adversary f4231a8c A3 and cd134686 A2: the wall is re-read after the stopwatch, then the stopwatch after the wall, and each end is judged on its last read; the
     # wall read is at most $wallGap old, so an end within that gap counts as seen)
     $wallGap = 0.0
-    if ($g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) { $wall = [DateTime]::UtcNow.Ticks; $steadyLast = [double]$g['sw'].Elapsed.TotalMilliseconds; $wallGap = [Math]::Max(0.0, $steadyLast - $steady); $steady = $steadyLast; $capSeen = ($steady -ge [double]$g['capMs']) }
+    # (r6, adversary 83e30456 A2: the (wall, stopwatch) pair is retaken while its bracket is wider than 0.5 ms, at most 4 times, as Get-DvLegSetPlanGateLook does, so a
+    # pause before the wall re-read never counts the end as seen with room left)
+    if ($g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) {
+        for ($reTry = 0; $reTry -lt 4 -and ($reTry -eq 0 -or $wallGap -gt 0.5); $reTry++) { $wall = [DateTime]::UtcNow.Ticks; $steadyLast = [double]$g['sw'].Elapsed.TotalMilliseconds; $wallGap = [Math]::Max(0.0, $steadyLast - $steady); $steady = $steadyLast; $capSeen = ($steady -ge [double]$g['capMs']) }
+    }
     $endSeen = ($g['endTicks'] -gt 0 -and ($wall -ge $g['endTicks'] -or (($g['endTicks'] - $wall) / 10000.0) -le $wallGap))
     # (r6, adversary f4231a8c A4: both seen -> judged on BOTH bounds of the entry bracket [endMsAtEntry, + entryGapMs], narrowed by up to 4 fresh samples while the cap lies
     # inside it, exactly as Get-DvLegSetPlanGateBothSeenWhy does; a sample that misses the interval (a stepped wall) or a cap still inside after 4 is the tie: DEADLINE)

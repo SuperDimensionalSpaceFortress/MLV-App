@@ -8096,6 +8096,87 @@ exit 0
         self.assertIn("Get-DvLegSetPlanGateBothSeenWhy -Gate $Gate", look)
         self.assertNotIn("[double]$Gate['endMsAtEntry']) { 'TIMEOUT' }", look)
 
+    # r6 (adversary 83e30456 A2, A5, A8): the A2 and A5 rows below are RED on 83e30456e; the A8 row is a guard that passes there (A8 DISTINGUISHED).
+    R6_PAUSES = (0.0, 0.3, 1.0, 20.0, 400.0, 650.0, 699.5, 750.0)
+
+    def test_legset_planner_r6b_a2_a_pause_before_the_wall_reread_is_retaken_not_counted_as_the_end_sweep(self) -> None:
+        """TIMING_SWEEP. RED on 83e30456e (adversary 83e30456 A2: stopwatch 100 ms, a 400 ms pause, the wall re-read at 500 ms with 300 ms of room, the stopwatch at 500.1 ms:
+        the 400.1 ms bracket counted the end as seen and the look latched DEADLINE with about 300 ms left). Clocks that agree: the end at stopwatch 800 ms, the cap 120 s; the
+        pause P before the wall re-read is swept {0 .. 750} ms, each read costs 0.1 ms. A bracket wider than 0.5 ms is retaken: open with the room of the last pair less its
+        width while the re-read is short of the end; DEADLINE once it is at or past it."""
+        rows = []
+        for p in self.R6_PAUSES:
+            t2 = 100.0 + p
+            if t2 >= 800.0:
+                rows.append((p, "DEADLINE", 0.0))
+            elif p + 0.1 > 0.5:
+                rows.append((p, "", (800.0 - (t2 + 0.1)) - 0.1))
+            else:
+                rows.append((p, "", (800.0 - t2) - (p + 0.1)))
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R4_FAKE_WALL + self.R5_FAKE_SW +
+                  "  $end = [DateTime]::UtcNow.AddDays(1).Ticks\n"
+                  "  function At([double]$t) { [long]$end + [long](($t - 800.0) * 10000) }\n"
+                  "  function New-R6Gate([double]$p) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddDays(2)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "    $g['endTicks'] = $end; $g['sw'] = New-R5FakeSw @(100.0, (100.0 + $p + 0.1), (100.0 + $p + 0.2))\n"
+                  "    $g['wallClock'] = New-R4FakeWall @((At 99.0), (At (100.0 + $p)), (At (100.0 + $p + 0.1))); $g }\n"
+                  "  $out = foreach ($p in @(" + ", ".join(repr(p) for p in self.R6_PAUSES) + ")) { [ordered]@{ p = $p; why = (Test-DvLegSetPlanGate -Gate (New-R6Gate $p)); left = (Get-DvLegSetPlanGateLeftMs -Gate (New-R6Gate $p)) } }\n"
+                  "  ConvertTo-Json -InputObject @($out) -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("[") else []
+        self.assertEqual(len(got), len(rows), proc.stdout + proc.stderr)
+        for row, (p, why, left) in zip(got, rows):
+            with self.subTest(pause=p):
+                self.assertEqual(row["why"], why, row)
+                self.assertAlmostEqual(float(row["left"]), left, places=3)
+        host = (DV / "DvLegSetPlanHost.psm1").read_text(encoding="utf-8")
+        worker = "\n".join(l for l in host[host.index("$script:LegSetPlanWorkerScript = @'"):host.index("'@")].splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("$wallGap -gt 0.5", worker, "the worker's load check does not retake a wide pair (sibling)")
+
+    R6_CELL_A = ("[pscustomobject]@{ cellId = 'cpu-fullscreen-s1'; legId = 'leg-a'; specPath = 'C:\\fixture\\legs\\leg-a.json'; specSha256 = ('a' * 64); backend = 'cpu'; "
+                 "displayMode = 'fullscreen'; scaleFactor = [int]1; plannedLegType = 'playback' }")
+    R6_CELL_B = ("[pscustomobject]@{ cellId = 'cpu-windowed-s1'; legId = 'leg-b'; specPath = 'C:\\fixture\\legs\\leg-b.json'; specSha256 = ('b' * 64); backend = 'cpu'; "
+                 "displayMode = 'windowed'; scaleFactor = [int]1; plannedLegType = 'playback' }")
+
+    def test_legset_planner_r6b_a5_only_the_cores_own_walk_of_its_cells_crosses_the_worker_boundary(self) -> None:
+        """RED on 83e30456e (adversary 83e30456 A5, was cd134686 A3: counts, types, seq and repeat ranges were checked, never that entry i IS the core's cell for i, so the walk
+        [A, A] for the cells [A, B] came back as a plan, and -PlanOnly printed A twice). Bad walks: [A, A]; [B, A]; repeats 2 walked A,B,A,B (the core walks back on an even
+        repeat); a walk entry whose legId differs from its cell's; two cells with one id. Controls: [A, B] and repeats 2 walked A,B,B,A are plans."""
+        cases = [("@($A, $B)", 1, "@((W $A 1 1), (W $A 2 1))", False), ("@($A, $B)", 1, "@((W $B 1 1), (W $A 2 1))", False),
+                 ("@($A, $B)", 2, "@((W $A 1 1), (W $B 2 1), (W $A 3 2), (W $B 4 2))", False),
+                 ("@($A, $B)", 1, "@((W $A 1 1), (W ($B | Select-Object * | ForEach-Object { $_.legId = 'leg-z'; $_ }) 2 1))", False),
+                 ("@($A, ($B | Select-Object * | ForEach-Object { $_.cellId = 'cpu-fullscreen-s1'; $_ }))", 1, "@((W $A 1 1), (W $A 2 1))", False),
+                 ("@($A, $B)", 1, "@((W $A 1 1), (W $B 2 1))", True), ("@($A, $B)", 2, "@((W $A 1 1), (W $B 2 1), (W $B 3 2), (W $A 4 2))", True)]
+        for cells, repeats, walk, ok in cases:
+            with self.subTest(cells=cells, repeats=repeats, walk=walk):
+                self.make_harness()
+                dv = self.mutated_runner([])
+                mod = str(dv / "DualVenueRunner.psm1").replace("'", "''")
+                body = ("function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) $A = " + self.R6_CELL_A + "; $B = " + self.R6_CELL_B + "\n"
+                        "  function W($c, $s, $r) { $o = $c | Select-Object *; $o | Add-Member -NotePropertyName seq -NotePropertyValue ([int]$s); $o | Add-Member -NotePropertyName repeat -NotePropertyValue ([int]$r); $o }\n"
+                        f"  [pscustomobject]@{{ plan = [pscustomobject]@{{ legSet = 'display-matrix'; card = 'DVE-1'; clipId = 'M16-1243'; repeats = [int]{repeats}; cells = {cells}; plan = {walk} }}; error = $null }} }}")
+                script = (f"Import-Module '{mod}' -Force\n[IO.File]::WriteAllText('{mod}', '{body.replace(chr(39), chr(39) * 2)}')\n"
+                          f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60; 'planned ' + @($p.plan).Count }} catch {{ $_.Exception.Message }}")
+                proc = run_pwsh(["-Command", script], timeout=180)
+                out = proc.stdout.strip()
+                if ok:
+                    self.assertTrue(out.startswith("planned "), proc.stdout + proc.stderr)
+                else:
+                    self.assertTrue(out.startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r6b_a8_a_callers_import_defaults_never_reach_the_host_load(self) -> None:
+        """GUARD, not a RED: adversary 83e30456 A8 is DISTINGUISHED (it claimed $PSDefaultParameterValues['Import-Module:Prefix'] = 'Review' would bind the cold host import,
+        export Resolve-ReviewDvLegSetPlanHostPath and turn a valid set into DVE_LEGSET_INVALID). A caller's global default does not reach a command run inside a module's
+        own session state, so this row PASSES on 83e30456e unchanged (red-r6b-on-83e30456.txt) and pins that: each default is set AFTER the runner is imported and BEFORE
+        the first plan, Prefix and PassThru (whose module object would have joined the planner's output), and the plan is still the stock one, one object."""
+        dv = self.mutated_runner([])
+        for default in ("$PSDefaultParameterValues['Import-Module:Prefix'] = 'Review'", "$PSDefaultParameterValues['Import-Module:PassThru'] = $true"):
+            with self.subTest(default=default):
+                script = (f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n{default}\n"
+                          f"try {{ $p = @(Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60); 'planned ' + @($p[-1].plan).Count + ' objects=' + $p.Count }} catch {{ $_.Exception.Message }}")
+                proc = run_pwsh(["-Command", script], timeout=180)
+                self.assertEqual(proc.stdout.strip(), "planned 6 objects=1", proc.stdout + proc.stderr)
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""

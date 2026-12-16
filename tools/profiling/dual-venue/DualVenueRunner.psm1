@@ -3126,13 +3126,18 @@ function Get-DvLegSetPlanGateLook {
     # (stopwatch 990 ms, a 20 ms pause, the wall still short of the end) cannot hide a cap that ran out: the cap is judged on the LAST stopwatch read. The wall read is then
     # at most lookWallGapMs old (the time between the two stopwatch reads around it), so the end counts as seen when the room the wall showed is within that gap, and the
     # room granted is the wall's room less that gap: neither end is ever judged on a read older than the look's last one.
+    # r6 (adversary 83e30456 A2): a pause BEFORE the wall re-read (stopwatch 100 ms, a 400 ms pause, the wall re-read at 500 ms with 300 ms of room, the stopwatch at 501 ms)
+    # made the bracket 401 ms wide, and the end counted as seen with 299 ms of room left. The (wall, stopwatch) pair is now RETAKEN while its bracket is wider than 0.5 ms,
+    # at most 4 times (a count, no sleep), as the entry sample is: each retake's bracket starts at the previous stopwatch read, and the last pair decides both ends.
     $lookWallGapMs = 0.0
     if ($lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) {
-        $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
-        $lookSteadyLastMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
-        $lookWallGapMs = [Math]::Max(0.0, $lookSteadyLastMs - $lookSteadyMs)
-        $lookSteadyMs = $lookSteadyLastMs
-        $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
+        for ($lookTry = 0; $lookTry -lt 4 -and ($lookTry -eq 0 -or $lookWallGapMs -gt 0.5); $lookTry++) {
+            $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
+            $lookSteadyLastMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+            $lookWallGapMs = [Math]::Max(0.0, $lookSteadyLastMs - $lookSteadyMs)
+            $lookSteadyMs = $lookSteadyLastMs
+            $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
+        }
     }
     $lookEndSeen = ($lookEndTicks -gt 0 -and ($lookWallTicks -ge $lookEndTicks -or (($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond) -le $lookWallGapMs))
     # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
@@ -3420,6 +3425,22 @@ function Test-DvLegSetPlanShape {
             if ($null -eq $shapeItemProps['seq'] -or $shapeItemProps['seq'].Value -isnot [int] -or $shapeItemProps['seq'].Value -ne $shapeSeq) { return $false }
             if ($null -eq $shapeItemProps['repeat'] -or $shapeItemProps['repeat'].Value -isnot [int] -or $shapeItemProps['repeat'].Value -lt 1 -or $shapeItemProps['repeat'].Value -gt $shapeRepeats) { return $false }
         }
+    }
+    # r6 (adversary 83e30456 A5, was cd134686 A3): and the walk is the core's OWN walk of these cells: the cell ids are unique (the core refuses a repeat, case-folded as its
+    # table is), and entry i is repeat floor(i / n) + 1, walking the cells forward on an odd repeat and back on an even one, with every member equal to that cell's. Counts,
+    # types and ranges alone took a walk of [A, A] for the cells [A, B].
+    $shapeIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($shapeCell in $shapeCells) { if (-not $shapeIds.Add([string]$shapeCell.cellId)) { return $false } }
+    for ($shapeAt = 0; $shapeAt -lt $shapeWalk.Length; $shapeAt++) {
+        $shapeRound = [Math]::Floor($shapeAt / $shapeCells.Length) + 1
+        $shapeK = $shapeAt % $shapeCells.Length
+        $shapeWant = $shapeCells[$(if ($shapeRound % 2 -eq 1) { $shapeK } else { $shapeCells.Length - 1 - $shapeK })]
+        $shapeGot = $shapeWalk[$shapeAt]
+        if ([int]$shapeGot.repeat -ne $shapeRound) { return $false }
+        foreach ($shapeName in @('cellId', 'legId', 'specPath', 'specSha256', 'backend', 'displayMode', 'plannedLegType')) {
+            if (-not [string]::Equals([string]$shapeGot.$shapeName, [string]$shapeWant.$shapeName, [StringComparison]::Ordinal)) { return $false }
+        }
+        if ([int]$shapeGot.scaleFactor -ne [int]$shapeWant.scaleFactor) { return $false }
     }
     $true
 }
