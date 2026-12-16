@@ -42,4 +42,21 @@ inline bool playbackRetiredLookaheadSlotReleases( PlaybackSlotHold hold,
         && slotGeneration < activeGeneration;
 }
 
+// EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: "published" is slot.ready alone (r28 ruling); Phase3Mode::Disabled publishes
+// with the state left Idle, and acquireReadySlotLocked clears ready, so the state is never part of the test. Requiring
+// SlotState::Ready here hid a published lookahead frame with Phase 3 off: drawFrame(N) left m_frameStillDrawing set, no
+// drawFrameReady was posted, and every playback tick returned until stop or seek.
+inline bool playbackLookaheadSlotPublishedFor( bool ready,
+                                               bool lookaheadRequest,
+                                               uint64_t slotGeneration,
+                                               uint64_t activeGeneration,
+                                               uint32_t slotFrame,
+                                               uint32_t frame )
+{
+    return ready
+        && lookaheadRequest
+        && slotGeneration == activeGeneration
+        && slotFrame == frame;
+}
+
 #endif

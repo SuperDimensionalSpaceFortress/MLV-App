@@ -1721,11 +1721,13 @@ bool RenderFrameThread::hasReadyPlaybackLookaheadFrame( uint32_t frameNumber,
     {
         const FrameSlot &slot = m_frameSlots[i];
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
-        if( slot.frameNumber == frameNumber
-         && slot.presentationContext.playbackLookaheadRequest
-         && slot.presentationContext.presentationGeneration == activeGeneration )
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: published is slot.ready alone; Phase 3 off leaves the state Idle
+        if( playbackLookaheadSlotPublishedFor( slot.ready,
+                                               slot.presentationContext.playbackLookaheadRequest,
+                                               slot.presentationContext.presentationGeneration,
+                                               activeGeneration,
+                                               slot.frameNumber,
+                                               frameNumber ) )
         {
             return true;
         }
@@ -1792,9 +1794,9 @@ int RenderFrameThread::prunePlaybackLookaheadOutsideForwardWindow(
     for( int i = 0; i < static_cast<int>( m_frameSlots.size() ); ++i )
     {
         FrameSlot &slot = m_frameSlots[i];
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: a published slot is slot.ready alone (Phase 3 off leaves it Idle);
+        // acquireReadySlotLocked clears ready, so a presenting slot never passes this test
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
         if( !slot.presentationContext.playbackLookaheadRequest
          || slot.presentationContext.presentationGeneration != activeGeneration )
         {
