@@ -892,3 +892,60 @@ Add-Content "$PSScriptRoot/calls" $Id
             ])
             with self.assertRaisesRegex(ValueError, 'mesh harness'):
                 gate.check_mesh(bad_mesh)
+            # 7. Real dll_test footer accepted; prefixed or non-terminal PASS rejected
+            real_mesh = '\n'.join([
+                '[dll_test] factory mesh 20 byte-identical repeats PASS',
+                *(f'repeat 1920 x 512 hint={h} differs=0/20 peak=0 firstVsLast neq=0 hash={"0"*15}{h%2}' for h in range(3)),
+                '[dll_test] RESULT: PASS (0 LSB target, through the ABI)',
+            ])
+            gate.check_mesh(real_mesh)
+            for bogus in (
+                real_mesh.replace('[dll_test] RESULT: PASS (0 LSB target, through the ABI)', 'x [dll_test] RESULT: PASS'),
+                real_mesh + '\ncleanup unfinished',
+            ):
+                with self.assertRaisesRegex(ValueError, 'mesh harness'):
+                    gate.check_mesh(bogus)
+            # 8. Header/IFD overlap in read_tags rejected
+            struct.pack_into('<HHII', buf, ifd_off + 2, 273, 4, 1, 0)
+            struct.pack_into('<HHII', buf, ifd_off + 14, 279, 4, 1, 4)
+            dng.write_bytes(bytes(buf))
+            with self.assertRaisesRegex(ValueError, 'truncated DNG image strip'):
+                gec.read_tags(dng)
+            # 9. affected() includes focus pixel maps and GUI grading files
+            self.assertEqual(gate.affected(['pixel_maps/80000301_1352x2188.fpm']), ['export', 'mesh', 'preview'])
+            self.assertEqual(gate.affected(['platform/qt/Curves.cpp']), ['preview'])
+            self.assertEqual(gate.affected(['platform/qt/HueVsDiagram.cpp']), ['preview'])
+            self.assertEqual(gate.affected(['platform/qt/ReceiptSettings.cpp']), ['export', 'preview'])
+            # 10. check_modules enforces exitObservedAtUtc and screenshot.capture.image
+            prow_img = dict(prow, display_hash='f'*64, display_width=1920, display_height=1536)
+            proc_exit = dict(proc, exitObservedAtUtc='2026-11-19T07:00:00Z')
+            gate.publish(proot / 'preview-2-aba.receipt.json', dict(
+                process=proc_exit, inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                validation=dict(ok=True, presentedFrames=3),
+                screenshot=dict(capture=dict(image=dict(sha256='f'*64, width=1920, height=1536)))))
+            with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
+                gate.check_modules(proot, binding, dict(source=SHA, host='bachelor', attempt=1), prow_img)
+            gate.publish(proot / 'preview-2-aba.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                validation=dict(ok=True, presentedFrames=3),
+                screenshot=dict(capture=dict(image=dict(sha256='e'*64, width=1920, height=1536)))))
+            with self.assertRaisesRegex(ValueError, 'screenshot hash mismatch'):
+                gate.check_modules(proot, binding, dict(source=SHA, host='bachelor', attempt=1), prow_img)
+            # 11. assess reconciles busy-with-OK-baseline, wrong runDir, and occupied mesh dir
+            aroot = root / 'assess-edge'
+            aplan = dict(source=SHA, host='bachelor', attempt=1, cases=['mesh'])
+            (aroot).mkdir()
+            (aroot / 'mesh.log').write_text('partial')
+            self.assertEqual(gate.assess(aplan, aroot), ('reconcile', 'occupied mesh request'))
+            (aroot / 'mesh.log').unlink()
+            gate.publish(aroot / 'result.json', dict(source=SHA, host='bachelor', attempt=1, cases=['mesh'],
+                                                    status='busy', running=False, runDir=str(aroot)))
+            gate.publish(aroot / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='OK', exitCode=0, measuredRows=1, runDir=str(aroot),
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]))
+            self.assertEqual(gate.assess(aplan, aroot), ('reconcile', 'baseline disagrees with non-measurement status'))
+            gate.publish(aroot / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='AGENT_BUSY', exitCode=20, runDir=str(root / 'other-dir'), chains=[]))
+            self.assertEqual(gate.assess(aplan, aroot), ('reconcile', 'venue baseline runDir mismatch'))

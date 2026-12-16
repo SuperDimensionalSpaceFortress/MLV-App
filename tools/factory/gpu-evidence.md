@@ -86,7 +86,9 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
 3. For export, use a private, empty output directory on the booked host.
    Use the release Qt kit and its matching CUDA DLL. Run the following command.
 
-       py -3 -B gpu_fixture.py --source FULL_SHA --exe ABSOLUTE_EXE --clip TRACKED_LARGE_DUAL_ISO --out NEW_DIR
+       py -3 -B gpu_fixture.py --source FULL_SHA --exe ABSOLUTE_EXE --clip TRACKED_LARGE_DUAL_ISO --out NEW_DIR --attempt ATTEMPT
+
+   Pass the integer request attempt (`1`, `2`, or `3`) as `--attempt ATTEMPT` so retries bind to the right attempt folder.
 
    Keep matrix.json, the per-case profiles, receipts and logs in the evidence
    directory. The runner uses a verified copy of the tracked fixture. It checks
