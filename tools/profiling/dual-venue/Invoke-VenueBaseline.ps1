@@ -100,7 +100,7 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     Out-Line "BASELINE_EXIT code=$code reason=$Reason detail=$Detail"
     if ($script:RunDirResolved -and (Test-Path -LiteralPath $script:RunDirResolved -PathType Container)) {
         $r = [ordered]@{ schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; exitCode = $code; reason = $Reason; detail = $Detail; startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o') }
-        try { [IO.File]::WriteAllText((Join-Path $script:RunDirResolved 'baseline-result.json'), ($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
+        try { [IO.File]::WriteAllText([IO.Path]::Combine($script:RunDirResolved, 'baseline-result.json'),($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
     }
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r2 (adversary A2 sibling): a by-name read given up on is a live foreground thread the host would wait for at exit; end now.
     Complete-VenueProcess -ExitCode $code
@@ -289,7 +289,7 @@ if ($WhatIf) {
     }
     foreach ($b in $StandardBackends) {
         $manifest = $(if ($BuildManifestSha256) { $BuildManifestSha256 } else { '<sha256 of the staged build.json, read from the venue cache at run time>' })
-        $argv = Get-ChainArgs $b (Join-Path $RunDir "chain-$b") $manifest
+        $argv = Get-ChainArgs $b ([IO.Path]::Combine($RunDir, "chain-$b")) $manifest
         Out-Line ("BASELINE_CMD backend=$b pwsh " + (($argv | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '))
     }
     exit 0
@@ -344,7 +344,7 @@ Out-Line "BASELINE_BUILD sourceCommit=$commit buildManifestSha256=$manifest"
 
 # ------------------------------------------------------------------ 3. the chains (bounded children) --------------------------------------------------------------
 function Invoke-BoundedChain([string]$Backend) {
-    $chainRun = Join-Path $RunDir "chain-$Backend"
+    $chainRun = [IO.Path]::Combine($RunDir, "chain-$Backend")
     New-Item -ItemType Directory -Force -Path $chainRun | Out-Null
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     foreach ($a in (Get-ChainArgs $Backend $chainRun $manifest)) { [void]$psi.ArgumentList.Add($a) }
@@ -359,7 +359,7 @@ function Invoke-BoundedChain([string]$Backend) {
     if ($timedOut) { $kill = Stop-ProcessConfirmed $p $startedAt }
     [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)
     $out = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); $err = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })
-    [IO.File]::WriteAllText((Join-Path $RunDir "chain-$Backend.out.txt"), $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' }))
+    [IO.File]::WriteAllText([IO.Path]::Combine($RunDir, "chain-$Backend.out.txt"),$out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' }))
     $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
     $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
     [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err
@@ -568,7 +568,7 @@ if ($rows.Count -gt 0) {
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text + "`n")
     # F: ONE write under a machine-wide named mutex, the file opened shared for read AND write: a second run appending to the same trend file waits its turn (no sharing violation,
     # no row lost, no line interleaved). The rows are first written to the run dir, so a lost mutex or a failed write still leaves them on disk.
-    [IO.File]::WriteAllBytes((Join-Path $RunDir 'baseline-rows.jsonl'), $bytes)
+    [IO.File]::WriteAllBytes([IO.Path]::Combine($RunDir, 'baseline-rows.jsonl'), $bytes)
     $mutexName = 'Global\MLV-VenueBaselineTrend-' + [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($TrendFile).ToLowerInvariant()))).Replace('-', '').Substring(0, 24)
     $trendMutex = [Threading.Mutex]::new($false, $mutexName)
     $held = $false
@@ -596,7 +596,7 @@ $summary = [ordered]@{
     chains = @($chains | ForEach-Object { [ordered]@{ backend = $_.backend; exit = $_.exit; timedOut = $_.timedOut; killAttempted = $_.killAttempted; terminationConfirmed = $_.terminationConfirmed
         stopReason = $_.result.stopReason; ran = $_.result.ran; failed = $_.result.failed; notRun = $_.result.notRun } })
 }
-[IO.File]::WriteAllText((Join-Path $RunDir 'baseline-result.json'), ($summary | ConvertTo-Json -Compress -Depth 8))
+[IO.File]::WriteAllText([IO.Path]::Combine($RunDir, 'baseline-result.json'),($summary | ConvertTo-Json -Compress -Depth 8))
 Out-Line "BASELINE_EXIT code=$code reason=$reason rows=$($rows.Count)$(if ($typed) { " detail=$($typed.detail)" } elseif ($reason -ceq 'NO_MEASUREMENT') { " detail=$noMeasurementDetail" })"
 Out-Line ('BASELINE_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 8))
 Complete-VenueProcess -ExitCode $code

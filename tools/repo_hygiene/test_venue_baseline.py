@@ -816,12 +816,25 @@ class VenueBaselineTests(unittest.TestCase):
     def test_lease_batch_receipt_root_1_adv_a1_r2_a_path_on_a_drive_that_is_not_there_is_planned_not_a_raw_powershell_error(self) -> None:
         # adversary r2 pass 4 A1 (introduced, major): Join-Path resolves the PowerShell DRIVE of its first argument and throws DriveNotFound for a drive letter that has no volume, while the locality helper admits such a
         # path (it rejects only a network drive): the trend admission ended in a raw terminating error before BASELINE_EXIT / BASELINE_PLAN. The base reached the plan with the same input.
-        # (-RunDir on such a drive ends in the same raw error at the plan's own `Join-Path $RunDir "chain-$b"`, which the base has too: that sibling is OPEN in the round summary, not pinned here.)
+        # (-RunDir on such a drive had the same raw error at the plan's own `Join-Path $RunDir "chain-$b"`: the r3 test below pins that sibling.)
         letter = next((c for c in "ZYXWVUTSRQPONM" if not os.path.exists(f"{c}:\\")), None)
         if letter is None:
             self.skipTest("every probe drive letter is in use")
         a = self.args("-WhatIf")
         a[a.index("-TrendFile") + 1] = f"{letter}:\\receipt-fixture\\.claude-state\\trend.jsonl"
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertTrue("BASELINE_PLAN" in p.stdout or "BASELINE_EXIT" in p.stdout, "no typed outcome: " + p.stdout + p.stderr)
+        self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
+        self.assertNotIn("Cannot find drive", p.stdout + p.stderr)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r3_a_run_dir_on_a_drive_that_is_not_there_is_planned_not_a_raw_powershell_error(self) -> None:
+        # r3 (sibling of the r2 pass 4 A1 class, hub ruling D6): the run-dir sites joined with Join-Path, which resolves the PowerShell DRIVE of its first argument and throws DriveNotFound for a drive letter with no
+        # volume, while the locality helper admits such a path. The plan's chain command (Join-Path $RunDir "chain-$b") ended in a raw terminating error before BASELINE_PLAN; the base has the same defect.
+        letter = next((c for c in "ZYXWVUTSRQPONM" if not os.path.exists(f"{c}:\\")), None)
+        if letter is None:
+            self.skipTest("every probe drive letter is in use")
+        a = self.args("-WhatIf")
+        a[a.index("-RunDir") + 1] = f"{letter}:\\receipt-fixture\\.claude-state\\run"
         p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
         self.assertTrue("BASELINE_PLAN" in p.stdout or "BASELINE_EXIT" in p.stdout, "no typed outcome: " + p.stdout + p.stderr)
         self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
