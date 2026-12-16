@@ -1685,7 +1685,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         bachelor = DV.parent / "bachelor"
         # r2 adversary pass 3 A6: the digest covers the generator AND the two files every generator loads (the time-budget module, the length gate); r4 (pass 6 A3): and
         # AttrCudaOwnerFootage.psm1, which the playback generator embeds by name during generation
-        shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1"]
+        # r5 (adversary 47e72337 A3): and the owner-clip resolver, its verifier, the consent table and the venue table
+        shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1",
+                  DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py",
+                  DV.parent.parent / "hooks" / "mlv-never-authorized.py", DV / "venues.json"]
         flag, gen = "-ExpectPlaybackGeneratorSha256", "playback-attr-3-cuda-job.ps1"
         self.assertIn(flag, line)
         text = "".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [bachelor / gen, *shared])
@@ -1809,7 +1812,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         dl = na if na_kind == "sec" else None
         m = w = 0.0
         reads = []
-        hash_only = {3}
+        hash_only = {3, 4, 5, 6, 7}   # r5 (47e72337 A3): AttrCudaOwnerFootage.psm1, the resolver, its verifier, the consent table, the venue table
 
         def room():
             cap_left = cap - m
@@ -1844,8 +1847,9 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
     @staticmethod
     def a4_five(read: list, parse: list) -> tuple:
         """r4 (pass 6 A3): a four-file schedule (generator, budget module, length gate, smoke runner) as the five reads the playback load now makes: the hashed-only
-        AttrCudaOwnerFootage.psm1 (0.05 s, no parse) fourth, the smoke runner last."""
-        return read[:3] + [0.05] + read[3:], parse[:3] + [0.0] + parse[3:]
+        AttrCudaOwnerFootage.psm1 (0.05 s, no parse) fourth, the smoke runner last. r5 (47e72337 A3): nine reads, the four hashed-only consent and venue files (0.05 s
+        each, no parse) after AttrCudaOwnerFootage.psm1."""
+        return read[:3] + [0.05] * 5 + read[3:], parse[:3] + [0.0] * 5 + parse[3:]
 
     def run_a4_sweep(self, rows: list) -> list:
         script = self.case / "a4-sweep.ps1"
@@ -1996,8 +2000,10 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1"]
         # r4 (adversary pass 6 A3): the dependents each generator loads by name during generation, after the three: AttrCudaOwnerFootage.psm1 (both), and for export the
         # playback generator (its template) and DualVenueRunner.psm1 (reparsed)
-        extras = {"playback-attr-3-cuda-job.ps1": [bachelor / "AttrCudaOwnerFootage.psm1"],
-                  "export-stage-job.ps1": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1"]}
+        # r5 (adversary 47e72337 A3): then the resolver, its verifier, the consent table, and (playback) the venue table
+        consent = [DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py", DV.parent.parent / "hooks" / "mlv-never-authorized.py"]
+        extras = {"playback-attr-3-cuda-job.ps1": [bachelor / "AttrCudaOwnerFootage.psm1", *consent, DV / "venues.json"],
+                  "export-stage-job.ps1": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent]}
 
         def digest(gen: str) -> str:
             files = [bachelor / gen, *shared, *extras[gen]]
@@ -2131,7 +2137,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         self.assertEqual(got["full"], "LEG_SPEC_INVALID", got)
         self.assertIn("DUAL_VENUE_QUALITY_MODE_CPU_ONLY", got["fullWhy"], got)
         self.assertEqual((got["ex"], got["pb"]), (got["exWant"], got["pbWant"]), got)
-        self.assertEqual(len(got["ex"]), 6)
+        self.assertEqual(len(got["ex"]), 9)   # r5 (47e72337 A3): six, then the resolver, its verifier and the consent table
         self.assertRegex(got["dEx"], r"^[0-9a-f]{64}$")
         self.assertEqual(got["dEx"], got["dExWant"])
 
@@ -2141,9 +2147,12 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         Both now take ONE list (Get-VenueGeneratorContractPaths); pinned here to every file each generator names beside its own folder."""
         got = self.preflight("[pscustomobject]@{ playback = @(Get-VenueGeneratorContractPaths -Kind playback); export = @(Get-VenueGeneratorContractPaths -Kind export) } | ConvertTo-Json -Compress")
         bachelor = DV.parent / "bachelor"
-        want = {"playback": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1"],
+        # r5 (adversary 47e72337 A3): then the owner-clip resolver, its verifier and the consent table (both kinds), and the venue table (playback)
+        consent = [DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py", DV.parent.parent / "hooks" / "mlv-never-authorized.py"]
+        want = {"playback": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1",
+                             *consent, DV / "venues.json"],
                 "export": [bachelor / "export-stage-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "playback-attr-3-cuda-job.ps1",
-                           bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1"]}
+                           bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent]}
         for kind, files in want.items():
             with self.subTest(kind):
                 self.assertEqual([Path(p).resolve() for p in got[kind]], [f.resolve() for f in files])
@@ -2173,6 +2182,108 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             with self.subTest(label):
                 self.assertTrue(got["same"], got)
                 self.assertLess(got["bound"], 13.5, got)
+
+    def test_vpgvp1_r5_a3_the_consent_resolver_and_venue_table_are_in_the_contract(self) -> None:
+        """r4 adversary pass 8 (47e72337) A3: the generators run tools/gates/resolve_consented_clip.py as a child (playback :608/:758, export :547/:566), which imports
+        verify_consented_footage.py and loads tools/hooks/mlv-never-authorized.py by path, and the playback generator reads dual-venue/venues.json (:534); none was in the
+        digest or the leg's held set, so a resolver gone after the preflight passed the digest and failed inside the generator. Each is now a hashed-only contract file of
+        the kinds that load it: held unreadable (FileShare.None), each refuses that kind's load as GENERATOR_UNREADABLE naming it; the venue table never refuses export."""
+        tools = DV.parent.parent
+        files = {"resolve_consented_clip.py": (tools / "gates" / "resolve_consented_clip.py", ("playback", "export")),
+                 "verify_consented_footage.py": (tools / "gates" / "verify_consented_footage.py", ("playback", "export")),
+                 "mlv-never-authorized.py": (tools / "hooks" / "mlv-never-authorized.py", ("playback", "export")),
+                 "venues.json": (DV / "venues.json", ("playback",))}
+        for leaf, (path, kinds) in files.items():
+            got = self.preflight(
+                f"$h = [IO.FileStream]::new('{path}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); $o = [ordered]@{{}}; "
+                "try { foreach ($k in 'playback', 'export') { $m = Get-Module VenueLegSpecPreflight; "
+                "$s = & $m { param($k) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; Get-VenueGeneratorContractSet -Kind $k -ReadBoundSec 30 } $k; "
+                "$o[$k] = [string]$s.error } } finally { $h.Dispose() }; "
+                "$o['playbackList'] = @(Get-VenueGeneratorContractPaths -Kind playback); $o['exportList'] = @(Get-VenueGeneratorContractPaths -Kind export); "
+                "[pscustomobject]$o | ConvertTo-Json -Compress")
+            for kind in ("playback", "export"):
+                listed = [Path(p).resolve() for p in got[f"{kind}List"]]
+                with self.subTest(leaf=leaf, kind=kind):
+                    if kind in kinds:
+                        self.assertTrue(got[kind].startswith("GENERATOR_UNREADABLE"), got)
+                        self.assertIn(leaf, got[kind])
+                        self.assertIn(path.resolve(), listed)
+                    else:
+                        self.assertEqual(got[kind], "", got)
+                        self.assertNotIn(path.resolve(), listed)
+
+    R5_A5_SWEEP_PS = r"""
+param([string]$Src, [string]$Rows, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+foreach ($n in 'Get-LegSpecRefusal', 'Get-ScalarLegShapeRefusal', 'Get-BytesSha256') {
+    $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n }.GetNewClosure(), $true)
+    . ([scriptblock]::Create($f.Extent.Text))
+}
+# the fake clock: the spec read costs its row's time; the room now is min(120 s cap, the deadline's room less what has passed), as Get-SpecReadBoundSec computes it
+function New-SpecReadClock { $o = [pscustomobject]@{}; $o | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds([double]$global:FC.m) }; $o }
+function Get-SpecReadBoundSec { [Math]::Min(120.0, [double]$global:FC.room - [double]$global:FC.m) }
+function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 0) {
+    $global:FC.specBound = $BoundSec
+    if ([double]$global:FC.read -ge $BoundSec) { $global:FC.m += [Math]::Max(0.0, $BoundSec); return [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = '' } }
+    $global:FC.m += [double]$global:FC.read
+    [pscustomobject]@{ state = 'OK'; bytes = [Text.Encoding]::UTF8.GetBytes('{}'); error = '' }
+}
+function Get-VenueLegSpecRefusal { param([byte[]]$Bytes, [string]$Path, [string]$Backend, [string]$PlannedLegType, $NotAfterUtc, [double]$GeneratorReadBoundSec)
+    $global:FC.gen = $GeneratorReadBoundSec; @{ code = ''; reason = ''; judged = $false; sha256 = '' } }
+function Get-VenuePlannedLegType { param([string]$SpecText) 'playback' }
+function Get-BatchNotAfterUtc { $null }
+function Get-SpecDigestKey([string]$Path) { $Path }
+function Get-DvLegSpecShapeRefusal { param($Spec) $null }
+$script:SpecShapeSha256 = @{}
+$Backend = 'cpu'
+$res = [Collections.Generic.List[object]]::new()
+foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
+    $global:FC = @{ m = 0.0; room = [double]$row.room; read = [double]$row.read; specBound = $null; gen = $null }
+    $code = $(if ($row.route -ceq 'plan') { (@(Get-LegSpecRefusal 'x.json' 'cpu' ([double]$row.bound)))[0] } else { [string](Get-ScalarLegShapeRefusal 'x.json' 'cpu') })
+    $res.Add([pscustomobject]@{ code = [string]$code; specBound = $global:FC.specBound; gen = $global:FC.gen })
+}
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Depth 3 -Compress -InputObject @($res)))
+"""
+
+    def test_vpgvp1_r5_a5_the_generator_load_gets_what_is_left_of_the_spec_reads_bound(self) -> None:
+        """r4 adversary pass 8 (47e72337) A5: Get-LegSpecRefusal's default branch (the -LegPlan route, no -BoundSec) and Get-ScalarLegShapeRefusal (the -LegSpec / -LegSet
+        routes) gave the generator load a FRESH Get-SpecReadBoundSec after the spec read, so with the deadline far away a 110 s spec read left the load another 120 s
+        instead of the 10 s left of the shared 120 s bound. The bound is now sampled ONCE and the load gets that bound less the read's elapsed time on every route.
+        Swept on a fake clock: the spec read's time 0..125 s (both sides of the cap and of each room), the deadline's room 600/130/60/5 s, the explicit -BoundSec
+        none/30/200 s on the plan route, against the exact oracle gen = specBound - read (no load when the read used the whole bound)."""
+        rows = []
+        for route in ("plan", "scalar"):
+            for bound in ((-1.0, 30.0, 200.0) if route == "plan" else (-1.0,)):
+                for room in (600.0, 130.0, 60.0, 5.0):
+                    for read in (0.0, 0.5, 4.9, 10.0, 29.5, 59.0, 110.0, 119.5, 125.0):
+                        rows.append({"route": route, "bound": bound, "room": room, "read": read})
+        script = self.case / "r5-a5.ps1"
+        script.write_text(self.R5_A5_SWEEP_PS, encoding="utf-8")
+        rows_file = self.case / "r5-a5-rows.json"
+        rows_file.write_text(json.dumps(rows), encoding="utf-8")
+        out = self.case / "r5-a5-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"), "-Rows", str(rows_file),
+                            "-Out", str(out)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(len(got), len(rows))
+        timed_out = loaded = 0
+        for row, res in zip(rows, got):
+            spec_bound = row["bound"] if row["bound"] >= 0 else min(120.0, row["room"])
+            with self.subTest(**row):
+                self.assertAlmostEqual(res["specBound"], spec_bound, delta=1e-9)
+                if row["read"] >= spec_bound:
+                    timed_out += 1
+                    self.assertIn("SPEC_READ_TIMEOUT", res["code"], res)
+                    self.assertIsNone(res["gen"], res)
+                else:
+                    loaded += 1
+                    self.assertAlmostEqual(res["gen"], spec_bound - row["read"], delta=1e-9, msg=res)
+        self.assertTrue(timed_out and loaded, (timed_out, loaded))
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn("'New-SpecReadClock'", batch[batch.index("$script:GuardWorkerFunctions = @("):batch.index("$script:GuardWorker = {")])
 
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""

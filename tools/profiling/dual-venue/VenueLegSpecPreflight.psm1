@@ -511,13 +511,20 @@ $script:VenueSmokeRunnerPath = Join-Path $PSScriptRoot '..\run-release-gui-smoke
 # hashed only (no rule of theirs is judged here), and the digest covers them, so a leg never runs a generator whose dependents changed after the preflight.
 $script:VenueOwnerFootageModulePath = Join-Path $PSScriptRoot '..\bachelor\AttrCudaOwnerFootage.psm1'
 $script:VenueDualVenueRunnerPath = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
+# r5 (adversary 47e72337 A3): and the code and data each generator runs or reads by name during generation, outside the folder: the owner-clip resolver both run as a child
+# (playback-attr-3-cuda-job.ps1 :608/:758, export-stage-job.ps1 :547/:566), the verifier it imports (resolve_consented_clip.py :40) and the consent table both load by path
+# (resolve_consented_clip.py :42/:267, verify_consented_footage.py :39/:77), and for playback the venue table (playback-attr-3-cuda-job.ps1 :534). Hashed only.
+$script:VenueConsentResolverPath = Join-Path $PSScriptRoot '..\..\gates\resolve_consented_clip.py'
+$script:VenueConsentVerifierPath = Join-Path $PSScriptRoot '..\..\gates\verify_consented_footage.py'
+$script:VenueConsentTablePath = Join-Path $PSScriptRoot '..\..\hooks\mlv-never-authorized.py'
+$script:VenueTablePath = Join-Path $PSScriptRoot 'venues.json'
 # the contract of each kind, in DIGEST order (Get-VenueGeneratorContractDigest): the generator, the time-budget module, the length gate, then the hashed-only dependents.
 # The smoke runner is read for playback (its declaration is judged) but is not in the digest: the generator reads it from git at -SourceCommit, not from this file.
 $script:VenueGeneratorContractKeys = @{
-    playback = @('playback', 'timeBudgetModule', 'lengthGate', 'ownerFootage')
-    export   = @('export', 'timeBudgetModule', 'lengthGate', 'playback', 'ownerFootage', 'dualVenueRunner')
+    playback = @('playback', 'timeBudgetModule', 'lengthGate', 'ownerFootage', 'consentResolver', 'consentVerifier', 'consentTable', 'venueTable')
+    export   = @('export', 'timeBudgetModule', 'lengthGate', 'playback', 'ownerFootage', 'dualVenueRunner', 'consentResolver', 'consentVerifier', 'consentTable')
 }
-$script:VenueGeneratorHashOnlyKeys = @('ownerFootage', 'dualVenueRunner')
+$script:VenueGeneratorHashOnlyKeys = @('ownerFootage', 'dualVenueRunner', 'consentResolver', 'consentVerifier', 'consentTable', 'venueTable')
 function Get-VenueGeneratorContractPaths {
     # r4 (adversary pass 6 A3): the full paths of -Kind's contract files in digest order: what Invoke-VenueLeg opens, holds and hashes before it runs the generator (its own
     # -GeneratorScript replaces the first). ONE list for the preflight and the leg.
@@ -535,7 +542,8 @@ function ConvertTo-VenueGeneratorKind([string]$Kind) {
 }
 function Get-VenueGeneratorPathTable {
     @{ playback = $script:VenuePlaybackGeneratorPath; export = $script:VenueExportGeneratorPath; timeBudgetModule = $script:VenueTimeBudgetModulePath
-        lengthGate = $script:VenueLengthGatePath; smokeRunner = $script:VenueSmokeRunnerPath; ownerFootage = $script:VenueOwnerFootageModulePath; dualVenueRunner = $script:VenueDualVenueRunnerPath }
+        lengthGate = $script:VenueLengthGatePath; smokeRunner = $script:VenueSmokeRunnerPath; ownerFootage = $script:VenueOwnerFootageModulePath; dualVenueRunner = $script:VenueDualVenueRunnerPath
+        consentResolver = $script:VenueConsentResolverPath; consentVerifier = $script:VenueConsentVerifierPath; consentTable = $script:VenueConsentTablePath; venueTable = $script:VenueTablePath }
 }
 function Get-VenueContractPathReparse {
     # r4 (adversary pass 4c2f7edb A5): the first component of -Path, from the file itself up to (not including) -Root, that is a reparse point (a symlink or a junction), or ''.
