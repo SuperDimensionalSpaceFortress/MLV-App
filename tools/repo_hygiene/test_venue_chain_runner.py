@@ -1579,7 +1579,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec read checks it before every buffer read."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$script:VenueLegSpecNativeSource = @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
         self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
@@ -1596,7 +1596,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
         our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$script:VenueLegSpecNativeSource = @'"):text.index("'@")])
         for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
             self.assertNotIn(bare, native)
         walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
