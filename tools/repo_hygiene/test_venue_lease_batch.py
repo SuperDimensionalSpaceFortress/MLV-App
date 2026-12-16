@@ -6580,7 +6580,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         fake.write_text("param([switch]$PreflightBudgetOnly, [string]$ClipId, [string]$Format, [int]$MaxFrames, [long]$DescribeTimeBudgetBytes = -1)\n"
                         "throw \"Import-Module: the process cannot access the file 'AttrCudaArtifacts.psm1' because it is being used by another process\"\n", encoding="utf-8")
         doc = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
-        doc["export"]["maxFrames"] = 100000
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r7 (adversary 51bb0120 A2): 100000 frames is now refused by the shared predicate itself (the export generator's own budget
+        # for a one-byte clip, the typed EXPORT_TIME_BUDGET_EXCEEDED) before this floor route runs; the shipped 480 frames reach the floor, which the fake cannot evaluate
+        doc["export"]["maxFrames"] = 480
         over = self.case / "export-r18-a1-over.json"
         over.write_text(json.dumps(doc), encoding="utf-8")
         for mode in ("-LegSpec", "-LegPlan"):
