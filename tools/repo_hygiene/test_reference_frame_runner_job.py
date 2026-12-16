@@ -535,8 +535,12 @@ class GeneratorTests(_GeneratorCase):
         subprocess.run(["git", "-C", str(alternate), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "alternate"], check=True)
         alt_commit = _git("rev-parse", "HEAD", cwd=alternate).decode().strip()
         self.assertNotEqual(alt_commit, self.head)
+        # adversary A1 on 43b899b6, its own inputs (the same class, another name): GIT_REDIRECT_STDOUT=off / NUL emptied git's output, so a valid repository's
+        # HEAD read as unresolved. The generator now removes EVERY inherited GIT_* variable, not a list of names.
         for label, ambient in (("adversary-A5-git-dir", {"GIT_DIR": str(alternate / ".git")}),
-                               ("git-dir-and-work-tree", {"GIT_DIR": str(alternate / ".git"), "GIT_WORK_TREE": str(alternate)})):
+                               ("git-dir-and-work-tree", {"GIT_DIR": str(alternate / ".git"), "GIT_WORK_TREE": str(alternate)}),
+                               ("adversary-pass8-A1-redirect-stdout-off", {"GIT_REDIRECT_STDOUT": "off"}),
+                               ("redirect-stdout-nul", {"GIT_REDIRECT_STDOUT": "NUL"})):
             with self.subTest(label=label):
                 out = self.tmp / f"gitdir-{label}.job.ps1"
                 proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
@@ -567,18 +571,26 @@ class GeneratorTests(_GeneratorCase):
         generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
         generator.write_bytes(GENERATOR.read_bytes())   # the generator under test, beside the modules it loads
         ids = []
-        for label in ("as-is", "template-changed"):
+        for label in ("as-is", "template-changed", "token-map-changed"):
             if label == "template-changed":
                 text = generator.read_text(encoding="utf-8")
                 anchor = "$captureCommand += \" -PlaybackProcessing '$PlaybackProcessing' -PresentedFrames $PresentedFrames\""
                 self.assertEqual(text.count(anchor), 1, "mutation anchor vanished")
                 generator.write_text(text.replace(anchor, anchor.replace("-PresentedFrames $PresentedFrames", "-PresentedFrames 0")), encoding="utf-8")
+            if label == "token-map-changed":
+                # adversary A3 on 43b899b6, its own input: the token map ran after the code was hashed, so a value it computes changed what the job does
+                # (the start frame it passes) under the same identity; the identity now covers the whole emitted job but its own identity
+                generator.write_bytes(GENERATOR.read_bytes())
+                text = generator.read_text(encoding="utf-8")
+                anchor = "START_FRAME = [string]$gateStartFrame"
+                self.assertEqual(text.count(anchor), 1, "mutation anchor vanished")
+                generator.write_text(text.replace(anchor, "START_FRAME = [string]($gateStartFrame + 1)"), encoding="utf-8")
             out = self.tmp / f"jobcode-{label}.job.ps1"
             proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(generator),
                          "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             ids.append(self.identity_sha(out.read_text(encoding="utf-8")))
-        self.assertNotEqual(ids[0], ids[1], "two generators whose jobs run different code gave their jobs one identity")
+        self.assertEqual(len(set(ids)), len(ids), f"two generators whose jobs run different code gave their jobs one identity: {ids}")
 
     def test_the_canonical_validator_reads_the_committed_bytes_from_memory_and_never_from_a_path(self) -> None:
         # adversary A3 on cc0944cb (the reopen) and A6 (the import's bytecode write): the validator is handed the in-memory bytes on stdin, never a pathname,
@@ -1822,7 +1834,9 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         with unittest.mock.patch.dict(os.environ, clean, clear=True):
             ran, pub, _part, _sha, _args, _marker = self.run_stand_in_capture("reconoff", env_probe=probe)
         self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-        self.assertEqual(self.probed_env(probe), {"MLVAPP_GPU_PLAYBACK_RECON": "0", "MLVAPP_GPU_EXPORT": "0"},
+        # (r4: the probe records every MLVAPP_* variable now, so the recon and raw-worker switches are picked out of it)
+        recon_env = {key: value for key, value in self.probed_env(probe).items() if key.upper().startswith(("MLVAPP_GPU_PLAYBACK_RECON", "MLVAPP_GPU_EXPORT"))}
+        self.assertEqual(recon_env, {"MLVAPP_GPU_PLAYBACK_RECON": "0", "MLVAPP_GPU_EXPORT": "0"},
                          "a default job passed a recon variable other than the off values to the app")
         result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "off")
@@ -1890,8 +1904,8 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         # adversary A1 on ecf8ffd5, its own input, and its class: the app reads more of its environment than the two recon switches. An inherited
         # MLVAPP_AUTOMATION_SETTINGS_DIR points it at a settings store whose preset ([PerformanceProfiling] CudaPlaybackProfilingEnabled=true) it applies after
         # launch, over the '0'; an inherited quality mode or scale factor (pass-3 A5, pass-4 A6) changes the frame; and a knob added to the app tomorrow is
-        # ambient too. The off job removes EVERY inherited MLVAPP_* variable from its own process (except the hub's CI-fixture guard, which only the capture
-        # script reads) before it sets the two switches off and launches the capture.
+        # ambient too. The off job removes EVERY inherited MLVAPP_* variable from its own process (except the hub's CI-fixture guard, which the capture
+        # script's and the app's hub-host guards read) before it sets the two switches off and launches the capture.
         probe = self.tmp / "recon-off-scrub-env.txt"
         preset = self.tmp / "BenchFixture-preset"
         preset.mkdir(exist_ok=True)
@@ -2755,6 +2769,13 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                   ("automatic-lastexitcode", "[int]$LASTEXITCODE = 0", False),
                   ("braced-name", "[string]${Odd Name} = ''", False),
                   ("ordinary-new-name", "[int]$Budget = 7", True))]
+        # adversary A2 on 43b899b6, its own input, and its class: what PowerShell checks before the parameters bind, against the venue's host
+        cases += [("adversary-A2-requires-version", "#Requires -Version 99.0\n" + text, False, 120, "subset"),
+                  ("requires-module", "#Requires -Modules NoSuchModuleAnywhere\n" + text, False, 120, "subset"),
+                  ("requires-administrator", "#Requires -RunAsAdministrator\n" + text, False, 120, "subset"),
+                  ("requires-edition", "#Requires -PSEdition Desktop\n" + text, False, 120, "subset"),
+                  ("using-namespace", "using namespace System.Text\n" + text, False, 120, "subset"),
+                  ("requires-in-a-plain-comment-is-not-a-requirement", "# Requires -Version 99.0 (prose, not a directive)\n" + text, True, 120, "subset")]
         # adversary A2 on cc0944cb: the job now passes -PlaybackProcessing even when the profile's mode is '' (it no longer leaves it to the default), so the
         # set must admit '' then, and a mandatory -PlaybackProcessing cannot bind ''
         cases += [("set-without-the-empty-mode-when-none-is-passed", text.replace("[ValidateSet('', 'auto', 'receipt', 'subset')]", "[ValidateSet('auto', 'receipt', 'subset')]"), False, 120, ""),

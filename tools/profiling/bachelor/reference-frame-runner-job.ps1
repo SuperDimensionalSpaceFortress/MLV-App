@@ -165,24 +165,18 @@ $PSNativeCommandUseErrorActionPreference = $false
 # cat-file return other bytes), and every trace is turned OFF (git appends its trace to whatever file one names, the tracked consent file included).
 # A trace is set to '0', never removed (adversary A2 on ecf8ffd5): Trace2 falls back to the system and global config ([trace2] eventTarget / normalTarget /
 # perfTarget) when its variable is unset, so removing an explicit GIT_TRACE2_EVENT=0 turned the config's target on; '0' overrides any config target.
-# git's repository-locating variables (its own list, git rev-parse --local-env-vars, plus the config-count pairs and the namespace) are removed (adversary
-# pass-7 A5 on ecf8ffd5, the same class): an inherited GIT_DIR sent the default HEAD lookup, and every blob read after it, to another repository.
+# EVERY inherited GIT_* variable is removed (adversary pass-7 A5 and pass-8 A1 on 43b899b6, the same class, found one name at a time): an inherited GIT_DIR sent
+# the default HEAD lookup, and every blob read after it, to another repository, and GIT_REDIRECT_STDOUT=off emptied git's output, so a valid repository's HEAD
+# read as unresolved. The generator needs none of them; it then sets only its own: replace objects off, the four trace variables at '0', and no prompt.
 # This sets the generator's own process environment; it is run as its own pwsh process (Usage), so no caller session is changed.
-[Environment]::SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1')
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
-    if ($gitVariable.StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, '0') }
-    if ($gitVariable.StartsWith('GIT_CONFIG_KEY_', [StringComparison]::OrdinalIgnoreCase) -or $gitVariable.StartsWith('GIT_CONFIG_VALUE_', [StringComparison]::OrdinalIgnoreCase)) {
-        [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value)
-    }
-}
-foreach ($gitVariable in @('GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')) { [Environment]::SetEnvironmentVariable($gitVariable, '0') }
-foreach ($gitVariable in @('GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_OBJECT_DIRECTORY', 'GIT_DIR', 'GIT_WORK_TREE',
-                           'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_INDEX_FILE', 'GIT_REPLACE_REF_BASE', 'GIT_PREFIX', 'GIT_SHALLOW_FILE', 'GIT_COMMON_DIR',
-                           'GIT_INTERNAL_SUPER_PREFIX', 'GIT_NAMESPACE')) {
     # [NullString]::Value, never $null: PowerShell hands $null to a .NET string parameter as '', which SETS the variable empty (an empty GIT_DIR is
     # "not a git repository") instead of removing it
-    [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value)
+    if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value) }
 }
+[Environment]::SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1')
+foreach ($gitVariable in @('GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')) { [Environment]::SetEnvironmentVariable($gitVariable, '0') }
+[Environment]::SetEnvironmentVariable('GIT_TERMINAL_PROMPT', '0')
 
 foreach ($seam in 'ConsentPath', 'VenueTablePath') {
     if ($PSBoundParameters.ContainsKey($seam) -and -not $OfflineTestMode) {
@@ -448,6 +442,9 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
     if (@($parseErrors).Count -ne 0 -or $null -eq $scriptAst.ParamBlock -or $null -ne $scriptAst.DynamicParamBlock) { return $false }
+    # adversary A2 on 43b899b6: a #Requires line (a version, edition, module, assembly, administrator) or a using statement is checked by PowerShell BEFORE the
+    # parameters bind, against the venue's host, which this check cannot see: the script would refuse to start. Neither is admitted.
+    if ($null -ne $scriptAst.ScriptRequirements -or @($scriptAst.UsingStatements).Count -ne 0) { return $false }
     # an attribute is judged by the type PowerShell resolves it to (so [Alias()], [AliasAttribute()] and [System.Management.Automation.Alias()] are one), and
     # one that resolves to no type is refused: the script would not even start
     foreach ($attribute in @($scriptAst.ParamBlock.Attributes)) {
@@ -712,7 +709,7 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)
         # Every OTHER inherited MLVAPP_* variable is removed from this process first (adversary A1 on ecf8ffd5): the app reads more of its environment than
         # the two switches (MLVAPP_AUTOMATION_SETTINGS_DIR points it at a settings store whose CUDA preset it applies after launch, over the '0'; a quality mode
-        # or scale factor changes the frame; a knob added tomorrow is ambient too). Only the hub's CI-fixture guard, which the capture script reads, is kept.
+        # or scale factor changes the frame; a knob added tomorrow is ambient too). Only the hub's CI-fixture guard (the capture's and the app's hub-host guards) is kept.
         foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
             if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, 'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {
                 [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)
@@ -1277,21 +1274,14 @@ Write-Output "RESULT=REFERENCE_FRAME_CAPTURE_OK CLIP=$ClipId PROFILE=$GateProfil
 exit 0
 '@
 
-# the job's own code (above, where the identity lines are built): each part length-prefixed, so no two different splits of the code join to one text
-$jobCodeParts = @($template, $reconDeclaration, $captureExtraEnv, $reconResultParameter, $reconEvidenceCheck, $reconResultEvidence, $reconPublish, $reconStage, $reconRelease,
-                  $reconObjectRoot, $embeddedFunctions)
-$jobCodeText = (@($jobCodeParts | ForEach-Object { "$(([string]$_).Length):$([string]$_)" }) -join "`n")
-$identityLines += "jobCode=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($jobCodeText))).ToLowerInvariant())"
-$identityText = $identityLines -join "`n"
-$jobIdentitySha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityText))).ToLowerInvariant()
-$jobId = "reference-frame-$($SourceCommit.Substring(0,12))-$ClipId-$($jobIdentitySha256.Substring(0,12))"
-[void](Assert-AttrCudaSafeArtifactName -Name $jobId)
-
-$jobDir = Split-Path -Parent ([IO.Path]::GetFullPath($OutFile))
-if (-not (Test-Path -LiteralPath $jobDir)) { [void](New-Item -ItemType Directory -Path $jobDir -Force) }
-$text = Expand-AttrCudaTemplate -Template $template -Tokens ([ordered]@{
-    JOB_ID = $jobId
-    JOB_IDENTITY_SHA256 = $jobIdentitySha256
+# The job's own code (above, where the identity lines are built) is the WHOLE emitted job but its own identity (adversary A3 on 43b899b6): the template is
+# expanded with every token's final value, the two identity tokens left as their own placeholders, and that text is hashed. A digest of the template and
+# its fragments alone left out the token map below, so a change to a value the map computes (START_FRAME = <the profile's start frame + 1>, say) ran
+# different code under one identity, work tree and outbox. The single-pass expansion never rescans a value, so the placeholders left in are exactly the
+# template's own.
+$jobTokens = [ordered]@{
+    JOB_ID = '__JOB_ID__'
+    JOB_IDENTITY_SHA256 = '__JOB_IDENTITY_SHA256__'
     AGENT_ROOT = $AgentRoot
     SOURCE_COMMIT = $SourceCommit
     TOOLS_COMMIT = $ToolsCommit
@@ -1325,7 +1315,20 @@ $text = Expand-AttrCudaTemplate -Template $template -Tokens ([ordered]@{
     OWNER_PARTS_JSON = $ownerPartsJson
     BUNDLE_ENTRIES = $bundleEntriesLiteral
     EMBEDDED_FUNCTIONS = $embeddedFunctions
-})
+}
+$jobCodeText = Expand-AttrCudaTemplate -Template $template -Tokens $jobTokens
+$identityLines += "jobCode=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($jobCodeText))).ToLowerInvariant())"
+$identityText = $identityLines -join "`n"
+$jobIdentitySha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityText))).ToLowerInvariant()
+$jobId = "reference-frame-$($SourceCommit.Substring(0,12))-$ClipId-$($jobIdentitySha256.Substring(0,12))"
+[void](Assert-AttrCudaSafeArtifactName -Name $jobId)
+
+$jobDir = Split-Path -Parent ([IO.Path]::GetFullPath($OutFile))
+if (-not (Test-Path -LiteralPath $jobDir)) { [void](New-Item -ItemType Directory -Path $jobDir -Force) }
+# the same tokens, now with the job's identity: the emitted job is the hashed text with exactly its two identity placeholders filled
+$jobTokens['JOB_ID'] = $jobId
+$jobTokens['JOB_IDENTITY_SHA256'] = $jobIdentitySha256
+$text = Expand-AttrCudaTemplate -Template $template -Tokens $jobTokens
 [IO.File]::WriteAllText($OutFile, $text, [Text.UTF8Encoding]::new($false))
 
 $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } else { '' }
