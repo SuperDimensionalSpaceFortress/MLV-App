@@ -5507,7 +5507,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
     ++m_dynamicGpuConfigCacheEpoch;
-    abandonDynamicGpuConfigPrewarmPass( false );
+    abandonDynamicGpuConfigPrewarmPass();
 
     logInteractionEvent(
         QStringLiteral("clip_lifecycle.free"),
@@ -8992,7 +8992,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::Draw, false );
     }
     // Prewarm records that waited while playing are written by the first paused draw (adversary r2 pass 4, A2).
-    if( !ui->actionPlay->isChecked() && !m_dynamicGpuConfigPrewarmDeferredRecords.empty() )
+    if( !ui->actionPlay->isChecked() && !m_dynamicGpuConfigPrewarmDeferred.empty() )
     {
         flushDynamicGpuConfigPrewarmRecords();
     }
@@ -19531,7 +19531,7 @@ void MainWindow::deleteSession()
     m_lookAssistAnalysisCache.clear();
     m_dynamicGpuConfigCache.clear();
     ++m_dynamicGpuConfigCacheEpoch;
-    abandonDynamicGpuConfigPrewarmPass( false );
+    abandonDynamicGpuConfigPrewarmPass();
     m_dynamicGpuConfigCachePrewarmedDigest = 0;
     //Clear the memory
     m_pModel->clear();
@@ -26594,8 +26594,10 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
 }
 
 const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry(
-    int exposure, int temperature, int tint, bool *builtOut )
+    int exposure, int temperature, int tint, bool *builtOut, uint64_t walkStamp )
 {
+    // walkStamp != 0: a prewarm lookup, ranked as the one-shot pass ranked it (dynamic_prewarm residency rules; adversary r5
+    // pass on 5494a06f, A1). 0: a render lookup, stamped from the counter as before.
     if( builtOut ) *builtOut = false;
     if( !m_pProcessingObject )
     {
@@ -26617,8 +26619,22 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
          && entry.temperature == temperature
          && entry.tint == tint )
         {
-            entry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
+            entry.lastUse = dynamic_prewarm::stampOnHit( entry.lastUse, walkStamp, m_dynamicGpuConfigCacheUseCounter );
             return &entry;
+        }
+    }
+    if( walkStamp != 0 && m_dynamicGpuConfigCache.size() >= kDynamicGpuConfigCacheCapacity )
+    {
+        const auto smallest = std::min_element(
+            m_dynamicGpuConfigCache.begin(),
+            m_dynamicGpuConfigCache.end(),
+            []( const DynamicGpuConfigCacheEntry &a, const DynamicGpuConfigCacheEntry &b ) {
+                return a.lastUse < b.lastUse;
+            } );
+        if( !dynamic_prewarm::admitsBuild( m_dynamicGpuConfigCache.size(), kDynamicGpuConfigCacheCapacity,
+                                           smallest->lastUse, walkStamp ) )
+        {
+            return nullptr;
         }
     }
 
@@ -26639,7 +26655,7 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
     newEntry.exposure = exposure;
     newEntry.temperature = temperature;
     newEntry.tint = tint;
-    newEntry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
+    newEntry.lastUse = walkStamp != 0 ? walkStamp : ++m_dynamicGpuConfigCacheUseCounter;
     newEntry.config = config;
     newEntry.reason = buildReason;
     newEntry.processingClone = std::move( clone );
@@ -26675,31 +26691,33 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
 }
 
-// No prewarm record is written inside the bounded prewarm call while Play is checked (adversary r2 pass 3, A2 and pass 4, A2): the
+// No prewarm record is written anywhere while Play is checked (adversary r2 pass 3, A2 and pass 4, A2; r5 pass, A2): the
 // crash-forensics sink appends and flushes a file under one mutex (CrashForensics.cpp writeLogLine), so neither a synchronous
 // append nor a worker holding that mutex may run while playing. The records wait in a bounded list and are written, in order, by
-// the first call that is not playing: a paused draw (drawFrame), a not-playing prewarm call, or a lifecycle end of the cache.
-void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes, bool deferWhilePlaying )
+// the first call that is not playing: a paused draw (drawFrame) or a not-playing prewarm call or abandonment. The lifecycle ends
+// of the cache (clip free, New Session, receipt reset) wait too while Play is checked (adversary r5 pass on 5494a06f, A2). The
+// list is bounded; passes past its bound are folded into one overflow aggregate, never lost (A3; dynamic_prewarm::DeferredRecords).
+void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes )
 {
-    static constexpr size_t kMaxDeferredRecords = 64;
-    if( deferWhilePlaying && ui->actionPlay->isChecked() )
+    if( ui->actionPlay->isChecked() )
     {
         for( const dynamic_prewarm::PassStats &pass : passes )
         {
-            if( m_dynamicGpuConfigPrewarmDeferredRecords.size() < kMaxDeferredRecords ) m_dynamicGpuConfigPrewarmDeferredRecords.push_back( pass );
-            else ++m_dynamicGpuConfigPrewarmDroppedRecords;
+            m_dynamicGpuConfigPrewarmDeferred.add( pass );
         }
         return;
     }
-    m_dynamicGpuConfigPrewarmDeferredRecords.insert( m_dynamicGpuConfigPrewarmDeferredRecords.end(), passes.begin(), passes.end() );
+    // Not playing: what waited first, in order, then these passes (at most two per call, so they are written individually).
+    flushDynamicGpuConfigPrewarmRecords();
+    for( const dynamic_prewarm::PassStats &pass : passes ) m_dynamicGpuConfigPrewarmDeferred.add( pass );
     flushDynamicGpuConfigPrewarmRecords();
 }
 
 void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
 {
-    std::vector<dynamic_prewarm::PassStats> records;
-    records.swap( m_dynamicGpuConfigPrewarmDeferredRecords );
-    for( const dynamic_prewarm::PassStats &pass : records )
+    dynamic_prewarm::DeferredRecords waiting;
+    std::swap( waiting, m_dynamicGpuConfigPrewarmDeferred );
+    for( const dynamic_prewarm::PassStats &pass : waiting.records )
     {
         logInteractionEvent(
             QStringLiteral("look_assist.dynamic.prewarm"),
@@ -26713,12 +26731,20 @@ void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
                 .arg( pass.maxSliceMs, 0, 'f', 3 )
                 .arg( bool01( pass.done ) ) );
     }
-    if( m_dynamicGpuConfigPrewarmDroppedRecords > 0 )
+    if( waiting.overflowCount > 0 )
     {
+        const dynamic_prewarm::PassStats &folded = waiting.overflow;
         logInteractionEvent(
-            QStringLiteral("look_assist.dynamic.prewarm_records_dropped"),
-            QStringLiteral("count=%1").arg( m_dynamicGpuConfigPrewarmDroppedRecords ) );
-        m_dynamicGpuConfigPrewarmDroppedRecords = 0;
+            QStringLiteral("look_assist.dynamic.prewarm_overflow"),
+            QStringLiteral("count=%1 done=%2 playing=%3 tuples=%4 built=%5 slices=%6 total_ms=%7 max_slice_ms=%8")
+                .arg( waiting.overflowCount )
+                .arg( waiting.overflowDone )
+                .arg( bool01( folded.playing ) )
+                .arg( folded.tuples )
+                .arg( folded.built )
+                .arg( folded.slices )
+                .arg( folded.totalMs, 0, 'f', 3 )
+                .arg( folded.maxSliceMs, 0, 'f', 3 ) );
     }
 }
 
@@ -26814,6 +26840,12 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
     }
     const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
+    // A call that starts a pass reserves the LRU stamps of its whole walk now (adversary r5 pass on 5494a06f, A1): its entries
+    // rank as the one-shot pass ranked them at this instant, below every render lookup made between the slices.
+    if( !m_dynamicGpuConfigPrewarmSlicer.continues( curveAndBaseDigest, m_dynamicGpuConfigCacheEpoch ) )
+    {
+        m_dynamicGpuConfigPrewarmWalkStamps = dynamic_prewarm::reserveWalkStamps( m_dynamicGpuConfigCacheUseCounter, maxPrewarm );
+    }
     const dynamic_prewarm::StepResult step = m_dynamicGpuConfigPrewarmSlicer.stepFrom(
         0.0,
         curveAndBaseDigest,
@@ -26834,11 +26866,12 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
         },
         [this]( const dynamic_prewarm::Tuple &t ) {
             bool built = false;
-            dynamicOverrideCacheEntry( t.exposure, t.temperature, t.tint, &built );
+            dynamicOverrideCacheEntry( t.exposure, t.temperature, t.tint, &built,
+                dynamic_prewarm::walkStamp( m_dynamicGpuConfigPrewarmWalkStamps, m_dynamicGpuConfigPrewarmSlicer.visitedTuples() ) );
             return built;
         },
         [&prewarmElapsedMs]() { return prewarmElapsedMs(); } );
-    logDynamicGpuConfigPrewarmPasses( step.endedPasses, true );
+    logDynamicGpuConfigPrewarmPasses( step.endedPasses );
     if( step.passComplete )
     {
         m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;

@@ -1366,7 +1366,7 @@ private:
         m_activeDynamicLookReceipt = nullptr;
         m_dynamicGpuConfigCache.clear();
         ++m_dynamicGpuConfigCacheEpoch;
-        abandonDynamicGpuConfigPrewarmPass( false );
+        abandonDynamicGpuConfigPrewarmPass();
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
@@ -2294,20 +2294,22 @@ private:
     // a clear under a sliced prewarm restarts its cursor. The cursor itself (time-sliced while playing, one pass otherwise):
     uint64_t m_dynamicGpuConfigCacheEpoch = 0;
     dynamic_prewarm::Slicer m_dynamicGpuConfigPrewarmSlicer;
+    // Base of the LRU stamps the pass in progress reserved when it started (dynamic_prewarm::reserveWalkStamps; adversary r5
+    // pass on 5494a06f, A1). walkStamp != 0 marks a prewarm lookup.
+    uint64_t m_dynamicGpuConfigPrewarmWalkStamps = 0;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
-        int exposure, int temperature, int tint, bool *builtOut = nullptr );
+        int exposure, int temperature, int tint, bool *builtOut = nullptr, uint64_t walkStamp = 0 );
     void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
-    // deferWhilePlaying=true (inside the bounded prewarm call): while Play is checked the records only join
-    // m_dynamicGpuConfigPrewarmDeferredRecords; otherwise they are written now, after any that waited, in order.
-    void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes, bool deferWhilePlaying );
+    // While Play is checked the records only join m_dynamicGpuConfigPrewarmDeferred, whoever ends the pass (adversary r5 pass
+    // on 5494a06f, A2); otherwise they are written now, after any that waited, in order.
+    void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes );
     void flushDynamicGpuConfigPrewarmRecords( void );
-    std::vector<dynamic_prewarm::PassStats> m_dynamicGpuConfigPrewarmDeferredRecords;
-    int m_dynamicGpuConfigPrewarmDroppedRecords = 0; // past the list's bound while playing; reported by the next flush
-    // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away;
-    // the lifecycle ends of the cache (clip free, New Session, receipt reset) pass false and write at once.
-    void abandonDynamicGpuConfigPrewarmPass( bool deferWhilePlaying = true )
+    dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred; // bounded; past the bound folded, never dropped (A3)
+    // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away,
+    // the lifecycle ends of the cache (clip free, New Session, receipt reset) included.
+    void abandonDynamicGpuConfigPrewarmPass( void )
     {
-        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset(), deferWhilePlaying );
+        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
     }
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;

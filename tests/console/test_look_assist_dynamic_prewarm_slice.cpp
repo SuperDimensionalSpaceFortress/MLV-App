@@ -79,38 +79,104 @@ std::vector<Tuple> singlePassReference( Slicer::TupleAt tupleAt )
     return env.built;
 }
 
-// A model of m_dynamicGpuConfigCache (MainWindow::dynamicGpuConfigForTuple): capacity 256, one entry per tuple, least recently
-// USED evicted. keys is kept in use order (oldest first): a hit moves its key to the back, as production re-stamps lastUse on a
-// hit, and a miss at capacity drops the front, the smallest lastUse (adversary r3 pass on 5c750690, A2). lookup returns true when
-// it builds (a miss).
+// A model of m_dynamicGpuConfigCache (MainWindow::dynamicOverrideCacheEntry): capacity 256, one entry per tuple with a lastUse
+// stamp from one counter, the smallest stamp replaced on a miss at capacity (adversary r3 pass on 5c750690, A2). It applies the
+// production stamp rules through the same dynamic_prewarm helpers MainWindow calls (adversary r5 pass on 5494a06f, A1): a render
+// lookup (walkStampOrZero == 0) stamps ++counter on a hit or a build; a prewarm lookup stamps its walk stamp, keeps the larger
+// stamp on a hit, and does not build when the cache is full and every stamp is above its walk stamp. lookup returns true when
+// it builds (a miss that was admitted).
 struct ResidencyModel
 {
     static constexpr size_t kCapacity = 256u; // kDynamicGpuConfigCacheCapacity
-    std::vector<uint64_t> keys;
+    struct Entry
+    {
+        uint64_t key;
+        uint64_t lastUse;
+    };
+    std::vector<Entry> entries;
+    uint64_t counter = 0; // m_dynamicGpuConfigCacheUseCounter
     int evictions = 0;
-    bool lookup( const Tuple &t )
+    bool lookup( const Tuple &t, uint64_t walkStampOrZero = 0 )
     {
         const uint64_t k = dynamic_prewarm::tupleKey( t );
-        const auto hit = std::find( keys.begin(), keys.end(), k );
-        if( hit != keys.end() )
+        for( Entry &e : entries )
         {
-            keys.erase( hit );
-            keys.push_back( k );
-            return false;
+            if( e.key == k )
+            {
+                e.lastUse = dynamic_prewarm::stampOnHit( e.lastUse, walkStampOrZero, counter );
+                return false;
+            }
         }
-        if( keys.size() >= kCapacity )
+        if( entries.size() >= kCapacity )
         {
-            keys.erase( keys.begin() );
+            const auto smallest = std::min_element( entries.begin(), entries.end(),
+                                                    []( const Entry &a, const Entry &b ) { return a.lastUse < b.lastUse; } );
+            if( !dynamic_prewarm::admitsBuild( entries.size(), kCapacity, smallest->lastUse, walkStampOrZero ) ) return false;
+            *smallest = Entry{ k, walkStampOrZero != 0 ? walkStampOrZero : ++counter };
             ++evictions;
+            return true;
         }
-        keys.push_back( k );
+        entries.push_back( Entry{ k, walkStampOrZero != 0 ? walkStampOrZero : ++counter } );
         return true;
     }
     bool resident( const Tuple &t ) const
     {
-        return std::find( keys.begin(), keys.end(), dynamic_prewarm::tupleKey( t ) ) != keys.end();
+        const uint64_t k = dynamic_prewarm::tupleKey( t );
+        return std::any_of( entries.begin(), entries.end(), [k]( const Entry &e ) { return e.key == k; } );
+    }
+    std::vector<uint64_t> keys( void ) const
+    {
+        std::vector<uint64_t> out;
+        for( const Entry &e : entries ) out.push_back( e.key );
+        std::sort( out.begin(), out.end() );
+        return out;
     }
 };
+
+// One sliced pass interleaved with render lookups, as MainWindow runs it while playing, against the one-shot base. Head: the
+// sampler completion runs the first slice, then each draw does its render lookup and one slice until the pass completes (draws
+// after that only look up). A call that starts the pass reserves the walk stamps (stampWalk=true, the fix) or, as on 5494a06f,
+// stamps walk builds from the counter (stampWalk=false). Base: the whole walk in one call, then the same draws. preDraws are
+// render lookups made before the sampler completed (both arms). evalMs / missMs: cost of one frame evaluation / one build.
+void runInterleavedPass( Slicer::TupleAt curve, int frames, const std::vector<int> &preDraws, const std::vector<int> &draws,
+                         double evalMs, double missMs, bool stampWalk, ResidencyModel &head, ResidencyModel &base )
+{
+    for( const int f : preDraws ) head.lookup( curve( f ) );
+    for( const int f : preDraws ) base.lookup( curve( f ) );
+    {
+        Slicer s;
+        double now = 0.0;
+        uint64_t reserved = 0;
+        const auto slice = [&]() {
+            if( stampWalk && !s.continues( 1u, 1u ) ) reserved = dynamic_prewarm::reserveWalkStamps( head.counter, kMaxTuples );
+            return s.step( 1u, 1u, Site::Draw, true, frames, kMaxTuples, kBudgetMs,
+                           [&]( int f ) { now += evalMs; return curve( f ); },
+                           [&]( const Tuple &t ) {
+                               const bool built = head.lookup( t, stampWalk ? dynamic_prewarm::walkStamp( reserved, s.visitedTuples() ) : 0 );
+                               if( built ) now += missMs;
+                               return built;
+                           },
+                           [&now]() { return now; } ).passComplete;
+        };
+        bool complete = slice();
+        for( const int f : draws )
+        {
+            head.lookup( curve( f ) );
+            if( !complete ) complete = slice();
+        }
+        int guard = 0;
+        while( !complete && guard++ < 100000 ) complete = slice();
+        ASSERT_TRUE( complete );
+    }
+    {
+        Slicer s;
+        double now = 0.0;
+        ASSERT_TRUE( s.step( 1u, 1u, Site::SampleComplete, false, frames, kMaxTuples, kBudgetMs, curve,
+                             [&]( const Tuple &t ) { const bool built = base.lookup( t ); if( built ) now += missMs; return built; },
+                             [&now]() { return now; } ).passComplete );
+        for( const int f : draws ) base.lookup( curve( f ) );
+    }
+}
 
 } // namespace
 
@@ -508,6 +574,8 @@ TEST(LookAssistDynamic, PrewarmSlicesInterleavedWithRenderLookupsKeepTheOnePassR
     // m_dynamicGpuConfigCache (capacity 256, LRU, same entry per tuple; the render path quantizes while Play is checked, so it
     // asks for walk tuples) ends every interleaving with the same resident set as the one-shot pass and never evicts, because the
     // prewarm stops at capacity - 8. The adversary's input: 4 frames, curve 0:0;2:20, the first draw requests frame 2.
+    // These curves stay under capacity. With render lookups past the walk the cache does evict, and only the walk stamps keep the
+    // residency of the one-shot pass: PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookupsEvict (adversary r5 pass, A1).
     using ModelCache = ResidencyModel;
     const auto smallCurve = []( int frame ) {
         Tuple t;
@@ -554,11 +622,7 @@ TEST(LookAssistDynamic, PrewarmSlicesInterleavedWithRenderLookupsKeepTheOnePassR
                                      [&now]() { return now; } ).passComplete );
                 for( const int f : renderedFrames ) base.lookup( curves[c]( f ) );
             }
-            std::vector<uint64_t> got = cache.keys;
-            std::vector<uint64_t> expected = base.keys;
-            std::sort( got.begin(), got.end() );
-            std::sort( expected.begin(), expected.end() );
-            ASSERT_TRUE( expected == got );
+            ASSERT_TRUE( base.keys() == cache.keys() );
             ASSERT_EQ( 0, cache.evictions );
             ASSERT_EQ( 0, base.evictions );
         }
@@ -643,13 +707,192 @@ TEST(LookAssistDynamic, PrewarmResidencyModelEvictsLikeTheProductionLru)
             const bool modelBuilt = model.lookup( T( i ) );
             const bool oracleBuilt = oracle.lookup( dynamic_prewarm::tupleKey( T( i ) ) );
             ASSERT_EQ( oracleBuilt, modelBuilt );
-            std::vector<uint64_t> got = model.keys;
             std::vector<uint64_t> expected;
             for( const Oracle::Entry &e : oracle.entries ) expected.push_back( e.key );
-            std::sort( got.begin(), got.end() );
             std::sort( expected.begin(), expected.end() );
-            ASSERT_TRUE( expected == got );
+            ASSERT_TRUE( expected == model.keys() );
         }
+    }
+}
+
+TEST(LookAssistDynamic, PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookupsEvict)
+{
+    // Adversary r5 pass on 5494a06f, A1, its literal input: 600 frames, keyframes i:0:(2000+25*i):0 for i=0..253 then
+    // 254:0:9000:0 and 256:20:9000:0 (a distinct tuple per frame up to 253, then three more); empty cache, 7 ms misses. The
+    // sampler completes (first slice), frame 0 is drawn, playback seeks to 248 and draws successive frames; then frame 0 again.
+    // The walk prewarms T[0]..T[247]; the draws add 9 keys past it: 257 > 256, so one entry goes. The one-shot base drew frame 0
+    // after the whole walk, so T[0] outranks T[1] and T[1] goes. Sliced with walk builds stamped from the counter (5494a06f),
+    // T[1]..T[247] are stamped after the frame-0 refresh and T[0] goes: the control arm below shows it.
+    const auto curve = []( int frame ) {
+        Tuple t;
+        t.exposure = frame <= 254 ? 0 : ( frame == 255 ? 10 : 20 );
+        t.temperature = frame <= 253 ? 2000 + 25 * frame : 9000;
+        t.tint = 0;
+        return t;
+    };
+    std::vector<int> draws = { 0 };
+    for( int f = 248; f < 600; ++f ) draws.push_back( f );
+    for( int arm = 0; arm < 2; ++arm )
+    {
+        const bool stampWalk = arm == 1;
+        ResidencyModel head;
+        ResidencyModel base;
+        runInterleavedPass( curve, 600, {}, draws, 0.01, 7.0, stampWalk, head, base );
+        ASSERT_EQ( 1, base.evictions );
+        ASSERT_TRUE( base.resident( curve( 0 ) ) );
+        ASSERT_FALSE( base.resident( curve( 1 ) ) );
+        ASSERT_FALSE( base.lookup( curve( 0 ) ) ); // the next frame-0 lookup hits in the base
+        if( !stampWalk )
+        {
+            // 5494a06f (control): T[0] evicted, the next frame-0 lookup misses.
+            ASSERT_FALSE( head.resident( curve( 0 ) ) );
+            ASSERT_TRUE( head.lookup( curve( 0 ) ) );
+        }
+        else
+        {
+            ASSERT_TRUE( base.keys() == head.keys() );
+            ASSERT_FALSE( head.lookup( curve( 0 ) ) );
+            ASSERT_TRUE( base.keys() == head.keys() );
+        }
+    }
+
+    // Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): generated curves (150..700 distinct walk tuples over 300..900 frames, so the
+    // walk stops at the 248 cap or below it), pre-pass render lookups, a draw sequence with seeks and repeats over a pool of
+    // tuples both inside and outside the walk, and evaluation / miss costs on both sides of the 6 ms budget. Once the pass has
+    // completed the sliced head with walk stamps holds exactly the base's resident set, and keeps holding it over 200 further
+    // render lookups. The oracle is the one-shot base run on the same model.
+    uint32_t state = 0x9E3779B9u;
+    const auto rnd = [&state]( uint32_t m ) {
+        state = state * 1664525u + 1013904223u;
+        return ( state >> 8 ) % m;
+    };
+    const double evalCosts[] = { 0.01, 1.0, 5.9, 6.5 };
+    const double missCosts[] = { 0.5, 5.0, 7.0, 12.0 };
+    int evictingCases = 0;
+    for( int c = 0; c < 160; ++c )
+    {
+        const int frames = 300 + static_cast<int>( rnd( 601 ) );
+        const int distinct = 150 + static_cast<int>( rnd( 551 ) );
+        const int salt = static_cast<int>( rnd( 1000 ) );
+        const auto gen = [frames, distinct, salt]( int frame ) {
+            Tuple t;
+            const int step = static_cast<int>( ( static_cast<long long>( frame ) * distinct ) / frames );
+            t.exposure = ( step * 7 + salt ) % 401 - 200;
+            t.temperature = 3000 + step * 13;
+            t.tint = ( step % 11 ) - 5;
+            return t;
+        };
+        // Render-only tuples outside the walk: a disjoint temperature range.
+        const auto extra = [salt]( int i ) {
+            Tuple t;
+            t.exposure = salt % 50;
+            t.temperature = 60000 + i;
+            t.tint = 0;
+            return t;
+        };
+        const int extraCount = static_cast<int>( rnd( 120 ) );
+        const auto pooled = [&]( int code ) { return code < 0 ? extra( -code - 1 ) : gen( code ); };
+        std::vector<int> preDraws;
+        const int preCount = static_cast<int>( rnd( 40 ) );
+        for( int i = 0; i < preCount; ++i ) preDraws.push_back( rnd( 2 ) == 0 && extraCount > 0 ? -1 - static_cast<int>( rnd( static_cast<uint32_t>( extraCount ) ) ) : static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) ) );
+        std::vector<int> draws;
+        int at = static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) );
+        const int drawCount = 50 + static_cast<int>( rnd( 600 ) );
+        for( int i = 0; i < drawCount; ++i )
+        {
+            const uint32_t kind = rnd( 10 );
+            if( kind == 0 ) at = static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) ); // seek
+            if( kind == 1 && extraCount > 0 ) draws.push_back( -1 - static_cast<int>( rnd( static_cast<uint32_t>( extraCount ) ) ) );
+            else draws.push_back( at );
+            at = ( at + 1 ) % frames;
+        }
+        const double evalMs = evalCosts[rnd( 4 )];
+        const double missMs = missCosts[rnd( 4 )];
+        ResidencyModel head;
+        ResidencyModel base;
+        runInterleavedPass( pooled, frames, preDraws, draws, evalMs, missMs, true, head, base );
+        if( base.evictions > 0 ) ++evictingCases;
+        ASSERT_TRUE( base.keys() == head.keys() );
+        for( int i = 0; i < 200; ++i )
+        {
+            const int code = rnd( 3 ) == 0 && extraCount > 0 ? -1 - static_cast<int>( rnd( static_cast<uint32_t>( extraCount ) ) )
+                                                            : static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) );
+            ASSERT_EQ( base.lookup( pooled( code ) ), head.lookup( pooled( code ) ) );
+            ASSERT_TRUE( base.keys() == head.keys() );
+        }
+    }
+    ASSERT_TRUE( evictingCases >= 40 ); // the sweep exercises eviction, not only the under-capacity case
+}
+
+TEST(LookAssistDynamic, PrewarmRecordsPastTheBoundAreFoldedNotLost)
+{
+    // Adversary r5 pass on 5494a06f, A3, its literal shape: 65 passes end while Play is checked (each draw can end one). On
+    // 5494a06f the 65th was dropped with only a count. The first 64 stay individual records; every later pass is folded into
+    // the overflow aggregate: count, completed count, sums of tuples / built / slices / total_ms, largest max_slice_ms, playing.
+    const auto pass = []( int i ) {
+        PassStats p;
+        p.site = ( i % 3 ) == 0 ? Site::SampleComplete : Site::Draw;
+        p.playing = ( i % 5 ) != 0;
+        p.tuples = 1 + i % 248;
+        p.built = i % 17;
+        p.slices = 1 + i % 9;
+        p.totalMs = 0.25 * ( i % 40 );     // multiples of 0.25: exact sums
+        p.maxSliceMs = 0.125 * ( i % 61 );
+        p.done = ( i % 4 ) == 0;
+        return p;
+    };
+    {
+        dynamic_prewarm::DeferredRecords d;
+        ASSERT_TRUE( d.empty() );
+        for( int i = 0; i < 65; ++i ) d.add( pass( i ) );
+        ASSERT_FALSE( d.empty() );
+        ASSERT_EQ( static_cast<size_t>( 64 ), d.records.size() );
+        ASSERT_EQ( 1, d.overflowCount );
+        ASSERT_EQ( pass( 64 ).tuples, d.overflow.tuples );
+        ASSERT_EQ( pass( 64 ).built, d.overflow.built );
+        ASSERT_EQ( pass( 64 ).slices, d.overflow.slices );
+        ASSERT_TRUE( pass( 64 ).totalMs == d.overflow.totalMs );
+        ASSERT_TRUE( pass( 64 ).maxSliceMs == d.overflow.maxSliceMs );
+        ASSERT_EQ( pass( 64 ).done ? 1 : 0, d.overflowDone );
+    }
+    // Property over 0..400 passes against an exact oracle (sums of exactly representable values).
+    for( int n = 0; n <= 400; ++n )
+    {
+        dynamic_prewarm::DeferredRecords d;
+        for( int i = 0; i < n; ++i ) d.add( pass( i ) );
+        const int kept = std::min( n, 64 );
+        ASSERT_EQ( static_cast<size_t>( kept ), d.records.size() );
+        for( int i = 0; i < kept; ++i )
+        {
+            ASSERT_EQ( pass( i ).tuples, d.records[static_cast<size_t>( i )].tuples );
+            ASSERT_EQ( pass( i ).built, d.records[static_cast<size_t>( i )].built );
+            ASSERT_TRUE( pass( i ).totalMs == d.records[static_cast<size_t>( i )].totalMs );
+        }
+        int tuples = 0, built = 0, slices = 0, done = 0;
+        double totalMs = 0.0, maxSliceMs = 0.0;
+        bool playing = false;
+        for( int i = kept; i < n; ++i )
+        {
+            tuples += pass( i ).tuples;
+            built += pass( i ).built;
+            slices += pass( i ).slices;
+            done += pass( i ).done ? 1 : 0;
+            totalMs += pass( i ).totalMs;
+            maxSliceMs = std::max( maxSliceMs, pass( i ).maxSliceMs );
+            playing = playing || pass( i ).playing;
+        }
+        ASSERT_EQ( n - kept, d.overflowCount );
+        ASSERT_EQ( done, d.overflowDone );
+        if( n > kept )
+        {
+            ASSERT_EQ( tuples, d.overflow.tuples );
+            ASSERT_EQ( built, d.overflow.built );
+            ASSERT_EQ( slices, d.overflow.slices );
+            ASSERT_TRUE( totalMs == d.overflow.totalMs );
+            ASSERT_TRUE( maxSliceMs == d.overflow.maxSliceMs );
+            ASSERT_EQ( playing, d.overflow.playing );
+        }
+        ASSERT_EQ( n == 0, d.empty() );
     }
 }
 

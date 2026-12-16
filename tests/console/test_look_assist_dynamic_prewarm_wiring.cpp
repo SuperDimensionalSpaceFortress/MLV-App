@@ -396,13 +396,22 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         QStringLiteral("void MainWindow::logDynamicGpuConfigPrewarmPasses("),
         QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("));
     ASSERT_FALSE(logBody.isEmpty());
+    // r5 pass on 5494a06f, A2: the wait does not depend on who ends the pass. The log entry point has no flag that skips it: it
+    // starts with the Play test, and every pass that ends while Play is checked joins the bounded list.
+    ASSERT_TRUE(logBody.contains(QStringLiteral(
+        "void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes )")));
+    ASSERT_FALSE(source.contains(QStringLiteral("deferWhilePlaying")));
     const QRegularExpressionMatch deferBranch = QRegularExpression(QStringLiteral(
-        "if\\( deferWhilePlaying && ui->actionPlay->isChecked\\(\\) \\)\\s*\\{(.*?)return;\\s*\\}"),
+        "\\{\\s*if\\( ui->actionPlay->isChecked\\(\\) \\)\\s*\\{(.*?)return;\\s*\\}"),
         QRegularExpression::DotMatchesEverythingOption).match(logBody);
     ASSERT_TRUE(deferBranch.hasMatch());
     ASSERT_FALSE(deferBranch.captured(1).contains(QStringLiteral("logInteractionEvent(")));
     ASSERT_FALSE(deferBranch.captured(1).contains(QStringLiteral("flushDynamicGpuConfigPrewarmRecords(")));
-    ASSERT_TRUE(deferBranch.captured(1).contains(QStringLiteral("m_dynamicGpuConfigPrewarmDeferredRecords.push_back( pass );")));
+    ASSERT_TRUE(deferBranch.captured(1).contains(QStringLiteral("m_dynamicGpuConfigPrewarmDeferred.add( pass );")));
+    // r5 pass, A3: nothing past the bound is dropped; the flush writes the folded overflow with its totals.
+    ASSERT_FALSE(literalSource.contains(QStringLiteral("prewarm_records_dropped")));
+    ASSERT_TRUE(literalSource.contains(QStringLiteral(
+        "\"count=%1 done=%2 playing=%3 tuples=%4 built=%5 slices=%6 total_ms=%7 max_slice_ms=%8\"")));
     ASSERT_FALSE(logBody.contains(QStringLiteral("logInteractionEvent(")));
     const QString flushBody = prewarmWiringBody(literalSource,
         QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("),
@@ -415,8 +424,34 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         "if\\( !ui->actionPlay->isChecked\\(\\) && !m_dynamicGpuConfigPrewarmDeferredRecords\\.empty\\(\\) \\)\\s*\\{\\s*"
         "flushDynamicGpuConfigPrewarmRecords\\(\\);"))));
     const QString header = readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h"));
-    ASSERT_TRUE(header.contains(QStringLiteral("std::vector<dynamic_prewarm::PassStats> m_dynamicGpuConfigPrewarmDeferredRecords;")));
+    ASSERT_TRUE(header.contains(QStringLiteral("dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred;")));
+    ASSERT_FALSE(header.contains(QStringLiteral("m_dynamicGpuConfigPrewarmDroppedRecords")));
     ASSERT_FALSE(header.contains(QStringLiteral("m_dynamicGpuConfigPrewarmLogPool")));
+
+    // r5 pass on 5494a06f, A1: a call that starts a pass reserves the walk's LRU stamps before the step, and every walk build
+    // goes through the cache with the walk stamp of its tuple; the cache applies the shared stamp and admission rules.
+    const QRegularExpressionMatch reserve = QRegularExpression(QStringLiteral(
+        "if\\( !m_dynamicGpuConfigPrewarmSlicer\\.continues\\( curveAndBaseDigest, m_dynamicGpuConfigCacheEpoch \\) \\)\\s*\\{\\s*"
+        "m_dynamicGpuConfigPrewarmWalkStamps = dynamic_prewarm::reserveWalkStamps\\( m_dynamicGpuConfigCacheUseCounter, maxPrewarm \\);"))
+        .match(prewarm);
+    ASSERT_TRUE(reserve.hasMatch());
+    ASSERT_TRUE(reserve.capturedEnd() < prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.stepFrom(")));
+    ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
+        "dynamicOverrideCacheEntry\\( t\\.exposure, t\\.temperature, t\\.tint, &built,\\s*"
+        "dynamic_prewarm::walkStamp\\( m_dynamicGpuConfigPrewarmWalkStamps, m_dynamicGpuConfigPrewarmSlicer\\.visitedTuples\\(\\) \\) \\);"))));
+    const QString cacheBody = prewarmWiringBody(source,
+        QStringLiteral("const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry("),
+        QStringLiteral("GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverride("));
+    ASSERT_FALSE(cacheBody.isEmpty());
+    ASSERT_TRUE(cacheBody.contains(QStringLiteral(
+        "entry.lastUse = dynamic_prewarm::stampOnHit( entry.lastUse, walkStamp, m_dynamicGpuConfigCacheUseCounter );")));
+    ASSERT_TRUE(cacheBody.contains(QStringLiteral(
+        "newEntry.lastUse = walkStamp != 0 ? walkStamp : ++m_dynamicGpuConfigCacheUseCounter;")));
+    const int admit = cacheBody.indexOf(QStringLiteral("dynamic_prewarm::admitsBuild("));
+    ASSERT_TRUE(admit > 0);
+    ASSERT_TRUE(admit < cacheBody.indexOf(QStringLiteral("processingCloneForRenderOverride(")));
+    // The counter has no other writer that could stamp a walk entry from it.
+    ASSERT_EQ(2, static_cast<int>(cacheBody.count(QStringLiteral("m_dynamicGpuConfigCacheUseCounter"))));
 }
 
 TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
@@ -440,10 +475,13 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
     ASSERT_EQ(5, clears);
 
     // Adversary A4 (r2): the clears that end the cache's life outside a prewarm call (clip free incl. app close, New Session,
-    // receipt reset) also end a pass in progress, so its done=0 record is written even when no further draw comes: they write
-    // it at once (deferWhilePlaying=false) together with any records still waiting (r2 pass 4, A2).
+    // receipt reset) also end a pass in progress, so its done=0 record exists even when no further draw comes. While Play is
+    // checked it waits like every other record (r5 pass on 5494a06f, A2: New Session > Discard leaves Play checked, and a
+    // synchronous write there would hold the GUI thread on the crash-log mutex); otherwise it is written at once.
+    ASSERT_FALSE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.cpp")).contains(QStringLiteral("abandonDynamicGpuConfigPrewarmPass( false )")));
+    ASSERT_FALSE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h")).contains(QStringLiteral("abandonDynamicGpuConfigPrewarmPass( false )")));
     const QRegularExpression clearAndAbandonRe(QStringLiteral(
-        "m_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*abandonDynamicGpuConfigPrewarmPass\\( false \\);"));
+        "m_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);"));
     int abandoningClears = 0;
     for (const QString & file : files) {
         QRegularExpressionMatchIterator it = clearAndAbandonRe.globalMatch(readPrewarmWiringFile(file));

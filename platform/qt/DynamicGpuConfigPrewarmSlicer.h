@@ -80,6 +80,77 @@ struct StepResult
     std::vector<PassStats> endedPasses; // passes that ended in this call (an abandoned one, then possibly a completed one)
 };
 
+// Bounded wait list for the prewarm records while Play is checked (adversary r5 pass on 5494a06f, A2 and A3). Every record
+// waits while playing, whoever ends the pass (a prewarm call, a draw or a lifecycle end of the cache), and the first call that
+// is not playing writes them. The list holds kMaxRecords individual records; a pass past that bound is not lost: it is folded
+// into one overflow aggregate (its count, how many completed, the sums of tuples, built, slices and total_ms, the largest
+// max_slice_ms and whether any played), written after the individual records. Memory stays bounded however many passes end
+// while playing (each draw can end one).
+struct DeferredRecords
+{
+    static constexpr size_t kMaxRecords = 64;
+    std::vector<PassStats> records;
+    int overflowCount = 0;
+    int overflowDone = 0;
+    PassStats overflow; // sums and maxima of the folded passes; meaningful only when overflowCount > 0
+
+    void add( const PassStats &pass )
+    {
+        if( records.size() < kMaxRecords )
+        {
+            records.push_back( pass );
+            return;
+        }
+        if( overflowCount == 0 ) overflow = PassStats();
+        ++overflowCount;
+        if( pass.done ) ++overflowDone;
+        overflow.playing = overflow.playing || pass.playing;
+        overflow.tuples += pass.tuples;
+        overflow.built += pass.built;
+        overflow.slices += pass.slices;
+        overflow.totalMs += pass.totalMs;
+        overflow.maxSliceMs = std::max( overflow.maxSliceMs, pass.maxSliceMs );
+    }
+    bool empty( void ) const { return records.empty() && overflowCount == 0; }
+};
+
+// LRU residency of the GPU-config cache under a sliced prewarm (adversary r5 pass on 5494a06f, A1). The cache stamps lastUse
+// from one counter and replaces the smallest stamp. The base prewarm ran the whole walk in one call, so every render lookup
+// after it outranked every prewarmed entry. Sliced, later walk builds would be stamped after render lookups made between the
+// slices and evict them (or an entry such a lookup refreshed) where the base evicted an older walk entry. So each pass reserves
+// the stamps of its whole walk when it starts, and the tuple at walk index i (1-based) is stamped reserved + i, whenever it is
+// actually built or hit: the ranks are those of the one-shot pass at the pass start.
+//   - A render lookup stamps ++counter as before (always above every reserved stamp of a pass already started).
+//   - A prewarm hit keeps the larger of the entry's stamp and its walk stamp (a render refresh is never lowered).
+//   - A prewarm miss on a full cache whose smallest stamp is above the walk stamp is not built: the one-shot pass would have
+//     evicted that entry by now, so building it would evict an entry the base keeps.
+// With these rules the cache always holds the 256 keys with the largest stamps, as the base does, so once a pass completes it
+// holds what the base holds after the same lookups.
+inline uint64_t reserveWalkStamps( uint64_t &useCounter, size_t maxTuples )
+{
+    const uint64_t reserved = useCounter;
+    useCounter += static_cast<uint64_t>( maxTuples );
+    return reserved;
+}
+
+inline uint64_t walkStamp( uint64_t reserved, size_t walkIndex1 )
+{
+    return reserved + static_cast<uint64_t>( walkIndex1 );
+}
+
+// New lastUse for a hit: a render lookup (walkStampOrZero == 0) takes the next counter value; a prewarm hit keeps the larger.
+inline uint64_t stampOnHit( uint64_t lastUse, uint64_t walkStampOrZero, uint64_t &useCounter )
+{
+    return walkStampOrZero == 0 ? ++useCounter : std::max( lastUse, walkStampOrZero );
+}
+
+// Whether a miss may build and insert. Render lookups always may; a prewarm miss may unless the cache is full and every resident
+// stamp is above its walk stamp.
+inline bool admitsBuild( size_t size, size_t capacity, uint64_t smallestLastUse, uint64_t walkStampOrZero )
+{
+    return walkStampOrZero == 0 || size < capacity || walkStampOrZero > smallestLastUse;
+}
+
 class Slicer
 {
 public:
@@ -138,6 +209,10 @@ public:
         // elapsed since callStartMs, the first unit of the call included: a call can overrun the budget by at most one unit, and a
         // call whose setup spent it does none. Any call that reaches its first unit before the deadline makes progress. A tuple
         // whose evaluation ended past the budget is kept and built first by the next call (same walk order).
+        // What "starts" means (adversary r5 pass on 5494a06f, A4): each unit is admitted by a clock sample taken immediately
+        // before it, with no other work in between; a unit admitted by a sample that read before the deadline is the unit in
+        // progress. The bound is on the work this code does: time the OS takes the thread away between that sample and the
+        // unit's first instruction (or anywhere else) is not work of the slice and no user-space check can exclude it.
         const double sliceStart = callStartMs;
         int unitsThisSlice = 0;
         bool stoppedByBudget = false;
@@ -223,6 +298,9 @@ public:
     }
 
     bool active( void ) const { return m_active; }
+    // Distinct tuples the pass in progress has visited. Inside the build callback this is the 1-based walk index of the tuple
+    // being built (it was the last one recorded, whether built at once or as the pending tuple of the next call).
+    size_t visitedTuples( void ) const { return m_seen.size(); }
     // True when a pass is in progress under exactly this identity: the test a continue-only caller applies before it does
     // anything that could drop the cache or re-key the cursor (adversary r2 pass 3, A3).
     bool continues( uint64_t digest, uint64_t epoch ) const { return m_active && m_digest == digest && m_epoch == epoch; }
