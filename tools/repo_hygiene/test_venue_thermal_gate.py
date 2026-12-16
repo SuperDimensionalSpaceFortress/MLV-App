@@ -1231,8 +1231,8 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
 
     # BACHELOR-THERMAL-GATE-WAIT-1 r4 (adversary r3 pass 2 A1, Dot c5946322 on 528221bd): the probe budget was decided BEFORE the THERMAL_WAIT / RETRY_IN_LEASE log line and the
     # sleep, and the next iteration never rejected an expired thermal deadline, so a log append that stalled (a UNC RunDir) or a wakeup that came late started another probe past
-    # the deadline. Dot's numbers (elapsed 100, cap 180, sleep 30, a 200 s stall) are scaled here (first hot reading at 0 s, cap 2, a 3 s stall): the runner copy under
-    # test has the stall injected as a Start-Sleep at the exact site, so the delay is in the runner and the test stays cheap.
+    # the deadline. Dot's numbers (elapsed 100, cap 180, sleep 30, a 200 s stall) are scaled here (first hot reading at 0 s, a cap of STALL_CAP, a stall that holds until the wait is
+    # past the admission): the runner copy under test has the stall injected at the exact site, so the delay is in the runner and the test stays cheap.
     LOG_THERMAL_WAIT = 'L "THERMAL_WAIT leg=$($leg.name)'
     LOG_RETRY = 'L "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=$($q.verdict)'
 
@@ -1242,11 +1242,30 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         [b] = self.batches()
         return r, b
 
-    def _assert_typed_skip_without_another_probe(self, r: subprocess.CompletedProcess, b: dict, quiet_before: int = 1, marker: bool = True, cap: str = "2") -> None:
+    # CI-FLAKE-THERMAL-GATE-INJECTED-STALL-PRECONDITION-1 (hosted run 41309920278, job 124857946164): a stall injected INSIDE the wait (the probe function of a re-probe, the THERMAL_WAIT /
+    # RETRY_IN_LEASE log, the poll sleep) only runs when the first thermal gate said WAIT and a re-probe was then dispatched. A runner that spends the cap between the first reading and
+    # the first gate (a loaded host: the QUIET log, the share reads) skips the leg there with waitSec == cap and no re-probe: the stall never ran, the QUIET count of 1 holds
+    # vacuously, and only the wall-clock comparison below noticed (`2 not greater than 2`). So the stall is (a) sized by the runner's own thermal clock (it holds until the elapsed
+    # whole seconds are past the admission, never a fixed 3 s), (b) not injected in the first probe (a stall before the first reading is not wait time), (c) named in the runner log by
+    # STALL_MARKER, which the helper asserts (once, after the first QUIET line) before it compares any clock, and (d) run on a cap with headroom over a slow first gate.
+    STALL_MARKER = "TEST_STALL_INJECTED"
+    STALL_CAP = "6"
+
+    @classmethod
+    def _stall(cls, thermal_state: str) -> str:
+        """PowerShell run at the injection site: log the marker, then hold until the leg's thermal wait is past the dispatch admission (the elapsed ceiling is above cap + the 1 s grace)."""
+        return f'L "{cls.STALL_MARKER}"; while ((Get-ThermalElapsedSec {thermal_state} -Ceiling) -le ($ThermalWaitCapSec + 1)) {{ Start-Sleep -Milliseconds 200 }}; '
+
+    def _assert_typed_skip_without_another_probe(self, r: subprocess.CompletedProcess, b: dict, quiet_before: int = 1, marker: bool = True, cap: str = "2", stalled: bool = True) -> None:
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         self.assertEqual([x for x in self.kinds() if x.startswith("LEG:")], [], "a leg whose wait expired is never launched")
         [row] = b["legs"]
         self.assertEqual((row["status"], row["outcome"], row["counted"]), ("THERMAL_HOT_SKIPPED", "NOT_RUN", False), row)
+        if stalled:
+            # the precondition, from the runner's own log: the stall ran exactly once, and after the first hot reading (not before it, where it is no wait time)
+            log = self.log()
+            self.assertEqual(log.count(self.STALL_MARKER), 1, "the injected stall never ran inside the wait (the first gate had already spent the cap, or no re-probe was dispatched): this test would pass vacuously. " + str(row))
+            self.assertLess(log.index(" QUIET leg="), log.index(self.STALL_MARKER), "the stall ran before the first hot reading, where it is not wait time")
         self.assertGreater(row["thermalWaitSec"], int(cap), "the injected stall really carried the wait past the cap (else this test proves nothing)")
         self.assertEqual(len([x for x in self.kinds() if x.startswith("QUIET")]), quiet_before, f"runner delay must never buy another probe: {self.kinds()}")
         if marker:
@@ -1256,13 +1275,15 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # the first hot reading is when its probe RETURNED, not when the runner got around to stamping it after the QUIET log line: a 6 s stall there (cap 4) used to be
         # left out of the wait (waitSec 0), so another sleep and another probe were allowed; now the cap is already spent and the leg is skipped with that one probe
         r, b = self._expired_wait_run(('LogBest "QUIET leg=$($leg.name) batch=$batchNo phase=in-lease', 'Start-Sleep -Seconds 3; LogBest "QUIET leg=$($leg.name) batch=$batchNo phase=in-lease'), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b, marker=False)
+        # (the stall sits before the gate by construction: the cap is spent whatever the host's speed, so it needs no stall marker)
+        self._assert_typed_skip_without_another_probe(r, b, marker=False, stalled=False)
 
     def test_adversary_r4p2_a2_a_stall_inside_the_probe_function_before_its_dispatch_starts_no_further_probe(self) -> None:
-        # the admission at the loop top passes (elapsed 1 of 4), then the probe function's own Test-Path of the probe script stalls 6 s (a share): the deadline is checked
-        # again as the last statement before the process starts
-        r, b = self._expired_wait_run(("if (-not (Test-Path -LiteralPath $QuietScript -PathType Leaf)) {", "Start-Sleep -Seconds 3; if (-not (Test-Path -LiteralPath $QuietScript -PathType Leaf)) {"), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b)
+        # the admission at the loop top passes (elapsed 1 of 6), then the probe function's own Test-Path of the probe script stalls (a share) past the cap: the deadline is checked
+        # again as the last statement before the process starts. The stall is only in a RE-probe ($ThermalState is set only during a thermal wait), never in the first probe.
+        anchor = "if (-not (Test-Path -LiteralPath $QuietScript -PathType Leaf)) {"
+        r, b = self._expired_wait_run((anchor, "if ($null -ne $ThermalState) { " + self._stall("$ThermalState") + "}; " + anchor), self.STALL_CAP, FAKE_HEAT="9")
+        self._assert_typed_skip_without_another_probe(r, b, cap=self.STALL_CAP)
 
     def test_adversary_r4p2_a1_the_sleep_is_planned_on_the_floored_elapsed_time_and_only_the_admission_reads_the_ceiling(self) -> None:
         # a cap of 1 s: a first hot reading 0.1 s old is 1 s by the ceiling, which left no sleep at all (an immediate re-probe with no cooling); the sleep sites plan on the floor
@@ -1318,18 +1339,19 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self.assertEqual(got, ["182|False", "181|True", "181|True", "182|False", "0|True", 181, 0], got)
 
     def test_adversary_r3p2_a1_dot_a_log_append_that_stalls_past_the_deadline_starts_no_further_probe(self) -> None:
-        r, b = self._expired_wait_run((self.LOG_THERMAL_WAIT, "Start-Sleep -Seconds 3; " + self.LOG_THERMAL_WAIT), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b)
+        r, b = self._expired_wait_run((self.LOG_THERMAL_WAIT, self._stall("$th") + self.LOG_THERMAL_WAIT), self.STALL_CAP, FAKE_HEAT="9")
+        self._assert_typed_skip_without_another_probe(r, b, cap=self.STALL_CAP)
 
     def test_adversary_r3p2_a1_dot_a_sleep_that_wakes_late_past_the_deadline_starts_no_further_probe(self) -> None:
-        r, b = self._expired_wait_run(("Start-Sleep -Seconds $sleep", "Start-Sleep -Seconds ($sleep + 3)"), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b)
+        # the poll sleep returns late: the stall follows it and holds until the wait is past the admission
+        r, b = self._expired_wait_run(("Start-Sleep -Seconds $sleep", "Start-Sleep -Seconds $sleep; " + self._stall("$th")), self.STALL_CAP, FAKE_HEAT="9")
+        self._assert_typed_skip_without_another_probe(r, b, cap=self.STALL_CAP)
 
     def test_adversary_r3p2_a1_dot_the_busy_retry_path_log_stall_starts_no_further_probe(self) -> None:
         # first probe QUIET and hot, every later probe GATE_BUSY: the RETRY_IN_LEASE log stalls past the deadline
-        # (cap 4, stall 6: at cap 2 the wait ends at the budget check before the busy branch is reached)
-        r, b = self._expired_wait_run((self.LOG_RETRY, "Start-Sleep -Seconds 6; " + self.LOG_RETRY), "4", FAKE_HEAT="9,NA", FAKE_QUIET_MODES="QUIET,BUSY")
-        self._assert_typed_skip_without_another_probe(r, b, quiet_before=2, cap="4")
+        # (at cap 2 the wait ends at the budget check before the busy branch is reached; the cap is the class's STALL_CAP, so a slow first gate still leaves a re-probe)
+        r, b = self._expired_wait_run((self.LOG_RETRY, self._stall("$th") + self.LOG_RETRY), self.STALL_CAP, FAKE_HEAT="9,NA", FAKE_QUIET_MODES="QUIET,BUSY")
+        self._assert_typed_skip_without_another_probe(r, b, quiet_before=2, cap=self.STALL_CAP)
 
     def test_adversary_r3p2_a1_the_admission_check_is_part_of_the_one_budget_function_and_keeps_the_first_cooling_attempt(self) -> None:
         got = ps_json(
@@ -1397,7 +1419,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # adversary r5 A2 on 09f9f657 (a UNC RunDir whose captured-output Set-Content stalls 200 s, cap 180, -ThermalRequeueMax 0): the first hot reading was stamped after that write,
         # so the stall was left out of the wait (waitSec 0) and bought another sleep and probe. It is stamped when the child's result is observed, before any evidence write.
         r, b = self._expired_wait_run(("Set-Content -LiteralPath $out -Value $captured", "Start-Sleep -Seconds 3; Set-Content -LiteralPath $out -Value $captured"), FAKE_HEAT="9")
-        self._assert_typed_skip_without_another_probe(r, b, marker=False)
+        self._assert_typed_skip_without_another_probe(r, b, marker=False, stalled=False)   # the write follows the child's result, before the gate: no stall marker needed
 
 
 @requires_windows_pwsh
