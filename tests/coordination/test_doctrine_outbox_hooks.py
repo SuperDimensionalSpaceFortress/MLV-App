@@ -1900,15 +1900,29 @@ def _guard_git_environ():
 
 def _git_bool_true_or_unknown(value: str | None) -> bool:
     """True unless git reads the config `value` as false (None: a key with no `=`, which git reads as true). False is only what
-    git_config_bool reads as false: false, no, off, the empty string, or an integer that is zero (optional sign, 0x hex or decimal
-    digits, an optional k/m/g unit). Anything git refuses to read reads as true here: unknown is never "not a promisor" (A5)."""
+    git_config_bool reads as false: false, no, off, the empty string, or an integer that is zero (C whitespace, as strtoimax skips
+    it, then an optional sign, 0x hex or decimal digits, an optional k/m/g unit: adversary 0ef79dc9 A7). Anything git refuses
+    to read reads as true here: unknown is never "not a promisor" (A5)."""
     if value is None:
         return True
     v = value.lower()
     if v in ("false", "no", "off", ""):
         return False
-    number = re.fullmatch(r"[-+]?(?:0x([0-9a-f]+)|([0-9]+))[kmg]?", v)
+    number = re.fullmatch(r"[ \t\n\v\f\r]*[-+]?(?:0x([0-9a-f]+)|([0-9]+))[kmg]?", v)
     return number is None or set(number.group(1) or number.group(2)) != {"0"}
+
+
+def _config_records(listing_z: str) -> list[tuple[str, str, str]]:
+    """(key lower-cased, "\\n" or "" for a key with no value, value) for each record of `git config --list -z`: records end in NUL
+    and a key ends at the first LF, so a value holding a line feed stays one record (adversary 0ef79dc9 A6)."""
+    return [(k.lower(), s, v) for k, s, v in (record.partition("\n") for record in listing_z.split("\0") if record)]
+
+
+def _partial_clone_rows(records: list[tuple[str, str, str]]) -> list[str]:
+    """The records that make a clone partial: any extensions.partialclone or remote.<name>.partialclonefilter key, and a
+    remote.<name>.promisor that git reads as true (_git_bool_true_or_unknown; a key with no value is true: df8c3bdc A5)."""
+    return [f"{k}={v}" for k, s, v in records if k.startswith("extensions.partialclone") or (k.startswith("remote.") and (
+        k.endswith(".partialclonefilter") or (k.endswith(".promisor") and _git_bool_true_or_unknown(v if s else None))))]
 
 
 def _bus_git(clone: str, *args: str) -> str | None:
@@ -1948,7 +1962,9 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
         isinstance(k, str) and key_ok(k) for k in meta["keys_outside_cards"]), "fixture keys_outside_cards"
     assert meta.get("cards") and all(isinstance(v.get("first_in"), str) and _HEX40_RE.fullmatch(v["first_in"]) and isinstance(v.get("keys"), list)
                                      and all(isinstance(k, str) and key_ok(k) for k in v["keys"])
-                                     for v in meta["cards"].values()), "fixture cards"
+                                     for v in meta["cards"].values()) and all(
+        isinstance(card_id, str) and mod.CARD_HEADING_RE.fullmatch(f"## {card_id}") for card_id in meta["cards"]), "fixture cards"
+    # (each card id canonical, as the bus validator's ID_RE reads one: adversary 0ef79dc9 A9)
     cards = {k: {"keys": list(v["keys"]), "first_in": v["first_in"]} for k, v in meta["cards"].items()}
     # every key in the file, as the drain's key_on_bus reads one: in a card's rows or outside every card (A11)
     all_keys = {k for v in cards.values() for k in v["keys"]} | set(meta["keys_outside_cards"])
@@ -1957,13 +1973,10 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
         return cards, all_keys, "", meta["bus_committed_at"]
     # a partial (promisor) clone could fetch and store a missing object on any read below, and GIT_NO_LAZY_FETCH is unknown to a
     # git older than 2.44, so such a clone is refused before the first object read, whatever git runs (adversary 82669b17 A6)
-    cfg = run_git(clone, "config", "--list")
+    cfg = run_git(clone, "config", "--list", "-z")
     assert cfg is not None, f"FACTORY_BUS_CLONE={clone!r}: its git config does not read; unread is not a full clone"
-    # each row is `key=value`, or a bare `key` for a key with no value; a promisor flag is read as git reads a bool (yes, on, 1, a
-    # bare key are all true: adversary df8c3bdc A5), and any partialclone or partialclonefilter key at all is a partial clone
-    config_rows = [row.partition("=") for row in cfg.lower().split("\n") if row]
-    promisor = [k + s + v for k, s, v in config_rows if k.startswith("extensions.partialclone") or (k.startswith("remote.") and (
-        k.endswith(".partialclonefilter") or (k.endswith(".promisor") and _git_bool_true_or_unknown(v if s else None))))]
+    config_rows = _config_records(cfg)
+    promisor = _partial_clone_rows(config_rows)
     assert not promisor, f"FACTORY_BUS_CLONE={clone!r} is a partial clone ({promisor}); use a full clone of the bus"
     pinned = run_git(clone, "show", f"{meta['bus_sha']}:{meta['path']}")
     assert pinned is not None, f"FACTORY_BUS_CLONE={clone!r} holds no {meta['path']} at {meta['bus_sha']}"
@@ -1982,7 +1995,8 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     refs = run_git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/master", "refs/heads/master")
     assert refs is not None, f"FACTORY_BUS_CLONE={clone!r}: its refs do not read; unread is not empty"
     present = refs.split()
-    has_origin = (any(k == "remote.origin.url" for k, _s, _v in config_rows) or "refs/remotes/origin/master" in present
+    # any remote.origin.* key is an origin remote, a fetch-only one included (adversary 0ef79dc9 A8)
+    has_origin = (any(k.startswith("remote.origin.") for k, _s, _v in config_rows) or "refs/remotes/origin/master" in present
                   or run_git(clone, "symbolic-ref", "--quiet", "refs/remotes/origin/master") is not None)
     ref = "refs/remotes/origin/master" if has_origin else next((r for r in ("refs/heads/master",) if r in present), "")
     assert ref, f"FACTORY_BUS_CLONE={clone!r}: neither origin/master nor master resolves; unread is not empty"
@@ -2009,13 +2023,74 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     return tip_cards, newer_keys, tip, None
 
 
+class _ConfigBytes:
+    """Committed config bytes as the tool's load_config reads a path: read_text with the encoding it asks for (utf-8-sig)."""
+
+    def __init__(self, raw: bytes, name: str):
+        self.raw, self.name = raw, name
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        return self.raw.decode(encoding)
+
+    def __str__(self) -> str:
+        return self.name
+
+
+def _configured_module(mod, raw: bytes, name: str):
+    """A fresh tool module configured from the config bytes `raw`, parsed by the tool's own load_config (schema, unknown keys,
+    utf-8-sig: adversary 0ef79dc9 A5), so a config the tool refuses raises mod.Refusal here too. Missing bytes are refused."""
+    cfg = mod.load_config(_ConfigBytes(raw, name))
+    spec = importlib.util.spec_from_file_location(f"doctrine_outbox_committed_{time.monotonic_ns()}", TOOL_SRC)
+    committed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(committed)
+    committed.configure(cfg, mod.CONFIG_PATH)
+    return committed
+
+
+def _configured_state(module) -> dict[str, object]:
+    """Every UPPER_CASE module global but where the config file sits (CONFIG_PATH, CONFIG_ROOT, CONFIG_ERROR), compiled patterns
+    as (pattern, flags): everything configure installs, Law-4 screen included, compared whole (adversary 0ef79dc9 A5)."""
+    def plain(value):
+        if isinstance(value, re.Pattern):
+            return ("re", value.pattern, value.flags)
+        if isinstance(value, (tuple, list)):
+            return [plain(v) for v in value]
+        if isinstance(value, dict):
+            return {k: plain(v) for k, v in value.items()}
+        return value
+    return {name: plain(value) for name, value in vars(module).items()
+            if re.fullmatch(r"[A-Z][A-Z0-9_]*", name) and name not in ("CONFIG_PATH", "CONFIG_ROOT", "CONFIG_ERROR")}
+
+
+def _drain_would_offer(module, it: dict) -> bool:
+    """Whether doctrine_outbox.drain, configured as `module`, would make this loaded item a candidate to append (the refusals it
+    makes before render_block): a loader error, a PENDING source commit, an unratified ruling, a body, name or commit message the
+    Law-4 screen refuses (adversary 0ef79dc9 A3), or a `published_as` claim (verified, never appended). Deny terms are
+    machine-local and only refuse more, so none are passed: an item they would refuse still counts (fail closed)."""
+    if "error" in it or it["source_commit"] == "PENDING":
+        return False
+    item, meta = it["item"], it["item"]["meta"]
+    if meta["kind"] == "ruling" and not meta.get("ratified_by"):
+        return False
+    name_slug = it["name"][:-3] if it["name"].endswith(".md") else it["name"]
+    message = f"outbox({module.PROJECT}): {name_slug} -> {meta['target']}\n\nDoctrine-Export: outbox\n"
+    try:
+        for text in (item["body"], it["name"], message):
+            module.screen_law4(text, [])
+    except module.Refusal:
+        return False
+    return "published_as" not in meta
+
+
 def _outbox_versions_since(mod, repo: Path, sha: str, since: int) -> list[str]:
     """The outbox versions the drain could have published after `since`, each named by the newest first-parent commit that
     touched the outbox at or before the commit carrying it: for EVERY first-parent commit of `sha` dated after `since` (one that
     did not touch the outbox still carries its ancestor's version: adversary df8c3bdc A2), plus the version the newest commit
     dated at or before `since` carries. Commit times need not fall along the line, so none of this stops at the first old one
     (82669b17 A2). Newest first."""
-    touching = mod.git(repo, "log", "--first-parent", "--format=%H", sha, "--", mod.OUTBOX_DIR).split()
+    # a commit that changes the config changes what the drain reads from the same outbox bytes (sent_dir, law4_extra...), so it
+    # starts a version too, and each version is read under its own committed config (adversary 0ef79dc9 A1)
+    touching = mod.git(repo, "log", "--first-parent", "--format=%H", sha, "--", mod.OUTBOX_DIR, mod.CONFIG_NAME).split()
     line = [r.split() for r in mod.git(repo, "log", "--first-parent", "--format=%H %ct", sha).splitlines() if r.strip()]
     # The guard asks only for a sha whose outbox holds a pending item, so its first-parent line and the outbox's own history are
     # never empty: an empty read is a read that failed, never "no version since" (the old grep rc assert's job; hub ruling
@@ -2049,16 +2124,21 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
     appends them) carry no card. Read by id, not by path, so a card re-filed at a new path is seen; card_ids reads each heading
     as the bus validator does, so `##  id` is the same card (82669b17 A1)."""
     stale: dict[str, str] = {}
+    head_cfg = mod.cat_file_blob(repo, sha, mod.CONFIG_NAME)
+    modules: dict[bytes, object] = {head_cfg: mod}
     for version in _outbox_versions_since(mod, repo, sha, since):
-        items = mod.load_outbox_items(repo, version)
+        # the version under the config committed with it (adversary 0ef79dc9 A1): `mod` itself when the bytes are sha's
+        raw = mod.cat_file_blob(repo, version, mod.CONFIG_NAME)
+        vmod = modules[raw] if raw in modules else modules.setdefault(raw, _configured_module(mod, raw, f"{version[:12]}:{mod.CONFIG_NAME}"))
+        items = vmod.load_outbox_items(repo, version)
         # every version is read whole or not at all: the loader raises GitError on a blob that does not read, and anything but a
         # list back is a read that did not happen (the old unread-blob assert's job; hub ruling HUB-TICK 20261216T1900Z)
         assert isinstance(items, list), f"the outbox at {version[:12]} did not read ({items!r}): an unread version is not an unchanged key"
         for it in items:
-            if "error" in it or it["item"]["meta"]["target"] != mod.CARDS_TARGET or it["item"]["meta"].get("published_as"):
+            if not _drain_would_offer(vmod, it) or it["item"]["meta"]["target"] != vmod.CARDS_TARGET:
                 continue
-            key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
-            for card_id in card_ids(it["item"]["body"], mod._JS_WS_CHARS):
+            key, _block = vmod.render_block(it["item"], it["source_commit"], vmod.PROJECT)
+            for card_id in card_ids(it["item"]["body"], vmod._JS_WS_CHARS):
                 if card_id in pending and key != pending[card_id] and card_id not in stale:
                     stale[card_id] = f"{it['path']} at {version[:12]} carried it under key {key}, not {pending[card_id]}"
     return stale
@@ -2095,19 +2175,19 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
     # working-tree edit (say outbox_dir pointed at an empty directory) would otherwise read no items at all (adversary 82669b17 A5)
     # The module's LIVE configuration is compared, not the file on disk now, so a config restored after loading cannot pass, and
     # the committed bytes are read as the tool reads a config (utf-8-sig, so a BOM is admitted) (adversary df8c3bdc A4).
-    rc, committed_cfg, err = mod.git_try(repo, "show", f"{sha}:{mod.CONFIG_NAME}")
-    assert rc == 0, f"{mod.CONFIG_NAME} does not read at {sha[:12]}: {err}"
-    spec = importlib.util.spec_from_file_location(f"doctrine_outbox_committed_{time.monotonic_ns()}", TOOL_SRC)
-    committed = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(committed)
-    committed.configure(json.loads(committed_cfg.encode("utf-8").decode("utf-8-sig")), mod.CONFIG_PATH)
-    live = ("PROJECT", "OUTBOX_DIR", "SENT_DIR", "SENT_PREFIX", "CARDS_TARGET", "KERNEL_DIR", "TARGETS")
-    assert all(getattr(mod, a) == getattr(committed, a) for a in live), (
-        f"the tool is configured as {[getattr(mod, a) for a in live]}, not as the {mod.CONFIG_NAME} committed at {sha[:12]} "
-        f"({[getattr(committed, a) for a in live]})")
-    if snapshot_ct is not None:
-        shallow = mod.git(repo, "rev-parse", "--is-shallow-repository")
-        assert shallow == "false", f"{repo} is a shallow clone ({shallow!r}): an item's history is unknown, not unchanged"
+    # The committed bytes are parsed by the tool's own load_config and the whole configured state is compared, Law-4 screen
+    # included (adversary 0ef79dc9 A5).
+    head_cfg = mod.cat_file_blob(repo, sha, mod.CONFIG_NAME)
+    assert head_cfg, f"{mod.CONFIG_NAME} does not read at {sha[:12]}: an absent config is not the live one"
+    committed = _configured_module(mod, head_cfg, f"{sha[:12]}:{mod.CONFIG_NAME}")
+    live, want = _configured_state(mod), _configured_state(committed)
+    differ = sorted(n for n in set(live) | set(want) if live.get(n) != want.get(n))
+    assert not differ, (f"the tool is not configured as the {mod.CONFIG_NAME} committed at {sha[:12]}: "
+                        + "; ".join(f"{n} is {live.get(n)!r}, committed {want.get(n)!r}" for n in differ)[:2000])
+    # A shallow checkout reads its boundary commit as a PENDING card's source commit, so its keys are not the drain's: refused
+    # on either route (adversary 0ef79dc9 A4), and offline an item's history is unknown, not unchanged.
+    shallow = mod.git(repo, "rev-parse", "--is-shallow-repository")
+    assert shallow == "false", f"{repo} is a shallow clone ({shallow!r}): an item's history is unknown, not unchanged"
     pending: dict[str, tuple[str, str]] = {}
     for it in mod.load_outbox_items(repo, sha):
         if "error" in it:
@@ -2173,7 +2253,13 @@ def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds(monkeypatch):
     for name, value in GUARD_GIT_ENV.items():
         monkeypatch.setenv(name, value)
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
-    mod.require_no_lazy_fetch_honoured(REPO_ROOT)
+    # a git too old to honour GIT_NO_LAZY_FETCH (or of unknown version) could lazy-fetch into a partial project clone, so such a
+    # clone is refused; a promisor flag git reads as false is no partial clone (adversary 0ef79dc9 A7, read as the bus clone is)
+    version = mod.parse_git_version(mod.git_version_text())
+    if version is None or version < mod.NO_LAZY_FETCH_MIN_GIT:
+        project_cfg = _bus_git(str(REPO_ROOT), "config", "--list", "-z")
+        assert project_cfg is not None and not _partial_clone_rows(_config_records(project_cfg)), (
+            f"{REPO_ROOT} is a partial clone (or its config does not read) and git {version} may lazy-fetch into it")
     clone = os.environ.get("FACTORY_BUS_CLONE", "")
     on_bus, bus_keys, tip, snapshot_ct = _bus_cards_on_record(mod, clone=clone)
     problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, retired=RETIRED_CARDS,
@@ -2214,8 +2300,10 @@ class _FakeBus:
         self.config, self.refs, self.unresolvable = "core.bare=false\n", None, set()
 
     def __call__(self, _clone: str, *args: str) -> str | None:
-        if args[0] == "config":
-            return self.config
+        if args[0] == "config":   # `config` holds --list rows; -z frames each as key LF value NUL (a bare key: key NUL)
+            if "-z" not in args:
+                return self.config
+            return "".join(k + s.replace("=", "\n") + v + "\0" for k, s, v in (r.partition("=") for r in self.config.split("\n") if r))
         if args[0] == "symbolic-ref":
             return None   # no symbolic origin/master: the fake's refs are plain refs
         if args[0] == "for-each-ref":
@@ -2658,7 +2746,7 @@ def test_r5_outbox_versions_since_reads_every_carried_version_once_on_generated_
         line = [(f"{case:08x}{i:032x}", rng.choice([since - 2, since - 1, since, since + 1, since + 2])) for i in range(rng.randint(1, 12))]
         touching = [c for c, _ct in line if rng.random() < 0.4]
         mod.git = lambda _repo, *args, line=line, touching=touching, **_kw: (
-            "\n".join(touching) if args[-2] == "--" else "\n".join(f"{c} {ct}" for c, ct in line))
+            "\n".join(touching) if "--" in args else "\n".join(f"{c} {ct}" for c, ct in line))
         first_old = next((i for i, (_c, ct) in enumerate(line) if ct <= since), None)
         window = sorted({i for i, (_c, ct) in enumerate(line) if ct > since} | ({first_old} if first_old is not None else set()))
         want: list[str] = []
@@ -2940,21 +3028,174 @@ def test_r5_a5_the_promisor_flag_reads_true_wherever_git_does_on_generated_value
     rng = random.Random(20261216)
     values = ["true", "false", "yes", "no", "on", "off", "1", "0", "2", "-1", "+0", "00", "0x0", "0x1", "0X10", "08", "1k", "0k",
               "0g", "maybe", "", " 0", "0 ", "tRuE", "Off", "0x", "+", "-0", "007", "1m"]
-    values += ["".join(rng.choice("01xk+- a9") for _ in range(rng.randint(1, 4))) for _ in range(50)]
+    values += ["".join(rng.choice("01xk+- a9") for _ in range(rng.randint(1, 4))) for _ in range(25)]
 
     def listed(name: str) -> str | None:
         [row] = [r for r in (_bus_git(str(repo), "config", "--local", "--list") or "").lower().split("\n") if r.partition("=")[0] == name]
         key, sep, value = row.partition("=")
         return value if sep else None
 
+    values += ["\t0", "\v0", " -0x0", " +0k", "+ 0", "0x0g", "1.0", " false", "false "]
     for value in values:
         git(repo, "config", "--", "remote.origin.promisor", value)   # `--`: a value may start with `-`
         typed = subprocess.run(["git", "-C", str(repo), "config", "--type=bool", "remote.origin.promisor"], capture_output=True, text=True)
-        if typed.returncode != 0 or typed.stdout.strip() == "true":
-            assert _git_bool_true_or_unknown(listed("remote.origin.promisor")), (value, typed.stdout, typed.stderr)
+        # exact both ways (adversary 0ef79dc9 A7): git's false forms, a leading-whitespace zero included, never refuse a full clone
+        assert _git_bool_true_or_unknown(listed("remote.origin.promisor")) == (typed.returncode != 0 or typed.stdout.strip() == "true"), (
+            value, typed.stdout, typed.stderr)
     for value in ("false", "no", "off", "", "0", "0x0", "-0", "000", "0k"):
         git(repo, "config", "--", "remote.origin.promisor", value)
         assert not _git_bool_true_or_unknown(listed("remote.origin.promisor")), value
     with (repo / ".git" / "config").open("a", encoding="utf-8") as cfg:
         cfg.write('[remote "bare"]\n\tpromisor\n')
     assert git(repo, "config", "--type=bool", "remote.bare.promisor") == "true" and _git_bool_true_or_unknown(listed("remote.bare.promisor"))
+
+
+# ---------- adversary pass 0ef79dc9 (A1, A3-A9): the literal inputs, RED on 0ef79dc9; A2 is the pinned offline limit ----------
+
+def _r5b_card(mod, rule: str) -> str:
+    return (f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n---\n"
+            f"## {mod.PROJECT}/sol-freshness-probe\nrule: {rule}\nmechanism: The fixture retains its previous version.\n"
+            "check: Compare the two published keys.\nsupersedes: None.\nevidence: reported\n")
+
+
+def test_r5b_a1_each_version_is_read_under_the_config_committed_with_it(tmp_path):
+    """0ef79dc9 A1: the card is filed under doctrine-outbox/archive/ while the config sets no sent_dir (the drain publishes it),
+    then sent_dir becomes `archive` and the same id is filed at the top level with a new rule. The old version is a version of
+    the card under ITS config, so the guard says CARD_FRESHNESS_UNKNOWN."""
+    project, cfg, mod = _r4_project(tmp_path, "r5b1")
+    commit(project, {f"{cfg['outbox_dir']}/archive/20261216-sol-probe.md": _r5b_card(mod, "Old rule.")}, "old\n", env=_at(R4_SNAPSHOT + 1))
+    commit(project, {"doctrine-outbox.config.json": json.dumps({**cfg, "sent_dir": "archive"}),
+                     f"{cfg['outbox_dir']}/20261216-sol-probe.md": _r5b_card(mod, "New rule.")}, "sent_dir\n", env=_at(R4_SNAPSHOT + 2))
+    assert _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project) == ["CARD_FRESHNESS_UNKNOWN"]
+
+
+def test_r5b_a3_a_version_the_drain_refuses_before_publishing_is_no_version_of_the_card(tmp_path):
+    """0ef79dc9 A3: the older version's rule names an email address, so the drain's Law-4 screen refuses it before it can be a
+    candidate; the corrected card is clean."""
+    project, cfg, mod = _r4_project(tmp_path, "r5b3")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    commit(project, {path: _r5b_card(mod, "Contact nobody@example.invalid.")}, "old\n", env=_at(R4_SNAPSHOT + 1))
+    commit(project, {path: _r5b_card(mod, "New rule.")}, "new\n", env=_at(R4_SNAPSHOT + 2))
+    assert _r4_codes(mod, project) == []
+
+
+def test_r5b_a4_a_shallow_project_is_refused_on_the_clone_route_too(tmp_path):
+    """0ef79dc9 A4: a depth-one checkout of H (A added the PENDING card, H is an unrelated child) reads H as the card's source
+    commit, so its key is not the drain's. The clone route (snapshot_ct None) refuses the shallow checkout instead of naming an
+    unchanged published card."""
+    project, cfg, mod = _r4_project(tmp_path, "r5b4")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    commit(project, {path: _r5b_card(mod, "A rule.")}, "A\n")
+    [it] = [i for i in mod.load_outbox_items(project, "HEAD") if i["path"] == path]
+    key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
+    commit(project, {"docs/note.md": "x\n"}, "H\n")
+    shallow = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", project.as_uri(), str(shallow)], check=True, capture_output=True, text=True)
+    smod = load_tool(shallow / "doctrine-outbox.config.json")
+    with pytest.raises(AssertionError, match="shallow"):
+        tracked_card_id_problems(smod, shallow, "HEAD", {f"{mod.PROJECT}/sol-freshness-probe": {"keys": [key], "first_in": "a" * 40}},
+                                 {key}, retired={}, snapshot_ct=None)
+
+
+def test_r5b_a5_the_committed_config_is_loaded_by_the_tools_loader_and_compared_whole(tmp_path):
+    """0ef79dc9 A5: (1) the judged commit's config says schema `wrong` while the working file is valid: the tool's loader refuses
+    it. (2) the module was loaded with one more law4_extra row and the working file restored: its Law-4 screen is not the
+    committed one, so the guard refuses."""
+    project, cfg, mod = _r4_project(tmp_path, "r5b5")
+    cfg_path = project / "doctrine-outbox.config.json"
+    commit(project, {"doctrine-outbox.config.json": json.dumps({**cfg, "schema": "wrong"})}, "bad schema\n")
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    live = load_tool(cfg_path)
+    with pytest.raises(live.Refusal, match="schema"):
+        _r4_codes(live, project)
+    commit(project, {"doctrine-outbox.config.json": json.dumps(cfg)}, "good schema\n")
+    cfg_path.write_text(json.dumps({**cfg, "law4_extra": cfg["law4_extra"] + [{"name": "probe rule", "pattern": "New rule"}]}),
+                        encoding="utf-8")
+    probed = load_tool(cfg_path)
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(AssertionError, match="committed at"):
+        _r4_codes(probed, project)
+
+
+def _real_bus_with(tmp_path: Path, *config: tuple[str, str]) -> Path:
+    real = tmp_path / "bus"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(real)], check=True, capture_output=True, text=True)
+    commit(real, {"README.md": "bus\n"}, "init\n")
+    for key, value in config:
+        git(real, "config", "--", key, value)
+    return real
+
+
+def test_r5b_a6_a_config_value_holding_a_line_feed_is_one_record(tmp_path):
+    """0ef79dc9 A6: review.note holds `two lines` LF `remote.unused.promisor=true`; there is no such key, so a full clone is not
+    refused as partial (the config is read NUL-framed)."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    real = _real_bus_with(tmp_path, ("review.note", "two lines\nremote.unused.promisor=true"))
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text = bus.pinned
+
+    def run_git(clone: str, *args: str) -> str | None:
+        return _bus_git(str(real), *args) if args[0] == "config" else bus(clone, *args)
+
+    assert _bus_cards_on_record(mod, fake_meta, "clone", run_git)[2] == bus.tip
+
+
+def test_r5b_a7_a_leading_whitespace_zero_promisor_is_false(tmp_path):
+    """0ef79dc9 A7: remote.unused.promisor = " 0" or TAB 0 reads false in git, so the full clone is read."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    for n, value in enumerate((" 0", "\t0")):
+        real = _real_bus_with(tmp_path / f"v{n}", ("remote.unused.promisor", value))
+        fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+        bus.tip_text = bus.pinned
+
+        def run_git(clone: str, *args: str, bus=bus, real=real) -> str | None:
+            return _bus_git(str(real), *args) if args[0] == "config" else bus(clone, *args)
+
+        assert _bus_cards_on_record(mod, fake_meta, "clone", run_git)[2] == bus.tip
+
+
+def test_r5b_a8_a_fetch_only_origin_remote_still_requires_origin_master(tmp_path):
+    """0ef79dc9 A8: the origin section holds only a fetch refspec (no url) and refs/remotes/origin/master is absent; local master
+    reads. The reader refuses instead of answering from master."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    real = _real_bus_with(tmp_path, ("remote.origin.fetch", "+refs/heads/master:refs/remotes/origin/master"))
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text = bus.pinned
+
+    def run_git(clone: str, *args: str) -> str | None:
+        return _bus_git(str(real), *args) if args[0] in ("config", "for-each-ref", "symbolic-ref", "rev-parse") else bus(clone, *args)
+
+    with pytest.raises(AssertionError, match="origin/master is present but does not resolve"):
+        _bus_cards_on_record(mod, fake_meta, "clone", run_git)
+
+
+def test_r5b_a9_a_manifest_card_id_must_be_a_canonical_card_id():
+    """0ef79dc9 A9 (advisory): a manifest card keyed ' ', '' or 'mlv-app/sol-probe ' is refused."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    for bad_id in (" ", "", f"{mod.PROJECT}/sol-probe "):
+        with pytest.raises(AssertionError, match="fixture cards"):
+            _bus_cards_on_record(mod, {**meta, "cards": {bad_id: {"keys": [], "first_in": "a" * 40}}}, "")
+
+
+def test_r5b_a2_a_pre_authored_commit_reaching_the_drained_ref_later_is_the_clone_route_s(tmp_path):
+    """0ef79dc9 A2 (DISTINGUISH, pinned like c101e679 A1): B (cutoff - 2) files the card with `rule: Old rule.` and C (cutoff - 1)
+    edits it; both were authored before the cutoff, then fast-forwarded onto the drained ref after the snapshot. Offline, commit
+    times are the only evidence of when a version reached that ref, and on a ref that only moves by a merge, squash or rebase
+    (each dated when it lands) they show it; a fast-forward of pre-authored commits is invisible to them, so offline is clean
+    here: the stated limit. The clone route reads the bus tip, where the drain published B's key, and names the duplicate."""
+    project, cfg, mod = _r4_project(tmp_path, "r5b2")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    commit(project, {"docs/note.md": "A\n"}, "A\n", env=_at(R5_CUTOFF - 3))
+    old = commit(project, {path: _r5b_card(mod, "Old rule.")}, "B\n", env=_at(R5_CUTOFF - 2))
+    commit(project, {path: _r5b_card(mod, "New rule.")}, "C\n", env=_at(R5_CUTOFF - 1))
+    assert _r4_codes(mod, project) == []   # the stated offline limit
+    [it] = [i for i in mod.load_outbox_items(project, old) if i["path"] == path]
+    old_key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
+    probe_id = f"{mod.PROJECT}/sol-freshness-probe"
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text = bus.pinned + f"\n## {probe_id}\nrule: Old rule.\n- **Outbox:** outbox:{old_key} mlv-app:0\n"
+    bus.history += f"commit {'f' * 40}\n+## {probe_id}\n"
+    on_bus, bus_keys, _tip, snapshot_ct = _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    codes = [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, bus_keys, retired={}, snapshot_ct=snapshot_ct)]
+    assert codes == ["CARD_ID_ALREADY_ON_BUS"]
