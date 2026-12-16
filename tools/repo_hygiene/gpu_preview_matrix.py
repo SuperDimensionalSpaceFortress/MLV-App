@@ -156,9 +156,17 @@ def _no_duplicate_keys(pairs):
     return dict(pairs)
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise Refusal("BAD_EVIDENCE", "a number overflows to Infinity")      # 1e309 is not a finite JSON number here
+    return value
+
+
 def _loads(text: str):
     try:
-        return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants,
+                          parse_float=_finite_float)
     except RecursionError:
         # nesting deep enough to exhaust the parser is malformed input, refused on the typed path like any other
         raise ValueError("JSON nesting too deep") from None
@@ -490,8 +498,8 @@ def claims_from_raw(raw: bytes | None) -> frozenset:
     if type(scale) is not int or scale not in SCALES:
         return ALL_CELLS
     phases = [r.get("phase") for r in records if r.get("kind") == "phase"]
-    if any(p not in MODES for p in phases):
-        return ALL_CELLS
+    if not phases or any(p not in MODES for p in phases):
+        return ALL_CELLS        # a session that ran no phase still claims: a damaged file never frees a cell
     # a phase named twice in one file is claimed twice: return a multiset as (cell, ordinal) pairs folded below
     return frozenset(((scale, p), i) for i, p in enumerate(phases))
 
@@ -859,6 +867,7 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
         key = pid if type(pid) is int else None
         pid_count[key] = pid_count.get(key, 0) + 1
     valid = []
+    in_census = []      # a session refused for showing one image as two frames still counts against the others
     for session in sessions:
         try:
             check_session_identity(session, binding, host, clips, nonces)
@@ -868,10 +877,13 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
         except SHAPE_ERRORS as exc:
             r = _shape(exc)
             refusals.append({"session": _safe_name(session["name"]), "code": r.code, "detail": str(r)})
+            if r.code == "UNCHANGED_IMAGE":
+                in_census.append(session)
             continue
         valid.append((session, phases))
+        in_census.append(session)
     # one image, one frame identity, across every process of the venue (not only within a file)
-    conflicted = _census_conflicts([session for session, _ in valid])
+    conflicted = _census_conflicts(in_census)
     for session, phases in valid:
         if session["name"] in conflicted:
             refusals.append({"session": session["name"], "code": "UNCHANGED_IMAGE",
@@ -935,6 +947,11 @@ def implicit_inputs(request: Path, evidence: Path) -> tuple[list[Path], list[Pat
     """(files, directories) the producer reads without being told to: the request and binding, the committed consent
     registry and the protected gate and table it imports (everything under the producer checkout's tools/ and .git)."""
     files = [request / "request.json", request / "binding.json", REPO / CONSENT_PATH]
+    try:
+        # every evidence entry is an input too: a second name of one (a hard link) must not be removed as "the output"
+        files += sorted(evidence.iterdir())
+    except OSError:
+        pass            # a missing or unreadable evidence directory is refused where it is read
     dirs = [request, evidence, REPO / "tools", REPO / ".git"] + _git_dirs(REPO)
     return files, dirs
 
@@ -942,16 +959,19 @@ def implicit_inputs(request: Path, evidence: Path) -> tuple[list[Path], list[Pat
 def _git_dirs(repo: Path) -> list[Path]:
     """The directories git itself uses for the producer checkout: in a linked worktree ``.git`` is a pointer file and
     the real state lives in the worktree's git dir and the shared common dir, both of which committed_consent reads.
-    If git cannot name them, the checkout's parent chain cannot be told apart from them, so the whole repo counts."""
+    If git cannot name them the run is refused: the checkout does not contain a linked worktree's git state, so no
+    fallback list could keep the output off it."""
     try:
         out = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "rev-parse",
                                        "--absolute-git-dir", "--git-common-dir"], timeout=30, env=_git_env(),
                                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
                                       creationflags=_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
-        return [repo]
+        raise Refusal("INPUT_OVERWRITE", "git could not name its directories, so the output cannot be kept off "
+                                         "them") from None
     found = [Path(line.strip()) for line in out.splitlines() if line.strip()]
-    return [p if p.is_absolute() else (repo / p) for p in found] or [repo]
+    refuse(bool(found), "INPUT_OVERWRITE", "git named no directories, so the output cannot be kept off them")
+    return [p if p.is_absolute() else (repo / p) for p in found]
 
 
 def _check_out(out: Path, files: list[Path], dirs: list[Path]) -> Path:
@@ -962,6 +982,8 @@ def _check_out(out: Path, files: list[Path], dirs: list[Path]) -> Path:
     _not_approved(out, "output")
     refuse(OUT_NAME.fullmatch(out.name) is not None and DEVICE_NAME.fullmatch(out.name) is None, "INPUT_OVERWRITE",
            "the output leaf name is not a plain name (no trailing dot or space, stream, drive or device name)")
+    refuse(not out.name.lower().endswith(".lock"), "INPUT_OVERWRITE",
+           "the output leaf may not end in .lock: that is the namespace of the per-output lock files")
     refuse(not out.is_symlink() and not (out.exists() and not out.is_file()), "SELF_SIGNED",
            "the output must be a plain file path")
     real = out.parent.resolve() / out.name
@@ -1138,6 +1160,9 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     _, _, request_sha, binding_sha = load_binding(request)
 
     def late() -> str | None:
+        # the probes name the directories by path, so first prove the paths still lead to the directories checked
+        _same_dir(request_real / "result.json", proven_request)
+        _same_dir(real / session, proven_evidence)
         if _present(request / "result.json", "the request's result"):
             return "the request has a result"
         if _present(real / session, f"the evidence of {session}"):
@@ -1147,6 +1172,8 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     real = evidence.resolve()
     real.mkdir(parents=True, exist_ok=True)
     _not_approved(real, "evidence")
+    request_real = request.resolve()
+    proven_request, proven_evidence = _ident(os.stat(request_real)), _ident(os.stat(real))
     why = late()
     refuse(why is None, "LATE_CHALLENGE", why or "")
     nonce = secrets.token_hex(16)
@@ -1168,6 +1195,8 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     # Windows the rename itself refuses an existing destination; elsewhere the name is first claimed by an exclusive
     # create (the claim is this issuer's own empty file, which a reader refuses as malformed), then the staging file
     # is renamed over that claim. A failed write never leaves a challenge, and a failed rename withdraws the claim.
+    _same_dir(real / session, proven_evidence)        # nothing is written through a path that was swapped after the check
+    _not_approved(real, "evidence")
     fd, staging = tempfile.mkstemp(prefix="." + session + ".", suffix=".issuing", dir=str(real))
     claimed = published = False
     try:
@@ -1198,10 +1227,11 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     try:
         why = late()
         refuse(why is None, "LATE_CHALLENGE", f"while the challenge was issued: {why}")
-    except Refusal:
-        # a result or the session's evidence appeared in the instant of the publish, or its freshness cannot be read:
-        # the challenge is withdrawn, and a withdrawal that fails is itself the refusal
-        _withdraw(path, session, "a late result or unreadable freshness")
+    except BaseException:
+        # a result or the session's evidence appeared in the instant of the publish, its freshness cannot be read, a
+        # directory moved, or the issue was interrupted: the challenge is withdrawn, and a withdrawal that fails is
+        # itself the refusal
+        _withdraw(path, session, "a late result, unreadable freshness or an interruption")
         raise
     return nonce
 

@@ -289,5 +289,119 @@ class OffsetGrammarTests(unittest.TestCase):
             self.assertEqual(gpm._timestamp(stamp), valid, stamp)
 
 
+class AdversaryPassTests(unittest.TestCase):
+    """review-adversary-GPU-PREVIEW-MATRIX-PRODUCER-1-r5-f099f1ff: each test feeds the `input` of one finding."""
+
+    DIGEST = "e" * 64
+
+    def test_r5_A1_a_session_refused_for_one_image_twice_still_counts_in_the_census(self):
+        world = good_world()
+        for name in ("noreadback-s1.jsonl", "noreadback-s8.jsonl"):
+            base.presents(find(world, name), "no-readback")[0]["digest"]["sha256"] = self.DIGEST
+        two = base.presents(find(world, "noreadback-s2.jsonl"), "no-readback")
+        for p in two[:2]:
+            p["digest"]["sha256"] = self.DIGEST          # frames 30 and 31 share one image inside s2 itself
+        rows, refusals = assemble(world)
+        refused = {r.get("session") for r in refusals if r.get("code") == "UNCHANGED_IMAGE"}
+        self.assertTrue({"noreadback-s1.jsonl", "noreadback-s2.jsonl", "noreadback-s8.jsonl"} <= refused, refused)
+        self.assertNotIn((1, "no-readback"), {(r["scale"], r["mode"]) for r in rows})
+
+    def test_r5_A2_a_session_that_ran_no_phase_still_claims_its_cells(self):
+        world = good_world()
+        extra = base.Session(1, 999, "main-s1-2.jsonl")
+        extra.open(A)
+        extra.end()
+        rows, refusals = assemble(world + [extra])
+        self.assertNotIn((1, "cold"), {(r["scale"], r["mode"]) for r in rows})
+        self.assertTrue(any(r.get("code") == "DUPLICATE" for r in refusals))
+        truncated = b"\n".join(extra.render().split(b"\n")[:2]) + b"\n"      # session record and clip_open, no end
+        self.assertEqual(gpm.claims_from_raw(truncated), gpm.ALL_CELLS)
+
+    def test_r5_A3_git_that_cannot_name_its_directories_refuses_the_run(self):
+        import subprocess
+        for failure in (subprocess.TimeoutExpired("git", 30), FileNotFoundError("git")):
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(gpm.subprocess, "check_output", side_effect=failure):
+                    with self.assertRaises(gpm.Refusal):
+                        gpm._git_dirs(gpm.REPO)
+        with mock.patch.object(gpm.subprocess, "check_output", return_value="\n"):
+            with self.assertRaises(gpm.Refusal):
+                gpm._git_dirs(gpm.REPO)
+
+    def test_r5_A4_every_evidence_entry_is_an_input_of_the_output_check(self):
+        with tempfile.TemporaryDirectory() as t:
+            req, ev = _cli().setup_request(Path(t))
+            files, _ = gpm.implicit_inputs(req, ev)
+            names = {p.name for p in files}
+            self.assertTrue({p.name for p in ev.iterdir()} <= names)
+
+    def test_r5_A5_an_output_in_the_lock_namespace_is_refused(self):
+        with tempfile.TemporaryDirectory() as t:
+            req, ev = _cli().setup_request(Path(t))
+            files, dirs = gpm.implicit_inputs(req, ev)
+            for leaf in ("matrix.lock", "MATRIX.LOCK", "matrix.Lock"):
+                with self.subTest(leaf=leaf), self.assertRaises(gpm.Refusal):
+                    gpm._check_out(Path(t) / "out" / leaf, files, dirs)
+            gpm._check_out(Path(t) / "out" / "matrix.json", files, dirs)
+
+    def test_r5_A6_an_interrupt_after_the_publish_withdraws_the_challenge(self):
+        for which in PLATFORMS:
+            with self.subTest(platform=which), tempfile.TemporaryDirectory() as t:
+                req, ev = _cli().setup_request(Path(t), world=[])
+                path = ev / (SESSION + gpm.CHALLENGE_SUFFIX)
+                swap = "rename" if which == "host" and os.name == "nt" else "replace"
+                real, state = getattr(os, swap), {"published": False}
+
+                def publish(src, dst):
+                    real(src, dst)
+                    state["published"] = True
+
+                real_present = gpm._present
+
+                def interrupted(p, what):
+                    if state["published"]:
+                        raise KeyboardInterrupt
+                    return real_present(p, what)
+
+                with _platform(which), mock.patch.object(gpm.os, swap, publish), \
+                        mock.patch.object(gpm, "_present", interrupted):
+                    with self.assertRaises(KeyboardInterrupt):
+                        gpm.issue_challenge(req, ev, SESSION)
+                self.assertFalse(os.path.lexists(path), "the published challenge outlived the interrupt")
+
+    def test_r5_A7_a_request_or_evidence_directory_swapped_after_the_publish_withdraws_it(self):
+        for which in PLATFORMS:
+            for victim in ("request", "evidence"):
+                with self.subTest(platform=which, swapped=victim), tempfile.TemporaryDirectory() as t:
+                    req, ev = _cli().setup_request(Path(t), world=[])
+                    target = req if victim == "request" else ev
+                    moved = os.path.join(t, "moved-away")       # a str: Path() cannot be built under a forced posix name
+                    swap = "rename" if which == "host" and os.name == "nt" else "replace"
+                    real, move = getattr(os, swap), os.rename
+
+                    def publish_then_swap(src, dst):
+                        real(src, dst)
+                        move(target, moved)
+                        if victim == "request":
+                            target.write_text("a regular file where the request directory was")
+                        else:
+                            target.mkdir()
+
+                    with _platform(which), mock.patch.object(gpm.os, swap, publish_then_swap):
+                        outcome = None
+                        try:
+                            outcome = gpm.issue_challenge(req, ev, SESSION)
+                        except gpm.Refusal as exc:
+                            outcome = exc
+                    self.assertIsInstance(outcome, gpm.Refusal, f"a nonce was returned: {outcome!r}")
+                    self.assertEqual(outcome.code, "OUTPUT_MOVED")
+
+    def test_r5_A9_a_number_that_overflows_to_infinity_is_not_evidence(self):
+        for text in ('{"diagnostic": 1e309}', '{"a": [-1e999]}'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                gpm._loads(text)
+        self.assertEqual(gpm._loads('{"a": 1.5e3}'), {"a": 1500.0})
+
+
 if __name__ == "__main__":
     unittest.main()
