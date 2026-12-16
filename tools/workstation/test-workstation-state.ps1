@@ -4777,6 +4777,8 @@ if ($fnLoaded -and (Test-Has 'Copy-ImportFileLocked' 'HANDLE-RENAME-1') -and (Te
     Write-Host "INFO HANDLE-RENAME-1 RED-1 seam: $hr1Calls | $hr1"
     $hr1Live = $(if (Test-Path -LiteralPath $hrDst) { [IO.File]::ReadAllText($hrDst) + ' @' + [IO.File]::GetLastWriteTimeUtc($hrDst).ToString('o') } else { '(no host file)' })
     Assert-That ($script:HrCalls.ContainsKey('c') -and @($script:HrCalls.Values | Where-Object { $_.DeleteThrew -ne $true }).Count -eq 0) 'HANDLE-RENAME-1 RED-1 (i) import: [IO.File]::Delete of the host path is refused inside every seam that ran while the restore holds the file' "$hr1Calls | $hr1"
+    # r1 adversary A7: both declared delete-then-rename attempts ran under the restore hold (C in the rollback seam AND D in the second seam), each refused at delete and at rename
+    Assert-That ($script:HrCalls.ContainsKey('c') -and $script:HrCalls.ContainsKey('d') -and @($script:HrCalls.Values | Where-Object { $_.DeleteThrew -ne $true -or $_.MoveThrew -ne $true }).Count -eq 0) 'HANDLE-RENAME-1 RED-1 (i-b) import: BOTH seams (C and D) ran under the hold and each delete and each rename was refused' $hr1Calls
     Assert-That ((Test-Path -LiteralPath $hrDst) -and ([IO.File]::ReadAllText($hrDst)) -ceq '{"v":"owner-v1"}' -and [IO.File]::GetLastWriteTimeUtc($hrDst) -eq $hrT12) 'HANDLE-RENAME-1 RED-1 (ii) import: the live file is the interleaved save owner-v1 with its 12:00Z time' "$hr1Live | $hr1"
     Assert-That ($hr1 -ceq 'result=changed') 'HANDLE-RENAME-1 RED-1 (iii) import: the result is changed' $hr1
     Assert-That ((Get-HrLeftovers).Count -eq 0) 'HANDLE-RENAME-1 RED-1 (iv) import: no *.mlvimport-* file is left beside the host file' ((Get-HrLeftovers) -join ';')
@@ -4820,6 +4822,69 @@ if ($fnLoaded -and (Test-Has 'Copy-ImportFileLocked' 'HANDLE-RENAME-1') -and (Te
     Assert-That ($hr3 -like 'IMPORT_REPLACE_UNVERIFIED *' -and $hr3Bak.Count -eq 1 -and $hr3.Contains($hr3Bak[0])) 'HANDLE-RENAME-1 GREEN import: a restore write that fails is typed IMPORT_REPLACE_UNVERIFIED and names the backup that keeps the interleaved save' "$hr3 | bak=$($hr3Bak -join ';')"
     Assert-That ($hr3Bak.Count -eq 1 -and ([IO.File]::ReadAllText($hr3Bak[0])) -ceq '{"v":"owner-v1"}' -and [IO.File]::GetLastWriteTimeUtc($hr3Bak[0]) -eq $hrT12) 'HANDLE-RENAME-1 GREEN import: the backup holds the interleaved save B whole, with its 12:00Z time' $(if ($hr3Bak.Count -eq 1) { ([IO.File]::ReadAllText($hr3Bak[0])) + ' @' + [IO.File]::GetLastWriteTimeUtc($hr3Bak[0]).ToString('o') } else { 'no single backup' })
     Get-ChildItem -LiteralPath (Split-Path -Parent $hrDst) -Force | Remove-Item -Force
+
+    # r1 adversary A1 (the finding's input): a large interleaved save (16384 x characters, so the first half reaches the disk) and a restore write that fails after its first
+    # half. The host file must never be left holding a partial write (its new time would make a /XO retry keep it): it holds this run's import copy again, whole, at the
+    # bundle time; the interleaved save is whole in the named backup; and a retry of the same import leaves a whole file live.
+    Reset-HrFixture
+    $hrBig = '{"v":"' + ('x' * 16384) + '"}'
+    $script:ImportBeforeSwapHook = { param($Dest) [IO.File]::WriteAllText($Dest, $hrBig); [IO.File]::SetLastWriteTimeUtc($Dest, $hrT12) }
+    $script:ImportRestoreWriteFaultHook = { param($Dest) throw 'test seam: the disk failed during the restore write' }
+    $hrA1 = ''
+    try { $hrA1r = Copy-ImportFileLocked -Source ([IO.FileInfo]::new($hrSrc)) -Dest $hrDst -ExcludeNewer $false -ExcludeOlder $true -ExcludeChanged $false; $hrA1 = "result=$($hrA1r.Result)" } catch { $hrA1 = $_.Exception.Message } finally { $script:ImportBeforeSwapHook = $null; $script:ImportRestoreWriteFaultHook = $null }
+    $hrA1Bak = @(Get-ChildItem -LiteralPath (Split-Path -Parent $hrDst) -Force -Filter '*.mlvimport-*.bak' | ForEach-Object FullName)
+    $hrA1Live = [IO.File]::ReadAllText($hrDst); $hrA1Time = [IO.File]::GetLastWriteTimeUtc($hrDst)
+    Write-Host "INFO HANDLE-RENAME-1 A1: live.length=$($hrA1Live.Length) time=$($hrA1Time.ToString('o')) | $hrA1"
+    Assert-That ($hrA1 -like 'IMPORT_REPLACE_UNVERIFIED *' -and $hrA1Bak.Count -eq 1 -and $hrA1.Contains($hrA1Bak[0])) 'HANDLE-RENAME-1 A1 import: the failed restore is typed IMPORT_REPLACE_UNVERIFIED and names the backup' "$hrA1 | bak=$($hrA1Bak -join ';')"
+    Assert-That ($hrA1Live -ceq '{"v":"bundle"}' -and $hrA1Time -eq $hrT11) 'HANDLE-RENAME-1 A1 import: no partial write is left live: the host file holds this run''s import copy again, whole, at the bundle time' "length=$($hrA1Live.Length) time=$($hrA1Time.ToString('o'))"
+    Assert-That ($hrA1Bak.Count -eq 1 -and ([IO.File]::ReadAllText($hrA1Bak[0])) -ceq $hrBig -and [IO.File]::GetLastWriteTimeUtc($hrA1Bak[0]) -eq $hrT12) 'HANDLE-RENAME-1 A1 import: the backup holds the large interleaved save whole, with its 12:00Z time' ''
+    try { $hrA1r2 = Copy-ImportFileLocked -Source ([IO.FileInfo]::new($hrSrc)) -Dest $hrDst -ExcludeNewer $false -ExcludeOlder $true -ExcludeChanged $false; $hrA1b = "result=$($hrA1r2.Result)" } catch { $hrA1b = $_.Exception.Message }
+    $hrA1Live2 = [IO.File]::ReadAllText($hrDst)
+    Assert-That ($hrA1Live2 -ceq '{"v":"bundle"}' -or $hrA1Live2 -ceq $hrBig) 'HANDLE-RENAME-1 A1 import: a retry of the same import leaves a whole file live (never a partial write)' "$hrA1b | length=$($hrA1Live2.Length)"
+    Get-ChildItem -LiteralPath (Split-Path -Parent $hrDst) -Force | Remove-Item -Force
+
+    # r1 adversary A3 (the finding's input): while the restore holds the host file, its last-write time is set to 13:00Z through an attributes-only handle (no share mode refuses
+    # that). By the identity rule (bytes AND time) that is a newer file: it stays live and the rollback refuses typed, exactly as a save after the swap does (r15 A4).
+    Reset-HrFixture
+    $script:ImportBeforeSwapHook = $hrSaveB
+    $script:HrTouch = $null
+    $script:ImportBeforeRollbackHook = { param($Dest) try { [IO.File]::SetLastWriteTimeUtc($Dest, $hrT13); $script:HrTouch = 'set' } catch { $script:HrTouch = "refused: $($_.Exception.Message)" } }
+    $hrA3 = ''
+    try { $hrA3r = Copy-ImportFileLocked -Source ([IO.FileInfo]::new($hrSrc)) -Dest $hrDst -ExcludeNewer $false -ExcludeOlder $true -ExcludeChanged $false; $hrA3 = "result=$($hrA3r.Result)" } catch { $hrA3 = $_.Exception.Message } finally { $script:ImportBeforeSwapHook = $null; $script:ImportBeforeRollbackHook = $null }
+    Write-Host "INFO HANDLE-RENAME-1 A3 seam: touch=$($script:HrTouch) | $hrA3"
+    if ($script:HrTouch -eq 'set') {
+        Assert-That (([IO.File]::ReadAllText($hrDst)) -ceq '{"v":"bundle"}' -and [IO.File]::GetLastWriteTimeUtc($hrDst) -eq $hrT13) 'HANDLE-RENAME-1 A3 import: a last-write time set through an attributes-only handle during the restore stays live (never overwritten with the older save''s time)' "$hrA3 | $([IO.File]::ReadAllText($hrDst)) @$([IO.File]::GetLastWriteTimeUtc($hrDst).ToString('o'))"
+        Assert-That ($hrA3 -like 'IMPORT_ROLLBACK_DEST_CHANGED*' -and (Get-HrLeftovers).Count -eq 0) 'HANDLE-RENAME-1 A3 import: that rollback refuses typed IMPORT_ROLLBACK_DEST_CHANGED and leaves no rollback file' "$hrA3 | $((Get-HrLeftovers) -join ';')"
+    } else {
+        Assert-That (([IO.File]::ReadAllText($hrDst)) -ceq '{"v":"owner-v1"}' -and $hrA3 -ceq 'result=changed') 'HANDLE-RENAME-1 A3 import: a time change refused by the host loses nothing (the interleaved save is put back)' "touch=$($script:HrTouch) $hrA3"
+    }
+    Get-ChildItem -LiteralPath (Split-Path -Parent $hrDst) -Force | Remove-Item -Force
+
+    # r1 adversary A4 (the finding's input): the host folder is reached through a directory junction to A; while the restore holds the file, the junction is retargeted to an
+    # empty folder B. The restore went into A, which the host path no longer reaches: it must not report success, and the interleaved save stays whole in the backup in A.
+    $hrJRoot = New-Scratch 'handle-rename-1-a4'
+    $hrJA = Join-Path $hrJRoot 'A'; $hrJB = Join-Path $hrJRoot 'B'; $hrJ = Join-Path $hrJRoot 'hostj'
+    [void][IO.Directory]::CreateDirectory($hrJA); [void][IO.Directory]::CreateDirectory($hrJB)
+    $hrJok = $true
+    try { [void](New-Item -ItemType Junction -Path $hrJ -Target $hrJA -ErrorAction Stop) } catch { $hrJok = $false; Write-Host "INFO HANDLE-RENAME-1 A4: a junction could not be made here ($($_.Exception.Message))" }
+    if ($hrJok) {
+        $hrJDst = Join-Path $hrJ 'service.json'
+        [IO.File]::WriteAllText($hrJDst, '{"v":"old"}'); [IO.File]::SetLastWriteTimeUtc($hrJDst, $hrT10)
+        $script:ImportBeforeSwapHook = $hrSaveB
+        $script:HrRetarget = $null
+        $script:ImportBeforeRollbackHook = { param($Dest) try { [IO.Directory]::Delete($hrJ); [void](New-Item -ItemType Junction -Path $hrJ -Target $hrJB -ErrorAction Stop); $script:HrRetarget = 'retargeted' } catch { $script:HrRetarget = "failed: $($_.Exception.Message)" } }
+        $hrA4 = ''
+        try { $hrA4r = Copy-ImportFileLocked -Source ([IO.FileInfo]::new($hrSrc)) -Dest $hrJDst -ExcludeNewer $false -ExcludeOlder $true -ExcludeChanged $false; $hrA4 = "result=$($hrA4r.Result)" } catch { $hrA4 = $_.Exception.Message } finally { $script:ImportBeforeSwapHook = $null; $script:ImportBeforeRollbackHook = $null }
+        Write-Host "INFO HANDLE-RENAME-1 A4 seam: $($script:HrRetarget) | $hrA4"
+        $hrA4Bak = @(Get-ChildItem -LiteralPath $hrJA -Force -Filter '*.mlvimport-*.bak' | ForEach-Object FullName)
+        if ($script:HrRetarget -eq 'retargeted') {
+            Assert-That ($hrA4 -like 'IMPORT_*' -and $hrA4 -ne 'result=changed') 'HANDLE-RENAME-1 A4 import: a restore the host path no longer reaches (junction retargeted) never reports success; it is a typed refusal' $hrA4
+            Assert-That ($hrA4Bak.Count -eq 1 -and ([IO.File]::ReadAllText($hrA4Bak[0])) -ceq '{"v":"owner-v1"}' -and [IO.File]::GetLastWriteTimeUtc($hrA4Bak[0]) -eq $hrT12) 'HANDLE-RENAME-1 A4 import: the interleaved save stays whole in the backup in the folder the file was held in' "bak=$($hrA4Bak -join ';') | $hrA4"
+        } else {
+            Assert-That ($hrA4 -ceq 'result=changed' -and ([IO.File]::ReadAllText($hrJDst)) -ceq '{"v":"owner-v1"}') 'HANDLE-RENAME-1 A4 import: with the junction unchanged, the interleaved save is put back' "$($script:HrRetarget) | $hrA4"
+        }
+        try { [IO.Directory]::Delete($hrJ) } catch { }
+    }
 }
 
 $gb = Invoke-Setup (New-Scratch 'home-bogus') @('-Phase', 'Bogus', '-StateRoot', (New-Scratch 'state-bogus'), '-Workspace', (New-Scratch 'ws-bogus'))

@@ -3268,6 +3268,28 @@ function Register-ImportAppliedIdentity {
     $script:ImportAppliedIdentity[$full.ToLowerInvariant()] = @{ Hash = (Get-ImportBytesHash $Bytes); WriteTimeUtc = $WriteTimeUtc }
 }
 
+# MINI3-CUTOVER-IMPORT-ROLLBACK-HANDLE-RENAME-1 r1 (adversary A4): remove an Import backup file and PROVE it. The backup is opened (read + delete, FileShare.None) and its
+# final path must lie in $ExpectDir, the folder of the host file this run held; only then is it deleted THROUGH that handle (Remove-OwnedFileByHandle). A path-based
+# delete resolved the name at delete time, so a junction retargeted meanwhile sent it to another folder where an absent file read as 'deleted'. Returns
+# @{ Deleted; Path (where it still is, '' when deleted); Why }. A backup that cannot be opened (held by another process, missing) or that resolves elsewhere is NOT deleted.
+function Remove-ImportBackupByHandle {
+    param([string]$Path, [string]$ExpectDir)
+    $s = $null
+    try {
+        $rights = [Security.AccessControl.FileSystemRights]::Read -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::Synchronize
+        $s = [System.IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), [IO.FileMode]::Open, $rights, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $null)
+    } catch { return @{ Deleted = $false; Path = $Path; Why = "it could not be opened to remove it: $($_.Exception.Message)" } }
+    $final = Get-HandleFinalPath $s.SafeFileHandle
+    $finalDir = $(if ($final) { [IO.Path]::GetDirectoryName($final) } else { '' })
+    if (-not $final -or -not $ExpectDir -or -not [string]::Equals($finalDir, $ExpectDir, [StringComparison]::OrdinalIgnoreCase)) {
+        $s.Dispose()
+        return @{ Deleted = $false; Path = $Path; Why = "its name resolves to '$final', not to the host file's folder '$ExpectDir'" }
+    }
+    $why = Remove-OwnedFileByHandle $s
+    if ($why) { return @{ Deleted = $false; Path = $final; Why = $why } }
+    return @{ Deleted = $true; Path = ''; Why = '' }
+}
+
 # r14 A5: replace the content of a host file this run holds locked (FileShare.None) WITHOUT truncating it first:
 #   1. the new bytes are written in full to a sibling temp file (CreateNew) and flushed; its last-write time is set when one is given. A failure here (a full disk)
 #      removes the temp file and throws; the host file was never written, so its bytes and timestamp are as they were (the next /XO import still repairs it).
@@ -3303,6 +3325,8 @@ function Set-ImportFileContentAtomic {
         if ($script:ImportAfterWriteHook) { & $script:ImportAfterWriteHook $Dest }
         # r14 pass 11 A4: the judged identity is the bytes AND the last-write time, read under the lock (an identical save with a newer time is a newer file)
         $judgedTime = [IO.File]::GetLastWriteTimeUtc($Held.SafeFileHandle)
+        $swapFinal = Get-HandleFinalPath $Held.SafeFileHandle   # r1 adversary A4 sibling: the folder the backup must be removed from (read only; the swap below is unchanged)
+        $swapDir = $(if ($swapFinal) { [IO.Path]::GetDirectoryName($swapFinal) } else { '' })
         $Held.Dispose()   # File.Replace cannot swap a file this run still holds open
         if ($script:ImportBeforeSwapHook) { & $script:ImportBeforeSwapHook $Dest }
         [IO.File]::Replace($tmp, $Dest, $bak, $true)
@@ -3323,8 +3347,9 @@ function Set-ImportFileContentAtomic {
         $wasTime = [IO.File]::GetLastWriteTimeUtc($bak)
     } catch { throw "IMPORT_REPLACE_UNVERIFIED $Dest (the previous host file is kept at $bak and could not be read back: $($_.Exception.Message))" }
     if ((Get-ImportBytesHash $was) -ceq (Get-ImportBytesHash $JudgedBytes) -and $wasTime -eq $judgedTime) {
-        # r15 (pass 12 A6): the backup's removal is proven (Remove-FileVerified); one that cannot be removed fails typed with its path, never silently kept
-        $rm = Remove-FileVerified $bak
+        # r15 (pass 12 A6): the backup's removal is proven; one that cannot be removed fails typed with its path, never silently kept. r1 adversary A4 sibling: removed
+        # through a handle whose final path is in the host file's folder (Remove-ImportBackupByHandle), never by a path a retargeted junction could send elsewhere.
+        $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $swapDir
         if (-not $rm.Deleted) { throw "IMPORT_ROLLBACK_BACKUP_NOT_DELETED $($rm.Path) (the previous host file of $Dest could not be removed: $($rm.Why))" }
         return 'replaced'
     }
@@ -3339,20 +3364,30 @@ function Set-ImportFileContentAtomic {
     try {
         try { $h = [IO.File]::Open($Dest, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
         catch { throw "IMPORT_REPLACE_UNVERIFIED $Dest (an interleaved save is kept at $bak; the host file could not be locked to restore it: $($_.Exception.Message))" }
+        # r1 adversary A4: where the held file really is (a junction or link in $Dest's path can be retargeted while it is held); the backup is removed only through a handle
+        # whose final path lies in this same folder, and the restore counts only when $Dest still names this held file.
+        $heldFinal = Get-HandleFinalPath $h.SafeFileHandle
+        $heldDir = $(if ($heldFinal) { [IO.Path]::GetDirectoryName($heldFinal) } else { '' })
         # r15 pass 13 A4: BEFORE anything is written, prove under the lock that the host path still holds this run's file (bytes AND time). When it does not, a save landed
         # after the swap: it is the newest and stays live; the interleaved save in $bak is older and superseded (removed, proven). Nothing is written.
-        $cur = Read-ImportHeldBytes $h
-        $curTime = [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle)
-        if ((Get-ImportBytesHash $cur) -cne $ourHash -or $curTime -ne $ourTime) {
-            $h.Dispose(); $h = $null
-            $rm = Remove-FileVerified $bak
-            $bakNote = $(if ($rm.Deleted) { 'the older interleaved save it superseded was removed' } else { "the older interleaved save could NOT be removed and is at $($rm.Path) ($($rm.Why))" })
-            throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a save landed after the swap and is kept live; $bakNote)"
+        # r1 adversary A3: the proof is made twice, the second time right before the write (after the seams). The hold refuses every content change, but a handle opened for
+        # attributes only (no share check applies to it) can still set the last-write time; such a file is a newer file by the identity rule and stays live.
+        for ($chk = 0; $chk -lt 2; $chk++) {
+            if ($chk -eq 1) {
+                # test seams (always $null in a real run): an editor's save while the restore holds the host file. Every write shape is refused by the FileShare.None hold.
+                if ($script:ImportBeforeRollbackHook) { & $script:ImportBeforeRollbackHook $Dest }
+                if ($script:ImportBeforeAsideRestoreHook) { & $script:ImportBeforeAsideRestoreHook $Dest }
+                if ($script:ImportBeforeUndoHook) { & $script:ImportBeforeUndoHook $Dest }
+            }
+            $cur = Read-ImportHeldBytes $h
+            $curTime = [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle)
+            if ((Get-ImportBytesHash $cur) -cne $ourHash -or $curTime -ne $ourTime) {
+                $h.Dispose(); $h = $null
+                $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir
+                $bakNote = $(if ($rm.Deleted) { 'the older interleaved save it superseded was removed' } else { "the older interleaved save could NOT be removed and is at $($rm.Path) ($($rm.Why))" })
+                throw "IMPORT_ROLLBACK_DEST_CHANGED $Dest (a save landed after the swap and is kept live; $bakNote)"
+            }
         }
-        # test seams (always $null in a real run): an editor's save while the restore holds the host file. Every write shape is refused by the FileShare.None hold.
-        if ($script:ImportBeforeRollbackHook) { & $script:ImportBeforeRollbackHook $Dest }
-        if ($script:ImportBeforeAsideRestoreHook) { & $script:ImportBeforeAsideRestoreHook $Dest }
-        if ($script:ImportBeforeUndoHook) { & $script:ImportBeforeUndoHook $Dest }
         # the restore, through the held handle: the bytes, the length, a flush to disk, the interleaved save's own last-write time; then read back through the same handle
         try {
             [void]$h.Seek(0, [IO.SeekOrigin]::Begin)
@@ -3368,10 +3403,30 @@ function Set-ImportFileContentAtomic {
             $wasHash = Get-ImportBytesHash $was; $backHash = Get-ImportBytesHash $back
             if ($backHash -cne $wasHash -or $backTime -ne $wasTime) { throw "the host file read back as SHA-256 $backHash at $($backTime.ToString('o')), not the interleaved save's SHA-256 $wasHash at $($wasTime.ToString('o'))" }
         } catch {
-            throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save is kept at $bak; restoring it through the held host file failed: $($_.Exception.Message))"
+            $restoreWhy = $_.Exception.Message
+            # r1 adversary A1: a restore that fails part-way must not leave a partial write live (its new last-write time would make a later /XO import keep it). This run's
+            # file (the bytes and time proven above) is written back through the SAME handle, still held, and read back; the interleaved save stays whole in $bak.
+            $undoNote = ''
+            try {
+                [void]$h.Seek(0, [IO.SeekOrigin]::Begin)
+                $h.Write($cur, 0, $cur.Length)
+                $h.SetLength($cur.Length)
+                $h.Flush($true)
+                [IO.File]::SetLastWriteTimeUtc($h.SafeFileHandle, $ourTime)
+                $undoBack = Read-ImportHeldBytes $h
+                if ((Get-ImportBytesHash $undoBack) -cne $ourHash -or [IO.File]::GetLastWriteTimeUtc($h.SafeFileHandle) -ne $ourTime) { throw 'it read back as a different file' }
+                $undoNote = "; the host file holds this run's import copy again, whole"
+            } catch { $undoNote = "; the host file may hold a PARTIAL write (putting this run's import copy back failed too: $($_.Exception.Message))" }
+            throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save is kept at $bak; restoring it through the held host file failed: $restoreWhy$undoNote)"
+        }
+        # r1 adversary A4: $Dest must still name the file just restored (a retargeted junction would leave the restore in a folder the host path no longer reaches)
+        $nowId = Get-PathIdentity $Dest
+        $nowFinal = $(if ($nowId) { "$($nowId.Final)" } else { '' })
+        if (-not $heldFinal -or -not [string]::Equals($nowFinal, $heldFinal, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "IMPORT_REPLACE_UNVERIFIED $Dest (the interleaved save is kept at $bak; the host path no longer names the file the restore held: it was restored at '$heldFinal' and the host path resolves to '$nowFinal')"
         }
         $h.Dispose(); $h = $null
-        $rm = Remove-FileVerified $bak
+        $rm = Remove-ImportBackupByHandle -Path $bak -ExpectDir $heldDir
         if (-not $rm.Deleted) { throw "IMPORT_ROLLBACK_BACKUP_NOT_DELETED $($rm.Path) (the interleaved save of $Dest was restored; its backup copy could not be removed: $($rm.Why))" }
         return 'changed'
     } catch {
