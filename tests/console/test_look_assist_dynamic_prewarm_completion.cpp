@@ -87,7 +87,8 @@ TEST(LookAssistDynamic, PrewarmCompletionStartsBeforeTheDeadlineAcrossTheSetupBu
 {
     // TIMING-BOUND sweep (fake clock, no real sleeps). Inputs: the first call's setup from 0 to 8 ms in 0.25 ms steps (33
     // points across the 6 ms deadline; later calls have none), a build of 0.25, 1, 1.75, 4 or 7 ms (7 is past the whole budget),
-    // a frame evaluation of 0 or 0.01 ms, and 1, 3 or 8 distinct tuples (each on two frames). 990 points. Playing, every call:
+    // a frame evaluation of 0 or 0.01 ms, 1, 3 or 8 distinct tuples, each on one frame (the walk ends at the last build) or on
+    // two (a trailing repeat frame is the last unit). 1980 points. Playing, every call:
     //   - a call that completes the pass ended its walk before the deadline (the completion unit started inside the budget);
     //     the fake clock does not advance during the completion, so that is the clock at return;
     //   - a call returns within max(setup, budget + its largest unit) of its entry;
@@ -105,17 +106,19 @@ TEST(LookAssistDynamic, PrewarmCompletionStartsBeforeTheDeadlineAcrossTheSetupBu
         {
             for( const double evalMs : evals )
             {
-                for( const int tuples : tupleCounts )
+                for( int pointIdx = 0; pointIdx < 6; ++pointIdx )
                 {
+                    const int tuples = tupleCounts[pointIdx % 3];
+                    const int framesPerTuple = pointIdx < 3 ? 1 : 2;
                     ++points;
-                    const int frames = 2 * tuples;
+                    const int frames = framesPerTuple * tuples;
                     Slicer slicer;
                     double nowMs = 0.0;
                     std::vector<int> built;
                     const Slicer::Clock clock = [&nowMs]() { return nowMs; };
-                    const Slicer::TupleAt tupleAt = [&nowMs, evalMs]( int frame ) {
+                    const Slicer::TupleAt tupleAt = [&nowMs, evalMs, framesPerTuple]( int frame ) {
                         nowMs += evalMs;
-                        return distinctTuple( frame / 2 );
+                        return distinctTuple( frame / framesPerTuple );
                     };
                     const Slicer::Build build = [&nowMs, &built, buildMs]( const Tuple &t ) {
                         nowMs += buildMs;
@@ -155,7 +158,7 @@ TEST(LookAssistDynamic, PrewarmCompletionStartsBeforeTheDeadlineAcrossTheSetupBu
             }
         }
     }
-    ASSERT_EQ( 990, points );
+    ASSERT_EQ( 1980, points );
     ASSERT_EQ( 0, completionsPastDeadline );
 }
 

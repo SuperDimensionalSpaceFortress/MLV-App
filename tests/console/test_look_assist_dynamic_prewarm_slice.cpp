@@ -1374,7 +1374,7 @@ TEST(LookAssistDynamic, PrewarmDisabledBaseWalksWhileItsGenerationHoldsAndDefers
         }
         else
         {
-            ASSERT_EQ( static_cast<uint64_t>( 0 ), head.prewarmedGen );
+            ASSERT_EQ( static_cast<uint64_t>( 800 ), head.prewarmedGen ); // never re-prewarmed for 801: the stale walk stays
             ASSERT_EQ( 0, head.prewarmBuilt - builtBefore );
             ASSERT_TRUE( head.slicer.deferredFor( 801 ) );
             ASSERT_EQ( 41, static_cast<int>( head.cache.entries.size() ) ); // still the stale generation-800 entries
