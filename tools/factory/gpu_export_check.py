@@ -96,7 +96,10 @@ def read_tags(path):
         require(cnt > 0 and off >= 8 and off + cnt <= file_size
                 and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
                 'truncated DNG image strip')
-    if img_comp == 1 and img_width and img_height and img_bps:
+    any_img_tag = any(x is not None for x in (img_width, img_height, img_bps, img_comp))
+    if any_img_tag:
+        require(img_width and img_height and img_bps in (8, 16) and img_comp is not None, 'incomplete DNG image geometry')
+    if img_comp == 1:
         intervals = sorted((off, off + cnt) for off, cnt in zip(strip_offsets, strip_counts))
         covered = 0
         cur_end = 0
@@ -193,7 +196,8 @@ def verify_export(text, pins):
                 'source=saved keyframes=3 dynamic=true', 'ignored saved look')
         grade = single(block, '[BATCH] LOOK_ASSIST applied ')
         fp = single(block, '[BATCH] FINGERPRINT ')
-        require('dualIso=1 ' in fp and 'disoAveraging=0 ' in fp, 'wrong reconstruction')
+        require(re.search(r'(?:^|\s)dualIso=1(?:\s|$)', fp) is not None
+                and re.search(r'(?:^|\s)disoAveraging=0(?:\s|$)', fp) is not None, 'wrong reconstruction')
         gpu_lines = [s for s in block if s.startswith('[BATCH] GPU_EXPORT ')]
         expected = [f'[BATCH] GPU_EXPORT owner-clip gpuFrames={n} frames={n}'] if gpu else []
         require(gpu_lines == expected, 'GPU total')
