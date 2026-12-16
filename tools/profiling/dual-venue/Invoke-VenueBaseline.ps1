@@ -207,7 +207,8 @@ if ($null -eq $venueEntry) { Stop-Baseline 'USAGE' "venues.json has no venue '$V
 # below; and (A3) resolves a relative value against the PROCESS directory, not the PowerShell location the helper uses, and refused a valid name because an unrelated alias there expanded. The rule is
 # the normaliser's own rule for the last component, applied to the text: refuse when it is empty, `.` or `..`, or ends in a dot or a space. No file system, share or location is read here.
 $rawTrendLeaf = @($TrendFile -split '[\\/]')[-1]
-if ([string]::IsNullOrEmpty($rawTrendLeaf) -or $rawTrendLeaf -ceq '.' -or $rawTrendLeaf -ceq '..' -or $rawTrendLeaf.EndsWith('.', [StringComparison]::Ordinal) -or $rawTrendLeaf.EndsWith(' ', [StringComparison]::Ordinal)) {
+# r6 fix 1 (adversary r6 pass 8 A1): every comparison is ORDINAL. PowerShell's -ceq is culture-aware and ignores a zero-width character, so the valid name `.` + U+200B (kept by Windows as spelled) was refused as `.`.
+if ([string]::IsNullOrEmpty($rawTrendLeaf) -or [string]::Equals($rawTrendLeaf, '.', [StringComparison]::Ordinal) -or [string]::Equals($rawTrendLeaf, '..', [StringComparison]::Ordinal) -or $rawTrendLeaf.EndsWith('.', [StringComparison]::Ordinal) -or $rawTrendLeaf.EndsWith(' ', [StringComparison]::Ordinal)) {
     Stop-Baseline 'USAGE' "-TrendFile must name a file: its last component '$rawTrendLeaf' is not a file name that survives normalisation (a trailing separator, '.', '..' or a name Windows trims): $TrendFile"
 }
 $trendCert = Test-DvLocalReceiptRoot -Path $TrendFile
@@ -244,6 +245,9 @@ for ($anc = $trendFinal; $anc; $anc = [IO.Path]::GetDirectoryName($anc)) {
     catch {
         $ancErr = $_.Exception; if ($ancErr.InnerException) { $ancErr = $ancErr.InnerException }
         if ($ancErr -is [IO.FileNotFoundException] -or $ancErr -is [IO.DirectoryNotFoundException]) { continue }
+        # r6 fix 1 (adversary r6 pass 8 A2): a drive letter whose device is NOT READY (ERROR_NOT_READY 21, HRESULT 0x80070015: an empty card reader, a removable drive with no medium) holds nothing, so
+        # nothing below it exists: absence, as for a drive letter with no volume (the r2/r3 regressions), and the plan is complete. Every other unreadable answer still refuses (fail closed).
+        if ($ancErr -is [IO.IOException] -and $ancErr.HResult -eq -2147024875) { continue }
         Stop-Baseline 'USAGE' "-TrendFile has a component that cannot be judged ('$anc': $($ancErr.GetType().Name)): its attributes cannot be read, so it is not admitted"
     }
     $ancIsDir = ($ancAttr -band [IO.FileAttributes]::Directory) -ne 0

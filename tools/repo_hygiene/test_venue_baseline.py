@@ -956,7 +956,9 @@ class VenueBaselineTests(unittest.TestCase):
         # r6 (adversary r6 pass 7 A1/A2/A3, differential test per FIX-ROUND-CLASS-SWEEP-1 item 4): every generated spelling (prefix x leaf) is run through the script's OWN raw-leaf block and compared with an
         # independent Python oracle of the rule: the last component (split on both separators) is refused when it is empty, `.`, `..`, or ends in a dot or a space (Win32 trims those, so the name is an alias).
         prefixes = ["C:\\dv\\.claude-state\\", "C:/dv/.claude-state/", "C:\\dv/.claude-state\\", "\\\\?\\C:\\dv\\.claude-state\\", "\\\\?\\C:\\dv\\.claude-state\\sub\\", "rel\\", "rel/", "", "\\\\localhost\\fixture\\.claude-state\\"]
-        leaves = ["trend.jsonl", "", ".", "..", "...", "trend.jsonl.", "trend.jsonl ", "trend.jsonl. ", "trend.jsonl .", "a..b", ".hidden", " lead", "TREND~1.JSL", "SY5D3C~1.DLL", "x.y.", "trend\u2019s.jsonl", "COM1x", "t"]
+        leaves = ["trend.jsonl", "", ".", "..", "...", "trend.jsonl.", "trend.jsonl ", "trend.jsonl. ", "trend.jsonl .", "a..b", ".hidden", " lead", "TREND~1.JSL", "SY5D3C~1.DLL", "x.y.", "trend\u2019s.jsonl", "COM1x", "t",
+                  # r6 fix 1 (adversary r6 pass 8 A1): a culture-aware comparison ignores zero-width characters, so `.` + U+200B matched `.`; Windows keeps that name as spelled, and the oracle is ordinal
+                  ".\u200b", "..\u200b", "\u200b.", "\u200b", ".\u00ad", "trend.jsonl\u200b"]
         samples = [p + l for p in prefixes for l in leaves if not (p.startswith("\\\\localhost") and "~" in l)]
         def oracle(s: str) -> str:
             leaf = re.split(r"[\\/]", s)[-1]
@@ -976,6 +978,41 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertEqual(len(got), len(samples), out.stdout + out.stderr)
         mismatches = [(s, g, oracle(s)) for s, g in zip(samples, got) if g != oracle(s)]
         self.assertEqual(mismatches, [], "script vs oracle (spelling, script, oracle)")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_a_drive_that_is_not_ready_is_absence_other_unreadable_answers_refuse(self) -> None:
+        # adversary r6 pass 8 A2 (introduced, major): the shape walk read attributes of every component and refused any error that was not FileNotFound/DirectoryNotFound, so a trend file on a local drive letter
+        # whose device is NOT READY (an empty card reader: IOException HRESULT 0x80070015) ended in USAGE where the base planned. The script's OWN admission block runs with its attribute read replaced by a
+        # stub that throws the given exception for every component; not-ready is absence (RETAINED), and the fail-closed answers (access denied, a sharing violation) still refuse.
+        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", BASELINE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, "the trend admission block was not found")
+        block = m.group(0)
+        self.assertEqual(block.count("[IO.File]::GetAttributes($anc)"), 1, "the walk's attribute read was not found exactly once")
+        block = block.replace("[IO.File]::GetAttributes($anc)", "(Get-AncAttr $anc)")
+        trend = "Z:\\receipt-fixture\\.claude-state\\trend.jsonl"
+        cases = {
+            "not-ready": ("[IO.IOException]::new('The device is not ready.', -2147024875)", True),
+            "access-denied": ("[UnauthorizedAccessException]::new('Access is denied.')", False),
+            "sharing-violation": ("[IO.IOException]::new('in use', -2147024864)", False),
+            "plain-io-error": ("[IO.IOException]::new('I/O error')", False),
+        }
+        for label, (exc, admitted) in cases.items():
+            with self.subTest(label):
+                script = (
+                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+                    "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+                    "function Test-DvLocalReceiptRoot { param($Path) return $Path }\n"
+                    "function Test-DvUnderClaudeState { $true }\n"
+                    f"function Get-AncAttr {{ param($p) throw {exc} }}\n"
+                    f"$TrendFile = '{psq(trend)}'; $RunDir = '{psq(self.run_dir)}'\n"
+                    + block + "\n'RETAINED ' + $TrendFile\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL)
+                if admitted:
+                    self.assertEqual(out.stdout.strip(), f"RETAINED {trend}", out.stdout + out.stderr)
+                else:
+                    self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+                    self.assertIn("cannot be judged", out.stdout + out.stderr)
+                    self.assertNotIn("RETAINED", out.stdout)
 
     def test_lease_batch_receipt_root_1_adv_a1_r6_an_existing_trend_file_named_by_its_8dot3_alias_still_plans(self) -> None:
         # adversary r6 pass 7 A3 (introduced, major): the raw-leaf check expanded an 8.3 alias with GetLongPathNameW and refused because the expanded leaf differed from the text. A valid file named by its alias
