@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -682,8 +683,10 @@ class VenueBaselineTests(unittest.TestCase):
         # -WhatIf: the plan is all that runs, so nothing touches a venue; the refusal is the typed USAGE exit.
         # The directory is a NAME THAT DOES NOT EXIST under the drive root, not a folder of self.case: a host whose TEMP sits under a `.claude-state` directory (a lane sandbox does) would give a tmp-based path
         # a real `.claude-state` ancestor and the case would no longer be the one the card names. -WhatIf creates nothing, and the test asserts that it stays absent.
-        outside = Path(self.case.anchor) / "dv-adv-a1-no-such-dir"
+        # (a unique name per run, so a leftover directory of an earlier run cannot fail the fixture, and the postcondition below covers the PARENT too)
+        outside = Path(self.case.anchor) / f"dv-adv-a1-{uuid.uuid4().hex[:12]}"
         self.assertFalse(outside.exists())
+        self.addCleanup(lambda: shutil.rmtree(outside, ignore_errors=True))
         spellings = {
             "leaf-is-marker": str(outside / ".claude-state"),
             "leaf-reached-through-dotdot": str(outside / "x" / ".." / ".claude-state"),
@@ -698,7 +701,7 @@ class VenueBaselineTests(unittest.TestCase):
                 self.assertIn(".claude-state", p.stdout)
                 self.assertNotIn("BASELINE_PLAN", p.stdout)
                 self.assertEqual(self.chain_calls(), [])
-                self.assertFalse((outside / ".claude-state").exists())
+                self.assertFalse(outside.exists())   # neither the leaf nor its parent was created
 
     def test_lease_batch_receipt_root_1_adv_a1_a_trend_file_under_a_marker_directory_still_plans(self) -> None:
         # the guard of the test above must not over-refuse: a file whose PARENT chain holds a `.claude-state` directory is the supported shape (the default), a name that merely CONTAINS the marker is not it
