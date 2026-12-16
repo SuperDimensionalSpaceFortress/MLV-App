@@ -2289,8 +2289,8 @@ private:
     std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
     uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
     uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
-    // CPU-S1-FS-PLAY-FREEZE-940MS-1: bumped on every m_dynamicGpuConfigCache.clear(); part of the prewarm pass identity, so a
-    // clear under a sliced prewarm restarts its cursor. The cursor itself (time-sliced while playing, one pass otherwise):
+    // CPU-S1-FS-PLAY-FREEZE-940MS-1: bumped at every clear of m_dynamicGpuConfigCache and part of the prewarm pass identity, so
+    // a clear under a sliced prewarm restarts its cursor. The cursor itself (time-sliced while playing, one pass otherwise):
     uint64_t m_dynamicGpuConfigCacheEpoch = 0;
     dynamic_prewarm::Slicer m_dynamicGpuConfigPrewarmSlicer;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
