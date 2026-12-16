@@ -94,5 +94,15 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
             ++clears;
         }
     }
-    ASSERT_EQ(4, clears);
+    ASSERT_EQ(5, clears);
+
+    // The prewarm drops a stale-base cache before it keys the pass on the epoch, so its first build cannot clear under it.
+    const QString source = readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString prewarm = prewarmWiringBody(source,
+        QStringLiteral("void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site )"),
+        QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int staleClear = prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigCache.front().baseConfigGen != baseGen"));
+    const int stepCall = prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.step("));
+    ASSERT_TRUE(staleClear > 0);
+    ASSERT_TRUE(stepCall > staleClear);
 }

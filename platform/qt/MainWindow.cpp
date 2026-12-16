@@ -26711,6 +26711,15 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
 
     const int totalF = static_cast<int>( getMlvFrames( m_pMlvObject ) );
     if( totalF <= 0 ) return;
+    // Drop entries of a stale base HERE (the same test dynamicOverrideCacheEntry applies on its first lookup), so the epoch the
+    // pass is keyed on already reflects it; otherwise the first build of the slice would clear the cache under the new pass and
+    // the next slice would restart it for nothing.
+    if( !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen )
+    {
+        m_dynamicGpuConfigCache.clear();
+        ++m_dynamicGpuConfigCacheEpoch;
+        m_dynamicGpuConfigCachePrewarmedDigest = 0;
+    }
     const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
     QElapsedTimer prewarmClock;
     prewarmClock.start();
