@@ -199,8 +199,14 @@ $venueEntry = $table.venues.PSObject.Properties[$Venue]
 if ($null -eq $venueEntry) { Stop-Baseline 'USAGE' "venues.json has no venue '$Venue'" }
 # The trend rows name receipt paths of owner-clip runs: they stay under a .claude-state directory, like the receipts themselves.
 # r5 (adversary r4b pass 5 A1): the trend file must name a FILE. The spelling is judged on the RAW argument, before any normalisation: the locality helper trims a trailing separator from the path it
-# returns, so a check on the certificate never sees one (`<state>\ls\` was certified as `<state>\ls` and planned). Both separators count. The identity is judged on the certified target below.
-if ($TrendFile.EndsWith('\') -or $TrendFile.EndsWith('/')) { Stop-Baseline 'USAGE' "-TrendFile must name a file (it ends in a separator): $TrendFile" }
+# returns, so a check on the certificate never sees one (`<state>\ls\` was certified as `<state>\ls` and planned). The identity is judged on the certified target below.
+# r5 fix 1 (adversary r5 pass 6 A1): the raw LAST COMPONENT (split on both separators) must be the leaf that survives normalisation, compared ordinally: a trailing separator (empty component), a
+# navigation component (`not-yet\.`, `not-yet\child\..`, which normalise to the DIRECTORY `not-yet`) and a name Windows trims (`trend.jsonl.`, a trailing space) all differ and refuse.
+$rawTrendLeaf = @($TrendFile -split '[\\/]')[-1]
+$normTrendLeaf = try { [IO.Path]::GetFileName([IO.Path]::GetFullPath($TrendFile)) } catch { $null }
+if ([string]::IsNullOrEmpty($rawTrendLeaf) -or -not [string]::Equals($rawTrendLeaf, $normTrendLeaf, [StringComparison]::Ordinal)) {
+    Stop-Baseline 'USAGE' "-TrendFile must name a file: its last component '$rawTrendLeaf' is not a file name that survives normalisation (a trailing separator, '.', '..' or a name Windows trims): $TrendFile"
+}
 $trendCert = Test-DvLocalReceiptRoot -Path $TrendFile
 if (-not $trendCert) { Stop-Baseline 'USAGE' '-TrendFile must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
 # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A1 (adversary r11 A1): the trend file is a FILE-valued output, so the marker must be a DIRECTORY ancestor of it. Test-DvLocalReceiptRoot accepts any exact `.claude-state` segment, the
@@ -208,19 +214,6 @@ if (-not $trendCert) { Stop-Baseline 'USAGE' '-TrendFile must be a LOCAL path (n
 # it goes through Test-DvLocalReceiptRoot, not the marker test alone (test_adversary_dot_a2_every_write_root_guard_goes_through_the_locality_helper), and the certificate is idempotent, so a real trend file's parent is always accepted.
 $trendParentCert = Test-DvLocalReceiptRoot -Path ([IO.Path]::GetDirectoryName($trendCert))
 if (-not $trendParentCert) { Stop-Baseline 'USAGE' '-TrendFile must have a .claude-state DIRECTORY above it (the file name itself is never the marker): a row names the receipt of an owner-clip run and stays under .claude-state' }
-# adversary pass 2 A2: the helper's link walk steps through an existing ORDINARY FILE (a file named `.claude-state` is certified as the parent of `child\trend.jsonl`), so no ancestor of the trend file may be a regular file.
-# r2 (adversary pass 3 A1): the walk FAILS CLOSED. [IO.File]::Exists answers $false for a path whose attributes cannot be read (access denied), so an unreadable ordinary file counted as "no file". Only a not-found answer is absence;
-# an ancestor whose attributes cannot be read at all cannot be judged and refuses, and so does one that exists and is not a directory.
-for ($anc = $trendParentCert; $anc; $anc = [IO.Path]::GetDirectoryName($anc)) {
-    $ancAttr = $null
-    try { $ancAttr = [IO.File]::GetAttributes($anc) }
-    catch {
-        $ancErr = $_.Exception; if ($ancErr.InnerException) { $ancErr = $ancErr.InnerException }
-        if ($ancErr -is [IO.FileNotFoundException] -or $ancErr -is [IO.DirectoryNotFoundException]) { continue }
-        Stop-Baseline 'USAGE' "-TrendFile has an ancestor that cannot be judged ('$anc': $($ancErr.GetType().Name)): its attributes cannot be read, so it is not admitted"
-    }
-    if (($ancAttr -band [IO.FileAttributes]::Directory) -eq 0) { Stop-Baseline 'USAGE' "-TrendFile has an ordinary FILE for an ancestor ('$anc'): the .claude-state it needs must be a directory" }
-}
 $trendLeaf = [IO.Path]::GetFileName($trendCert)
 if ([string]::IsNullOrEmpty($trendLeaf)) { Stop-Baseline 'USAGE' "-TrendFile must name a file (it ends in a separator): $TrendFile" }
 $runDirCert = Test-DvLocalReceiptRoot -Path $RunDir
@@ -231,16 +224,30 @@ if (-not $runDirCert) { Stop-Baseline 'USAGE' '-RunDir must be a LOCAL path (no 
 # nobody probed), and the certificate must still sit in the probed parent, else a link was followed away from it. r2 (adversary pass 4 A1): the join is a STRING join: Join-Path resolves the PowerShell DRIVE of its
 # first argument and throws a raw DriveNotFound for a drive letter with no volume, which the locality helper admits (it rejects only a network drive).
 $trendFinal = Test-DvLocalReceiptRoot -Path ([IO.Path]::Combine($trendParentCert, $trendLeaf))
-if (-not $trendFinal -or -not [string]::Equals([IO.Path]::GetDirectoryName($trendFinal), $trendParentCert, [StringComparison]::OrdinalIgnoreCase)) { Stop-Baseline 'USAGE' '-TrendFile does not stay inside the directory that was judged (a link at the file name leads out of it): the rows are appended only where the .claude-state check ran' }
-# r5 (adversary r4b pass 5 A1): the identity. The certified target that already exists as a DIRECTORY (`<state>\ls`, `<state>\ls\.`, whatever the spelling) is refused: the rows would be appended to a directory.
-# Judged by the attribute read the ancestor walk uses, failing CLOSED (only a not-found answer is absence), not Test-Path, which resolves the PowerShell drive and answers $false for an unreadable target.
-$finalAttr = $null
-try { $finalAttr = [IO.File]::GetAttributes($trendFinal) }
-catch {
-    $finalErr = $_.Exception; if ($finalErr.InnerException) { $finalErr = $finalErr.InnerException }
-    if (-not ($finalErr -is [IO.FileNotFoundException] -or $finalErr -is [IO.DirectoryNotFoundException])) { Stop-Baseline 'USAGE' "-TrendFile cannot be judged ('$trendFinal': $($finalErr.GetType().Name)): its attributes cannot be read, so it is not admitted" }
+# r5 fix 1 (adversary r5 pass 6 A2): the parent comparison is ORDINAL. A case-sensitive NTFS directory holds `P` and `p` as distinct children, so a case-insensitive match accepted a certificate that a link
+# had moved into the sibling. The certificate keeps the spelling it was given when no link is followed, so the ordinal match never refuses a direct path.
+if (-not $trendFinal -or -not [string]::Equals([IO.Path]::GetDirectoryName($trendFinal), $trendParentCert, [StringComparison]::Ordinal)) { Stop-Baseline 'USAGE' '-TrendFile does not stay inside the directory that was judged (a link at the file name leads out of it): the rows are appended only where the .claude-state check ran' }
+# The shape walk runs LAST, over the path that is retained (r5 fix 1, adversary r5 pass 6 A3: run before the final certificate, it left a window in which the parent it had judged a directory was replaced by an
+# ordinary file, and the final read took the missing child for absence). From the retained path upward:
+# - the path itself, when it exists, is not a DIRECTORY (r5, adversary r4b pass 5 A1: `<state>\ls`, `<state>\ls\.`, whatever the spelling: the rows would be appended to a directory);
+# - no ancestor is an ORDINARY FILE (adversary pass 2 A2: the helper's link walk steps through an existing file, so a file named `.claude-state` was certified as the parent of `child\trend.jsonl`).
+# It FAILS CLOSED (r2, adversary pass 3 A1): [IO.File]::Exists answers $false for a path whose attributes cannot be read, so only a not-found answer is absence and an unreadable component refuses.
+# A component replaced after this walk is the certify-then-use window the base already has (r4b A2, introduced=false): no directory identity is held across certification and the append.
+$ancIsLeaf = $true
+for ($anc = $trendFinal; $anc; $anc = [IO.Path]::GetDirectoryName($anc)) {
+    $ancAttr = $null
+    $atLeaf = $ancIsLeaf; $ancIsLeaf = $false
+    try { $ancAttr = [IO.File]::GetAttributes($anc) }
+    catch {
+        $ancErr = $_.Exception; if ($ancErr.InnerException) { $ancErr = $ancErr.InnerException }
+        if ($ancErr -is [IO.FileNotFoundException] -or $ancErr -is [IO.DirectoryNotFoundException]) { continue }
+        Stop-Baseline 'USAGE' "-TrendFile has a component that cannot be judged ('$anc': $($ancErr.GetType().Name)): its attributes cannot be read, so it is not admitted"
+    }
+    $ancIsDir = ($ancAttr -band [IO.FileAttributes]::Directory) -ne 0
+    if ($atLeaf) {
+        if ($ancIsDir) { Stop-Baseline 'USAGE' "-TrendFile must name a file ('$trendFinal' is an existing directory)" }
+    } elseif (-not $ancIsDir) { Stop-Baseline 'USAGE' "-TrendFile has an ordinary FILE for an ancestor ('$anc'): the .claude-state it needs must be a directory" }
 }
-if ($null -ne $finalAttr -and ($finalAttr -band [IO.FileAttributes]::Directory) -ne 0) { Stop-Baseline 'USAGE' "-TrendFile must name a file ('$trendFinal' is an existing directory)" }
 $TrendFile = $trendFinal; $RunDir = $runDirCert
 
 $legs = [System.Collections.Generic.List[object]]::new()

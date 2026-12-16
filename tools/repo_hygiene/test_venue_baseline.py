@@ -19,6 +19,7 @@ Nothing here reaches a venue, starts MLVApp, or touches the board's claim path. 
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -42,8 +43,9 @@ requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32",
 
 
 def psq(value: object) -> str:
-    """The text of `value` for the inside of a single-quoted PowerShell literal: a path such as C:\\Users\\O'Neil\\Temp keeps its apostrophe (doubled), it does not end the literal."""
-    return str(value).replace("'", "''")
+    """The text of `value` for the inside of a single-quoted PowerShell literal: a path such as C:\\Users\\O'Neil\\Temp keeps its apostrophe (doubled), it does not end the literal.
+    PowerShell also reads the typographic quotes U+2018, U+2019, U+201A and U+201B as single quotes (adversary r5 pass 6 A7: C:\\Users\\O\u2019Neil\\Temp ended the literal), so each is doubled too."""
+    return re.sub("['\u2018\u2019\u201a\u201b]", lambda q: q.group(0) * 2, str(value))
 
 SHA = "a" * 40
 SHORT = SHA[:12]
@@ -767,16 +769,18 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertIn("cannot be judged", p.stdout)
         self.assertNotIn("BASELINE_PLAN", p.stdout)
 
-    def trend_admission(self, a_dir: Path, answers: dict) -> subprocess.CompletedProcess:
+    def trend_admission(self, a_dir: Path, answers: dict, on_call: dict | None = None) -> subprocess.CompletedProcess:
         """Run the script's OWN trend admission block (from `$trendCert = Test-DvLocalReceiptRoot` to its `$TrendFile = ...` assignment) with -TrendFile `<a_dir>\\trend.jsonl` against a locality helper that
         answers as `answers` says (path -> the certificate it returns; any other path certifies as itself), so a directory swapped between the script's certificates can be driven deterministically.
+        `on_call` (path -> PowerShell statements) runs those statements when the helper is called with that path, BEFORE it answers: a file-system swap lands between two of the script's steps.
         Prints `RETAINED <the path the script keeps>`; Stop-Baseline throws `STOP <reason> <detail>`."""
         m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", BASELINE.read_text(encoding="utf-8"))
         self.assertIsNotNone(m, "the trend admission block was not found")
+        hooks = "".join(f"if ($Path -ceq '{psq(k)}') {{ {v} }}; " for k, v in (on_call or {}).items())
         cases = "".join(f"if ($Path -ceq '{psq(k)}') {{ return '{psq(v)}' }}; " for k, v in answers.items())
         script = (
             "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
-            f"function Test-DvLocalReceiptRoot {{ param($Path) {cases}return $Path }}\n"
+            f"function Test-DvLocalReceiptRoot {{ param($Path) {hooks}{cases}return $Path }}\n"
             "function Test-DvUnderClaudeState { $true }\n"
             f"$TrendFile = '{psq(a_dir / 'trend.jsonl')}'; $RunDir = '{psq(self.run_dir)}'\n"
             + m.group(0) + "\n"
@@ -813,6 +817,42 @@ class VenueBaselineTests(unittest.TestCase):
         out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(b_dir)})
         self.assertEqual(out.stdout.strip(), f"RETAINED {b_dir}\\trend.jsonl", out.stdout + out.stderr)
 
+    def test_lease_batch_receipt_root_1_adv_a1_r5_psq_round_trips_every_powershell_single_quote(self) -> None:
+        # adversary r5 pass 6 A7 (introduced, minor): psq doubled only the ASCII apostrophe, and PowerShell also ends a single-quoted literal at U+2018, U+2019, U+201A and U+201B, so a temp root such as
+        # C:\Users\O\u2019Neil\Temp broke the generated command. Every quote character, alone, doubled and mixed with the others, must come back from PowerShell unchanged (the oracle is the Python string).
+        quotes = ["'", "\u2018", "\u2019", "\u201a", "\u201b"]
+        samples = [f"C:\\Users\\O{q}Neil\\Temp" for q in quotes] + [q + q for q in quotes] + ["".join(quotes), "a" + "".join(reversed(quotes)) + "b", "plain"]
+        script = "; ".join(f"[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{psq(s)}')) + [char]10)" for s in samples)
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual([base64.b64decode(line).decode("utf-8") for line in out.stdout.split()], samples)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r5_the_final_certificate_must_keep_the_probed_parent_spelled_exactly(self) -> None:
+        # adversary r5 pass 6 A2 (introduced, major): the parent match was case-INSENSITIVE. On a case-sensitive NTFS directory `P` and `p` are distinct children, so a final certificate that a link moved
+        # from P\trend.jsonl into p\trend.jsonl was accepted and the rows were appended under p, a directory nobody probed. The match is ordinal.
+        a_dir = self.state / "swap-a"
+        upper = self.state / "case-P"
+        lower = self.state / "case-p"
+        upper.mkdir(parents=True)
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(upper), str(upper / "trend.jsonl"): str(lower / "trend.jsonl")})
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("STOP USAGE", out.stdout + out.stderr)
+        self.assertNotIn("RETAINED", out.stdout)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r5_a_parent_replaced_by_a_file_before_the_final_certificate_is_refused(self) -> None:
+        # adversary r5 pass 6 A3 (introduced, major): the ordinary-file walk ran on the parent BEFORE the final certificate; the parent was then replaced by an ordinary file, and the final read took the
+        # missing child for absence, so a trend file below an ordinary file was admitted. The walk runs last, over the retained path. The helper performs the swap when the script certifies the assembled
+        # path (the step after the old walk), so the race is driven deterministically.
+        parent = self.state / "swapped-parent"
+        parent.mkdir(parents=True)
+        a_dir = self.state / "swap-a"
+        swap = f"Remove-Item -LiteralPath '{psq(parent)}' -Recurse -Force; [IO.File]::WriteAllText('{psq(parent)}', 'not a directory')"
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(parent)}, on_call={str(parent / "trend.jsonl"): swap})
+        self.assertTrue(parent.is_file(), "the swap did not happen: " + out.stdout + out.stderr)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("ordinary FILE for an ancestor", out.stdout + out.stderr)
+        self.assertNotIn("RETAINED", out.stdout)
+
     def test_lease_batch_receipt_root_1_adv_a1_r2_a_path_on_a_drive_that_is_not_there_is_planned_not_a_raw_powershell_error(self) -> None:
         # adversary r2 pass 4 A1 (introduced, major): Join-Path resolves the PowerShell DRIVE of its first argument and throws DriveNotFound for a drive letter that has no volume, while the locality helper admits such a
         # path (it rejects only a network drive): the trend admission ended in a raw terminating error before BASELINE_EXIT / BASELINE_PLAN. The base reached the plan with the same input.
@@ -823,7 +863,10 @@ class VenueBaselineTests(unittest.TestCase):
         a = self.args("-WhatIf")
         a[a.index("-TrendFile") + 1] = f"{letter}:\\receipt-fixture\\.claude-state\\trend.jsonl"
         p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
-        self.assertTrue("BASELINE_PLAN" in p.stdout or "BASELINE_EXIT" in p.stdout, "no typed outcome: " + p.stdout + p.stderr)
+        # r5 (adversary r5 pass 6 A6): the admitted input produces a COMPLETE plan (exit 0, both chain commands), not merely any typed outcome: a typed refusal must not pass this regression
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("BASELINE_PLAN", p.stdout)
+        self.assertEqual(sorted(re.findall(r"BASELINE_CMD backend=(cuda|cpu) ", p.stdout)), ["cpu", "cuda"], p.stdout)
         self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
         self.assertNotIn("Cannot find drive", p.stdout + p.stderr)
 
@@ -836,7 +879,11 @@ class VenueBaselineTests(unittest.TestCase):
         a = self.args("-WhatIf")
         a[a.index("-RunDir") + 1] = f"{letter}:\\receipt-fixture\\.claude-state\\run"
         p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
-        self.assertTrue("BASELINE_PLAN" in p.stdout or "BASELINE_EXIT" in p.stdout, "no typed outcome: " + p.stdout + p.stderr)
+        # r5 (adversary r5 pass 6 A6): a COMPLETE plan (exit 0, both chain commands under the run dir), not merely any typed outcome
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("BASELINE_PLAN", p.stdout)
+        self.assertEqual(sorted(re.findall(r"BASELINE_CMD backend=(cuda|cpu) ", p.stdout)), ["cpu", "cuda"], p.stdout)
+        self.assertIn(f"{letter}:\\receipt-fixture\\.claude-state\\run\\chain-cuda", p.stdout)
         self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
         self.assertNotIn("Cannot find drive", p.stdout + p.stderr)
 
@@ -856,6 +903,13 @@ class VenueBaselineTests(unittest.TestCase):
             "existing-dir-dot-leaf": str(existing) + "\\.",
             "missing-dir-backslash": str(self.state / "not-yet") + "\\",
             "missing-dir-forward-slash": str(self.state / "not-yet").replace("\\", "/") + "/",
+            # r5 fix 1 (adversary r5 pass 6 A1, introduced, major): a NAVIGATION last component normalises to the directory above it, so an absent target was planned as a new FILE named `not-yet`
+            "missing-dir-dot-leaf": str(self.state / "not-yet") + "\\.",
+            "missing-dir-dotdot-leaf": str(self.state / "not-yet" / "child") + "\\..",
+            "missing-dir-dot-leaf-forward-slash": str(self.state / "not-yet").replace("\\", "/") + "/.",
+            "missing-dir-dotdot-leaf-forward-slash": str(self.state / "not-yet" / "child").replace("\\", "/") + "/..",
+            "trailing-dot-windows-trims": str(self.state / "trend.jsonl") + ".",
+            "trailing-space-windows-trims": str(self.state / "trend.jsonl") + " ",
         }
         for label, spelling in spellings.items():
             with self.subTest(label):
