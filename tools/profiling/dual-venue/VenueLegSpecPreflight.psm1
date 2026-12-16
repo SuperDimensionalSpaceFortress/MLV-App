@@ -53,6 +53,8 @@ public static class VenueLegSpecNative {
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        // r5 (adversary dc1a4e68 A1 sibling): the FileStream below is given a spelling it does not expand (Quiet: no I/O), so its open is the first I/O after the check
+        try { path = Quiet(path); } catch (Exception e) { error = e.Message; return 1; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
@@ -97,6 +99,8 @@ public static class VenueLegSpecNative {
     public static int HoldWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, System.Collections.IList sink, out byte[] bytes, out string error, out string identity, out SafeFileHandle hold) {
         bytes = null; error = null; identity = null; hold = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        // r5 (adversary dc1a4e68 A1 sibling): File.OpenHandle below is given a spelling it does not expand (Quiet: no I/O), so its open is the first I/O after the check
+        try { path = Quiet(path); } catch (Exception e) { error = e.Message; return 1; }
         Bound b = new Bound(timeoutMs, notAfterTicks);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
@@ -196,12 +200,43 @@ public static class VenueLegSpecNative {
     // r4 (adversary ae16279d A2): the spelling a raw kernel32 call is given, as .NET's own file APIs give it (PathInternal.EnsureExtendedPrefixIfNeeded): a full path of
     // MAX_PATH (260) characters or more, or one ending in a period or a space, gets the \\?\ (UNC: \\?\UNC\) prefix, so it opens with LongPathsEnabled=0 as the base's
     // FileStream did; any other path is passed as spelled. A path already in \\?\, \\.\ or \??\ form is passed as it is.
+    // r5 (adversary dc1a4e68 A1): the full path is LEXICAL (Lex), never Path.GetFullPath, which expands 8.3 short names with a filesystem query whenever the path holds a '~'.
     static string Ext(string path) {
         if (string.IsNullOrEmpty(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal)) { return path; }
-        string full = Path.GetFullPath(path);
+        string full = Lex(path);
         char last = full[full.Length - 1];
         if (full.Length < 260 && last != ' ' && last != '.') { return path; }
+        return Prefixed(full);
+    }
+    static string Prefixed(string full) {
+        if (full.StartsWith(@"\\?\", StringComparison.Ordinal) || full.StartsWith(@"\\.\", StringComparison.Ordinal) || full.StartsWith(@"\??\", StringComparison.Ordinal)) { return full; }
         return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
+    // r5 (adversary dc1a4e68 A1): the full path as GetFullPathNameW computes it, which is string work on the path and the current directory only (no file is opened or queried).
+    // It is what .NET's Path.GetFullPath computes too, LESS the 8.3 expansion GetFullPath adds when the result holds a '~' (GetLongPathNameW, a filesystem query that can
+    // block on a share for as long as the share takes to answer).
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFullPathNameW(string name, uint size, StringBuilder buf, IntPtr filePart);
+    static string Lex(string path) {
+        if (path.IndexOf('\0') >= 0) { throw new ArgumentException("the path '" + path.Replace("\0", "") + "' holds a null character"); }
+        StringBuilder sb = new StringBuilder(1024);
+        uint n = GetFullPathNameW(path, (uint)sb.Capacity, sb, IntPtr.Zero);
+        if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetFullPathNameW(path, (uint)sb.Capacity, sb, IntPtr.Zero); }
+        if (n == 0 || n >= sb.Capacity) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot compute the full path of '" + path + "'"); }
+        return sb.ToString(0, (int)n);
+    }
+    // r5 (adversary dc1a4e68 A1): every .NET file API (FileStream, File.OpenHandle, File.GetAttributes, DirectoryInfo, Directory.Enumerate*) first runs Path.GetFullPath on what
+    // it is given, and on Windows that EXPANDS short names (GetLongPathNameW) whenever the full path holds a '~' (a long name such as job~raw.bin included). So a bounded step
+    // checked its bound, then sat in that expansion on a slow share, and the open it guarded started after the bound. Quiet is a spelling of the SAME file that no .NET API
+    // expands: with no '~' in the lexical full path, the path as given (GetFullPath does nothing but that lexical call); with one, the lexical full path behind the \\?\
+    // (UNC: \\?\UNC\) prefix, which .NET passes through untouched and the kernel resolves to the same file. It does no I/O itself (Lex), so it may run anywhere in a bounded
+    // step. Off Windows nothing is expanded and the path is given as it is.
+    static string Quiet(string path) {
+        if (string.IsNullOrEmpty(path) || !RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { return path; }
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal)) { return path; }
+        string full = Lex(path);
+        if (full.IndexOf('~') < 0) { return path; }
+        return Prefixed(full);
     }
     // the inverse for a path a kernel32 call answered in the prefixed form (\\?\UNC\ -> \\, \\?\ -> nothing)
     static string Unext(string s) {
@@ -277,16 +312,17 @@ public static class VenueLegSpecNative {
     // Every file under root, recursively (as Directory.EnumerateFiles(root, "*", AllDirectories) listed them: no attribute skipped, a junction followed, a subfolder that vanished
     // between its listing and its descent skipped, an unreadable one an error). r4 pass 7 A3: the walk is OURS, one folder per listing, so every folder is opened only after a
     // bound check (the built-in recursion dequeued and queried the next folder inside one MoveNext, after its recurse predicate had run at enqueue time).
+    // r5 (adversary dc1a4e68 A1 sibling): every folder is pushed in its Quiet spelling, so DirectoryInfo expands no short name between the bound check and the listing.
     static IEnumerable<string> FilesUnder(string root, Bound cutoff, string why) {
         EnumerationOptions one = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = 0, IgnoreInaccessible = false, MatchType = MatchType.Win32 };
         Stack<string> dirs = new Stack<string>();
-        dirs.Push(root);
+        dirs.Push(Quiet(root));
         bool isRoot = true;
         while (dirs.Count > 0) {
             string dir = dirs.Pop();
             bool skipGone = !isRoot; isRoot = false;
             foreach (FileSystemInfo fi in Guarded<FileSystemInfo>(() => new DirectoryInfo(dir).EnumerateFileSystemInfos("*", one), cutoff, why, skipGone)) {
-                if ((fi.Attributes & FileAttributes.Directory) != 0) { dirs.Push(fi.FullName); } else { yield return fi.FullName; }
+                if ((fi.Attributes & FileAttributes.Directory) != 0) { dirs.Push(Quiet(fi.FullName)); } else { yield return fi.FullName; }
             }
         }
     }
@@ -381,7 +417,7 @@ public static class VenueLegSpecNative {
     // r6 (adversary pass 8 A7): the bound is checked INSIDE every census metadata query, so no call site (a regex match between the last check and the query) can start one after it
     static bool DirPresent(string d, Bound cutoff, string why) {
         cutoff.Check(why);
-        try { return (File.GetAttributes(d) & FileAttributes.Directory) != 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }
+        try { return (File.GetAttributes(Quiet(d)) & FileAttributes.Directory) != 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }   // r5 A1: no expansion
     }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
@@ -455,7 +491,7 @@ public static class VenueLegSpecNative {
     static bool Present(string p, Bound cutoff, string why) {
         // a name that exists in its folder, a dangling link included (FileSystemInfo.Exists follows links, the attributes read does not)
         cutoff.Check(why);   // r6 (adversary pass 8 A7): the bound is checked inside the query itself
-        try { return (File.GetAttributes(p) & (FileAttributes)0) == 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }
+        try { return (File.GetAttributes(Quiet(p)) & (FileAttributes)0) == 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }
     }
     // ONE bounded pass: the identities of the specs, of the named output files that exist, of the entries directly in each top dir whose leaf matches THAT dir's pattern
     // (topPatterns[i] belongs to topDirs[i]; r2 adversary pass 2 A1: a pattern never applies to another dir), and of every file under each deep dir (recursively; a junction is
@@ -479,7 +515,7 @@ public static class VenueLegSpecNative {
             for (int i = 0; i < topDirs.Length; i++) {
                 cutoff.Check(why);
                 if (!DirPresent(topDirs[i], cutoff, why)) { continue; }
-                string top = topDirs[i];
+                string top = Quiet(topDirs[i]);   // r5 A1 sibling: the listing expands no short name after its check
                 foreach (string e in Guarded<string>(() => Directory.EnumerateFileSystemEntries(top), cutoff, why, false)) {
                     cutoff.Check(why);
                     if (!Regex.IsMatch(Path.GetFileName(e), topPatterns[i], RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { continue; }
@@ -520,7 +556,8 @@ function Get-VenueLegSpecNativeStale {
     # r4 (adversary ae16279d A9): only a PUBLIC STATIC field is this module's revision mark; a stand-in's instance field (or one whose value cannot be read) is no mark at all, so
     # it is the typed stale refusal, never a GetValue(null) throw before it. (GetFields() with no argument: PowerShell binds the abstract Type.GetField(string, BindingFlags)
     # as a non-virtual call from a module, which throws BadImageFormatException.)
-    $f = @(([type]'VenueLegSpecNative').GetFields() | Where-Object { $_.IsStatic -and $_.IsPublic -and $_.Name -ceq 'SourceSha256' })[0]
+    # r5 (adversary dc1a4e68 A3): Select-Object -First 1, never @(...)[0]: indexing an EMPTY array (an older revision with no mark) throws under Set-StrictMode -Version 3+
+    $f = ([type]'VenueLegSpecNative').GetFields() | Where-Object { $_.IsStatic -and $_.IsPublic -and $_.Name -ceq 'SourceSha256' } | Select-Object -First 1
     $have = ''
     if ($null -ne $f) { try { $have = [string]$f.GetValue($null) } catch { $have = '' } }
     if ($have -ceq $script:VenueLegSpecNativeSha) { return '' }

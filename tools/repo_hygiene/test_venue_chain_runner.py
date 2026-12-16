@@ -1379,8 +1379,11 @@ class VenueChainRunnerTests(unittest.TestCase):
                 spec.write_text(json.dumps({**VALID_SPEC, "legId": f"fx-cwi-a4-{route}"}), encoding="utf-8")
                 argv = self.chain_args(self.case / f"lane-cwi-a4-{route}", [spec], "-NoSupplementary", *(["-ChainLog", str(spec)] if route == "usage" else []))
                 script = " ".join("'" + a.replace("'", "''") + "'" if not a.startswith("-") else a for a in argv[argv.index("-File") + 1:])
-                cmd = f"& {script}; $code = $LASTEXITCODE; $w = [IO.File]::Open('{spec}', 'Open', 'ReadWrite', 'None'); $w.Dispose(); \"OPENED_AFTER exit=$code\""
+                # r5 (adversary dc1a4e68 A4): the exclusive open is in a try, so a failed open (a hold still live) prints STILL_HELD and never the success marker after it
+                cmd = (f"& {script}; $code = $LASTEXITCODE; "
+                       f"try {{ $w = [IO.File]::Open('{spec}', 'Open', 'ReadWrite', 'None'); $w.Dispose(); \"OPENED_AFTER exit=$code\" }} catch {{ \"STILL_HELD $($_.Exception.Message)\" }}")
                 r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env())
+                self.assertNotIn("STILL_HELD", r.stdout, r.stdout + r.stderr)
                 self.assertIn("OPENED_AFTER exit=" + ("2" if route == "usage" else "0"), r.stdout, r.stdout + r.stderr)
 
     def test_child_write_identity_a_write_open_that_meets_the_hold_is_refused_by_identity_not_failed(self) -> None:
@@ -1574,7 +1577,11 @@ class VenueChainRunnerTests(unittest.TestCase):
         ext = native[native.index("static string Ext(string path) {"):]
         ext = ext[:ext.index("\n    }\n")]
         self.assertIn("full.Length < 260", ext)
-        self.assertIn('@"\\\\?\\UNC\\" + full.Substring(2)', ext)
+        # (r5, adversary dc1a4e68 A1: the prefixing moved to Prefixed, which Ext and Quiet share)
+        self.assertIn("return Prefixed(full);", ext)
+        pre = native[native.index("static string Prefixed(string full) {"):]
+        pre = pre[:pre.index("\n    }\n")]
+        self.assertIn('@"\\\\?\\UNC\\" + full.Substring(2)', pre)
         # behaviour: a 300-character path (works on this host either way; the prefix keeps it working where long paths are off)
         deep = self.case / ("a" * 120) / ("b" * 120)
         deep.mkdir(parents=True)
@@ -1693,6 +1700,107 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("CHAIN_USAGE NATIVE_TYPE_STALE", r.stderr, r.stdout + r.stderr)
         self.assertIn("HELD_READ=FAILED NATIVE_TYPE_STALE", r.stdout, r.stdout + r.stderr)
         self.assertEqual(self.quiet_calls(), [])
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r5 (adversary dc1a4e68 A1, A3, A4)
+    def test_child_write_identity_r5_a1_no_bounded_step_expands_a_short_name_after_its_check(self) -> None:
+        """adversary dc1a4e68 A1: Identity checked the census bound, then Ext ran Path.GetFullPath, which on Windows EXPANDS short names (GetLongPathNameW, a filesystem query that
+        can block on a share) whenever the full path holds a '~' (quiet\\job~raw.bin), so CreateFileW started after the caller had returned TIMEOUT. The same expansion ran
+        inside every .NET file API a bounded step called after its check (FileStream, File.OpenHandle, File.GetAttributes, DirectoryInfo, Directory.Enumerate*). Structural
+        rows (a share that stalls inside a name expansion cannot be set up from a test): no Path.GetFullPath is left in the native source; Lex computes the full path with
+        GetFullPathNameW and touches no file; every .NET path API is given a Quiet spelling (no '~': the path as given; a '~': the lexical full path behind \\\\?\\, which .NET
+        never expands). Behaviour: the spellings, and a census that still finds a spec linked under a '~' folder and file."""
+        native = self.native_source()
+        self.assertNotIn("Path.GetFullPath(", native, "a .NET full-path call (which expands short names with filesystem I/O) remains")
+        def body_of(sig: str) -> str:
+            start = native.index(sig)
+            return native[start:native.index("\n    }\n", start)]
+        lex = body_of("static string Lex(string path) {")
+        self.assertIn("GetFullPathNameW(path,", lex)
+        quiet = body_of("static string Quiet(string path) {")
+        self.assertIn("Lex(path)", quiet)
+        self.assertIn("full.IndexOf('~') < 0", quiet)
+        for fn in (lex, quiet, body_of("static string Ext(string path) {"), body_of("static string Prefixed(string full) {")):
+            for io in ("File.", "Directory.", "GetLongPathNameW", "FileInfo", "GetFullPath(", "GetAttributes"):
+                self.assertNotIn(io, fn, f"a path-spelling helper performs I/O ({io})")
+        self.assertIn("string full = Lex(path);", body_of("static string Ext(string path) {"))
+        # every .NET path API in the native source gets a Quiet spelling
+        for sig in ("public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {",
+                    "public static int HoldWithin("):
+            fn = body_of(sig)
+            self.assertLess(fn.index("try { path = Quiet(path); }"), fn.index("Task.Run("), sig)
+        self.assertEqual(re.findall(r"new FileStream\((\w+), FileMode", native), ["path"])
+        self.assertEqual(re.findall(r"File\.OpenHandle\((\w+),", native), ["path"])
+        self.assertEqual(sorted(re.findall(r"File\.GetAttributes\((\w+)\(", native)), ["Quiet", "Quiet"])
+        self.assertEqual(re.findall(r"File\.GetAttributes\(\w+\)", native), [], "File.GetAttributes on a spelling it may expand")
+        self.assertEqual(re.findall(r"new DirectoryInfo\((\w+)\)", native), ["dir"])
+        pushes = re.findall(r"dirs\.Push\(([^;]*)\);", native)
+        self.assertTrue(pushes)
+        for p in pushes:
+            self.assertTrue(p.startswith("Quiet("), f"a folder pushed for listing in a spelling DirectoryInfo may expand: {p}")
+        self.assertEqual(re.findall(r"Directory\.Enumerate\w*\((\w+)\)", native), ["top"])
+        self.assertIn("string top = Quiet(topDirs[i]);", native)
+        for api in re.findall(r"\b(File|Directory)\.(\w+)\(", native):
+            self.assertIn(api, [("File", "OpenHandle"), ("File", "GetAttributes"), ("Directory", "EnumerateFileSystemEntries")], f"an unreviewed .NET path API {api}")
+        # behaviour: the spellings (private statics read through DeclaredMethods), then a census across '~' names
+        body = ("$m = @{}; foreach ($x in [VenueLegSpecNative].DeclaredMethods) { if ($x.Name -in 'Quiet', 'Ext') { $m[$x.Name] = $x } }; "
+                "$q = foreach ($p in 'C:\\run\\quiet\\job~raw.bin', '\\\\fixture\\share\\run\\quiet\\job~raw.bin', 'C:\\run\\quiet\\plain.bin', 'C:\\run\\x\\..\\b~1\\y.bin', '\\\\?\\C:\\a~b') "
+                "{ [string]$m['Quiet'].Invoke($null, @(,$p)) }; "
+                "ConvertTo-Json -Compress -InputObject @($q)")
+        self.assertEqual(self.preflight(body), ["\\\\?\\C:\\run\\quiet\\job~raw.bin", "\\\\?\\UNC\\fixture\\share\\run\\quiet\\job~raw.bin", "C:\\run\\quiet\\plain.bin",
+                                                "\\\\?\\C:\\run\\b~1\\y.bin", "\\\\?\\C:\\a~b"])
+        spec = self.case / "spec-cwi-r5a1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r5a1"}), encoding="utf-8")
+        deep = self.case / "run~1" / "quiet" / "lane~x"
+        deep.mkdir(parents=True)
+        os.link(spec, deep / "job~raw.bin")
+        (deep / "other~log.txt").write_text("x", encoding="utf-8")
+        top = self.case / "top~dir"
+        top.mkdir()
+        os.link(spec, top / "out~1.json")
+        quiet_dir = self.case / "run~1" / "quiet"
+        body = (f"$d = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{quiet_dir}') -BoundSec 30; "
+                f"$t = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputTopDirs @('{top}') -OutputTopPatterns @('^out') -BoundSec 30; "
+                f"$f = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @('{deep / 'job~raw.bin'}') -BoundSec 30; "
+                f"$n = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @('{deep / 'other~log.txt'}') -BoundSec 30; "
+                f"$r = Read-VenueLegSpecBytesWithin -Path '{deep / 'job~raw.bin'}' -BoundSec 10; "
+                f"$h = Read-VenueLegSpecBytesHeld -Path '{deep / 'job~raw.bin'}' -BoundSec 10; if ($h.hold) {{ $h.hold.Dispose() }}; "
+                "ConvertTo-Json -Compress -InputObject @([string]$d.state, [string]$t.state, [string]$f.state, [string]$n.state, [string]$r.state, [string]$h.state, ($r.identity -ceq $h.identity))")
+        self.assertEqual(self.preflight(body), ["REFUSED", "REFUSED", "REFUSED", "OK", "OK", "OK", True])
+
+    def test_child_write_identity_r5_a3_the_revision_mark_lookup_never_indexes_an_empty_array(self) -> None:
+        """adversary dc1a4e68 A3: Get-VenueLegSpecNativeStale took @(<filtered fields>)[0], and with no public static mark (an older revision) that indexes an EMPTY array, which
+        throws under Set-StrictMode -Version 3+ before either typed refusal. The lookup takes Select-Object -First 1. Behaviour: the function body run under StrictMode Latest
+        against a stand-in type with no mark answers NATIVE_TYPE_STALE."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = text[text.index("function Get-VenueLegSpecNativeStale {"):text.index("function Get-VenueLegSpecReadBoundSec {")]
+        code = re.sub(r"#[^\n]*", "", fn)
+        self.assertNotRegex(code, r"\)\[0\]", "an index into a possibly empty array remains")
+        self.assertIn("| Select-Object -First 1", code)
+        stub = "Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public static int ReadWithin(string p) { return 1; } }'; "
+        cmd = (stub + f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+               "$r = & (Get-Module VenueLegSpecPreflight) { Set-StrictMode -Version Latest; try { Get-VenueLegSpecNativeStale } catch { \"THREW $($_.Exception.GetType().Name)\" } }; \"STALE=$r\"")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120, env=self.env())
+        self.assertNotIn("THREW", r.stdout, r.stdout + r.stderr)
+        self.assertIn("STALE=NATIVE_TYPE_STALE", r.stdout, r.stdout + r.stderr)
+
+    def test_child_write_identity_r5_a4_the_release_fixture_never_prints_success_after_a_failed_open(self) -> None:
+        """adversary dc1a4e68 A4: the r1 A4 row printed OPENED_AFTER after its FileShare.None open even when the open threw (a .NET exception is not terminating in -Command),
+        so a hold still live passed it. The open is in a try now; here the same snippet against a file another handle holds prints STILL_HELD, never the marker."""
+        held = self.case / "r5a4-held.json"
+        held.write_text("{}", encoding="utf-8")
+        src = Path(__file__).read_text(encoding="utf-8")
+        row = src[src.index("def test_child_write_identity_r1_a4_an_in_process_chain_releases_its_holds_on_exit("):src.index("def test_child_write_identity_a_write_open_that_meets_the_hold_is_refused_by_identity_not_failed(")]
+        self.assertIn("try {{ $w = [IO.File]::Open('{spec}', 'Open', 'ReadWrite', 'None'); $w.Dispose(); \\\"OPENED_AFTER exit=$code\\\" }} catch {{ \\\"STILL_HELD", row)
+        cmd = (f"$lock = [IO.File]::Open('{held}', 'Open', 'Read', 'Read'); $code = 0; "
+               f"try {{ $w = [IO.File]::Open('{held}', 'Open', 'ReadWrite', 'None'); $w.Dispose(); \"OPENED_AFTER exit=$code\" }} catch {{ \"STILL_HELD $($_.Exception.Message)\" }}; $lock.Dispose()")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120)
+        self.assertIn("STILL_HELD", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("OPENED_AFTER", r.stdout, r.stdout + r.stderr)
+        # the in-row RED: the row's former shape (no try) prints the marker after the same failed open
+        old = (f"$lock = [IO.File]::Open('{held}', 'Open', 'Read', 'Read'); $code = 0; "
+               f"$w = [IO.File]::Open('{held}', 'Open', 'ReadWrite', 'None'); $w.Dispose(); \"OPENED_AFTER exit=$code\"; $lock.Dispose()")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", old], capture_output=True, text=True, timeout=120)
+        self.assertIn("OPENED_AFTER", r.stdout, "the former shape no longer shows the defect, so this row proves nothing\n" + r.stdout + r.stderr)
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
