@@ -200,6 +200,9 @@ if ($null -eq $venueEntry) { Stop-Baseline 'USAGE' "venues.json has no venue '$V
 # The trend rows name receipt paths of owner-clip runs: they stay under a .claude-state directory, like the receipts themselves.
 $trendCert = Test-DvLocalReceiptRoot -Path $TrendFile
 if (-not $trendCert) { Stop-Baseline 'USAGE' '-TrendFile must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
+# LEASE-BATCH-RECEIPT-ROOT-1-ADV-A1 (adversary r11 A1): the trend file is a FILE-valued output, so the marker must be a DIRECTORY ancestor of it. Test-DvLocalReceiptRoot accepts any exact `.claude-state` segment, the
+# terminal one included, so `<anywhere>\.claude-state` named as the FILE was certified and appended outside every .claude-state directory. The certified path is judged again on its PARENT: the leaf name is never the marker.
+if (-not (Test-DvUnderClaudeState -Path ([IO.Path]::GetDirectoryName($trendCert)))) { Stop-Baseline 'USAGE' '-TrendFile must have a .claude-state DIRECTORY above it (the file name itself is never the marker): a row names the receipt of an owner-clip run and stays under .claude-state' }
 $runDirCert = Test-DvLocalReceiptRoot -Path $RunDir
 if (-not $runDirCert) { Stop-Baseline 'USAGE' '-RunDir must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
 $TrendFile = $trendCert; $RunDir = $runDirCert   # r4 A2: write to the path that was certified

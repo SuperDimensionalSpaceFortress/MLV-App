@@ -676,6 +676,44 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertIn(".claude-state", p.stdout)
         self.assertEqual(self.chain_calls(), [])
 
+    def test_lease_batch_receipt_root_1_adv_a1_a_trend_file_whose_leaf_is_the_marker_is_refused(self) -> None:
+        # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A1 (review-adversary-LEASE-BATCH-RECEIPT-ROOT-1-r11-316f5dd2 A1): a FILE-valued output must have a `.claude-state` DIRECTORY ancestor.
+        # The leaf name of the file itself is never the marker: `<anywhere>\.claude-state` as -TrendFile has no such ancestor, so the trend rows (which name owner-clip receipts) must not be appended there.
+        # -WhatIf: the plan is all that runs, so nothing touches a venue; the refusal is the typed USAGE exit.
+        # The directory is a NAME THAT DOES NOT EXIST under the drive root, not a folder of self.case: a host whose TEMP sits under a `.claude-state` directory (a lane sandbox does) would give a tmp-based path
+        # a real `.claude-state` ancestor and the case would no longer be the one the card names. -WhatIf creates nothing, and the test asserts that it stays absent.
+        outside = Path(self.case.anchor) / "dv-adv-a1-no-such-dir"
+        self.assertFalse(outside.exists())
+        spellings = {
+            "leaf-is-marker": str(outside / ".claude-state"),
+            "leaf-reached-through-dotdot": str(outside / "x" / ".." / ".claude-state"),
+            "leaf-is-marker-forward-slashes": str(outside).replace("\\", "/") + "/.claude-state",
+        }
+        for label, spelling in spellings.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+                self.assertIn(".claude-state", p.stdout)
+                self.assertNotIn("BASELINE_PLAN", p.stdout)
+                self.assertEqual(self.chain_calls(), [])
+                self.assertFalse((outside / ".claude-state").exists())
+
+    def test_lease_batch_receipt_root_1_adv_a1_a_trend_file_under_a_marker_directory_still_plans(self) -> None:
+        # the guard of the test above must not over-refuse: a file whose PARENT chain holds a `.claude-state` directory is the supported shape (the default), a name that merely CONTAINS the marker is not it
+        for label, spelling in {
+            "file-under-marker-dir": str(self.state / "trend.jsonl"),
+            "marker-is-a-middle-directory": str(self.state / "dual-venue" / "baseline-trend.jsonl"),
+            "marker-dir-then-marker-named-file": str(self.state / ".claude-state"),
+        }.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("BASELINE_PLAN", p.stdout)
+
     # ---------------------------------------------------------------- the cap
     def test_total_wall_clock_cap_kills_a_chain_that_never_returns(self) -> None:
         t0 = time.monotonic()
