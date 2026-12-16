@@ -39,11 +39,14 @@ std::atomic<bool> g_startedSafe{false};
  * (exchange to false) by whichever of onFault and deliverPendingSessionLoss first sees an application. */
 std::atomic<bool> g_sessionLossUnqueued{false};
 std::atomic<bool> g_applicationAbsentForTesting{false};
-/* r20 (adversary a3ad0e1d:A8): the loss's own time (the fault's utc ms; 0 = none given) and whether it came before the
- * application existed (the startup probe: no GL surface and no clip then). Stored by onFault before it publishes
- * g_sessionLossUnqueued, read by handleSessionLoss. */
+/* r20 (adversary a3ad0e1d:A8): the loss's own time (the fault's utc ms; 0 = none given). PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1
+ * (#962 adversary a25d662a:A6): and whether it is booked against the startup key (no GL identity, no clip): a loss that came
+ * before the application existed, or one noted on a CUDA probe thread (a probe processes no clip, at the start or mid-session).
+ * Stored by onFault before it publishes g_sessionLossUnqueued, read by handleSessionLoss. */
 std::atomic<long long> g_sessionLossUtcMs{0};
-std::atomic<bool> g_sessionLossBeforeApplication{false};
+std::atomic<bool> g_sessionLossStartupKey{false};
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: set first on every CUDA probe thread (markThisThreadAsCudaProbe). */
+thread_local bool t_cudaProbe = false;
 
 /* GUI thread only. */
 bool g_installed = false;
@@ -58,7 +61,42 @@ struct ClipProfile
     int bitsPerPixel = 0;
     bool compressed = false;
 };
-ClipProfile g_clip;
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: the open clip's profile, packed so onFault can read it on any thread (packClip).
+ * Stored by noteClipOpened on the GUI thread. 0 = no clip. */
+std::atomic<unsigned long long> g_clipPacked{0};
+
+/* bit 63 valid, bits 56 compressed, 32-55 width, 8-31 height, 0-7 bits per pixel. 0 (no clip) for a profile that does not
+ * fit, which keys as "unknown" as no clip does. */
+unsigned long long packClip(int width, int height, int bitsPerPixel, bool compressed)
+{
+    if (width <= 0 || height <= 0 || width > 0xFFFFFF || height > 0xFFFFFF || bitsPerPixel < 0 || bitsPerPixel > 0xFF) return 0;
+    return (1ULL << 63) | (static_cast<unsigned long long>(compressed ? 1 : 0) << 56)
+        | (static_cast<unsigned long long>(width) << 32) | (static_cast<unsigned long long>(height) << 8)
+        | static_cast<unsigned long long>(bitsPerPixel);
+}
+
+ClipProfile unpackClip(unsigned long long packed)
+{
+    ClipProfile clip;
+    if (!(packed >> 63)) return clip;
+    clip.width = static_cast<int>((packed >> 32) & 0xFFFFFFULL);
+    clip.height = static_cast<int>((packed >> 8) & 0xFFFFFFULL);
+    clip.bitsPerPixel = static_cast<int>(packed & 0xFFULL);
+    clip.compressed = ((packed >> 56) & 1ULL) != 0;
+    return clip;
+}
+
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: what was known when the session loss was captured. Written ONLY by onFault, once
+ * per session (after its g_sessionLoss exchange wins) and before its seq_cst store of g_sessionLossUnqueued; read only by
+ * handleSessionLoss. Happens-before: this write -> the store of g_sessionLossUnqueued -> the claimer's exchange(false) that
+ * reads it (queuePendingSessionLoss, on onFault's thread or the GUI thread) -> the posted event -> handleSessionLoss. Empty for
+ * a startup-key loss. */
+struct LossCapture
+{
+    GpuFieldTelemetry::GlIdentity gl;
+    unsigned long long clip = 0;
+};
+LossCapture g_lossCapture;
 /* PLAYBACK-BACKEND-SETTING-UI-1 r5: the NVIDIA cards install() read because a safe start is stored; empty = not read.
  * r20 (adversary a3ad0e1d:A7): with its completion (core::CardRead). */
 core::CardRead g_cards;
@@ -163,11 +201,13 @@ void handleSessionLoss()
     // Blank for a startup-probe loss (no GL surface yet): stored as it is, read back as UNKNOWN (core::checkIdentity).
     // r20 (adversary a3ad0e1d:A8): a loss that came before the application existed is recorded as it was then (no GL surface,
     // no clip), whatever this process has opened since; and every loss at its own fault time, never later than now.
-    const bool beforeApplication = g_sessionLossBeforeApplication.load();
-    const GpuFieldTelemetry::GlIdentity id = beforeApplication ? GpuFieldTelemetry::GlIdentity() : currentGlIdentity();
-    const ClipProfile clip = beforeApplication ? ClipProfile() : g_clip;
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 (#962 adversary a25d662a:A6): so is a CUDA probe thread's loss, and any other loss
+    // keeps the GL identity and clip onFault captured, never what was open by the time this ran.
+    const bool startupKey = g_sessionLossStartupKey.load();
+    const GpuFieldTelemetry::GlIdentity id = startupKey ? GpuFieldTelemetry::GlIdentity() : g_lossCapture.gl;
+    const ClipProfile clip = startupKey ? ClipProfile() : unpackClip(g_lossCapture.clip);
     // PLAYBACK-BACKEND-R5-A1-CARRY-1 r3 (adversary 27c55f81:A1, d6aac082:A2): the first clock reading is taken where the base
-    // took it, after the GL identity read and the clip snapshot and before the profile key. Taken earlier, a clock step back
+    // took it, after the captured GL identity and clip are taken and before the profile key. Taken earlier, a clock step back
     // during the GL read kept a fault time later than the clock, and the next launch dropped that stored loss as from the future.
     const long long beforeStore = currentUtcMs();
     core::Loss loss;
@@ -291,12 +331,29 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     g_sessionLossCode.store(fault.cudaCode);
     // r20 (adversary a3ad0e1d:A8): the fault's own time and whether the application existed yet, for handleSessionLoss
     g_sessionLossUtcMs.store(fault.utcMs > 0.0 && fault.utcMs < 9.0e15 ? static_cast<long long>(fault.utcMs) : 0LL);
-    g_sessionLossBeforeApplication.store(application() == nullptr);
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: a CUDA probe thread's loss is a startup-key loss too (a probe processes no clip)
+    const bool startupKey = application() == nullptr || t_cudaProbe;
+    g_sessionLossStartupKey.store(startupKey);
     llrpSetGpuCudaSuppressed(1);
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 (#962 adversary a25d662a:A6): the GL identity and clip known now, at capture, not
+    // when the queued handler runs (a clip opened or a GL surface made in between is not this fault's). Written before the
+    // g_sessionLossUnqueued store below publishes it (see g_lossCapture). A startup-key loss reads no GL identity.
+    LossCapture capture;
+    if (!startupKey)
+    {
+        capture.gl = currentGlIdentity();
+        capture.clip = g_clipPacked.load();
+    }
+    g_lossCapture = capture;
     // PLAYBACK-BACKEND-SETTING-UI-1 r4: the startup probe runs before main() constructs the application; its loss stays
     // pending (no notice, no RecentLosses entry yet) until deliverPendingSessionLoss.
     g_sessionLossUnqueued.store(true);
     queuePendingSessionLoss();
+}
+
+void markThisThreadAsCudaProbe()
+{
+    t_cudaProbe = true;
 }
 
 void deliverPendingSessionLoss()
@@ -307,10 +364,7 @@ void deliverPendingSessionLoss()
 void noteClipOpened(int width, int height, int bitsPerPixel, bool compressed)
 {
     if (!g_installed) return;
-    g_clip.width = width;
-    g_clip.height = height;
-    g_clip.bitsPerPixel = bitsPerPixel;
-    g_clip.compressed = compressed;
+    g_clipPacked.store(packClip(width, height, bitsPerPixel, compressed));
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     if (!settings->value(QString::fromLatin1(core::kKeySafeStartEnabled), false).toBool()) return;
     clearSafeStartIfIdentityChanged(*settings);
@@ -394,7 +448,8 @@ void resetForTesting()
     g_refresh = nullptr;
     g_notice.clear();
     g_noticePending = false;
-    g_clip = ClipProfile();
+    g_clipPacked.store(0);
+    g_lossCapture = LossCapture();
     g_cards = core::CardRead();
     g_cardReaderForTesting = nullptr;
     g_cardInventoryReaderForTesting = nullptr;
@@ -403,7 +458,7 @@ void resetForTesting()
     g_endOfRecentReadForTesting = nullptr;
     g_clockForTesting = nullptr;
     g_sessionLossUtcMs.store(0);
-    g_sessionLossBeforeApplication.store(false);
+    g_sessionLossStartupKey.store(false);
 }
 
 void installForTesting(std::function<std::vector<core::GpuIdentity>()> cardReader,

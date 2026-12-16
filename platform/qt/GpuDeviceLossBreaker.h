@@ -51,10 +51,20 @@ namespace GpuDeviceLossBreaker {
 void install();
 
 /*! The fault listener. Any thread, possibly under a backend lock: atomics and
- *  one queued invoke only. A loss that arrives before the QCoreApplication
- *  exists (the startup probe, PLAYBACK-BACKEND-SETTING-UI-1) is kept pending
- *  until deliverPendingSessionLoss(). */
+ *  one queued invoke, plus, for a loss that is not booked against the startup
+ *  key, one read of the GL identity under the telemetry mutex
+ *  (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: the loss carries the GL identity
+ *  and clip known when it was captured). recordFault took and released that same
+ *  mutex on this thread just before calling the listener, so the read adds no
+ *  new lock order. A loss that arrives before the QCoreApplication exists (the
+ *  startup probe, PLAYBACK-BACKEND-SETTING-UI-1) is kept pending until
+ *  deliverPendingSessionLoss(). */
 void onFault(const GpuFieldTelemetry::CudaFault & fault);
+
+/*! PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: called first on every CUDA probe
+ *  thread (PlaybackBackend observeCuda). A device loss noted on this thread is
+ *  booked against the startup key: a probe processes no clip. */
+void markThisThreadAsCudaProbe();
 
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): main() calls this
  *  right after the application object is constructed. A session loss onFault saw
@@ -67,7 +77,8 @@ void deliverPendingSessionLoss();
  *  pure, no lock, no Qt. 1 for a device-loss code, else 0. */
 int classifyDeviceLossCodeForBackend(int cudaCode);
 
-/*! GUI thread: the clip just opened (its profile is the clip half of the key). */
+/*! GUI thread: the clip just opened. Its profile is the clip half of the key of a
+ *  loss captured after it on a thread that is not a CUDA probe thread. */
 void noteClipOpened(int width, int height, int bitsPerPixel, bool compressed);
 
 /*! GUI thread: the user turned the CUDA playback preset on. */

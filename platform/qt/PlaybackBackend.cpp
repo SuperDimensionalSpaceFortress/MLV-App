@@ -8,6 +8,7 @@
 #include "CrashForensics.h"
 #include "DetachedThread.h"
 #include "GpuCardIdentity.h"
+#include "GpuDeviceLossBreaker.h"
 
 #include <QByteArray>
 #include <QDebug>
@@ -99,6 +100,7 @@ Probe observeCuda( bool runProbe )
     {
         int ( *const installedCheck )( void ) = g_installedCheckForTesting.load();
         worker = new std::thread( [run, runProbe, installedCheck, deadline]() {
+            GpuDeviceLossBreaker::markThisThreadAsCudaProbe();   // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: a probe's loss has no clip
             // r18 (adversary 383db220:A6): no blocking stage starts at or after the shared deadline. Its result could only be
             // late, and a probe started then (metadata answered at 10002 ms of a 10000 ms wait, before the window's thread woke
             // and wedged the session at 10012 ms) loaded the DLL and created the backend after the wait had given up on it. A
