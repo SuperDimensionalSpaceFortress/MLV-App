@@ -134,7 +134,8 @@ The runner's pass-through gate (`tools/profiling/gui-smoke-length-gate.ps1`) cla
 The app refuses a session (exit 2, before anything is presented) in these cases:
 
 - the phase is not `cold` or `no-readback`;
-- the run loops, runs the clip lifecycle stress, or is launch-only;
+- the run uses the clip lifecycle stress, or is launch-only. A looping run never gets this far: `main.cpp`
+  refuses `--loop` for every smoke run;
 - zebras are not explicitly off. A host-rendered frame bakes them in.
 - the phase is `no-readback` while the output validation (`MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT`) is on.
   That validation downloads texture-route frames. In a `cold` session each download is counted where it happens.

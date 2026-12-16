@@ -464,8 +464,11 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertEqual(smoke[done:].count("return 0;"), 1)
         for verdict in ("return 14;", "return 10;", "return 9;", "return 8;"):
             self.assertNotIn(verdict, smoke[finish:], verdict)   # every failing verdict is decided before the end
-        self.assertLess(smoke.index("preview_evidence::global().stopIntake();"),
-                        smoke.index("const qint64 playedMs = playbackClock.elapsed();"))
+        # r5: intake stops right after the playedMs sample (the pace guard pins the loop exit through that sample);
+        # test_r5_intake_stops_right_after_the_measured_interval_is_sampled pins that nothing runs between them
+        self.assertLess(smoke.index("const qint64 playedMs = playbackClock.elapsed();"),
+                        smoke.index("preview_evidence::global().stopIntake();"))
+        self.assertLess(smoke.index("preview_evidence::global().stopIntake();"), finish)
         # r3 (15359056 A2): the end dispatches no events and waits for nothing (it times one bounded call, below)
         body = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         self.assertNotIn("processEvents", body)
@@ -632,6 +635,40 @@ class AppWiringContractTests(unittest.TestCase):
         end = finish.index("const bool ok = writer.end();")
         self.assertLess(end, finish.index("const int presents = writer.presentsWritten();"))
         self.assertLess(end, finish.index("const int unpainted = writer.unpaintedWritten();"))
+
+    # r5 (hosted CI on 6b754082): two literal pins owned by other cards went red, because this card's code sat inside
+    # the text they pin. These are the same pins, restated here so the card's own fast suite catches the class.
+    PACE_GUARD_LOOP_EXIT = ("        waitGuiThreadForSmokeEvents( 10 );\n"
+                            "    }\n"
+                            "    m_pacedMeasuredHoldSession = 0;\n"
+                            "    endMeasuredDispatchLoop();\n"
+                            "    const qint64 playedMs = playbackClock.elapsed();\n")
+
+    def test_r5_the_app_never_spells_the_loop_option(self):
+        # test_playback_clip_length_gate.py RuntimeBackstopBehaviourTests::test_the_app_refuses_loop_and_has_a_launch_only_mode:
+        # MainWindow.cpp never reads options.loopPlayback (main.cpp refuses --loop before the options exist)
+        self.assertEqual(self.MAIN.count("options.loopPlayback"), 0, "MainWindow.cpp spells options.loopPlayback")
+        main_cpp = (ROOT / "platform" / "qt" / "main.cpp").read_text(encoding="utf-8")
+        self.assertIn("--loop is refused", main_cpp)
+        self.assertIn("options.loopPlayback = false;", main_cpp)
+
+    def test_r5_the_measured_loop_exit_is_the_pace_guards_literal_span(self):
+        # tests/console/test_playback_native_pace_guard.cpp PlaybackUnpacedWiring.APacedPlayHoldsAtItsRequiredFramesOnly...:
+        # nothing sits between the loop's end, endMeasuredDispatchLoop() and the playedMs sample
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        self.assertEqual(smoke.count(self.PACE_GUARD_LOOP_EXIT), 1)
+
+    def test_r5_intake_stops_right_after_the_measured_interval_is_sampled(self):
+        # A20 (58c1e858) still holds: the phase takes no presentation after the measured window, and nothing between
+        # the playedMs sample and stopIntake() dispatches events or waits (only comment lines may sit there)
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        stop = "    if( preview_evidence::enabled() ) preview_evidence::global().stopIntake();\n"
+        self.assertEqual(smoke.count("stopIntake()"), 1)
+        after = smoke.index(self.PACE_GUARD_LOOP_EXIT) + len(self.PACE_GUARD_LOOP_EXIT)
+        at = smoke.find(stop, after)
+        self.assertGreaterEqual(at, after, "stopIntake() is not after the playedMs sample")
+        between = [ln.strip() for ln in smoke[after:at].splitlines() if ln.strip()]
+        self.assertTrue(all(ln.startswith("//") for ln in between), between)
 
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)

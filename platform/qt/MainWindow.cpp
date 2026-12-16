@@ -11483,10 +11483,12 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
         *reason = QStringLiteral( "PHASE_UNSUPPORTED phase=%1 (cold or no-readback)" ).arg( phase );
         return false;
     }
-    // a run that opens another clip, loops or replays would present frames the session cannot attribute honestly
-    if( options.loopPlayback || options.exerciseClipLifecycleStress || options.launchOnly )
+    // a run that opens another clip or replays would present frames the session cannot attribute honestly. A loop never
+    // reaches here: main.cpp refuses --loop before the options exist (owner rule 2026-09-30), and this file never reads
+    // the loop option (test_playback_clip_length_gate RuntimeBackstopBehaviourTests pins that).
+    if( options.exerciseClipLifecycleStress || options.launchOnly )
     {
-        *reason = QStringLiteral( "INCOMPATIBLE_RUN (loop, clip lifecycle stress and launch-only are refused)" );
+        *reason = QStringLiteral( "INCOMPATIBLE_RUN (clip lifecycle stress and launch-only are refused; main.cpp refuses --loop)" );
         return false;
     }
     // zebras are an overlay: the GL window keeps them out of the digest, but a host-rendered frame bakes them in, so a
@@ -13150,10 +13152,12 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     }
     m_pacedMeasuredHoldSession = 0;
     endMeasuredDispatchLoop();
-    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the phase takes no presentation after the measured window. r2 (adversary
-    // A20 on 58c1e858): nothing waits here; the paint drain and the end run after the measured interval is sampled below.
-    if( preview_evidence::enabled() ) preview_evidence::global().stopIntake();
     const qint64 playedMs = playbackClock.elapsed();
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): the phase takes no presentation after the measured window. r2 (adversary
+    // A20 on 58c1e858): nothing waits here; the paint drain and the end run later. r5: this sits right after the
+    // playedMs sample, not before it, because test_playback_native_pace_guard.cpp pins the loop exit through that sample
+    // as one span. Nothing between the loop's end and this call dispatches events, so no presentation lands in the gap.
+    if( preview_evidence::enabled() ) preview_evidence::global().stopIntake();
     // LOOK-LABEL-PLAYBACK-INFO-1: what the corner drew while playing (the last sample the fps hook took, <= 4 Hz).
     qInfo().noquote()
         << QStringLiteral( "gui_smoke.look_label_playing shown=\"%1\" info_shown=\"%2\" surface=%3 samples=%4" )
