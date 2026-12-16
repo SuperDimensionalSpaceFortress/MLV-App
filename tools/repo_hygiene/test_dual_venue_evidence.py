@@ -7474,8 +7474,8 @@ exit 0
         worker = text[text.index("$script:LegSetPlanWorkerScript = @'"):]
         worker = worker[:worker.index("'@")]
         self.assertIn("$g['capMs']", worker)
-        # (r3, adversary 57dd17e4 A2/A3: it latches on the gate's first-writer-wins TaskCompletionSource, never under a lock)
-        self.assertIn("[void]$latch.TrySetResult($why)", worker)
+        # (r3, adversary 57dd17e4 A2/A3: it latches on the gate's first-writer-wins latch, never under a lock; r4, adversary 55a889bf A2: that latch is a wait-free stack push)
+        self.assertIn("$latch.Push($why)", worker)
         self.assertNotIn("Threading.Monitor", worker)
 
     def test_legset_planner_r1_fix2_a9_an_expired_chain_reads_no_gate_log_before_its_deadline_terminal(self) -> None:
@@ -7718,7 +7718,8 @@ exit 0
                   "  $g['sw'] = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds(5) }   # (set before the holder takes the locks: the cap is seen run out)\n"
                   "  $locks = @($g.SyncRoot) + @(if ($g.ContainsKey('lock')) { $g['lock'] })\n"
                   "  $holder = [powershell]::Create(); [void]$holder.AddScript('param($ls, $g) foreach ($l in $ls) { [Threading.Monitor]::Enter($l) }; "
-                  "if ($g.ContainsKey(''closed'')) { [void]$g[''closed''].TrySetResult(''DEADLINE'') }; [Threading.Thread]::Sleep(20000)').AddArgument($locks).AddArgument($g)\n"
+                  # (r4, adversary 55a889bf A2: the latch is a ConcurrentStack now; a task-completion latch is still set on the r3 code)
+                  "if ($g.ContainsKey(''closed'')) { $c = $g[''closed'']; if ($c.GetType().Name -ceq ''ConcurrentStack`1'') { $c.Push(''DEADLINE'') } else { [void]$c.TrySetResult(''DEADLINE'') } }; [Threading.Thread]::Sleep(20000)').AddArgument($locks).AddArgument($g)\n"
                   "  $h = $holder.BeginInvoke(); [Threading.Thread]::Sleep(1000)\n"
                   "  $sw = [Diagnostics.Stopwatch]::StartNew()\n"
                   "  $a = Test-DvLegSetPlanGate -Gate $g; Close-DvLegSetPlanGate -Gate $g -Reason 'TIMEOUT'; $b = Test-DvLegSetPlanGate -Gate $g; $line = Get-DvLegSetPlanGateRefusal -Gate $g\n"
@@ -7769,7 +7770,8 @@ exit 0
         body = text[text.index("function New-DvLegSetPlanGate {"):]
         body = "\n".join(l for l in body[:body.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
         self.assertLess(body.index("StartNew()"), body.index("UtcNow"), "the wall clock is sampled before the stopwatch starts")
-        self.assertIn("$e0 + [double](($endTicks - $now)", body)
+        # (r4, adversary 55a889bf A3: the projection is taken from the tightest entry bracket: its stopwatch time plus the room seen at its wall sample)
+        self.assertIn("$entryBestLoMs + [double](($endTicks - $entryBestWallTicks)", body)
         offsets = list(range(-50, 51, 10))
         script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
                   "& (Get-Module DualVenueRunner) { (@(" + ", ".join(str(o) for o in offsets) + ") | ForEach-Object { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -CapSec 1 -LegSetPath 'x' -Seam @{}\n"
@@ -7777,6 +7779,119 @@ exit 0
                   "  Test-DvLegSetPlanGate -Gate $g }) -join ',' }")
         proc = run_pwsh(["-Command", script], timeout=120)
         self.assertEqual(proc.stdout.strip(), ",".join("TIMEOUT" if o > 0 else "DEADLINE" for o in offsets), proc.stdout + proc.stderr)
+
+    # r4 (adversary pass 7, 55a889bf A1-A4): each row below is RED on 55a889bf5.
+    # (a fake wall clock: a ScriptProperty Ticks that reads its queue in order and keeps its last value)
+    R4_FAKE_WALL = ("  function New-R4FakeWall([long[]]$seq) { $f = [pscustomobject]@{ q = [Collections.Queue]::new($seq) }\n"
+                    "    $f | Add-Member -MemberType ScriptProperty -Name Ticks -Value { if ($this.q.Count -gt 1) { $this.q.Dequeue() } else { $this.q.Peek() } }; $f }\n")
+
+    def run_planner_timed(self, dv: Path, args: str, prelude: str = "") -> tuple[subprocess.CompletedProcess, dict]:
+        """Get-DvLegSetPlan on the COPY's display-matrix set, timed INSIDE the process (pwsh start-up excluded): {msg, ms, abandoned}."""
+        script = (prelude + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu {args}; $m = 'planned ' + @($p.plan).Count }} catch {{ $m = [string]$_.Exception.Message }}\n"
+                  "[ordered]@{ msg = $m; ms = $sw.ElapsedMilliseconds; abandoned = (Get-DvLegSetPlanAbandonedCount) } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=300)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        return proc, (json.loads(lines[-1]) if lines else {})
+
+    def test_legset_planner_r4_a1_a_stalled_first_host_load_ends_at_the_gate(self) -> None:
+        """RED on 55a889bf5 (adversary 55a889bf A1: the first load of DvLegSetPlanHost.psm1 was a synchronous Import-Module with no waiter, so an 8 s open/read held the caller
+        past a 6 s deadline). The host file's first read now runs on a thread-pool task the caller waits for under the gate; the offline seam hostLoadDelayMs holds that read."""
+        dv = self.mutated_runner([])
+        proc, got = self.run_planner_timed(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -TestSeam @{ hostLoadDelayMs = 8000 }")
+        self.assertTrue(str(got.get("msg", "")).startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertLess(int(got.get("ms", 99999)), 6000, "the caller was held past its deadline by the host load")
+        self.assertEqual(int(got.get("abandoned", -1)), 0, "no worker exists before the host is loaded")
+
+    def test_legset_planner_r4_a1_a_host_load_failure_seen_after_the_end_is_the_gates_refusal(self) -> None:
+        """RED on 55a889bf5 (adversary 55a889bf A1, second half: a late I/O failure of the host load left as DVE_LEGSET_UNREADABLE and skipped the post-load gate check).
+        The host is held without sharing and its read is held 3 s; the gate's end is 1.5 s away: the answer is DVE_LEGSET_READ_DEADLINE, never the late failure."""
+        dv = self.mutated_runner([])
+        with self.held_without_sharing(dv / "DvLegSetPlanHost.psm1"):
+            proc, got = self.run_planner_timed(dv, "-NotAfterUtc ([DateTime]::UtcNow.AddSeconds(3.5)) -TestSeam @{ hostLoadDelayMs = 3000 }")
+        self.assertTrue(str(got.get("msg", "")).startswith("DVE_LEGSET_READ_DEADLINE "), proc.stdout + proc.stderr)
+        self.assertLess(int(got.get("ms", 99999)), 3000, got)
+
+    def test_legset_planner_r4_a2_the_latch_is_a_wait_free_first_writer_stack(self) -> None:
+        """RED on 55a889bf5 (adversary 55a889bf A2: a losing TaskCompletionSource.TrySetResult spins inside .NET until the winner, suspended between its reservation and its
+        publication, publishes). The latch is a ConcurrentStack: a closer's Push is ONE compare-exchange that publishes its node, so no observer depends on another's progress,
+        and the reason is the FIRST one pushed (the stack's bottom). The class guard: no gate function and not the worker's load check names the task latch or a spin."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        host = (DV / "DvLegSetPlanHost.psm1").read_text(encoding="utf-8")
+        bodies = {}
+        for name in ("New-DvLegSetPlanGate", "Get-DvLegSetPlanGateReason", "Set-DvLegSetPlanGateClosed", "Test-DvLegSetPlanGate", "Close-DvLegSetPlanGate", "Get-DvLegSetPlanGateLeftMs"):
+            b = text[text.index(f"function {name} {{"):]
+            bodies[name] = "\n".join(l for l in b[:b.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
+        worker = host[host.index("$script:LegSetPlanWorkerScript = @'"):host.index("'@")]
+        bodies["worker load check"] = "\n".join(l for l in worker.splitlines() if not l.lstrip().startswith("#"))
+        for name, body in bodies.items():
+            for banned in ("TaskCompletionSource", "TrySetResult", "SpinWait", "SpinOnce", "Threading.Monitor"):
+                self.assertNotIn(banned, body, f"{name} names {banned}")
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { $g = New-DvLegSetPlanGate -NotAfterUtc $null -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "  $open = Get-DvLegSetPlanGateReason -Gate $g; $first = Set-DvLegSetPlanGateClosed -Gate $g -Reason 'DEADLINE'; $loser = Set-DvLegSetPlanGateClosed -Gate $g -Reason 'TIMEOUT'\n"
+                  "  [ordered]@{ type = $g['closed'].GetType().Name; open = $open; first = $first; loser = $loser; seen = (Get-DvLegSetPlanGateReason -Gate $g) } | ConvertTo-Json -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("{") else {}
+        self.assertEqual(got, {"type": "ConcurrentStack`1", "open": "", "first": "DEADLINE", "loser": "DEADLINE", "seen": "DEADLINE"}, proc.stdout + proc.stderr)
+
+    def test_legset_planner_r4_a3_one_look_names_the_end_that_ran_out_first_sweep(self) -> None:
+        """TIMING_SWEEP. RED on 55a889bf5 (adversary 55a889bf A3, split snapshot: one look read the wall BEFORE the stopwatch, so an end passed between the two reads was missed
+        and a deadline that ran out first read TIMEOUT). A look reads the wall, then the stopwatch, and reads the wall AGAIN when the stopwatch saw the cap. Swept: the end's
+        projection from cap-50 to cap+50 ms (fake wall: 1 ms short of the end, then 1 ms past it; fake stopwatch past the cap): DEADLINE iff the end is not later than the cap.
+        Controls: the wall still short of the end on the re-read is TIMEOUT; the wall past the end with the cap ahead is DEADLINE."""
+        offsets = [-50.0, -10.0, -1.0, -0.5, 0.0, 0.5, 1.0, 10.0, 50.0]
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R4_FAKE_WALL +
+                  "  $end = [DateTime]::UtcNow.AddDays(1).Ticks\n"
+                  "  function New-R4Gate([double]$steadyMs, [long[]]$wall, [double]$proj) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddDays(2)) -CapSec 1 -LegSetPath 'x' -Seam @{}\n"
+                  "    $g['endTicks'] = $end; $g['endMsAtEntry'] = $proj; $g['sw'] = [pscustomobject]@{ Elapsed = [TimeSpan]::FromTicks([long]($steadyMs * 10000)) }; $g['wallClock'] = New-R4FakeWall $wall; $g }\n"
+                  "  $rows = foreach ($d in @(" + ", ".join(repr(o) for o in offsets) + ")) { Test-DvLegSetPlanGate -Gate (New-R4Gate 1060 @(($end - 10000), ($end + 10000)) (1000.0 + $d)) }\n"
+                  "  $c1 = Test-DvLegSetPlanGate -Gate (New-R4Gate 1060 @(($end - 10000)) 990.0)\n"
+                  "  $c2 = Test-DvLegSetPlanGate -Gate (New-R4Gate 500 @(($end + 10000)) 1010.0)\n"
+                  "  (@($rows) + @($c1, $c2)) -join ',' }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        want = ",".join("DEADLINE" if d <= 0 else "TIMEOUT" for d in offsets) + ",TIMEOUT,DEADLINE"
+        self.assertEqual(proc.stdout.strip(), want, proc.stdout + proc.stderr)
+
+    def test_legset_planner_r4_a3_the_entry_projection_retakes_a_paused_sample(self) -> None:
+        """RED on 55a889bf5 (adversary 55a889bf A3, sample gap: the stopwatch's e0 and the wall sample were 40 ms apart, so the end was projected 40 ms early and a cap that
+        ran out first read DEADLINE). The entry sample is a bracket (stopwatch, wall, stopwatch) retaken while it is wider than 0.5 ms (at most 4 times), and the tightest one
+        is kept. A fake wall whose FIRST read pauses 40 ms: the projection lands within 5 ms of the true end and the kept bracket is under 1 ms."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { $f = [pscustomobject]@{ n = 0 }\n"
+                  "  $f | Add-Member -MemberType ScriptProperty -Name Ticks -Value { $this.n++; if ($this.n -eq 1) { [Threading.Thread]::Sleep(40) }; [DateTime]::UtcNow.Ticks }\n"
+                  "  $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -CapSec 120 -LegSetPath 'x' -Seam @{ wallClock = $f }\n"
+                  "  $s1 = $g['sw'].Elapsed.TotalMilliseconds; $w = [DateTime]::UtcNow.Ticks; $s2 = $g['sw'].Elapsed.TotalMilliseconds\n"
+                  "  $true_end = ($s1 + $s2) / 2 + ($g['endTicks'] - $w) / 10000.0\n"
+                  "  [ordered]@{ reads = $f.n; err = ([double]$g['endMsAtEntry'] - $true_end); gap = $(if ($g.ContainsKey('entryGapMs')) { [double]$g['entryGapMs'] } else { 99.0 }) } | ConvertTo-Json -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("{") else {}
+        self.assertGreaterEqual(int(got.get("reads", 0)), 2, proc.stdout + proc.stderr)
+        self.assertLess(abs(float(got.get("err", 999.0))), 5.0, got)
+        self.assertLess(float(got.get("gap", 99.0)), 1.0, got)
+
+    def test_legset_planner_r4_a4_an_observer_that_sees_the_end_latches_it_sweep(self) -> None:
+        """TIMING_SWEEP. RED on 55a889bf5 (adversary 55a889bf A4: Get-DvLegSetPlanGateLeftMs saw the end passed and latched nothing, so a wall clock stepped back 60 s
+        reopened the gate). Swept: the wall from 10 ms short of the end to 10 ms past it (fake wall). The room left is max(0, end - wall), and once a room-left look saw
+        the end (wall >= end) the gate stays DEADLINE after the wall steps back 60 s; a look that saw room left latches nothing."""
+        ks = [-10.0, -1.0, -0.25, 0.0, 0.25, 1.0, 10.0]
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R4_FAKE_WALL +
+                  "  $end = [DateTime]::UtcNow.AddDays(1).Ticks\n"
+                  "  $rows = foreach ($k in @(" + ", ".join(repr(k) for k in ks) + ")) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddDays(2)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
+                  "    $g['endTicks'] = $end; $g['wallClock'] = New-R4FakeWall @([long]$end + [long]($k * 10000))   # (integer ticks: a double sum of ~6e17 ticks loses 0.0128 ms)\n"
+                  "    $left = Get-DvLegSetPlanGateLeftMs -Gate $g\n"
+                  "    $g['wallClock'] = New-R4FakeWall @([long]($end - 600000000))\n"
+                  "    [ordered]@{ k = $k; left = $left; after = (Test-DvLegSetPlanGate -Gate $g) } }\n"
+                  "  ConvertTo-Json -InputObject @($rows) -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("[") else []
+        self.assertEqual(len(got), len(ks), proc.stdout + proc.stderr)
+        for row in got:
+            with self.subTest(k=row["k"]):
+                self.assertAlmostEqual(float(row["left"]), max(0.0, -float(row["k"])), places=3)
+                self.assertEqual(row["after"], "DEADLINE" if row["k"] >= 0 else "", row)
 
     def test_legset_planner_r2c_a8_an_envelope_whose_members_are_not_a_plan_or_an_error_line_is_unreadable(self) -> None:
         """RED on 57dd17e4 (adversary 57dd17e4 A8: plan = 42 passed the envelope check and came back as the plan; error = 42 threw the untyped text 42)."""

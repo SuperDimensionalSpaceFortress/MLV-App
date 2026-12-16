@@ -3021,15 +3021,26 @@ function New-DvLegSetPlanGate {
     # (e0 + the room seen at the sample) is NEVER later than the true one: a pause between the two samples can only move the projection earlier (a tie names DEADLINE), and
     # TIMEOUT is named only when the cap truly ran out first on the steady clock. (A wall clock stepped after entry is not observable on the steady clock: DISTINGUISHED.)
     $gateClock = [Diagnostics.Stopwatch]::StartNew()
-    $e0 = $gateClock.Elapsed.TotalMilliseconds
-    $now = [DateTime]::UtcNow.Ticks
+    # r4 (adversary 55a889bf A3, the sample gap): the entry sample is a BRACKET (stopwatch, wall, stopwatch), retaken while it is wider than 0.5 ms, at most 4 times (a count,
+    # no sleep), and the tightest bracket is kept: a thread paused between the stopwatch read and the wall read (40 ms, say) no longer moves the end's projection by the pause.
+    # What is left is the kept bracket's width (recorded as entryGapMs), the resolution of the projection. (wallClock is an offline seam: a fake wall, $null in production.)
+    $entryWallSeam = $(if ($null -ne $Seam) { $Seam['wallClock'] } else { $null })
+    $entryBestGapMs = [double]::PositiveInfinity; $entryBestLoMs = [double]0; $entryBestWallTicks = [long]0
+    for ($entryTry = 0; $entryTry -lt 4 -and $entryBestGapMs -gt 0.5; $entryTry++) {
+        $entryLoMs = $gateClock.Elapsed.TotalMilliseconds
+        $entryWallTicks = $(if ($null -ne $entryWallSeam) { [long]$entryWallSeam.Ticks } else { [DateTime]::UtcNow.Ticks })
+        $entryHiMs = $gateClock.Elapsed.TotalMilliseconds
+        if (($entryHiMs - $entryLoMs) -lt $entryBestGapMs) { $entryBestGapMs = $entryHiMs - $entryLoMs; $entryBestLoMs = $entryLoMs; $entryBestWallTicks = $entryWallTicks }
+    }
     [hashtable]::Synchronized(@{
-        # r3 (adversary 57dd17e4 A2, A3): the close is ONE first-writer-wins latch (TaskCompletionSource.TrySetResult: an atomic compare-exchange inside one .NET call), never
-        # a lock: no observer waits on another for a lock, and every observer reads the reason the FIRST closer published (Get-DvLegSetPlanGateReason)
-        closed = [Threading.Tasks.TaskCompletionSource[string]]::new([Threading.Tasks.TaskCreationOptions]::RunContinuationsAsynchronously)
+        # r4 (adversary 55a889bf A2): the close is ONE first-writer-wins latch that is WAIT-FREE for every observer: a ConcurrentStack, whose Push is one compare-exchange that
+        # publishes the closer's node in the same instruction (TaskCompletionSource.TrySetResult reserved first and published after, and a loser spun inside .NET until the
+        # winner published). The reason is the FIRST one pushed, the stack's bottom (Get-DvLegSetPlanGateReason); a later push never changes it.
+        closed = [System.Collections.Concurrent.ConcurrentStack[string]]::new()
         step = 'the plan'; legSet = $LegSetPath; deadline = $na; endTicks = $endTicks
         # (adversary dfb7ac4f A3: how far the end was at entry, on the same clock as the cap, so a gate seen closed on BOTH counts names the one that ran out first)
-        endMsAtEntry = $(if ($endTicks -gt 0) { $e0 + [double](($endTicks - $now) / [TimeSpan]::TicksPerMillisecond) } else { [double]::PositiveInfinity })
+        endMsAtEntry = $(if ($endTicks -gt 0) { $entryBestLoMs + [double](($endTicks - $entryBestWallTicks) / [TimeSpan]::TicksPerMillisecond) } else { [double]::PositiveInfinity })
+        entryGapMs = $entryBestGapMs; wallClock = $entryWallSeam
         capSec = ($capMs / 1000.0); capMs = $capMs; sw = $gateClock
         seam = $(if ($null -ne $Seam) { $Seam } else { @{} })
     })
@@ -3038,35 +3049,67 @@ function New-DvLegSetPlanGate {
 # (r3: the latch's locals carry names used nowhere else in this file: attr3_publish_write_scan.ps1 follows a variable's assignments file-wide BY NAME, so a shared name can
 # chain a computed member's receiver to a value it cannot clear, and the scan then enumerates no spliced body: SplicedBodyScanOnRealSourcesTests)
 function Get-DvLegSetPlanGateReason {
-    # r3: the latched reason, '' while the gate is open. Reads only and never waits (the result of a COMPLETED task is returned at once; an incomplete one is never asked)
+    # r4 (adversary 55a889bf A2): the latched reason, '' while the gate is open: the FIRST reason pushed, the stack's bottom. Reads a snapshot of published nodes only, never waits
     param([Parameter(Mandatory)][hashtable]$Gate)
-    $latchTask = $Gate['closed'].Task
-    if ($latchTask.IsCompleted) { return [string]$latchTask.Result }
+    $latchSeen = $Gate['closed'].ToArray()
+    if ($latchSeen.Length -gt 0) { return [string]$latchSeen[$latchSeen.Length - 1] }
     ''
 }
 
 function Set-DvLegSetPlanGateClosed {
     <#
     .SYNOPSIS
-    r3 (adversary 57dd17e4 A2, A3): latches -Reason unless a reason is latched already, and returns the reason the gate holds: the FIRST closer's, for every observer. Takes no
-    lock. A loser whose winner is still inside its one TrySetResult call looks again for at most the room left and then answers its own reason (the winner's publication is a
-    few instructions of one .NET call; a thread suspended inside it is the check-then-act class DISTINGUISHED as dfb7ac4f A2).
+    r4 (adversary 55a889bf A2; was r3's task-completion latch, whose losing set call spun until a winner suspended between its reservation and its publication published):
+    pushes -Reason and returns the reason the gate holds, the FIRST one pushed, for every observer. A push is one compare-exchange that publishes the node it adds (a retry
+    happens only when ANOTHER push already succeeded, never while one is half done), so no closer or observer depends on another thread's progress, and nothing spins or locks.
     #>
     param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Reason)
-    $latchSource = $Gate['closed']
-    if ($latchSource.TrySetResult($Reason)) { return $Reason }
-    $latchSpin = [Threading.SpinWait]::new()
-    while (-not $latchSource.Task.IsCompleted -and (Get-DvLegSetPlanGateLeftMs -Gate $Gate) -gt 0) { $latchSpin.SpinOnce() }
-    $(if ($latchSource.Task.IsCompleted) { [string]$latchSource.Task.Result } else { $Reason })
+    $Gate['closed'].Push($Reason)
+    Get-DvLegSetPlanGateReason -Gate $Gate
+}
+
+function Get-DvLegSetPlanGateWallTicks {
+    # r4: the wall clock a gate look reads: the offline seam's fake (wallClock, $null in production) or UtcNow
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $wallSeamClock = $Gate['wallClock']
+    if ($null -ne $wallSeamClock) { return [long]$wallSeamClock.Ticks }
+    [DateTime]::UtcNow.Ticks
+}
+
+function Get-DvLegSetPlanGateLook {
+    <#
+    .SYNOPSIS
+    r4 (adversary 55a889bf A3, the split snapshot): ONE look at both clocks, judged together: why (DEADLINE | TIMEOUT | '' while both ends are ahead) and leftMs (the room left
+    before the nearer end, never below 0; 0 exactly when why is set). The wall is read FIRST, then the stopwatch; when the stopwatch saw the cap and that first wall read was
+    short of the end, the wall is read AGAIN, after the stopwatch: an end that passed between the two reads is then seen, and the both-seen rule (the entry projection) names
+    the one that ran out first. A wall read short of the end AFTER the stopwatch saw the cap proves the cap ran out first (TIMEOUT); a wall read past the end BEFORE a
+    stopwatch read short of the cap proves the end ran out first (DEADLINE). Judges only; latches nothing (Test-DvLegSetPlanGate and Get-DvLegSetPlanGateLeftMs latch).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $lookEndTicks = [long]$Gate['endTicks']
+    $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
+    # (r2 fix 2, adversary 111b87c7 A5: the elapsed time keeps its fraction; ElapsedMilliseconds truncated 999.75 ms to 999 and granted 1 ms with 0.25 ms left)
+    $lookSteadyMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+    $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
+    if ($lookCapSeen -and $lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) { $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate }
+    $lookEndSeen = ($lookEndTicks -gt 0 -and $lookWallTicks -ge $lookEndTicks)
+    # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
+    $lookWhy = $(if ($lookEndSeen -and $lookCapSeen) { $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
+        elseif ($lookEndSeen) { 'DEADLINE' } elseif ($lookCapSeen) { 'TIMEOUT' } else { '' })
+    $lookLeftMs = [double]$Gate['capMs'] - $lookSteadyMs
+    if ($lookEndTicks -gt 0) { $lookLeftMs = [Math]::Min($lookLeftMs, ($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond) }
+    [pscustomobject]@{ why = $lookWhy; leftMs = $(if ($lookWhy) { 0.0 } else { [Math]::Max(0.0, $lookLeftMs) }) }
 }
 
 function Get-DvLegSetPlanGateLeftMs {
-    # what is left before the gate's nearer end (the cap on the monotonic clock, the absolute end on the wall clock), in ms, never below 0
+    # what is left before the gate's nearer end (the cap on the monotonic clock, the absolute end on the wall clock), in ms, never below 0.
+    # r4 (adversary 55a889bf A4): a look that sees an end passed LATCHES it, as Test-DvLegSetPlanGate does, so a wall clock stepped back after it cannot reopen the gate; a
+    # latched gate has no room left
     param([Parameter(Mandatory)][hashtable]$Gate)
-    # (r2 fix 2, adversary 111b87c7 A5: the elapsed time keeps its fraction; ElapsedMilliseconds truncated 999.75 ms to 999 and granted 1 ms with 0.25 ms left)
-    $left = [double]$Gate['capMs'] - $Gate['sw'].Elapsed.TotalMilliseconds
-    if ($Gate['endTicks'] -gt 0) { $left = [Math]::Min($left, ($Gate['endTicks'] - [DateTime]::UtcNow.Ticks) / [TimeSpan]::TicksPerMillisecond) }
-    [Math]::Max(0.0, $left)
+    if (Get-DvLegSetPlanGateReason -Gate $Gate) { return 0.0 }
+    $leftLook = Get-DvLegSetPlanGateLook -Gate $Gate
+    if ($leftLook.why) { [void](Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $leftLook.why); return 0.0 }
+    $leftLook.leftMs
 }
 
 function Test-DvLegSetPlanGate {
@@ -3087,14 +3130,9 @@ function Test-DvLegSetPlanGate {
 
 function Get-DvLegSetPlanGateClosedReason {
     # '' while both ends are ahead, else the one that ran out: DEADLINE (the absolute end seen reached) or TIMEOUT (the monotonic cap). Judges only; latches nothing.
+    # (r4, adversary 55a889bf A3: one look of both clocks, Get-DvLegSetPlanGateLook)
     param([Parameter(Mandatory)][hashtable]$Gate)
-    $endSeen = ($Gate['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $Gate['endTicks'])
-    $capSeen = ($Gate['sw'].Elapsed.TotalMilliseconds -ge $Gate['capMs'])
-    # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
-    if ($endSeen -and $capSeen) { return $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
-    if ($endSeen) { return 'DEADLINE' }
-    if ($capSeen) { return 'TIMEOUT' }
-    ''
+    [string](Get-DvLegSetPlanGateLook -Gate $Gate).why
 }
 
 function Close-DvLegSetPlanGate {
@@ -3203,11 +3241,31 @@ function Import-DvLegSetPlanHost {
     if ($script:LegSetPlanHostLoaded) { return }
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
     $Gate['step'] = 'the load of the planner host module'
+    # r4 (adversary 55a889bf A1): the host file's FIRST open and read run on a thread-pool task (a .NET delegate closed over the path: no runspace, no command a caller could
+    # replace), and this caller waits for it under the gate in bounded slices, as for the worker: a stalled open or read ends at the gate's end with its typed line, and the task
+    # is abandoned (a thread-pool thread never holds the process exit). hostLoadDelayMs is the offline seam that holds that read. Only a host file that was read in full within
+    # the bound is then imported.
+    $hostReadCall = [Delegate]::CreateDelegate([Func[byte[]]], (Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1'), [IO.File].GetMethod('ReadAllBytes', [type[]]@([string])))
+    $hostReadTask = [Threading.Tasks.Task[byte[]]]::Factory.StartNew($hostReadCall)
+    $hostReadHoldMs = [int]$Gate['seam']['hostLoadDelayMs']
+    $hostReadDone = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($hostReadTask, $(if ($hostReadHoldMs -gt 0) { [Threading.Tasks.Task]::Delay($hostReadHoldMs) } else { [Threading.Tasks.Task]::CompletedTask })))
+    while (-not $hostReadDone.IsCompleted) {
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+        try { [void]$hostReadDone.Wait((Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate))) } catch { }   # (a faulted read ends the wait; it is typed below)
+    }
+    # the gate is asked BEFORE either answer is used: a read that failed (or answered) after the end is the gate's refusal, never DVE_LEGSET_UNREADABLE or a load
+    if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    if (-not $hostReadTask.IsCompletedSuccessfully) {
+        $hostReadError = $(if ($null -ne $hostReadTask.Exception -and $null -ne $hostReadTask.Exception.InnerException) { [string]$hostReadTask.Exception.InnerException.Message } else { [string]$hostReadTask.Status })
+        throw "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($hostReadError -replace '\s+', ' '))"
+    }
     try {
         # (the import is a statement of its own line: tools/repo_hygiene/venue_fixture_modules.py derives every fixture's module closure from such lines; the path is joined by
         # the cmdlet's module-qualified name, so a caller's Join-Path function never moves it: r2 fix 3, adversary 57dd17e4 A7)
         Import-Module (Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1') -DisableNameChecking -ErrorAction Stop
     } catch {
+        # (r4, adversary 55a889bf A1: a failure seen after the end is the gate's refusal too)
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
         throw "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($_.Exception.Message -replace '\s+', ' '))"
     }
     $script:LegSetPlanHostLoaded = $true
@@ -3215,7 +3273,7 @@ function Import-DvLegSetPlanHost {
 }
 
 # r2 (adversary 034e4899 A12): every offline seam that holds or delays is a whole number of ms in [0, 600000], checked before any step (an unchecked [int] cast threw raw)
-$script:LegSetPlanSeamMsKeys = @('holdBeforeStartMs', 'holdAnswerMs', 'readDelayMs', 'metadataDelayMs')
+$script:LegSetPlanSeamMsKeys = @('holdBeforeStartMs', 'holdAnswerMs', 'readDelayMs', 'metadataDelayMs', 'hostLoadDelayMs')   # (r4: hostLoadDelayMs, adversary 55a889bf A1)
 $script:LegSetPlanLegTypeReaderLoaded = $false   # (set once the worker has loaded the strict leg-type reader: r2, adversary dc761279 A5)
 
 function Get-DvLegSetPlanWaitSliceMs {

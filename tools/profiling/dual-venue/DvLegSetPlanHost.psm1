@@ -13,16 +13,19 @@ param([string]$ModulePath, [hashtable]$A)
 $ErrorActionPreference = 'Stop'
 # (the module load is a file system step too: none starts once the gate closed. r1 fix 2, adversary dfb7ac4f A1: BOTH ends are asked (the cap too), and a close seen here is
 # LATCHED on the shared gate with the reason seen, exactly as Test-DvLegSetPlanGate does, which this fresh runspace cannot call before the module is loaded.
-# r3 (adversary 57dd17e4 A2, A3): the latch is the gate's first-writer-wins TaskCompletionSource, never a lock, so this check waits on no other thread, and the reason it
-# answers is the one latched FIRST, by whichever observer that was)
+# r4 (adversary 55a889bf A2, A3): the latch is the gate's ConcurrentStack (a push is one compare-exchange that publishes; the reason is the FIRST one pushed, the bottom), so
+# this check waits on no other thread; and the look is Get-DvLegSetPlanGateLook's: the wall, then the stopwatch, then the wall again when the stopwatch saw the cap)
 $g = $A.Gate
 $latch = $g['closed']
-if (-not $latch.Task.IsCompleted) {
-    $endSeen = ($g['endTicks'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge $g['endTicks']); $capSeen = ($g['sw'].Elapsed.TotalMilliseconds -ge $g['capMs'])
+if ($latch.IsEmpty) {
+    $wall = [DateTime]::UtcNow.Ticks; $steady = [double]$g['sw'].Elapsed.TotalMilliseconds; $capSeen = ($steady -ge [double]$g['capMs'])
+    if ($capSeen -and $g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) { $wall = [DateTime]::UtcNow.Ticks }
+    $endSeen = ($g['endTicks'] -gt 0 -and $wall -ge $g['endTicks'])
     $why = $(if ($endSeen -and $capSeen) { $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) } elseif ($endSeen) { 'DEADLINE' } elseif ($capSeen) { 'TIMEOUT' } else { '' })
-    if ($why) { [void]$latch.TrySetResult($why) }
+    if ($why) { $latch.Push($why) }
 }
-if ($latch.Task.IsCompleted) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_' + $(if ([string]$latch.Task.Result -ceq 'TIMEOUT') { 'TIMEOUT' } else { 'DEADLINE' }) + ' the leg-set planner module was not loaded: the gate had closed' } }
+$latched = $latch.ToArray()
+if ($latched.Length -gt 0) { return [pscustomobject]@{ plan = $null; error = 'DVE_LEGSET_READ_' + $(if ([string]$latched[$latched.Length - 1] -ceq 'TIMEOUT') { 'TIMEOUT' } else { 'DEADLINE' }) + ' the leg-set planner module was not loaded: the gate had closed' } }
 try { $m = Import-Module -Name $ModulePath -PassThru -Force -DisableNameChecking }
 catch { return [pscustomobject]@{ plan = $null; error = "DVE_LEGSET_UNREADABLE the leg-set planner module '$ModulePath' could not be loaded ($($_.Exception.Message -replace '\s+', ' '))" } }
 # r2 (adversary dc761279 A8): a module that loads but lacks the entry (a file replaced under its path) is a typed answer too, never a raw error across the runspace boundary
