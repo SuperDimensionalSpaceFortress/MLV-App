@@ -75,10 +75,6 @@ ALLOW_LIST = {
         "static thread_local bool comInitialized = false;",
     ): "trivially destructible bool; registers no destructor",
     (
-        "platform/qt/GpuDeviceLossBreaker.cpp",
-        "thread_local long long t_cudaProbeStartUtcMs = 0;",
-    ): "trivially destructible long long with a constant initializer; registers no destructor (CUDA probe start mark)",
-    (
         "src/processing/ThreadExitCache.h",
         "T & mlvThreadExitCache() { static thread_local T t; return t; }",
     ): "the helper's non-MinGW branch; the failing ordering is specific to MinGW",

@@ -3483,6 +3483,37 @@ static void llrawproc_gpu_stage_telemetry_emit_refused(llrpGpuStageTelemetrySink
     free(ev[1].orphans.notes);
 }
 
+/* The guarded availability check's emit, after the unlock. ev[0..1] hold the codes noted before the check (taken for
+ * the probe only), ev[2..3] the refused check's own. PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary
+ * 02665260:A1, bd22b3c0:A2): the older codes go first, as "recon:uncaptured"; a probe's own then go as
+ * LLRP_GPU_STAGE_PROBE_CREATE, so GpuDeviceLossBreaker books only those on the startup key, whatever thread delivers
+ * them and whatever their note times say. A check that is not the probe's emits as before. */
+static void llrawproc_gpu_stage_telemetry_emit_checked(llrpGpuStageTelemetrySink_t sink,
+                                                       llrawprocGpuStageTelemetryEvent_t ev[4],
+                                                       int probe)
+{
+    int channel;
+    int i;
+    llrawproc_gpu_stage_telemetry_emit_refused(sink, ev);
+    if(!sink || !probe)
+    {
+        llrawproc_gpu_stage_telemetry_emit_refused(sink, ev + 2);
+        return;
+    }
+    for(channel = 2; channel < 4; ++channel)
+    {
+        llrawprocGpuCudaNotes_t * own = &ev[channel].orphans;
+        for(i = 0; i < own->count; ++i)
+        {
+            const igpu_cuda_error_t * e = &own->notes[i];
+            sink(LLRP_GPU_STAGE_PROBE_CREATE, 0, -1.0, e->code, e->name, e->site, "orphan",
+                 i == 0 ? own->dropped : 0, e->utc_ms);
+        }
+        free(own->notes);
+        own->notes = NULL;
+    }
+}
+
 /* backend_name: NULL resolves the name from the environment. PLAYBACK-BACKEND-SETTING-UI-1 r3: the name is a parameter
  * of this one body, not a second unlocking body. It captures (a refused check's released notes), scans them just before
  * the unlock and emits after it, so the device-loss guard discovers it as a capturing section
@@ -3491,7 +3522,10 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
 {
     int available = 0;
     const llrpGpuStageTelemetrySink_t sink = g_llrawproc_gpu_stage_telemetry_sink;
-    llrawprocGpuStageTelemetryEvent_t refused[2];
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: only the CUDA probe (llrpGpuPlaybackReconProbeBackend) names its backend */
+    const int probe = backend_name != NULL;
+    /* [0..1] the codes noted before a probe's check, [2..3] a refused check's own (emit_refused) */
+    llrawprocGpuStageTelemetryEvent_t refused[4];
     memset(refused, 0, sizeof(refused));
     /* r10 adversary A1: a wedged session (a startup probe stuck holding the mutex) has no backend: no wait */
     if(llrpGpuPlaybackReconWedged()) return 0;
@@ -3499,17 +3533,21 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
      * create no longer waits here for good: wedged while it waits, it refuses (the dialog's wait for render idle ends). */
     if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;
     llrawproc_gpu_recon_drain_deferred_releases_locked();
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1, bd22b3c0:A2): a probe first takes what was noted
+     * before its check (the loaded backend's pending codes, a released backend's kept ones), so its refused take below
+     * holds only what its own check noted. Without a sink nothing is taken (nothing would be emitted). */
+    if(probe && sink) llrawproc_gpu_stage_telemetry_take_leftovers(&g_llrawproc_gpu_export_backend, refused);
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
      * call), so a suppressed session reads it as unavailable, under the lock. */
     if(!llrpGpuCudaSuppressed())
     {
         available = llrawproc_gpu_export_backend_available_named(prefer_playback_dll, backend_name);
-        if(!available) llrawproc_gpu_stage_telemetry_take_refused(refused);
+        if(!available) llrawproc_gpu_stage_telemetry_take_refused(refused + 2);
     }
-    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
+    llrawproc_gpu_suppress_on_device_loss_locked(refused, 4);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_wake_waiters();
-    llrawproc_gpu_stage_telemetry_emit_refused(sink, refused);
+    llrawproc_gpu_stage_telemetry_emit_checked(sink, refused, probe);
     return available;
 }
 

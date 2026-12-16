@@ -470,7 +470,15 @@ void llrpSetGpuReconEventLogger(llrpGpuReconEventLogger_t logger);
  * "recon:preupload" on the preupload's own thread, failure only; its "no free
  * slot" back-pressure return is not reported unless a CUDA code was noted.
  * NULL uninstalls; with no sink the cost is one pointer test per call, and with
- * a sink one relaxed load per call while no code is pending. */
+ * a sink one relaxed load per call while no code is pending.
+ * PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: the CUDA probe's availability
+ * check (llrpGpuPlaybackReconProbeBackend) first takes every code already noted
+ * before it (pending on the loaded backend, or kept by a released one) and
+ * emits those first, as "recon:uncaptured" orphans. The codes its own refused
+ * check noted (its create's) follow as orphans of stage
+ * LLRP_GPU_STAGE_PROBE_CREATE, so a listener can tell the probe's own code from
+ * an older one by the record alone. */
+#define LLRP_GPU_STAGE_PROBE_CREATE "recon:probe_create"
 typedef void (*llrpGpuStageTelemetrySink_t)(const char * stage, int rc, double ms,
                                             int cuda_code, const char * cuda_name,
                                             const char * site, const char * role,

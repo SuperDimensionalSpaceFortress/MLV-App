@@ -2322,17 +2322,7 @@
       "clock": "other",
       "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): fault.utcMs is the fault's epoch wall-clock timestamp from GpuFieldTelemetry, not a duration. The compare filters a missing (0), NaN or out-of-range value to the 0 sentinel before the cast, so handleSessionLoss falls back to its own now. A data-validity filter on a timestamp, never a proof that a stage ran.",
       "lines": [
-        348
-      ]
-    },
-    {
-      "path": "platform/qt/GpuDeviceLossBreaker.cpp",
-      "anchor": "return noteUtcMs == 0 || noteUtcMs >= probeStart ;",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1): an ordering of two epoch wall-clock timestamps (a CUDA note's own time against the probe thread's mark), not a duration. It decides which key a device loss is booked on (the probe's own note books the startup key, an older drained note keeps the clip key); the 0 sentinel is a note with no time, which the telemetry stamped after the mark. Never a proof that a stage ran or finished in time.",
-      "lines": [
-        277
+        340
       ]
     },
     {

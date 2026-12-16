@@ -8,7 +8,6 @@
 #include "CrashForensics.h"
 #include "DetachedThread.h"
 #include "GpuCardIdentity.h"
-#include "GpuDeviceLossBreaker.h"
 
 #include <QByteArray>
 #include <QDebug>
@@ -112,10 +111,6 @@ Probe observeCuda( bool runProbe )
             if( runProbe && installed != 0 )
             {
                 if( std::chrono::steady_clock::now() >= deadline ) return;
-                // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: a probe's own loss has no clip. r4 (adversary 02665260:A1): marked right
-                // before the load and create, the first CUDA work on this thread, so a note older than the mark (an earlier clip
-                // render's, kept by a backend replacement and drained by this probe) is not booked as the probe's.
-                GpuDeviceLossBreaker::markThisThreadAsCudaProbe();
                 // r18 (adversary a3ad0e1d:A1): the loader's own stages (the DLL load and the backend create, each behind a wedge
                 // read) refuse on this thread once the deadline has come, before the window's thread wakes to wedge the session
                 // r18 (6a14e44d:A1): the loader's clock is sampled BEFORE what is left is measured (a pause between the two can

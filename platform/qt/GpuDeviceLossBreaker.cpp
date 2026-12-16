@@ -45,11 +45,6 @@ std::atomic<bool> g_applicationAbsentForTesting{false};
  * Stored by onFault before it publishes g_sessionLossUnqueued, read by handleSessionLoss. */
 std::atomic<long long> g_sessionLossUtcMs{0};
 std::atomic<bool> g_sessionLossStartupKey{false};
-/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1): on a CUDA probe thread, the wall-clock ms at which its
- * probe began its backend create (markThisThreadAsCudaProbe); 0 on every other thread. It is the clock a note's own time is read
- * on (the DLL's utc_ms, or GpuFieldTelemetry's stamp for a note that gave none). A5: resetForTesting and the install seams
- * clear it on the calling thread. */
-thread_local long long t_cudaProbeStartUtcMs = 0;
 
 /* GUI thread only. */
 bool g_installed = false;
@@ -265,16 +260,13 @@ QCoreApplication * application()
     return g_applicationAbsentForTesting.load() ? nullptr : QCoreApplication::instance();
 }
 
-/* r4 (adversary 02665260:A1): a loss this thread's CUDA probe noted. A failed probe drains every released note on its channel,
- * an older clip-render note a backend replacement kept included (llrawproc take_refused); both reach the sink as orphans, so
- * neither the role nor the site tells them apart, only the note's own time. A note from before the probe's mark is not the
- * probe's. noteUtcMs 0: the note carried no usable time, and GpuFieldTelemetry stamps such a note when it records it, which on
- * this thread is after the mark. */
-bool noteIsThisThreadsProbes(long long noteUtcMs)
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1, bd22b3c0:A2): a code the CUDA probe's own check noted.
+ * The record says so itself: llrawproc emits what was noted before a probe's check first, as "recon:uncaptured", and the codes
+ * its own refused check noted after them under LLRP_GPU_STAGE_PROBE_CREATE. Neither the delivering thread (a probe also drains
+ * older notes) nor a note time (a clock can step, and a millisecond holds both) decides it. */
+bool isTheProbesOwnCode(const GpuFieldTelemetry::CudaFault & fault)
 {
-    const long long probeStart = t_cudaProbeStartUtcMs;
-    if (probeStart == 0) return false;
-    return noteUtcMs == 0 || noteUtcMs >= probeStart;
+    return fault.stage && std::strcmp(fault.stage, LLRP_GPU_STAGE_PROBE_CREATE) == 0;
 }
 
 /* Queues handleSessionLoss once per session loss. onFault sets the pending flag BEFORE it looks for the application, and
@@ -347,9 +339,9 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     // r20 (adversary a3ad0e1d:A8): the fault's own time and whether the application existed yet, for handleSessionLoss
     g_sessionLossUtcMs.store(fault.utcMs > 0.0 && fault.utcMs < 9.0e15 ? static_cast<long long>(fault.utcMs) : 0LL);
     // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: a CUDA probe's own loss is a startup-key loss too (a probe processes no clip).
-    // r4 (adversary 02665260:A1): decided by the note, not by the thread that delivers it: an older note the probe drained
+    // r4 (adversary 02665260:A1): decided by the record, not by the thread that delivers it: an older code the probe drained
     // keeps the clip key and the capture below.
-    const bool startupKey = application() == nullptr || noteIsThisThreadsProbes(g_sessionLossUtcMs.load());
+    const bool startupKey = application() == nullptr || isTheProbesOwnCode(fault);
     g_sessionLossStartupKey.store(startupKey);
     llrpSetGpuCudaSuppressed(1);
     // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 (#962 adversary a25d662a:A6): the GL identity and clip known now, at capture, not
@@ -366,13 +358,6 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     // pending (no notice, no RecentLosses entry yet) until deliverPendingSessionLoss.
     g_sessionLossUnqueued.store(true);
     queuePendingSessionLoss();
-}
-
-void markThisThreadAsCudaProbe()
-{
-    // The real wall clock, never the handler's seam (g_clockForTesting): the note times this is compared with are real ones.
-    const long long now = QDateTime::currentMSecsSinceEpoch();
-    t_cudaProbeStartUtcMs = now > 0 ? now : 1;
 }
 
 void deliverPendingSessionLoss()
@@ -478,13 +463,11 @@ void resetForTesting()
     g_clockForTesting = nullptr;
     g_sessionLossUtcMs.store(0);
     g_sessionLossStartupKey.store(false);
-    t_cudaProbeStartUtcMs = 0;   // r4 (adversary 02665260:A5): a new simulated session starts with no probe mark on this thread
 }
 
 void installForTesting(std::function<std::vector<core::GpuIdentity>()> cardReader,
                        std::function<GpuFieldTelemetry::GlIdentity()> glIdentity)
 {
-    t_cudaProbeStartUtcMs = 0;   // r4 (A5 sibling)
     g_cardReaderForTesting = std::move(cardReader);
     g_glIdentityForTesting = std::move(glIdentity);
     installEnabled();
@@ -493,7 +476,6 @@ void installForTesting(std::function<std::vector<core::GpuIdentity>()> cardReade
 void installWithCardInventoryForTesting(std::function<core::CardRead()> cardReader,
                                         std::function<GpuFieldTelemetry::GlIdentity()> glIdentity)
 {
-    t_cudaProbeStartUtcMs = 0;   // r4 (A5 sibling)
     g_cardInventoryReaderForTesting = std::move(cardReader);
     g_glIdentityForTesting = std::move(glIdentity);
     installEnabled();

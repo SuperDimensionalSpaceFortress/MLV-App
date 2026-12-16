@@ -58,16 +58,12 @@ void install();
  *  mutex on this thread just before calling the listener, so the read adds no
  *  new lock order. A loss that arrives before the QCoreApplication exists (the
  *  startup probe, PLAYBACK-BACKEND-SETTING-UI-1) is kept pending until
- *  deliverPendingSessionLoss(). */
+ *  deliverPendingSessionLoss(). PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: a
+ *  code the CUDA probe's own check noted (stage LLRP_GPU_STAGE_PROBE_CREATE) is
+ *  booked against the startup key too, on whatever thread it arrives: a probe
+ *  processes no clip. Any other code, an older one a probe drained included,
+ *  keeps the GL identity and clip captured here. */
 void onFault(const GpuFieldTelemetry::CudaFault & fault);
-
-/*! PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: called on every CUDA probe thread
- *  right before the probe's load and create (PlaybackBackend observeCuda); it
- *  records the wall-clock time. A device loss delivered on this thread is booked
- *  against the startup key (a probe processes no clip) only when its note is not
- *  older than that time (r4, adversary 02665260:A1): an older note the probe
- *  drained keeps the clip key and the capture. */
-void markThisThreadAsCudaProbe();
 
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): main() calls this
  *  right after the application object is constructed. A session loss onFault saw
@@ -81,7 +77,7 @@ void deliverPendingSessionLoss();
 int classifyDeviceLossCodeForBackend(int cudaCode);
 
 /*! GUI thread: the clip just opened. Its profile is the clip half of the key of a
- *  loss captured after it on a thread that is not a CUDA probe thread. */
+ *  loss captured after it that is not the CUDA probe's own (onFault). */
 void noteClipOpened(int width, int height, int bitsPerPixel, bool compressed);
 
 /*! GUI thread: the user turned the CUDA playback preset on. */
