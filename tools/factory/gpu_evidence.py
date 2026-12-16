@@ -262,6 +262,8 @@ def _check_png(raw_png, expected_w, expected_h):
     idat = bytearray()
     saw_ihdr = False
     saw_iend = False
+    expected_bytes = None
+    stride = None
     while pos + 12 <= len(raw_png):
         length, ctype = struct.unpack_from('>I4s', raw_png, pos)
         end = pos + 12 + length
@@ -272,10 +274,16 @@ def _check_png(raw_png, expected_w, expected_h):
         payload = raw_png[pos + 8:pos + 8 + length]
         if not saw_ihdr:
             require(ctype == b'IHDR' and length == 13, 'preview screenshot file mismatch')
-            w, h = struct.unpack_from('>II', payload, 0)
-            require((w, h) == (expected_w, expected_h), 'preview screenshot file mismatch')
+            w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack_from('>IIBBBBB', payload, 0)
+            channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+            require((w, h) == (expected_w, expected_h) and bit_depth in (1, 2, 4, 8, 16)
+                    and color_type in channels and comp == 0 and filt == 0 and interlace == 0,
+                    'preview screenshot file mismatch')
+            stride = 1 + (w * channels[color_type] * bit_depth + 7) // 8
+            expected_bytes = h * stride
             saw_ihdr = True
         elif ctype == b'IDAT':
+            require(not saw_iend, 'preview screenshot file mismatch')
             idat.extend(payload)
         elif ctype == b'IEND':
             require(length == 0 and end == len(raw_png), 'preview screenshot file mismatch')
@@ -286,7 +294,8 @@ def _check_png(raw_png, expected_w, expected_h):
         raw_pixels = zlib.decompress(bytes(idat))
     except zlib.error as exc:
         raise ValueError('preview screenshot file mismatch') from exc
-    require(len(raw_pixels) >= expected_h * (expected_w + 1), 'preview screenshot file mismatch')
+    require(len(raw_pixels) == expected_bytes, 'preview screenshot file mismatch')
+    require(all(b <= 4 for b in raw_pixels[::stride]), 'preview screenshot file mismatch')
 
 
 def _is_occupied_dir(folder):
