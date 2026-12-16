@@ -1074,7 +1074,8 @@ $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefu
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256',   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
     'Get-BatchNotAfterUtc',   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A3): the generator reads' absolute end
-    'New-SpecReadClock')   # r5 (adversary 47e72337 A5): the one clock Get-LegSpecRefusal spends its bound on
+    'New-SpecReadClock',   # r5 (adversary 47e72337 A5): the one clock Get-LegSpecRefusal spends its bound on
+    'Get-SpecReadTimestamp', 'Get-SpecReadMonoEnd')   # r6 (adversary 3c75e363 A2): the bound's absolute monotonic end, sampled before the bound
 $script:GuardWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
@@ -1630,6 +1631,19 @@ function New-SpecReadClock {
     [Diagnostics.Stopwatch]::StartNew()
 }
 
+function Get-SpecReadTimestamp {
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r6 (adversary 3c75e363 A2): the monotonic instant a spec preflight samples BEFORE its bound (a Stopwatch timestamp; the
+    # offline sweep in test_venue_chain_runner.py replaces it), so the end derived from it is never later than the room the bound was taken from
+    [Diagnostics.Stopwatch]::GetTimestamp()
+}
+
+function Get-SpecReadMonoEnd([long]$Start, [double]$BoundSec) {
+    # r6 (3c75e363 A2): the ABSOLUTE monotonic end of a bound sampled at -Start (1 = already past when there is no room; capped at 3600 s, as the reads are). The generator load
+    # gets it beside what is left of the bound, so a pause between that remainder and the load's own clock is spent, never handed back.
+    if ([double]::IsNaN($BoundSec) -or $BoundSec -le 0) { return [long]1 }
+    $Start + [long][Math]::Floor([Math]::Min(3600.0, $BoundSec) * [Diagnostics.Stopwatch]::Frequency)
+}
+
 function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec = -1) {
     # sol r3 A4: the refusal Invoke-VenueLeg would throw (DVE_LEG_SPEC_INVALID) AFTER the lease is open, found before it. '' when the leg can take this backend.
     # Same reads as Invoke-VenueLeg: the file's bytes as UTF-8, ConvertFrom-Json, the schema, then the backend against the spec's own list.
@@ -1644,6 +1658,7 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # SPEC_READ_TIMEOUT, never a read that holds the batch past its deadline. A read that threw stays what it was (not a JSON object).
     # r20: the read's result is $specRead, never $rd (rd is the rmdir alias the owner-footage route census refuses as a delete primitive, test_dual_venue_owner_footage_gate.py)
     # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r5 (adversary 47e72337 A5): the bound is sampled ONCE; the generator load below gets what is left of it
+    $readStart = Get-SpecReadTimestamp   # r6 (adversary 3c75e363 A2): sampled before the bound, so its end is never later than the room
     $readClock = New-SpecReadClock
     $specBound = $(if ($BoundSec -ge 0) { $BoundSec } else { Get-SpecReadBoundSec })
     $specRead = Read-SpecBytesWithin $Path $specBound
@@ -1659,7 +1674,7 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # r5 (47e72337 A5): on every branch the bound the spec read was given less the time it took, never a fresh sample (which, far from the deadline, was the whole cap again)
     $genBound = $specBound - $readClock.Elapsed.TotalSeconds
     $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $Backend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))) `
-        -NotAfterUtc (Get-BatchNotAfterUtc) -GeneratorReadBoundSec $genBound
+        -NotAfterUtc (Get-BatchNotAfterUtc) -GeneratorReadBoundSec $genBound -GeneratorMonoEndTimestamp (Get-SpecReadMonoEnd $readStart $specBound)
     if ($rf.code -ceq 'GENERATOR_READ_TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: $($rf.reason) (the time left before -DeadlineUtc, or the guard's budget); no claim or lease is taken on it" }
     # r19 (sol r18 B1 sibling): the bytes this shape check judged, so the budget preflight can prove it judged the same ones (Get-ExportBudgetRefusal)
     # r20: and the third element of a '' answer, so the content guard compares THESE bytes with the judged ones (one read, after master's own typed refusals)
@@ -1761,6 +1776,7 @@ function Get-ScalarLegShapeRefusal([string]$Path, [string]$LegBackend = $Backend
     # r19 (sol r18 B2 sibling :1421): a bounded read (Read-SpecBytesWithin); no answer before -DeadlineUtc is the typed SPEC_READ_TIMEOUT (its caller stops on the code itself)
     if ($script:SpecShapeSha256 -is [hashtable]) { [void]$script:SpecShapeSha256.Remove((Get-SpecDigestKey $Path)) }   # BATCH-3 r9 (adversary pass 11 A2): only THIS read may answer for the path (a read that fails leaves no digest)
     # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r5 (adversary 47e72337 A5 sibling :1772): one bound for the spec read and the generator load, sampled once
+    $readStart = Get-SpecReadTimestamp   # r6 (adversary 3c75e363 A2, sibling): the bound's absolute monotonic end, sampled before it
     $readClock = New-SpecReadClock
     $specBound = Get-SpecReadBoundSec
     $specRead = Read-SpecBytesWithin $Path $specBound
@@ -1782,7 +1798,7 @@ function Get-ScalarLegShapeRefusal([string]$Path, [string]$LegBackend = $Backend
     # the same bytes. Before this the scalar and set routes opened a lease on such a spec and the leg ended LEG_FAILED.
     # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A3): the generator reads bounded as in Get-LegSpecRefusal; no answer is the typed SPEC_READ_TIMEOUT
     $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $LegBackend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))) `
-        -NotAfterUtc (Get-BatchNotAfterUtc) -GeneratorReadBoundSec ($specBound - $readClock.Elapsed.TotalSeconds)
+        -NotAfterUtc (Get-BatchNotAfterUtc) -GeneratorReadBoundSec ($specBound - $readClock.Elapsed.TotalSeconds) -GeneratorMonoEndTimestamp (Get-SpecReadMonoEnd $readStart $specBound)
     if ($rf.code -ceq 'GENERATOR_READ_TIMEOUT') { return "SPEC_READ_TIMEOUT '$Path' cannot be run: $($rf.reason) (the time left before -DeadlineUtc); no claim or lease is taken on it" }
     $(if ($rf.code) { [string]$rf.reason } else { '' })
 }

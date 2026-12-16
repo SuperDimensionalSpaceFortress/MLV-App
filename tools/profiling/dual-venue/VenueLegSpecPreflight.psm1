@@ -677,7 +677,10 @@ function Get-VenueGeneratorContractSet {
     # playback plan). @{ generator; timeBudget (Get-AttrCudaLegTimeBudget's scriptblock); playSafetyMs (Get-GuiSmokePlaySafetyMs's); cpuPaceDeclared (the tracked smoke runner
     # declares [switch]$CpuPlayPaceInformational, the generator's own test; playback only); digest (Get-VenueGeneratorContractDigest of the three loaded files); error ('' | the
     # refusal); timeout ($true when the load got no answer in time); deadline ($true when the caller's -NotAfterUtc, not the read bound, set that time) }
-    param([Parameter(Mandatory)][ValidateSet('playback', 'export')][string]$Kind, $NotAfterUtc = $null, [double]$ReadBoundSec = 30.0)
+    # r6 (adversary 3c75e363 A2): -MonoEndTimestamp (a [Diagnostics.Stopwatch]::GetTimestamp() instant, <= 0 none) is the caller's ABSOLUTE monotonic end, fixed when it sampled
+    # the bound this load spends the rest of: -ReadBoundSec is relative to this call, so a caller paused between its sample and this call would otherwise get the pause back.
+    # The room is the nearer of the two, and the end handed to every read is never later than the caller's.
+    param([Parameter(Mandatory)][ValidateSet('playback', 'export')][string]$Kind, $NotAfterUtc = $null, [double]$ReadBoundSec = 30.0, [long]$MonoEndTimestamp = 0)
     # r3 (adversary pass 4 A9): ValidateSet binds any case ('PLAYBACK'); every comparison below is ordinal, so the kind is normalised once here
     # r4 (adversary pass 7 A8): to the set member the binder matched (its compare also ignores ignorable code points: a soft hyphen, a zero-width joiner)
     $Kind = ConvertTo-VenueGeneratorKind $Kind
@@ -702,9 +705,12 @@ function Get-VenueGeneratorContractSet {
         $el = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
         $wall = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow })
         $capLeft = $cap - $el
+        # r6 (3c75e363 A2): the caller's absolute monotonic end is part of the bound (not the deadline), read against the same timestamp
+        if ($MonoEndTimestamp -gt 0) { $capLeft = [Math]::Min($capLeft, ($MonoEndTimestamp - $ts) / [double][Diagnostics.Stopwatch]::Frequency) }
         $dlLeft = $(if ($null -ne $dl) { ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
         $left = [Math]::Min($capLeft, $dlLeft)
         $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $left) * [Diagnostics.Stopwatch]::Frequency) })
+        if ($MonoEndTimestamp -gt 0 -and $monoEnd -gt $MonoEndTimestamp) { $monoEnd = $MonoEndTimestamp }
         @{ left = $left; byDl = ($dlLeft -le $capLeft); wall = $wall; monoEnd = $monoEnd }
     }
     $loaded = $false
@@ -885,7 +891,7 @@ function Get-VenueLegSpecRefusal {
     # of them: the lease batch's content guard asks it only for bytes that differ from the judged ones (a refusal either way: master's typed one, else
     # SPEC_CHANGED_AFTER_PREFLIGHT), so a guard never loads, or waits on, a generator file under a claim or an open lease.
     param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes, [Parameter(Mandatory)][string]$Path, [string]$Backend = '', [Parameter(Mandatory)][string]$PlannedLegType,
-          $NotAfterUtc = $null, [double]$GeneratorReadBoundSec = 30.0, [switch]$NoGeneratorContract)
+          $NotAfterUtc = $null, [double]$GeneratorReadBoundSec = 30.0, [switch]$NoGeneratorContract, [long]$GeneratorMonoEndTimestamp = 0)
     $out = { param($Code, $Message, $Reason, $Judged, $Sha, $Deadline = $false) [pscustomobject]@{ code = $Code; message = $Message; reason = $Reason; judged = $Judged; sha256 = $Sha; deadline = [bool]$Deadline } }
     $spec = try { [Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json -NoEnumerate } catch { $null }
     if ($null -eq $spec -or $spec -isnot [System.Management.Automation.PSCustomObject]) { return (& $out 'LEG_SPEC_INVALID' "'$Path' is not a JSON object" 'the leg spec is not a JSON object' $false '') }
@@ -924,7 +930,8 @@ function Get-VenueLegSpecRefusal {
         # budget and the body's combination rules), so changed bytes get the base's typed refusal or SPEC_CHANGED_AFTER_PREFLIGHT, never a new generator refusal
         if (-not $NoGeneratorContract) {
             $genArgs = Get-VenueGeneratorArguments -Spec $spec -Backend $be -PlaySeconds $ps -AcceptedScale ([int]$scaleEv.acceptedEffectiveScale) -VisualCapture ([bool]$visualReq.requested) -IsExport $isExport
-            $contracts = Get-VenueGeneratorContractSet -Kind $genKind -NotAfterUtc $NotAfterUtc -ReadBoundSec $GeneratorReadBoundSec
+            # r6 (adversary 3c75e363 A2): -GeneratorMonoEndTimestamp, the caller's absolute monotonic end of the bound -GeneratorReadBoundSec is what is left of
+            $contracts = Get-VenueGeneratorContractSet -Kind $genKind -NotAfterUtc $NotAfterUtc -ReadBoundSec $GeneratorReadBoundSec -MonoEndTimestamp $GeneratorMonoEndTimestamp
             if ($contracts.timeout) { $why = [string]$contracts.error; return (& $out 'GENERATOR_READ_TIMEOUT' "'$Path' cannot be judged: $why" $why $true $sha $contracts.deadline) }
             if ($contracts.error) { throw "GENERATOR_ARGS_REFUSED $($contracts.error) (the job generator cannot be judged, so neither can what the leg would pass it)" }
             $bindWhy = Get-VenueGeneratorBindRefusal -Contract $contracts.generator -Arguments $genArgs
