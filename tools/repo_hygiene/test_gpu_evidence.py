@@ -980,7 +980,12 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'preview screenshot file mismatch'):
                 gate.check_modules(proot, binding, plan, row)
             # Valid IDAT+IEND PNG but missing gpu_summary for no-readback
-            real_png = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR' + struct.pack('>II', 1920, 1536) + b'\x08\x02\x00\x00\x00xxxxIDATx\x00\x00\x00\x00IEND\xaeB`\x82'
+            import zlib
+            def _png_chunk(ctype, data):
+                return struct.pack('>I4s', len(data), ctype) + data + struct.pack('>I', zlib.crc32(ctype + data) & 0xFFFFFFFF)
+            ihdr = struct.pack('>IIBBBBB', 1920, 1536, 8, 2, 0, 0, 0)
+            idat = zlib.compress(b'\x00' * (1920 * 3 + 1) * 1536, 1)
+            real_png = b'\x89PNG\r\n\x1a\n' + _png_chunk(b'IHDR', ihdr) + _png_chunk(b'IDAT', idat) + _png_chunk(b'IEND', b'')
             png_path.write_bytes(real_png)
             row['display_hash'] = hashlib.sha256(real_png).hexdigest()
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
