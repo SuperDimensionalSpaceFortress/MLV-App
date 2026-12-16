@@ -275,6 +275,13 @@ class ChallengeAndReadTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     gpm.issue_challenge(req, ev, "main-s1.jsonl")
             self.assertFalse((ev / ("main-s1.jsonl" + gpm.CHALLENGE_SUFFIX)).exists())
+            # r6 A9: the stuck staging file is another issue's as far as a retry can tell, so the retry refuses by
+            # name until it is removed, and then issues
+            with self.assertRaises(gpm.Refusal) as caught:
+                gpm.issue_challenge(req, ev, "main-s1.jsonl")
+            self.assertEqual(caught.exception.code, "STAGING_LEFTOVER")
+            for p in [p for p in ev.iterdir() if p.name.endswith(".issuing")]:
+                p.unlink()
             self.assertRegex(gpm.issue_challenge(req, ev, "main-s1.jsonl"), r"^[0-9a-f]{32}$")
 
     def test_p4_A11_a_part_is_held_open_across_the_content_gate(self):

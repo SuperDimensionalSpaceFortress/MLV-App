@@ -394,7 +394,8 @@ class AdversaryPassTests(unittest.TestCase):
                         except gpm.Refusal as exc:
                             outcome = exc
                     self.assertIsInstance(outcome, gpm.Refusal, f"a nonce was returned: {outcome!r}")
-                    self.assertEqual(outcome.code, "OUTPUT_MOVED")
+                    # r6 A1: a moved evidence directory keeps the challenge it holds, which is a failed withdrawal
+                    self.assertEqual(outcome.code, "OUTPUT_MOVED" if victim == "request" else "CLAIM_NOT_WITHDRAWN")
 
     def test_r5_A9_a_number_that_overflows_to_infinity_is_not_evidence(self):
         for text in ('{"diagnostic": 1e309}', '{"a": [-1e999]}'):

@@ -513,6 +513,8 @@ def parse_session(name: str, raw: bytes) -> dict:
     records = []
     for n, line in enumerate(lines):
         refuse(line.strip() != b"", "BAD_EVIDENCE", f"{name}:{n + 1} blank line")
+        refuse(line == line.strip(), "BAD_EVIDENCE", f"{name}:{n + 1} has whitespace around its record (LF is the only "
+                                                      "separator: no CR, no padding)")
         try:
             rec = _loads(line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -830,9 +832,16 @@ def _census_conflicts(sessions: list[dict]) -> set[str]:
     users: dict[str, set[str]] = {}
     for session in sessions:
         for ev in session["events"]:
-            if ev.get("kind") == "present":
-                sha = ev["digest"]["sha256"]
-                idents.setdefault(sha, set()).add(f"{ev['clip']}:{ev['frame']}")
+            # every parsed session is counted, whatever else refused it: a record that cannot name its image and its
+            # frame identity (the session is refused for that elsewhere) simply adds nothing
+            try:
+                if ev.get("kind") != "present":
+                    continue
+                sha, ident = ev["digest"]["sha256"], f"{ev['clip']}:{ev['frame']}"
+            except (KeyError, TypeError, AttributeError):
+                continue
+            if isinstance(sha, str):
+                idents.setdefault(sha, set()).add(ident)
                 users.setdefault(sha, set()).add(session["name"])
     return {name for sha, names in users.items() if len(idents[sha]) > 1 for name in names}
 
@@ -867,7 +876,6 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
         key = pid if type(pid) is int else None
         pid_count[key] = pid_count.get(key, 0) + 1
     valid = []
-    in_census = []      # a session refused for showing one image as two frames still counts against the others
     for session in sessions:
         try:
             check_session_identity(session, binding, host, clips, nonces)
@@ -877,13 +885,11 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict, nonces
         except SHAPE_ERRORS as exc:
             r = _shape(exc)
             refusals.append({"session": _safe_name(session["name"]), "code": r.code, "detail": str(r)})
-            if r.code == "UNCHANGED_IMAGE":
-                in_census.append(session)
             continue
         valid.append((session, phases))
-        in_census.append(session)
-    # one image, one frame identity, across every process of the venue (not only within a file)
-    conflicted = _census_conflicts(in_census)
+    # one image, one frame identity, across every process of the venue (not only within a file). Every parsed session
+    # is in the census, whichever check refused it: a refused session still shows what its process painted.
+    conflicted = _census_conflicts(sessions)
     for session, phases in valid:
         if session["name"] in conflicted:
             refusals.append({"session": session["name"], "code": "UNCHANGED_IMAGE",
@@ -943,15 +949,28 @@ def _not_approved(path: Path, what: str) -> None:
         refuse(p.name.lower() != "preview-reference.json", "SELF_SIGNED", f"the producer never touches a reference ({what})")
 
 
+def _protected(path: Path) -> bool:
+    """Whether the given or the resolved path sits under an approved directory or is a reference (_not_approved's test)."""
+    for p in (path, path.resolve()):
+        if "approved" in {part.lower() for part in p.parts} or p.name.lower() == "preview-reference.json":
+            return True
+    return False
+
+
 def implicit_inputs(request: Path, evidence: Path) -> tuple[list[Path], list[Path]]:
     """(files, directories) the producer reads without being told to: the request and binding, the committed consent
     registry and the protected gate and table it imports (everything under the producer checkout's tools/ and .git)."""
-    files = [request / "request.json", request / "binding.json", REPO / CONSENT_PATH]
-    try:
-        # every evidence entry is an input too: a second name of one (a hard link) must not be removed as "the output"
-        files += sorted(evidence.iterdir())
-    except OSError:
-        pass            # a missing or unreadable evidence directory is refused where it is read
+    files = [REPO / CONSENT_PATH]
+    # nothing under a protected directory (approved, a reference) is listed or stat'ed here: such a request or evidence
+    # directory is refused where it is first used, and the directory itself still counts as an input directory below
+    if not _protected(request):
+        files += [request / "request.json", request / "binding.json"]
+    if not _protected(evidence):
+        try:
+            # every evidence entry is an input too: a second name of one (a hard link) must not be removed as "the output"
+            files += sorted(evidence.iterdir())
+        except OSError:
+            pass        # a missing or unreadable evidence directory is refused where it is read
     dirs = [request, evidence, REPO / "tools", REPO / ".git"] + _git_dirs(REPO)
     return files, dirs
 
@@ -969,8 +988,13 @@ def _git_dirs(repo: Path) -> list[Path]:
     except (OSError, subprocess.SubprocessError):
         raise Refusal("INPUT_OVERWRITE", "git could not name its directories, so the output cannot be kept off "
                                          "them") from None
-    found = [Path(line.strip()) for line in out.splitlines() if line.strip()]
-    refuse(bool(found), "INPUT_OVERWRITE", "git named no directories, so the output cannot be kept off them")
+    # split on LF only: U+2028 and the other separators str.splitlines() honours are legal inside a directory name
+    lines = out.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    refuse(len(lines) == 2 and all(line.strip() != "" for line in lines), "INPUT_OVERWRITE",
+           "git did not name exactly its git dir and its common dir, so the output cannot be kept off them")
+    found = [Path(line.rstrip("\r")) for line in lines]
     return [p if p.is_absolute() else (repo / p) for p in found]
 
 
@@ -1033,7 +1057,10 @@ def output_lock(real_out: Path):
     _not_approved(path.parent.resolve() / path.name, "output lock")
     refuse(not path.is_symlink() and not (path.exists() and not path.is_file()), "SELF_SIGNED",
            "the output lock must be a plain file")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    except PermissionError:
+        raise Refusal("OUTPUT_LOCKED", "another assembly holds this output's lock file") from None
     try:
         try:
             if os.name == "nt":
@@ -1117,9 +1144,26 @@ def _present(path: Path, what: str) -> bool:
     return True
 
 
-def _withdraw(path: Path, session: str, why: str) -> None:
-    """Remove the challenge name this issuer made. A name that cannot be removed is reported, never swallowed: the
-    refusal says the file is still there."""
+def _withdraw(path: Path, session: str, why: str, proven: tuple[int, int], payload: bytes) -> None:
+    """Remove the challenge name this issuer made, and only that: the evidence directory must still be the one proven
+    (a moved directory keeps the challenge wherever it went, and a missing name there proves nothing), and the file
+    must hold this issuer's own bytes or its own empty claim. A name that cannot be removed is reported, never
+    swallowed: the refusal says the file is still there."""
+    try:
+        _same_dir(path, proven)
+    except Refusal:
+        raise Refusal("CLAIM_NOT_WITHDRAWN", f"{session}: the evidence directory moved after {why}, so the challenge "
+                                             "this issue made could not be withdrawn from it") from None
+    try:
+        with open(path, "rb") as fh:
+            held = fh.read(len(payload) + 1)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Refusal("CLAIM_NOT_WITHDRAWN", f"{session}: the challenge file this issue made could not be read "
+                                             f"(errno={exc.errno}) after {why}; remove it before issuing again") from None
+    if held not in (payload, b""):
+        return              # another issuer's file under that name: never this issuer's to remove
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -1131,10 +1175,14 @@ def _withdraw(path: Path, session: str, why: str) -> None:
 
 def request_instance(request: Path) -> str:
     """Which request a challenge was issued for, beyond its bytes: two scanner state roots can hold byte-identical
-    request.json and binding.json, so the challenge also binds the resolved request directory (as a hash: no path is
-    written anywhere)."""
-    text = os.path.normcase(str(request.resolve()))
-    return hashlib.sha256(b"mlvapp.preview-request-dir.v1\0" + text.encode("utf-8")).hexdigest()
+    request.json and binding.json, so the challenge also binds the request directory itself (as a hash: no path is
+    written anywhere). The directory is named by its file identity, never by a case-folded spelling: two directories
+    that differ only in case are two directories on a case-sensitive volume, and one directory spelled two ways is
+    still one identity. Without a file number the exact resolved spelling stands in."""
+    real = request.resolve()
+    st = os.stat(real)
+    text = f"id:{st.st_dev}:{st.st_ino}" if st.st_ino else "path:" + str(real)
+    return hashlib.sha256(b"mlvapp.preview-request-dir.v2\0" + text.encode("utf-8")).hexdigest()
 
 
 def load_nonce(evidence: Path, session: str, request_sha: str, binding_sha: str, request_dir_sha: str) -> str:
@@ -1182,14 +1230,14 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     path = _challenge_path(real, session)
     refuse(not _present(path, f"the challenge of {session}"), "BAD_EVIDENCE",
            f"{session} was already issued a challenge")
-    # a staging file an earlier failed issue left behind is removed first; if it cannot be, nothing is issued
+    # a staging file of another issue is never removed here: it may belong to an issue that is running right now, and
+    # removing it would strand that issue's claim. An issue removes its own staging file when it fails; one that was
+    # killed leaves its file, and the next issue of that session refuses by name until the operator removes it
     for leftover in real.iterdir():
         if leftover.name.startswith("." + session + ".") and leftover.name.endswith(".issuing"):
-            try:
-                os.unlink(leftover)
-            except OSError:
-                raise Refusal("STAGING_LEFTOVER", f"{session} has a staging file from a failed issue that cannot be "
-                                                  "removed yet") from None
+            raise Refusal("STAGING_LEFTOVER", f"{session} has a staging file ({leftover.name}) of an issue "
+                                              "that is still running or failed; remove it when no issue is running")
+    payload = (json.dumps(doc) + "\n").encode("utf-8")
     # written and synced under a private staging name, checked, and only then given its name by one atomic rename. A
     # file never gets a second name (OWNER-FOOTAGE-NO-HARDLINK-1) and an existing challenge is never replaced: on
     # Windows the rename itself refuses an existing destination; elsewhere the name is first claimed by an exclusive
@@ -1198,40 +1246,39 @@ def issue_challenge(request: Path, evidence: Path, session: str) -> str:
     _same_dir(real / session, proven_evidence)        # nothing is written through a path that was swapped after the check
     _not_approved(real, "evidence")
     fd, staging = tempfile.mkstemp(prefix="." + session + ".", suffix=".issuing", dir=str(real))
-    claimed = published = False
+    named = False
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write((json.dumps(doc) + "\n").encode("utf-8"))
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         why = late()
         refuse(why is None, "LATE_CHALLENGE", f"while the challenge was issued: {why}")
         try:
+            # from here the name may exist, whether or not the call returns (an interrupt can land after the name
+            # appears and before anything is recorded), so it is marked first; a refusal because the name is already
+            # taken clears the mark, and a withdrawal removes only a file that holds this issuer's own bytes
+            named = True
             if os.name == "nt":
                 os.rename(staging, path)          # refuses an existing destination on Windows
             else:
                 claim = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-                claimed = True                    # the name exists from here on, whether or not the close reports it
                 os.close(claim)
                 os.replace(staging, path)         # atomic over this issuer's own claim
-            published = True
         except FileExistsError:
+            named = False
             raise Refusal("BAD_EVIDENCE", f"{session} was already issued a challenge") from None
-    except BaseException as exc:
-        with contextlib.suppress(OSError):
-            os.unlink(staging)
-        if claimed and not published:
-            # the rename did not happen, so the name still holds this issuer's empty claim: withdraw it
-            _withdraw(path, session, type(exc).__name__)
-        raise
-    try:
         why = late()
         refuse(why is None, "LATE_CHALLENGE", f"while the challenge was issued: {why}")
-    except BaseException:
-        # a result or the session's evidence appeared in the instant of the publish, its freshness cannot be read, a
-        # directory moved, or the issue was interrupted: the challenge is withdrawn, and a withdrawal that fails is
-        # itself the refusal
-        _withdraw(path, session, "a late result, unreadable freshness or an interruption")
+    except BaseException as exc:
+        # a failed write or rename, a result or the session's evidence that appeared in the instant of the publish, a
+        # freshness that cannot be read, a directory that moved, or an interrupt, at any point from the staging file
+        # on: the staging file and the name this issuer made are withdrawn, and a withdrawal that fails is itself the
+        # refusal
+        with contextlib.suppress(OSError):
+            os.unlink(staging)
+        if named:
+            _withdraw(path, session, type(exc).__name__, proven_evidence, payload)
         raise
     return nonce
 
@@ -1241,6 +1288,17 @@ def _parse_clip(spec: str) -> tuple[str, str, list[Path]]:
     if not m:
         raise argparse.ArgumentTypeError("--clip takes SLOT=CLIPID=PART[|PART...], e.g. A=M16-1243=<venue parts>")
     return m.group(1), m.group(2), [Path(p) for p in m.group(3).split("|")]
+
+
+def _evidence_state(evidence: Path) -> tuple:
+    """What the evidence directory is right now: its identity and, for every entry, name, size, modification time and
+    file number. Two equal states around the reads and the assembly mean the listing they used is still the directory."""
+    real = evidence.resolve()
+    entries = []
+    for p in sorted(real.iterdir()):
+        st = os.lstat(p)
+        entries.append((p.name, st.st_size, st.st_mtime_ns, st.st_ino, st.st_nlink))
+    return _ident(os.stat(real)), tuple(entries)
 
 
 def _read_sessions(evidence: Path) -> tuple[list[dict], list[dict], list]:
@@ -1253,10 +1311,11 @@ def _read_sessions(evidence: Path) -> tuple[list[dict], list[dict], list]:
     entries = sorted(real.iterdir())
     present = {p.name for p in entries}
 
-    def unusable(name: str, code: str, detail: str, claims, pid=None) -> None:
+    def unusable(name: str, code: str, detail: str, claims, pid=None, has_process: bool = True) -> None:
         refusals.append({"session": name, "code": code, "detail": detail})
         other_claims.append(claims)
-        other_pids.append(pid)
+        if has_process:             # an orphan challenge names no file, so it names no process either
+            other_pids.append(pid)
 
     for path in entries:
         name = _safe_name(path.name)
@@ -1271,7 +1330,8 @@ def _read_sessions(evidence: Path) -> tuple[list[dict], list[dict], list]:
             session_name = path.name[:-len(CHALLENGE_SUFFIX)]
             if session_name not in present:
                 unusable(session_name, "ORPHAN_CHALLENGE",
-                         f"ORPHAN_CHALLENGE: {session_name} was challenged but left no evidence", _role_cells(session_name))
+                         f"ORPHAN_CHALLENGE: {session_name} was challenged but left no evidence", _role_cells(session_name),
+                         has_process=False)
             continue
         try:
             refuse(SESSION_NAME.fullmatch(path.name) is not None, "UNKNOWN_EVIDENCE",
@@ -1300,13 +1360,18 @@ def _role_cells(session_name: str) -> frozenset:
 
 
 def _pid_from_raw(raw: bytes):
-    """The pid in an unusable file's first line, or None when it cannot be read (then no arm can prove it is alone)."""
-    try:
-        head = _loads(raw.split(b"\n", 1)[0].decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return None
-    pid = head.get("pid") if isinstance(head, dict) else None
-    return pid if type(pid) is int else None
+    """The pid of an unusable file's session record, found the way claims_from_raw finds it (any line, not only the
+    first), or None when there is not exactly one readable session record with an integer pid (then no arm can prove
+    it is alone)."""
+    pids = []
+    for line in raw.split(b"\n"):
+        try:
+            rec = _loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(rec, dict) and rec.get("kind") == "session":
+            pids.append(rec.get("pid"))
+    return pids[0] if len(pids) == 1 and type(pids[0]) is int else None
 
 
 def run(args, footage_table=None) -> int:
@@ -1315,7 +1380,9 @@ def run(args, footage_table=None) -> int:
     real_out = _check_out(args.out, files + parts, dirs)
     with output_lock(real_out):
         # identity is re-proven under the lock, then the earlier result is removed: whatever happens next, a stale
-        # result never survives a rerun, and no other assembly can publish into this output until this one has
+        # result never survives a rerun, and no other assembly can publish into this output until this one has. The
+        # inputs are listed again too: an entry that appeared since the first listing is an input of this check
+        files, dirs = implicit_inputs(args.request, args.evidence)
         real_out = _check_out(real_out, files + parts, dirs)
         proven_dir = _ident(os.stat(real_out.parent))
         if real_out.exists():
@@ -1344,6 +1411,7 @@ def _run_locked(args, real_out: Path, footage_table, proven_dir: tuple[int, int]
         refuse(set(clips) == set(SLOTS) and clips["A"]["clip_id"] != clips["B"]["clip_id"]
                and clips["A"]["token"] != clips["B"]["token"], "CLIP_REUSE",
                "the matrix needs two different consented clips in slots A and B")
+        before = _evidence_state(args.evidence)
         sessions, refusals, other_claims, other_pids = _read_sessions(args.evidence)
         request_dir_sha = request_instance(args.request)
         nonces = {}
@@ -1354,6 +1422,9 @@ def _run_locked(args, real_out: Path, footage_table, proven_dir: tuple[int, int]
             except Refusal as r:
                 nonces[s["name"]] = r     # assemble refuses that session alone, with this reason
         rows, more = assemble(sessions, binding, host, clips, nonces, other_claims, other_pids)
+        # the listing and every read above are one snapshot only if the directory is the same now
+        refuse(_evidence_state(args.evidence) == before, "EVIDENCE_CHANGED",
+               "the evidence directory changed while the matrix was assembled; nothing is published from it")
     except (Refusal, OSError, subprocess.SubprocessError, UnicodeDecodeError) + SHAPE_ERRORS as exc:
         if isinstance(exc, Refusal):
             r = exc
@@ -1374,6 +1445,23 @@ def _run_locked(args, real_out: Path, footage_table, proven_dir: tuple[int, int]
                evidence=[{"file": s["name"], "sha256": s["sha256"]} for s in sessions],
                preview=rows, refusals=refusals)
     publish(real_out, doc, proven_dir)
+    try:
+        unchanged = _evidence_state(args.evidence) == before
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        # the directory changed in the instant of the publish: the output is withdrawn, and one that cannot be is the
+        # refusal
+        try:
+            os.unlink(real_out)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise Refusal("OUTPUT_LOCKED", f"the output cannot be withdrawn after the evidence changed "
+                                           f"(errno={exc.errno})") from None
+        print("REFUSED EVIDENCE_CHANGED: the evidence directory changed while the matrix was published; "
+              "nothing is kept", file=sys.stderr)
+        return 1
     for r in refusals:
         print("REFUSED " + r["detail"], file=sys.stderr)
     print(f"preview matrix: {len(rows)}/24 rows proven, status={doc['status']}")

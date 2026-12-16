@@ -38,8 +38,15 @@ class StagingTests(unittest.TestCase):
             if nonce is not None:
                 self.assertEqual(leftovers, [])
                 self.assertEqual(os.stat(path).st_nlink, 1)
-            # a retry (or the next issue) removes what a failed cleanup left, so assembly never meets it
+            # r6 A9: a retry never removes a staging file it did not make (it may be a running issue's): it refuses by
+            # name until the operator removes what the failed cleanup left, then it issues
             if not path.exists():
+                if leftovers:
+                    with self.assertRaises(gpm.Refusal) as caught:
+                        gpm.issue_challenge(req, ev, "main-s1.jsonl")
+                    self.assertEqual(caught.exception.code, "STAGING_LEFTOVER")
+                    for name in leftovers:
+                        (ev / name).unlink()
                 gpm.issue_challenge(req, ev, "main-s1.jsonl")
             self.assertEqual([p.name for p in ev.iterdir() if p.name.endswith(".issuing")], [])
 
@@ -52,6 +59,11 @@ class StagingTests(unittest.TestCase):
                     mock.patch.object(gpm.os, "unlink", side_effect=PermissionError(32, "sharing violation")):
                 with self.assertRaises(OSError):
                     gpm.issue_challenge(req, ev, "main-s1.jsonl")
+            for p in [p for p in ev.iterdir() if p.name.endswith(".issuing")]:
+                with self.assertRaises(gpm.Refusal) as caught:
+                    gpm.issue_challenge(req, ev, "main-s1.jsonl")
+                self.assertEqual(caught.exception.code, "STAGING_LEFTOVER")      # r6 A9: never removed by a peer
+                p.unlink()
             gpm.issue_challenge(req, ev, "main-s1.jsonl")
             self.assertEqual([p.name for p in ev.iterdir() if p.name.endswith(".issuing")], [])
 

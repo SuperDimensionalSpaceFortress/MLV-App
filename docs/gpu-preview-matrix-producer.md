@@ -61,8 +61,15 @@ it is never swallowed. Whether `result.json`, the session's evidence or the chal
 read by `lstat`: only a missing name is absence, and any other error (`EIO`, `EACCES`) is refused as
 `FRESHNESS_UNREADABLE`, before the stage is written and again after the publish (which withdraws the
 challenge). A staging file left by a crash is an unknown evidence entry, which
-`assemble` refuses. The challenge also binds the request directory (as a hash, never a path), so
-a copy challenged under another state root with byte-identical request files does not verify.
+`assemble` refuses. An issue never removes a staging file it did not make, because it may belong
+to an issue that is running: it refuses `STAGING_LEFTOVER` and names the file, and the operator
+removes it when no issue is running. The name is marked as this issuer's before it can appear,
+so an interrupt at any point withdraws it, and a withdrawal removes only a file holding this
+issuer's own bytes from the evidence directory it proved (a moved directory is
+`CLAIM_NOT_WITHDRAWN`). The challenge also binds the request directory by its file identity
+(device and file number, as a hash, never a path), so a copy challenged under another state root
+with byte-identical request files does not verify, and two directories that differ only in case
+are two requests.
 
 `request.json` must be a scanner request: `attempt` is 1, 2 or 3, and `cases` is a list of
 distinct `mesh`, `export` and `preview` that includes `preview`. Anything else is refused as
@@ -192,7 +199,12 @@ Exit codes:
   nothing. The lock is an OS lock on `<output>.lock` beside the output, the same file for every
   process whatever its environment. It ends with its process, even on a crash. Held open, it
   also pins the output directory on Windows. The directory's identity is checked again before
-  the old output is removed and before the publish (`OUTPUT_MOVED`).
+  the old output is removed and before the publish (`OUTPUT_MOVED`). The evidence directory is
+  fingerprinted (identity, and name, size, modification time and file number of every entry)
+  before the first read, again before the publish and again after it; a difference is refused as
+  `EVIDENCE_CHANGED`, and an output already published is withdrawn. The input census (the files
+  the output may not replace) is listed again under the lock. A protected request or evidence
+  directory is not listed or stat'ed for its children before it is refused.
 - 2: usage error.
 
 The consent registry is always read from the producer's own checkout. There is no repository
