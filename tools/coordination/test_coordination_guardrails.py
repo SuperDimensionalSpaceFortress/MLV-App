@@ -3809,22 +3809,25 @@ def test_nr1_r2_a2_a_start_that_outlives_the_deadline_is_not_waited_for(tmp_path
     # r5 (same race as hosted CI job 153444396386): a fast runner finished the start before Wait(0), so the start-overran
     # path was never proven and the assertion allowed either path. The start gate now holds Process.Start until the call
     # has returned, and the entry must be start-overran.
-    pid_file = tmp_path / "r2-start.pid"
+    # r5 adversary pass 9 A7: ALIVE was read from a pid file the child writes, and a missing file after 4 s counted as
+    # gone, so a start worker scheduled late passed before its child existed. ALIVE now comes from the entry itself: the
+    # start must return (the entry's real pid) and that very child must have exited; a start that never returns fails.
     line = _nr1_pwsh(tmp_path, "r2-a2-start.ps1", (
         f". '{REFUSAL_HELPER}'\n"
         "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait' -or $point -ceq 'started') { 1e9 } else { $realMs } }\n"
         "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate\n"
-        f"$cmd = \"[IO.File]::WriteAllText('{pid_file}', [string]`$PID); Start-Sleep 60\"\n"
         "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
-        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', $cmd) -StdinText '' -TimeoutMs 600000 3>$null\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null\n"
         "$ms = $sw.ElapsedMilliseconds\n"
         "$gate.Set()\n"
-        "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | ForEach-Object { $_.Reason })\n"
-        "$deadline = [Diagnostics.Stopwatch]::StartNew(); $alive = $true\n"
-        f"while ($deadline.ElapsedMilliseconds -lt 8000) {{ if (Test-Path '{pid_file}') {{ $cp = [int](Get-Content '{pid_file}'); if ($null -eq (Get-Process -Id $cp -ErrorAction SilentlyContinue)) {{ $alive = $false; break }} }} elseif ($deadline.ElapsedMilliseconds -gt 4000) {{ $alive = $false; break }}; [Threading.Thread]::Sleep(100) }}\n"
-        "'R=' + [string]($null -eq $r) + '|MS=' + $ms + '|U=' + ($u -join ',') + '|ALIVE=' + $alive\n"))
+        "$all = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+        "$u = @($all | ForEach-Object { $_.Reason })\n"
+        "$w = [Diagnostics.Stopwatch]::StartNew(); while ($w.ElapsedMilliseconds -lt 30000 -and $all.Count -eq 1 -and [int]$all[0].Pid -eq 0) { [Threading.Thread]::Sleep(50) }\n"
+        "$seen = $all.Count -eq 1 -and [int]$all[0].Pid -gt 0 -and $null -ne $all[0].Process\n"
+        "$alive = -not ($seen -and $all[0].Process.WaitForExit(10000))\n"
+        "'R=' + [string]($null -eq $r) + '|MS=' + $ms + '|U=' + ($u -join ',') + '|SEEN=' + $seen + '|ALIVE=' + $alive\n"))
     f = dict(kv.split("=", 1) for kv in line.split("|"))
-    assert f["R"] == "True" and f["ALIVE"] == "False", line
+    assert f["R"] == "True" and f["SEEN"] == "True" and f["ALIVE"] == "False", line
     assert f["U"] == "start-overran", line
     assert int(f["MS"]) <= 2000 + 250, line
 
@@ -3996,6 +3999,48 @@ def test_nr1_r5_start_sweep_across_the_deadline_never_loses_the_child(tmp_path):
         want[f"{s}:held"] = f"R1,{held},PRE0,PID1,DEAD1"
         want[f"{s}:done"] = f"R1,{over or '-'},PRE-1,PID1,DEAD1"
     assert dict(r.split("=", 1) for r in got.split(";")) == want, got
+
+
+def _codex_token_count_oracle(s):
+    # exact oracle: s is a count codex prints iff it is str(n) or f"{n:,}" for the integer its ASCII digits spell
+    digits = s.replace(",", "")
+    if not re.fullmatch(r"[0-9]+", digits):
+        return False
+    n = int(digits)
+    return s in (str(n), f"{n:,}")
+
+
+def test_nr1_r5_a3_footer_count_matches_the_exact_oracle(tmp_path):
+    # r5 adversary pass 9 A3: '^[0-9][0-9,]*$' took "1,,," as the codex footer count, so a malformed footer still made
+    # the terminal block and started a rollout lookup child. Differential test: generated strings over digits and commas
+    # (plus real counts and edge shapes) against the exact oracle above, both for the count check itself and end to end
+    # through Get-LaneNoAnswerCandidateKinds on the real content-filter refusal with that footer.
+    import random
+    rng = random.Random(20261216)
+    cases = ["113,715", "1,,,", "1,2", ",", "113715", "0", "01", "00", "1,0000", "1,000,", ",100", "1,000", "999",
+             "1000", "12", "89,186", "-1", "1.5", "１２", "1 000", "1_000", "+12", "0,000", "1,000,000"]
+    cases += [f"{n:,}" for n in (0, 7, 999, 1000, 12345, 113715, 10 ** 9 + 7)]
+    cases += ["".join(rng.choice("0123456789,") for _ in range(rng.randint(1, 10))) for _ in range(400)]
+    cases += [f"{rng.randint(0, 10 ** 12):,}" for _ in range(50)]
+    cases = list(dict.fromkeys(cases))
+    data = tmp_path / "a3-cases.json"
+    refusal = REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n"
+    data.write_text(json.dumps({"refusal": refusal, "cases": cases}), encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "a3.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$d = Get-Content -Raw -Encoding utf8 '{data}' | ConvertFrom-Json\n"
+        "$cases = @($d.cases); $refusal = [string]$d.refusal\n"
+        "$out = foreach ($c in $cases) {\n"
+        "  $k = @(Get-LaneNoAnswerCandidateKinds -Text ($refusal + $c + \"`n\") -Prompt '')\n"
+        "  '{0}{1}' -f [int](Test-LaneCodexTokenCount -Text $c), [int]($k -ccontains 'provider-content-filter')\n"
+        "}\n"
+        "$out -join ','\n"))
+    pairs = got.split(",")
+    assert len(pairs) == len(cases), got
+    for c, pair in zip(cases, pairs):
+        want = "11" if _codex_token_count_oracle(c) else "00"
+        assert pair == want, (c, pair)
+    assert sum(_codex_token_count_oracle(c) for c in cases) >= 60   # both sides are well populated
 
 
 def test_nr1_r2p2_a2_cleanup_reads_the_callers_clock_on_entry(tmp_path):

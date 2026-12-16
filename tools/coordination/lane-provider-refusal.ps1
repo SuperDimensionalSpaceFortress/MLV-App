@@ -809,12 +809,20 @@ function Test-LaneNoAnswerRefusalIsTerminal {
 # lines start..footer-1 are blank or ERROR-framed lines naming $Kind, line footer is "tokens used", and after it come only
 # blanks, the count ("113,715") and blanks to the end. $null when there is no such footer. A line at index i is terminal
 # exactly when start <= i < footer (the same answer the forward scan gave).
+# NARROWED-1 r5 (adversary pass 9 A3): the count must be a number as codex prints it: plain ASCII digits ("12") or
+# digits grouped in threes by commas ("113,715"), with no leading zero. '^[0-9][0-9,]*$' also took "1,,," and "1,2".
+$script:LANE_CODEX_TOKEN_COUNT_PATTERN = '\A(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)\z'
+function Test-LaneCodexTokenCount {
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    return ($null -ne $Text -and $Text -cmatch $script:LANE_CODEX_TOKEN_COUNT_PATTERN)
+}
+
 function Get-LaneNoAnswerTerminalBlock {
     param([string[]]$Lines, [string]$Kind)
     if ($null -eq $Lines) { return $null }
     $j = $Lines.Count - 1
     while ($j -ge 0 -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j-- }
-    if ($j -lt 0 -or (Get-LaneBlankTrimmed -Text $Lines[$j]) -cnotmatch '^[0-9][0-9,]*$') { return $null }
+    if ($j -lt 0 -or -not (Test-LaneCodexTokenCount -Text (Get-LaneBlankTrimmed -Text $Lines[$j]))) { return $null }
     $j--
     while ($j -ge 0 -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j-- }
     if ($j -lt 0 -or -not [string]::Equals((Get-LaneBlankTrimmed -Text $Lines[$j]), 'tokens used', [System.StringComparison]::Ordinal)) { return $null }
