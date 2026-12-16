@@ -1162,10 +1162,11 @@ def test_shipped_backfill_items_all_validate_and_screen_clean():
     """Every item committed under doctrine-outbox/ in this checkout parses and passes the Law-4
     screen, so the first drain cannot refuse one. `published_as` is allowed on one shape only
     (DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1): a card the tool already appended, edited afterwards, so the drain
-    re-keyed it and the bus refused it as a duplicate card id. Its id must be one the pinned bus fixture holds, so a
-    claim can never stand in for a publication; the drain still verifies each claim on the bus."""
-    on_bus = json.loads((REPO_ROOT / "tests" / "coordination" / "fixtures" / "bus-card-ids.mlv-app.fdbdef36.json")
-                        .read_text(encoding="utf-8"))["cards"]
+    re-keyed it and the bus refused it as a duplicate card id. Only the items RETIRED_CARDS lists may carry it, with exactly the
+    listed claim and ids (Sol r1 B1), and every id must be one the digest-pinned bus fixture holds, added by that claim (A1, A2,
+    Sol r1 B3), so a claim can never stand in for a publication; the drain still verifies each claim on the bus."""
+    from test_doctrine_outbox_hooks import RETIRED_CARDS, load_bus_card_ids_fixture
+    on_bus = load_bus_card_ids_fixture()["cards"]
     items = sorted(p for p in (REPO_ROOT / "doctrine-outbox").glob("*.md") if p.name != "README.md")
     for path in items:
         assert ob.ITEM_NAME_RE.match(path.name), path.name
@@ -1173,14 +1174,45 @@ def test_shipped_backfill_items_all_validate_and_screen_clean():
         ob.screen_law4(parsed["body"], [])
         ob.screen_law4(path.name, [])
         assert path.read_text(encoding="utf-8").startswith("---\n")
-        if "published_as" in parsed["meta"]:
-            assert parsed["meta"]["target"] == ob.CARDS_TARGET, f"{path.name}: published_as on a non-card item"
-            # every card id the body carries (each `## ` row, JS-trimmed as the bus reads it), and the claim must be the bus
-            # commit that added it (adversary ec916998 A1, A2)
-            ids = [row[3:].strip(ob._JS_WS_CHARS) for row in parsed["body"].split("\n") if row.startswith("## ")]
-            assert ids and all(i in on_bus for i in ids), f"{path.name}: published_as names a card id the bus fixture lacks"
-            assert all(on_bus[i]["first_in"] == parsed["meta"]["published_as"] for i in ids), \
-                f"{path.name}: published_as is not the bus commit that added the card"
+        why = published_as_problem(f"doctrine-outbox/{path.name}", parsed, on_bus, RETIRED_CARDS)
+        assert why is None, f"{path.name}: {why}"
+
+
+def published_as_problem(rel: str, parsed: dict, on_bus: dict, retired: dict) -> str | None:
+    """Why the backfill item at `rel` may not carry its `published_as`, or None (no claim, or a listed retirement whose claim is
+    the bus commit that added every card id its body carries: each `## ` row, JS-trimmed as the bus reads it)."""
+    if "published_as" not in parsed["meta"]:
+        return None
+    claim = parsed["meta"]["published_as"]
+    if parsed["meta"]["target"] != ob.CARDS_TARGET:
+        return "published_as on a non-card item"
+    ids = tuple(row[3:].strip(ob._JS_WS_CHARS) for row in parsed["body"].split("\n") if row.startswith("## "))
+    if retired.get(rel) != (claim, ids):
+        return f"published_as {claim} for {list(ids)} is not a RETIRED_CARDS entry"
+    if not ids or not all(i in on_bus for i in ids):
+        return "published_as names a card id the bus fixture lacks"
+    if not all(on_bus[i]["first_in"] == claim for i in ids):
+        return "published_as is not the bus commit that added the card"
+    return None
+
+
+def test_published_as_is_refused_on_any_item_the_retirement_list_does_not_name():
+    """Sol r1 B1 and B3, literal rows: a fourth item claiming the real first commit of a real fixture card is refused (it is not a
+    listed retirement), a listed item with a different (real bus) claim is refused, and the three listed repairs pass."""
+    from test_doctrine_outbox_hooks import RETIRED_CARDS, load_bus_card_ids_fixture
+    on_bus = load_bus_card_ids_fixture()["cards"]
+    assert on_bus["mlv-app/20261207-mixed-slot-count-fifo-per-resource"]["first_in"] == "ebf223996550d72cdd602775ac4629f145a63f97"
+
+    def parsed(card_id: str, claim: str) -> dict:
+        return {"meta": {"target": ob.CARDS_TARGET, "published_as": claim}, "body": f"## {card_id}\nrule: A different rule.\n"}
+
+    probe = parsed("mlv-app/20261207-mixed-slot-count-fifo-per-resource", "ebf223996550d72cdd602775ac4629f145a63f97")
+    assert "not a RETIRED_CARDS entry" in published_as_problem("doctrine-outbox/20261216-review-probe.md", probe, on_bus, RETIRED_CARDS)
+    ex3 = "doctrine-outbox/20261017-doctrine-outbox-route-exercise-candidate.md"
+    stale = parsed("mlv-app/one-config-driven-doctrine-outbox-exercise-3", "918e8e40316c84b47b77464e322927f824c12d7e")
+    assert "not a RETIRED_CARDS entry" in published_as_problem(ex3, stale, on_bus, RETIRED_CARDS)
+    for rel, (claim, ids) in RETIRED_CARDS.items():
+        assert published_as_problem(rel, parsed(ids[0], claim), on_bus, RETIRED_CARDS) is None, rel
 
 
 # ---------- drain: acknowledgement and verification races (sol pre-review B1, B2) ----------

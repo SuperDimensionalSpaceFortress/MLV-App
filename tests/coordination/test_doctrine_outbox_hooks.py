@@ -1823,53 +1823,148 @@ def bus_card_keys(cards_md: str, ws: str) -> tuple[dict[str, list[str]], set[str
     return cards, set(_BUS_KEY_RE.findall(cards_md))
 
 
-def _bus_cards_show(clone: str, rev: str, path: str) -> str | None:
-    proc = subprocess.run(["git", "-C", clone, "show", f"{rev}:{path}"], capture_output=True)
+# The closed set of retirements (Sol r1 B1): item path -> (the bus commit that first added its cards, every card id its body
+# carries, in order). `published_as` on any other item, or a different claim or id list on these, is refused by the guard and the
+# backfill companion alike, so a claim can never quietly retire a new item. A new retirement is a reviewed edit of THIS map.
+RETIRED_CARDS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "doctrine-outbox/20261017-doctrine-outbox-route-exercise-candidate.md":
+        ("b9a45a7421924ae1557e03067abc82c8de217f91", ("mlv-app/one-config-driven-doctrine-outbox-exercise-3",)),
+    "doctrine-outbox/20261019-doctrine-outbox-ruling-supersedes-candidate.md":
+        ("918e8e40316c84b47b77464e322927f824c12d7e", ("mlv-app/one-config-driven-doctrine-outbox-ruling-supersedes-1",)),
+    "doctrine-outbox/20261020-doctrine-outbox-markup-forms-candidate.md":
+        ("5b3ed14b20b67aa4c2b43684ceed3981962c4db4", ("mlv-app/one-config-driven-doctrine-outbox-markup-forms-1",)),
+}
+# The fixture is anchored in test source (Sol r1 B3): sha256 of its bytes with CRLF read as LF. A well-formed but false first_in,
+# key or digest edited into the fixture fails offline until this pin moves with it, in the same reviewed diff.
+BUS_CARD_IDS_FIXTURE_SHA256 = "4d0bc6469e59c6dc4e0b8eee8d7ef35a33640bdec9decc7a0401047aa1a0baf5"
+# Offline, a card item whose ids the fixture lacks is only known unpublished as of bus_committed_at. Its key must not have changed
+# after that time, less this margin for clock skew between the bus and this repo (Sol r1 B2).
+BUS_SNAPSHOT_SKEW_SEC = 86400
+
+
+def load_bus_card_ids_fixture(raw: bytes | None = None) -> dict:
+    """The fixture manifest, refused unless its bytes are the ones BUS_CARD_IDS_FIXTURE_SHA256 pins (B3)."""
+    raw = BUS_CARD_IDS_FIXTURE.read_bytes() if raw is None else raw
+    digest = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+    assert digest == BUS_CARD_IDS_FIXTURE_SHA256, (
+        f"{BUS_CARD_IDS_FIXTURE.name} sha256 {digest} is not the pinned BUS_CARD_IDS_FIXTURE_SHA256; a fixture refresh moves the pin")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _bus_git_env() -> dict[str, str]:
+    """The environment for a git read of the bus clone: every GIT_* variable dropped, so an inherited GIT_DIR, GIT_INDEX_FILE or
+    GIT_TRACE* can neither redirect the read nor make it write a trace file (Sol r1 T-01)."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+
+def _bus_git(clone: str, *args: str) -> str | None:
+    """stdout of one read-only git command in the bus clone (LF), or None when git fails: unread is never empty."""
+    proc = subprocess.run(["git", "-C", clone, *args], capture_output=True, env=_bus_git_env())
     return proc.stdout.decode("utf-8").replace("\r\n", "\n") if proc.returncode == 0 else None
 
 
+def bus_first_added(log_text: str, ws: str) -> dict[str, str]:
+    """{card id: the commit whose diff first added a `## ` row reading as that id} from `git log --reverse --format=commit %H -p
+    --unified=0` over the cards file: the oldest `+## ` row wins, read as card_ids reads a heading."""
+    first: dict[str, str] = {}
+    current = ""
+    for row in log_text.split("\n"):
+        if row.startswith("commit ") and _HEX40_RE.match(row[7:].strip()):
+            current = row[7:].strip()
+        elif row.startswith("+## ") and current:
+            first.setdefault(row[4:].strip(ws), current)
+    return first
+
+
 def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None,
-                         show=_bus_cards_show) -> tuple[dict[str, dict], set[str]]:
-    """({card id: {"keys", "first_in"}}, every key on the bus) from the fixture. The manifest is checked whole (A6). With a bus
-    clone (FACTORY_BUS_CLONE) its file at bus_sha must equal the fixture, and its newest master must be readable (A4) and adds the
-    cards published since (first_in None: their claims are checked on the clone)."""
-    meta = meta if meta is not None else json.loads(BUS_CARD_IDS_FIXTURE.read_text(encoding="utf-8"))
+                         run_git=_bus_git) -> tuple[dict[str, dict], set[str], str, int | None]:
+    """({card id: {"keys", "first_in"}}, every key on the bus, the bus tip read or "", the snapshot time or None) from the fixture.
+    The manifest is checked whole (A6) and, read from disk, against its pinned digest (B3). With a bus clone (FACTORY_BUS_CLONE) its
+    file at bus_sha must equal the fixture, bus_committed_at must be bus_sha's commit time, its tip must be readable (A4), every
+    first_in is re-derived from the clone's own history of the file and must agree (B3), and the tip's cards are added with their
+    derived first_in (B4). The snapshot time is None once a tip was read: the tip, not the snapshot, then says what is on the bus."""
+    meta = meta if meta is not None else load_bus_card_ids_fixture()
     assert _HEX40_RE.match(meta.get("bus_sha") or "") and meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name, "fixture bus_sha"
     assert meta.get("path") == mod.CARDS_TARGET, f"fixture path {meta.get('path')!r} is not {mod.CARDS_TARGET}"
     assert re.match(r"^[0-9a-f]{64}$", meta.get("sha256_lf") or ""), "fixture sha256_lf"
+    assert type(meta.get("bus_committed_at")) is int and meta["bus_committed_at"] > 0, "fixture bus_committed_at"
     assert meta.get("cards") and all(_HEX40_RE.match(v.get("first_in") or "") and isinstance(v.get("keys"), list)
                                      for v in meta["cards"].values()), "fixture cards"
     cards = {k: {"keys": list(v["keys"]), "first_in": v["first_in"]} for k, v in meta["cards"].items()}
     all_keys = {k for v in cards.values() for k in v["keys"]}
     clone = os.environ.get("FACTORY_BUS_CLONE", "") if clone is None else clone
-    if clone:
-        pinned = show(clone, meta["bus_sha"], meta["path"])
-        assert pinned is not None, f"FACTORY_BUS_CLONE={clone!r} holds no {meta['path']} at {meta['bus_sha']}"
-        assert hashlib.sha256(pinned.encode("utf-8")).hexdigest() == meta["sha256_lf"], "the fixture's sha256_lf is not the bus file's"
-        pinned_cards, _keys = bus_card_keys(pinned, mod._JS_WS_CHARS)
-        assert pinned_cards == {k: v["keys"] for k, v in cards.items()}, f"{BUS_CARD_IDS_FIXTURE.name} does not match the bus at {meta['bus_sha']}"
-        newer = show(clone, "origin/master", meta["path"]) or show(clone, "master", meta["path"])
-        assert newer is not None, f"FACTORY_BUS_CLONE={clone!r}: neither origin/master nor master reads {meta['path']}; unread is not empty"
-        newer_cards, newer_keys = bus_card_keys(newer, mod._JS_WS_CHARS)
-        for card_id, keys in newer_cards.items():
-            entry = cards.setdefault(card_id, {"keys": [], "first_in": None})
-            entry["keys"] += [k for k in keys if k not in entry["keys"]]
-        all_keys |= newer_keys
-    return cards, all_keys
+    if not clone:
+        return cards, all_keys, "", meta["bus_committed_at"]
+    pinned = run_git(clone, "show", f"{meta['bus_sha']}:{meta['path']}")
+    assert pinned is not None, f"FACTORY_BUS_CLONE={clone!r} holds no {meta['path']} at {meta['bus_sha']}"
+    assert hashlib.sha256(pinned.encode("utf-8")).hexdigest() == meta["sha256_lf"], "the fixture's sha256_lf is not the bus file's"
+    pinned_cards, _keys = bus_card_keys(pinned, mod._JS_WS_CHARS)
+    assert pinned_cards == {k: v["keys"] for k, v in cards.items()}, f"{BUS_CARD_IDS_FIXTURE.name} does not match the bus at {meta['bus_sha']}"
+    ct = (run_git(clone, "show", "-s", "--format=%ct", meta["bus_sha"]) or "").strip()
+    assert ct == str(meta["bus_committed_at"]), f"fixture bus_committed_at {meta['bus_committed_at']} is not {meta['bus_sha'][:8]}'s commit time {ct!r}"
+    tip = ""
+    for ref in ("origin/master", "master"):
+        tip = (run_git(clone, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
+        if tip:
+            break
+    assert _HEX40_RE.match(tip), f"FACTORY_BUS_CLONE={clone!r}: neither origin/master nor master resolves; unread is not empty"
+    newer = run_git(clone, "show", f"{tip}:{meta['path']}")
+    assert newer is not None, f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} does not read {meta['path']}; unread is not empty"
+    history = run_git(clone, "log", "--reverse", "--format=commit %H", "-p", "--unified=0", "--no-color", "--no-ext-diff",
+                      "--no-textconv", tip, "--", meta["path"])
+    assert history is not None, f"FACTORY_BUS_CLONE={clone!r}: the history of {meta['path']} at {tip[:12]} does not read"
+    derived = bus_first_added(history, mod._JS_WS_CHARS)
+    wrong = {k: (v["first_in"], derived.get(k)) for k, v in cards.items() if derived.get(k) != v["first_in"]}
+    assert not wrong, f"fixture first_in is not the commit that first added the card on the clone (fixture, clone): {wrong}"
+    newer_cards, newer_keys = bus_card_keys(newer, mod._JS_WS_CHARS)
+    for card_id, keys in newer_cards.items():
+        entry = cards.setdefault(card_id, {"keys": [], "first_in": derived.get(card_id)})
+        entry["keys"] += [k for k in keys if k not in entry["keys"]]
+    return cards, all_keys | newer_keys, tip, None
 
 
-def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str],
-                             clone: str = "") -> list[str]:
+def _key_at(mod, repo: Path, sha: str, path: str) -> str | None:
+    """The idempotency key the drain would have rendered for `path` as committed at `sha`, or None if it does not read there."""
+    rc, text, _err, lone_cr = mod.git_show_item_text(repo, f"{sha}:{path}")
+    if rc != 0:
+        return None
+    try:
+        item = mod.parse_item(text if text.endswith("\n") else text + "\n", lone_cr)
+    except mod.Refusal:
+        return None
+    src = item["meta"]["source_commit"]
+    if src == "PENDING":
+        src = mod.added_in(repo, sha, path) or "PENDING"
+    return mod.idempotency_key(src, item["meta"]["target"], item["body"])
+
+
+def _key_changed_since(mod, repo: Path, ref: str, path: str, key: str, since: int) -> str | None:
+    """Why `path`'s key on `ref` is not known to have held since `since` (unix time), or None: every commit touching it after
+    `since`, and the newest one at or before it, must render `key`. A key that held throughout means any publication after the
+    snapshot carried it, so the drain would skip the item (the bus has its key)."""
+    rows = [r.split() for r in mod.git(repo, "log", "--format=%H %ct", ref, "--", path).splitlines() if r.strip()]
+    commits = [(sha, int(ct)) for sha, ct in rows]
+    before = max((c for c in commits if c[1] <= since), key=lambda c: c[1], default=None)
+    for sha, _ct in [c for c in commits if c[1] > since] + ([before] if before else []):
+        if _key_at(mod, repo, sha, path) != key:
+            return f"its key at {sha[:12]} is not {key}"
+    return None
+
+
+def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str], *,
+                             retired: dict[str, tuple[str, tuple[str, ...]]], snapshot_ct: int | None,
+                             clone: str = "", tip: str = "") -> list[str]:
     """Each committed cards item on `ref` the drain would refuse as a duplicate card id, named: an id two cards share (in two
     items or one), or an item with no `published_as` whose key is not on the bus while one of its ids is (the drain would append
-    it again). A `published_as` must name the bus commit that added every id the item carries (first_in; A2), or, for a card
-    newer than the fixture, pass the drain's own verify_published_as on the clone. Unparseable items are other tests' business."""
+    it again). A `published_as` is admitted only on an item `retired` lists with that exact claim and id list (B1), and must name
+    the bus commit that first added EVERY id the item carries (first_in, fixture or clone-derived; A2, B3, B4); an unknown first_in
+    is refused, never skipped. Offline (`snapshot_ct` set), an item whose ids the fixture lacks and whose key changed after the
+    snapshot is FRESHNESS_UNKNOWN (B2): the bus may have published it since. Unparseable items are other tests' business."""
     seen: dict[str, str] = {}
     problems: list[str] = []
-    tip = ""
-    if clone:
-        tip = (subprocess.run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", "origin/master"], capture_output=True, text=True).stdout.strip()
-               or subprocess.run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", "master"], capture_output=True, text=True).stdout.strip())
+    if snapshot_ct is not None:
+        shallow = mod.git(repo, "rev-parse", "--is-shallow-repository")
+        assert shallow == "false", f"{repo} is a shallow clone ({shallow!r}): an item's history is unknown, not unchanged"
     for it in mod.load_outbox_items(repo, ref):
         if "error" in it or it["item"]["meta"]["target"] != mod.CARDS_TARGET:
             continue
@@ -1881,11 +1976,16 @@ def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict],
             seen.setdefault(card_id, it["path"])
         claim = item["meta"].get("published_as")
         if claim:
+            if retired.get(it["path"]) != (claim, tuple(ids)):
+                problems.append(f"PUBLISHED_AS_NOT_A_LISTED_RETIREMENT {it['path']} claims {claim} for {ids}: published_as is admitted "
+                                f"only on an item RETIRED_CARDS lists with that claim and those ids")
             for card_id in ids:
                 first_in = on_bus.get(card_id, {}).get("first_in")
                 if card_id not in on_bus:
                     problems.append(f"PUBLISHED_AS_ID_NOT_ON_BUS [{card_id}] {it['path']} (refresh {BUS_CARD_IDS_FIXTURE.name} if it is newer)")
-                elif first_in and claim != first_in:
+                elif first_in is None:
+                    problems.append(f"PUBLISHED_AS_FIRST_ADDITION_UNKNOWN [{card_id}] {it['path']}: no commit on the bus history adds it")
+                elif claim != first_in:
                     problems.append(f"PUBLISHED_AS_NOT_THE_PUBLISHING_COMMIT [{card_id}] {it['path']} claims {claim}; the bus added it in {first_in}")
             if tip:
                 why = mod.verify_published_as(Path(clone), tip, item)
@@ -1899,6 +1999,11 @@ def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict],
             if card_id in on_bus:
                 problems.append(f"CARD_ID_ALREADY_ON_BUS [{card_id}] {it['path']} key={key} (bus keys {on_bus[card_id]['keys']}): the drain "
                                 f"would append it again and the bus validator refuses a duplicate card id")
+        if snapshot_ct is not None and ids and not any(i in on_bus for i in ids):
+            why = _key_changed_since(mod, repo, ref, it["path"], key, snapshot_ct - BUS_SNAPSHOT_SKEW_SEC)
+            if why is not None:
+                problems.append(f"CARD_FRESHNESS_UNKNOWN {ids} {it['path']}: {why}, after the fixture's snapshot; the bus may have "
+                                f"published it since. Set FACTORY_BUS_CLONE, or refresh {BUS_CARD_IDS_FIXTURE.name}")
     return problems
 
 
@@ -1906,8 +2011,10 @@ def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds():
     """Guard of DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1: the drain's duplicate-card-id refusal, run over the committed
     doctrine-outbox/ tree (HEAD) against the bus's card ids. RED on a2469c5c (three edited, already-published cards)."""
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
-    on_bus, bus_keys = _bus_cards_on_record(mod)
-    problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, os.environ.get("FACTORY_BUS_CLONE", ""))
+    clone = os.environ.get("FACTORY_BUS_CLONE", "")
+    on_bus, bus_keys, tip, snapshot_ct = _bus_cards_on_record(mod, clone=clone)
+    problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, retired=RETIRED_CARDS,
+                                        snapshot_ct=snapshot_ct, clone=clone, tip=tip)
     assert not problems, "\n".join(problems)
 
 
@@ -1921,18 +2028,106 @@ def test_the_card_id_readers_match_the_bus_validator_on_adversary_inputs():
     assert cards == {"mlv-app/feff-probe": ["d210bb12bedccd54"]} and keys == {"d210bb12bedccd54"}
     assert card_ids("## mlv-app/new-first\nrule: a\n## mlv-app/one-config-driven-doctrine-outbox-exercise-3\nrule: b\n", ws) == [
         "mlv-app/new-first", "mlv-app/one-config-driven-doctrine-outbox-exercise-3"]
-    meta = json.loads(BUS_CARD_IDS_FIXTURE.read_text(encoding="utf-8"))
-    pinned_text = "\n".join(f"## {cid}\n" + "".join(f"- **Outbox:** outbox:{k} mlv-app:0\n" for k in v["keys"]) for cid, v in meta["cards"].items())
-    fake_meta = {**meta, "sha256_lf": hashlib.sha256(pinned_text.encode("utf-8")).hexdigest()}
-    reads = {meta["bus_sha"]: pinned_text}
+    meta = load_bus_card_ids_fixture()
+    fake_meta, bus = _fake_bus(meta)
     with pytest.raises(AssertionError, match="neither origin/master nor master"):
-        _bus_cards_on_record(mod, fake_meta, "clone", lambda _c, rev, _p: reads.get(rev))
-    reads["origin/master"] = pinned_text + "\n## mlv-app/new-first\nrule: a\n"
-    on_bus, _keys = _bus_cards_on_record(mod, fake_meta, "clone", lambda _c, rev, _p: reads.get(rev))
-    assert on_bus["mlv-app/new-first"] == {"keys": [], "first_in": None}
-    for bad in ({"bus_sha": ""}, {"path": "TRAPS.md"}, {"sha256_lf": None}):
+        _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    bus.tip_text = bus.pinned + "\n## mlv-app/new-first\nrule: a\n"
+    bus.history += f"commit {'f' * 40}\n+## mlv-app/new-first\n"
+    on_bus, _keys, tip, snapshot_ct = _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    assert on_bus["mlv-app/new-first"] == {"keys": [], "first_in": "f" * 40} and tip == bus.tip and snapshot_ct is None
+    for bad in ({"bus_sha": ""}, {"path": "TRAPS.md"}, {"sha256_lf": None}, {"bus_committed_at": "1797409026"}, {"bus_committed_at": None}):
         with pytest.raises(AssertionError):
             _bus_cards_on_record(mod, {**meta, **bad}, "")
+
+
+class _FakeBus:
+    """A bus clone as _bus_cards_on_record reads it through its run_git seam: the cards file at bus_sha and at the tip, bus_sha's
+    commit time, the tip ref, and `git log -p` of the file."""
+
+    def __init__(self, meta: dict, pinned: str, history: str):
+        self.meta, self.pinned, self.history = meta, pinned, history
+        self.tip, self.tip_text, self.ct = "9" * 40, None, str(meta["bus_committed_at"])
+
+    def __call__(self, _clone: str, *args: str) -> str | None:
+        if args[:2] == ("show", "-s"):
+            return self.ct if args[-1] == self.meta["bus_sha"] else None
+        if args[0] == "show":
+            return {f"{self.meta['bus_sha']}:{self.meta['path']}": self.pinned,
+                    f"{self.tip}:{self.meta['path']}": self.tip_text}.get(args[1])
+        if args[0] == "rev-parse":
+            return self.tip + "\n" if self.tip_text is not None and args[-1] == "origin/master^{commit}" else None
+        if args[0] == "log":
+            return self.history if self.tip_text is not None and self.tip in args else None
+        raise AssertionError(f"unexpected bus read {args}")
+
+
+def _fake_bus(meta: dict) -> tuple[dict, _FakeBus]:
+    """A manifest and a fake bus that agree with it: every fixture card, its keys, and a history adding each in its first_in."""
+    pinned = "\n".join(f"## {cid}\n" + "".join(f"- **Outbox:** outbox:{k} mlv-app:0\n" for k in v["keys"]) for cid, v in meta["cards"].items())
+    history = "".join(f"commit {v['first_in']}\n+## {cid}\n" for cid, v in meta["cards"].items())
+    fake_meta = {**meta, "sha256_lf": hashlib.sha256(pinned.encode("utf-8")).hexdigest()}
+    return fake_meta, _FakeBus(fake_meta, pinned, history)
+
+
+EX3 = "mlv-app/one-config-driven-doctrine-outbox-exercise-3"
+MF1 = "mlv-app/one-config-driven-doctrine-outbox-markup-forms-1"
+
+
+def test_the_fixture_is_refused_unless_its_bytes_are_the_pinned_ones():
+    """Sol r1 B3 offline: the fixture with exercise-3's first_in rewritten to 918e8e40 (a real bus commit that did not add it),
+    or with an all-zero sha256_lf, is refused before any check reads it; the shipped bytes load."""
+    raw = BUS_CARD_IDS_FIXTURE.read_bytes()
+    assert load_bus_card_ids_fixture(raw)["cards"][EX3]["first_in"] == "b9a45a7421924ae1557e03067abc82c8de217f91"
+    false_first = raw.replace(b"b9a45a7421924ae1557e03067abc82c8de217f91", b"918e8e40316c84b47b77464e322927f824c12d7e", 1)
+    zero_digest = re.sub(rb'"sha256_lf": "[0-9a-f]{64}"', b'"sha256_lf": "' + b"0" * 64 + b'"', raw)
+    for bad in (false_first, zero_digest):
+        assert bad != raw
+        with pytest.raises(AssertionError, match="not the pinned BUS_CARD_IDS_FIXTURE_SHA256"):
+            load_bus_card_ids_fixture(bad)
+
+
+def test_a_clone_re_derives_every_first_in_and_refuses_a_false_one():
+    """Sol r1 B3 with a clone: the fixture and the claim both naming the later tip 74c7b9df for exercise-3 are refused, because the
+    clone's own history adds the card in b9a45a74; a bus_committed_at that is not bus_sha's commit time is refused too."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    cards = {**meta["cards"], EX3: {**meta["cards"][EX3], "first_in": "74c7b9dfa25b8902a6a8494cc0452f001f275be4"}}
+    fake_meta, bus = _fake_bus({**meta, "cards": cards})
+    bus.tip_text = bus.pinned
+    bus.history = bus.history.replace("commit 74c7b9dfa25b8902a6a8494cc0452f001f275be4\n", "commit b9a45a7421924ae1557e03067abc82c8de217f91\n")
+    with pytest.raises(AssertionError, match="fixture first_in is not the commit that first added the card"):
+        _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    good_meta, good = _fake_bus(meta)
+    good.tip_text = good.pinned
+    assert _bus_cards_on_record(mod, good_meta, "clone", good)[0][EX3]["first_in"] == "b9a45a7421924ae1557e03067abc82c8de217f91"
+    good.ct = str(meta["bus_committed_at"] + 1)
+    with pytest.raises(AssertionError, match="bus_committed_at"):
+        _bus_cards_on_record(mod, good_meta, "clone", good)
+
+
+def test_bus_first_added_reads_the_oldest_heading_row_of_the_file_history():
+    """The derivation B3/B4 rest on: the first commit whose diff adds a `## ` row for the id, the row JS-trimmed; a later re-add,
+    a removed row, a `+++` header and a context row are not additions."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    log = (f"commit {'1' * 40}\ndiff --git a/c.md b/c.md\n+++ b/c.md\n@@ -0,0 +1,2 @@\n+## mlv-app/a﻿\n+rule: x\n"
+           f"commit {'2' * 40}\n-## mlv-app/a\n+## mlv-app/b\n"
+           f"commit {'3' * 40}\n+## mlv-app/a\n ## mlv-app/c\n")
+    assert bus_first_added(log, mod._JS_WS_CHARS) == {"mlv-app/a": "1" * 40, "mlv-app/b": "2" * 40}
+
+
+def test_the_bus_git_reads_drop_every_inherited_git_variable(tmp_path, monkeypatch):
+    """Sol r1 T-01: GIT_TRACE2_EVENT, GIT_DIR and any other GIT_* in the environment reach no bus read: the read runs in the
+    clone it names and no trace file appears."""
+    clone = tmp_path / "bus"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(clone)], check=True, capture_output=True, text=True)
+    trace = tmp_path / "trace2.json"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nowhere"))
+    monkeypatch.setenv("GIT_TRACE", str(tmp_path / "trace.txt"))
+    assert not [k for k in _bus_git_env() if k.upper().startswith("GIT_")]
+    assert (_bus_git(str(clone), "rev-parse", "--git-dir") or "").strip() == ".git"
+    assert not trace.exists() and not (tmp_path / "trace.txt").exists()
 
 
 def test_the_card_id_check_names_each_way_a_drain_would_duplicate_a_card(tmp_path):
@@ -1957,8 +2152,11 @@ def test_the_card_id_check_names_each_way_a_drain_would_duplicate_a_card(tmp_pat
     on_bus = {f"{mod.PROJECT}/sent-card": {"keys": [key], "first_in": "a" * 40}, f"{mod.PROJECT}/other": {"keys": ["0" * 16], "first_in": "c" * 40}}
     bus_keys = {key, "0" * 16}
 
-    def codes() -> list[str]:
-        return [p.split(" [")[0].split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, bus_keys)]
+    retired = {sent: ("a" * 40, (f"{mod.PROJECT}/sent-card",))}
+
+    def codes(snapshot_ct: int | None = None) -> list[str]:
+        return [p.split(" [")[0].split(" ")[0] for p in tracked_card_id_problems(
+            mod, project, "HEAD", on_bus, bus_keys, retired=retired, snapshot_ct=snapshot_ct)]
 
     assert codes() == []
 
@@ -1971,14 +2169,65 @@ def test_the_card_id_check_names_each_way_a_drain_would_duplicate_a_card(tmp_pat
 
     git(project, "rm", "-q", f"{cfg['outbox_dir']}/20261002-reuse.md")
     commit(project, {f"{cfg['outbox_dir']}/20261003-claim.md": card("never-sent", "", "b" * 40)}, "claim\n")
-    assert codes() == ["PUBLISHED_AS_ID_NOT_ON_BUS"]
+    assert codes() == ["PUBLISHED_AS_NOT_A_LISTED_RETIREMENT", "PUBLISHED_AS_ID_NOT_ON_BUS"]
 
     # A2: a claim naming a real bus commit that is not the one that added the card is named.
     git(project, "rm", "-q", f"{cfg['outbox_dir']}/20261003-claim.md")
     commit(project, {sent: card("sent-card", " (edited after it was sent)", "c" * 40)}, "wrong claim\n")
-    assert codes() == ["PUBLISHED_AS_NOT_THE_PUBLISHING_COMMIT"]
+    assert codes() == ["PUBLISHED_AS_NOT_A_LISTED_RETIREMENT", "PUBLISHED_AS_NOT_THE_PUBLISHING_COMMIT"]
 
     # A1: a second card heading in one item body, naming an id the bus holds, is read too.
     commit(project, {sent: card("sent-card", " (edited after it was sent)", "a" * 40),
                      f"{cfg['outbox_dir']}/20261004-two.md": card("new-first", f"\n## {mod.PROJECT}/other\nrule: b")}, "two cards\n")
     assert codes() == ["CARD_ID_ALREADY_ON_BUS"]
+    git(project, "rm", "-q", f"{cfg['outbox_dir']}/20261004-two.md")
+    commit(project, {}, "drop two\n")
+
+    # Sol r1 B1: a fourth, unrelated item whose claim IS the commit that added its id is still refused: only `retired` may claim.
+    probe = f"{cfg['outbox_dir']}/20261216-review-probe.md"
+    commit(project, {probe: card("other", " (a different rule)", "c" * 40)}, "probe\n")
+    assert codes() == ["PUBLISHED_AS_NOT_A_LISTED_RETIREMENT"]
+    git(project, "rm", "-q", probe)
+    commit(project, {}, "drop probe\n")
+
+    # Sol r1 B4: a listed item carrying two headings is checked heading by heading; the second card's own first addition is not
+    # the claim, and a card with no known first addition (a clone that found no adding commit) is refused, never skipped.
+    on_bus[f"{mod.PROJECT}/second"] = {"keys": ["1" * 16], "first_in": "e" * 40}
+    commit(project, {sent: card("sent-card", f" (edited after it was sent)\n## {mod.PROJECT}/second\nrule: b", "a" * 40)}, "two\n")
+    retired[sent] = ("a" * 40, (f"{mod.PROJECT}/sent-card", f"{mod.PROJECT}/second"))
+    assert codes() == ["PUBLISHED_AS_NOT_THE_PUBLISHING_COMMIT"]
+    on_bus[f"{mod.PROJECT}/second"]["first_in"] = None
+    on_bus[f"{mod.PROJECT}/sent-card"]["first_in"] = None
+    assert codes() == ["PUBLISHED_AS_FIRST_ADDITION_UNKNOWN", "PUBLISHED_AS_FIRST_ADDITION_UNKNOWN"]
+
+
+def test_offline_a_card_whose_key_changed_after_the_snapshot_is_freshness_unknown(tmp_path):
+    """Sol r1 B2: offline, the fixture cannot see a card the bus acquired after its snapshot. A tracked card with no
+    published_as whose id the fixture lacks is clean while its key has held since the snapshot (any later publication carried
+    that key, so the drain skips it), and CARD_FRESHNESS_UNKNOWN once its body changed after the snapshot. A fixture refreshed
+    after the edit, or a clone (snapshot_ct None), clears it."""
+    cfg = json.loads((REPO_ROOT / "doctrine-outbox.config.json").read_text(encoding="utf-8"))
+    project = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(project)], check=True, capture_output=True, text=True)
+    commit(project, {cfg["tool_rel"]: "# the tool\n", "doctrine-outbox.config.json": json.dumps(cfg),
+                     f"{cfg['outbox_dir']}/README.md": "# outbox\n"}, "init\n")
+    mod = load_tool(project / "doctrine-outbox.config.json")
+    path = f"{cfg['outbox_dir']}/20261216-new-first.md"
+    head = f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n---\n## {mod.PROJECT}/new-first\n"
+    commit(project, {path: head + "rule: a rule.\n"}, "file it\n")
+    added = int(git(project, "show", "-s", "--format=%ct", "HEAD"))
+    on_bus = {f"{mod.PROJECT}/other": {"keys": ["0" * 16], "first_in": "c" * 40}}
+
+    def codes(snapshot_ct: int | None) -> list[str]:
+        return [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, {"0" * 16}, retired={},
+                                                                  snapshot_ct=snapshot_ct)]
+
+    old_snapshot = added - 30 * 86400
+    assert codes(old_snapshot) == []
+    commit(project, {path: head + "rule: a different body.\n"}, "edit it\n")
+    assert codes(old_snapshot) == ["CARD_FRESHNESS_UNKNOWN"]
+    assert codes(added + 30 * 86400) == []
+    assert codes(None) == []
+    # an id the fixture DOES hold is the duplicate itself, named once and not as freshness
+    on_bus[f"{mod.PROJECT}/new-first"] = {"keys": ["2" * 16], "first_in": "d" * 40}
+    assert codes(old_snapshot) == ["CARD_ID_ALREADY_ON_BUS"]
