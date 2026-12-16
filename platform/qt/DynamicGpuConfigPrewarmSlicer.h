@@ -144,9 +144,10 @@ public:
         const auto pastBudget = [&]() {
             return playing && ( clock() - sliceStart ) >= budgetMs;
         };
-        if( m_hasPending && ( totalFrames <= 0 || m_seen.size() > maxTuples ) )
+        if( m_hasPending && ( m_pendingFrame >= totalFrames || m_seen.size() > maxTuples ) )
         {
-            // The bounds of this call exclude the pending tuple (adversary r2 pass 3, A5): drop it unbuilt and unvisited.
+            // The bounds of this call exclude the pending tuple (its frame, or the tuple cap; adversary r2 pass 3, A5 and pass 4,
+            // A6): drop it unbuilt and unvisited.
             m_seen.erase( tupleKey( m_pending ) );
             m_hasPending = false;
         }
@@ -182,6 +183,7 @@ public:
             if( pastBudget() )
             {
                 m_pending = t;
+                m_pendingFrame = m_nextFrame - 1;
                 m_hasPending = true;
                 stoppedByBudget = true;
                 break;
@@ -241,6 +243,7 @@ private:
     bool m_active = false;
     bool m_hasPending = false; // evaluated past the budget, not built yet: the next call builds it first
     Tuple m_pending;
+    int m_pendingFrame = 0;    // the frame the pending tuple was evaluated for
     uint64_t m_digest = 0;
     uint64_t m_epoch = 0;
     int m_nextFrame = 0;

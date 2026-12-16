@@ -5507,7 +5507,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
     ++m_dynamicGpuConfigCacheEpoch;
-    abandonDynamicGpuConfigPrewarmPass();
+    abandonDynamicGpuConfigPrewarmPass( false );
 
     logInteractionEvent(
         QStringLiteral("clip_lifecycle.free"),
@@ -8990,6 +8990,11 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     if( !dynamicPrewarmContinuedThisDraw && m_dynamicGpuConfigPrewarmSlicer.active() )
     {
         prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::Draw, false );
+    }
+    // Prewarm records that waited while playing are written by the first paused draw (adversary r2 pass 4, A2).
+    if( !ui->actionPlay->isChecked() && !m_dynamicGpuConfigPrewarmDeferredRecords.empty() )
+    {
+        flushDynamicGpuConfigPrewarmRecords();
     }
     if( playbackProcessingSelected
      && !m_renderThreadUsingGpuPreviewProcessing
@@ -19526,7 +19531,7 @@ void MainWindow::deleteSession()
     m_lookAssistAnalysisCache.clear();
     m_dynamicGpuConfigCache.clear();
     ++m_dynamicGpuConfigCacheEpoch;
-    abandonDynamicGpuConfigPrewarmPass();
+    abandonDynamicGpuConfigPrewarmPass( false );
     m_dynamicGpuConfigCachePrewarmedDigest = 0;
     //Clear the memory
     m_pModel->clear();
@@ -26670,19 +26675,34 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
 }
 
-// The pass record is formatted here and WRITTEN off the GUI thread (adversary r2 pass 3, A2): the crash-forensics sink appends
-// and flushes a file under a mutex (CrashForensics.cpp writeLogLine), which a slow log share would otherwise add to the bounded
-// prewarm call. One worker keeps the records in order; ~MainWindow waits for any still queued.
-void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes )
+// No prewarm record is written inside the bounded prewarm call while Play is checked (adversary r2 pass 3, A2 and pass 4, A2): the
+// crash-forensics sink appends and flushes a file under one mutex (CrashForensics.cpp writeLogLine), so neither a synchronous
+// append nor a worker holding that mutex may run while playing. The records wait in a bounded list and are written, in order, by
+// the first call that is not playing: a paused draw (drawFrame), a not-playing prewarm call, or a lifecycle end of the cache.
+void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes, bool deferWhilePlaying )
 {
-    if( passes.empty() ) return;
-    if( m_dynamicGpuConfigPrewarmLogPool.maxThreadCount() != 1 )
+    static constexpr size_t kMaxDeferredRecords = 64;
+    if( deferWhilePlaying && ui->actionPlay->isChecked() )
     {
-        m_dynamicGpuConfigPrewarmLogPool.setMaxThreadCount( 1 );
+        for( const dynamic_prewarm::PassStats &pass : passes )
+        {
+            if( m_dynamicGpuConfigPrewarmDeferredRecords.size() < kMaxDeferredRecords ) m_dynamicGpuConfigPrewarmDeferredRecords.push_back( pass );
+            else ++m_dynamicGpuConfigPrewarmDroppedRecords;
+        }
+        return;
     }
-    for( const dynamic_prewarm::PassStats &pass : passes )
+    m_dynamicGpuConfigPrewarmDeferredRecords.insert( m_dynamicGpuConfigPrewarmDeferredRecords.end(), passes.begin(), passes.end() );
+    flushDynamicGpuConfigPrewarmRecords();
+}
+
+void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
+{
+    std::vector<dynamic_prewarm::PassStats> records;
+    records.swap( m_dynamicGpuConfigPrewarmDeferredRecords );
+    for( const dynamic_prewarm::PassStats &pass : records )
     {
-        const QString details =
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.prewarm"),
             QStringLiteral("site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8")
                 .arg( QString::fromLatin1( dynamic_prewarm::siteName( pass.site ) ) )
                 .arg( bool01( pass.playing ) )
@@ -26691,10 +26711,14 @@ void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_pre
                 .arg( pass.slices )
                 .arg( pass.totalMs, 0, 'f', 3 )
                 .arg( pass.maxSliceMs, 0, 'f', 3 )
-                .arg( bool01( pass.done ) );
-        m_dynamicGpuConfigPrewarmLogPool.start( [details]() {
-            logInteractionEvent( QStringLiteral("look_assist.dynamic.prewarm"), details );
-        } );
+                .arg( bool01( pass.done ) ) );
+    }
+    if( m_dynamicGpuConfigPrewarmDroppedRecords > 0 )
+    {
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.prewarm_records_dropped"),
+            QStringLiteral("count=%1").arg( m_dynamicGpuConfigPrewarmDroppedRecords ) );
+        m_dynamicGpuConfigPrewarmDroppedRecords = 0;
     }
 }
 
@@ -26728,6 +26752,16 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
         return;
     }
     const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+    // A base config that is not enabled (classic CPU route, or settings the GPU preview does not support) keys every cache entry
+    // on the preview-invalidation generation (computeDynamicBaseConfigDigest's fallback), and timerFrameEvent moves that generation
+    // before every frame-changed draw, the sampler's own refresh and the Stop redraw included: dynamicOverrideCacheEntry then drops
+    // the whole cache on its first lookup. No prewarmed entry can outlive the next draw there, so no pass starts or continues; the
+    // base walked the whole curve (~900 ms on the GUI thread) only for that draw to discard it (adversary r2 pass 4, A1).
+    if( !baseCfg.enabled )
+    {
+        abandonDynamicGpuConfigPrewarmPass();
+        return;
+    }
     const uint64_t baseGen = computeDynamicBaseConfigDigest(
         baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
     uint64_t curveAndBaseDigest = baseGen ^ ( static_cast<uint64_t>( m_activeDynamicLookCurve.keyframes.size() ) * 0x9E3779B97F4A7C15ULL );
@@ -26804,7 +26838,7 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
             return built;
         },
         [&prewarmElapsedMs]() { return prewarmElapsedMs(); } );
-    logDynamicGpuConfigPrewarmPasses( step.endedPasses );
+    logDynamicGpuConfigPrewarmPasses( step.endedPasses, true );
     if( step.passComplete )
     {
         m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;

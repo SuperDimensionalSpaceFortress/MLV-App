@@ -1366,7 +1366,7 @@ private:
         m_activeDynamicLookReceipt = nullptr;
         m_dynamicGpuConfigCache.clear();
         ++m_dynamicGpuConfigCacheEpoch;
-        abandonDynamicGpuConfigPrewarmPass();
+        abandonDynamicGpuConfigPrewarmPass( false );
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
@@ -2297,13 +2297,17 @@ private:
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
         int exposure, int temperature, int tint, bool *builtOut = nullptr );
     void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
-    void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes );
-    // Writes the look_assist.dynamic.prewarm records off the GUI thread, in order (one worker); its destructor waits for them.
-    QThreadPool m_dynamicGpuConfigPrewarmLogPool;
-    // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away.
-    void abandonDynamicGpuConfigPrewarmPass( void )
+    // deferWhilePlaying=true (inside the bounded prewarm call): while Play is checked the records only join
+    // m_dynamicGpuConfigPrewarmDeferredRecords; otherwise they are written now, after any that waited, in order.
+    void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes, bool deferWhilePlaying );
+    void flushDynamicGpuConfigPrewarmRecords( void );
+    std::vector<dynamic_prewarm::PassStats> m_dynamicGpuConfigPrewarmDeferredRecords;
+    int m_dynamicGpuConfigPrewarmDroppedRecords = 0; // past the list's bound while playing; reported by the next flush
+    // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away;
+    // the lifecycle ends of the cache (clip free, New Session, receipt reset) pass false and write at once.
+    void abandonDynamicGpuConfigPrewarmPass( bool deferWhilePlaying = true )
     {
-        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
+        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset(), deferWhilePlaying );
     }
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;

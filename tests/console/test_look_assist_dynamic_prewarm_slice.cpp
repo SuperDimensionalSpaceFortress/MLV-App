@@ -437,6 +437,35 @@ TEST(LookAssistDynamic, PrewarmPendingTupleHonoursTheFrameAndTupleBounds)
         ASSERT_EQ( 0, r.endedPasses[0].built );
         ASSERT_EQ( 0, r.endedPasses[0].tuples );
     }
+    // Adversary r2 pass 4, A6, its literal input: cap 2, budget 6; the first call (2 frames) builds frame 0 for free and evaluates
+    // a distinct frame 1 in 7 ms (pending, cursor at 2). The next call has totalFrames=1: frame 1 is outside it, so its tuple is
+    // not built although the tuple count is below the cap.
+    {
+        Slicer slicer;
+        double nowMs = 0.0;
+        std::vector<int> builtFrames;
+        const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+        const Slicer::TupleAt tupleAt = [&nowMs]( int frame ) {
+            if( frame == 1 ) nowMs += 7.0;
+            Tuple t;
+            t.exposure = frame * 10;
+            t.temperature = 5000;
+            t.tint = 0;
+            return t;
+        };
+        const Slicer::Build build = [&builtFrames]( const Tuple &t ) {
+            builtFrames.push_back( t.exposure / 10 );
+            return true;
+        };
+        ASSERT_FALSE( slicer.step( 0xE1E1u, 1u, Site::Draw, true, 2, 2, 6.0, tupleAt, build, clock ).passComplete );
+        ASSERT_EQ( static_cast<size_t>( 1 ), builtFrames.size() );
+        const StepResult r = slicer.step( 0xE1E1u, 1u, Site::Draw, true, 1, 2, 6.0, tupleAt, build, clock );
+        ASSERT_TRUE( r.passComplete );
+        ASSERT_EQ( static_cast<size_t>( 1 ), builtFrames.size() );
+        ASSERT_EQ( 0, builtFrames[0] );
+        ASSERT_EQ( 1, r.endedPasses[0].tuples );
+        ASSERT_EQ( 1, r.endedPasses[0].built );
+    }
 }
 
 TEST(LookAssistDynamic, PrewarmSlicesInterleavedWithRenderLookupsKeepTheOnePassResidency)

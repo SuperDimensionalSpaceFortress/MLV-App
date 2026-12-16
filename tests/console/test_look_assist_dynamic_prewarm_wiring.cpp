@@ -15,8 +15,26 @@ namespace
 {
 
 // C++ source with // and /* */ comments removed (each replaced by one space; newlines kept). String, character and raw string
-// literals are copied as they are, so a "//" inside a literal is not taken for a comment.
+// literals are copied as they are, so a "//" inside a literal is not taken for a comment; blankLiterals=true then replaces
+// every character between a literal's delimiters with a space (same length), so code text quoted in a literal is not code either
+// (adversary r2 pass 4, A7). Both views have the same length and offsets.
+QString stripPrewarmWiringComments(const QString & source, bool blankLiterals);
+
+QString blankLiteralBody(const QString & literal, int openLen, int closeLen)
+{
+    QString out = literal;
+    for (int k = openLen; k < out.size() - closeLen; ++k) {
+        if (out.at(k) != QLatin1Char('\n')) out[k] = QLatin1Char(' ');
+    }
+    return out;
+}
+
 QString stripPrewarmWiringComments(const QString & source)
+{
+    return stripPrewarmWiringComments(source, false);
+}
+
+QString stripPrewarmWiringComments(const QString & source, bool blankLiterals)
 {
     QString out;
     out.reserve(source.size());
@@ -47,27 +65,25 @@ QString stripPrewarmWiringComments(const QString & source)
                 const QString closer = QLatin1Char(')') + source.mid(i + 2, open - (i + 2)) + QLatin1Char('"');
                 const int close = source.indexOf(closer, open + 1);
                 const int end = (close < 0) ? n : close + closer.size();
-                out += source.mid(i, end - i);
+                const QString literal = source.mid(i, end - i);
+                const int closeLen = (close < 0) ? 0 : closer.size();
+                out += blankLiterals ? blankLiteralBody(literal, open + 1 - i, closeLen) : literal;
                 i = end;
                 continue;
             }
         }
         if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
             const QChar quote = c;
-            out += c;
+            const int start = i;
             ++i;
             while (i < n && source.at(i) != quote && source.at(i) != QLatin1Char('\n')) {
-                if (source.at(i) == QLatin1Char('\\') && i + 1 < n) {
-                    out += source.at(i);
-                    ++i;
-                }
-                out += source.at(i);
+                if (source.at(i) == QLatin1Char('\\') && i + 1 < n) ++i;
                 ++i;
             }
-            if (i < n) {
-                out += source.at(i);
-                ++i;
-            }
+            const bool closed = i < n && source.at(i) == quote;
+            if (closed) ++i;
+            const QString literal = source.mid(start, i - start);
+            out += blankLiterals ? blankLiteralBody(literal, 1, closed ? 1 : 0) : literal;
             continue;
         }
         out += c;
@@ -76,14 +92,26 @@ QString stripPrewarmWiringComments(const QString & source)
     return out;
 }
 
-QString readPrewarmWiringFile(const QString & relativePath)
+QString readPrewarmWiringRaw(const QString & relativePath)
 {
     const QString path = repo_file_path(relativePath);
     ASSERT_FALSE(path.isEmpty());
     QFile file(path);
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
     QTextStream stream(&file);
-    return stripPrewarmWiringComments(stream.readAll());
+    return stream.readAll();
+}
+
+// Code only: comments stripped, literal bodies blanked. Every structural check (calls, clears, conditions) reads this view.
+QString readPrewarmWiringFile(const QString & relativePath)
+{
+    return stripPrewarmWiringComments(readPrewarmWiringRaw(relativePath), true);
+}
+
+// Comments stripped, literals kept: only for checks ON a literal (event names, the telemetry format), at the same offsets.
+QString readPrewarmWiringLiterals(const QString & relativePath)
+{
+    return stripPrewarmWiringComments(readPrewarmWiringRaw(relativePath), false);
 }
 
 QString prewarmWiringBody(const QString & source, const QString & signature, const QString & nextSignature)
@@ -123,6 +151,21 @@ TEST(LookAssistDynamic, PrewarmWiringReadsCodeOnly)
     ASSERT_TRUE(commented.contains(QStringLiteral("R\"d(// kept)d\"")));
     ASSERT_TRUE(commented.contains(QStringLiteral("b();")));
     ASSERT_EQ(6, static_cast<int>(commented.count(QLatin1Char('\n'))));
+
+    // Adversary r2 pass 4, A7, its literal input: a call quoted in a string literal is not a call in the code view; the literal
+    // view keeps it, at the same offsets.
+    const QString quoted = QStringLiteral(
+        "x();\n(void) \"prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::SampleComplete, true );\";\n"
+        "c = '\\''; r = R\"q(m_dynamicGpuConfigCache.clear();)q\"; y();\n");
+    const QString code = stripPrewarmWiringComments(quoted, true);
+    const QString literals = stripPrewarmWiringComments(quoted, false);
+    ASSERT_FALSE(code.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
+    ASSERT_EQ(0, static_cast<int>(code.count(prewarmCacheClearRe())));
+    ASSERT_TRUE(code.contains(QStringLiteral("x();")));
+    ASSERT_TRUE(code.contains(QStringLiteral("y();")));
+    ASSERT_TRUE(literals.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
+    ASSERT_EQ(literals.size(), code.size());
+    ASSERT_EQ(literals.indexOf(QStringLiteral("y();")), code.indexOf(QStringLiteral("y();")));
 }
 
 TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
@@ -147,7 +190,14 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
         "stepFrom\\(\\s*0\\.0,\\s*curveAndBaseDigest,\\s*m_dynamicGpuConfigCacheEpoch,\\s*site,\\s*playing,"))));
     ASSERT_TRUE(prewarm.contains(QStringLiteral("dynamic_prewarm::kSliceBudgetMs,")));
-    ASSERT_TRUE(prewarm.contains(QStringLiteral("logDynamicGpuConfigPrewarmPasses( step.endedPasses );")));
+    ASSERT_TRUE(prewarm.contains(QStringLiteral("logDynamicGpuConfigPrewarmPasses( step.endedPasses, true );")));
+    // r2 pass 4, A1: a base config that is not enabled keys the cache on the preview-invalidation generation, which every
+    // frame-changed draw moves (timerFrameEvent), so no entry can outlive the next draw: no pass starts or continues there.
+    const QRegularExpressionMatch disabledBase = QRegularExpression(QStringLiteral(
+        "if\\( !baseCfg\\.enabled \\)\\s*\\{\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);\\s*return;\\s*\\}")).match(prewarm);
+    ASSERT_TRUE(disabledBase.hasMatch());
+    ASSERT_TRUE(disabledBase.capturedStart() > prewarm.indexOf(QStringLiteral("gpuPreviewProcessingConfigForCurrentSettings( nullptr );")));
+    ASSERT_TRUE(disabledBase.capturedEnd() < prewarm.indexOf(QStringLiteral("const bool staleBase")));
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
         "if\\( step\\.passComplete \\)\\s*\\{\\s*m_dynamicGpuConfigCachePrewarmedDigest = "))));
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest"))));
@@ -158,9 +208,13 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("),
         QStringLiteral("void MainWindow::applyDynamicLookAssistManualOffset("));
     ASSERT_FALSE(sampling.isEmpty());
+    const QString samplingLiterals = prewarmWiringBody(readPrewarmWiringLiterals(QStringLiteral("platform/qt/MainWindow.cpp")),
+        QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("),
+        QStringLiteral("void MainWindow::applyDynamicLookAssistManualOffset("));
+    ASSERT_EQ(sampling.size(), samplingLiterals.size());
     const int lambdaCall = sampling.indexOf(
         QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::SampleComplete, true );"));
-    const int sampleComplete = sampling.indexOf(QStringLiteral("look_assist.dynamic.sample_complete"));
+    const int sampleComplete = samplingLiterals.indexOf(QStringLiteral("look_assist.dynamic.sample_complete"));
     ASSERT_TRUE(lambdaCall > 0);
     ASSERT_TRUE(sampleComplete > lambdaCall);
 
@@ -190,27 +244,43 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(firstClear.hasMatch());
     ASSERT_TRUE(firstClear.capturedStart() > continueOnly);
 
-    // Every early return of the prewarm ends a pass in progress with its done=0 record (r2 pass 1, A4), the continue-only exit
-    // included.
-    ASSERT_EQ(5, static_cast<int>(prewarm.count(QStringLiteral("abandonDynamicGpuConfigPrewarmPass();"))));
+    // Every early return of the prewarm ends a pass in progress with its done=0 record (r2 pass 1, A4), the continue-only and
+    // disabled-base exits included.
+    ASSERT_EQ(6, static_cast<int>(prewarm.count(QStringLiteral("abandonDynamicGpuConfigPrewarmPass();"))));
 
-    // The telemetry line keeps the card's shape, and it is written OFF the GUI thread (r2 pass 3, A2): the prewarm call only
-    // formats the line and hands it to the one-thread log pool, so a slow log share cannot extend the bounded GUI call.
-    ASSERT_TRUE(source.contains(QStringLiteral(
+    // The telemetry line keeps the card's shape. While Play is checked no record is written at all inside the bounded call
+    // (r2 pass 3, A2 and pass 4, A2: neither a synchronous append nor a worker holding the sink's mutex may delay the GUI): the
+    // records wait in a bounded in-memory list and the first not-playing call, or paused draw, or a lifecycle end of the cache
+    // writes them, in order. No worker thread logs them.
+    const QString literalSource = readPrewarmWiringLiterals(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_TRUE(literalSource.contains(QStringLiteral(
         "\"site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8\"")));
+    ASSERT_EQ(1, static_cast<int>(literalSource.count(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm\")"))));
     const QString logBody = prewarmWiringBody(source,
         QStringLiteral("void MainWindow::logDynamicGpuConfigPrewarmPasses("),
-        kPrewarmSignature);
+        QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("));
     ASSERT_FALSE(logBody.isEmpty());
-    const int poolStart = logBody.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmLogPool.start("));
-    const int logCall = logBody.indexOf(QStringLiteral("logInteractionEvent("));
-    ASSERT_TRUE(poolStart > 0);
-    ASSERT_TRUE(logCall > poolStart);
-    ASSERT_EQ(1, static_cast<int>(logBody.count(QStringLiteral("logInteractionEvent("))));
-    ASSERT_TRUE(logBody.contains(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm\")")));
-    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm\")"))));
+    const QRegularExpressionMatch deferBranch = QRegularExpression(QStringLiteral(
+        "if\\( deferWhilePlaying && ui->actionPlay->isChecked\\(\\) \\)\\s*\\{(.*?)return;\\s*\\}"),
+        QRegularExpression::DotMatchesEverythingOption).match(logBody);
+    ASSERT_TRUE(deferBranch.hasMatch());
+    ASSERT_FALSE(deferBranch.captured(1).contains(QStringLiteral("logInteractionEvent(")));
+    ASSERT_FALSE(deferBranch.captured(1).contains(QStringLiteral("flushDynamicGpuConfigPrewarmRecords(")));
+    ASSERT_TRUE(deferBranch.captured(1).contains(QStringLiteral("m_dynamicGpuConfigPrewarmDeferredRecords.push_back( pass );")));
+    ASSERT_FALSE(logBody.contains(QStringLiteral("logInteractionEvent(")));
+    const QString flushBody = prewarmWiringBody(literalSource,
+        QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("),
+        kPrewarmSignature);
+    ASSERT_TRUE(flushBody.contains(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm\")")));
+    ASSERT_FALSE(source.contains(QStringLiteral("m_dynamicGpuConfigPrewarmLogPool")));
+    ASSERT_TRUE(logBody.indexOf(QStringLiteral("flushDynamicGpuConfigPrewarmRecords();")) > deferBranch.capturedEnd());
+    // The paused draw writes whatever waited (Stop on a route whose draws no longer call the prewarm).
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "if\\( !ui->actionPlay->isChecked\\(\\) && !m_dynamicGpuConfigPrewarmDeferredRecords\\.empty\\(\\) \\)\\s*\\{\\s*"
+        "flushDynamicGpuConfigPrewarmRecords\\(\\);"))));
     const QString header = readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h"));
-    ASSERT_TRUE(header.contains(QStringLiteral("QThreadPool m_dynamicGpuConfigPrewarmLogPool;")));
+    ASSERT_TRUE(header.contains(QStringLiteral("std::vector<dynamic_prewarm::PassStats> m_dynamicGpuConfigPrewarmDeferredRecords;")));
+    ASSERT_FALSE(header.contains(QStringLiteral("m_dynamicGpuConfigPrewarmLogPool")));
 }
 
 TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
@@ -234,9 +304,10 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
     ASSERT_EQ(5, clears);
 
     // Adversary A4 (r2): the clears that end the cache's life outside a prewarm call (clip free incl. app close, New Session,
-    // receipt reset) also end a pass in progress, so its done=0 record is written even when no further draw comes.
+    // receipt reset) also end a pass in progress, so its done=0 record is written even when no further draw comes: they write
+    // it at once (deferWhilePlaying=false) together with any records still waiting (r2 pass 4, A2).
     const QRegularExpression clearAndAbandonRe(QStringLiteral(
-        "m_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);"));
+        "m_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*abandonDynamicGpuConfigPrewarmPass\\( false \\);"));
     int abandoningClears = 0;
     for (const QString & file : files) {
         QRegularExpressionMatchIterator it = clearAndAbandonRe.globalMatch(readPrewarmWiringFile(file));
