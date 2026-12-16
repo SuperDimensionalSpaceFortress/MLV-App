@@ -366,6 +366,11 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1: Look Assist Cinematic stills paused at six known frames of each benchmark clip (the same-frame s2 cell with legId, card,
+# clipId and look.pairedSeekFrames changed), measured against the owner's graded JPG sequence at the matched frames. test_dual_venue_paired_seek pins their shape.
+GRADE_CORPUS_LEGS = {f"legs/{clip.lower()}-grade-corpus-look-seek.json": (clip, frames) for clip, frames in (
+    ("M16-1457", [125, 375, 625, 874, 1124, 1374]), ("M16-1456", [125, 375, 625, 874, 1124, 1374]), ("M16-1243", [50, 149, 248, 348, 447, 546]))}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *GRADE_CORPUS_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9652,6 +9657,10 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["backends"], ["cpu"], path.name)
             elif spec["card"] == "HFR-NATIVE-60FPS-FULLRES-1":   # the Look Assist ON control of the native s1 pair (its -nola twin is classic)
                 self.assert_hfr_native_s1_flavored_leg(spec, path.name)
+            elif spec["card"] == "LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1":   # Cinematic stills paused at listed frames, matched to the owner's graded JPGs
+                self.assertIn("legs/" + path.name, GRADE_CORPUS_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertEqual((spec["legType"], flavor), ("look", "cinematic"), path.name)
             elif spec["card"] == "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1":   # the capture-free ON arm of the t16 windowed s1 -teampart Look Assist A/B
                 self.assertIn("legs/" + path.name, LA_ON_PACE_TWIN_LEGS, path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
@@ -9913,6 +9922,8 @@ NO_PACE_TWIN_BY_DESIGN = {
        for mode in ("fullscreen", "windowed") for scale in (2, 4)},
     **{f"m16-1243-q1-cpu-look-sameframe-fullscreen-s{scale}": "same-frame copy of a paired quality-1 look cell: H vs C paused at the same listed frames, and no capture-free pace leg runs at quality mode 1"
        for scale in (2, 4)},
+    **{f"{clip}-grade-corpus-look-seek": "grade-reference stills paused at six listed frames, measured against the owner's graded JPGs; a look measurement, never a pace claim"
+       for clip in ("m16-1457", "m16-1456", "m16-1243")},
     "m16-1243-look":"Classic flavor-parity contact-sheet leg (also a supplementary row of the nightly baseline); pace claims use the Cinematic display-matrix twins",
     "m16-1243-look-scale2": "Classic flavor-parity contact-sheet leg at scale 2; pace claims use the Cinematic display-matrix twins",
     "m16-1243-look-film": "Film flavor-parity contact-sheet leg; no merged PR cites an absolute figure from it",

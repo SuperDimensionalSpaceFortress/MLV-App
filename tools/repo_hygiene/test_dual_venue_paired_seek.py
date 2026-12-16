@@ -19,7 +19,7 @@ import unittest
 import zlib
 from pathlib import Path
 
-from tools.repo_hygiene.test_dual_venue_evidence import DV, STUB_GENERATOR, RunnerHarness, requires_windows_pwsh, run_pwsh
+from tools.repo_hygiene.test_dual_venue_evidence import DV, GRADE_CORPUS_LEGS, STUB_GENERATOR, RunnerHarness, requires_windows_pwsh, run_pwsh
 from tools.repo_hygiene.test_playback_attr_3_cuda_behaviour import ATTRIBUTION_GENERATOR, MODULE, _run_pwsh_file, requires_pwsh
 
 PARAMS_ANCHOR = "$AutomationSettingsDir,$GpuPreLaunches)"
@@ -1829,6 +1829,53 @@ class SameFrameLegSpecTests(unittest.TestCase):
 
     def test_r14_the_lease_batch_preflight_admits_both_sameframe_specs(self) -> None:
         cases = {path.stem: (json.loads(path.read_text(encoding="utf-8")), "") for path in SAMEFRAME_SPECS.values()}
+        rows = run_preflight_probe(self, cases)
+        for name in cases:
+            with self.subTest(spec=name):
+                self.assertEqual(rows[name][0], "", rows[name][1])
+
+
+# LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1: the per-clip played window N (requiredSourceFrames = ceil(playSeconds x native fps), the venue receipts' oracle) and the
+# clip's native rate; the seek list is round(N * (k + 0.5) / 6), k = 0..5 (M16-1243 uses the newest receipt's conformLastFrame + 1 = 596). The two 59.94 fps
+# clips name playbackConform 'off' (test_every_leg_on_the_59_94_fps_clips_names_its_conform_arm: an unnamed arm silently conforms to 24 fps).
+GRADE_CORPUS_WINDOWS = {"M16-1457": (1499, 59.94), "M16-1456": (1499, 59.94), "M16-1243": (596, 23.976)}
+
+
+@requires_pwsh
+class GradeCorpusLegSpecTests(unittest.TestCase):
+    """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1: three committed look specs that pause Look Assist Cinematic on six known frames of each benchmark clip, so the
+    stills can be matched to the owner's graded JPG sequence. Each is the same-frame fullscreen s2 spec with legId, card, clipId and look.pairedSeekFrames
+    changed, the frames sit inside the clip's measured pass, and the lease batch's preflight admits all three (production refuses an uncommitted spec)."""
+
+    def test_each_grade_corpus_spec_is_the_sameframe_s2_spec_with_four_fields_changed(self) -> None:
+        source = json.loads(SAMEFRAME_SPECS[2].read_text(encoding="utf-8"))
+        self.assertEqual(sorted(GRADE_CORPUS_LEGS), sorted(f"legs/{clip.lower()}-grade-corpus-look-seek.json" for clip in GRADE_CORPUS_WINDOWS))
+        for rel, (clip, frames) in GRADE_CORPUS_LEGS.items():
+            with self.subTest(leg=rel):
+                path = DV / rel
+                spec = json.loads(path.read_text(encoding="utf-8"))
+                n, fps = GRADE_CORPUS_WINDOWS[clip]
+                gen_args = dict(source["generatorArgs"], **({"playbackConform": "off"} if fps > 30 else {}))
+                expected = dict(source, legId=path.stem, card="LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1", clipId=clip, generatorArgs=gen_args,
+                                look=dict(source["look"], pairedSeekFrames=frames))
+                self.assertEqual(spec, expected, "legId, card, clipId, look.pairedSeekFrames (and a 59.94 fps clip's conform arm) are the only differences")
+                self.assertEqual(list(spec), list(source), "the source's keys in the source's order")
+                self.assertEqual(list(spec["generatorArgs"]), list(gen_args), "the source's generatorArgs order, playbackConform last")
+                self.assertEqual(spec["look"]["lookFlavor"], "cinematic")
+                self.assertEqual(frames, [int(n * (k + 0.5) / 6 + 0.5) for k in range(6)], "round(N * (k + 0.5) / 6)")
+                self.assertEqual(len(frames), spec["look"]["contactSheetFrames"])
+                self.assertEqual(frames, sorted(set(frames)), "strictly ascending")
+                self.assertLess(max(frames), spec["playSeconds"] * fps, "inside the measured pass at the clip's native rate")
+
+    def test_each_grade_corpus_spec_validates_against_the_leg_schema(self) -> None:
+        import jsonschema
+        schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
+        for rel in GRADE_CORPUS_LEGS:
+            with self.subTest(leg=rel):
+                jsonschema.validate(json.loads((DV / rel).read_text(encoding="utf-8")), schema)
+
+    def test_the_lease_batch_preflight_admits_every_grade_corpus_spec(self) -> None:
+        cases = {(DV / rel).stem: (json.loads((DV / rel).read_text(encoding="utf-8")), "") for rel in GRADE_CORPUS_LEGS}
         rows = run_preflight_probe(self, cases)
         for name in cases:
             with self.subTest(spec=name):
