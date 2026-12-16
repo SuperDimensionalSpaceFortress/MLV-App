@@ -73,6 +73,7 @@ class PairedSeekSpecTests(unittest.TestCase):
                 self.assertEqual(paired["card"], "CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1")
                 expected = dict(source, legId=paired["legId"], card=paired["card"], look=dict(source["look"], pairedSeek=True))
                 self.assertEqual(paired, expected, "legId, card and look.pairedSeek are the only differences")
+                self.assertIsNone(typed_json_diff(paired, expected), "r6: and no value changed JSON type (true is not 1)")
 
     def test_the_runner_maps_paired_seek_inside_the_look_block_only(self) -> None:
         runner = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
@@ -1823,6 +1824,7 @@ class SameFrameLegSpecTests(unittest.TestCase):
                 self.assertEqual(spec["legId"], path.stem)
                 expected = dict(paired, legId=path.stem, look=dict(paired["look"], pairedSeekFrames=SIX_FRAMES))
                 self.assertEqual(spec, expected, "legId and look.pairedSeekFrames are the only differences")
+                self.assertIsNone(typed_json_diff(spec, expected), "r6: and no value changed JSON type (true is not 1)")
                 frames = spec["look"]["pairedSeekFrames"]
                 self.assertEqual(len(frames), spec["look"]["contactSheetFrames"])
                 self.assertEqual(frames, sorted(set(frames)), "strictly ascending")
@@ -1841,6 +1843,23 @@ class SameFrameLegSpecTests(unittest.TestCase):
 # clips name playbackConform 'off' (test_every_leg_on_the_59_94_fps_clips_names_its_conform_arm: an unnamed arm silently conforms to 24 fps).
 # r1 (adversary A1/A2): M16-1456 is 969 frames (16.17 s at 59.94 fps), so its leg plays 16 s (N = ceil(16 x 59.94) = 960) and every seek frame is under 969.
 GRADE_CORPUS_WINDOWS = {"M16-1457": (1499, 59.94), "M16-1456": (960, 59.94), "M16-1243": (596, 23.976)}
+
+
+def typed_json_diff(actual: object, expected: object, path: str = "$") -> str | None:
+    """r6 (sol r5 B1): the first difference between two JSON documents, comparing the JSON TYPE as well as the value, or None when they are identical.
+    Python's == says True == 1 == 1.0, so assertEqual(spec, expected) admitted a numeric 1 or 1.0 where the spec says true; the runner's evaluator
+    (Test-DvCriteria) reads a Boolean criterion type-strictly, so a spec that differs only in that type is a different measurement. Key order is not compared."""
+    if type(actual) is not type(expected):
+        return f"{path}: {actual!r} ({type(actual).__name__}) is not {expected!r} ({type(expected).__name__})"
+    if isinstance(expected, dict):
+        if set(actual) != set(expected):
+            return f"{path}: keys {sorted(actual)} differ from {sorted(expected)}"
+        return next((d for k in expected if (d := typed_json_diff(actual[k], expected[k], f"{path}.{k}"))), None)
+    if isinstance(expected, list):
+        if len(actual) != len(expected):
+            return f"{path}: {len(actual)} items differ from {len(expected)}"
+        return next((d for i, (a, e) in enumerate(zip(actual, expected)) if (d := typed_json_diff(a, e, f"{path}[{i}]"))), None)
+    return None if actual == expected else f"{path}: {actual!r} != {expected!r}"
 
 
 @requires_pwsh
@@ -1862,6 +1881,7 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 expected = dict(source, legId=path.stem, card="LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1", clipId=clip, playSeconds=play_seconds, generatorArgs=gen_args,
                                 look=dict(source["look"], pairedSeekFrames=frames))
                 self.assertEqual(spec, expected, "legId, card, clipId, look.pairedSeekFrames (and a 59.94 fps clip's conform arm and window) are the only differences")
+                self.assertIsNone(typed_json_diff(spec, expected), "r6 (sol r5 B1): the same differences in JSON type too (true is not 1, 16 is not 16.0)")
                 # r2 (pass 3 A2): the window is bounded by what the gate counts (every part), not by KNOWN_CLIP_SOURCE's first-part header frames
                 self.assertLessEqual(spec["playSeconds"], clip_seconds(clip), "the window fits the clip (adversary A1)")
                 self.assertIsNone(window_overruns_clip(spec))
@@ -1874,6 +1894,80 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 self.assertEqual(len(frames), spec["look"]["contactSheetFrames"])
                 self.assertEqual(frames, sorted(set(frames)), "strictly ascending")
                 self.assertLess(max(frames), spec["playSeconds"] * fps, "inside the measured pass at the clip's native rate")
+
+    def corpus_specs(self) -> dict:
+        return {rel: json.loads((DV / rel).read_text(encoding="utf-8")) for rel in GRADE_CORPUS_LEGS}
+
+    @staticmethod
+    def criteria_slots(spec: dict):
+        """(role, backend, index) of every criterion the spec carries, in both roles and every backend."""
+        for role, per_backend in spec["criteria"].items():
+            for backend, criteria in per_backend.items():
+                for index in range(len(criteria)):
+                    yield role, backend, index
+
+    def test_r6_every_criterion_of_every_corpus_spec_has_the_type_the_evaluator_reads(self) -> None:
+        """Sweep of the class (sol r5 B1): all criteria in all three files, acceptance and supplementary. lookAssistForced is the real Boolean true (the
+        evaluator compares a Boolean criterion type-strictly, so 1, 1.0 or "true" is a different measurement) and lookFlavorReported the string cinematic."""
+        seen = set()
+        for rel, spec in self.corpus_specs().items():
+            for role, backend, index in self.criteria_slots(spec):
+                criterion = spec["criteria"][role][backend][index]
+                with self.subTest(leg=rel, role=role, backend=backend, metric=criterion["metric"]):
+                    seen.add((criterion["metric"], type(criterion["value"]).__name__))
+                    self.assertEqual(criterion["op"], "eq")
+                    if criterion["metric"] == "lookAssistForced":
+                        self.assertIs(criterion["value"], True)
+                    else:
+                        self.assertEqual(criterion["metric"], "lookFlavorReported")
+                        self.assertEqual(criterion["value"], "cinematic")
+        self.assertEqual(seen, {("lookAssistForced", "bool"), ("lookFlavorReported", "str")}, "no criterion of another metric or type slipped in")
+
+    def test_r6_a_numeric_or_string_replacement_of_a_boolean_criterion_is_refused_by_the_copy_gate(self) -> None:
+        """Sol's literal repro: criteria.acceptance.cpu[0].value = 1 in the M16-1456 spec. Python's == admits 1 and 1.0 for true (the old assertEqual gate);
+        typed_json_diff refuses every replacement, in every slot of every corpus file."""
+        for rel, original in self.corpus_specs().items():
+            for role, backend, index in self.criteria_slots(original):
+                if original["criteria"][role][backend][index]["metric"] != "lookAssistForced":
+                    continue
+                for replacement in (1, 1.0, 0, 0.0, "true", "True", None, False, [True]):
+                    with self.subTest(leg=rel, role=role, backend=backend, index=index, replacement=repr(replacement)):
+                        mutated = json.loads(json.dumps(original))
+                        mutated["criteria"][role][backend][index]["value"] = replacement
+                        self.assertIsNotNone(typed_json_diff(mutated, original), "the copy gate admitted the replacement")
+                        if replacement in (1, 1.0):
+                            self.assertEqual(mutated, original, "why the r1-r5 assertEqual gate admitted it: True == 1 == 1.0 in Python")
+
+    def test_r6_the_evaluator_refuses_numeric_or_string_telemetry_for_the_boolean_criterion(self) -> None:
+        """The other half of sol's repro: telemetry {"lookAssistForced": 1, "lookFlavorReported": "cinematic"} must not satisfy a Boolean criterion, in every
+        role and backend of every corpus spec; the real Boolean true does."""
+        from tools.repo_hygiene.test_la_onoff_ab_leg import judge
+        for rel, spec in self.corpus_specs().items():
+            for role, per_backend in spec["criteria"].items():
+                for backend, criteria in per_backend.items():
+                    with self.subTest(leg=rel, role=role, backend=backend):
+                        good = judge(criteria, {"lookAssistForced": True, "lookFlavorReported": "cinematic"})
+                        self.assertTrue(good["pass"], good)
+                        for bad in (1, 1.0, "true", "True", 0):
+                            verdict = judge(criteria, {"lookAssistForced": bad, "lookFlavorReported": "cinematic"})
+                            self.assertFalse(verdict["pass"], f"lookAssistForced={bad!r} satisfied the Boolean criterion")
+                            self.assertTrue(any("lookAssistForced" in f for f in verdict["failures"]), verdict["failures"])
+
+    def test_r6_typed_json_diff_agrees_with_an_exact_oracle_on_generated_documents(self) -> None:
+        """Differential check (class: type-blind equality): over every pair of documents built from a pool of scalars that Python's == conflates (true, 1,
+        1.0, false, 0, 0.0, "1", null) nested in lists and dicts, typed_json_diff is None exactly when json.dumps(sort_keys=True) -- which spells true, 1 and
+        1.0 differently -- is the same string."""
+        scalars = [True, False, 1, 0, 1.0, 0.0, "1", "true", None, 16, 16.0]
+        docs = list(scalars) + [[s] for s in scalars] + [{"value": s} for s in scalars] + [[s, t] for s in scalars[:6] for t in scalars[:6]]
+        docs += [{"criteria": {"acceptance": {"cpu": [{"metric": "m", "op": "eq", "value": s}]}}} for s in scalars]
+        docs += [{"a": 1, "b": 2}, {"b": 2, "a": 1}, {"a": 1}, [], {}]
+        checked = 0
+        for a in docs:
+            for b in docs:
+                with self.subTest(a=repr(a), b=repr(b)):
+                    self.assertEqual(typed_json_diff(a, b) is None, json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True))
+                checked += 1
+        self.assertGreater(checked, 5000)
 
     def test_each_grade_corpus_spec_validates_against_the_leg_schema(self) -> None:
         try:
