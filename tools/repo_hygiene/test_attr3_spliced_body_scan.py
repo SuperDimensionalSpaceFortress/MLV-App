@@ -2387,6 +2387,8 @@ ENGINE_DISTINCT_CARRIERS = 800
 ENGINE_SCALING_N = 150
 ENGINE_SCALING_RATIO = 8
 ENGINE_SCALING_FLOOR_SECONDS = 1.0
+# r3 (r2 adversary pass 5 A1): the most names one -Prefix peel may reach ($script:prefixPeelLimit in the scanner).
+ENGINE_PEEL_LIMIT = 64
 # r1 adversary pass 3 A12 (r2): wide -f alignments are bounded before they are built.
 # .NET refuses an alignment of 1000000 or more, so the amplification is many items of the widest accepted alignment in one format
 # (200 x 999999 = ~200M characters per copy, about 0.27 s each when built).
@@ -2503,6 +2505,11 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "P4A10DataNamedMethod": ("$m = New-Module -AsCustomObject -ScriptBlock { function Definition { 'fixture marker' }; Export-ModuleMember -Function Definition }\n$m.Definition()", DEF_CALL),
         # A13: a job's -InitializationScript that is not a literal is runtime code.
         "P4A13InitializationScript": ("param([scriptblock]$Init)\n$null = Start-ThreadJob -ScriptBlock { 7 } -InitializationScript $Init", DEF_CALL),
+        # r3 (r2 adversary pass 4 A4, verbatim inputs): a command whose name the reducer reads (`& $cmd`) is a carrier, an item read or a
+        # prefixed import as its literal spelling would be; the reduced name reached only E4 before.
+        "P4A4ReducedCarrier": ("$cmd = 'Get-' + 'Command'\n& $cmd Get-Date", DEF_CALL),
+        "P4A4ReducedItemRead": ("function LocalProbe { 7 }\n$cmd = 'Get-' + 'Item'\n& $cmd function:LocalProbe", DEF_CALL),
+        "P4A4ReducedPrefixImport": ("$loader = 'Import-' + 'Module'\n& $loader Microsoft.PowerShell.Utility -Prefix Review\nInvoke-ReviewExpression '7'", DEF_CALL),
     }
     # r1 adversary pass 2 A5, verbatim: [Management.Automation.AliasAttribute('Join-Path')] (a partial namespace) on a source function is a shadow.
     SHADOWS = {
@@ -2547,6 +2554,8 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         # r2 adversary pass 5 (head 54c20bc0), verbatim inputs. A5: an -and operand is tested in place. A4: a -Delimiter value is no path.
         "CtlP5A5AndCondition": ("if ($true -and (Get-Command Get-Date)) { Get-Date }", DEF_CALL),
         "CtlP5A4ContentDelimiter": ("$text = Get-Content -LiteralPath 'C:\\Windows\\win.ini' -Delimiter 'function:RecordSeparator' -ErrorAction SilentlyContinue\nWrite-Output $text", DEF_CALL),
+        # r3 (pass 4 A4 control): a reduced command name that is no engine command stays data.
+        "CtlP4A4ReducedDate": ("$cmd = 'Get-' + 'Date'\n$now = & $cmd", DEF_CALL),
     }
     # (al) a -ModulePath module function carrying [Alias(...)] for a command the scan evaluates, exported.
     ALIAS_ATTRIBUTE = {
@@ -2721,12 +2730,13 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], describe(result["splicedViolations"]))
         self.assertEqual([f for f in result["splicedViolations"] if f["token"] == "unproven-binding"], [], describe(result["splicedViolations"]))
 
-    def scan_seconds(self, td: Path, name: str, body: str) -> float:
+    def scan_seconds(self, td: Path, name: str, body: str, bound: bool = True) -> float:
         (td / f"{name}.ps1").write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
         started = time.monotonic()
         result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{name}.ps1"])
         elapsed = time.monotonic() - started
-        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], f"{name}\n" + describe(result["splicedViolations"]))
+        # r3: a shape the scan refuses by design (a -Prefix chain past ENGINE_PEEL_LIMIT) is timed too; it must refuse, not bind.
+        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"] if bound else [], f"{name}\n" + describe(result["splicedViolations"]))
         return elapsed
 
     def test_r2_p3_a10_a11_a17_cost_grows_linearly_in_each_input_class(self) -> None:
@@ -2745,16 +2755,45 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
                               + "".join(f"$p{i:04d} = $p{i - 1:04d} + ''\n" for i in range(1, k + 1)) + f"Get-Item -LiteralPath $p{k:04d}\n" * k,
             # r2 adversary pass 4 A7: one prefix X and a command Get-<k X>Date (each unprefixing strips one X).
             "p4a7": lambda k: "Import-Module Microsoft.PowerShell.Utility -Prefix X\n" + f"function Get-{'X' * k}Date {{ 7 }}\n$v = Get-{'X' * k}Date\n",
+            # r2 adversary pass 5 A2 (= pass 4 A5), verbatim: n constant-name Set-Variable commands next to n distinct carriers (each
+            # carrier's route proof read every Set-Variable).
+            "p5a2": lambda k: "".join(f"Set-Variable -Name unrelated{i:04d} -Value 1\n" for i in range(1, k + 1))
+                              + "".join(f"$c{i:04d} = Get-Command Get-Date\n" for i in range(1, k + 1)),
         }
+        # r3 (r2 adversary pass 5 A1): p4a7 peels past ENGINE_PEEL_LIMIT at n and 4n, so the scan refuses it; it is still timed.
+        refused = {"p4a7"}
         with tempfile.TemporaryDirectory(prefix="attr3-engine-scale-") as tmp:
             td = _long_path(Path(tmp))
             (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
             empty = min(self.scan_seconds(td, f"empty{k}", "") for k in range(2))
             for label, shape in shapes.items():
                 with self.subTest(shape=label):
-                    small = max(self.scan_seconds(td, f"{label}-n", shape(n)) - empty, ENGINE_SCALING_FLOOR_SECONDS)
-                    large = max(self.scan_seconds(td, f"{label}-4n", shape(4 * n)) - empty, 0.0)
+                    small = max(self.scan_seconds(td, f"{label}-n", shape(n), label not in refused) - empty, ENGINE_SCALING_FLOOR_SECONDS)
+                    large = max(self.scan_seconds(td, f"{label}-4n", shape(4 * n), label not in refused) - empty, 0.0)
                     self.assertLess(large / small, ENGINE_SCALING_RATIO, f"{label}: {small:.1f}s above empty at n={n}, {large:.1f}s at 4n")
+
+    def test_r3_p5_a1_a_prefix_chain_past_the_peel_limit_fails_closed(self) -> None:
+        """r2 adversary pass 5 A1: one prefix X and a command Get-<k X>Date made every peel copy the rest of the name (k^2 characters). The
+        peel now walks offsets into the name and stops past ENGINE_PEEL_LIMIT names; a name past it makes the merged prefixes unreadable
+        (the -Prefix problem every route reads), and a reduced `& $name` past it is runtime code. At or under the limit nothing changes."""
+        rows = {
+            "under": (ENGINE_PEEL_LIMIT - 1, "function Get-{x}Date {{ 7 }}\n$v = Get-{x}Date\n", True),
+            "at": (ENGINE_PEEL_LIMIT, "function Get-{x}Date {{ 7 }}\n$v = Get-{x}Date\n", False),
+            "literal": (4 * ENGINE_SCALING_N, "function Get-{x}Date {{ 7 }}\n$v = Get-{x}Date\n", False),
+            "alias-target": (4 * ENGINE_SCALING_N, "function Get-{x}Date {{ 7 }}\nSet-Alias Short Get-{x}Date\n$v = Short\n", False),
+            "reduced": (4 * ENGINE_SCALING_N, "$name = 'Get-{x}Date'\n$v = & $name\n", False),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-p5a1-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (k, body, _) in rows.items():
+                (td / f"peel-{label}.ps1").write_text("Import-Module Microsoft.PowerShell.Utility -Prefix X\n" + body.format(x="X" * k)
+                                                      + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"peel-{label}.ps1" for label in rows])
+        for label, (k, _, bound) in rows.items():
+            with self.subTest(row=label, k=k):
+                calls = [f for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f["source"].endswith(f"peel-{label}.ps1")]
+                self.assertEqual([f["token"] for f in calls], [] if bound else ["unproven-binding"], describe(result["splicedViolations"]))
 
     def test_r2_p3_a12_a_format_bounds_its_length_before_it_builds_the_string(self) -> None:
         """r1 adversary pass 3 A12: `'{0,W}' -f 'x'` was built in full before the 4096-character check. ENGINE_WIDE_COPIES copies at

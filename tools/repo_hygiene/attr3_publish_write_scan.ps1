@@ -836,7 +836,7 @@ function Get-ReceiverOrigin($Target, $Root) {
     # r9 (opus r8 B1, the unproven-binding class rule): Set-Variable / New-Variable / Remove-Variable / Clear-Variable / Get-Variable,
     # the variable: drive, a variable parameter and the session-state API bind the receiver by a route this origin cannot follow, so
     # the receiver is unproven, never 'literal'. The reason is kept for the separate unproven-binding finding Invoke-Scan reports.
-    $script:receiverRouteReason = Get-VariableRouteBinding $Root $v.name
+    $script:receiverRouteReason = Get-VariableRoute $Root $v.name
     if ($script:receiverRouteReason) { $origins += 'unproven-binding' }
     if ($origins.Count -eq 0) { return 'unbound' }
     # A receiver is fresh only if an assignment of a fresh object comes first, in a block that encloses the property
@@ -1134,7 +1134,12 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
         $commandName = Get-LiteralCommandName $n
         if ([string]::IsNullOrEmpty($commandName)) { continue }
         $names = Resolve-CommandNames $commandName $map $wildcard
-        if ($censusIndex.Count -gt 0) { $names = @(@(foreach ($u in @(Get-UnprefixedNames $names $censusIndex)) { Resolve-CommandNames $u $map $wildcard }) | Select-Object -Unique) }
+        if ($censusIndex.Count -gt 0) {
+            # r3 (r2 pass 5 A1): a name the prefixes peel past the limit may be any alias command.
+            $script:prefixPeelOverflow = $false
+            $names = @(@(foreach ($u in @(Get-UnprefixedNames $names $censusIndex)) { Resolve-CommandNames $u $map $wildcard }) | Select-Object -Unique)
+            if ($script:prefixPeelOverflow) { $script:prefixPeelOverflow = $false; $problems.Add("$commandName, a name the -Prefix values peel into more than $($script:prefixPeelLimit) names"); continue }
+        }
         if (@($names | Where-Object { @('import-alias', 'ipal') -contains $_ }).Count -gt 0) { $problems.Add('Import-Alias defines aliases from a file the scan does not read'); continue }
         if (@($names | Where-Object { $script:aliasDefiningCommands -contains $_ }).Count -gt 0) {
             $bound = Get-BoundOperands $n 'Set-Alias'
@@ -1679,6 +1684,9 @@ $script:variableReadIndexes = [System.Collections.Generic.Dictionary[object, obj
 $script:prefixCache = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:prefixModuleAsts = @()
 $script:s4Void = $null
+# r3 (r2 adversary pass 5 A1): the most names one -Prefix peel (Get-UnprefixedNames) may reach; past it the names are unreadable.
+$script:prefixPeelLimit = 64
+$script:prefixPeelOverflow = $false
 
 function Get-TreeTop($Ast) {
     $top = $Ast
@@ -1724,13 +1732,38 @@ function Get-CommandPrefixes($Ast) {
     $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $list = [System.Collections.Generic.List[string]]::new()
     $problem = ''
-    foreach ($tree in @(@($top) + @($script:prefixModuleAsts | Where-Object { -not [object]::ReferenceEquals($_, $top) }))) {
+    $trees = @(@($top) + @($script:prefixModuleAsts | Where-Object { -not [object]::ReferenceEquals($_, $top) }))
+    foreach ($tree in $trees) {
         $context = Get-AliasContext $tree
         $treeEntry = Get-TreeImportPrefixes $tree $context.map $context.wildcard
         foreach ($p in $treeEntry.list) { if ($set.Add($p)) { $list.Add($p) } }
         if (-not $problem -and $treeEntry.problem) { $problem = $treeEntry.problem }
     }
-    $merged = @{ list = $list; problem = $problem; byLength = (New-PrefixLengthIndex $list) }
+    $byLength = New-PrefixLengthIndex $list
+    # r3 (r2 pass 5 A1): every name these trees can hand Get-UnprefixedNames -- each command's literal name and each alias name and
+    # target -- is peeled once here, bounded; one that reaches past $script:prefixPeelLimit names makes the prefixes unreadable.
+    if (-not $problem -and $list.Count -gt 0) {
+        foreach ($tree in $trees) {
+            $context = Get-AliasContext $tree
+            $candidates = [System.Collections.Generic.List[string]]::new()
+            foreach ($command in @($tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) { $candidates.Add((Get-LiteralCommandName $command)) }
+            foreach ($key in @($context.map.Keys)) { $candidates.Add([string]$key); foreach ($target in @($context.map[$key])) { $candidates.Add([string]$target) } }
+            foreach ($target in @($context.wildcard)) { $candidates.Add([string]$target) }
+            foreach ($candidate in $candidates) {
+                if ([string]::IsNullOrEmpty($candidate)) { continue }
+                $script:prefixPeelOverflow = $false
+                $null = Get-UnprefixedNames @(Get-BareCommandName $candidate) $byLength
+                if ($script:prefixPeelOverflow) {
+                    $shown = if ($candidate.Length -gt 60) { $candidate.Substring(0, 60) + '...' } else { $candidate }
+                    $problem = "names a -Prefix that peels the command name '$shown' into more than $($script:prefixPeelLimit) names"
+                    break
+                }
+            }
+            $script:prefixPeelOverflow = $false
+            if ($problem) { break }
+        }
+    }
+    $merged = @{ list = $list; problem = $problem; byLength = $byLength }
     $script:mergedPrefixes[$top] = $merged
     return $merged
 }
@@ -1749,24 +1782,34 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
     # Every name a chain of -Prefix renames maps $Names back to (Verb-PNoun -> Verb-Noun, PName -> Name), $Names included.
     # r2 (r1 pass 3 A17): $Prefixes is a length index (New-PrefixLengthIndex; a plain list is indexed here), and each name is checked by
     # its own leading substrings, one set lookup per length, so a name that matches no prefix costs its length, not the prefix count.
+    # r3 (r2 pass 5 A1): a peel only ever removes text right after the first '-' (or at the start), so every name a chain reaches is the
+    # head of the name plus a SUFFIX of it: the walk is over offsets into the original name, and no intermediate name is copied to be
+    # peeled again. Past $script:prefixPeelLimit names the walk stops and sets $script:prefixPeelOverflow; Get-CommandPrefixes turns that
+    # into the -Prefix problem for every name in its trees, and Get-EngineRuntimeSite into runtime code for a reduced name.
     $index = if ($Prefixes -is [System.Collections.Generic.Dictionary[int, object]]) { $Prefixes } else { New-PrefixLengthIndex @($Prefixes) }
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $queue = [System.Collections.Generic.Queue[string]]::new()
-    foreach ($n in $Names) { $queue.Enqueue($n) }
-    while ($queue.Count -gt 0) {
-        $name = $queue.Dequeue()
-        if (-not $seen.Add($name)) { continue }
-        $dash = $name.IndexOf('-')
+    foreach ($original in $Names) {
+        if (-not $seen.Add($original) -or [string]::IsNullOrEmpty($original)) { continue }
+        $dash = $original.IndexOf('-')
         $start = if ($dash -ge 0) { $dash + 1 } else { 0 }
-        $rest = $name.Length - $start
-        # r2 pass 4 A7: only the lengths the index holds are tried (or every length below $rest, whichever is fewer), so a long name a
-        # one-prefix chain strips one letter at a time costs the chain times the prefix lengths, not its own length squared.
-        $lengths = if ($index.Count -lt $rest) { @($index.Keys) } else { @(1..([Math]::Max(1, $rest - 1))) }
-        foreach ($length in $lengths) {
-            if ($length -ge $rest) { continue }
-            $bucket = $null
-            if (-not $index.TryGetValue($length, [ref]$bucket)) { continue }
-            if ($bucket.Contains($name.Substring($start, $length))) { $queue.Enqueue(($name.Substring(0, $start) + $name.Substring($start + $length)).ToLowerInvariant()) }
+        $head = $original.Substring(0, $start)
+        $reached = [System.Collections.Generic.HashSet[int]]::new()
+        $pending = [System.Collections.Generic.Queue[int]]::new()
+        $pending.Enqueue(0)
+        while ($pending.Count -gt 0) {
+            $offset = $pending.Dequeue()
+            if (-not $reached.Add($offset)) { continue }
+            if ($offset -gt 0) { [void]$seen.Add(($head + $original.Substring($start + $offset)).ToLowerInvariant()) }
+            if ($reached.Count -gt $script:prefixPeelLimit -or $seen.Count -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
+            $rest = $original.Length - $start - $offset
+            # r2 pass 4 A7: only the lengths the index holds are tried (or every length below $rest, whichever is fewer).
+            $lengths = if ($index.Count -lt $rest) { @($index.Keys) } else { @(1..([Math]::Max(1, $rest - 1))) }
+            foreach ($length in $lengths) {
+                if ($length -ge $rest) { continue }
+                $bucket = $null
+                if (-not $index.TryGetValue($length, [ref]$bucket)) { continue }
+                if ($bucket.Contains($original.Substring($start + $offset, $length))) { $pending.Enqueue($offset + $length) }
+            }
         }
     }
     return @($seen)
@@ -1936,16 +1979,23 @@ function Get-RouteCandidates($Root) {
     # unrelated Set-Variable no longer makes each of n carrier names walk the whole tree. global = an alias or -Prefix the scan cannot read
     # (every name, the full walk). An item command is a candidate only with an operand that names, or whose literal fragments can spell,
     # the variable: drive -- the only item-command shapes the route reads.
+    # r3 (r2 pass 5 A2, = pass 4 A5): a variable command that can bind ONLY the constant, wildcard-free names it lists (no variable
+    # parameter, no variable: operand, not an item or rename command) is filed under those names (byName); every other candidate is
+    # general. A name's route reads the general candidates and its own bucket, in tree order (Get-EngineVariableRoute), so n unrelated
+    # `Set-Variable -Name other<i>` next to n carriers no longer cost every carrier all n of them.
     if ($script:routeCensus.ContainsKey($Root)) { return $script:routeCensus[$Root] }
-    $census = @{ global = $false; nodes = [System.Collections.Generic.List[object]]::new() }
+    $census = @{ global = $false; nodes = [System.Collections.Generic.List[object]]::new(); general = [System.Collections.Generic.List[object]]::new()
+                 byName = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+                 order = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
     $script:routeCensus[$Root] = $census
     if ((Get-AliasContext $Root).problem -or (Get-CommandPrefixes $Root).problem) { $census.global = $true; return $census }
     $renameCommands = @('rename-item', 'rni', 'ren', 'move-item', 'mi', 'move', 'mv', 'copy-item', 'cpi', 'copy', 'cp')
     foreach ($n in @($Root.FindAll({ param($x) $true }, $true))) {
         $candidate = $false
+        $bucketKeys = $null
         if ($n -is [System.Management.Automation.Language.CommandAst]) {
             $names = @(Get-ResolvedCommandNames $n)
-            if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) { $candidate = $true }
+            if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) { $candidate = $true; $bucketKeys = Get-ConstantVariableCommandNames $n $names }
             if (-not $candidate) {
                 $own = @(foreach ($resolved in $names) { Get-VariableParameterSpellings $resolved })
                 if (@($n.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and (Test-VariableParameterElement $n $_ $own) }).Count -gt 0) { $candidate = $true }
@@ -1981,9 +2031,49 @@ function Get-RouteCandidates($Root) {
         elseif ($n -is [System.Management.Automation.Language.TypeExpressionAst] -or $n -is [System.Management.Automation.Language.TypeConstraintAst]) {
             if ($n.TypeName.FullName -match '(?i)(^|\.)(psvariable|SessionState|SessionStateProxy|PSVariableIntrinsics)$') { $candidate = $true }
         }
-        if ($candidate) { $census.nodes.Add($n) }
+        if (-not $candidate) { continue }
+        $census.order[$n] = $census.nodes.Count
+        $census.nodes.Add($n)
+        if ($null -eq $bucketKeys) { $census.general.Add($n); continue }
+        foreach ($key in $bucketKeys) {
+            if (-not $census.byName.ContainsKey($key)) { $census.byName[$key] = [System.Collections.Generic.List[object]]::new() }
+            $bucket = $census.byName[$key]
+            if ($bucket.Count -eq 0 -or -not [object]::ReferenceEquals($bucket[$bucket.Count - 1], $n)) { $bucket.Add($n) }
+        }
     }
     return $census
+}
+
+function Get-ConstantVariableCommandNames($Command, $Names) {
+    # r3 (r2 pass 5 A2): the names a variable command can bind when that is ALL it can bind in Get-VariableRouteBinding -- it resolves to
+    # no item or rename command, no parameter of it binds a variable, no operand reads as a variable: path, and every name operand
+    # (Get-AliasNameArguments, Get-Variable -Include) is a constant made of letters, digits and '_' (so -like is plain equality) -- else $null.
+    if (@($Names | Where-Object { $script:itemCommands -contains $_ -or @('rename-item', 'rni', 'ren', 'move-item', 'mi', 'move', 'mv', 'copy-item', 'cpi', 'copy', 'cp') -contains $_ }).Count -gt 0) { return $null }
+    $own = @(foreach ($resolved in $Names) { Get-VariableParameterSpellings $resolved })
+    foreach ($element in @($Command.CommandElements | Select-Object -Skip 1)) {
+        if ($element -is [System.Management.Automation.Language.CommandParameterAst] -and (Test-VariableParameterElement $Command $element $own)) { return $null }
+        $operandRoot = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
+        if ($null -eq $operandRoot) { continue }
+        foreach ($operand in @(Expand-Operands $operandRoot)) {
+            $constant = Get-ConstantString $operand
+            if ($null -ne $constant -and $constant -match $script:variableRoute) { return $null }
+        }
+    }
+    $arguments = [System.Collections.Generic.List[object]]::new()
+    foreach ($argument in (Get-AliasNameArguments $Command 'Set-Variable')) { $arguments.Add($argument) }
+    foreach ($argument in (Get-NamedArguments $Command @('Include') 'Get-Variable')) { if ($null -ne $argument) { $arguments.Add($argument) } }
+    if ($arguments.Count -eq 0) { return $null }
+    $keys = [System.Collections.Generic.List[string]]::new()
+    foreach ($argument in $arguments) {
+        foreach ($operand in @(Expand-Operands $argument)) {
+            $constant = Get-ConstantString $operand
+            if ($null -eq $constant) { return $null }
+            $bare = $constant -replace '^[A-Za-z]+:', ''
+            if ($bare -notmatch '^[A-Za-z0-9_]+$') { return $null }
+            $keys.Add($bare)
+        }
+    }
+    return , $keys
 }
 
 function Get-EngineVariableRoute($Root, [string]$Name) {
@@ -1991,12 +2081,35 @@ function Get-EngineVariableRoute($Root, [string]$Name) {
     # and read over the census candidates alone otherwise (r2, r1 pass 3 A10).
     $census = Get-RouteCandidates $Root
     if (-not $census.global -and $census.nodes.Count -eq 0) { return '' }
+    # r3 (r2 pass 5 A2): the general candidates and this name's own bucket only (Get-RouteCandidates), merged back into tree order.
+    $own = $null
+    if (-not $census.global -and -not $census.byName.TryGetValue($Name, [ref]$own) -and $census.general.Count -eq 0) { return '' }
     if (-not $script:engineRouteMemo.ContainsKey($Root)) { $script:engineRouteMemo[$Root] = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase) }
     $memo = $script:engineRouteMemo[$Root]
     if (-not $memo.ContainsKey($Name)) {
-        $memo[$Name] = if ($census.global) { [string](Get-VariableRouteBinding $Root $Name -SkipEscape) } else { [string](Get-VariableRouteBinding $Root $Name -SkipEscape -Nodes $census.nodes) }
+        $memo[$Name] = if ($census.global) { [string](Get-VariableRouteBinding $Root $Name -SkipEscape) } else { [string](Get-VariableRouteBinding $Root $Name -SkipEscape -Nodes (Merge-RouteCandidates $census $own)) }
     }
     return $memo[$Name]
+}
+
+function Merge-RouteCandidates($Census, $Own) {
+    # The census's general candidates and one name's bucket ($Own, or $null), in tree order (census.order), each list already in that order.
+    if ($null -eq $Own -or $Own.Count -eq 0) { return , $Census.general }
+    $merged = [System.Collections.Generic.List[object]]::new($Census.general.Count + $Own.Count)
+    $i = 0; $j = 0
+    while ($i -lt $Census.general.Count -or $j -lt $Own.Count) {
+        if ($j -ge $Own.Count -or ($i -lt $Census.general.Count -and $Census.order[$Census.general[$i]] -lt $Census.order[$Own[$j]])) { $merged.Add($Census.general[$i]); $i++ }
+        else { $merged.Add($Own[$j]); $j++ }
+    }
+    return , $merged
+}
+
+function Get-VariableRoute($Root, [string]$Name) {
+    # r3 (r2 pass 5 A2 siblings): Get-VariableRouteBinding without -SkipEscape, through the memoized census route: the route, else the
+    # tree's engine-value escape (Get-VariableRouteBinding's own last check), so n receivers no longer walk the whole tree n times.
+    $route = Get-EngineVariableRoute $Root $Name
+    if ($route) { return $route }
+    return (Get-EngineValueEscape $Root)
 }
 
 function Test-SingleBindingVariable($Root, [string]$Name) {
@@ -2236,8 +2349,18 @@ function Get-EngineRuntimeSite($Node, $Root) {
             $reducedName = Get-VerifiedReduction $Node.CommandElements[0] (Get-TreeTop $Node)
             if ($null -ne $reducedName -and $reducedName.kind -eq 'string') {
                 # r1 pass 2 A4: through the -Prefix values too, as a literal name is (Get-ResolvedCommandNames).
+                $script:prefixPeelOverflow = $false
                 $names = @(Resolve-NameThroughContext $Node $reducedName.value)
                 $label = $reducedName.value
+                # r3 (r2 pass 5 A1): a reduced name the -Prefix values peel past the limit may run any command.
+                if ($script:prefixPeelOverflow) { $script:prefixPeelOverflow = $false; return "runtime code (a command name the -Prefix values peel into more than $($script:prefixPeelLimit) names)" }
+                # r3 (r2 pass 4 A4): E1 and E5 read a command by its literal name only, so a reduced name that is a carrier, an item or
+                # alias command, a variable command or Import-Module (`$cmd = 'Get-' + 'Command'; & $cmd Get-Date`) is an engine use
+                # the scan cannot contain: it fails closed here.
+                $engineNamed = @($script:sessionCarrierCommands + $script:engineItemCommands + $script:engineItemWriteCommands + $script:itemCommands +
+                                 $script:aliasDefiningCommands + $script:variableCommands + @('import-alias', 'ipal'))
+                $hit = @($names | Where-Object { $engineNamed -contains $_ }) | Select-Object -First 1
+                if ($null -ne $hit) { return "runtime code ($label, a command name built at run time that runs $hit, which the scan reads only by a literal name)" }
             }
         }
         if (@($names | Where-Object { $script:engineRuntimeCommands -contains $_ }).Count -gt 0) { return "runtime code ($label)" }
@@ -2655,7 +2778,7 @@ function Test-Provable($Ast, $Root, $Visiting) {
         # route replaces the value an assignment proved (`foreach ($dest in @('C:\outside'))`), for $Work as for any destination. A
         # parameter of a nested function binds only inside it, so it counts when it encloses THIS use (r9 adversary A4: `function Mutate
         # { param([string]$d) New-Item -Path $d }` writes wherever the caller says, whatever the outer `$d = Join-Path $Work 'ok'` holds).
-        if (@(Get-OtherBindings $Root $v.name | Where-Object { $_ -ne 'unbound' }).Count -gt 0 -or (Get-VariableRouteBinding $Root $v.name)) { return $false }
+        if (@(Get-OtherBindings $Root $v.name | Where-Object { $_ -ne 'unbound' }).Count -gt 0 -or (Get-VariableRoute $Root $v.name)) { return $false }
         for ($scope = $Ast.Parent; $null -ne $scope; $scope = $scope.Parent) {
             $parameters = @()
             if ($scope -is [System.Management.Automation.Language.ScriptBlockAst] -and $null -ne $scope.ParamBlock) { $parameters += @($scope.ParamBlock.Parameters) }
