@@ -7,6 +7,8 @@
 
 #include "DynamicGpuConfigPrewarmSlicer.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -94,11 +96,12 @@ TEST(LookAssistDynamic, PrewarmWhilePlayingIsTimeSlicedAndResumesToTheSameTuples
     while( !complete && calls < 10000 )
     {
         const double before = env.nowMs;
+        const size_t builtBefore = env.built.size();
         const StepResult r = stepOnce( slicer, env, 0xABCDu, 1u, true, &tupleForFrame,
                                        calls == 0 ? Site::SampleComplete : Site::Draw );
         const double callMs = env.nowMs - before;
         ASSERT_TRUE( callMs <= kBudgetMs + kBuildCostMs );
-        ASSERT_TRUE( callMs > 0.0 ); // every slice makes progress
+        ASSERT_TRUE( env.built.size() > builtBefore ); // every slice makes progress (at least one entry)
         complete = r.passComplete;
         ended.insert( ended.end(), r.endedPasses.begin(), r.endedPasses.end() );
         ++calls;
@@ -199,4 +202,65 @@ TEST(LookAssistDynamic, PrewarmPlaybackStopMidPassFinishesInOneCall)
     ASSERT_TRUE( hits.passComplete );
     ASSERT_EQ( static_cast<int>( kMaxTuples ), hits.endedPasses[0].tuples );
     ASSERT_EQ( 0, hits.endedPasses[0].built );
+}
+
+TEST(LookAssistDynamic, PrewarmSliceBoundHoldsAcrossTheBudgetAndBuildCostSweep)
+{
+    // TIMING-BOUND sweep (fake clock, no real sleeps): every slice budget from 0 to 20 ms in 0.5 ms steps against a fast build
+    // (0.25 ms), the 4 ms premise of the card and the build costs measured on Bachelor (~68 ms mean, 85 ms max slice). For each
+    // point, while playing:
+    //   - every call stays within budget + one build (the entry in progress is always finished, none is started past budget);
+    //   - every call but the last runs at least to the budget and builds at least one entry (no early stop, no stall);
+    //   - the call count is exactly ceil(248 / entriesPerSlice), entriesPerSlice = max(1, ceil(budget / cost)), which pins the
+    //     scaling: halving the budget or doubling the cost never costs more than the matching ratio of extra calls;
+    //   - the built tuples equal the single not-playing pass, in order.
+    const double costs[] = { 0.25, 4.0, 68.0, 85.0 };
+    const std::vector<Tuple> reference = singlePassReference( &tupleForFrame );
+    int points = 0;
+    for( const double costMs : costs )
+    {
+        for( int budgetHalfSteps = 0; budgetHalfSteps <= 40; ++budgetHalfSteps )
+        {
+            const double budgetMs = 0.5 * budgetHalfSteps;
+            Slicer slicer;
+            double nowMs = 0.0;
+            std::vector<Tuple> built;
+            const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+            const Slicer::Build build = [&nowMs, &built, costMs]( const Tuple &t ) {
+                nowMs += costMs;
+                built.push_back( t );
+                return true;
+            };
+            int calls = 0;
+            bool complete = false;
+            while( !complete && calls < 100000 )
+            {
+                const double before = nowMs;
+                const size_t builtBefore = built.size();
+                const StepResult r = slicer.step( 0x7777u, 1u, Site::Draw, true, kTotalFrames, kMaxTuples, budgetMs,
+                                                  &tupleForFrame, build, clock );
+                const double callMs = nowMs - before;
+                complete = r.passComplete;
+                ++calls;
+                ASSERT_TRUE( callMs <= budgetMs + costMs );
+                ASSERT_TRUE( built.size() > builtBefore );
+                if( !complete )
+                {
+                    ASSERT_TRUE( callMs >= budgetMs );
+                }
+            }
+            ASSERT_TRUE( complete );
+            const double perSliceRaw = std::ceil( budgetMs / costMs );
+            const int entriesPerSlice = budgetHalfSteps == 0 ? 1 : std::max( 1, static_cast<int>( perSliceRaw ) );
+            const int expectedCalls = static_cast<int>( ( kMaxTuples + entriesPerSlice - 1 ) / entriesPerSlice );
+            ASSERT_EQ( expectedCalls, calls );
+            ASSERT_EQ( reference.size(), built.size() );
+            for( size_t i = 0; i < reference.size(); ++i )
+            {
+                ASSERT_TRUE( reference[i] == built[i] );
+            }
+            ++points;
+        }
+    }
+    ASSERT_EQ( 4 * 41, points );
 }
