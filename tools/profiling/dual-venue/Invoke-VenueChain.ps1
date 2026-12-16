@@ -133,15 +133,27 @@ $PSNativeCommandUseErrorActionPreference = $false
 # take no caller default: an empty table in the script scope shadows the caller's.
 # r3 (adversary pass 7 A2 on 3ed29590): the table also binds THIS script's parameters before its body runs ('Invoke-VenueChain.ps1:NoSupplementary' = $true), which no
 # reset can undo. A caller default that names one of its parameters is refused before anything runs (plain loops: no cmdlet reads the table here).
-if ($PSDefaultParameterValues -and $PSDefaultParameterValues['Disabled'] -ne $true) {
+# r3 (adversary pass 8 A1-A3 on 4b65f4f9): the parameter part is a WILDCARD ('*:NoSupp*'), the command part may be an ALIAS of this script ('VC:NoSupplementary'), and
+# a script-block default can set Disabled while it binds, so the refusal reads neither the command part nor Disabled: an entry whose parameter pattern matches any
+# parameter of this script, or an alias of one, is refused (fail closed). PowerShell's common parameters (-ErrorAction, -Verbose, ...) are not this script's to refuse.
+if ($null -ne $PSDefaultParameterValues) {
+    $dCommon = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($cp in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$dCommon.Add([string]$cp) }
+    $dOwn = [System.Collections.Generic.List[string]]::new()
+    foreach ($pm in @($MyInvocation.MyCommand.Parameters.Values)) {
+        if ($dCommon.Contains([string]$pm.Name)) { continue }
+        $dOwn.Add([string]$pm.Name)
+        foreach ($pa in @($pm.Aliases)) { $dOwn.Add([string]$pa) }
+    }
     foreach ($dk in @($PSDefaultParameterValues.Keys)) {
         $dParts = ([string]$dk).Split([char]':', 2)
         if ($dParts.Count -ne 2) { continue }
-        $dCmd = $dParts[0].Trim(); $dParam = $dParts[1].Trim()
-        if (-not ('Invoke-VenueChain.ps1' -like $dCmd -or 'Invoke-VenueChain' -like $dCmd -or $MyInvocation.MyCommand.Path -like $dCmd)) { continue }
-        if ($MyInvocation.MyCommand.Parameters.ContainsKey($dParam)) {
-            [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT the caller's `$PSDefaultParameterValues entry '$dk' would set this script's -$dParam; pass it explicitly or remove the entry; no probe or claim is taken")
-            exit 2
+        $dParam = $dParts[1].Trim()
+        foreach ($pn in $dOwn) {
+            if ($pn -like $dParam) {
+                [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT the caller's `$PSDefaultParameterValues entry '$dk' can set this script's -$pn; pass it explicitly and remove the entry; no probe or claim is taken")
+                exit 2
+            }
         }
     }
 }

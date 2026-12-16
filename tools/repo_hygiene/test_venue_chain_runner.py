@@ -3175,6 +3175,64 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor")], r.stdout + r.stderr)
                 self.leg_log.unlink(missing_ok=True)
 
+    def test_r3_pass7_a2_a_caller_default_for_the_scripts_own_parameter_is_refused(self) -> None:
+        """r3 (adversary pass 7 A2 on 3ed29590): a caller's $PSDefaultParameterValues binds the script's own parameters before its body runs
+        ('Invoke-VenueChain.ps1:NoSupplementary' = $true disabled the offer; '*:SupplementaryMaxSec' = 14400 replaced the cap), which the entry reset cannot undo. Such an
+        entry is CHAIN_USAGE CALLER_DEFAULT, exit 2, before any probe or claim. r3 (adversary pass 8 A1-A3 on 4b65f4f9): the parameter part may be a wildcard ('*:NoSupp*'),
+        the command part an alias of the script ('VC:NoSupplementary'), and a script-block default may set Disabled while it binds: all refused, as is any entry naming one of
+        the script's parameters for any command. Controls: PowerShell's common parameters ('*:ErrorAction', '*:Verbose') and a parameter the script lacks ('*:Encoding') run."""
+        def q(s: str) -> str:
+            return s if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", s) else "'" + s.replace("'", "''") + "'"
+        rows = ((["'Invoke-VenueChain.ps1:NoSupplementary'] = $true"], False, True), (["'*:SupplementaryMaxSec'] = 14400"], False, True),
+                (["'Invoke-VenueChain*:Backend'] = 'cuda'"], False, True),
+                (["'*:NoSupp*'] = $true"], False, True), (["'*:[N]oSupplementary'] = $true"], False, True), (["'*:UnhealthyStreak*'] = 0"], False, True),   # pass 8 A1
+                (["'VC:NoSupplementary'] = $true"], True, True),                                                                                       # pass 8 A2
+                (["'Invoke-VenueChain.ps1:NoSupplementary'] = { $PSDefaultParameterValues['Disabled'] = $true; $true }"], False, True),               # pass 8 A3
+                (["'Invoke-VenueChain.ps1:NoSupplementary'] = $true", "'Disabled'] = $true"], False, True),
+                (["'Invoke-VenueLeg.ps1:NoSupplementary'] = $true"], False, True),
+                (["'*:Encoding'] = 'utf8'", "'*:ErrorAction'] = 'Stop'", "'*:Verbose'] = $false"], False, False))
+        for i, (defaults, alias, refused) in enumerate(rows):
+            with self.subTest(defaults=defaults):
+                rd = self.case / f"lane-P7A2-{i}"
+                args = self.chain_args(rd, [self.specs[0]], "-Backend", "cpu", "-NoSupplementary")
+                head = ("Set-Alias VC " + q(args[5]) + "; VC ") if alias else ("& " + q(args[5]) + " ")
+                cmd = "".join(f"$PSDefaultParameterValues[{d}; " for d in defaults) + head + " ".join(q(a) for a in args[6:]) + "; exit $LASTEXITCODE"
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                if refused:
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("CHAIN_USAGE CALLER_DEFAULT", r.stderr)
+                    self.assertEqual(self.starts(), [])
+                    self.assertEqual(self.quiet_calls(), [])
+                else:
+                    self.assertNotIn("CALLER_DEFAULT", r.stdout + r.stderr)
+                    self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor")], r.stdout + r.stderr)
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+
+    def test_r3_pass7_a1_a_leg_set_under_an_explicit_backend_carries_the_canonical_backend(self) -> None:
+        """r3 (adversary pass 7 A1 on 3ed29590): Get-DvLegSetPlan selects cells with a culture-aware match, so under -Backend CPU a set leg listing "c\\u00adpu" kept the
+        spec's spelling as its backend: the offer read no block for it (NO_SUPPLEMENTARY_CRITERIA), the census left ultra-magnus out and the leg was launched under it. With an
+        explicit backend every planned entry carries the canonical one."""
+        d = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1).parent
+        (d / "legs").mkdir()
+        (d / "legsets").mkdir()
+        spec = {**json.loads(self.specs[0].read_text(encoding="utf-8")), "legId": "shy-leg", "backends": ["c­pu"], "clipId": "M16-1243"}
+        (d / "legs" / "shy-leg.json").write_text(json.dumps(spec), encoding="utf-8")
+        (d / "legsets" / "shy-set.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": "shy-set", "card": spec["card"], "clipId": "M16-1243",
+                                                                "legs": ["legs/shy-leg.json"]}), encoding="utf-8")
+        blog = self.case / "p7a1-backend.log"
+        rd = self.case / "lane-P7A1"
+        args = self.chain_args(rd, [self.specs[0]], "-Backend", "CPU", runner=d / RUNNER.name)
+        i = args.index("-LegSpec")
+        args[i:i + 2] = ["-LegSet", "shy-set"]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(FAKE_LEG_BACKEND_LOG=str(blog)), stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = self.chain_log(rd)
+        self.assertEqual([l for l in log if "NO_SUPPLEMENTARY_CRITERIA" in l or "BACKEND_NOT_IN_SPEC" in l], [], log)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor", "ultra-magnus"], log)
+        self.assertEqual([l.split()[-1] for l in blog.read_text(encoding="utf-8").splitlines()], ["[cpu]", "[cpu]"])
+        self.assertTrue(all("c­pu" not in l for l in log), log)
+
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
         The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""
