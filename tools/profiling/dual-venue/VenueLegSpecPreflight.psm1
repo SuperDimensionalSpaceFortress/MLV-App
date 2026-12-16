@@ -53,8 +53,15 @@ public static class VenueLegSpecNative {
     // fixed by the caller when it sampled its room, so a caller suspended between that sample and this call (its relative bound restarts here) can never open the file
     // after the room it was granted ended, whatever the wall clock did meanwhile.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, long monoEndTimestamp, out byte[] bytes, out string error, out string identity) {
-        bytes = null; error = null; identity = null;
-        if (timeoutMs <= 0 || Past(notAfterTicks) || MonoPast(monoEndTimestamp)) { return 2; }
+        bool byWall;
+        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, monoEndTimestamp, out bytes, out error, out identity, out byWall);
+    }
+    // r6 (adversary 3c75e363 A4): byWall answers WHICH end stopped a TIMEOUT (2): true when the absolute WALL-CLOCK end had passed when the bound expired, so a caller labels a
+    // read the wall clock stopped (a forward step after it sampled its room) by that end, never by the room it sampled before the read.
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, long monoEndTimestamp, out byte[] bytes, out string error, out string identity, out bool byWall) {
+        bytes = null; error = null; identity = null; byWall = false;
+        if (Past(notAfterTicks)) { byWall = true; return 2; }
+        if (timeoutMs <= 0 || MonoPast(monoEndTimestamp)) { return 2; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
@@ -83,9 +90,9 @@ public static class VenueLegSpecNative {
                 return new object[] { ms.ToArray(), key };
             }
         });
-        try { if (!b.WaitFor(t)) { return 2; } }
-        catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        if (b.Over()) { return 2; }
+        try { if (!b.WaitFor(t)) { byWall = b.ByWall; return 2; } }
+        catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { byWall = b.ByWall; return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (b.Over()) { byWall = b.ByWall; return 2; }
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
         return 0;
     }
@@ -99,11 +106,16 @@ public static class VenueLegSpecNative {
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
+        // r6 (adversary 3c75e363 A4): set with expired, ONCE: the wall-clock end had passed when the bound expired (the end that stopped it), read by the caller after the wait
+        volatile bool byWall;
+        public bool ByWall { get { return byWall; } }
+        readonly object gate = new object();
+        void Expire() { lock (gate) { if (!expired) { byWall = Past(notAfter); expired = true; } } }
         public Bound(int timeoutMs, long notAfterTicks) : this(timeoutMs, notAfterTicks, 0L) { }
         public Bound(int timeoutMs, long notAfterTicks, long monoEndTimestamp) { capMs = timeoutMs; notAfter = notAfterTicks; monoEnd = monoEndTimestamp; }
         public bool Over() {
             if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter) || MonoPast(monoEnd)) { expired = true; return true; }
+            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter) || MonoPast(monoEnd)) { Expire(); return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
@@ -120,7 +132,7 @@ public static class VenueLegSpecNative {
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
                 int left = expired ? 0 : LeftMs();
-                if (left <= 0) { expired = true; return false; }
+                if (left <= 0) { Expire(); return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -426,9 +438,11 @@ function Read-VenueLegSpecBytesWithin {
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id)
+    $byWall = $false
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id, [ref]$byWall)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+    # r6 (adversary 3c75e363 A4): byDeadline, on a TIMEOUT: the absolute wall-clock end (-NotAfterUtc) had passed when the read's bound expired (the end that stopped it)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; byDeadline = ($rc -eq 2 -and [bool]$byWall) }
 }
 
 function Get-VenueLegSpecSha256 {
@@ -735,7 +749,9 @@ function Get-VenueGeneratorContractSet {
         $readOut = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $r.left -NotAfterUtc $readNotAfter -MonoEndTimestamp $r.monoEnd
         # r4 (adversary pass 7 A4): a read that timed out is classified by the limit that BOUNDED it (the room sampled before it), never by a resample after it: a wall clock
         # stepped back during a deadline-bound read would otherwise relabel it the cap's (chain exit 2 instead of the deadline's 3)
-        if ($readOut.state -ceq 'TIMEOUT') { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
+        # r6 (adversary 3c75e363 A4): ...and by the wall-clock end when THAT is what stopped it (the reader says so): a wall clock stepped forward past the caller's end
+        # after the room was sampled is the deadline's timeout (chain exit 3), never the cap's
+        if ($readOut.state -ceq 'TIMEOUT') { $byDl = [bool]$r.byDl -or [bool]$readOut.byDeadline; return (& $fail (& $late $k $byDl) $true $byDl) }
         if ($readOut.state -cne 'OK') { return (& $fail "GENERATOR_UNREADABLE '$($paths[$k])' cannot be read ($([string]$readOut.error -replace '\s+', ' '))" $false $false) }
         $c = $(if ($k -in $script:VenueGeneratorHashOnlyKeys) { @{ params = $null; ast = $null; sha256 = (Get-VenueLegSpecSha256 -Bytes ([byte[]]$readOut.bytes)); error = $null } }
                else { ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$readOut.bytes) })
