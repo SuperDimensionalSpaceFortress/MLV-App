@@ -181,13 +181,33 @@ if ($null -ne $dTable) {
     # command part may itself hold ':' ("'Invoke-VenueChain.ps[1:]':NoSupplementary" binds), so "*:'NoSupplementary'" and "*:' NS'" bound while a split at the first ':'
     # kept the quotes and matched nothing. The parameter part is the text after SOME ':' of the key: every such remainder, trimmed of whitespace and of every quote kind
     # at both ends, is a candidate, and one that matches (or is not a valid wildcard pattern) refuses. A superset of PowerShell's reading, so it fails closed.
+    # r7 (adversary pass 14 A1 on aa2f71e2): that superset also read candidates PowerShell never reads: "'Invoke-VenueChain.ps[1:[]':Verbose" (the binder sets only the
+    # common -Verbose) gave "[]':Verbose", an invalid wildcard counted as a match, so a valid caller default was refused. A key PowerShell's own key parser reads
+    # (System.Management.Automation.DefaultParameterDictionary.CheckKeyIsValid, the function the binder and the table use, on the key and on the key trimmed, as the
+    # binder trims it) has exactly the parameter part that parser returns. Only a key it cannot read, or a host without it, falls back to the superset, which fails closed.
     $dTrim = [char[]]@([char]0x27, [char]0x22, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B, [char]0x201C, [char]0x201D, [char]0x201E)
+    $dParse = $null
+    try { $dParse = [System.Management.Automation.DefaultParameterDictionary].GetMethod('CheckKeyIsValid', [Reflection.BindingFlags]'Static,NonPublic') } catch { $dParse = $null }
     foreach ($dk in @($dTable.Keys)) {
         $dKey = [string]$dk
-        for ($dAt = $dKey.IndexOf([char]':'); $dAt -ge 0; $dAt = $dKey.IndexOf([char]':', $dAt + 1)) {
-            $dParam = $dKey.Substring($dAt + 1)
-            $dPrev = $null
-            while ($dPrev -cne $dParam) { $dPrev = $dParam; $dParam = $dParam.Trim().Trim($dTrim) }
+        $dCands = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $dParse) {
+            foreach ($dForm in @($dKey, $dKey.Trim())) {
+                $dArgs = [object[]]@($dForm, $null, $null)
+                $dOk = $false
+                try { $dOk = [bool]$dParse.Invoke($null, $dArgs) } catch { $dOk = $false }
+                if ($dOk -and $null -ne $dArgs[2]) { $dCands.Add([string]$dArgs[2]) }
+            }
+        }
+        if ($dCands.Count -eq 0) {
+            for ($dAt = $dKey.IndexOf([char]':'); $dAt -ge 0; $dAt = $dKey.IndexOf([char]':', $dAt + 1)) {
+                $dParam = $dKey.Substring($dAt + 1)
+                $dPrev = $null
+                while ($dPrev -cne $dParam) { $dPrev = $dParam; $dParam = $dParam.Trim().Trim($dTrim) }
+                $dCands.Add($dParam)
+            }
+        }
+        foreach ($dParam in $dCands) {
             if ($dParam.Length -eq 0) { continue }
             foreach ($pn in $dOwn) {
                 $dHit = $true

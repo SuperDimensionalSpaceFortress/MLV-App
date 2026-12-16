@@ -3081,7 +3081,18 @@ function Get-DvLegSetPlan {
         # name resolves to here (module scope is searched before global).
         if (-not $script:DvPlannedLegTypeImported) {
             # (pass 13 A2: -ErrorAction Stop, so a failed import throws and never sets the flag; a later call imports again)
-            Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop
+            # r7 (adversary pass 14 A2 on aa2f71e2, the sibling of VenueChain.psm1's membership import): an import that RETURNS has not necessarily brought the helper (a
+            # VenueChain.psm1 without it imports silently). The flag is set only when the imported module exports it; otherwise the plan throws VENUE_HELPER_MISSING with the
+            # flag unset, and a module THIS import loaded is removed again so the next call reads the file afresh (never -Force: that removes the caller's own import too).
+            $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
+            foreach ($dvM in @(Microsoft.PowerShell.Core\Get-Module -All)) { [void]$dvLoaded.Add($dvM) }
+            $dvMods = @(Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru)
+            $dvHas = $false
+            foreach ($dvM in $dvMods) { if ($null -ne $dvM -and $dvM.ExportedFunctions.ContainsKey('Get-VenuePlannedLegType')) { $dvHas = $true } }
+            if (-not $dvHas) {
+                foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
+                throw "VENUE_HELPER_MISSING $(Join-Path $PSScriptRoot 'VenueChain.psm1') exports no Get-VenuePlannedLegType (a sibling from another revision?); the planned leg type cannot be judged, so the set is not planned"
+            }
             $script:DvPlannedLegTypeImported = $true
         }
         $specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText

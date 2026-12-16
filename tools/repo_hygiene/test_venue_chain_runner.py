@@ -3651,6 +3651,88 @@ $out | ConvertTo-Json -Compress -Depth 3
                 self.assertNotIn("VariableIsUndefined", r.stdout + r.stderr)
                 self.assertNotIn("has not been set", r.stdout + r.stderr)
 
+    def test_r7_p14_a1_a_common_parameter_default_whose_quoted_command_part_holds_a_colon_and_a_bracket_runs(self) -> None:
+        """r7 (adversary pass 14 A1 on aa2f71e2): the r4 superset read the text after EVERY ':' of a key as a candidate parameter part, so
+        "'Invoke-VenueChain.ps[1:[]':Verbose" (the binder sets only the common -Verbose) gave the candidate "[]':Verbose", an invalid wildcard counted as a match, and the
+        chain exited 2 CALLER_DEFAULT before its mode body. The parameter part is now the one PowerShell's own key parser reads. The adversary's input verbatim through
+        -ClaimStatus (exit 0), a second common parameter under the same command part, and the controls: the script's own parameter under that command part (plain and as a
+        quoted wildcard) is still refused."""
+        claims = Path(tempfile.mkdtemp(prefix="p14a1-claims-", dir=self.case))
+        runner = "'" + str(RUNNER).replace("'", "''") + "'"
+        tail = f"& {runner} -ClaimStatus -Venue bachelor -ClaimDir '{claims}'; exit $LASTEXITCODE"
+        rows = (("$PSDefaultParameterValues[\"'Invoke-VenueChain.ps[1:[]':Verbose\"] = $true; ", False),
+                ("$PSDefaultParameterValues[\"'Invoke-VenueChain.ps[1:[]':ErrorAction\"] = 'Continue'; ", False),
+                ("$PSDefaultParameterValues[\"'Invoke-VenueChain.ps[1:[]':NoSupplementary\"] = $true; ", True),
+                ("$PSDefaultParameterValues[\"'Invoke-VenueChain.ps[1:[]':'NoSupp*'\"] = $true; ", True))
+        for pre, refused in rows:
+            with self.subTest(default=pre):
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", pre + tail], capture_output=True, text=True, timeout=300, env=self.env(),
+                                   stdin=subprocess.DEVNULL)
+                if refused:
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("CHAIN_USAGE CALLER_DEFAULT", r.stderr)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertNotIn("CALLER_DEFAULT", r.stdout + r.stderr)
+
+    def test_r7_p14_a1_caller_default_refusal_differential_over_command_parts_holding_a_colon_and_a_bracket(self) -> None:
+        """r7 (adversary pass 14 A1, rule 4): the r4 differential (PowerShell's own binder on a function with the script's parameter names and aliases is the exact oracle)
+        with command parts that hold ':' and '[' inside their quotes, the shape the r4 generator lacked: every key the binder binds to one of the script's parameters is
+        refused, and a foreign or common parameter spelled without a wildcard is not (the r4 superset refused every such key)."""
+        extra = "' * ', 'Oracle*', \"'OracleV[C:[]'\", \"'Oracl[e:[]VC'\", '\"OracleV[C:[]\"', \"'Or[a:[]cleV[C:[]'\", \"'*[:[]'\")"
+        self.assertEqual(self._R4_DEFAULT_KEY_DIFF.count("' * ', 'Oracle*')"), 1)
+        script = self._R4_DEFAULT_KEY_DIFF.replace("' * ', 'Oracle*')", extra)
+        env = {**os.environ, "R4_DIFF_RUNNER": str(RUNNER)}
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=600, env=env, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertGreater(res["checked"], 6000, res)
+        self.assertGreater(res["bound"], 2500, res)
+        self.assertEqual(res["unsound"], [], res["unsound"][:40])
+        self.assertEqual(res["overRefused"], [], res["overRefused"][:40])
+        self.assertEqual(res["oracleError"], [], res["oracleError"][:40])
+
+    def test_r7_p14_a2_a_sibling_without_the_helper_is_never_cached_and_only_this_modules_own_load_is_undone(self) -> None:
+        """r7 (adversary pass 14 A2 on aa2f71e2): Import-Module returns without error when the sibling it loads lacks the -Function it names (an older DualVenueRunner.psm1
+        beside this VenueChain.psm1), so the flag was set, the helper call failed, and every later call skipped the import, even once the sibling was corrected. The flag is now
+        set only when the imported module exports the helper; otherwise the call throws VENUE_HELPER_MISSING with the flag unset, and a module that import itself loaded is
+        removed again, so the next call reads the corrected file. A copy the CALLER loaded is never removed (a -Force re-import would remove it from the caller too). Both
+        directions: the planner with a stub VenueChain.psm1, the offer with a stub DualVenueRunner.psm1; each with and without the caller preloading the stub."""
+        mods = [p for p in DV.glob("*.psm1")]
+        stub = "function Get-VenueStubOnly { 'stub' }\nExport-ModuleMember -Function Get-VenueStubOnly\n"
+        for withheld, call in (("VenueChain.psm1", "plan"), ("DualVenueRunner.psm1", "offer")):
+            for preloaded in (False, True):
+                with self.subTest(withheld=withheld, preloaded=preloaded):
+                    d = Path(tempfile.mkdtemp(prefix="p14a2-", dir=self.case))
+                    for p in mods:
+                        if p.name != withheld:
+                            shutil.copy2(p, d / p.name)
+                    (d / withheld).write_text(stub, encoding="utf-8")
+                    importer = "DualVenueRunner.psm1" if call == "plan" else "VenueChain.psm1"
+                    body = (f"$p = Get-DvLegSetPlan -LegSetPath '{DV / 'legsets' / 'display-matrix.json'}' -Backend cpu; 'R=' + ((@($p.cells | ForEach-Object {{ [string]$_.plannedLegType }}) | Sort-Object -Unique) -join ',')"
+                            if call == "plan" else
+                            "'R=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{\"backends\":[\"cpu\"],\"criteria\":{\"supplementary\":{\"cpu\":[]}}}')")
+                    script = ("$ErrorActionPreference = 'Continue'\n"
+                              + (f"Import-Module '{d / withheld}' -DisableNameChecking\n" if preloaded else "")
+                              + f"Import-Module '{d / importer}' -Force -DisableNameChecking\n"
+                              f"try {{ {body} }} catch {{ 'FIRST_THREW ' + $_.Exception.Message }}\n"
+                              f"Copy-Item -LiteralPath '{DV / withheld}' -Destination '{d / withheld}' -Force\n"
+                              f"try {{ {body} }} catch {{ 'SECOND_THREW ' + $_.Exception.Message }}\n"
+                              "'STUB=' + [bool](Get-Command Get-VenueStubOnly -ErrorAction SilentlyContinue)\n")
+                    r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+                    lines = [l for l in r.stdout.splitlines() if l.startswith(("R=", "SECOND_THREW", "FIRST_THREW", "STUB="))]
+                    self.assertEqual(len(lines), 3, r.stdout + r.stderr)
+                    self.assertTrue(lines[0].startswith("FIRST_THREW ") and "VENUE_HELPER_MISSING" in lines[0], r.stdout + r.stderr)
+                    if preloaded:
+                        # the caller's own load stays (its stub command still resolves), so the stale copy answers the second call too, loudly
+                        self.assertTrue(lines[1].startswith("SECOND_THREW ") and "VENUE_HELPER_MISSING" in lines[1], r.stdout + r.stderr)
+                        self.assertEqual(lines[2], "STUB=True", r.stdout + r.stderr)
+                    else:
+                        self.assertEqual(lines[1], "R=playback" if call == "plan" else "R=", r.stdout + r.stderr)
+                        self.assertEqual(lines[2], "STUB=False", r.stdout + r.stderr)
+
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
         The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""
