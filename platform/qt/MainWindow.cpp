@@ -17472,6 +17472,7 @@ void MainWindow::startExportPipe(QString fileName)
 
         if( error )
         {
+            m_exportFailed = true;
             QMessageBox::critical( this, tr( "File export failed" ), tr( "Unsupported framerate!" ) );
             //Emit Ready-Signal
             emit exportReady();
@@ -17852,6 +17853,7 @@ void MainWindow::startExportCdng(QString fileName)
         folderLock->setStaleLockTime( 0 );
         if( !folderLock->tryLock( 0 ) )
         {
+            m_exportFailed = true;
             folderLock.reset();
             QMessageBox::warning( this, tr( "MLV App - Export folder busy" ),
                                   tr( "Another export holds %1." ).arg( clipFolder ) );
@@ -17864,6 +17866,7 @@ void MainWindow::startExportCdng(QString fileName)
         auto withdrawRecord = []( const QString &p ) { return !QFileInfo::exists( p ) || QFile::remove( p ); };
         if( !withdrawRecord( canonicalRecord ) || ( aliasRecord != canonicalRecord && !withdrawRecord( aliasRecord ) ) )
         {
+            m_exportFailed = true;
             folderLock.reset();
             QMessageBox::warning( this, tr( "MLV App - Stale RAW levels record" ),
                                   tr( "Could not clear stale RAW levels record before export." ) );
@@ -18234,7 +18237,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                     avfDynamicActive, m_pProcessingObject );
                 if( !getMlvProcessedFrame8WithStatus( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() ) )
                 {
-                    m_exportAbortPressed = true;
+                    m_exportFailed = true;
                     break;
                 }
             }
@@ -18265,7 +18268,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                     avfDynamicActive, m_pProcessingObject );
                 if( !getMlvProcessedFrame16WithStatus( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() ) )
                 {
-                    m_exportAbortPressed = true;
+                    m_exportFailed = true;
                     break;
                 }
             }
@@ -18357,7 +18360,11 @@ void MainWindow::startExportAVFoundation(QString fileName)
             QFile( tempFileName ).remove();
             QFile( wavFileName ).remove();
         }
-        else QMessageBox::critical( this, APPNAME, tr( "Merging audio to AVFoundation video for %1 failed." ).arg( fileName ) );
+        else
+        {
+            if( !m_exportAbortPressed ) m_exportFailed = true;
+            QMessageBox::critical( this, APPNAME, tr( "Merging audio to AVFoundation video for %1 failed." ).arg( fileName ) );
+        }
     }
 
     //If we don't like amaze we switch it off again

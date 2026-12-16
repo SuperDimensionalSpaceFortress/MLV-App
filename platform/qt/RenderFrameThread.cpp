@@ -5840,7 +5840,7 @@ bad_frame_redraw:
                     m_loggedGpuBilinearSuccess = true;
                 }
             }
-            else
+            else if ( rawFloatOk )
             {
                 const double cpuFallbackStart = mlv_stage_timing_now();
                 debayerBasic( slot.rawImage16.data(),
