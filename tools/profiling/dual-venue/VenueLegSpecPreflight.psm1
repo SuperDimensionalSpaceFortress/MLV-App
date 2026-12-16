@@ -99,6 +99,8 @@ public static class VenueLegSpecNative {
     public static int HoldWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, System.Collections.IList sink, out byte[] bytes, out string error, out string identity, out SafeFileHandle hold) {
         bytes = null; error = null; identity = null; hold = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        // r6 pass 9 (adversary fcb3fa75 A3): a sink whose Add could wait is refused before any read (no hold is ever taken for it)
+        if (!SinkCannotWait(sink)) { error = "the hold registry is a " + sink.GetType().FullName + ", whose Add can wait past the bound; give a plain List[object] or ArrayList"; return 1; }
         // r5 (adversary dc1a4e68 A1 sibling): File.OpenHandle below is given a spelling it does not expand (Quiet: no I/O), so its open is the first I/O after the check
         try { path = Quiet(path); } catch (Exception e) { error = e.Message; return 1; }
         Bound b = new Bound(timeoutMs, notAfterTicks);
@@ -227,8 +229,18 @@ public static class VenueLegSpecNative {
     }
     // r6 (adversary 086717ce A1): the same lexical full path for the PowerShell wrappers (ConvertTo-VenueLexicalFullPath), which used [IO.Path]::GetFullPath after their budget
     // was computed and so sat in the 8.3 expansion before the bounded native call. Windows only (it is a kernel32 call); off Windows .NET expands nothing.
+    // r6 pass 9 (adversary fcb3fa75 A1): a \\?\ or \??\ path is returned AS GIVEN, as .NET's GetFullPath returns it: GetFullPathNameW would normalise it (drop a trailing
+    // dot or space, fold . and ..), so '\\?\C:\x\spec.json.' would name another file than the one spelled.
     public static string FullPath(string path) {
+        if (!string.IsNullOrEmpty(path) && (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal))) { return path; }
         return Lex(path);
+    }
+    // r6 pass 9 (adversary fcb3fa75 A3): a hold registry whose Add cannot wait: exactly a List<object>, List<SafeFileHandle> or ArrayList (no synchronized wrapper, whose
+    // Add waits for a SyncRoot another thread may hold, and no subclass or other IList, whose Add may do anything), so registering never holds the caller past its bound.
+    static bool SinkCannotWait(System.Collections.IList sink) {
+        if (sink == null) { return true; }
+        Type st = sink.GetType();
+        return st == typeof(List<object>) || st == typeof(List<SafeFileHandle>) || st == typeof(System.Collections.ArrayList);
     }
     // r5 (adversary dc1a4e68 A1): every .NET file API (FileStream, File.OpenHandle, File.GetAttributes, DirectoryInfo, Directory.Enumerate*) first runs Path.GetFullPath on what
     // it is given, and on Windows that EXPANDS short names (GetLongPathNameW) whenever the full path holds a '~' (a long name such as job~raw.bin included). So a bounded step
@@ -602,8 +614,10 @@ function ConvertTo-VenueLexicalFullPath {
     # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r6 (adversary 086717ce A1): the full path of -Path as LEXICAL string work (GetFullPathNameW: the path and the process directory only).
     # [IO.Path]::GetFullPath computes the same string but on Windows also EXPANDS 8.3 short names (GetLongPathNameW, a filesystem query a share can stall) whenever the result
     # holds a '~', so a wrapper that called it after its budget was computed sat outside that budget before its bounded native call. Off Windows nothing is expanded.
+    # r6 pass 9 (adversary fcb3fa75 A2): a process that compiled another revision of the type (no FullPath) keeps r5's GetFullPath, which is what that revision's own
+    # reads do anyway, instead of failing every read on a missing member (the chain refuses such a process at start: NATIVE_TYPE_STALE).
     param([Parameter(Mandatory)][string]$Path)
-    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { [VenueLegSpecNative]::FullPath($Path) } else { [IO.Path]::GetFullPath($Path) }
+    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { [VenueLegSpecNative]::FullPath($Path) } else { [IO.Path]::GetFullPath($Path) }
 }
 
 function Read-VenueLegSpecBytesWithin {

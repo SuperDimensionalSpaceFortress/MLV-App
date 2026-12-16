@@ -1815,7 +1815,7 @@ class VenueChainRunnerTests(unittest.TestCase):
             return re.sub(r"#[^\n]*", "", src[src.index(start):src.index(end)])
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         helper = ps_body(text, "function ConvertTo-VenueLexicalFullPath {", "function Read-VenueLegSpecBytesWithin {")
-        branch = ("if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) "
+        branch = ("if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -ne [VenueLegSpecNative].GetMethod('FullPath')) "
                   "{ [VenueLegSpecNative]::FullPath($Path) } else { [IO.Path]::GetFullPath($Path) }")
         self.assertIn(branch, helper)
         self.assertEqual(helper.count("GetFullPath("), 1, "the helper calls GetFullPath outside its off-Windows branch")
@@ -1861,6 +1861,48 @@ class VenueChainRunnerTests(unittest.TestCase):
         if "~" in short:
             self.assertNotEqual(out[1], probe, "GetFullPath no longer expands the 8.3 name on this host, so the shape this row guards is not shown")
             self.assertEqual(out[6:], ["OK", "REFUSED"], "the 8.3 spelling no longer reads, or no longer names the judged spec")
+
+    @requires_windows_pwsh
+    def test_child_write_identity_r6_p9_extended_paths_stale_types_and_waiting_sinks(self) -> None:
+        """adversary fcb3fa75 (pass 9). A1: FullPath ran GetFullPathNameW on a \\\\?\\ path too, which drops a trailing dot ('\\\\?\\C:\\x\\spec.json.' became spec.json),
+        so a read could answer another file's bytes; .NET's GetFullPath returns a \\\\?\\ or \\??\\ path unchanged, and FullPath now does too. A2: a process that had
+        already compiled another revision of VenueLegSpecNative (no FullPath) turned every lease-batch spec read into a missing-member failure; without FullPath the
+        wrappers keep r5's GetFullPath (what that revision's own reads do anyway). A3: HoldWithin's sink.Add could wait on a synchronized sink whose SyncRoot another
+        thread held, past the bound; the sink must now be a plain List[object], List[SafeFileHandle] or ArrayList (an Add that cannot wait), checked before any read."""
+        spec = self.case / "spec-cwi-r6p9.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r6p9"}), encoding="utf-8")
+        dotted = "\\\\?\\" + str(spec) + "."
+        body = (f"$x = '{dotted}'; $lex = & (Get-Module VenueLegSpecPreflight) {{ param($q) ConvertTo-VenueLexicalFullPath $q }} $x; "
+                "$w = Read-VenueLegSpecBytesWithin -Path $x -BoundSec 10; $h = Read-VenueLegSpecBytesHeld -Path $x -BoundSec 10; if ($h.hold) { $h.hold.Dispose() }; "
+                "$sync = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new()); "
+                f"$s = Read-VenueLegSpecBytesHeld -Path '{spec}' -BoundSec 10 -HoldSink $sync; if ($s.hold) {{ $s.hold.Dispose() }}; "
+                "$plain = [System.Collections.Generic.List[object]]::new(); "
+                f"$p = Read-VenueLegSpecBytesHeld -Path '{spec}' -BoundSec 10 -HoldSink $plain; foreach ($k in $plain) {{ $k.Dispose() }}; "
+                "ConvertTo-Json -Compress -InputObject @($lex, [string]$w.state, [string]$h.state, [string]$s.state, $sync.Count, [string]$s.error, [string]$p.state, $plain.Count)")
+        out = self.preflight(body)
+        self.assertEqual(out[0], dotted, "FullPath rewrote an extended-length path")
+        self.assertEqual(out[1:3], ["FAILED", "FAILED"], "a read of a name that does not exist answered another file's bytes")
+        self.assertEqual(out[3:5], ["FAILED", 0], "a synchronized sink, whose Add can wait past the bound, was used")
+        self.assertIn("hold registry", out[5])
+        self.assertEqual(out[6:], ["OK", 1], "a plain List[object] sink no longer registers the hold")
+        native = self.native_source()
+        at = native.index("public static int HoldWithin(")
+        hw = native[at:native.index("\n    }\n", at)]
+        self.assertLess(hw.index("SinkCannotWait(sink)"), hw.index("Task.Run("), "the sink is checked after the read started")
+        # A2: the lease batch's bounded read under a stand-in revision with no FullPath (and the module helper under the same)
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        fn = batch[batch.index("function Read-SpecBytesWithin("):batch.index("function Get-BytesSha256(")]
+        fn_file = self.case / "r6p9-read-spec.ps1"
+        fn_file.write_text(fn, encoding="utf-8")
+        stub = ("Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) "
+                "{ b = new byte[] { 123, 125 }; e = null; return 0; } }'; ")
+        cmd = stub + f". '{fn_file}'; $r = Read-SpecBytesWithin -Path '{spec}' -BoundSec 5; \"STATE=$($r.state) ERR=$($r.error)\""
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120)
+        self.assertIn("STATE=OK", r.stdout, r.stdout + r.stderr)
+        cmd = stub + (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                      f"$f = & (Get-Module VenueLegSpecPreflight) {{ param($q) ConvertTo-VenueLexicalFullPath $q }} '{spec}'; \"FULL=$f\"")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120, env=self.env())
+        self.assertIn(f"FULL={spec}", r.stdout, r.stdout + r.stderr)
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
