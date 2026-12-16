@@ -38275,20 +38275,20 @@ void MainWindow::noteContactSheetPresentedFrame(
     const bool alreadyConfirmedPaint =
         readyFrame.requestSerial != 0
         && m_contactSheetRate.confirmedSerial == readyFrame.requestSerial;
+    const qint64 targetCheckMs = alreadyConfirmedPaint
+        ? m_contactSheetRate.confirmedMs
+        : m_contactSheetRate.targetTimeMs( readyFrame.requestSerial, grabElapsedMs );
     if( m_contactSheetCaptureUnpaced )
     {
         if( !playback_frame_range::contactSheetInPassTargetDue(
                 true,
-                m_contactSheetRate.targetTimeMs( readyFrame.requestSerial, grabElapsedMs ),
+                targetCheckMs,
                 m_contactSheetCaptureTargetMs.at( m_contactSheetCaptureNextTargetIndex ),
                 grabConsumedSourceFrames,
                 m_contactSheetCaptureTargetSourceFrames.value( m_contactSheetCaptureNextTargetIndex ) ) ) return;
     }
-    else if( alreadyConfirmedPaint )
-    {
-        if( m_contactSheetRate.confirmedMs
-                < m_contactSheetCaptureTargetMs.at( m_contactSheetCaptureNextTargetIndex ) ) return;
-    }
+    else if( targetCheckMs
+             < m_contactSheetCaptureTargetMs.at( m_contactSheetCaptureNextTargetIndex ) ) return;
 
     const int i = m_contactSheetCaptureNextTargetIndex;
     // The readback below runs on the GUI thread inside the measured interval: it is timed and
