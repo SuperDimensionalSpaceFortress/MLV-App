@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -51,8 +52,8 @@ def _git(*args: str, cwd: Path = ROOT) -> bytes:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, check=True).stdout
 
 
-def _run(command: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
-    return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+def _run(command: list[str], timeout: int = 300, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
 
 
 _fixture_repo: dict[str, object] = {}
@@ -418,30 +419,47 @@ class GeneratorTests(_GeneratorCase):
         self.assertIn("MLVAPP_PLAYBACK_QUALITY_MODE", block)
         self.assertEqual(block.count("-ExtraEnv"), 1, block)
 
-    def test_the_default_is_off_and_emits_no_recon_text_at_all(self) -> None:
+    def test_the_default_is_off_and_emits_no_recon_on_text(self) -> None:
+        # REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1: 'off' now declares itself and sets the recon off for its app child (the one recon variable it emits,
+        # at '0'); none of the 'on' machinery (backend, DLL, the evidence gate, staging) is emitted
         default = self.emitted()
         explicit_off = self.generate_job("recon-off", "-GpuPlaybackRecon", "off")
         self.assertEqual(default, explicit_off, "an explicit 'off' is not the default job")
-        self.assertNotIn("GpuPlaybackRecon", default)
-        self.assertNotIn("MLVAPP_GPU_PLAYBACK_RECON", default)
+        self.assertIn("$GpuPlaybackRecon = 'off'", default)
+        self.assertEqual(re.findall(r"MLVAPP_GPU_PLAYBACK_RECON\w*", default), ["MLVAPP_GPU_PLAYBACK_RECON"], "an 'off' job emits recon text beyond the off value")
+        for on_only in ("$GpuPlaybackRecon = 'on'", "$reconEvidence", "capture-staging", "$reconDllLiteral"):
+            self.assertNotIn(on_only, default)
         self.assertIn("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'", self.capture_block(default))
 
     def test_the_default_job_keeps_the_exact_text_around_every_recon_seam(self) -> None:
-        # The recon fragments enter the template through tokens that expand to nothing when off. A token that eats or adds one character (a space after
-        # `=`, a line break) changes every default job, so each seam's surrounding text is pinned as the base generator emitted it (measured byte-identical
-        # to the base generator's output when this card was written).
+        # The 'on'-only recon fragments enter the template through tokens that expand to nothing when off. A token that eats or adds one character (a space
+        # after `=`, a line break) changes every default job, so each seam's surrounding text is pinned. REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1 changed
+        # three of them on purpose (the declaration, the ExtraEnv block that now sets the recon off, the result.json parameter); the rest are the base's.
         default = self.emitted()
         # (read_text turns the file's CRLF into LF, so the seams are written with LF)
-        for seam in ("$DisableLookAssist = $true\n$Seconds = 30\n",
-                     "$captureCommand += \" -PresentedFrames $PresentedFrames\" }\n        if ($QualityMode -ne '') { $captureCommand += \" -ExtraEnv @{ MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode' }\" }\n        # FAIL CLOSED",
+        for seam in ("$DisableLookAssist = $true\n$GpuPlaybackRecon = 'off'\n$Seconds = 30\n",
+                     "$captureCommand += \" -PresentedFrames $PresentedFrames\" }\n        $extraEnvPairs = @(\"MLVAPP_GPU_PLAYBACK_RECON = '0'\")\n"
+                     "        if ($QualityMode -ne '') { $extraEnvPairs = @(\"MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'\") + $extraEnvPairs }\n"
+                     "        $captureCommand += \" -ExtraEnv @{ $($extraEnvPairs -join '; ') }\"\n        # FAIL CLOSED",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
                      "$candidateInvalidMarker = $null\n$candidateQuarantined = $null\nif ($viewsChanged -and (Test-Path -LiteralPath $candidatePath -PathType Leaf)) {\n",
-                     "captureParameters = [ordered]@{ seconds = $Seconds; presentedFrames = $PresentedFrames }\n",
+                     "captureParameters = [ordered]@{ seconds = $Seconds; presentedFrames = $PresentedFrames; gpuPlaybackRecon = $GpuPlaybackRecon }\n",
                      "footageView = [ordered]@{ mode = $ownerViewMode; intactAfterCapture = $viewsIntactAfterCapture }\n    stagedOnHost = ",
                      # r5: the 225 path's parse and stamp lines (the object-root guard is an 'on'-only token between them)
                      "$candidateDoc = [IO.File]::ReadAllText($candidatePath) | ConvertFrom-Json\n        $candidateDoc | Add-Member -NotePropertyName status -NotePropertyValue 'invalid' -Force\n"):
             with self.subTest(seam=seam[:60]):
                 self.assertIn(seam, default)
+
+    def test_the_default_off_job_sets_the_recon_off_value_for_the_app_child_in_its_one_extra_env(self) -> None:
+        # REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1: an ambient MLVAPP_GPU_PLAYBACK_RECON can never reach an 'off' capture
+        block = self.capture_block(self.emitted())
+        self.assertIn("MLVAPP_GPU_PLAYBACK_RECON = '0'", block)
+        self.assertEqual(block.count("-ExtraEnv"), 1, block)
+        self.assertIn("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'", block)
+        for on_only in ("MLVAPP_GPU_PLAYBACK_RECON = '1'", "MLVAPP_GPU_PLAYBACK_RECON_BACKEND", "MLVAPP_GPU_PLAYBACK_RECON_DLL", "$reconDll"):
+            self.assertNotIn(on_only, block)
+        # and the identity of an 'off' job names it, so a fixed 'off' job never shares a work tree or an outbox with one that may have inherited the recon
+        self.assertIn('$identityLines += "gpuPlaybackRecon=$GpuPlaybackRecon"', GENERATOR.read_text(encoding="utf-8"))
 
     def test_the_job_identity_differs_between_recon_on_and_off(self) -> None:
         off = self.emitted()
@@ -754,8 +772,10 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
 
     def run_stand_in_capture(self, name: str, edit: tuple[str, str] | None = None,
                              more_edits: tuple[tuple[str, str], ...] = (), generator_args: tuple[str, ...] = (),
-                             env_probe: Path | None = None, app_log_extra: str = "") -> tuple[subprocess.CompletedProcess, Path, Path, str, Path, str]:
-        """The emitted job run end to end against a stand-in app; returns (ran, outbox, part, part sha256, the app's argv file, the path marker)."""
+                             env_probe: Path | None = None, app_log_extra: str = "",
+                             inherited_env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, Path, Path, str, Path, str]:
+        """The emitted job run end to end against a stand-in app; returns (ran, outbox, part, part sha256, the app's argv file, the path marker).
+        inherited_env is added to the environment the JOB is launched with (the venue agent's ambient environment)."""
         marker = "OWNERREALPATHMARKERq7z3"
         owner_dir = self.tmp / f"{marker}-dir"
         owner_dir.mkdir(exist_ok=True)
@@ -790,7 +810,8 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
             self.assertEqual(job.count(anchor), 1, f"injection anchor {anchor!r} is not unique: this fixture is stale")
             job = job.replace(anchor, injected)
         gen_out.write_text(job, encoding="utf-8")
-        ran = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(gen_out)])
+        job_env = None if inherited_env is None else {**os.environ, **inherited_env}
+        ran = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(gen_out)], env=job_env)
         return ran, self.artifacts(), part, part_sha, args_file, marker
 
     def test_a_successful_capture_publishes_no_artifact_naming_the_part_path_and_the_capture_sees_only_the_neutral_view(self) -> None:
@@ -1327,15 +1348,47 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         self.assertNotIn("gpuReconEvidence", result)
         self.assertNotIn("reconEvidence", result["steps"])
 
-    def test_a_default_job_launches_the_app_with_no_recon_env_and_result_json_names_no_recon_setting(self) -> None:
+    def test_a_default_job_launches_the_app_with_the_recon_off_and_result_json_names_off(self) -> None:
+        # REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1: with nothing ambient, the app of a default job still gets the recon switch at '0' and nothing else
         probe = self.tmp / "recon-off-env.txt"
-        ran, pub, _part, _sha, _args, _marker = self.run_stand_in_capture("reconoff", env_probe=probe)
+        clean = {key: value for key, value in os.environ.items() if not key.upper().startswith("MLVAPP_GPU_PLAYBACK_RECON")}
+        with unittest.mock.patch.dict(os.environ, clean, clear=True):
+            ran, pub, _part, _sha, _args, _marker = self.run_stand_in_capture("reconoff", env_probe=probe)
         self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-        self.assertEqual(self.probed_env(probe), {}, "a default job passed a recon variable to the app")
+        self.assertEqual(self.probed_env(probe), {"MLVAPP_GPU_PLAYBACK_RECON": "0"}, "a default job passed a recon variable other than the off value to the app")
         result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
-        self.assertNotIn("gpuPlaybackRecon", result["captureParameters"])
+        self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "off")
         manifest = json.loads((pub / "capture" / "reference-frame-candidate.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual([name for name in manifest["settings"]["envApplied"] if name.startswith("MLVAPP_GPU_PLAYBACK_RECON")], [])
+        self.assertEqual([name for name in manifest["settings"]["envApplied"] if name.startswith("MLVAPP_GPU_PLAYBACK_RECON")], ["MLVAPP_GPU_PLAYBACK_RECON"])
+
+    # --- REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1 (defect A2 of REFERENCE-FRAME-GPU-PLAYBACK-RECON-ARG-1): an 'off' job never inherits the recon --------
+    # The venue agent's own environment is the job's environment. With MLVAPP_GPU_PLAYBACK_RECON=1 in it, an 'off' job used to hand the app the
+    # GPU recon (the capture script sets only the keys it is given) while it recorded the capture under the 'off' identity, so the reference frame
+    # carried the wrong identity. The off job now sets the off value ("0", the app's explicit off: an EMPTY value falls back to the OpenGL compute
+    # route, MainWindow.cpp playback_recon_requested_by_environment) for the app child itself, and result.json says 'off'.
+    AMBIENT_RECON_ON = {"MLVAPP_GPU_PLAYBACK_RECON": "1", "MLVAPP_GPU_PLAYBACK_RECON_BACKEND": "cuda"}
+
+    def test_an_off_job_overrides_an_inherited_gpu_playback_recon_so_the_app_runs_with_it_off(self) -> None:
+        probe = self.tmp / "recon-off-ambient-env.txt"
+        ran, pub, _part, _sha, _args, _marker = self.run_stand_in_capture("reconoff-ambient", env_probe=probe, inherited_env=self.AMBIENT_RECON_ON)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        env = self.probed_env(probe)
+        self.assertEqual(env.get("MLVAPP_GPU_PLAYBACK_RECON"), "0",
+                         f"an 'off' job let the venue's ambient MLVAPP_GPU_PLAYBACK_RECON reach the app: {env}")
+        result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(result["captureParameters"].get("gpuPlaybackRecon"), "off", "result.json does not record the recon identity the capture ran under")
+        manifest = json.loads((pub / "capture" / "reference-frame-candidate.json").read_text(encoding="utf-8-sig"))
+        self.assertIn("MLVAPP_GPU_PLAYBACK_RECON", manifest["settings"]["envApplied"])
+        self.assertIn("MLVAPP_PLAYBACK_QUALITY_MODE", manifest["settings"]["envApplied"], "the profile's quality mode was lost beside the off value")
+
+    def test_an_on_job_still_runs_the_recon_whatever_the_ambient_value(self) -> None:
+        probe = self.tmp / "recon-on-ambient-env.txt"
+        ran, pub, *_ = self.run_stand_in_capture("reconon-ambient", generator_args=("-GpuPlaybackRecon", "on"), env_probe=probe,
+                                                 app_log_extra=self.gpu_summary_line(), inherited_env={"MLVAPP_GPU_PLAYBACK_RECON": "0"})
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertEqual(self.probed_env(probe).get("MLVAPP_GPU_PLAYBACK_RECON"), "1")
+        result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "on")
 
     # --- r4 (CoS 81b6c553 P2): the emitted job itself refuses a receipt profile, before anything is written or launched ---------------------------
     def test_an_emitted_job_carrying_a_receipt_profile_refuses_before_anything_is_written_or_launched(self) -> None:

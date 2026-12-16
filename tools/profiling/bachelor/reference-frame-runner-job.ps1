@@ -86,8 +86,14 @@
 # an 'on' job does not depend on them (key blocker B1): it captures into $Work\capture-staging, outside every outbox, and releases the capture into
 # <outbox>\<job>.artifacts\capture ONLY when it is a PROVEN candidate (r7: no voiding layer, alone or together, is a release ticket; a stamp-only void was the door).
 # Every other capture is HELD in staging (result.json captureStaging.held), so an unproven capture is never indexable, whatever fails. A proven capture's manifest is
-# rewritten while it is held so that artifact.path names the published image, and the directory is then published by one rename (key blocker B2). 'off' emits NO recon text at all: the job text, the identity digest and result.json are byte-for-byte the
-# ones this generator produced before the parameter existed (the template tokens below expand to nothing), so an absent key means off.
+# rewritten while it is held so that artifact.path names the published image, and the directory is then published by one rename (key blocker B2).
+# 'off' SETS THE RECON OFF FOR THE APP CHILD (REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1, defect A2 of REFERENCE-FRAME-GPU-PLAYBACK-RECON-ARG-1). The venue agent's
+# environment is the job's, and capture-reference-frame.ps1 sets only the -ExtraEnv keys it is given, so an ambient MLVAPP_GPU_PLAYBACK_RECON=1 used to reach the app of
+# an 'off' job, whose capture then ran on the GPU under the 'off' identity. An 'off' job therefore hands the capture MLVAPP_GPU_PLAYBACK_RECON = '0' in its ONE
+# -ExtraEnv (beside the profile's quality mode). '0' and not an empty value: the app reads '0' as off (MainWindow.cpp playback_recon_requested_by_environment,
+# RenderFrameThread.cpp gpuPlaybackReconEnvRequested), while an EMPTY value falls back to the OpenGL compute route. With the switch at '0' an ambient
+# MLVAPP_GPU_PLAYBACK_RECON_BACKEND / _DLL requests no recon. 'off' is recorded the way 'on' is: the identity carries gpuPlaybackRecon=off (so a fixed 'off' job never
+# shares a work tree or an outbox with a job emitted before this card, whose capture may have inherited the recon) and result.json captureParameters.gpuPlaybackRecon.
 #
 # NOT COVERED HERE (named, not hidden): no display wake and no PresentMon. If the venue's display is asleep the capture fails
 # visibly (typed, non-zero) rather than producing a frame; the live run is OUTPUT-BUDGET-KNOWN-GOOD-PROPOSAL-2.
@@ -313,8 +319,9 @@ $identityLines = @(
     "startFrame=$gateStartFrame", "disableLookAssist=$disableLookAssistLiteral", "playbackProcessing=$gateProcessing", "qualityMode=$gateQualityMode",
     "seconds=$Seconds", "presentedFrames=$PresentedFrames"
 )
-# GPU playback recon joins the identity only when it is on, so every 'off' job keeps the id it always had and an 'on' job can never share a work tree or an outbox with one.
-if ($GpuPlaybackRecon -ceq 'on') { $identityLines += 'gpuPlaybackRecon=on' }
+# GPU playback recon is in the identity for both values, so an 'on' job can never share a work tree or an outbox with an 'off' one, and an 'off' job that sets the recon
+# off for its app (REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1) never shares one with an 'off' job emitted before it, which let an ambient value through.
+$identityLines += "gpuPlaybackRecon=$GpuPlaybackRecon"
 $identityText = $identityLines -join "`n"
 $jobIdentitySha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identityText))).ToLowerInvariant()
 $jobId = "reference-frame-$($SourceCommit.Substring(0,12))-$ClipId-$($jobIdentitySha256.Substring(0,12))"
@@ -365,23 +372,24 @@ $embeddedFunctions = $embeddedFunctions + "`r`n`r`n" + (Get-AttrCudaEmbeddedFunc
 ))
 
 # --- GPU playback recon fragments (header: GPU PLAYBACK RECON IS A GENERATOR PARAMETER) ---------------------------------------------------
-# Template tokens (GPU_RECON_*, and the ExtraEnv line), each EMPTY (or, for the ExtraEnv line, today's own line) when off, so an 'off' job is byte-identical to what this
-# generator emitted before the parameter existed.
-$reconDeclaration = ''
-$reconResultParameter = ''
+# Template tokens (GPU_RECON_*, and the ExtraEnv block). The declaration, the result.json parameter and the ExtraEnv block are emitted for both values (an
+# 'off' job sets the recon off for its app child, REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1); every other token is EMPTY when off.
+$reconDeclaration = "`$GpuPlaybackRecon = '$GpuPlaybackRecon'`r`n"
+$reconResultParameter = '; gpuPlaybackRecon = $GpuPlaybackRecon'
 $reconEvidenceCheck = ''
 $reconResultEvidence = ''
 $reconPublish = ''
 $reconStage = ''
 $reconRelease = ''
 $reconObjectRoot = ''
-# today's line, verbatim: the profile's quality mode is the only -ExtraEnv entry
+# 'off': the recon switch at the app's explicit off value, in the ONE -ExtraEnv beside the profile's quality mode, so an ambient MLVAPP_GPU_PLAYBACK_RECON in the
+# venue's environment can never reach the app (header: 'off' SETS THE RECON OFF FOR THE APP CHILD)
 $captureExtraEnv = @'
-if ($QualityMode -ne '') { $captureCommand += " -ExtraEnv @{ MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode' }" }
+$extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'")
+        if ($QualityMode -ne '') { $extraEnvPairs = @("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'") + $extraEnvPairs }
+        $captureCommand += " -ExtraEnv @{ $($extraEnvPairs -join '; ') }"
 '@.TrimEnd()
 if ($GpuPlaybackRecon -ceq 'on') {
-    $reconDeclaration = "`$GpuPlaybackRecon = 'on'`r`n"
-    $reconResultParameter = '; gpuPlaybackRecon = $GpuPlaybackRecon'
     $reconResultEvidence = "`r`n    gpuReconEvidence = `$reconEvidence`r`n    captureStaging = `$captureStaging"
     # r4 (key blocker B1): the capture runs in a staging directory under the job's own work tree, never under the outbox, so a capture whose GPU recon was
     # not proven cannot be indexed by a reader whatever later step fails (the voiding layers and result.json are all best effort).
