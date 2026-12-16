@@ -1160,14 +1160,22 @@ def test_gitignore_excludes_the_outbox_state_files_portably(tmp_path):
 
 def test_shipped_backfill_items_all_validate_and_screen_clean():
     """Every item committed under doctrine-outbox/ in this checkout parses and passes the Law-4
-    screen, so the first drain cannot refuse one."""
+    screen, so the first drain cannot refuse one. `published_as` is allowed on one shape only
+    (DOCTRINE-OUTBOX-DUPLICATE-CARD-IDS-1): a card the tool already appended, edited afterwards, so the drain
+    re-keyed it and the bus refused it as a duplicate card id. Its id must be one the pinned bus fixture holds, so a
+    claim can never stand in for a publication; the drain still verifies each claim on the bus."""
+    on_bus = json.loads((REPO_ROOT / "tests" / "coordination" / "fixtures" / "bus-card-ids.mlv-app.fdbdef36.json")
+                        .read_text(encoding="utf-8"))["cards"]
     items = sorted(p for p in (REPO_ROOT / "doctrine-outbox").glob("*.md") if p.name != "README.md")
     for path in items:
         assert ob.ITEM_NAME_RE.match(path.name), path.name
         parsed = ob.parse_item(path.read_text(encoding="utf-8"))
         ob.screen_law4(parsed["body"], [])
         ob.screen_law4(path.name, [])
-        assert path.read_text(encoding="utf-8").startswith("---\n") and "published_as" not in parsed["meta"]
+        assert path.read_text(encoding="utf-8").startswith("---\n")
+        if "published_as" in parsed["meta"]:
+            assert parsed["meta"]["target"] == ob.CARDS_TARGET, f"{path.name}: published_as on a non-card item"
+            assert ob.card_heading_row(parsed["body"])[3:] in on_bus, f"{path.name}: published_as names a card id the bus fixture lacks"
 
 
 # ---------- drain: acknowledgement and verification races (sol pre-review B1, B2) ----------
