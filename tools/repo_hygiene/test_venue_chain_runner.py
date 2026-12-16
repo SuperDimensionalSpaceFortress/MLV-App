@@ -1714,8 +1714,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(body.count("Read-VenueLegSpecBytesWithin"), 1)
         # r3 (adversary pass 4 A4): the end is no longer one wall-clock instant; the room is re-judged on a monotonic clock before every read and after every parse. The
         # behaviour is swept on a fake clock in test_vpgvp1_r3_a4_a8_the_load_room_sweep_on_a_fake_clock; here only that every read and every kept parse asks the room first.
-        # before each read, after a timeout, after each parse, after the lift (r3 pass 5 A3), and before a lift refusal is answered (r4 pass 6 A4)
-        self.assertEqual(body.count("$r = & $room"), 5, body)
+        # before each read, after each parse, after the lift (r3 pass 5 A3), and before a lift refusal is answered (r4 pass 6 A4); r4 pass 7 A4: never after a timed-out
+        # read (it is labelled by the room that bounded it)
+        self.assertEqual(body.count("$r = & $room"), 4, body)
         self.assertLess(body.index("$room = {"), body.index("foreach ($k in $keys)"))
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         for fn in ("function Get-BatchNotAfterUtc", "function Get-SpecReadBoundSec"):
@@ -1747,7 +1748,8 @@ $global:ParseMemo = @{}
         $lim = $BoundSec
         if ($null -ne $NotAfterUtc) { $lim = [Math]::Min($lim, ([datetime]$NotAfterUtc - $fc.w).TotalSeconds) }
         $r = [double]$fc.read[$i]
-        if ($r -ge $lim) { $adv = [Math]::Max(0.0, $lim); $fc.m += $adv; $fc.w = $fc.w.AddSeconds($adv); return [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = ''; identity = '' } }
+        # (r4 pass 7 A4: readStep = a wall-clock step DURING a read that times out)
+        if ($r -ge $lim) { $adv = [Math]::Max(0.0, $lim); $fc.m += $adv; $fc.w = $fc.w.AddSeconds($adv + [double]$fc.readStep); return [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = ''; identity = '' } }
         $fc.m += $r; $fc.w = $fc.w.AddSeconds($r)
         [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = ''; identity = '' }
     }
@@ -1778,7 +1780,8 @@ $res = [Collections.Generic.List[object]]::new()
 foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
     $global:FC = @{ i = 0; cur = 0; m = 0.0; w0 = $w0; w = $w0; read = @($row.read); parse = @($row.parse); step = [double]$row.step; log = [Collections.Generic.List[object]]::new()
         depth = 0; tail = $(if ($null -ne $row.PSObject.Properties['tail']) { [double]$row.tail } else { 0.0 })
-        liftThrow = ($null -ne $row.PSObject.Properties['liftThrow'] -and [bool]$row.liftThrow) }
+        liftThrow = ($null -ne $row.PSObject.Properties['liftThrow'] -and [bool]$row.liftThrow)
+        readStep = $(if ($null -ne $row.PSObject.Properties['readStep']) { [double]$row.readStep } else { 0.0 }) }
     $naV = $null
     if ($row.naKind -ceq 'sec') { $naV = $w0.AddSeconds([double]$row.na) } elseif ($row.naKind -ceq 'bogus') { $naV = 'bogus' } elseif ($row.naKind -ceq 'mintick') { $naV = [datetime]::new(1, [DateTimeKind]::Utc) }
     $o = & $m { param($na, $cap, $kind)
@@ -1820,10 +1823,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             reads.append((left, None if dl is None else dl - 2.0))
             lim = left
             if read[i] >= lim:
-                adv = max(0.0, lim)
-                m += adv
-                w += adv
-                return ("timeout", room()[1], reads)
+                # r4 (adversary pass 7 A4): a timed-out read is the limit that bounded it (sampled before it), whatever the wall clock did during it
+                return ("timeout", by_dl, reads)
             cost = read[i] + (0.0 if i in hash_only else parse[i])
             m += cost
             w += cost
@@ -1889,6 +1890,13 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                     rows.append({"name": f"lift-throw-{tail}", "read": lift_read, "parse": lift_parse, "step": 0.0, "cap": cap, "naKind": na_kind, "na": na, "kind": "playback",
                                  "tail": tail, "liftThrow": True})
         five_read, five_parse = self.a4_five([0.5] * 4, [0.1] * 4)
+        # r4 (adversary pass 7 A4): a stalled first read with the wall clock stepped back or forward 60 s DURING it: labelled by the limit that bounded it
+        stall_read, stall_parse = self.a4_five([1.0e6, 0.5, 0.5, 0.5], [0.1] * 4)
+        for read_step in (-60.0, 60.0):
+            for cap in (30.0, 10.0):
+                for na_kind, na in (("none", 0.0), ("sec", 300.0), ("sec", 40.0), ("sec", 5.0)):
+                    rows.append({"name": f"read-step-{read_step}", "read": stall_read, "parse": stall_parse, "step": 0.0, "cap": cap, "naKind": na_kind, "na": na,
+                                 "kind": "playback", "readStep": read_step})
         for na_kind in ("bogus", "mintick"):
             rows.append({"name": "a8", "read": five_read, "parse": five_parse, "step": 0.0, "cap": 30.0, "naKind": na_kind, "na": 0.0, "kind": "playback"})
         rows.append({"name": "cap0", "read": five_read, "parse": five_parse, "step": 0.0, "cap": 0.0, "naKind": "none", "na": 0.0, "kind": "playback"})
@@ -2103,6 +2111,29 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         self.assertIn("Get-VenueContractPathReparse -Path $gf", leg)
         self.assertLess(leg.index("Get-VenueContractPathReparse -Path $gf"), leg.index("$lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count)"))
+
+    def test_vpgvp1_r4_p7_a7_a8_bytes_only_mode_adds_no_generator_rule_and_every_bound_kind_resolves(self) -> None:
+        """r4 adversary pass 7 A7: -NoGeneratorContract (the content guard's mode for changed bytes) still ran this card's argument build and combination rules, so a spec
+        changed only by generatorArgs.qualityMode 'hq' on cuda was LEG_SPEC_INVALID (DUAL_VENUE_QUALITY_MODE_CPU_ONLY) where the base answered SPEC_CHANGED_AFTER_PREFLIGHT.
+        Now '' under the switch (the guard then says SPEC_CHANGED_AFTER_PREFLIGHT); the full predicate still refuses it. A8: ValidateSet binds 'ex'+U+00AD+'port' and
+        'play'+U+200D+'back' (a culture compare ignores those code points) but the ordinal lookup had no entry: each bound kind now resolves to its member's contract."""
+        spec = self.case / "p7-a7.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "generatorArgs": {"qualityMode": "hq"}}), encoding="utf-8")
+        got = self.preflight(
+            f"$b = [IO.File]::ReadAllBytes('{spec}'); "
+            "$only = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' -NoGeneratorContract; "
+            "$full = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback'; "
+            "$ex = @(Get-VenueGeneratorContractPaths -Kind ('ex' + [char]0x00AD + 'port')); $pb = @(Get-VenueGeneratorContractPaths -Kind ('play' + [char]0x200D + 'back')); "
+            "[pscustomobject]@{ only = [string]$only.code; full = [string]$full.code; fullWhy = [string]$full.reason; ex = $ex; pb = $pb; "
+            "exWant = @(Get-VenueGeneratorContractPaths -Kind export); pbWant = @(Get-VenueGeneratorContractPaths -Kind playback); "
+            "dEx = (Get-VenueGeneratorContractSha256 -Kind ('ex' + [char]0x00AD + 'port')); dExWant = (Get-VenueGeneratorContractSha256 -Kind export) } | ConvertTo-Json -Compress")
+        self.assertEqual(got["only"], "", got)
+        self.assertEqual(got["full"], "LEG_SPEC_INVALID", got)
+        self.assertIn("DUAL_VENUE_QUALITY_MODE_CPU_ONLY", got["fullWhy"], got)
+        self.assertEqual((got["ex"], got["pb"]), (got["exWant"], got["pbWant"]), got)
+        self.assertEqual(len(got["ex"]), 6)
+        self.assertRegex(got["dEx"], r"^[0-9a-f]{64}$")
+        self.assertEqual(got["dEx"], got["dExWant"])
 
     def test_vpgvp1_r4_a3_the_leg_locks_the_preflights_contract_list(self) -> None:
         """r3 adversary pass 6 A3: the leg hashed and held three files, while the export generator also opens the playback generator (its template), reparses

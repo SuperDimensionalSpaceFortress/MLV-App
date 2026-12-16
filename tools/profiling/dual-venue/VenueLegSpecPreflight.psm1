@@ -523,7 +523,15 @@ function Get-VenueGeneratorContractPaths {
     # -GeneratorScript replaces the first). ONE list for the preflight and the leg.
     param([Parameter(Mandatory)][ValidateSet('playback', 'export')][string]$Kind)
     $paths = Get-VenueGeneratorPathTable
-    @($script:VenueGeneratorContractKeys[$Kind.ToLowerInvariant()] | ForEach-Object { [IO.Path]::GetFullPath([string]$paths[$_]) })
+    @($script:VenueGeneratorContractKeys[(ConvertTo-VenueGeneratorKind $Kind)] | ForEach-Object { [IO.Path]::GetFullPath([string]$paths[$_]) })
+}
+function ConvertTo-VenueGeneratorKind([string]$Kind) {
+    # r4 (adversary pass 7 A8): the ValidateSet member a bound -Kind matched. ValidateSet compares with the current culture, ignoring case, so it also ignores ignorable code
+    # points ('ex' + U+00AD + 'port'); every lookup here is ordinal, so the kind is mapped to its member the same way, and anything else throws (no member, no contract)
+    foreach ($member in @('playback', 'export')) {
+        if ([string]::Compare($member, $Kind, [Globalization.CultureInfo]::CurrentCulture, [Globalization.CompareOptions]::IgnoreCase) -eq 0) { return $member }
+    }
+    throw "GENERATOR_KIND_UNKNOWN '$Kind' is not playback or export"
 }
 function Get-VenueGeneratorPathTable {
     @{ playback = $script:VenuePlaybackGeneratorPath; export = $script:VenueExportGeneratorPath; timeBudgetModule = $script:VenueTimeBudgetModulePath
@@ -662,7 +670,8 @@ function Get-VenueGeneratorContractSet {
     # refusal); timeout ($true when the load got no answer in time); deadline ($true when the caller's -NotAfterUtc, not the read bound, set that time) }
     param([Parameter(Mandatory)][ValidateSet('playback', 'export')][string]$Kind, $NotAfterUtc = $null, [double]$ReadBoundSec = 30.0)
     # r3 (adversary pass 4 A9): ValidateSet binds any case ('PLAYBACK'); every comparison below is ordinal, so the kind is normalised once here
-    $Kind = $Kind.ToLowerInvariant()
+    # r4 (adversary pass 7 A8): to the set member the binder matched (its compare also ignores ignorable code points: a soft hyphen, a zero-width joiner)
+    $Kind = ConvertTo-VenueGeneratorKind $Kind
     $fail = { param($Why, $Timeout, $Deadline) @{ error = [string]$Why; timeout = [bool]$Timeout; deadline = [bool]$Deadline } }
     # r3 (adversary pass 4 A8): an -NotAfterUtc that cannot be read is an end already passed (ConvertTo-VenueNotAfterTicks: 1 tick), and so is DateTime(1); both are judged by the
     # room below (no read starts) and never reach a DateTime subtraction that could throw
@@ -709,7 +718,9 @@ function Get-VenueGeneratorContractSet {
         # MONOTONIC clock as its monotonic end, so a read the scheduler opens after the room ran out is refused at the open, and a wall-clock step expires no healthy read early.
         $loaded = $true
         $readOut = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $r.left -NotAfterUtc $readNotAfter -MonoEndTimestamp $r.monoEnd
-        if ($readOut.state -ceq 'TIMEOUT') { $r = & $room; return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
+        # r4 (adversary pass 7 A4): a read that timed out is classified by the limit that BOUNDED it (the room sampled before it), never by a resample after it: a wall clock
+        # stepped back during a deadline-bound read would otherwise relabel it the cap's (chain exit 2 instead of the deadline's 3)
+        if ($readOut.state -ceq 'TIMEOUT') { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
         if ($readOut.state -cne 'OK') { return (& $fail "GENERATOR_UNREADABLE '$($paths[$k])' cannot be read ($([string]$readOut.error -replace '\s+', ' '))" $false $false) }
         $c = $(if ($k -in $script:VenueGeneratorHashOnlyKeys) { @{ params = $null; ast = $null; sha256 = (Get-VenueLegSpecSha256 -Bytes ([byte[]]$readOut.bytes)); error = $null } }
                else { ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$readOut.bytes) })
@@ -900,20 +911,20 @@ function Get-VenueLegSpecRefusal {
         # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: what the leg would pass the job generator, dry-bound against the generator's own param block FIRST (r1 adversary pass 1
         # A7: the generator's binder refuses before any rule of its body runs), then its body's rules below
         $genKind = $(if ($isExport) { 'export' } else { 'playback' })
-        $genArgs = Get-VenueGeneratorArguments -Spec $spec -Backend $be -PlaySeconds $ps -AcceptedScale ([int]$scaleEv.acceptedEffectiveScale) -VisualCapture ([bool]$visualReq.requested) -IsExport $isExport
+        # r4 (adversary pass 7 A7): -NoGeneratorContract skips EVERY generator-parity rule this card added (the argument build and its casts, the dry bind, the flavor, the time
+        # budget and the body's combination rules), so changed bytes get the base's typed refusal or SPEC_CHANGED_AFTER_PREFLIGHT, never a new generator refusal
         if (-not $NoGeneratorContract) {
+            $genArgs = Get-VenueGeneratorArguments -Spec $spec -Backend $be -PlaySeconds $ps -AcceptedScale ([int]$scaleEv.acceptedEffectiveScale) -VisualCapture ([bool]$visualReq.requested) -IsExport $isExport
             $contracts = Get-VenueGeneratorContractSet -Kind $genKind -NotAfterUtc $NotAfterUtc -ReadBoundSec $GeneratorReadBoundSec
             if ($contracts.timeout) { $why = [string]$contracts.error; return (& $out 'GENERATOR_READ_TIMEOUT' "'$Path' cannot be judged: $why" $why $true $sha $contracts.deadline) }
             if ($contracts.error) { throw "GENERATOR_ARGS_REFUSED $($contracts.error) (the job generator cannot be judged, so neither can what the leg would pass it)" }
             $bindWhy = Get-VenueGeneratorBindRefusal -Contract $contracts.generator -Arguments $genArgs
             if ($bindWhy) { throw "GENERATOR_ARGS_REFUSED $bindWhy (the $genKind job generator refuses what the leg would pass it)" }
-        }
-        if (-not $isExport) {
-            # the generator's canonical-flavor rule, then its time budget, then its argument-combination rules (playback-attr-3-cuda-job.ps1 :810, Get-AttrCudaLegTimeBudget,
-            # Assert-CorePartitionArgs, the rest; r1 adversary pass 2 A5)
-            $lfWhy = Get-VenuePlaybackGeneratorComboRefusal -Arguments $genArgs -Backend $be -FlavorOnly
-            if ($lfWhy) { throw "GENERATOR_ARGS_REFUSED $lfWhy (the playback job generator refuses this flavor)" }
-            if (-not $NoGeneratorContract) {
+            if (-not $isExport) {
+                # the generator's canonical-flavor rule, then its time budget, then its argument-combination rules (playback-attr-3-cuda-job.ps1 :810, Get-AttrCudaLegTimeBudget,
+                # Assert-CorePartitionArgs, the rest; r1 adversary pass 2 A5)
+                $lfWhy = Get-VenuePlaybackGeneratorComboRefusal -Arguments $genArgs -Backend $be -FlavorOnly
+                if ($lfWhy) { throw "GENERATOR_ARGS_REFUSED $lfWhy (the playback job generator refuses this flavor)" }
                 $tbWhy = Get-VenuePlaybackTimeBudgetRefusal -PlaySeconds $ps -Backend $be -ContractSet $contracts
                 if ($tbWhy) { throw "GENERATOR_ARGS_REFUSED $tbWhy (the playback job generator refuses this play window for every clip)" }
             }
@@ -946,7 +957,7 @@ function Get-VenueLegSpecRefusal {
             }
         }
         # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1: the generator body's rules on the arguments bound above
-        if (-not $isExport) {
+        if (-not $isExport -and -not $NoGeneratorContract) {
             $comboWhy = Get-VenuePlaybackGeneratorComboRefusal -Arguments $genArgs -Backend $be
             if ($comboWhy) { throw "GENERATOR_ARGS_REFUSED $comboWhy (the playback job generator refuses this combination)" }
         }
