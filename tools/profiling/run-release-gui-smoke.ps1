@@ -3123,6 +3123,7 @@ $result = [pscustomobject]@{
         runMetadata = $runMetadata
         playbackStart = $playbackStart
         summary = $playbackSummary
+    gpuSummary = $gpuSummary
     cpuSummary = $cpuSummary
     stageSplitSummary = $stageSplitSummary
     processingDetailSummary = $processingDetailSummary

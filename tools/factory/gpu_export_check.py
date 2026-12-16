@@ -94,7 +94,14 @@ def read_tags(path):
                 and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
                 'truncated DNG image strip')
     if img_comp == 1 and img_width and img_height and img_bps:
-        require(sum(strip_counts) >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
+        intervals = sorted((off, off + cnt) for off, cnt in zip(strip_offsets, strip_counts))
+        covered = 0
+        cur_end = 0
+        for s, e in intervals:
+            if e > cur_end:
+                covered += e - max(s, cur_end)
+                cur_end = e
+        require(covered >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
     return tags
 
 
@@ -199,7 +206,8 @@ def verify_export(text, pins):
         counts = [n, n*gpu, n*gpu, n*gpu, n*(not gpu)]
         prefix = f"PROFILE {t} {pins['source'][:9]} lossless " + ' '.join(map(str, counts)) + ' '
         stages = list(map(float, single(block, prefix).split(',')))
-        require(len(stages) == 6 and all(math.isfinite(v) and 0 < v <= seq * 1000 for v in stages), 'stage timing')
+        require(len(stages) == 6 and all(math.isfinite(v) and 0 < v <= seq * 1000 for v in stages)
+                and sum(stages[:5]) <= seq * 1000 + 1, 'stage timing')
         hashes = []
         for i in range(0, n, 8):
             group = single(block, f'HASH {t} {i} ').split(',')
