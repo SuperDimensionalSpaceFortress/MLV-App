@@ -17102,6 +17102,7 @@ void MainWindow::startExportPipe(QString fileName)
             if( !stabFinished && !m_exportAbortPressed )
             {
                 staberr = true;
+                m_exportFailed = true;
                 QMessageBox::critical(
                     this, tr( "File export failed" ),
                     tr( "FFmpeg closed unexpectedly during stabilization.\n\nFile %1 was not exported completely.\n\nFFmpeg diagnostics:\n%2" )
@@ -17759,6 +17760,7 @@ void MainWindow::startExportPipe(QString fileName)
             }
             if( !processFinished && !m_exportAbortPressed )
             {
+                m_exportFailed = true;
                 const QString diagnostics = exportPipeline.diagnostics().trimmed();
                 QMessageBox::critical(
                     this,
@@ -33731,6 +33733,7 @@ void MainWindow::exportHandler( void )
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
+        m_exportFailed = false;
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
         // timer drives it; the export holds a clip until its final reopen.
@@ -33948,7 +33951,7 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
-        if( !m_exportAbortPressed )
+        if( !m_exportAbortPressed && !m_exportFailed )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
