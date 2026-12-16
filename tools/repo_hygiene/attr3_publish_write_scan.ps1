@@ -204,6 +204,10 @@
 # with its placeholders neutralised and (b) each helper body that Get-AttrCudaEmbeddedFunctionSource
 # splices into the emitted job, read with the extractor's own regex. Rules R1 to R6 and R8 above, and the
 # UNPROVEN BINDING rule, apply to both; a spliced body skips only the top-level "$Work assigned once" half of R5.
+# Unbounded input fails closed (r7, declared guard contract): a parse error in a template, a spliced body, a splice source or a
+# -ModulePath module is a finding (rule 'parse'; in splice mode a source's is rule 'splice', a module's rule 'splice' with token 'parse'), and an input
+# file the scan cannot read (missing or locked) ends the scan with a non-zero exit and no verdict on stdout (a splice source the parser
+# cannot read comes back as a parse error, so it is a 'splice' finding instead).
 #
 # EXPLICIT LIMITS / NON-PROMISES (booked as ATTR3-SCANNER-HARDEN-1, sol PR #133 r7; restated r2). A
 # counterexample outside this grammar is debt against these lines, not a defect in the scan:
@@ -3262,6 +3266,7 @@ function Get-RepoRelativePath([string]$Path) {
 $moduleTexts = [ordered]@{}
 $moduleFullPaths = @{}
 $moduleAsts = [ordered]@{}
+$moduleParseErrors = [System.Collections.Generic.List[object]]::new()
 foreach ($modulePath in $ModulePath) {
     $key = Get-RepoRelativePath $modulePath
     $full = (Resolve-Path -LiteralPath $modulePath).Path
@@ -3274,6 +3279,10 @@ foreach ($modulePath in $ModulePath) {
     $moduleAst = [System.Management.Automation.Language.Parser]::ParseInput($moduleTexts[$key], $moduleFullPaths[$key], [ref]$moduleTokens, [ref]$moduleErrors)
     # r10: the aliases its top-level code defines are the generator's aliases too (Get-AliasContext -Imported).
     $moduleAsts[$key] = $moduleAst
+    # r7 (declared guard contract, Parser clause; pass 7 A13): a module that does not parse is a finding, never a silent pass. Its
+    # partial tree may miss the aliases, defaults and prefixes the binding rules read, and the extractor's regex can still cut a clean
+    # body out of it. Reported below, in `violations` without -SpliceSource and in splicedViolations with it.
+    foreach ($moduleError in @($moduleErrors)) { $moduleParseErrors.Add([pscustomobject]@{ source = $key; line = $moduleError.Extent.StartLineNumber; text = $moduleError.Message }) }
 }
 # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1: the modules' -Prefix values (E5) and their AttrCudaModulePath bindings (S4) are read from these trees.
 $script:prefixModuleAsts = @($moduleAsts.Values)
@@ -3317,6 +3326,9 @@ foreach ($file in $TemplateFile) {
 # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 pass 2 A6: with no -SpliceSource the modules are still judged (an escape or a defaults reference in one
 # is a route for every call that imports it); the finding goes to `violations` because splicedViolations is empty in this mode.
 if ($SpliceSource.Count -eq 0) {
+    foreach ($moduleError in $moduleParseErrors) {
+        $violations.Add([ordered]@{ source = $moduleError.source; line = $moduleError.line; rule = 'parse'; text = $moduleError.text; reason = 'a -ModulePath module does not parse; its partial tree cannot prove the bindings a template reads' })
+    }
     foreach ($key in @($moduleAsts.Keys)) {
         $null = Get-AliasContext $moduleAsts[$key] -Imported
         $moduleDefaults = Get-DefaultParameterValuesReference $moduleAsts[$key]
@@ -3580,6 +3592,9 @@ if ($SpliceSource.Count -gt 0) {
     # r11 adversary A2: a module's reference to $PSDefaultParameterValues is judged only after every module's aliases are known, and
     # through them (`Set-Alias Fetch Get-Variable` in one module, `(Fetch P*Values).Value[...]` in another), so the module's alias
     # context is built -Imported before anything reads (and caches) it.
+    foreach ($moduleError in $moduleParseErrors) {
+        Add-SpliceFinding $moduleError.source $moduleError.line '' $moduleError.text 'a -ModulePath module does not parse; its partial tree cannot prove the bindings and bodies the splice calls read' 'parse'
+    }
     foreach ($key in @($moduleAsts.Keys)) {
         $null = Get-AliasContext $moduleAsts[$key] -Imported
         $moduleDefaults = Get-DefaultParameterValuesReference $moduleAsts[$key]

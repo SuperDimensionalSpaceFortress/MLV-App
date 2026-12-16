@@ -421,6 +421,14 @@ def _long_path(path: Path) -> Path:
 
 
 def run_scan(*, generators=(), templates=(), modules=(), splice_sources=(), cost_counters=False) -> dict:
+    proc = run_bounded(scan_command(generators=generators, templates=templates, modules=modules, splice_sources=splice_sources,
+                                    cost_counters=cost_counters), SCAN_TIMEOUT_SECONDS)
+    if proc.returncode != 0:
+        raise AssertionError(f"scan exited {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+def scan_command(*, generators=(), templates=(), modules=(), splice_sources=(), cost_counters=False) -> list[str]:
     command = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCANNER)]
     if cost_counters:
         # r5 (pass 6 A2, A3, A6): the scanner's operation counts (costCounters in its verdict), for the scaling-ratio pins.
@@ -433,10 +441,7 @@ def run_scan(*, generators=(), templates=(), modules=(), splice_sources=(), cost
         command += ["-ModulePath", ";".join(str(m) for m in modules)]
     if splice_sources:
         command += ["-SpliceSource", ";".join(str(s) for s in splice_sources)]
-    proc = run_bounded(command, SCAN_TIMEOUT_SECONDS)
-    if proc.returncode != 0:
-        raise AssertionError(f"scan exited {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}")
-    return json.loads(proc.stdout)
+    return command
 
 
 def run_bounded(command: list[str], timeout: float) -> "subprocess.CompletedProcess[str]":
@@ -3019,6 +3024,130 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         flat = re.sub(r"\s*\n#\s*", " ", header)
         for needle in ("ENGINE-VALUE CONTAINMENT", "S1", "S2", "S3", "S4", "ESCAPE", "run-time-built path", "ATTR3-ENGINE-TYPE-CONTAINMENT-1"):
             self.assertIn(needle, flat, f"the scan header no longer states: {needle}")
+
+
+@requires_pwsh
+@unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
+class SplicedBodyScanGuardContractTests(unittest.TestCase):
+    """r7, the declared guard contract (Parser clause): a name list that is not literal, a module path that cannot be resolved, an unreadable
+    input file (missing or locked) and a parse error fail closed, never a silent pass. A parse error is a finding row; an input file the scan
+    cannot open ends it with a non-zero exit and no verdict on stdout (run_scan refuses that, so no caller reads a clean verdict), or, for a
+    splice source the parser itself fails to read, a 'splice' finding on that file. The name-list
+    and module-path rows are pinned in SplicedBodyScanCoverageLimitTests (test_l2_a_name_list_that_is_an_expression_..., test_r7_a4_...,
+    test_l2_a_module_path_off_the_scanners_module_list_..., test_l2_a_helper_defined_only_off_the_module_list_...)."""
+
+    TEMPLATE = "$Work = Join-Path 'C:\\mlvtmp' $JobId\nGet-Date\n"
+    MODULE = "function Probe {\n    param([string]$Name)\n    $x = @{ a = 1; b = @(1, 2) }\n    if ($Name) { Get-Date } else { (Get-Date).Year }\n}\n"
+
+    def inputs(self, td: Path) -> dict:
+        (td / "M.psm1").write_text(self.MODULE, encoding="utf-8")
+        (td / "gen.ps1").write_text("$template = @'\n" + self.TEMPLATE + "'@\n", encoding="utf-8")
+        (td / "T.ps1").write_text(self.TEMPLATE, encoding="utf-8")
+        (td / "src.ps1").write_text("$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+        return {"generators": [td / "gen.ps1"], "templates": [td / "T.ps1"], "modules": [td / "M.psm1"], "splice_sources": [td / "src.ps1"]}
+
+    def assert_fails_closed(self, args: dict, path: Path, what: str) -> None:
+        """Either the scan ends with a non-zero exit and prints no verdict, or its verdict holds a finding on that very file (the parser
+        reports a splice source it cannot read as a parse error, and the scan turns that into a 'splice' finding)."""
+        proc = run_bounded(scan_command(**args), SCAN_TIMEOUT_SECONDS)
+        if proc.returncode != 0:
+            self.assertNotIn('"violations"', proc.stdout, f"{what}: the scan failed but printed a verdict")
+            return
+        verdict = json.loads(proc.stdout)
+        on_file = [f for f in verdict["violations"] + verdict["splicedViolations"] if Path(f["source"]).name == path.name]
+        self.assertTrue(on_file, f"{what}: the scan exited 0 with no finding on {path.name}\nstdout={proc.stdout}")
+
+    def test_the_contract_fixture_scans_clean(self) -> None:
+        """The control for the rows below: every input readable and parseable gives a clean verdict with Probe spliced."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r7-control-") as tmp:
+            result = run_scan(**self.inputs(_long_path(Path(tmp))))
+        self.assertEqual(result["violations"], [], json.dumps(result["violations"], indent=2))
+        self.assertEqual(result["splicedViolations"], [], describe(result["splicedViolations"]))
+        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"])
+
+    def test_a_missing_input_file_of_any_kind_fails_closed(self) -> None:
+        for kind in ("generators", "templates", "modules", "splice_sources"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="attr3-r7-missing-") as tmp:
+                td = _long_path(Path(tmp))
+                args = self.inputs(td)
+                args[kind] = [td / f"Missing-{kind}{args[kind][0].suffix}"]
+                self.assert_fails_closed(args, args[kind][0], f"missing {kind}")
+
+    def test_a_locked_input_file_of_any_kind_fails_closed(self) -> None:
+        import msvcrt
+        for kind in ("generators", "templates", "modules", "splice_sources"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="attr3-r7-locked-") as tmp:
+                td = _long_path(Path(tmp))
+                args = self.inputs(td)
+                path = args[kind][0]
+                size = path.stat().st_size
+                with open(path, "r+b") as handle:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, size)
+                    try:
+                        self.assert_fails_closed(args, path, f"locked {kind}")
+                    finally:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, size)
+
+    def test_a_parse_error_in_a_template_body_or_splice_source_is_a_finding(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="attr3-r7-parse-") as tmp:
+            td = _long_path(Path(tmp))
+            args = self.inputs(td)
+            (td / "T.ps1").write_text(self.TEMPLATE + "if ( {\n", encoding="utf-8")
+            (td / "gen.ps1").write_text("$template = @'\n" + self.TEMPLATE + "$y = @(\n'@\n", encoding="utf-8")
+            # The module parses, but the extractor's regex ends Probe's body at the '}' inside the here-string, so the BODY does not.
+            (td / "M.psm1").write_text("function Probe {\n    $s = @'\n}\n'@\n    Get-Date\n}\n", encoding="utf-8")
+            (td / "src.ps1").write_text("$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\nfunction Broken { if ( }\n", encoding="utf-8")
+            result = run_scan(**args)
+        parse = sorted(Path(v["source"]).name for v in result["violations"] if v["rule"] == "parse")
+        self.assertEqual(sorted(set(parse)), ["T.ps1", "gen.ps1"], json.dumps(result["violations"], indent=2))
+        body = [f for f in result["splicedViolations"] if f["rule"] == "parse" and f["function"] == "Probe"]
+        self.assertTrue(body, describe(result["splicedViolations"]))
+        source = [f for f in result["splicedViolations"] if f["rule"] == "splice" and f["source"].endswith("src.ps1") and "does not parse" in f["reason"]]
+        self.assertTrue(source, describe(result["splicedViolations"]))
+
+    def test_a_module_that_does_not_parse_is_a_finding_in_both_modes(self) -> None:
+        """Pass 7 A13, now inside the declared contract: a -ModulePath module with a parse error was read through its partial tree and gave
+        a clean verdict, because the module's parse errors were dropped (attr3_publish_write_scan.ps1:3274@88cef9e1)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r7-module-") as tmp:
+            td = _long_path(Path(tmp))
+            args = self.inputs(td)
+            (td / "M.psm1").write_text(self.MODULE + "function Broken { if ( }\n", encoding="utf-8")
+            template_only = run_scan(templates=args["templates"], modules=args["modules"])
+            spliced = run_scan(**args)
+        found = [v for v in template_only["violations"] if v["rule"] == "parse" and v["source"].endswith("M.psm1")]
+        self.assertTrue(found, json.dumps(template_only["violations"], indent=2))
+        found = [f for f in spliced["splicedViolations"] if (f["rule"], f["token"]) == ("splice", "parse") and f["source"].endswith("M.psm1")]
+        self.assertTrue(found, describe(spliced["splicedViolations"]))
+
+    def test_module_parse_findings_match_the_powershell_parser_on_generated_truncations(self) -> None:
+        """Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): every prefix of a module, cut every few characters, is a generated input; the exact
+        oracle is the PowerShell parser itself, asked once per file in a separate process. The scan reports a module parse finding for exactly
+        the modules the oracle says do not parse, in both modes."""
+        cut = 5
+        with tempfile.TemporaryDirectory(prefix="attr3-r7-diff-") as tmp:
+            td = _long_path(Path(tmp))
+            args = self.inputs(td)
+            modules = []
+            for length in range(cut, len(self.MODULE) + 1, cut):
+                module = td / f"Cut{length:03d}.psm1"
+                module.write_text(self.MODULE[:length], encoding="utf-8")
+                modules.append(module)
+            oracle_script = td / "oracle.ps1"
+            oracle_script.write_text(
+                "param([string]$List)\n"
+                "foreach ($p in $List -split ';') { $t = $null; $e = $null\n"
+                "  $null = [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($p), $p, [ref]$t, [ref]$e)\n"
+                "  Write-Output ((Split-Path -Leaf $p) + ' ' + @($e).Count) }\n", encoding="utf-8")
+            oracle = run_bounded([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(oracle_script), ";".join(str(m) for m in modules)],
+                                 PROBE_TIMEOUT_SECONDS)
+            self.assertEqual(oracle.returncode, 0, oracle.stderr)
+            broken = sorted(line.split(" ")[0] for line in oracle.stdout.splitlines() if line.strip() and line.split(" ")[1] != "0")
+            self.assertTrue(0 < len(broken) < len(modules), f"the generated set must hold both classes: {oracle.stdout}")
+            template_only = run_scan(templates=args["templates"], modules=modules)
+            spliced = run_scan(templates=args["templates"], modules=modules, splice_sources=args["splice_sources"])
+        self.assertEqual(sorted({Path(v["source"]).name for v in template_only["violations"] if v["rule"] == "parse"}), broken)
+        self.assertEqual(sorted({Path(f["source"]).name for f in spliced["splicedViolations"] if (f["rule"], f["token"]) == ("splice", "parse")}), broken)
 
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
