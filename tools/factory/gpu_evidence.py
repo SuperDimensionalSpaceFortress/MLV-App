@@ -240,6 +240,21 @@ def vectors_digest(vectors):
     return h.hexdigest()
 
 
+def _parse_utc(value):
+    require(isinstance(value, str) and bool(value), 'missing timestamp')
+    dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    require(dt.tzinfo is not None and dt.utcoffset() is not None, 'naive timestamp')
+    return dt
+
+
+def _is_occupied_dir(folder):
+    return (any((folder / name).exists() for name in (
+            'mesh.log', 'oracles.log', 'mesh-run.json', 'matrix.json',
+            'amaze-lossless-saved-cpu.json', 'long.log', 'timings.json', 'input.MLV'))
+            or any(folder.glob('preview-*.receipt.json'))
+            or any(folder.glob('preview-*.modules.json')))
+
+
 def check_modules(folder, binding, plan, row):
     # Called only after check_preview has limited scale and mode to the known grid.
     prefix = folder / f"preview-{row['scale']}-{row['mode']}"
@@ -247,11 +262,11 @@ def check_modules(folder, binding, plan, row):
     gui = json.loads(prefix.with_suffix('.receipt.json').read_text(encoding='utf-8-sig'))
     process = gui['process']
     app = gui['inputBindings']['executable']
-    start, seen, end = (datetime.fromisoformat(s.replace('Z', '+00:00'))
+    start, seen, end = (_parse_utc(s)
                         for s in (process['startedAtUtc'], modules['observedUtc'], process['endedAtUtc']))
     for exit_key in ('exitedAtUtc', 'exitObservedAtUtc'):
         if exit_key in process:
-            exited = datetime.fromisoformat(process[exit_key].replace('Z', '+00:00'))
+            exited = _parse_utc(process[exit_key])
             end = min(end, exited)
     validation = gui['validation']
     presented = validation.get('presentedFrames')
@@ -280,23 +295,32 @@ def check_modules(folder, binding, plan, row):
             require(out_path.is_file(), 'missing preview screenshot file')
             raw_png = out_path.read_bytes()
             require(raw_png.startswith(b'\x89PNG\r\n\x1a\n')
-                    and len(raw_png) >= 24
+                    and len(raw_png) >= 45
                     and raw_png[12:16] == b'IHDR'
+                    and b'IDAT' in raw_png
+                    and raw_png.endswith(b'\x00\x00\x00\x00IEND\xaeB`\x82')
                     and struct.unpack('>II', raw_png[16:24]) == (row['display_width'], row['display_height'])
                     and hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
     gpu_summary = gui.get('gpu_summary') or gui.get('log', {}).get('summary', {}).get('gpu_summary')
+    if row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
+        require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
     if isinstance(gpu_summary, dict):
         if row['cuda_frames'] > 0:
-            require(gpu_summary.get('cpu_frames', 0) == 0, 'preview used cpu fallback')
-            gpu_total = sum(gpu_summary.get(k, 0) for k in (
-                'gpu_preview_frames', 'gpu_recon_readback_frames',
-                'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames'))
+            cpu_frames = gpu_summary.get('cpu_frames', 0)
+            require(_is_strict_int(cpu_frames) and cpu_frames == 0, 'preview used cpu fallback')
+            gpu_counts = [gpu_summary.get(k, 0) for k in (
+                'gpu_recon_readback_frames',
+                'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')]
+            require(all(_is_strict_int(v) and v >= 0 for v in gpu_counts), 'invalid preview gpu_summary count')
+            gpu_total = sum(gpu_counts)
             require(gpu_total >= row['frames'], 'preview missing cuda frames')
         if row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
-            require(gpu_summary.get('gpu_texture_readback_frames', 0) == 0
-                    and gpu_summary.get('gpu_recon_readback_frames', 0) == 0
-                    and gpu_summary.get('gpu_texture_no_readback_frames', 0) >= row['frames'],
+            trb = gpu_summary.get('gpu_texture_readback_frames', 0)
+            rrb = gpu_summary.get('gpu_recon_readback_frames', 0)
+            nrb = gpu_summary.get('gpu_texture_no_readback_frames', 0)
+            require(_is_strict_int(trb) and _is_strict_int(rrb) and _is_strict_int(nrb)
+                    and trb == 0 and rrb == 0 and nrb >= row['frames'],
                     'preview no-readback used readback')
     if 'displayWidth' in validation or 'displayHeight' in validation:
         require(validation.get('displayWidth') == row['display_width']
@@ -306,8 +330,11 @@ def check_modules(folder, binding, plan, row):
     if 'trace' in validation:
         require(validation['trace'] == row['trace'], 'preview receipt trace mismatch')
     if 'display_hash' in row:
-        require('displayHash' in validation or isinstance(capture_image, dict), 'missing preview image attestation')
-    require(validation['ok'] is True and process['exitCode'] == 0 and not process['timedOut']
+        require(isinstance(capture_image, dict), 'missing preview image attestation')
+    require(validation['ok'] is True
+            and _is_strict_int(process.get('exitCode')) and process['exitCode'] == 0
+            and process.get('timedOut') is False
+            and _is_strict_int(process.get('id')) and _is_strict_int(modules.get('pid'))
             and process['id'] == modules['pid'] > 0 and start <= seen <= end
             and modules['binding'] == digest(folder / 'binding.json')
             and modules['host'] == plan['host'] and modules['attempt'] == plan['attempt']
@@ -420,11 +447,7 @@ def assess(plan, folder):
     if not terminal.is_file():
         if baseline.is_file():
             return 'reconcile', 'venue baseline exists without terminal receipt'
-        if (any((folder / name).exists() for name in (
-                'mesh.log', 'oracles.log', 'mesh-run.json', 'matrix.json',
-                'amaze-lossless-saved-cpu.json', 'long.log', 'timings.json', 'input.MLV'))
-                or any(folder.glob('preview-*.receipt.json'))
-                or any(folder.glob('preview-*.modules.json'))):
+        if _is_occupied_dir(folder):
             return 'reconcile', 'occupied request directory'
         if any(time.time() - marker.stat().st_mtime > 86400 for marker in folder.glob('GPU-BENCH-*.sent')):
             return 'reconcile', 'no terminal receipt after 24 hours'
@@ -451,8 +474,8 @@ def assess(plan, folder):
             if result.get('runDir') and summary['runDir'] != result['runDir']:
                 return 'reconcile', 'venue baseline runDir mismatch'
         if summary.get('startedUtc') and result.get('startedAtUtc'):
-            s_start = datetime.fromisoformat(summary['startedUtc'].replace('Z', '+00:00'))
-            r_start = datetime.fromisoformat(result['startedAtUtc'].replace('Z', '+00:00'))
+            s_start = _parse_utc(summary['startedUtc'])
+            r_start = _parse_utc(result['startedAtUtc'])
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
         if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
@@ -476,8 +499,8 @@ def assess(plan, folder):
     else:
         summary = None
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
-        if ((folder / 'mesh.log').exists() or (folder / 'oracles.log').exists()) and not (folder / 'mesh-run.json').is_file():
-            return 'reconcile', 'occupied mesh request'
+        if _is_occupied_dir(folder):
+            return 'reconcile', 'occupied request directory'
         if summary is not None:
             if summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0:
                 return 'reconcile', 'baseline disagrees with non-measurement status'
@@ -581,10 +604,15 @@ def scan(state, repo, before, head):
                 if 'preview' in plan['cases'] and ref.is_file():
                     path.parent.mkdir(parents=True, exist_ok=True)
                     copy = path.parent / ref.name
-                    if copy.exists() or copy.is_symlink():
+                    if copy.is_symlink():
                         raise ValueError('existing reference target: ' + str(copy))
-                    with copy.open('xb') as stream:
-                        stream.write(ref.read_bytes())
+                    ref_bytes = ref.read_bytes()
+                    if copy.exists():
+                        if copy.read_bytes() != ref_bytes:
+                            raise ValueError('existing reference target: ' + str(copy))
+                    else:
+                        with copy.open('xb') as stream:
+                            stream.write(ref_bytes)
                     plan['reference_sha256'] = digest(copy)
                 publish(path, plan)
     return affected(paths)

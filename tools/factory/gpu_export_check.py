@@ -51,10 +51,22 @@ def read_tags(path):
     tags = {}
     strip_offsets = None
     strip_counts = None
+    img_width = None
+    img_height = None
+    img_bps = None
+    img_comp = None
     meta_ranges = []
     for i in range(count):
         tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
-        if tag == 273:
+        if tag == 256 and n == 1 and kind in (3, 4):
+            img_width = offset & 0xFFFF if kind == 3 else offset
+        elif tag == 257 and n == 1 and kind in (3, 4):
+            img_height = offset & 0xFFFF if kind == 3 else offset
+        elif tag == 258 and n == 1 and kind in (3, 4):
+            img_bps = offset & 0xFFFF if kind == 3 else offset
+        elif tag == 259 and n == 1 and kind in (3, 4):
+            img_comp = offset & 0xFFFF if kind == 3 else offset
+        elif tag == 273:
             require(strip_offsets is None, 'duplicate DNG strip offsets')
             strip_offsets = _read_u32_array(buf, kind, n, offset)
             if n * 4 > 4:
@@ -81,6 +93,8 @@ def read_tags(path):
         require(cnt > 0 and off >= 8 and off + cnt <= file_size
                 and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
                 'truncated DNG image strip')
+    if img_comp == 1 and img_width and img_height and img_bps:
+        require(sum(strip_counts) >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
     return tags
 
 
@@ -134,7 +148,7 @@ def verify_export(text, pins):
     lines = text.splitlines()
     require(single(lines, 'HOST ').split()[0].lower() == host, 'wrong hardware')
     device_lines = [s for s in lines if s.startswith('DEVICE ')]
-    require(len(device_lines) == 1 and re.match(r'^DEVICE NVIDIA\b.*\bdriver=\S+', device_lines[0]) is not None,
+    require(len(device_lines) == 1 and re.match(r'^DEVICE NVIDIA(?: +.*)? +driver=\S+', device_lines[0]) is not None,
             'NVIDIA driver record')
     require(not re.search(r'GPU_FALLBACK|ATTRCUDA_OWNER_VIEW_LEFT|'
             r'\[BATCH\] ERROR|NO_MEASUREMENT', text), 'incomplete or failed job')
@@ -148,9 +162,9 @@ def verify_export(text, pins):
                 single(lines, f'PART {i} ').lower() == h.lower(), 'input hash')
     starts = [i for i, line in enumerate(lines) if line.startswith('BEGIN ')]
     require(len(starts) == 6, 'missing trial')
-    last_complete = next((i for i, line in enumerate(lines[starts[-1]:])
-                          if line.startswith('[BATCH] COMPLETE ')), None)
-    require(last_complete is not None and 'VIEWS_CLOSED' in lines[starts[-1] + last_complete + 1:],
+    complete_lines = [i for i, line in enumerate(lines[starts[-1]:]) if line.startswith('[BATCH] COMPLETE ')]
+    require(len(complete_lines) == 1
+            and any(line == 'VIEWS_CLOSED' for line in lines[starts[-1] + complete_lines[0] + 1:]),
             'views not closed after trials')
     starts.append(len(lines))
     first = 'gpu' if host == 'bachelor' else 'cpu'
@@ -173,6 +187,8 @@ def verify_export(text, pins):
         gpu_lines = [s for s in block if s.startswith('[BATCH] GPU_EXPORT ')]
         expected = [f'[BATCH] GPU_EXPORT owner-clip gpuFrames={n} frames={n}'] if gpu else []
         require(gpu_lines == expected, 'GPU total')
+        require(len([s for s in block if s.startswith('[BATCH] DONE ')]) == 1, 'duplicate or missing DONE')
+        require(len([s for s in block if s.startswith('[BATCH] COMPLETE ')]) == 1, 'duplicate or missing COMPLETE')
         seq = float(single(block, f'[BATCH] DONE owner-clip exported={n} skipped=0 elapsed='))
         app = float(single(block, '[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed='))
         elapsed = int(wall) / 1000
@@ -183,7 +199,7 @@ def verify_export(text, pins):
         counts = [n, n*gpu, n*gpu, n*gpu, n*(not gpu)]
         prefix = f"PROFILE {t} {pins['source'][:9]} lossless " + ' '.join(map(str, counts)) + ' '
         stages = list(map(float, single(block, prefix).split(',')))
-        require(len(stages) == 6 and all(math.isfinite(v) and 0 < v <= elapsed * 1000 for v in stages), 'stage timing')
+        require(len(stages) == 6 and all(math.isfinite(v) and 0 < v <= seq * 1000 for v in stages), 'stage timing')
         hashes = []
         for i in range(0, n, 8):
             group = single(block, f'HASH {t} {i} ').split(',')
