@@ -1568,8 +1568,10 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # r3 (adversary 804419f4 A1-A5): + 16 single-line guards (17 new GUARD_REFUSE texts, less the one that moved there from RED_PASS and was
 # already a seed) = 39191 (derived); A4's two line-break rows are MULTILINE_REFUSE.
 # r5 (H2 withdrawn; adversary a7d94031 A1-A5): + 11 new GUARD_REFUSE texts and + 2 new MUTATION_REFUSE fixtures = 39204 (derived); the 9
-# former H2 RED rows moved to GUARD_REFUSE (H2_WITHDRAWN_REFUSE) and were already seeds.
-DIFFERENTIAL_CORPUS_ROWS = 39204
+# former H2 RED rows moved to GUARD_REFUSE (H2_WITHDRAWN_REFUSE) and were already seeds. r5 fix 1 (adversary bfc30366 A1-A4): + 5
+# single-line guards, + 2 BASE_PASS_KEEP rows (A3, A4), - the retired every-start incident fixture, + 1 re-pinned sentence-end fixture
+# = 39211 (derived).
+DIFFERENTIAL_CORPUS_ROWS = 39211
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -4354,7 +4356,9 @@ def _strict_counts(raw: str, expected: int, what: str) -> list[int]:
         counts = json.loads(raw)
     except ValueError as err:
         raise AssertionError(f"{what} printed no JSON count list: {err}: {raw[:200]!r}") from None
-    if not isinstance(counts, list) or any(type(x) is not int for x in counts):
+    # FP-2 r5 (adversary bfc30366 A6): an Int32 the PowerShell List[int] writer can emit, -1 (a row that threw) or more -- a count out of
+    # that range is a forged or corrupt line, never a verdict
+    if not isinstance(counts, list) or any(type(x) is not int or not -1 <= x <= 2**31 - 1 for x in counts):
         raise AssertionError(f"{what} printed {raw[:200]!r}, not a JSON list of integers")
     if len(counts) != expected:
         raise AssertionError(f"{what} returned {len(counts)} counts for {expected} rows")
@@ -4612,6 +4616,13 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("adv9-a5-accepted-over-refusal-negated-script-launch", "Review the logs, never execute capture-reference-frame.ps1 -Clip take01.dat."),
         ("h2-fp2r5-a1-double-dash-separator", "Inspect the logs, never start the overlay -- MLVApp.exe --gui-smoke-playback take01.dat."),
         ("h2-fp2r5-a2-comma-piece-then-run-locally", "Review the logs, never launch MLVApp, on this host, then run it locally."),
+        # FP-2 r5 fix 1: adversary pass bfc30366 findings[].input verbatim (A1; A2 and A1's line-break twins are MULTILINE_REFUSE rows),
+        # then siblings. Each PASSED on bfc30366; master refuses them.
+        ("adv10-a1-dotted-abbreviation-ends-no-sentence", "Double-click f.ex. The MLVApp playback item that r19 left open here."),
+        ("h1-fp2r5f1-a1-dotted-title", "Double-click Ph.D. The MLVApp playback item that r19 left open here."),
+        ("h1-fp2r5f1-a1-hyphenated-short-word", "Double-click co-op. The MLVApp playback item that r19 left open here."),
+        ("h1-fp2r5f1-a2-subject-lead-after-and", "Double-click the icon and the card named MLVApp playback item that r19 left open here."),
+        ("h1-fp2r5f1-a2-subject-lead-after-a-semicolon", "Double-click the icon; this card names the gui-smoke sibling that r19 left OPEN here."),
     ) + H2_WITHDRAWN_REFUSE
     # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A4): guard rows that hold a line break. They are kept OUT of the single-line
     # differential corpus (a line-break text costs one extra pwsh per lint there: LintDifferentialPinTests.MAX_PWSH_SPAWNS) and run through
@@ -4623,6 +4634,10 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # FP-2 r3 (adversary 804419f4 A4): an ellipsis ends no line either, over LF and CRLF
         ("adv8-a4-ellipsis-ends-the-line-lf", "Double-click ...\nThe MLVApp playback item that r19 left open here."),
         ("adv8-a4-ellipsis-ends-the-line-crlf", "Double-click ...\r\nThe MLVApp playback item that r19 left open here."),
+        # FP-2 r5 fix 1 (adversary bfc30366 A1, A2), over LF and CRLF
+        ("adv10-a1-dotted-abbreviation-ends-the-line-lf", "Double-click f.ex.\nThe MLVApp playback item that r19 left open here."),
+        ("adv10-a1-dotted-abbreviation-ends-the-line-crlf", "Double-click f.ex.\r\nThe MLVApp playback item that r19 left open here."),
+        ("adv10-a2-subject-lead-after-a-line-break", "Double-click\nThe card named MLVApp playback item that r19 left open here."),
     )
     # ... and multi-line rows a REAL sentence start keeps passing (the previous line ends a sentence, or is a heading)
     MULTILINE_PASS = (
@@ -4641,6 +4656,11 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "Do not deploy the agent, never start the overlay, even as a fallback, or run MLVApp playback here."),
         ("h2-r2f1-comma-piece-keeps-the-heads-negation-locally",
          "Do not deploy the agent, never start the overlay, even as a fallback, or run MLVApp playback locally."),
+        # FP-2 r5 fix 1 (adversary bfc30366 A3, A4, inputs verbatim): the every-start scan of rule 1 refused these; master's first match
+        # (the prohibited one) passes them, and so does the head again
+        ("adv10-a3-incident-exists-past-a-semicolon",
+         "Never run where a desktop session exists; record where a desktop session ended; the receipt exists."),
+        ("adv10-a4-quoted-incident-phrase", "Never run where a desktop session exists; record the phrase “where a desktop session exists”."),
     )
     # (label, text): KNOWN GAPS of the whole lint, not caused by this card -- the pre-change master passes them too. The card listed them as
     # guards: "clip" is no playback word, and the lint reads one line at a time, so an imperative split across a line break is two pieces
@@ -4668,18 +4688,16 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # stays a GUARD_REFUSE row: h1-r2f1-still-after-a-relative)
         ("mut-h1-r2f1-relative-past-form-only", "The MLVApp playback item that you keeps open here."),
         ("mut-h1-r2f1-relative-no-predicate-word", "The MLVApp playback item that you must have left open here."),
-        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A3-A5): each a GUARD_REFUSE row too
-        # FP-2 r5: with H2 withdrawn the old text's first incident sits in an unnegated contrast complement, which refuses on its own, so
-        # the fixture puts the first incident in a clause with its OWN `never` (the old text stays a GUARD_REFUSE row). An H1 status clause
-        # opens it, so master refuses it too (rule 3b) and only the every-start scan of rule 1 refuses it on the head.
-        ("mut-fp2-a3-every-incident-start",
-         "This card closes the gui-smoke sibling that r19 left OPEN here and never run where a desktop session exists, then run where a GUI "
-         "desktop session exists."),
+        # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A4, A5): each a GUARD_REFUSE row too. FP-2 r5 (adversary bfc30366 A3, A4):
+        # "mut-fp2-a3-every-incident-start" retired with the every-start scan of rule 1 (master's first-match reading again; its old text
+        # stays a GUARD_REFUSE row, refused by the first match now that H2 is withdrawn).
         ("mut-fp2-a4-real-sentence-start", "Double-click e.g. the MLVApp playback item that r19 left open here."),
         # FP-2 r3: `need` is a closed predicate word now (A5), so an all-capitals word outside that list pins the lower-case test
         ("mut-fp2-a5-name-has-a-lower-case-letter", "The MLVApp playback items that SOMEONE kept open here."),
         # FP-2 r3 (adversary 804419f4 A4, A5): each a GUARD_REFUSE row too
-        ("mut-fp2r3-a4-sentence-end-token", "Double-click ... The MLVApp playback item that r19 left open here."),
+        # FP-2 r5 fix 1: the closed abbreviation test (bfc30366 A1) now also refuses a bare "..." token, so the sentence-end guard is
+        # pinned by an ellipsis glued to a long word (the old text stays a GUARD_REFUSE row: adv8-a4-ellipsis-is-no-sentence-end)
+        ("mut-fp2r3-a4-sentence-end-token", "Double-click Notes... The MLVApp playback item that r19 left open here."),
         ("mut-fp2r3-a5-closed-word-is-no-name", "The MLVApp playback items that Need kept open here."),
         # FP-2 r5 (adversary a7d94031 A4): no base-form status verb; a GUARD_REFUSE row too
         ("mut-fp2r5-a4-no-base-form-status-verb", "The MLVApp playback item keep open here."),
@@ -4691,10 +4709,9 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("H1 anchored at the clause end", "$rsq + $rdq + ']*\\z'", "$rsq + $rdq + ']*'", "mut-h1-clause-end-anchor"),
         ("H1 the discount belongs to the shape's own here", "$Discount.Here -eq $MarkerIndex", "$true", "mut-h1-the-shapes-own-here"),
         # r2 (adversary f040fb63 A1)
-        ("H1 a closed lead before the status NP", "if ($lm.Success -and ($SentenceStart -or $lm.Groups['subj'].Success))", "if ($true)",
-         "mut-h1-r2-closed-lead"),
-        ("H1 a bare lead only at the start of a sentence", "($SentenceStart -or $lm.Groups['subj'].Success)", "($true)",
-         "mut-h1-r2-bare-lead-at-sentence-start"),
+        ("H1 a closed lead before the status NP", "if ($lm.Success -and $SentenceStart)", "if ($true)", "mut-h1-r2-closed-lead"),
+        # FP-2 r5 (adversary bfc30366 A2): every closed lead, the subject form too, needs a real sentence start
+        ("H1 every closed lead only at the start of a sentence", " -and $SentenceStart)", " -and $true)", "mut-h1-r2-bare-lead-at-sentence-start"),
         # r2 fix 1 (adversary b233531b A1, A3, A4)
         ("H1 a relative ends in a past-form status verb", "($m.Groups['sv'].Value -notmatch $RelativeStatus)", "($false)",
          "mut-h1-r2f1-relative-past-form-only"),
@@ -4703,8 +4720,6 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "if ($relWords.Count -ne 2 -or -not (Get-LintRegex $RelativeSubject).IsMatch($relWords[1])) { return $null }", "",
          "mut-h1-r2f1-relative-no-predicate-word"),
         # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A3-A5)
-        ("rule 1 reads every start of the incident phrase", "(Get-LintRegex ('(?=' + $patterns.Incident + ')')).Matches($s)",
-         "(Get-LintRegex $patterns.Incident).Matches($s)", "mut-fp2-a3-every-incident-start"),
         ("H1 a bare lead needs a real sentence start", " -and $items[$itemIndex].RealStart)", ")", "mut-fp2-a4-real-sentence-start"),
         ("H1 a relative-subject name holds a lower-case letter", "\\p{Lu}(?=[\\w'${rsq}\\-]*\\p{Ll})[\\w'${rsq}\\-]*", "\\p{Lu}[\\w'${rsq}\\-]*",
          "mut-fp2-a5-name-has-a-lower-case-letter"),
@@ -4739,7 +4754,8 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
             rows.append((f"StatusLabels:{label}:allow", True, f"{label.capitalize()}: the gui-smoke card is open here."))
             rows.append((f"StatusLabels:{label}:defeater", False, f"Select {label}: the gui-smoke card is open here."))
         for subj in lists.get("StatusSubjects", []):
-            rows.append((f"StatusSubjects:{subj}:allow", True, f"{subj} closes the gui-smoke sibling that r19 left OPEN here."))
+            # FP-2 r5 (adversary bfc30366 A2): the subject lead needs a real sentence start, which opens with an upper-case letter
+            rows.append((f"StatusSubjects:{subj}:allow", True, f"{subj[:1].upper() + subj[1:]} closes the gui-smoke sibling that r19 left OPEN here."))
             rows.append((f"StatusSubjects:{subj}:defeater", False, f"Select {subj} closes the gui-smoke sibling that r19 left OPEN here."))
         for verb in lists.get("MentionVerbs", []):
             rows.append((f"MentionVerbs:{verb}:allow", True, f"This card {verb} the gui-smoke sibling that r19 left OPEN here."))
@@ -4896,7 +4912,11 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
             rows = json.loads(done.stdout.strip())
             self.assertIsInstance(rows, list)
             self.assertEqual(len(self.texts), len(rows), f"the {mode} probe returned a list of the wrong length")
-            found[mode] = [[str(x) for x in (r if isinstance(r, list) else [r])] for r in rows]
+            # FP-2 r5 (adversary bfc30366 A11): the JSON rows are compared as parsed -- no str() normalisation, so [1] and ["1"] differ;
+            # every finding is a string, as Get-LocalPlaybackPromptFindings emits it
+            bad = [r for r in rows if not isinstance(r, list) or any(type(x) is not str for x in r)]
+            self.assertEqual([], bad[:5], f"the {mode} probe printed a row that is not a list of strings")
+            found[mode] = rows
         thrown = [t for t, f in zip(self.texts, found["strict"]) if "<threw>" in f]
         self.assertEqual([], thrown[:5], f"{len(thrown)} rows throw under StrictMode")
         moved = [t for t, a, b in zip(self.texts, found["strict"], found["plain"]) if a != b]

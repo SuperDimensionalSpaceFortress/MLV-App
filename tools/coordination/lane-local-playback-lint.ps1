@@ -352,7 +352,12 @@ function Test-AbbreviationEnd {
     $i = $t.Length - 1
     while ($i -ge 0 -and -not [char]::IsWhiteSpace($t[$i])) { $i-- }
     $tok = $t.Substring($i + 1)
-    return (Get-LintRegex '\A\P{L}*(?:(?:\p{L}\.)+|\p{L}{1,4}\.|(?i:approx|incl|resp|abbr|cont)\.)\P{L}*\z').IsMatch($tok)
+    if ((Get-LintRegex '\A\P{L}*(?i:approx|incl|resp|abbr|cont)\.\P{L}*\z').IsMatch($tok)) { return $true }
+    # FP-2 r5 (adversary bfc30366 A1): an open list of shapes ("f.ex." slipped past "letters-and-dots") is replaced by its complement:
+    # the token is NO abbreviation only when it is ONE run of at least five letters with nothing but non-letters, non-digits before it
+    # ("Notes.", "(overlay)."). Any dot, digit, hyphen or apostrophe inside ("f.ex.", "Ph.D.", "co-op.", "v2.", "o'clock.") reads as an
+    # abbreviation (a leading dot or hyphen is no opener either: ".Notes.", "-Notes.").
+    return -not (Get-LintRegex '\A[^\p{L}\p{N}.\-]*\p{L}{5,}\P{L}*\z').IsMatch($tok)
 }
 
 # E2: the marker at $Index is the first thing of a contrast complement ("rather than locally", ", not on this host").
@@ -591,7 +596,9 @@ function Get-HereStatusDiscount {
     }
     # the lead: the text before that run (or before the head) must be a closed lead (r2: f040fb63 A1)
     $lm = (Get-LintRegex $StatusLead).Match($Text.Substring(0, $at))
-    if ($lm.Success -and ($SentenceStart -or $lm.Groups['subj'].Success)) { return [pscustomobject]@{ Here = $m.Groups['here'].Index; Word = $m.Groups['word'].Index } }
+    # FP-2 r5 (adversary bfc30366 A2): EVERY closed lead -- the "<subject> <mention verb>" form too -- needs a real sentence start; a
+    # subject lead after a line break or a separator ("Double-click<LF>The card named MLVApp playback item ...") is the launch's object
+    if ($lm.Success -and $SentenceStart) { return [pscustomobject]@{ Here = $m.Groups['here'].Index; Word = $m.Groups['word'].Index } }
     return $null
 }
 
@@ -1108,11 +1115,11 @@ function Get-LocalPlaybackPromptFindings {
             $hit = $null
             # (1) the incident phrase: "where a GUI desktop session and the clip exist" and its relatives. A phrase that opens with a quote
             # mark is a QUOTATION of the old wording (an incident report), not an instruction; the clause holding "where" must not be a prohibition.
-            # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A3): EVERY start of the phrase is read, not only the first match -- the
-            # pattern is greedy, so one match can swallow a second, un-negated incident in a later clause; a zero-width scan finds each start.
-            foreach ($m1 in (Get-LintRegex ('(?=' + $patterns.Incident + ')')).Matches($s)) {
-                if (-not (Get-ClauseAt -Clauses $clauses -Index $m1.Index).Strong) { $hit = 'where-a-gui-session-exists'; break }
-            }
+            # FP-2 r5 (adversary bfc30366 A3, A4): master's FIRST-match reading again. The every-start scan (010bd2f8 A3) refused a second
+            # start whose `exists` lay past a ';' or that opened a curly / spaced quotation, which master passes; 010bd2f8 A3's own input is
+            # refused by the first match now that H2 is withdrawn (its first start sits in an unnegated contrast complement).
+            $m1 = (Get-LintRegex $patterns.Incident).Match($s)
+            if ($m1.Success -and -not (Get-ClauseAt -Clauses $clauses -Index $m1.Index).Strong) { $hit = 'where-a-gui-session-exists' }
             # (2) "locally" attached to a playback / smoke / MLVApp / arm instruction. FAIL CLOSED: its own clause must be a prohibition, or
             # match E1 (locally + routing preposition + venue word) or E2 (the marker opens a contrast complement). A venue word elsewhere
             # in the clause ("locally since Bachelor is busy") exempts nothing.
