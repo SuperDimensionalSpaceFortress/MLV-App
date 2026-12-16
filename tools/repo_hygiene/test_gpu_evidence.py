@@ -1180,6 +1180,16 @@ Add-Content "$PSScriptRoot/calls" $Id
                 read_tags(dng, expected_compression=7)
             with self.assertRaisesRegex(ValueError, 'unexpected DNG width'):
                 read_tags(dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)
+            # Valid lossless JPEG strip extending past 65536 bytes is accepted
+            big_dng = root / 'big_lj92.dng'
+            big_cnt = 70000
+            big_buf = bytearray(200 + big_cnt)
+            big_buf[:200] = buf[:200]
+            struct.pack_into('<I', big_buf, 10 + 12 * 5 + 8, big_cnt)
+            big_buf[200:202] = b'\xff\xd8'
+            big_buf[200 + big_cnt - 2:200 + big_cnt] = b'\xff\xd9'
+            big_dng.write_bytes(big_buf)
+            self.assertEqual(len(read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)), 3)
             # 4. DEVICE NVIDIA-compatible, stage > seq*1000, and MLVApp.exe pin mismatch rejected
             log, pins = trial_log()
             with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):

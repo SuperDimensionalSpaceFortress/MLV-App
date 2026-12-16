@@ -43,83 +43,86 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
     file_size = path.stat().st_size
     with path.open('rb') as f:
         buf = f.read(65536)
-    require(len(buf) >= 8 and buf[:4] == b'II*\x00', 'DNG byte order or header')
-    table, = struct.unpack_from('<I', buf, 4)
-    require(8 <= table and table + 2 <= len(buf), 'truncated DNG IFD')
-    count, = struct.unpack_from('<H', buf, table)
-    ifd_end = table + 2 + 12 * count + 4
-    require(ifd_end <= len(buf), 'truncated DNG IFD')
-    # Match dng.c's IFD types even when all the signed numerators are positive.
-    layout = {50730: (10, 1), 50728: (5, 3), 50718: (5, 2)}
-    tags = {}
-    strip_offsets = None
-    strip_counts = None
-    img_width = None
-    img_height = None
-    img_bps = None
-    img_comp = None
-    meta_ranges = []
-    for i in range(count):
-        tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
-        if tag == 256 and n == 1 and kind in (3, 4):
-            img_width = offset & 0xFFFF if kind == 3 else offset
-        elif tag == 257 and n == 1 and kind in (3, 4):
-            img_height = offset & 0xFFFF if kind == 3 else offset
-        elif tag == 258 and n == 1 and kind in (3, 4):
-            img_bps = offset & 0xFFFF if kind == 3 else offset
-        elif tag == 259 and n == 1 and kind in (3, 4):
-            img_comp = offset & 0xFFFF if kind == 3 else offset
-        elif tag == 273:
-            require(strip_offsets is None, 'duplicate DNG strip offsets')
-            strip_offsets = _read_u32_array(buf, kind, n, offset)
-            if n * 4 > 4:
-                meta_ranges.append((offset, offset + n * 4))
-        elif tag == 279:
-            require(strip_counts is None, 'duplicate DNG strip counts')
-            strip_counts = _read_u32_array(buf, kind, n, offset)
-            if n * 4 > 4:
-                meta_ranges.append((offset, offset + n * 4))
-        elif tag in layout:
-            require(tag not in tags and (kind, n) == layout[tag], 'DNG tag layout')
-            require(offset + 8 * n <= len(buf), 'truncated DNG rationals')
-            meta_ranges.append((offset, offset + 8 * n))
-            fmt = '<ii' if kind == 10 else '<II'
-            pairs = [struct.unpack_from(fmt, buf, offset + 8 * j) for j in range(n)]
-            require(all(b != 0 for _, b in pairs), 'zero DNG denominator')
-            tags[tag] = tuple(a / b for a, b in pairs)
-    require(len(tags) == 3, 'missing DNG exposure, white balance or geometry')
-    require(strip_offsets and strip_counts and len(strip_offsets) == len(strip_counts),
-            'missing DNG image strips')
-    ifd_end = table + 2 + 12 * count + 4
-    meta_ranges.append((table, ifd_end))
-    for off, cnt in zip(strip_offsets, strip_counts):
-        require(cnt > 0 and off >= 8 and off + cnt <= file_size
-                and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
-                'truncated DNG image strip')
-    any_img_tag = any(x is not None for x in (img_width, img_height, img_bps, img_comp))
-    if any_img_tag or any(x is not None for x in (expected_compression, expected_width, expected_height, expected_bps)):
-        require(img_width and img_height and img_bps in (8, 16) and img_comp is not None, 'incomplete DNG image geometry')
-    if expected_width is not None:
-        require(img_width == expected_width, 'unexpected DNG width')
-    if expected_height is not None:
-        require(img_height == expected_height, 'unexpected DNG height')
-    if expected_bps is not None:
-        require(img_bps == expected_bps, 'unexpected DNG bit depth')
-    if expected_compression is not None:
-        require(img_comp == expected_compression, 'unexpected DNG compression')
-    if img_comp == 1:
-        intervals = sorted((off, off + cnt) for off, cnt in zip(strip_offsets, strip_counts))
-        covered = 0
-        cur_end = 0
-        for s, e in intervals:
-            if e > cur_end:
-                covered += e - max(s, cur_end)
-                cur_end = e
-        require(covered >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
-    elif img_comp == 7:
+        require(len(buf) >= 8 and buf[:4] == b'II*\x00', 'DNG byte order or header')
+        table, = struct.unpack_from('<I', buf, 4)
+        require(8 <= table and table + 2 <= len(buf), 'truncated DNG IFD')
+        count, = struct.unpack_from('<H', buf, table)
+        ifd_end = table + 2 + 12 * count + 4
+        require(ifd_end <= len(buf), 'truncated DNG IFD')
+        # Match dng.c's IFD types even when all the signed numerators are positive.
+        layout = {50730: (10, 1), 50728: (5, 3), 50718: (5, 2)}
+        tags = {}
+        strip_offsets = None
+        strip_counts = None
+        img_width = None
+        img_height = None
+        img_bps = None
+        img_comp = None
+        meta_ranges = []
+        for i in range(count):
+            tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
+            if tag == 256 and n == 1 and kind in (3, 4):
+                img_width = offset & 0xFFFF if kind == 3 else offset
+            elif tag == 257 and n == 1 and kind in (3, 4):
+                img_height = offset & 0xFFFF if kind == 3 else offset
+            elif tag == 258 and n == 1 and kind in (3, 4):
+                img_bps = offset & 0xFFFF if kind == 3 else offset
+            elif tag == 259 and n == 1 and kind in (3, 4):
+                img_comp = offset & 0xFFFF if kind == 3 else offset
+            elif tag == 273:
+                require(strip_offsets is None, 'duplicate DNG strip offsets')
+                strip_offsets = _read_u32_array(buf, kind, n, offset)
+                if n * 4 > 4:
+                    meta_ranges.append((offset, offset + n * 4))
+            elif tag == 279:
+                require(strip_counts is None, 'duplicate DNG strip counts')
+                strip_counts = _read_u32_array(buf, kind, n, offset)
+                if n * 4 > 4:
+                    meta_ranges.append((offset, offset + n * 4))
+            elif tag in layout:
+                require(tag not in tags and (kind, n) == layout[tag], 'DNG tag layout')
+                require(offset + 8 * n <= len(buf), 'truncated DNG rationals')
+                meta_ranges.append((offset, offset + 8 * n))
+                fmt = '<ii' if kind == 10 else '<II'
+                pairs = [struct.unpack_from(fmt, buf, offset + 8 * j) for j in range(n)]
+                require(all(b != 0 for _, b in pairs), 'zero DNG denominator')
+                tags[tag] = tuple(a / b for a, b in pairs)
+        require(len(tags) == 3, 'missing DNG exposure, white balance or geometry')
+        require(strip_offsets and strip_counts and len(strip_offsets) == len(strip_counts),
+                'missing DNG image strips')
+        meta_ranges.append((table, ifd_end))
         for off, cnt in zip(strip_offsets, strip_counts):
-            require(cnt >= 4 and buf[off:off + 2] == b'\xff\xd8' and buf[off + cnt - 2:off + cnt] == b'\xff\xd9',
-                    'invalid lossless JPEG DNG strip')
+            require(cnt > 0 and off >= 8 and off + cnt <= file_size
+                    and all(not (off < m_end and off + cnt > m_start) for m_start, m_end in meta_ranges),
+                    'truncated DNG image strip')
+        any_img_tag = any(x is not None for x in (img_width, img_height, img_bps, img_comp))
+        if any_img_tag or any(x is not None for x in (expected_compression, expected_width, expected_height, expected_bps)):
+            require(img_width and img_height and img_bps in (8, 16) and img_comp is not None, 'incomplete DNG image geometry')
+        if expected_width is not None:
+            require(img_width == expected_width, 'unexpected DNG width')
+        if expected_height is not None:
+            require(img_height == expected_height, 'unexpected DNG height')
+        if expected_bps is not None:
+            require(img_bps == expected_bps, 'unexpected DNG bit depth')
+        if expected_compression is not None:
+            require(img_comp == expected_compression, 'unexpected DNG compression')
+        if img_comp == 1:
+            intervals = sorted((off, off + cnt) for off, cnt in zip(strip_offsets, strip_counts))
+            covered = 0
+            cur_end = 0
+            for s, e in intervals:
+                if e > cur_end:
+                    covered += e - max(s, cur_end)
+                    cur_end = e
+            require(covered >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
+        elif img_comp == 7:
+            for off, cnt in zip(strip_offsets, strip_counts):
+                require(cnt >= 4, 'invalid lossless JPEG DNG strip')
+                f.seek(off)
+                soi = f.read(2)
+                f.seek(off + cnt - 2)
+                eoi = f.read(2)
+                require(soi == b'\xff\xd8' and eoi == b'\xff\xd9', 'invalid lossless JPEG DNG strip')
     return tags
 
 
