@@ -62,7 +62,9 @@ inline bool playbackLookaheadSlotPublishedFor( bool ready,
 
 // The forward lookahead window the prune keeps: the target, up to lookaheadDepth frames after it, bounded by the cut and
 // wrapped only under Loop; a negative target or depth disables rejection. EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1 r2
-// (adversary A1 on fd68982e): moved here verbatim from RenderFrameThread.cpp so a console test can drive it.
+// (adversary A1 on fd68982e): moved here from RenderFrameThread.cpp so a console test can drive it, and every sum is 64-bit:
+// the int forms of target + depth and cutOut - cutIn + 1 overflowed for a target or cut near INT_MAX (a published Idle
+// lookahead slot now reaches this test from the prune), and a wrapped sum rejected an in-window frame.
 inline bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
                                                 int activePlaybackTarget,
                                                 int cutInFrame,
@@ -72,37 +74,36 @@ inline bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
 {
     if( activePlaybackTarget < 0 || lookaheadDepth < 0 ) return true;
 
-    const int frame = static_cast<int>( frameNumber );
-    const int depth = std::max( 0, lookaheadDepth );
-    if( frame == activePlaybackTarget ) return true;
+    const int64_t frame = static_cast<int64_t>( frameNumber );
+    const int64_t target = static_cast<int64_t>( activePlaybackTarget );
+    const int64_t depth = static_cast<int64_t>( lookaheadDepth );
+    if( frame == target ) return true;
 
     if( cutOutFrame < cutInFrame )
     {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
+        return frame >= target
+            && frame <= target + depth;
     }
 
-    const int cutIn = std::max( 0, cutInFrame );
-    const int cutOut = std::max( cutIn, cutOutFrame );
-    if( activePlaybackTarget < cutIn || activePlaybackTarget > cutOut
+    const int64_t cutIn = std::max<int64_t>( 0, cutInFrame );
+    const int64_t cutOut = std::max<int64_t>( cutIn, cutOutFrame );
+    if( target < cutIn || target > cutOut
      || frame < cutIn || frame > cutOut )
     {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
+        return frame >= target
+            && frame <= target + depth;
     }
 
     if( !loopEnabled )
     {
-        return frame >= activePlaybackTarget
-            && frame <= std::min( cutOut, activePlaybackTarget + depth );
+        return frame >= target
+            && frame <= std::min<int64_t>( cutOut, target + depth );
     }
 
-    const int loopSpan = cutOut - cutIn + 1;
-    if( loopSpan <= 0 ) return frame == activePlaybackTarget;
-
-    int distance = frame - activePlaybackTarget;
+    const int64_t loopSpan = cutOut - cutIn + 1;
+    int64_t distance = frame - target;
     if( distance < 0 ) distance += loopSpan;
-    return distance >= 0 && distance <= depth;
+    return distance <= depth;
 }
 
 #endif
