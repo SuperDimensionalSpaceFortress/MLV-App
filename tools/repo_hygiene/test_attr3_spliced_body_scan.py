@@ -420,8 +420,11 @@ def _long_path(path: Path) -> Path:
     return Path(os.path.realpath(path))
 
 
-def run_scan(*, generators=(), templates=(), modules=(), splice_sources=()) -> dict:
+def run_scan(*, generators=(), templates=(), modules=(), splice_sources=(), cost_counters=False) -> dict:
     command = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCANNER)]
+    if cost_counters:
+        # r5 (pass 6 A2, A3, A6): the scanner's operation counts (costCounters in its verdict), for the scaling-ratio pins.
+        command += ["-CostCounters"]
     if generators:
         command += ["-GeneratorPath", ";".join(str(g) for g in generators)]
     if templates:
@@ -2396,6 +2399,11 @@ ENGINE_WIDE_COPIES = 40
 ENGINE_WIDE_ITEMS = 200
 ENGINE_WIDE_WIDTH = 999999
 ENGINE_WIDE_EXTRA_SECONDS = 4
+# r5 (pass 6 A2, A3, A6): the count-based scaling pin. Each input class is scanned at n, 2n and 4n with -CostCounters; the count above
+# an empty scan must grow at most this much per doubling (2 for linear cost, 4 for quadratic) and per quadrupling (4 and 16).
+ENGINE_COUNT_N = 50
+ENGINE_COUNT_DOUBLING_RATIO = 2.5
+ENGINE_COUNT_QUADRUPLING_RATIO = 5.0
 
 
 @requires_pwsh
@@ -2817,6 +2825,150 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
             with self.subTest(width=width):
                 calls = [f for f in edges["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f["source"].endswith(f"edge{width}.ps1")]
                 self.assertEqual([f["token"] for f in calls], ["unproven-binding"], describe(edges["splicedViolations"]))
+
+    @staticmethod
+    def call_tokens(result: dict, leaf: str) -> list[str]:
+        """The tokens of the extractor-call findings (rule splice, no function) of the source whose name ends in leaf."""
+        return [f["token"] for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f["source"].endswith(leaf)]
+
+    def test_r5_p6_a1_a_format_with_any_unicode_digit_is_bounded_without_aborting_the_scan(self) -> None:
+        """r4b adversary pass 6 A1 (property): '\\d' in the format bound matched every Unicode Nd digit and [long] threw outside the
+        reduction's catch, so `'{0:<U+0660>}' -f 5` ended the whole scan before its verdict. Generated inputs: the zero and the nine of
+        EVERY decimal-digit block Python's unicodedata knows, plus ASCII, each in a format specifier, an alignment and an item index of a
+        command name and an item-read path. The oracle is PowerShell's own -f, run once per row in pwsh: a row whose format runs as
+        Invoke-Expression must be refused (unproven-binding), a row that runs as Get-Date or reads a C:\\Windows path must bind, and a row
+        whose format throws at run time runs nothing (either verdict is sound). Every batch must finish with its verdict."""
+        import unicodedata
+        samples = ["0", "9"] + [chr(c) for c in range(0x80, 0x110000) if unicodedata.category(chr(c)) == "Nd" and unicodedata.decimal(chr(c)) == 0]
+        self.assertGreater(len(samples), 50, "the generator should sample every decimal-digit block")
+        # (format, argument) per shape; the command shapes run `& (<format> -f <argument>)`.
+        shapes = {
+            "iex-spec": ("Invoke-Expressio{{0:{d}}}", "n"), "iex-align": ("Invoke-Expressio{{0,{d}}}", "n"), "iex-index": ("Invoke-Expressio{{{d}}}", "n"),
+            "date-spec": ("Get-Dat{{0:{d}}}", "e"), "date-align": ("Get-Dat{{0,{d}}}", "e"), "date-index": ("Get-Dat{{{d}}}", "e"),
+            "path": ("C:\\Windows\\{{0:{d}}}.txt", "5"),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-r5a1-") as tmp:
+            td = _long_path(Path(tmp))
+            rows = {f"d{i:03d}-{label}.ps1": (fmt.format(d=digit), argument) for i, digit in enumerate(samples) for label, (fmt, argument) in shapes.items()}
+            (td / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
+            (td / "oracle.ps1").write_text("$rows = Get-Content -LiteralPath $args[0] -Raw -Encoding utf8 | ConvertFrom-Json\n$out = [ordered]@{}\n"
+                                           "foreach ($p in $rows.PSObject.Properties) { $out[$p.Name] = try { $p.Value[0] -f $p.Value[1] } catch { $null } }\n"
+                                           "$out | ConvertTo-Json -Compress\n", encoding="utf-8")
+            oracle = run_bounded([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(td / "oracle.ps1"), str(td / "rows.json")], PROBE_TIMEOUT_SECONDS)
+            self.assertEqual(oracle.returncode, 0, oracle.stderr)
+            runtime = json.loads(oracle.stdout)
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            sources = []
+            for leaf, (fmt, argument) in rows.items():
+                quoted = fmt.replace("'", "''")
+                body = (f"Get-Content -LiteralPath ('{quoted}' -f {argument}) -ErrorAction SilentlyContinue | Out-Null\n" if leaf.endswith("-path.ps1")
+                        else f"& ('{quoted}' -f '{argument}') 'Write-Output 7'\n")
+                (td / leaf).write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+                sources.append(td / leaf)
+            # The verbatim A1 input (it runs the tree's own Get-Value<U+0660>): the scan must finish with a verdict for it.
+            (td / "a1-verbatim.ps1").write_text("function Get-Value\u0660 { 7 }\n& ('Get-Value{0:\u0660}' -f 5)\n$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            sources.append(td / "a1-verbatim.ps1")
+            # Batches keep each -SpliceSource list under the Windows command-line limit.
+            got = {}
+            for at in range(0, len(sources), 120):
+                result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=sources[at:at + 120])
+                for source in sources[at:at + 120]:
+                    got[source.name] = self.call_tokens(result, source.name)
+        self.assertIn(got["a1-verbatim.ps1"], ([], ["unproven-binding"]))
+        # Soundness, every digit: a row that runs Invoke-Expression is refused. Precision, the class the scan reads (ASCII digits) and
+        # every path row (an unread path off the engine drives cannot spell one): a row that runs Get-Date or reads a C:\Windows path
+        # binds. A command name with a digit outside ASCII has no value here, so it fails closed whatever it runs.
+        expected = {}
+        for leaf, value in runtime.items():
+            if value == "Invoke-Expression":
+                expected[leaf] = ["unproven-binding"]
+            elif leaf.endswith("-path.ps1") and (value or "").startswith("C:\\Windows\\"):
+                expected[leaf] = []
+            elif value == "Get-Date" and samples[int(leaf[1:4])].isascii():
+                expected[leaf] = []
+        self.assertIn("d000-iex-spec.ps1", expected)
+        self.assertIn("d000-date-spec.ps1", expected)
+        self.assertGreater(len([leaf for leaf in expected if "-iex-" in leaf]), len(samples), "the oracle should run most iex rows as Invoke-Expression")
+        wrong = sorted((leaf, ascii(runtime[leaf]), got[leaf], want) for leaf, want in expected.items() if got[leaf] != want)
+        self.assertEqual(wrong, [], "rows whose verdict differs from the run-time oracle (row, run-time value, got, expected):\n" + "\n".join(map(str, wrong[:60])))
+
+    def count_above_empty(self, td: Path, name: str, body: str, counter: tuple[str, ...], empty: dict) -> int:
+        (td / f"{name}.ps1").write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+        result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{name}.ps1"], cost_counters=True)
+        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], f"{name}\n" + describe(result["splicedViolations"]))
+        return sum(int(result["costCounters"][c]) - int(empty[c]) for c in counter)
+
+    def test_r5_p6_a2_a3_a6_operation_counts_grow_linearly_in_each_input_class(self) -> None:
+        """r4b adversary pass 6, verbatim shapes, each at n, 2n and 4n, pinned by operation COUNTS through the scanner's -CostCounters seam
+        (never wall-clock time). A2: n quoted 'variable:unrelated<i>' strings next to n distinct S3 carriers (each carrier's route proof
+        read every string: routeNodes). A3: n Import-Module -Prefix values X .. X^n next to a long Get-Y..YDate called n times (each call
+        copied a substring per prefix length: prefixSteps). A6: `& ($cmd + '' + ... )` with n `+ ''` (each '+' re-folded its left subtree:
+        constantVisits + reduceVisits). Linear cost doubles per doubling; quadratic quadruples."""
+        n = ENGINE_COUNT_N
+        shapes = {
+            "a2": (("routeNodes",), lambda k: "".join(f"$null = 'variable:unrelated{i:04d}'\n" for i in range(1, k + 1))
+                                              + "".join(f"$c{i:04d} = Get-Command Get-Date\n" for i in range(1, k + 1))),
+            "a3": (("prefixSteps",), lambda k: "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix {'X' * i}\n" for i in range(1, k + 1))
+                                               + f"function Get-{'Y' * k}Date {{ 7 }}\n" + f"$v = Get-{'Y' * k}Date\n" * k),
+            "a6": (("constantVisits", "reduceVisits"), lambda k: "$cmd = 'Get-Date'\n$v = & ($cmd" + " + ''" * k + ")\n"),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-r5count-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (td / "empty.ps1").write_text("$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            empty = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / "empty.ps1"], cost_counters=True)["costCounters"]
+            for label, (counter, shape) in shapes.items():
+                with self.subTest(shape=label):
+                    counts = [self.count_above_empty(td, f"{label}-{m}n", shape(m * n), counter, empty) for m in (1, 2, 4)]
+                    self.assertGreater(counts[0], 0, f"{label}: the seam counted nothing at n={n}")
+                    self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+                    self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+
+    def test_r5_p6_a4_out_null_with_a_separated_constant_value_is_the_discard(self) -> None:
+        """r4b adversary pass 6 A4, verbatim: `Get-Command Get-Date | Out-Null -ErrorAction Stop` (a separated value) was an escape while the
+        colon form was not. Out-Null's elements are now bound as Out-Null binds them. Controls that stay escapes: a variable parameter, a
+        value that is not a constant, a stray positional value and a splat."""
+        rows = {
+            "separated": ("Get-Command Get-Date | Out-Null -ErrorAction Stop\n", []),
+            "colon": ("Get-Command Get-Date | Out-Null -ErrorAction:Stop\n", []),
+            "bare": ("Get-Command Get-Date | Out-Null\n", []),
+            "switch": ("Get-Command Get-Date | Out-Null -Verbose\n", []),
+            "outvariable": ("Get-Command Get-Date | Out-Null -OutVariable kept\n", ["unproven-binding"]),
+            "computed": ("$mode = Get-Random\nGet-Command Get-Date | Out-Null -ErrorAction $mode\n", ["unproven-binding"]),
+            "positional": ("Get-Command Get-Date | Out-Null Stop\n", ["unproven-binding"]),
+            "splat": ("$s = @{}\nGet-Command Get-Date | Out-Null @s\n", ["unproven-binding"]),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-r5a4-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (body, _) in rows.items():
+                (td / f"a4-{label}.ps1").write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"a4-{label}.ps1" for label in rows])
+        for label, (_, want) in rows.items():
+            with self.subTest(row=label):
+                self.assertEqual(self.call_tokens(result, f"a4-{label}.ps1"), want, describe(result["splicedViolations"]))
+
+    def test_r5_p6_a5_an_alias_of_an_item_read_binds_by_its_path_operands(self) -> None:
+        """r4b adversary pass 6 A5, verbatim: `Set-Alias Read-Fixture Get-Content` made the name counts differ, so -Delimiter
+        'function:RecordSeparator' was read as a path. An alias the tree defines now runs its item cmdlet. Controls that stay refused: the
+        alias reading a function: path, and an alias name that is also a function of the tree (which one runs is not fixed here)."""
+        tail = " -Delimiter 'function:RecordSeparator' -ErrorAction SilentlyContinue\nWrite-Output $text\n"
+        rows = {
+            "alias": ("Set-Alias Read-Fixture Get-Content\n$text = Read-Fixture -LiteralPath 'C:\\Windows\\win.ini'" + tail, []),
+            "stock": ("$text = Get-Content -LiteralPath 'C:\\Windows\\win.ini'" + tail, []),
+            "alias-engine-path": ("function LocalProbe { 7 }\nSet-Alias Read-Fixture Get-Content\n$text = Read-Fixture -LiteralPath 'function:LocalProbe'\nWrite-Output $text\n", ["unproven-binding"]),
+            "alias-and-function": ("function Read-Fixture { param($LiteralPath, $Delimiter, $ErrorAction) Get-Item -LiteralPath $Delimiter }\n"
+                                   "Set-Alias Read-Fixture Get-Content\n$text = Read-Fixture -LiteralPath 'C:\\Windows\\win.ini'" + tail, ["unproven-binding"]),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-r5a5-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (body, _) in rows.items():
+                (td / f"a5-{label}.ps1").write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"a5-{label}.ps1" for label in rows])
+        for label, (_, want) in rows.items():
+            with self.subTest(row=label):
+                self.assertEqual(self.call_tokens(result, f"a5-{label}.ps1"), want, describe(result["splicedViolations"]))
 
     def test_the_data_member_allowlist_and_the_header_block_are_pinned(self) -> None:
         text = SCANNER.read_text(encoding="ascii")

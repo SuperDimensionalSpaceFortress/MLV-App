@@ -238,11 +238,17 @@ param(
     [string[]]$GeneratorPath = @(),
     [string[]]$TemplateFile = @(),
     [string[]]$ModulePath = @(),
-    [string[]]$SpliceSource = @()
+    [string[]]$SpliceSource = @(),
+    # r5 (pass 6 A2, A3, A6): a test seam. With it the JSON verdict also carries costCounters, the operation counts the scaling-ratio
+    # tests pin at n, 2n and 4n (route nodes read, prefix trie steps, reductions and constant folds computed), never wall-clock time.
+    [switch]$CostCounters
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits = 0L; constantVisits = 0L }
+# r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
+$script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r9: Get-VariableParameterSpellings reads a command's own parameter set with module auto-loading off; the modules that hold the
 # cmdlets with variable parameters of their own (Tee-Object, Invoke-WebRequest, ...) are loaded here so those resolve.
 Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management -ErrorAction SilentlyContinue
@@ -493,6 +499,18 @@ function Get-ConstantTyped($Ast) {
     # The kind matters for '+': a string on the left concatenates the string form of the right ($true is 'True', $false 'False',
     # $null ''), but a number or a boolean on the left is ARITHMETIC (`1 + 2` is 3, not '12') or an error (`$true + 'x'`), and no
     # string comes out of either, so a '+' whose left is not a string has no constant value.
+    # r5 (pass 6 A6 siblings :513, :2023, :2730): the answer is memoized per node, so the census and the defaults pass, which fold every
+    # '+' node of a chain, cost one fold per node instead of one per node per enclosing node. Callers only read the answer.
+    if ($null -eq $Ast) { return $null }
+    $memoized = $null
+    if ($script:constantTypedMemo.TryGetValue($Ast, [ref]$memoized)) { return $memoized }
+    $script:scanCost.constantVisits++
+    $typed = Get-ConstantTypedUncached $Ast
+    $script:constantTypedMemo[$Ast] = $typed
+    return $typed
+}
+
+function Get-ConstantTypedUncached($Ast) {
     $castToString = $false
     $Ast = Get-UnwrappedOperand $Ast ([ref]$castToString)
     $typed = $null
@@ -1502,6 +1520,7 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
     if ($aliasContext.problem) { return "an alias the scan cannot resolve ($($aliasContext.problem)), which may run a command that binds $Name" }
     $commandNodes = if ($null -ne $Nodes) { @($Nodes | Where-Object { $_ -is [System.Management.Automation.Language.CommandAst] }) } else { @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)) }
     foreach ($command in $commandNodes) {
+        $script:scanCost.routeNodes++
         $elements = $command.CommandElements
         # r10: a command is read as every name it resolves to through the source's own aliases (`Set-Alias T Tee-Object; T -Va x`).
         $ownSpellings = @(foreach ($resolvedName in @(Get-ResolvedCommandNames $command)) { Get-VariableParameterSpellings $resolvedName })
@@ -1527,6 +1546,7 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
     }
     $allNodes = if ($null -ne $Nodes) { @($Nodes) } else { @($Root.FindAll({ param($x) $true }, $true)) }
     foreach ($n in $allNodes) {
+        $script:scanCost.routeNodes++
         if ($n -is [System.Management.Automation.Language.CommandAst]) {
             # A route built from constants ('vari' + 'able:PSScriptRoot') has no string node of its own; a plain string is read below.
             $resolvedNames = @(Get-ResolvedCommandNames $n)
@@ -1769,13 +1789,33 @@ function Get-CommandPrefixes($Ast) {
 }
 
 function New-PrefixLengthIndex($Prefixes) {
-    # length -> the set of prefixes of that length (r2, r1 pass 3 A17).
-    $index = [System.Collections.Generic.Dictionary[int, object]]::new()
+    # r5 (pass 6 A3; was length -> set, r2 r1 pass 3 A17): a character trie of the prefixes. Each edge is one code point of a prefix,
+    # upper-cased invariantly (Get-PrefixTrieKey, the per-character form of the old OrdinalIgnoreCase set), and a node marks where a
+    # prefix ends. Get-UnprefixedNames matches a name against EVERY prefix by one walk along the name's own characters that stops at the
+    # first character no prefix continues with, so n prefixes of lengths 1..n cost a nonmatching name one step, not n substring copies.
+    $root = @{ next = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal); end = $false }
     foreach ($p in $Prefixes) {
-        if (-not $index.ContainsKey($p.Length)) { $index[$p.Length] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
-        [void]$index[$p.Length].Add($p)
+        if ([string]::IsNullOrEmpty($p)) { continue }
+        $node = $root
+        for ($at = 0; $at -lt $p.Length; ) {
+            $key = Get-PrefixTrieKey $p $at
+            $at += $key.Length
+            $child = $null
+            if (-not $node.next.TryGetValue($key, [ref]$child)) {
+                $child = @{ next = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal); end = $false }
+                $node.next[$key] = $child
+            }
+            $node = $child
+        }
+        $node.end = $true
     }
-    return $index
+    return @{ kind = 'prefix-trie'; root = $root }
+}
+
+function Get-PrefixTrieKey([string]$Text, [int]$At) {
+    # The code point of $Text at $At (a surrogate pair is one), upper-cased invariantly; its Length is how far it advances in $Text.
+    $width = if ([char]::IsHighSurrogate($Text[$At]) -and $At + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$At + 1])) { 2 } else { 1 }
+    return $Text.Substring($At, $width).ToUpperInvariant()
 }
 
 function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
@@ -1786,7 +1826,7 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
     # head of the name plus a SUFFIX of it: the walk is over offsets into the original name, and no intermediate name is copied to be
     # peeled again. Past $script:prefixPeelLimit names from one original the walk stops and sets $script:prefixPeelOverflow; Get-CommandPrefixes turns that
     # into the -Prefix problem for every name in its trees, and Get-EngineRuntimeSite into runtime code for a reduced name.
-    $index = if ($Prefixes -is [System.Collections.Generic.Dictionary[int, object]]) { $Prefixes } else { New-PrefixLengthIndex @($Prefixes) }
+    $index = if ($Prefixes -is [hashtable] -and $Prefixes['kind'] -eq 'prefix-trie') { $Prefixes } else { New-PrefixLengthIndex @($Prefixes) }
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($original in $Names) {
         if (-not $seen.Add($original) -or [string]::IsNullOrEmpty($original)) { continue }
@@ -1804,13 +1844,19 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
             # because several of them were peeled in one call.
             if ($reached.Count -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
             $rest = $original.Length - $start - $offset
-            # r2 pass 4 A7: only the lengths the index holds are tried (or every length below $rest, whichever is fewer).
-            $lengths = if ($index.Count -lt $rest) { @($index.Keys) } else { @(1..([Math]::Max(1, $rest - 1))) }
-            foreach ($length in $lengths) {
-                if ($length -ge $rest) { continue }
-                $bucket = $null
-                if (-not $index.TryGetValue($length, [ref]$bucket)) { continue }
-                if ($bucket.Contains($original.Substring($start + $offset, $length))) { $pending.Enqueue($offset + $length) }
+            # r5 (pass 6 A3): one trie walk from this offset; every prefix that ends strictly before the end of the name is a peel. The
+            # walk stops at the first character no prefix continues with, so it costs at most min(rest, longest prefix) steps.
+            $node = $index.root
+            $depth = 0
+            while ($depth -lt $rest) {
+                $key = Get-PrefixTrieKey $original ($start + $offset + $depth)
+                if ($depth + $key.Length -ge $rest) { break }
+                $script:scanCost.prefixSteps++
+                $child = $null
+                if (-not $node.next.TryGetValue($key, [ref]$child)) { break }
+                $node = $child
+                $depth += $key.Length
+                if ($node.end) { $pending.Enqueue($offset + $depth) }
             }
         }
     }
@@ -1867,7 +1913,23 @@ function Get-ItemPathOperands($Command, [string[]]$ItemNames) {
                    'get-itempropertyvalue' = 'Get-ItemPropertyValue'; 'gpv' = 'Get-ItemPropertyValue' }
     $all = @(foreach ($element in @($Command.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } })
     $cmdlets = @($ItemNames | ForEach-Object { $cmdletOf[$_] } | Where-Object { $_ } | Select-Object -Unique)
-    if ($cmdlets.Count -ne 1 -or $ItemNames.Count -ne @(Get-ResolvedCommandNames $Command).Count) { return $all }
+    if ($cmdlets.Count -ne 1) { return $all }
+    # r5 (pass 6 A5): a resolved name that is not an item name is allowed when it is only an alias the tree defines (`Set-Alias Read-Fixture
+    # Get-Content`): it runs its target, which Resolve-CommandNames already followed into $ItemNames. Such a name is no function of the
+    # tree or of a -ModulePath module and no session command of its own (an alias defined after the call, or in a branch, would leave
+    # that command running); with any of those, or a wildcard alias or an alias problem, every operand is read (fail closed).
+    $context = Get-AliasContext $Command
+    $others = @(Get-ResolvedCommandNames $Command | Where-Object { $ItemNames -notcontains $_ })
+    if ($others.Count -gt 0) {
+        if ($context.problem -or @($context.wildcard).Count -gt 0) { return $all }
+        $defined = Get-DefinedFunctionNameSet (Get-TreeTop $Command)
+        foreach ($other in $others) {
+            if (-not $context.map.ContainsKey($other) -or $defined.Contains($other) -or
+                @($moduleFunctions | Where-Object { (Get-BareCommandName $_) -eq $other }).Count -gt 0) { return $all }
+            $session = Get-SessionCommand $other
+            if ($null -ne $session -and [string]$session.CommandType -ne 'Alias') { return $all }
+        }
+    }
     $bound = Get-BoundOperands $Command $cmdlets[0]
     if ($bound.problem) { return $all }
     return @(foreach ($key in @('Path', 'LiteralPath')) { if ($bound.named.ContainsKey($key)) { $bound.named[$key] } })
@@ -2018,6 +2080,14 @@ function Get-RouteCandidates($Root) {
         }
         elseif ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
             if (([string]$n.Value) -match $script:variableRoute -or $script:sessionMemberNames -icontains ([string]$n.Value).Trim()) { $candidate = $true }
+            # r5 (pass 6 A2): a string node is a route for a name only through Test-VariableTailReaches on its own tail (or, name-blind, as a
+            # session member name). A tail of letters, digits and '_' alone has no wildcard, separator or computed part, so it reaches
+            # exactly the name it spells: the node is filed under that name, and n quoted 'variable:unrelated<i>' strings no longer sit in
+            # the general list every carrier's proof reads.
+            if ($candidate -and $script:sessionMemberNames -inotcontains ([string]$n.Value).Trim() -and ([string]$n.Value) -match $script:variableRoute) {
+                $tail = Get-ProviderLeaf $Matches[1]
+                if ($tail -cmatch '^[A-Za-z0-9_]+$') { $bucketKeys = @($tail) }
+            }
         }
         elseif ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) {
             $folded = Get-ConstantString $n
@@ -2085,11 +2155,17 @@ function Get-EngineVariableRoute($Root, [string]$Name) {
     if (-not $census.global -and $census.nodes.Count -eq 0) { return '' }
     # r3 (r2 pass 5 A2): the general candidates and this name's own bucket only (Get-RouteCandidates), merged back into tree order.
     $own = $null
-    if (-not $census.global -and -not $census.byName.TryGetValue($Name, [ref]$own) -and $census.general.Count -eq 0) { return '' }
+    # r5 (pass 6 A2): the buckets are keyed by ASCII names (letters, digits, '_'), compared ordinal-ignore-case, while a route compares by
+    # -like; a name outside that alphabet (a Kelvin sign, a dotless i) could -like-match a bucket it does not equal, so it reads every
+    # candidate in tree order (census.nodes), the r2 behaviour.
+    $plainName = $Name -cmatch '^[A-Za-z0-9_]*$'
+    if ($plainName -and -not $census.global -and -not $census.byName.TryGetValue($Name, [ref]$own) -and $census.general.Count -eq 0) { return '' }
     if (-not $script:engineRouteMemo.ContainsKey($Root)) { $script:engineRouteMemo[$Root] = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase) }
     $memo = $script:engineRouteMemo[$Root]
     if (-not $memo.ContainsKey($Name)) {
-        $memo[$Name] = if ($census.global) { [string](Get-VariableRouteBinding $Root $Name -SkipEscape) } else { [string](Get-VariableRouteBinding $Root $Name -SkipEscape -Nodes (Merge-RouteCandidates $census $own)) }
+        $memo[$Name] = if ($census.global) { [string](Get-VariableRouteBinding $Root $Name -SkipEscape) }
+                       elseif (-not $plainName) { [string](Get-VariableRouteBinding $Root $Name -SkipEscape -Nodes $census.nodes) }
+                       else { [string](Get-VariableRouteBinding $Root $Name -SkipEscape -Nodes (Merge-RouteCandidates $census $own)) }
     }
     return $memo[$Name]
 }
@@ -2130,6 +2206,9 @@ function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
     # is being reduced, so a variable read twice ('function:Get-' + $leaf + $leaf) reduces both times. r1 adversary A5: the expensive
     # single-binding proof of each variable it followed is DEFERRED ($Deferred collects the names); Get-VerifiedReduction runs it once,
     # only for a value it would act on.
+    # r5 (pass 6 A6): Get-ConstantTyped is memoized per node, so the constant try at each '+' of a left-deep chain no longer re-walks the
+    # left subtree; with the recursion below each node of the chain is folded once and reduced once.
+    $script:scanCost.reduceVisits++
     $typed = Get-ConstantTyped $Ast
     # r2 (r1 pass 3 A12): the length limit holds for a literal too, not only for a value this function builds.
     if ($null -ne $typed) { if ($typed.value.Length -gt $script:reducedLengthLimit) { return $null }; return $typed }
@@ -2206,26 +2285,36 @@ function Get-FormatLengthBound([string]$Format, $Arguments) {
     # r2 (r1 pass 3 A12): an upper bound on the length of [string]::Format($Format, $Arguments) computed WITHOUT running it: the literal text,
     # plus for each item the larger of its alignment width and its argument's length (a number with a specifier: its digits, the
     # specifier's own digits as a precision, and room for a sign, separators and an exponent). A bound past the limit means no value.
-    $bound = $Format.Length
-    foreach ($m in [regex]::Matches($Format, '\{(\d+)\s*(?:,\s*(-?\d+)\s*)?(?::([^}]*))?\}')) {
-        $index = 0
-        if (-not [int]::TryParse($m.Groups[1].Value, [ref]$index) -or $index -ge @($Arguments).Count) { continue }
-        $argument = @($Arguments)[$index]
-        $width = [long]$argument.value.Length
-        if ($m.Groups[3].Success) {
-            foreach ($digits in [regex]::Matches($m.Groups[3].Value, '\d+')) {
-                if ($digits.Value.Length -gt 6) { return [long]::MaxValue }
-                $width += [long]$digits.Value
+    # r5 (pass 6 A1): the class is a number read from a regex capture. '\d' also matches every Unicode Nd digit (U+0660 ARABIC-INDIC ZERO), which
+    # [long] rejects, and this bound runs outside the caller's catch, so one such digit ended the whole scan before its verdict. Every
+    # capture here is now ASCII-only ([0-9]) and read with TryParse, a digit outside ASCII anywhere in the format makes the bound
+    # unknown (no value), and anything that still throws makes it unknown too: the bound never aborts the scan.
+    if ($Format -match '(?![0-9])\p{Nd}') { return [long]::MaxValue }
+    try {
+        $bound = [long]$Format.Length
+        foreach ($m in [regex]::Matches($Format, '\{([0-9]+)\s*(?:,\s*(-?[0-9]+)\s*)?(?::([^}]*))?\}')) {
+            $index = 0
+            if (-not [int]::TryParse($m.Groups[1].Value, [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$index) -or $index -ge @($Arguments).Count) { continue }
+            $argument = @($Arguments)[$index]
+            $width = [long]([string]$argument.value).Length
+            if ($m.Groups[3].Success) {
+                foreach ($digits in [regex]::Matches($m.Groups[3].Value, '[0-9]+')) {
+                    $precision = 0L
+                    if ($digits.Value.Length -gt 6 -or -not [long]::TryParse($digits.Value, [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$precision)) { return [long]::MaxValue }
+                    $width += $precision
+                }
+                $width += 64 + 2 * $m.Groups[3].Value.Length
             }
-            $width += 64 + 2 * $m.Groups[3].Value.Length
+            if ($m.Groups[2].Success) {
+                $alignment = 0L
+                $magnitude = $m.Groups[2].Value.TrimStart('-')
+                if ($magnitude.Length -gt 6 -or -not [long]::TryParse($magnitude, [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$alignment)) { return [long]::MaxValue }
+                $width = [Math]::Max($width, $alignment)
+            }
+            $bound += $width
         }
-        if ($m.Groups[2].Success) {
-            if ($m.Groups[2].Value.TrimStart('-').Length -gt 6) { return [long]::MaxValue }
-            $width = [Math]::Max($width, [Math]::Abs([long]$m.Groups[2].Value))
-        }
-        $bound += $width
-    }
-    return $bound
+        return $bound
+    } catch { return [long]::MaxValue }
 }
 
 function Test-DeferredBindings($Root, $Deferred) {
@@ -2364,6 +2453,13 @@ function Get-EngineRuntimeSite($Node, $Root) {
                 $hit = @($names | Where-Object { $engineNamed -contains $_ }) | Select-Object -First 1
                 if ($null -ne $hit) { return "runtime code ($label, a command name built at run time that runs $hit, which the scan reads only by a literal name)" }
             }
+            # r5 (pass 6 A1): a command name built ONLY from literals that has no value here (a format the bound leaves unknown, such as
+            # `'Invoke-Expressio{0:<U+0660>}' -f 'n'`, a cast over a list, a -join) is fixed by the source text but unreadable, so it may
+            # be any command: it fails closed, as an unreadable item path built from literals does. A name that holds a variable or a
+            # command is a run-time-built value, the scan's declared limit, and is unchanged.
+            elseif ($null -eq $reducedName -and (Test-BuiltFromLiteralsOnly $Node.CommandElements[0])) {
+                return "runtime code (a command name built from literals the scan cannot read: $(($Node.CommandElements[0].Extent.Text -split "`n")[0]))"
+            }
         }
         if (@($names | Where-Object { $script:engineRuntimeCommands -contains $_ }).Count -gt 0) { return "runtime code ($label)" }
         if (@($names | Where-Object { $script:engineBlockCommands -contains $_ }).Count -gt 0) {
@@ -2482,9 +2578,14 @@ function Get-ModuleInertShape($Command, $Root) {
             if (@($names | Where-Object { $script:aliasDefiningCommands -contains $_ -or $script:variableCommands -contains $_ }).Count -gt 0) { return "the & operator on it with a script block that runs $name" }
             # r2 (r1 pass 3 A5): an item command on a function:, alias: or variable: path, however the path is built (a reduced
             # `$drive + 'ction:X'` included), defines or reads a function in the module as a FunctionDefinitionAst would.
-            if (@($names | Where-Object { $script:engineItemWriteCommands -contains $_ -or $script:engineItemCommands -contains $_ }).Count -gt 0) {
-                foreach ($element in @($x.CommandElements | Select-Object -Skip 1)) {
-                    $operand = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
+            $itemReads = @($names | Where-Object { $script:engineItemCommands -contains $_ })
+            $itemWrites = @($names | Where-Object { $script:engineItemWriteCommands -contains $_ })
+            if ($itemWrites.Count -gt 0 -or $itemReads.Count -gt 0) {
+                # r5 (pass 6 A5 sibling): a command that can only READ an item is read by its bound -Path / -LiteralPath operands
+                # (Get-ItemPathOperands, which reads every operand when the binding is not readable), as Get-EngineOrigin reads it.
+                $operands = if ($itemWrites.Count -eq 0) { @(Get-ItemPathOperands $x $itemReads) }
+                            else { @(foreach ($element in @($x.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } }) }
+                foreach ($operand in $operands) {
                     if ($null -ne $operand -and (Test-EngineDriveOperand $operand $Root)) { return "the & operator on it with a script block that runs $name on a function:, alias: or variable: path" }
                 }
             }
@@ -2598,9 +2699,17 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
                 # r1 pass 2 A1: only the stock Out-Null discards -- not a function, module function or alias the scan sees named Out-Null.
                 # r2 pass 4 A11: a common switch (`Out-Null -Verbose`, `-Debug:$false`) leaves it the discard; a value, a splat or a
                 # parameter that binds a variable does not.
-                $inertTail = @($next.CommandElements | Select-Object -Skip 1 | Where-Object {
-                    -not ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and -not (Test-VariableParameterElement $next $_ @()) -and
-                          ($null -eq $_.Argument -or $null -ne (Get-ConstantString $_.Argument))) }).Count -eq 0
+                # r5 (pass 6 A4): the elements are read as Out-Null binds them (Get-BoundOperands), so a separated value (`-ErrorAction
+                # Stop`) is the parameter's value like the colon form, not an extra element; a splat, a repeat, an unknown parameter or a
+                # stray positional value is a binding problem. Every value or switch argument must still be a constant and no parameter
+                # may bind a variable.
+                $inertTail = $false
+                if ($next -is [System.Management.Automation.Language.CommandAst] -and -not (Get-BoundOperands $next 'Out-Null').problem) {
+                    $inertTail = @($next.CommandElements | Select-Object -Skip 1 | Where-Object {
+                        if ($_ -is [System.Management.Automation.Language.CommandParameterAst]) {
+                            (Test-VariableParameterElement $next $_ @()) -or ($null -ne $_.Argument -and $null -eq (Get-ConstantString $_.Argument))
+                        } else { $null -eq (Get-ConstantString $_) } }).Count -eq 0
+                }
                 if ($i + 1 -eq $elements.Count - 1 -and $next -is [System.Management.Automation.Language.CommandAst] -and $inertTail -and
                     $next.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown -and (Test-StockOutNull $next $Root)) { return '' }
                 return "a pipeline into $(($next.Extent.Text -split "`n")[0])"
@@ -3451,4 +3560,6 @@ if ($SpliceSource.Count -gt 0) {
     }
 }
 
-[ordered]@{ templates = @($scanned); violations = @($violations); spliced = @($spliced); splicedViolations = @($splicedViolations) } | ConvertTo-Json -Depth 6
+$verdict = [ordered]@{ templates = @($scanned); violations = @($violations); spliced = @($spliced); splicedViolations = @($splicedViolations) }
+if ($CostCounters) { $verdict.costCounters = $script:scanCost }
+$verdict | ConvertTo-Json -Depth 6
