@@ -1509,6 +1509,19 @@ class VenueChainRunnerTests(unittest.TestCase):
         for m in re.finditer(r"ReOpenFile\((\w+), 0x40000000u", body):
             self.assertIn(m.group(1), existing, "a write re-open from a handle whose open may have created the file")
 
+    def test_child_write_identity_r4_p6_the_base_write_open_comes_first_and_the_judging_open_asks_no_access(self) -> None:
+        """adversary 382f32fa A2: an attribute-only open FIRST left an EXISTING output without write access until its re-open, so a reader arriving between the two made the
+        write fail where the base's first open held write access. A1: that attribute open, denied by a DACL on a held spec, could not judge it (FAILED, the chain threw).
+        Structural rows (neither interleaving nor a DACL on a held spec can be set up safely from a test): the FIRST open is the base's write open (GENERIC_WRITE exactly,
+        OPEN_ALWAYS) and the only other open (after a sharing violation) asks for NO access (0: no access check, no share check), OPEN_EXISTING."""
+        native = self.native_source()
+        start = native.index("static FileStream OpenWriteChecked(")
+        body = native[start:native.index("\n    }\n", start)]
+        opens = re.findall(r"(\w+) = CreateFileW\((\w+), (0x[0-9a-fA-F]+)u, (\d+)u, IntPtr\.Zero, (\d+)u,", body)
+        self.assertEqual(opens[0], ("w", "native", "0x40000000", "7", "4"), "the first open is not the base's write open")
+        self.assertEqual(opens[1:], [("a", "native", "0x0", "7", "3")], "the judging open asks for access (a DACL can deny it) or may create the file")
+        self.assertLess(body.index("int code = Marshal.GetLastWin32Error(); w.Dispose();"), body.index("SafeFileHandle a = CreateFileW("))
+
     def test_child_write_identity_r4_a1_a_write_open_is_judged_on_the_file_object_it_writes_through(self) -> None:
         """adversary cf51e35c A1: after a sharing violation, a SECOND open of the name (JudgedAt) decided REFUSED vs FAILED, so a junction re-pointed between the two opens had
         the answer judged on another file (a real log failure suppressed, or a held-spec collision thrown). Structural row (the re-point cannot be scheduled from a test): no
@@ -1522,7 +1535,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(sorted(keys), ["a", "w"], body)
         self.assertEqual(body.count("refusal = \"'\""), 2, "a refusal set anywhere but right after an identity read on the writing file object")
         self.assertRegex(body, r"if \(IsJudged\(key, specKeys\)\) \{ refusal = [^\n]*\n\s*SafeFileHandle rw = ReOpenFile\(a, 0x40000000u")
-        self.assertRegex(body, r"if \(code == 32 && round < 3\) \{ continue; \}")
+        # a sharing violation concludes nothing: any other failure is the base's FAILED; after it the file now at the name is opened and judged (or the open starts again)
+        self.assertRegex(body, r"if \(code != 32\) \{ throw new Win32Exception\(code, ")
+        self.assertRegex(body, r"if \(a\.IsInvalid\) \{\s*a\.Dispose\(\);\s*if \(round < 3\) \{ continue; \}")
         # behaviour on this host: an unrelated held output is FAILED, a hard link to the held spec REFUSED, an absent output created and written
         spec = self.case / "spec-cwi-r4a1.json"
         spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r4a1"}), encoding="utf-8")

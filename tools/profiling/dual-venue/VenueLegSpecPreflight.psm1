@@ -141,42 +141,45 @@ public static class VenueLegSpecNative {
     // r4 (adversary ae16279d A1): that attribute-first open CREATED an absent file with no write access, so a reader taking it FileShare.Read before the write re-open made the
     // write fail (an empty file left, the first append thrown), where the base's FileStream held write access from the creating open. r4 pass 5 (adversary cf51e35c A1, A2):
     // a sharing violation classified by a SECOND open of the name judged whatever the name reached by then (a re-pointed junction), and a creating open that asked for
-    // FILE_READ_ATTRIBUTES on top of GENERIC_WRITE failed where a DACL grants write alone. So every answer is now judged on the file object the write goes through:
-    //   1. An EXISTING file is opened OPEN_EXISTING (never creates) with attribute access only (no part in share checks, so a held spec opens too); its identity is read
-    //      on that handle, a judged spec is REFUSED there, and otherwise the write handle is re-opened from that SAME file object (ReOpenFile, no lookup by name), so a
-    //      sharing violation it meets belongs to the identified file, which is no judged spec: FAILED, the base's answer.
-    //   2. When the name opens no existing file that way (absent, or attribute access denied), the base's own open is made: GENERIC_WRITE exactly, OPEN_ALWAYS (an absent
-    //      file is created WITH write access), share read, write and delete as FileShare.ReadWrite | FileShare.Delete, and the identity is read on that handle as the base read
-    //      it; a judged spec is REFUSED before a byte is written (OPEN_ALWAYS never truncates; the caller truncates only after this returns).
-    //   3. A sharing violation at step 2 means a file appeared at the name and someone holds it: nothing is concluded from that rejected open; the whole open starts again at
-    //      step 1, which judges the file now there on its own handle (at most 3 rounds, then FAILED with the sharing violation, the base's answer).
+    // FILE_READ_ATTRIBUTES on top of GENERIC_WRITE failed where a DACL grants write alone. r4 pass 6 (adversary 382f32fa A1, A2): an attribute-only open FIRST left an
+    // existing file without write access until its re-open (a reader arriving between them made the write fail where the base's first open held write access), and an
+    // attribute open a DACL denied could not judge a held spec at all. So:
+    //   1. The base's own open comes FIRST: GENERIC_WRITE exactly, OPEN_ALWAYS (an absent file is created WITH write access, an existing one gets it on this first open),
+    //      share read, write and delete as FileShare.ReadWrite | FileShare.Delete. Its identity is read on that handle, as the base read it, and a judged spec is REFUSED
+    //      before a byte is written (OPEN_ALWAYS never truncates; the caller truncates only after this returns). Any failure but a sharing violation is the base's FAILED.
+    //   2. A sharing violation concludes nothing (it names no file). The file now at the name is opened with NO access (OPEN_EXISTING, links followed: no access check and
+    //      no part in share checks, so a held spec opens even under a DACL that denies attribute access) and judged on THAT handle: a judged spec is REFUSED. Otherwise the
+    //      write handle is re-opened from that SAME file object (ReOpenFile, no lookup by name), so a sharing violation there is the identified file, no judged spec,
+    //      rejecting the write: FAILED, the base's answer; if it accepts, the write goes through the file just judged. A name that opens nothing by then starts the open
+    //      again (at most 3 rounds, then FAILED with the sharing violation).
     // A2: the path reaches CreateFileW with the extended prefix the base's FileStream gave a long path (Ext).
     static FileStream OpenWriteChecked(string path, bool append, string[] specKeys, out string refusal) {
         refusal = null;
         string native = Ext(path);
         for (int round = 1; ; round++) {
-            SafeFileHandle a = CreateFileW(native, 0x80u, 7u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);   // 1: an existing file, attribute access, OPEN_EXISTING
-            if (!a.IsInvalid) {
-                using (a) {
-                    string key = HandleKey(a, path);
-                    if (IsJudged(key, specKeys)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return null; }
-                    SafeFileHandle rw = ReOpenFile(a, 0x40000000u, 7u, 0u);   // GENERIC_WRITE from the SAME file object
-                    if (rw.IsInvalid) { int rcode = Marshal.GetLastWin32Error(); rw.Dispose(); throw new Win32Exception(rcode, "'" + path + "' could not be opened for writing"); }
-                    return WriteStream(rw, append);
-                }
+            SafeFileHandle w = CreateFileW(native, 0x40000000u, 7u, IntPtr.Zero, 4u, 0u, IntPtr.Zero);   // 1: the base's open, GENERIC_WRITE, OPEN_ALWAYS
+            if (!w.IsInvalid) {
+                try {
+                    string key = HandleKey(w, path);
+                    if (IsJudged(key, specKeys)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; w.Dispose(); return null; }
+                } catch { w.Dispose(); throw; }
+                return WriteStream(w, append);
             }
-            a.Dispose();
-            SafeFileHandle w = CreateFileW(native, 0x40000000u, 7u, IntPtr.Zero, 4u, 0u, IntPtr.Zero);   // 2: the base's open, GENERIC_WRITE, OPEN_ALWAYS
-            if (w.IsInvalid) {
-                int code = Marshal.GetLastWin32Error(); w.Dispose();
-                if (code == 32 && round < 3) { continue; }   // 3: judge the file now at the name on its own handle
+            int code = Marshal.GetLastWin32Error(); w.Dispose();
+            if (code != 32) { throw new Win32Exception(code, "'" + path + "' could not be opened for writing"); }
+            SafeFileHandle a = CreateFileW(native, 0x0u, 7u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);   // 2: the file now at the name, no access, OPEN_EXISTING
+            if (a.IsInvalid) {
+                a.Dispose();
+                if (round < 3) { continue; }
                 throw new Win32Exception(code, "'" + path + "' could not be opened for writing");
             }
-            try {
-                string key = HandleKey(w, path);
-                if (IsJudged(key, specKeys)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; w.Dispose(); return null; }
-            } catch { w.Dispose(); throw; }
-            return WriteStream(w, append);
+            using (a) {
+                string key = HandleKey(a, path);
+                if (IsJudged(key, specKeys)) { refusal = "'" + path + "' is a judged leg spec (file identity " + key + ")"; return null; }
+                SafeFileHandle rw = ReOpenFile(a, 0x40000000u, 7u, 0u);   // GENERIC_WRITE from the SAME file object
+                if (rw.IsInvalid) { int rcode = Marshal.GetLastWin32Error(); rw.Dispose(); throw new Win32Exception(rcode, "'" + path + "' could not be opened for writing"); }
+                return WriteStream(rw, append);
+            }
         }
     }
     static bool IsJudged(string key, string[] specKeys) {
