@@ -1955,6 +1955,13 @@ class RunnerHarness:
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1", root / "tools" / "profiling" / "gui-smoke-length-gate.ps1")
         # the ONE display-identity parser the runner reads the app's window placement with (DUAL-VENUE-DISPLAY-MATRIX-1)
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1", root / "tools" / "profiling" / "gui-smoke-display-identity.ps1")
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r6 (advisory 1ca5946d-A7; hosted heavy 14/23 on ee00c85c): the shared preflight reads, hashes and holds every
+        # generator contract file (Get-VenueGeneratorPathTable), so a copy without them refused every leg GENERATOR_UNREADABLE. The copy carries each one at its own place.
+        for rel in (("profiling", "bachelor", "playback-attr-3-cuda-job.ps1"), ("profiling", "bachelor", "export-stage-job.ps1"),
+                    ("profiling", "bachelor", "AttrCudaOwnerFootage.psm1"), ("profiling", "run-release-gui-smoke.ps1"),
+                    ("gates", "resolve_consented_clip.py"), ("gates", "verify_consented_footage.py"), ("hooks", "mlv-never-authorized.py")):
+            (root / "tools").joinpath(*rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile((ROOT / "tools").joinpath(*rel), (root / "tools").joinpath(*rel))
         for name, old, new in mutations:
             path = dv / name
             text = path.read_text(encoding="utf-8")

@@ -1389,7 +1389,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         the read and before every identity read, and the wait is what is left before it."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks);", read)
+        # r6 (fast-suites on ee00c85c): r4 (e18544ba, adversary pass 6 A2) gave the read's one bound the caller's monotonic end too
+        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks, monoEndTimestamp);", read)
         self.assertRegex(read, r"ms\.Write\(buf, 0, n\);\s*\}\s*b\.Check\(", "an answer after the bound is not given up")
         self.assertIn("b.WaitFor(t)", read)
         collect = text[text.index("public static int CollectWithin("):]
@@ -1470,7 +1471,8 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        # r6 (fast-suites on ee00c85c): r4 (e18544ba) added the caller's monotonic end to the same sticky check
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\) \|\| MonoPast\(monoEnd\)\) \{ expired = true; return true; \}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -2481,9 +2483,18 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
     def test_r1_adv3_a9_a_play_window_the_leg_refuses_is_refused_in_preflight(self) -> None:
         """r1 adversary pass 3 A9: playSeconds 9 (under the lowest floor any clip admits: Invoke-VenueLeg PLAY_WINDOW_TOO_SHORT) and 3601 (over the generator's 10..3600) passed
         the shared predicate, so a probe, a claim or a lease was spent on a leg that refuses before it generates anything."""
-        for ps, code in ((9, "LEG_SPEC_INVALID"), (3601, "LEG_SPEC_INVALID"), (10, ""), (3600, "")):
-            with self.subTest(playSeconds=ps):
-                self.assertEqual(self.spec_refusal({**VALID_SPEC, "playSeconds": ps})["code"], code)
+        # r6 (fast-suites and hosted heavy 23/23 on ee00c85c): the row "3600 passes" predates the generator's time budget in the preflight (r1 adversary pass 1 A4) and was
+        # never true of the generator: Get-AttrCudaLegTimeBudget -ShareSmokeCeiling adds 93 s of launch, settle and slack to the play allowance and needs >= 1 s of re-read
+        # inside the runner's 3600 s, so the longest window ANY clip admits is 3506 s on a cuda leg. A cpu leg's allowance is first raised to the cpu pace ceiling (r2
+        # adversary pass 2 A1: playSeconds / (1/30) + 15 s), so a cpu leg passes up to 116 s (3495 s) and is refused from 117 s (3525 s). Both sides of each edge.
+        for be, ps, code in (("cuda", 9, "LEG_SPEC_INVALID"), ("cuda", 3601, "LEG_SPEC_INVALID"), ("cuda", 10, ""), ("cuda", 3506, ""), ("cuda", 3507, "LEG_SPEC_INVALID"),
+                             ("cuda", 3600, "LEG_SPEC_INVALID"), ("cpu", 9, "LEG_SPEC_INVALID"), ("cpu", 10, ""), ("cpu", 116, ""), ("cpu", 117, "LEG_SPEC_INVALID"),
+                             ("cpu", 3600, "LEG_SPEC_INVALID")):
+            with self.subTest(backend=be, playSeconds=ps):
+                got = self.spec_refusal({**VALID_SPEC, "playSeconds": ps}, backend=be)
+                self.assertEqual(got["code"], code, got)
+                if code and 10 <= ps <= 3600:
+                    self.assertIn("GENERATOR_ARGS_REFUSED", got["reason"])
 
     # ---------------------------------------------------------------- r4 (adversary pass 6 on a5eb9774, A1, and its sibling sweep)
     def spec_refusals(self, specs: list[tuple[dict, str]], backend: str = "cpu") -> list[str]:
