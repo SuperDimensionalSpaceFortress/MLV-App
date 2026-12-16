@@ -1,6 +1,7 @@
 #ifndef PLAYBACKSLOTRELEASE_H
 #define PLAYBACKSLOTRELEASE_H
 
+#include <algorithm>
 #include <cstdint>
 
 // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F1: which slots a playback generation cancel may
@@ -57,6 +58,51 @@ inline bool playbackLookaheadSlotPublishedFor( bool ready,
         && lookaheadRequest
         && slotGeneration == activeGeneration
         && slotFrame == frame;
+}
+
+// The forward lookahead window the prune keeps: the target, up to lookaheadDepth frames after it, bounded by the cut and
+// wrapped only under Loop; a negative target or depth disables rejection. EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1 r2
+// (adversary A1 on fd68982e): moved here verbatim from RenderFrameThread.cpp so a console test can drive it.
+inline bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
+                                                int activePlaybackTarget,
+                                                int cutInFrame,
+                                                int cutOutFrame,
+                                                int lookaheadDepth,
+                                                bool loopEnabled )
+{
+    if( activePlaybackTarget < 0 || lookaheadDepth < 0 ) return true;
+
+    const int frame = static_cast<int>( frameNumber );
+    const int depth = std::max( 0, lookaheadDepth );
+    if( frame == activePlaybackTarget ) return true;
+
+    if( cutOutFrame < cutInFrame )
+    {
+        return frame >= activePlaybackTarget
+            && frame <= activePlaybackTarget + depth;
+    }
+
+    const int cutIn = std::max( 0, cutInFrame );
+    const int cutOut = std::max( cutIn, cutOutFrame );
+    if( activePlaybackTarget < cutIn || activePlaybackTarget > cutOut
+     || frame < cutIn || frame > cutOut )
+    {
+        return frame >= activePlaybackTarget
+            && frame <= activePlaybackTarget + depth;
+    }
+
+    if( !loopEnabled )
+    {
+        return frame >= activePlaybackTarget
+            && frame <= std::min( cutOut, activePlaybackTarget + depth );
+    }
+
+    const int loopSpan = cutOut - cutIn + 1;
+    if( loopSpan <= 0 ) return frame == activePlaybackTarget;
+
+    int distance = frame - activePlaybackTarget;
+    if( distance < 0 ) distance += loopSpan;
+    return distance >= 0 && distance <= depth;
 }
 
 #endif

@@ -13,6 +13,7 @@
 #include <QString>
 #include <QTextStream>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -71,7 +72,8 @@ struct ModelOutcome
 // already consumed with nothing taken, stillDrawing is set, and the frame is covered (ready || busy), so no new request is
 // queued. A tick returns while stillDrawing; drawFrameReady is posted only when the published probe sees the frame, and it
 // takes (acquires) that slot and clears stillDrawing. A run that ends with stillDrawing still set and nothing taken stalls.
-ModelOutcome runLookaheadModel(std::vector<ModelSlot> slots,
+// (not "slots": Qt defines that as a keyword macro)
+ModelOutcome runLookaheadModel(std::vector<ModelSlot> modelSlots,
                                uint32_t target,
                                uint64_t activeGeneration,
                                const PublishedProbe & published,
@@ -82,12 +84,12 @@ ModelOutcome runLookaheadModel(std::vector<ModelSlot> slots,
     for (int tick = 0; tick < maxTicks; ++tick) {
         if (!stillDrawing) break;
         bool covered = false;
-        for (const ModelSlot & slot : slots) {
+        for (const ModelSlot & slot : modelSlots) {
             if (slot.frame == target && (slot.ready || slot.busy)) covered = true;
         }
         if (!covered) break; // the real path would queue a request; not the case this model pins
         bool posted = false;
-        for (ModelSlot & slot : slots) {
+        for (ModelSlot & slot : modelSlots) {
             if (!slot.ready) continue;
             if (!published(slot, activeGeneration, target)) continue;
             slot.ready = false; // acquireReadySlotLocked clears ready
@@ -114,13 +116,13 @@ TEST(PlaybackLookaheadPublishedReadyPolicy, B1TheLookaheadPublishedPredicateTrut
 
 TEST(PlaybackLookaheadPublishedReadyPolicy, B2APublishedIdleLookaheadFrameIsAcceptedOnceNotStalled)
 {
-    const std::vector<ModelSlot> slots = {
+    const std::vector<ModelSlot> modelSlots = {
         { 6u, true, false, true, 7u, ModelSlotState::Idle },
     };
     const PublishedProbe fixed = [](const ModelSlot & slot, uint64_t generation, uint32_t frame) {
         return playbackLookaheadSlotPublishedFor(slot.ready, slot.lookahead, slot.generation, generation, slot.frame, frame);
     };
-    const ModelOutcome green = runLookaheadModel(slots, 6u, 7u, fixed, 3);
+    const ModelOutcome green = runLookaheadModel(modelSlots,6u, 7u, fixed, 3);
     ASSERT_FALSE(green.stalled);
     ASSERT_EQ(green.accepted.size(), static_cast<size_t>(1));
     ASSERT_EQ(green.accepted[0], 6u);
@@ -130,7 +132,7 @@ TEST(PlaybackLookaheadPublishedReadyPolicy, B2APublishedIdleLookaheadFrameIsAcce
         return slot.state == ModelSlotState::Ready
             && playbackLookaheadSlotPublishedFor(slot.ready, slot.lookahead, slot.generation, generation, slot.frame, frame);
     };
-    const ModelOutcome red = runLookaheadModel(slots, 6u, 7u, masterEquivalent, 3);
+    const ModelOutcome red = runLookaheadModel(modelSlots,6u, 7u, masterEquivalent, 3);
     ASSERT_TRUE(red.stalled);
     ASSERT_TRUE(red.accepted.empty());
 
@@ -165,4 +167,118 @@ TEST(PlaybackLookaheadPublishedReadyWiring, W2TheForwardWindowPruneReleasesAPubl
     const QString activeLoop = body.mid(at + release.size());
     ASSERT_TRUE(activeLoop.contains(QStringLiteral("if( !slot.ready ) continue;")));
     ASSERT_FALSE(activeLoop.contains(QStringLiteral("SlotState::Ready")));
+}
+
+// r2 (adversary A2 on fd68982e): W1/W2 passed with the state filter respelled through decltype, with a literal false fed to
+// the predicate, and with the prune's window test inverted. These rows read the whitespace-free text, refuse any slot-state
+// read in either loop, and pin the exact argument list and the keep/release order.
+TEST(PlaybackLookaheadPublishedReadyWiring, W3TheProbeAndPruneReadNoSlotStateAndPinTheirExactTests)
+{
+    const QRegularExpression whitespace(QStringLiteral("\\s+"));
+    QString probe = renderThreadFunction(QStringLiteral("bool RenderFrameThread::hasReadyPlaybackLookaheadFrame("));
+    probe.remove(whitespace);
+    ASSERT_FALSE(probe.isEmpty());
+    ASSERT_FALSE(probe.contains(QStringLiteral(".state")));
+    ASSERT_FALSE(probe.contains(QStringLiteral("phase3Mode")));
+    ASSERT_TRUE(probe.contains(QStringLiteral(
+        "if(!slot.ready)continue;"
+        "if(playbackLookaheadSlotPublishedFor(slot.ready,slot.presentationContext.playbackLookaheadRequest,"
+        "slot.presentationContext.presentationGeneration,activeGeneration,slot.frameNumber,frameNumber)){returntrue;}")));
+
+    QString prune = renderThreadFunction(QStringLiteral("int RenderFrameThread::prunePlaybackLookaheadOutsideForwardWindow("));
+    prune.remove(whitespace);
+    const QString release = QStringLiteral("releaseRetiredPlaybackLookaheadSlotsLocked(activeGeneration);");
+    const int at = prune.indexOf(release);
+    ASSERT_TRUE(at > 0);
+    const QString activeLoop = prune.mid(at + release.size());
+    ASSERT_FALSE(activeLoop.contains(QStringLiteral(".state")));
+    ASSERT_FALSE(activeLoop.contains(QStringLiteral("phase3Mode")));
+    ASSERT_TRUE(activeLoop.contains(QStringLiteral(
+        "if(!slot.ready)continue;"
+        "if(!slot.presentationContext.playbackLookaheadRequest||slot.presentationContext.presentationGeneration!=activeGeneration){continue;}"
+        "if(playbackFrameWithinLookaheadWindow(slot.frameNumber,activePlaybackTarget,cutInFrame,cutOutFrame,lookaheadDepth,loopEnabled)){continue;}"
+        "releaseSlotLocked(i);")));
+}
+
+// r2 (adversary A1 on fd68982e): with a published Idle slot now reaching the prune's window test, a target near INT_MAX
+// overflowed `target + depth` (signed overflow; wrapped, it rejected an in-window frame and the prune released it).
+TEST(PlaybackLookaheadWindowPolicy, A1AnInWindowFrameNearIntMaxIsKept)
+{
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(2147483646u, 2147483645, 0, 2147483646, 3, false));
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(2147483647u, 2147483645, 0, 2147483647, 3, false));
+    ASSERT_FALSE(playbackFrameWithinLookaheadWindow(2147483644u, 2147483645, 0, 2147483647, 3, false));
+    // Loop over the full positive range: the span is 2^31, which does not fit in an int.
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(0u, 2147483647, 0, 2147483647, 1, true));
+    ASSERT_FALSE(playbackFrameWithinLookaheadWindow(2u, 2147483647, 0, 2147483647, 1, true));
+    // Reversed cut and target outside the cut use the uncapped forward range.
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(2147483647u, 2147483645, 5, 1, 3, false));
+    ASSERT_TRUE(playbackFrameWithinLookaheadWindow(2147483647u, 2147483646, 0, 10, 2, true));
+}
+
+namespace
+{
+
+// Exact oracle: enumerate the frames the window holds (the target, then each step forward, capped at the cut or wrapped
+// under Loop) in 64-bit arithmetic that cannot overflow for 32-bit inputs, and ask whether frameNumber is one of them.
+bool lookaheadWindowOracle(int64_t frame, int64_t target, int64_t cutInFrame, int64_t cutOutFrame, int64_t depth, bool loop)
+{
+    if (target < 0 || depth < 0) return true;
+    if (frame == target) return true;
+    const bool reversed = cutOutFrame < cutInFrame;
+    const int64_t cutIn = std::max<int64_t>(0, cutInFrame);
+    const int64_t cutOut = std::max<int64_t>(cutIn, cutOutFrame);
+    const bool uncapped = reversed || target < cutIn || target > cutOut || frame < cutIn || frame > cutOut;
+    for (int64_t step = 0; step <= depth; ++step) {
+        int64_t at = target + step;
+        if (!uncapped) {
+            if (loop) {
+                at = cutIn + ((target - cutIn + step) % (cutOut - cutIn + 1));
+            } else if (at > cutOut) {
+                break;
+            }
+        }
+        if (at == frame) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+TEST(PlaybackLookaheadWindowPolicy, A1PropertyTheWindowMatchesAnExactOracleAcrossTheIntRange)
+{
+    const int64_t intMax = 2147483647;
+    const std::vector<int64_t> targets = { 0, 1, 5, 9, 10, intMax - 6, intMax - 3, intMax - 2, intMax - 1, intMax };
+    const std::vector<int64_t> cutBounds = { -1, 0, 3, 10, intMax - 4, intMax - 1, intMax };
+    const std::vector<int64_t> depths = { -1, 0, 1, 2, 3, 4 };
+    const std::vector<int64_t> frameOffsets = { -3, -1, 0, 1, 2, 3, 4, 5 };
+    int checked = 0;
+    int mismatches = 0;
+    for (const int64_t target : targets) {
+        for (const int64_t cutIn : cutBounds) {
+            for (const int64_t cutOut : cutBounds) {
+                for (const int64_t depth : depths) {
+                    for (const bool loop : { false, true }) {
+                        std::vector<int64_t> frames;
+                        for (const int64_t offset : frameOffsets) frames.push_back(target + offset);
+                        frames.push_back(std::max<int64_t>(0, cutIn));
+                        frames.push_back(std::max<int64_t>(0, cutIn) + 1);
+                        for (const int64_t frame : frames) {
+                            if (frame < 0 || frame > intMax) continue; // a frame number is a non-negative int
+                            const bool expected = lookaheadWindowOracle(frame, target, cutIn, cutOut, depth, loop);
+                            const bool actual = playbackFrameWithinLookaheadWindow(static_cast<uint32_t>(frame),
+                                                                                   static_cast<int>(target),
+                                                                                   static_cast<int>(cutIn),
+                                                                                   static_cast<int>(cutOut),
+                                                                                   static_cast<int>(depth),
+                                                                                   loop);
+                            ++checked;
+                            if (expected != actual) ++mismatches;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(checked > 20000);
+    ASSERT_EQ(0, mismatches);
 }
