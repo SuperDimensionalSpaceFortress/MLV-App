@@ -1407,6 +1407,10 @@ private:
     // r6 (adversary 8b07f68d A3): the clip object and lifecycle generation the evidence session registered as A
     const void *m_previewEvidenceClipObject = nullptr;
     quint64 m_previewEvidenceClipGeneration = 0;
+    // r7 (adversary 8b07f68d A4): the index-to-VIDF binding verdict taken when the measured phase was set up, and the
+    // clip lifecycle generation it was taken in; never checked reads as unbound
+    QString m_previewEvidenceIndexRefusal = QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (the index was never checked)" );
+    quint64 m_previewEvidenceIndexCheckedGeneration = ~quint64( 0 );
     void recordClipOpenSourceStamp();
     QString m_phase3ClipPlaytimeFingerprint;
     qint64 m_phase3ClipPlaytimePendingMs = 0;

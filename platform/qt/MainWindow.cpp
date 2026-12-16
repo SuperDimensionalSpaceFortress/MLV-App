@@ -1872,6 +1872,8 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "GpuDisplayWindow.h"
 #include "PreviewPresentationEvidence.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1
 #include "PreviewEvidenceDeadline.h"       // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6 (A17)
+#include "PreviewEvidenceStretch.h"        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A16)
+#include "PreviewEvidenceIndexBinding.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A4)
 #include <QSysInfo>
 #include "FullscreenControlBar.h"   // PLAYER-FULLSCREEN-CONTROL-BAR-1
 #include "GpuWindowViewerInputForwarder.h"
@@ -11583,6 +11585,33 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
     return true;
 }
 
+// GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (adversary 8b07f68d A4): every video index entry with data bound to the VIDF
+// header the clip's file holds at its block_offset (PreviewEvidenceIndexBinding.h); empty when all are. It reads one
+// 32-byte header per entry, so it runs when the measured phase is set up, never in finishPreviewEvidenceSession. MCRAW
+// and CinemaDNG-folder sources have no VIDF and keep their container's own index.
+static QString previewEvidenceIndexBindingRefusal( mlvObject_t *clip )
+{
+    if( !clip ) return QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (no clip is loaded)" );
+    if( ( isMcrawLoaded( clip ) ) || ( isDngFolderLoaded( clip ) ) ) return QString();
+    const uint64_t indexFrames = static_cast<uint64_t>( getMlvFrames( clip ) );
+    if( indexFrames > 0 && !clip->video_index )
+        return QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (the clip has frames and no video index)" );
+    for( uint64_t i = 0; i < indexFrames; ++i )
+    {
+        const frame_index_t &entry = clip->video_index[i];
+        if( entry.frame_size == 0 ) continue;   // a placeholder: decodes as a DATA failure, never shown as a frame
+        uint8_t vidfHeader[32];
+        const bool headerRead = getMlvVideoFrameHeaderBytes( clip, i, vidfHeader ) == 0;
+        const char *why = preview_evidence::vidfBindingRefusal( entry.frame_number, entry.frame_size,
+                                                                entry.frame_offset, entry.block_offset,
+                                                                headerRead ? vidfHeader : nullptr );
+        if( why )
+            return QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND index=%1 frame_number=%2 (%3)" )
+                .arg( static_cast<qulonglong>( i ) ).arg( entry.frame_number ).arg( QString::fromLatin1( why ) );
+    }
+    return QString();
+}
+
 bool MainWindow::finishPreviewEvidenceSession()
 {
     preview_evidence::Writer &writer = preview_evidence::global();
@@ -11605,6 +11634,43 @@ bool MainWindow::finishPreviewEvidenceSession()
      || m_previewEvidenceClipGeneration != static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
     {
         writer.abandon( QStringLiteral( "PREVIEW_EVIDENCE_CLIP_REPLACED (the loaded clip is not the one registered as A)" ) );
+        qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
+        return false;
+    }
+    // r7 (adversary 8b07f68d A16): every digest was taken at the size the GUI stretch gives, and the producer derives the
+    // size from the clip's RAWC alone. A stretch that is not the clip's own selection (a receipt, a user choice), a RAWC
+    // 1/3 the two read differently, or a stretch changed since the phase opened publishes nothing (PreviewEvidenceStretch.h)
+    {
+        const double evidenceStretchX = getHorizontalStretchFactor( false );
+        const double evidenceStretchY = getVerticalStretchFactor( false );
+        const char *stretchRefusal = preview_evidence::stretchRefusal(
+            static_cast<double>( getMlvAspectRatio( m_pMlvObject ) ), evidenceStretchX, evidenceStretchY );
+        const QSize evidenceSizeNow = mainWindowGpuTexturePresentDisplaySize(
+            static_cast<int>( getMlvWidth( m_pMlvObject ) ), static_cast<int>( getMlvHeight( m_pMlvObject ) ),
+            evidenceStretchX, evidenceStretchY );
+        const bool evidenceSizeMoved = evidenceSizeNow.width() != writer.clipDisplayWidth()
+                                    || evidenceSizeNow.height() != writer.clipDisplayHeight();
+        if( stretchRefusal || evidenceSizeMoved )
+        {
+            writer.abandon( stretchRefusal
+                ? QStringLiteral( "PREVIEW_EVIDENCE_" ) + QString::fromLatin1( stretchRefusal )
+                : QStringLiteral( "PREVIEW_EVIDENCE_STRETCH_NOT_CLIP (the display size moved from %1x%2 to %3x%4 during the session)" )
+                      .arg( writer.clipDisplayWidth() ).arg( writer.clipDisplayHeight() )
+                      .arg( evidenceSizeNow.width() ).arg( evidenceSizeNow.height() ) );
+            qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
+            return false;
+        }
+    }
+    // r7 (adversary 8b07f68d A4): each row's frame number is the index entry's frame_number, and a .MAPP sidecar can
+    // supply an index whose numbers are not the VIDFs its offsets point at. The index was bound to the clip's VIDF headers
+    // when the measured phase was set up (previewEvidenceIndexBindingRefusal, which reads disk, so it never runs here);
+    // an unbound index, or a verdict taken in another lifecycle generation of the clip, publishes nothing.
+    if( !m_previewEvidenceIndexRefusal.isEmpty()
+     || m_previewEvidenceIndexCheckedGeneration != static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
+    {
+        writer.abandon( !m_previewEvidenceIndexRefusal.isEmpty()
+            ? m_previewEvidenceIndexRefusal
+            : QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (the index was bound in another generation of the clip)" ) );
         qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
         return false;
     }
@@ -12656,6 +12722,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             static_cast<int>( getMlvWidth( m_pMlvObject ) ), static_cast<int>( getMlvHeight( m_pMlvObject ) ),
             getHorizontalStretchFactor( false ), getVerticalStretchFactor( false ) );
         preview_evidence::global().setClipDisplaySize( evidenceDisplaySize.width(), evidenceDisplaySize.height() );
+        // r7 (adversary 8b07f68d A4): the index the rows take their frame numbers from, bound to the clip's VIDFs now,
+        // before the measured Play (finishPreviewEvidenceSession reads only this verdict and its generation)
+        m_previewEvidenceIndexRefusal = previewEvidenceIndexBindingRefusal( m_pMlvObject );
+        m_previewEvidenceIndexCheckedGeneration = static_cast<quint64>( m_clipLifecycleBarrier.generation() );
     }
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old

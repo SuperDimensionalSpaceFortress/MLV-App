@@ -711,6 +711,199 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("SWEEP_OK points=", run.stdout)
 
+    # r7 (adversary 8b07f68d A16): the app takes every digest at the size its GUI stretch gives; the producer derives the
+    # size from RAWC alone. tests/console/preview_evidence_stretch_oracle.cpp prints every (RAWC sampling, GUI stretch)
+    # pair with preview_evidence::stretchRefusal's verdict, and each admitted pair must give the producer's display_dims
+    # (the exact oracle) on every clip size below. --no-gate is the rule before r7 (every pair admitted).
+    _A16_SIZES = ((1920, 1080), (1736, 976), (3072, 1290), (5, 3), (64, 36), (60, 24))
+
+    def _a16_rows(self, *args: str) -> list[tuple[int, int, int, int, int, float, float, bool]]:
+        import shutil
+        compiler = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+        if not compiler:
+            self.skipTest("SKIP no C++ compiler on PATH")
+        source = ROOT / "tests" / "console" / "preview_evidence_stretch_oracle.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "preview_evidence_stretch_oracle.exe")
+            build = subprocess.run([compiler, "-std=c++17", "-O0", "-o", exe, str(source)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        rows = []
+        for line in run.stdout.splitlines():
+            if line.startswith("ROW "):
+                sx, sy, hi, vi, skip, gx, gy, ok = line.split()[1:]
+                rows.append((int(sx), int(sy), int(hi), int(vi), int(skip), float(gx), float(gy), ok == "1"))
+        self.assertEqual(len(rows), 13 * 13 * 8 * 4 * 2)
+        return rows
+
+    def _a16_mismatches(self, rows) -> list[tuple]:
+        bad = []
+        for sx, sy, hi, vi, skip, gx, gy, ok in rows:
+            if not ok:
+                continue
+            aspect = gpm.mlv_aspect_ratio({"binning_x": sx, "skipping_x": 0, "binning_y": sy, "skipping_y": 0})
+            for w, h in self._A16_SIZES:
+                # mainWindowGpuTexturePresentScaledDimension: lround, at least 1
+                app = (max(1, gpm._lround(w * gx)), max(1, gpm._lround(h * gy)))
+                try:
+                    producer = gpm.display_dims(w, h, aspect)
+                except gpm.Refusal as exc:
+                    producer = exc.code
+                if app != producer:
+                    bad.append((sx, sy, hi, vi, skip, w, h, app, producer))
+        return bad
+
+    def test_r7_a16_every_admitted_stretch_gives_the_producers_display_size(self):
+        rows = self._a16_rows()
+        self.assertEqual(self._a16_mismatches(rows), [])
+        verdict = {(sx, sy, hi, vi, skip): ok for sx, sy, hi, vi, skip, _, _, ok in rows}
+        # the adversary's inputs: RAWC 3x1 presented as width x3 (vertical index 3), and a receipt's X 1.25 on a clip
+        # with no RAWC, are both refused; the clip's own selection is admitted
+        self.assertFalse(verdict[(3, 1, 0, 3, 0)])
+        self.assertFalse(verdict[(0, 0, 1, 0, 0)])
+        self.assertTrue(verdict[(0, 0, 0, 0, 0)])
+        self.assertTrue(verdict[(3, 5, 0, 1, 0)])   # clip B of the fixture: aspect 5/3, vertical 1.6667
+        # no over-refusal: every RAWC whose selection the producer reads as the app does has its own pair admitted
+        for sx in range(13):
+            for sy in range(13):
+                aspect = gpm.mlv_aspect_ratio({"binning_x": sx, "skipping_x": 0, "binning_y": sy, "skipping_y": 0})
+                try:
+                    hf, vf = gpm.stretch_for_aspect(aspect)
+                except gpm.Refusal:
+                    continue
+                if vf < 1.0:
+                    continue   # vertical 1/3: the GUI and the producer read it differently, refused on purpose
+                admitted = [r for r in rows if r[0] == sx and r[1] == sy and r[7]]
+                self.assertTrue(admitted, (sx, sy))
+                self.assertTrue(all(abs(r[5] - hf) <= 1e-9 and abs(r[6] - vf) <= 1e-9 for r in admitted), (sx, sy))
+
+    def test_r7_a16_the_rule_before_r7_admits_sizes_the_producer_refuses(self):
+        bad = self._a16_mismatches(self._a16_rows("--no-gate"))
+        self.assertTrue(bad)
+        self.assertIn((3, 1, 0, 3, 0, 1920, 1080, (5760, 1080), (1920, 360)), bad)
+        self.assertIn((0, 0, 1, 0, 0, 1920, 1080, (2400, 1080), (1920, 1080)), bad)
+
+    def test_r7_a16_the_publish_path_refuses_a_stretch_that_is_not_the_clips(self):
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        at = finish.index("preview_evidence::stretchRefusal(")
+        self.assertIn("static_cast<double>( getMlvAspectRatio( m_pMlvObject ) ), evidenceStretchX, evidenceStretchY )",
+                      finish[at:at + 200])
+        self.assertIn("const double evidenceStretchX = getHorizontalStretchFactor( false );", finish)
+        self.assertIn("const double evidenceStretchY = getVerticalStretchFactor( false );", finish)
+        self.assertIn("evidenceSizeNow.width() != writer.clipDisplayWidth()", finish)
+        self.assertIn("evidenceSizeNow.height() != writer.clipDisplayHeight()", finish)
+        self.assertLess(at, finish.index("writer.end()"))
+        self.assertLess(finish.index("PREVIEW_EVIDENCE_CLIP_REPLACED"), at)
+        self.assertIn('#include "PreviewEvidenceStretch.h"', self.MAIN)
+        for pro in (ROOT / "platform" / "qt" / "MLVApp.pro", ROOT / "tests" / "gui" / "gui_tests.pro"):
+            self.assertIn("PreviewEvidenceStretch.h", pro.read_text(encoding="utf-8"), str(pro))
+        # the size the session's digests were taken at is the same expression, so the moved-size check compares like
+        setup = self.MAIN.index("preview_evidence::global().setClipDisplaySize( evidenceDisplaySize.width()")
+        self.assertIn("getHorizontalStretchFactor( false ), getVerticalStretchFactor( false ) );",
+                      self.MAIN[setup - 400:setup])
+
+    # r7 (adversary 8b07f68d A4): a row's frame number is the index entry's frame_number, and a .MAPP sidecar can supply
+    # an index whose numbers are not the VIDFs its offsets point at. tests/console/preview_evidence_index_binding_oracle.cpp
+    # prints generated (entry, on-disk header) cases with preview_evidence::vidfBindingRefusal's verdict; this oracle
+    # recomputes each from the bytes. --no-gate is the rule before r7 (the loaded index trusted as it is).
+    @staticmethod
+    def _a4_oracle(fn: int, fs: int, fo: int, bo: int, header: bytes | None) -> bool:
+        import struct
+        if header is None or header[:4] != b"VIDF":
+            return False
+        block_size, = struct.unpack_from("<I", header, 4)
+        number, = struct.unpack_from("<I", header, 16)
+        space, = struct.unpack_from("<I", header, 28)
+        if number != fn or bo + 32 + space > 2 ** 64 - 1:
+            return False
+        return fo == bo + 32 + space and 32 + space + fs <= block_size
+
+    def _a4_cases(self, *args: str) -> tuple[list[tuple[int, int, int, int, int, bytes | None, bool]], str]:
+        import shutil
+        compiler = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+        if not compiler:
+            self.skipTest("SKIP no C++ compiler on PATH")
+        source = ROOT / "tests" / "console" / "preview_evidence_index_binding_oracle.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "preview_evidence_index_binding_oracle.exe")
+            build = subprocess.run([compiler, "-std=c++17", "-O0", "-o", exe, str(source)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        cases = []
+        for line in run.stdout.splitlines():
+            if line.startswith("CASE "):
+                kind, fn, fs, fo, bo, hexed, ok = line.split()[1:]
+                cases.append((int(kind), int(fn), int(fs), int(fo), int(bo),
+                              None if hexed == "-" else bytes.fromhex(hexed), ok == "1"))
+        self.assertEqual(len(cases), 4000)
+        return cases, run.stdout
+
+    def test_r7_a4_every_index_binding_verdict_matches_the_byte_oracle(self):
+        cases, out = self._a4_cases()
+        disagree = [c for c in cases if c[6] != self._a4_oracle(*c[1:6])]
+        self.assertEqual(disagree, [])
+        self.assertTrue(all(c[6] for c in cases if c[0] == 0))
+        self.assertFalse(any(c[6] for c in cases if c[0] != 0))
+        self.assertIn("ADVERSARY_A4 ok=0", out)
+
+    def test_r7_a4_the_rule_before_r7_admits_an_index_number_the_vidf_does_not_hold(self):
+        cases, out = self._a4_cases("--no-gate")
+        disagree = [c for c in cases if c[6] != self._a4_oracle(*c[1:6])]
+        self.assertTrue(disagree)
+        self.assertTrue(any(c[0] == 1 for c in disagree))
+        self.assertIn("ADVERSARY_A4 ok=1", out)
+
+    def test_r7_a4_the_publish_path_binds_every_entry_to_its_vidf(self):
+        # the scan: every entry with data, its header read from disk, judged by vidfBindingRefusal
+        scan = _function_body(self.MAIN, "static QString previewEvidenceIndexBindingRefusal( mlvObject_t *clip )")
+        at = scan.index("preview_evidence::vidfBindingRefusal(")
+        loop = scan[scan.index("const uint64_t indexFrames = "):at]
+        self.assertIn("for( uint64_t i = 0; i < indexFrames; ++i )", loop)
+        self.assertIn("if( entry.frame_size == 0 ) continue;", loop)
+        self.assertIn("getMlvVideoFrameHeaderBytes( clip, i, vidfHeader ) == 0", loop)
+        self.assertIn("entry.frame_number, entry.frame_size,", scan[at:at + 200])
+        self.assertIn("entry.frame_offset, entry.block_offset,", scan[at:at + 300])
+        self.assertIn("return QStringLiteral( \"PREVIEW_EVIDENCE_INDEX_UNBOUND index=%1", scan)
+        # it runs at the measured phase's set-up, on the loaded clip, stamped with the clip's lifecycle generation
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        setup = smoke.index("m_previewEvidenceIndexRefusal = previewEvidenceIndexBindingRefusal( m_pMlvObject );")
+        self.assertIn("m_previewEvidenceIndexCheckedGeneration = static_cast<quint64>( m_clipLifecycleBarrier.generation() );",
+                      smoke[setup:setup + 300])
+        self.assertLess(smoke.index("preview_evidence::global().setClipDisplaySize("), setup)
+        self.assertLess(setup, smoke.index("programmaticPlay( \"gui-smoke-measured\""))
+        # the publish path reads only the verdict (it waits for nothing: test_a20_a18) and refuses before end()
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        check = finish.index("if( !m_previewEvidenceIndexRefusal.isEmpty()")
+        self.assertIn("m_previewEvidenceIndexCheckedGeneration != static_cast<quint64>( m_clipLifecycleBarrier.generation() )",
+                      finish[check:check + 200])
+        self.assertLess(finish.index("PREVIEW_EVIDENCE_CLIP_REPLACED"), check)
+        self.assertLess(check, finish.index("writer.end()"))
+        self.assertNotIn("getMlvVideoFrameHeaderBytes(", finish)
+        header_text = (ROOT / "platform" / "qt" / "MainWindow.h").read_text(encoding="utf-8")
+        self.assertIn('QString m_previewEvidenceIndexRefusal = QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (the index was never checked)" );',
+                      header_text)
+        self.assertIn("quint64 m_previewEvidenceIndexCheckedGeneration = ~quint64( 0 );", header_text)
+        self.assertIn('#include "PreviewEvidenceIndexBinding.h"', self.MAIN)
+        for pro in (ROOT / "platform" / "qt" / "MLVApp.pro", ROOT / "tests" / "gui" / "gui_tests.pro"):
+            self.assertIn("PreviewEvidenceIndexBinding.h", pro.read_text(encoding="utf-8"), str(pro))
+        # the reader: the bytes at block_offset, under the chunk's file mutex, never written into the object
+        video = (ROOT / "src" / "mlv" / "video_mlv.c").read_text(encoding="utf-8")
+        body = video[video.index("int getMlvVideoFrameHeaderBytes(mlvObject_t * video, uint64_t frameIndex, uint8_t header[32])\n{"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("pthread_mutex_lock(video->main_file_mutex + chunk);", body)
+        self.assertIn("file_set_pos(video->file[chunk], entry->block_offset, SEEK_SET) == 0", body)
+        self.assertIn("fread(header, 32, 1, video->file[chunk]) == 1", body)
+        self.assertLess(body.index("pthread_mutex_lock("), body.index("fread("))
+        self.assertLess(body.index("fread("), body.index("pthread_mutex_unlock("))
+        self.assertNotIn("video->VIDF", body)
+        header = (ROOT / "src" / "mlv" / "video_mlv.h").read_text(encoding="utf-8")
+        self.assertIn("int getMlvVideoFrameHeaderBytes(mlvObject_t * video, uint64_t frameIndex, uint8_t header[32]);",
+                      header)
+
     def test_r6_a17_the_wait_is_on_an_absolute_deadline_taken_before_the_thread(self):
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         deadline = finish.index("const auto backendInfoDeadline = backendInfoStartedAt + ")
@@ -826,6 +1019,33 @@ class AppWiringContractTests(unittest.TestCase):
             nested = self._runner_guard(str(real / "result.json"), str(alias / "." / "result.json"))
         for got in (via_evidence, via_output, nested):
             self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+
+    # r7 (adversary 8b07f68d A5 residue): an 8.3 short-name spelling of a directory on the way is the same file too.
+    # GetFullPath keeps the short spelling, so the guard must expand it (GetLongPathNameW on the longest existing prefix).
+    def test_r7_a5_an_8dot3_short_name_spelling_of_the_output_is_refused_both_ways(self):
+        if os.name != "nt":
+            self.skipTest("SKIP 8.3 short names are a Windows file-system feature")
+        import ctypes
+
+        def short_of(p: Path) -> str:
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, 32768)
+            return buf.value if 0 < n < 32768 else str(p)
+        with tempfile.TemporaryDirectory() as t:
+            real = Path(t) / "preview-evidence-long-directory-name"
+            real.mkdir()
+            short = Path(short_of(real))
+            if short.name.lower() == real.name.lower():
+                self.skipTest("SKIP this volume makes no 8.3 short names")
+            via_evidence = self._runner_guard(str(real / "result.json"), str(short / "result.json"))
+            via_output = self._runner_guard(str(short / "result.json"), str(real / "result.json"))
+            run_log = self._runner_guard(str(real / "result.json"), str(short / "result.json.run.log"))
+            (real / "result.json").write_text("{}", encoding="utf-8")
+            existing = self._runner_guard(str(short / "result.json"), str(real / "result.json"))
+            distinct = self._runner_guard(str(short / "result.json"), str(real / "evidence.jsonl"))
+        for got in (via_evidence, via_output, run_log, existing):
+            self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+        self.assertEqual(distinct, "ADMITTED")
 
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)
