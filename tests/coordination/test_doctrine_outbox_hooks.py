@@ -2050,10 +2050,18 @@ def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict],
     sha = mod.git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
     # the answer is for the committed revision, so the config the tool was loaded from must be that revision's config: a
     # working-tree edit (say outbox_dir pointed at an empty directory) would otherwise read no items at all (adversary 82669b17 A5)
+    # The module's LIVE configuration is compared, not the file on disk now, so a config restored after loading cannot pass, and
+    # the committed bytes are read as the tool reads a config (utf-8-sig, so a BOM is admitted) (adversary df8c3bdc A4).
     rc, committed_cfg, err = mod.git_try(repo, "show", f"{sha}:{mod.CONFIG_NAME}")
     assert rc == 0, f"{mod.CONFIG_NAME} does not read at {sha[:12]}: {err}"
-    assert mod.CONFIG_PATH is not None and json.loads(committed_cfg) == json.loads(mod.CONFIG_PATH.read_text(encoding="utf-8")), (
-        f"the tool was configured from {mod.CONFIG_PATH}, which is not the {mod.CONFIG_NAME} committed at {sha[:12]}")
+    spec = importlib.util.spec_from_file_location(f"doctrine_outbox_committed_{time.monotonic_ns()}", TOOL_SRC)
+    committed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(committed)
+    committed.configure(json.loads(committed_cfg.encode("utf-8").decode("utf-8-sig")), mod.CONFIG_PATH)
+    live = ("PROJECT", "OUTBOX_DIR", "SENT_DIR", "SENT_PREFIX", "CARDS_TARGET", "KERNEL_DIR", "TARGETS")
+    assert all(getattr(mod, a) == getattr(committed, a) for a in live), (
+        f"the tool is configured as {[getattr(mod, a) for a in live]}, not as the {mod.CONFIG_NAME} committed at {sha[:12]} "
+        f"({[getattr(committed, a) for a in live]})")
     if snapshot_ct is not None:
         shallow = mod.git(repo, "rev-parse", "--is-shallow-repository")
         assert shallow == "false", f"{repo} is a shallow clone ({shallow!r}): an item's history is unknown, not unchanged"
@@ -2527,8 +2535,13 @@ def test_r4_an_unread_historical_version_and_a_working_tree_config_are_refused(t
     shadow["outbox_dir"] = "doctrine-outbox-shadow"
     (project / "doctrine-outbox.config.json").write_text(json.dumps(shadow), encoding="utf-8")
     shadowed = load_tool(project / "doctrine-outbox.config.json")
-    with pytest.raises(AssertionError, match="not the doctrine-outbox.config.json committed"):
+    with pytest.raises(AssertionError, match="doctrine-outbox.config.json committed at"):
         _r4_codes(shadowed, project)
+    # adversary df8c3bdc A4: the shadow config loaded, then the committed file restored on disk before the guard reads it
+    (project / "doctrine-outbox.config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(AssertionError, match="doctrine-outbox.config.json committed at"):
+        _r4_codes(shadowed, project)
+    assert _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project) == ["CARD_FRESHNESS_UNKNOWN"]
 
 
 def test_r4_any_number_of_pending_ids_is_read_within_the_command_line_limit(tmp_path):
