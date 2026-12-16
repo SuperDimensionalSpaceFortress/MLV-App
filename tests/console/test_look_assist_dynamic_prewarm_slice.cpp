@@ -172,7 +172,8 @@ void runInterleavedPass( Slicer::TupleAt curve, int frames, const std::vector<in
          && dynamic_prewarm::staleBaseAction( true, true, true, staleSetupMs, kBudgetMs ) == dynamic_prewarm::StaleBaseAction::Defer )
         {
             now += staleSetupMs;
-            ASSERT_TRUE( s.deferStart( 1u, Site::SampleComplete, true, staleSetupMs ).empty() );
+            ASSERT_TRUE( s.deferStart( 1u, Site::SampleComplete, true ).empty() );
+            s.chargeDeferredCall( staleSetupMs );
             if( stampWalk && reserveAtDeferral ) start.reserveAhead( 1u, head.counter, kMaxTuples );
         }
         else
@@ -960,8 +961,9 @@ TEST(LookAssistDynamic, PrewarmStartReservationKeepsTheFirstDeferringCall)
     ASSERT_EQ( u( 1747 ), counter );
 
     // staleBaseAction over its whole input space, the elapsed setup swept from 0 to 12 ms in 0.25 ms steps across the 6 ms
-    // budget: a current cache needs nothing; a disabled base whose generation moved always defers (adversary r5 pass on
-    // afae30e5, A1); an enabled one drops, except while playing once the setup spent the budget (adversary r2 pass 3, A1).
+    // budget: a current cache needs nothing; not playing a stale cache is always dropped and the whole pass runs (adversary r6
+    // pass on 56c638c9, A1); while playing a disabled base whose generation moved defers (adversary r5 pass on afae30e5, A1)
+    // and an enabled one drops unless the setup spent the budget (adversary r2 pass 3, A1).
     for( int step = 0; step <= 48; ++step )
     {
         const double elapsedMs = 0.25 * step;
@@ -973,7 +975,7 @@ TEST(LookAssistDynamic, PrewarmStartReservationKeepsTheFirstDeferringCall)
             dynamic_prewarm::StaleBaseAction expected = dynamic_prewarm::StaleBaseAction::None;
             if( stale )
             {
-                expected = ( !enabled || ( playing && elapsedMs >= kBudgetMs ) ) ? dynamic_prewarm::StaleBaseAction::Defer
+                expected = ( playing && ( !enabled || elapsedMs >= kBudgetMs ) ) ? dynamic_prewarm::StaleBaseAction::Defer
                                                                                 : dynamic_prewarm::StaleBaseAction::Drop;
             }
             ASSERT_TRUE( expected == dynamic_prewarm::staleBaseAction( stale, enabled, playing, elapsedMs, kBudgetMs ) );
@@ -1003,6 +1005,7 @@ TEST(LookAssistDynamic, PrewarmDisabledBaseWalksWhileItsGenerationHoldsAndDefers
         double setupMs = 0.0;
         Site site = Site::Draw; // the site of the next prewarm call
         bool resumeDeferredOnContinue = true;
+        bool deferDisabledWhenPaused = false; // the 56c638c9 rule (adversary r6 pass on 56c638c9, A1; control arm)
         double prewarmMs = 0.0; // GUI time of the prewarm units (setup excluded)
         int prewarmBuilt = 0;
         int renderBuilt = 0;
@@ -1043,12 +1046,14 @@ TEST(LookAssistDynamic, PrewarmDisabledBaseWalksWhileItsGenerationHoldsAndDefers
                 abandon();
                 return;
             }
-            const dynamic_prewarm::StaleBaseAction action = dynamic_prewarm::staleBaseAction( stale, enabled, playing, setupMs, kBudgetMs );
+            dynamic_prewarm::StaleBaseAction action = dynamic_prewarm::staleBaseAction( stale, enabled, playing, setupMs, kBudgetMs );
+            if( deferDisabledWhenPaused && stale && !enabled ) action = dynamic_prewarm::StaleBaseAction::Defer;
             if( action == dynamic_prewarm::StaleBaseAction::Defer )
             {
-                for( const PassStats &p : slicer.deferStart( gen, site, playing, setupMs ) )
+                for( const PassStats &p : slicer.deferStart( gen, site, playing ) )
                     records.push_back( p );
                 start.reserveAhead( gen, cache.counter, kMaxTuples );
+                slicer.chargeDeferredCall( setupMs );
                 return;
             }
             if( action == dynamic_prewarm::StaleBaseAction::Drop )
@@ -1265,6 +1270,48 @@ TEST(LookAssistDynamic, PrewarmDisabledBaseWalksWhileItsGenerationHoldsAndDefers
             ASSERT_EQ( 41, head.records[0].built );
         }
     }
+
+    // Adversary r6 pass on 56c638c9, A1, its literal input: PAUSED, classic route, Filter on (a disabled base), Fast Processing
+    // off, an old dynamic entry present (Dynamic toggled off and on), the sampler lands 0:0:5000:0;40:200:5000:0 over 120 frames:
+    // the stale decision gets (true, false, false, 1.0, 6.0). The base walked all 41 tuples inside that call; not playing, so
+    // does the fix (Drop, one full pass, as before). The 56c638c9 rule deferred it (control arm, RED): no walk, and the sampler
+    // refresh moves the generation so the classic draw ends the deferred start.
+    ASSERT_TRUE( dynamic_prewarm::staleBaseAction( true, false, false, 1.0, 6.0 ) == dynamic_prewarm::StaleBaseAction::Drop );
+    for( int arm = 0; arm < 2; ++arm )
+    {
+        const bool fixed = arm == 1;
+        GenModel head;
+        GenModel base;
+        head.deferDisabledWhenPaused = !fixed;
+        head.render( staticGrade, 700 ); // the old dynamic entry
+        base.render( staticGrade, 700 );
+        head.setupMs = 1.0;
+        head.site = Site::SampleComplete;
+        head.prewarm( curveA1, 120, 701, false, true, false, false, 0.01, 7.0 );
+        base.baseCall( curveA1, 120, 701 );
+        if( fixed )
+        {
+            ASSERT_EQ( 41, head.prewarmBuilt );
+            ASSERT_EQ( static_cast<uint64_t>( 701 ), head.prewarmedGen );
+            ASSERT_TRUE( base.cache.keys() == head.cache.keys() );
+            ASSERT_FALSE( head.slicer.active() );
+            ASSERT_FALSE( head.slicer.deferred() );
+            ASSERT_EQ( static_cast<size_t>( 1 ), head.records.size() );
+            ASSERT_TRUE( head.records[0].done );
+            ASSERT_FALSE( head.records[0].playing );
+            ASSERT_EQ( 1, head.records[0].slices );
+        }
+        else
+        {
+            ASSERT_EQ( 0, head.prewarmBuilt );
+            ASSERT_TRUE( head.slicer.deferredFor( 701 ) );
+            head.setupMs = 0.0;
+            head.site = Site::Draw;
+            head.prewarm( curveA1, 120, 702, false, false, false, false, 0.01, 7.0 ); // the refresh draw: continue-only
+            ASSERT_FALSE( head.slicer.deferred() );
+            ASSERT_EQ( 0, head.prewarmBuilt );
+        }
+    }
 }
 
 TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
@@ -1282,11 +1329,17 @@ TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
     double now = 0.0;
     const Slicer::Clock clock = [&now]() { return now; };
     const Slicer::Build build = [&now]( const Tuple & ) { now += 0.25; return true; };
+    // One deferring call as MainWindow makes it: deferStart, then its whole GUI time charged just before it returns.
+    const auto deferCall = []( Slicer &s, uint64_t digest, Site site, bool playing, double callMs ) {
+        std::vector<PassStats> ended = s.deferStart( digest, site, playing );
+        s.chargeDeferredCall( callMs );
+        return ended;
+    };
     for( int arm = 0; arm < 2; ++arm )
     {
         const bool fixed = arm == 1;
         Slicer s;
-        if( fixed ) ASSERT_TRUE( s.deferStart( 0xA2u, Site::SampleComplete, true, 30.0 ).empty() );
+        if( fixed ) ASSERT_TRUE( deferCall( s, 0xA2u, Site::SampleComplete, true, 30.0 ).empty() );
         else ASSERT_TRUE( s.reset().empty() ); // ddc974af: the deferring call only reset the slicer
         ASSERT_FALSE( s.active() );
         ASSERT_EQ( fixed, s.deferredFor( 0xA2u ) );
@@ -1318,8 +1371,8 @@ TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
     // Later deferrals of the same identity add their calls; the first one's site stays.
     {
         Slicer s;
-        ASSERT_TRUE( s.deferStart( 7u, Site::SampleComplete, true, 30.0 ).empty() );
-        ASSERT_TRUE( s.deferStart( 7u, Site::Draw, true, 7.0 ).empty() );
+        ASSERT_TRUE( deferCall( s, 7u, Site::SampleComplete, true, 30.0 ).empty() );
+        ASSERT_TRUE( deferCall( s, 7u, Site::Draw, true, 7.0 ).empty() );
         now = 0.0;
         const StepResult r = s.stepFrom( now, 7u, 1u, Site::Draw, false, 1, kMaxTuples, kBudgetMs, walk, build, clock );
         ASSERT_TRUE( r.passComplete );
@@ -1332,8 +1385,8 @@ TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
     // ends it with a done=0 record carrying its calls; deferring ends a pass in progress too.
     {
         Slicer s;
-        ASSERT_TRUE( s.deferStart( 1u, Site::SampleComplete, true, 30.0 ).empty() );
-        std::vector<PassStats> ended = s.deferStart( 2u, Site::Draw, true, 1.0 );
+        ASSERT_TRUE( deferCall( s, 1u, Site::SampleComplete, true, 30.0 ).empty() );
+        std::vector<PassStats> ended = deferCall( s, 2u, Site::Draw, true, 1.0 );
         ASSERT_EQ( static_cast<size_t>( 1 ), ended.size() );
         ASSERT_FALSE( ended[0].done );
         ASSERT_TRUE( ended[0].site == Site::SampleComplete );
@@ -1346,7 +1399,7 @@ TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
         ASSERT_FALSE( r.endedPasses[0].done );
         ASSERT_TRUE( std::fabs( r.endedPasses[0].totalMs - 1.0 ) < 1e-9 );
         ASSERT_TRUE( s.active() );
-        ended = s.deferStart( 4u, Site::Draw, true, 2.0 ); // ends the pass in progress (3)
+        ended = deferCall( s, 4u, Site::Draw, true, 2.0 ); // ends the pass in progress (3)
         ASSERT_EQ( static_cast<size_t>( 1 ), ended.size() );
         ASSERT_FALSE( ended[0].done );
         ASSERT_FALSE( s.active() );
@@ -1356,6 +1409,34 @@ TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
         ASSERT_TRUE( std::fabs( ended[0].totalMs - 2.0 ) < 1e-9 );
         ASSERT_FALSE( s.deferred() );
         ASSERT_TRUE( s.reset().empty() );
+        s.chargeDeferredCall( 5.0 ); // no deferred start: nothing to charge
+        ASSERT_TRUE( s.reset().empty() );
+    }
+    // Adversary r6 pass on 56c638c9, A3, its literal input: playing, a stale enabled base, an old cursor active; the call's
+    // elapsed sample (the stale decision) reads 6.001 ms, ending the cursor and reserving take 2.000 ms more, then a 0.500 ms
+    // finishing slice. The record must report total_ms=8.501 and max_slice_ms=8.001. Charging at the sample (56c638c9, control
+    // arm) reports 6.501 and 6.001.
+    for( int arm = 0; arm < 2; ++arm )
+    {
+        const bool fixed = arm == 1;
+        Slicer s;
+        now = 0.0;
+        ASSERT_FALSE( s.stepFrom( now, 9u, 1u, Site::Draw, true, 600, kMaxTuples, kBudgetMs, walk, build, clock ).passComplete );
+        ASSERT_TRUE( s.active() );
+        const double callStart = 1000.0;
+        now = callStart + 6.001;                        // the stale decision's sample
+        const double sampled = now - callStart;
+        ASSERT_EQ( static_cast<size_t>( 1 ), s.deferStart( 10u, Site::Draw, true ).size() ); // ends the old cursor
+        now += 2.0;                                     // ending the cursor, logging, reserving
+        s.chargeDeferredCall( fixed ? now - callStart : sampled );
+        now = 2000.0;
+        const StepResult r = s.stepFrom( now, 10u, 2u, Site::Draw, true, 2, kMaxTuples, kBudgetMs, walk, build, clock );
+        ASSERT_TRUE( r.passComplete );
+        ASSERT_EQ( static_cast<size_t>( 1 ), r.endedPasses.size() );
+        const double expectTotal = fixed ? 8.501 : 6.501;
+        const double expectMax = fixed ? 8.001 : 6.001;
+        ASSERT_TRUE( std::fabs( r.endedPasses[0].totalMs - expectTotal ) < 1e-6 );
+        ASSERT_TRUE( std::fabs( r.endedPasses[0].maxSliceMs - expectMax ) < 1e-6 );
     }
 }
 

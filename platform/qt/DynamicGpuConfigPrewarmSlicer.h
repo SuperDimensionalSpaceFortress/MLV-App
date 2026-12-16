@@ -191,14 +191,15 @@ private:
 //   None:  the cache is current.
 //   Drop:  drop it now (a unit of the call), then key and walk.
 //   Defer: return before keying, after WalkStampReservation::reserveAhead and the end of any cursor (the drop would bump the
-//          epoch, so no cursor of the old epoch can continue). Two cases:
+//          epoch, so no cursor of the old epoch can continue). Only while playing; not playing, a stale cache is dropped and the
+//          whole pass runs in the call, as in the base (adversary r6 pass on 56c638c9, A1). Two cases:
 //     - A base that is not enabled keys every entry on the preview-invalidation generation (computeDynamicBaseConfigDigest's
 //       fallback), and a stale cache there means that generation moved since the cache was keyed: a frame-changed draw moves
 //       it (adversary r2 pass 4, A1), so a walk keyed now would be dropped by the next such draw. The render lookup drops the
 //       stale entries; the next call whose generation held walks, sliced as for an enabled base (adversary r5 pass on
 //       afae30e5, A1: the generation holds over internal playback advances, and the base's walk then served every draw).
-//     - While playing, the call's setup already spent the budget (adversary r2 pass 3, A1): the drop is a unit and may not
-//       start past the deadline.
+//     - The call's setup already spent the budget (adversary r2 pass 3, A1): the drop is a unit and may not start past the
+//       deadline.
 enum class StaleBaseAction
 {
     None,
@@ -209,8 +210,8 @@ enum class StaleBaseAction
 inline StaleBaseAction staleBaseAction( bool staleBase, bool baseEnabled, bool playing, double elapsedMs, double budgetMs )
 {
     if( !staleBase ) return StaleBaseAction::None;
-    if( !baseEnabled ) return StaleBaseAction::Defer;
-    if( playing && elapsedMs >= budgetMs ) return StaleBaseAction::Defer;
+    if( !playing ) return StaleBaseAction::Drop;
+    if( !baseEnabled || elapsedMs >= budgetMs ) return StaleBaseAction::Defer;
     return StaleBaseAction::Drop;
 }
 
@@ -374,9 +375,10 @@ public:
     // A start-capable call for digest that returns before keying its pass (StaleBaseAction::Defer; adversary r6 pass on
     // ddc974af, A2): it ends any pass in progress (the stale drop bumps the epoch, so none can continue) and any deferred start
     // of another identity, and becomes the start of the pass for digest: the record of that pass carries the FIRST deferring
-    // call's site and counts every deferring call as a slice (its GUI time, callMs, in total_ms and max_slice_ms), whoever keys
-    // the pass later. A deferred start that never keys ends with a done=0 record like an abandoned pass.
-    std::vector<PassStats> deferStart( uint64_t digest, Site site, bool playing, double callMs )
+    // call's site and counts every deferring call as a slice, whoever keys the pass later. A deferred start that never keys
+    // ends with a done=0 record like an abandoned pass. The call's GUI time is charged by chargeDeferredCall once the call has
+    // done everything it does (adversary r6 pass on 56c638c9, A3: ending the cursor, logging and reserving count too).
+    std::vector<PassStats> deferStart( uint64_t digest, Site site, bool playing )
     {
         std::vector<PassStats> ended;
         if( m_active ) abandonInto( ended );
@@ -388,11 +390,16 @@ public:
             m_deferredStats = PassStats();
             m_deferredStats.site = site;
         }
+        if( playing ) m_deferredStats.playing = true;
+        return ended;
+    }
+    // The deferring call's GUI time, from its entry to its return: one slice of the deferred start. No-op without one.
+    void chargeDeferredCall( double callMs )
+    {
+        if( !m_deferred ) return;
         ++m_deferredStats.slices;
         m_deferredStats.totalMs += callMs;
         m_deferredStats.maxSliceMs = std::max( m_deferredStats.maxSliceMs, callMs );
-        if( playing ) m_deferredStats.playing = true;
-        return ended;
     }
     // A start deferred for exactly this identity is waiting (the next call for it keys the pass; adversary r6 pass on ddc974af,
     // A1: a continue-only call may key it too, since it is the pass that call would continue).

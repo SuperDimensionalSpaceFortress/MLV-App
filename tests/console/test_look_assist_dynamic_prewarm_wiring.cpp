@@ -400,8 +400,10 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_EQ(6, static_cast<int>(prewarm.count(QStringLiteral("return;"))));
     const QRegularExpressionMatch deferExit = QRegularExpression(QStringLiteral(
         "if\\( staleAction == dynamic_prewarm::StaleBaseAction::Defer \\)\\s*\\{\\s*"
-        "logDynamicGpuConfigPrewarmPasses\\( m_dynamicGpuConfigPrewarmSlicer\\.deferStart\\( curveAndBaseDigest, site, playing, setupMs \\) \\);\\s*"
+        "logDynamicGpuConfigPrewarmPasses\\( m_dynamicGpuConfigPrewarmSlicer\\.deferStart\\( curveAndBaseDigest, site, playing \\) \\);\\s*"
         "m_dynamicGpuConfigPrewarmStart\\.reserveAhead\\( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm \\);\\s*"
+        // r6 pass on 56c638c9, A3: the call's time is read after everything it does, just before it returns.
+        "m_dynamicGpuConfigPrewarmSlicer\\.chargeDeferredCall\\( prewarmElapsedMs\\(\\) \\);\\s*"
         "return;\\s*\\}")).match(prewarm);
     ASSERT_TRUE(deferExit.hasMatch());
     ASSERT_TRUE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h")).contains(QRegularExpression(QStringLiteral(

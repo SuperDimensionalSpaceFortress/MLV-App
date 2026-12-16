@@ -26783,8 +26783,8 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // A base config that is not enabled (classic CPU route, or settings the GPU preview does not support) keys every cache entry
     // on the preview-invalidation generation (computeDynamicBaseConfigDigest's fallback). A frame-changed draw moves it (the
     // sampler's own refresh and the Stop redraw included; adversary r2 pass 4, A1), internal playback advances do not (adversary
-    // r5 pass on afae30e5, A1). So a disabled base is walked like an enabled one, except that a cache keyed on an older
-    // generation defers the start (dynamic_prewarm::staleBaseAction) instead of dropping it and walking for nothing.
+    // r5 pass on afae30e5, A1). So a disabled base is walked like an enabled one, except that while playing a cache keyed on an
+    // older generation defers the start (dynamic_prewarm::staleBaseAction) instead of dropping it and walking for nothing.
     const uint64_t baseGen = computeDynamicBaseConfigDigest(
         baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
     uint64_t curveAndBaseDigest = baseGen ^ ( static_cast<uint64_t>( m_activeDynamicLookCurve.keyframes.size() ) * 0x9E3779B97F4A7C15ULL );
@@ -26835,15 +26835,18 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // A deferring call is still where the base walked (adversary r5 pass on afae30e5, A2): it ends any cursor (the drop bumps the
     // epoch, so no cursor of the old epoch can continue) and reserves the walk's LRU stamps now, so a render lookup made before
     // the call that keys the pass ranks above the walk. It is also the recorded start of that pass: its site, and its GUI time
-    // as a slice (Slicer::deferStart; adversary r6 pass on ddc974af, A2). The next call for this identity keys the pass, a
-    // continue-only draw included (A1 above). Every other early return of this function keys nothing for later.
+    // as a slice (Slicer::deferStart; adversary r6 pass on ddc974af, A2), charged when the call has done all it does (pass on
+    // 56c638c9, A3). The next call for this identity keys the pass, a continue-only draw included (A1 above). Not playing there
+    // is no deferral: the whole pass runs here, as in the base (pass on 56c638c9, A1). Every other early return of this
+    // function keys nothing for later.
     const double setupMs = prewarmElapsedMs();
     const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction(
         staleBase, baseCfg.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs );
     if( staleAction == dynamic_prewarm::StaleBaseAction::Defer )
     {
-        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.deferStart( curveAndBaseDigest, site, playing, setupMs ) );
+        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.deferStart( curveAndBaseDigest, site, playing ) );
         m_dynamicGpuConfigPrewarmStart.reserveAhead( curveAndBaseDigest, m_dynamicGpuConfigCacheUseCounter, maxPrewarm );
+        m_dynamicGpuConfigPrewarmSlicer.chargeDeferredCall( prewarmElapsedMs() );
         return;
     }
     if( staleAction == dynamic_prewarm::StaleBaseAction::Drop )
