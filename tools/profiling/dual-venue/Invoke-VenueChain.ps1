@@ -128,6 +128,10 @@ $ErrorActionPreference = 'Stop'
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.
 $PSNativeCommandUseErrorActionPreference = $false
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A3 on 91cbc8d2): `& Invoke-VenueChain.ps1` also inherits its caller's $PSDefaultParameterValues, and a caller's
+# 'Select-Object:Skip' = 1 emptied every `... | Select-Object -First 1` here (-Backend cpu was BAD_BACKEND; a quiet probe's verdict line read as none). This script's cmdlets
+# take no caller default: an empty table in the script scope shadows the caller's.
+$PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueLeaseBatch.ps1 (bounded read, the leg's refusals, the output identity guard)
@@ -142,7 +146,10 @@ function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE 
 # verbatim (subject.backend CPU), and the receipt validator compares backends ordinally (DualVenueRunner.psm1 LEG_SPEC_MISMATCH): a run that can never be valid evidence. The backend
 # is the set's own spelling from here on (the comparison the leg's -notin and the lease batch's Test-LegUnpacedCpu use), so CPU plans, runs and records exactly as cpu does.
 if ($Backend) {
-    $canonBackend = @('cuda', 'cpu') | Where-Object { $_ -eq $Backend } | Select-Object -First 1
+    # r3 (adversary pass 5 A3 on 91cbc8d2): a plain foreach, never a pipeline: `& Invoke-VenueChain.ps1` inherits its caller's $PSDefaultParameterValues, and a caller's
+    # 'Select-Object:Skip' = 1 made `... | Select-Object -First 1` return nothing, so -Backend cpu was refused as BAD_BACKEND
+    $canonBackend = $null
+    foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $Backend) { $canonBackend = $cb; break } }
     if ($null -eq $canonBackend) { Stop-Usage "BAD_BACKEND -Backend '$Backend' is not one of cuda, cpu; no probe or claim is taken" }
     $Backend = [string]$canonBackend
 }

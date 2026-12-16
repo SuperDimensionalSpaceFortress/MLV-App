@@ -2309,7 +2309,9 @@ function Test-LegUnpacedCpu($Leg) {
     $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$Leg.backend)) { [string]$Leg.backend } elseif ($script:SpecFirstBackend.ContainsKey($k)) { $script:SpecFirstBackend[$k] } else { '' })
     # adversary-b51c2634.json A1: the runner's own backend checks (ValidateSet, -notin the spec's backends) compare with PowerShell's culture-aware -eq, so a spelling with an ignorable
     # character ('c' + U+00AD + 'pu') runs as CPU; the class is decided on the canonical name that comparison resolves to, so the leg that RUNS on cpu is the leg that is gated
-    $beCanon = @('cuda', 'cpu') | Where-Object { $_ -eq $be } | Select-Object -First 1
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A3 sibling): a plain foreach, never a pipeline a caller's $PSDefaultParameterValues ('Select-Object:Skip') can empty
+    $beCanon = $null
+    foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $be) { $beCanon = $cb; break } }
     if ($null -ne $beCanon) { $be = [string]$beCanon }
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }

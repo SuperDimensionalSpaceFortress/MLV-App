@@ -2931,7 +2931,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
 
     def test_supp_backend_membership_is_the_receipts_ordinal_binding(self) -> None:
         """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A2 on d3a2d9e5): the leg writes the backend it is handed into its receipt verbatim, and the receipt validator binds it
-        to the committed spec's backends ORDINALLY (LEG_SPEC_MISMATCH), so the supplementary helper's membership stays ordinal: cpu against a spec's ["CPU"] is
+        to the committed spec's backends CASE-SENSITIVELY (LEG_SPEC_MISMATCH; r3: Test-DvLegSpecBackend, which the helper calls): cpu against a spec's ["CPU"] is
         BACKEND_NOT_IN_SPEC (no claim or probe for evidence that can never bind). PR #1000 A8 (a chain run with -Backend CPU) is closed where the spelling enters: the chain
         hands the helper the canonical cpu (test_a_chain_asked_for_backend_CPU_still_offers_the_leg_on_ultra_magnus)."""
         lower = self.case / "lower.json"
@@ -3022,31 +3022,112 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def _skip_many(self, rows: list) -> list:
         """One pwsh for many (spec dict, PowerShell -Backend expression) rows: each row's Get-VenueSupplementarySpecSkip result ('NONE' for $null)."""
         lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking"]
+        batch = len(list(self.case.glob('many-*')))
         for i, (spec, backend_expr) in enumerate(rows):
-            p = self.case / f"many-{len(list(self.case.glob('many-*')))}-{i}.json"
+            p = self.case / f"many-{batch}-{i}.json"
             p.write_text(json.dumps(spec), encoding="utf-8")
             lines.append(f"$r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend ({backend_expr}); if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
-        return pwsh_text("; ".join(lines)).splitlines()
+        # r3: a script file, not one -Command line (a generated row set outgrows the 32767-character command line)
+        return self._pwsh_script(f"many-{batch}.ps1", "\n".join(lines) + "\n")
 
-    def test_r1c_adv_a1_supplementary_membership_is_byte_for_byte_over_string_elements(self) -> None:
-        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 continuation (adversary A1 on 671d374b): `-cnotcontains` coerced the backend to each element's type (backends:[true] held 'cpu')
-        and compared strings by culture, ignoring U+00AD (backends:["c\\u00adpu"] held 'cpu'), so the chain took an ultra-magnus claim and probe for a receipt the validator
-        refuses. Membership is now an ordinal match against a string element."""
+    def test_r1c_adv_a1_supplementary_membership_is_the_validators_rule_over_typed_elements(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 continuation (adversary A1 on 671d374b): `-cnotcontains` coerced the backend to each element's type, so backends:[true] held 'cpu'
+        and the chain took an ultra-magnus claim and probe for a receipt the validator refuses (its [string] of true is "True"). r3 (adversary pass 5 A1 on 91cbc8d2): membership
+        is the validator's own function (Test-DvLegSpecBackend), so the U+00AD spelling the validator binds is offered, and only what it refuses is BACKEND_NOT_IN_SPEC."""
         def spec(backends: list, key: str = "cpu") -> dict:
             return {**SUPP_SPEC_BASE, "legId": "a1c", "backends": backends, "criteria": {"acceptance": {key: []}, "supplementary": {key: []}}}
         shy = "('c' + [char]0x00AD + 'pu')"
         rows = [
-            (spec([True]), "'cpu'"), (spec([True]), "''"), (spec([1]), "'1'"),
-            (spec(["c­pu"]), "'cpu'"), (spec(["cpu"]), shy), (spec(["cpu"]), "'CPU'"),
-            (spec(["cpu"]), "'cpu'"), (spec(["cuda", "cpu"]), "'cpu'"), (spec(["cpu"]), "''"),   # controls: an exact string member is offered
+            (spec([True]), "'cpu'"), (spec(["cpu"]), "'CPU'"), (spec(["CPU"]), "'cpu'"),     # the validator refuses each pair
+            (spec(["c­pu"]), "'cpu'"), (spec(["cpu"]), "'cpu'"), (spec(["cuda", "cpu"]), "'cpu'"), (spec(["cpu"]), "''"),   # it binds each: offered
+            (spec([True]), "''"), (spec([1]), "'1'"), (spec(["cpu"]), shy),   # bound, but no block under that key: never offered either
         ]
-        want = ["BACKEND_NOT_IN_SPEC"] * 6 + ["NONE"] * 3
+        want = ["BACKEND_NOT_IN_SPEC"] * 3 + ["NONE"] * 4 + ["NO_SUPPLEMENTARY_CRITERIA"] * 3
         self.assertEqual(self._skip_many(rows), want)
 
-    def test_r1c_adv_a1_a_chain_never_claims_ultra_magnus_for_a_boolean_or_soft_hyphen_backend(self) -> None:
-        """The chain-level form of A1: a cpu chain over backends:[true] or ["c\\u00adpu"] runs its Bachelor leg as before (the leg's own -notin is out of this card) but takes no
-        ultra-magnus claim or probe: one typed BACKEND_NOT_IN_SPEC skip."""
-        for i, backends in enumerate(([True], ["c­pu"])):
+    def _pwsh_script(self, name: str, body: str, timeout: int = 180) -> list:
+        """Run a pwsh script written to the case dir (a row set too long for one -Command line); its stdout lines."""
+        p = self.case / name
+        p.write_text(body, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(p)], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.splitlines()
+
+    def test_r3_adv_a1_the_offer_and_the_receipt_binding_agree_over_generated_spellings(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A1 on 91cbc8d2): the offer kept its own ordinal rule while the receipt validator binds with -ceq over each
+        element's [string], which ignores U+00AD, so a spec listing "c\\u00adpu" bound a cpu receipt but was never offered (BACKEND_NOT_IN_SPEC). Differential: over generated
+        spellings (case, U+00AD, U+200D, NUL and a space at every inner position, leading and trailing white space, a trailing LF, U+00A0, non-string elements), in the spec and
+        as the backend, the offer refuses membership exactly when the ORACLE does. The oracle is the validator's binding expression verbatim as it stood at 91cbc8d2
+        (DualVenueRunner.psm1 LEG_SPEC_MISMATCH), evaluated on the same text."""
+        def ps(s: str) -> str:   # a PowerShell expression for s from its code points (NUL, U+00AD, U+200D and LF survive any quoting)
+            return "''" if s == "" else "(-join [char[]]@(" + ",".join(str(ord(ch)) for ch in s) + "))"
+        def variants(word: str) -> list:
+            out = {word, word.upper(), word.title(), " " + word, word + " ", word + "\n", word + "\t", word + " ", "­" + word, word + "‍"}
+            for i in range(1, len(word)):
+                for ins in ("­", "‍", "\u0000", " "):
+                    out.add(word[:i] + ins + word[i:])
+            return sorted(out)
+        spellings = variants("cpu") + variants("cuda")
+        rows = []   # (backends, backend)
+        for s in spellings:
+            rows += [([s], "cpu"), ([s], "cuda"), (["cpu"], s), (["cuda", "cpu"], s)]
+        rows += [([True], "cpu"), ([True], "True"), ([1], "1"), ([1.5], "1.5"), ([["cpu"]], "cpu"), ([{"a": 1}], "cpu"), (["cpu", None], "cpu")]
+        lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking", "$ErrorActionPreference = 'Stop'"]
+        for i, (backends, backend) in enumerate(rows):
+            p = self.case / f"r3a1-{i}.json"
+            p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "r3a1", "backends": backends, "criteria": {"acceptance": {}, "supplementary": {"cpu": [], "cuda": []}}}), encoding="utf-8")
+            lines.append(f"$b = {ps(backend)}; $r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend $b; $spec = [IO.File]::ReadAllText('{p}') | ConvertFrom-Json; "
+                         "$specBackends = @(); if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @($spec.backends | ForEach-Object { [string]$_ }) }; "
+                         "\"$($r -ceq 'BACKEND_NOT_IN_SPEC') $($b -cnotin $specBackends)\"")
+        out = self._pwsh_script("r3a1.ps1", "\n".join(lines) + "\n")
+        self.assertEqual(len(out), len(rows), out[-3:])
+        bad = [(rows[i], o) for i, o in enumerate(out) if o.split()[0] != o.split()[1]]
+        self.assertEqual(bad, [], "the offer and the receipt binding disagree")
+        # the rows reach both answers, and the disagreement class itself: a spelling that is NOT the backend byte for byte yet binds (U+00AD, U+200D, NUL)
+        self.assertIn("True True", out)
+        self.assertIn("False False", out)
+        bound_other = [rows[i] for i, o in enumerate(out) if o == "False False" and isinstance(rows[i][0][0], str) and rows[i][1] not in rows[i][0]]
+        self.assertGreater(len(bound_other), 10, bound_other)
+
+    def test_r3_adv_a1_one_membership_function_serves_the_offer_and_the_validator(self) -> None:
+        """r3 A1: one shared function, never a copy. The validator's LEG_SPEC_MISMATCH backend test and the offer both call DualVenueRunner.psm1 Test-DvLegSpecBackend, and
+        neither keeps an inline membership expression of its own."""
+        dvr = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        chain = MODULE.read_text(encoding="utf-8")
+        self.assertEqual(dvr.count("function Test-DvLegSpecBackend {"), 1)
+        self.assertNotIn("function Test-DvLegSpecBackend", chain)
+        line = [l for l in dvr.splitlines() if "LEG_SPEC_MISMATCH: the receipt backend is not one of" in l]
+        self.assertEqual(len(line), 1, line)
+        self.assertIn("Test-DvLegSpecBackend -Spec $spec -Backend $backend", line[0])
+        self.assertNotIn("$specBackends", dvr)
+        gate = chain[chain.index("function Get-VenueSupplementarySpecSkip {"):chain.index("function Get-VenueSupplementaryIdle {")]
+        self.assertIn("Test-DvLegSpecBackend -Spec $spec -Backend $b", gate)
+        self.assertNotIn("StringComparison]::Ordinal) }).Count", gate)
+        # the shared function resolves from DualVenueRunner.psm1 in the offer's own module scope
+        got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $null = Get-VenueSupplementarySpecSkip -SpecPath 'x' -Backend cpu -SpecText '{{\"backends\":[\"cpu\"]}}'; "
+                        "& (Get-Module VenueChain) { (Get-Command Test-DvLegSpecBackend).Module.Path }")
+        self.assertEqual(Path(got).name, "DualVenueRunner.psm1")
+
+    def test_r3_adv_a2_a_date_shaped_metric_name_is_a_string_and_is_offered(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A2 on 91cbc8d2): ConvertFrom-Json read the metric "2026-11-01T01:30:00-05:00" as a [DateTime], so the
+        non-blank-string check refused the list (NO_SUPPLEMENTARY_CRITERIA) that base offered. The spec is read with strings kept strings, and a nonblank JSON string is a
+        metric name whatever its shape: generated date-, time- and offset-shaped names, each with eq/ne/ordered ops, are offered; non-string metrics still are not."""
+        def spec(*crits: dict) -> dict:
+            return {**SUPP_SPEC_BASE, "legId": "r3a2", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": list(crits)}}}
+        names = ["2026-11-01T01:30:00-05:00"]
+        for date in ("2026-11-01", "2026-03-08", "1999-12-31", "2024-02-29"):
+            for t in ("", "T00:00:00", "T01:30:00", "T23:59:59.999"):
+                for z in (("",) if not t else ("", "Z", "+00:00", "-05:00", "+14:00")):
+                    names.append(date + t + z)
+        rows = [(spec({"metric": n, "op": op, "value": v}), "'cpu'") for n in names for op, v in (("eq", 42), ("ne", "x"), ("gt", 0))]
+        rows += [(spec({"metric": n, "op": "eq", "value": 1}), "'cpu'") for n in (7, True, None, [], {}, "", " ")]
+        want = ["NONE"] * (3 * len(names)) + ["NO_SUPPLEMENTARY_CRITERIA"] * 7
+        self.assertEqual(self._skip_many(rows), want)
+
+    def test_r1c_adv_a1_a_chain_never_claims_ultra_magnus_for_a_boolean_backend(self) -> None:
+        """The chain-level form of A1: a cpu chain over backends:[true] runs its Bachelor leg as before (the leg's own -notin is out of this card) but takes no ultra-magnus
+        claim or probe: one typed BACKEND_NOT_IN_SPEC skip. (r3: the ["c\\u00adpu"] spelling the validator binds is offered, test_r3_adv_a1_a_chain_offers_...)"""
+        for i, backends in enumerate(([True],)):
             with self.subTest(backends=backends):
                 p = self.case / f"a1c-{i}.json"
                 p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": f"a1c{i}", "backends": backends, "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
@@ -3061,6 +3142,53 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
                 for f in (self.leg_log, self.quiet_log):
                     f.unlink(missing_ok=True)
+
+    def test_r3_adv_a1_a_chain_offers_a_spec_whose_soft_hyphen_spelling_the_receipt_binds(self) -> None:
+        """r3 (adversary pass 5 A1 on 91cbc8d2), the adversary's input: a CPU spec with backends ["c\\u00adpu"], criteria.supplementary.cpu [] and -Backend cpu. The receipt
+        validator binds a cpu receipt to that spec, and base offered the leg; 91cbc8d2 skipped it as BACKEND_NOT_IN_SPEC. It is offered on ultra-magnus again, as cpu."""
+        p = self.case / "r3a1-shy.json"
+        p.write_text(json.dumps({**json.loads(self.specs[0].read_text(encoding="utf-8")), "legId": "r3a1shy", "backends": ["c­pu"]}), encoding="utf-8")
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["criteria"]["supplementary"].get("cpu"), [], "the fixture's supplementary block is cpu's []")
+        rd = self.case / "lane-R3A1-SHY"
+        r = self.run_chain(rd, [p], "-Backend", "cpu")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = self.chain_log(rd)
+        self.assertEqual([l for l in log if "BACKEND_NOT_IN_SPEC" in l], [], log)
+        self.assertEqual([(l, v) for l, v, _ in self.starts()], [("r3a1-shy.json", "bachelor"), ("r3a1-shy.json", "ultra-magnus")])
+        self.assertEqual(len([l for l in log if " SUPPLEMENTARY_RAN " in l]), 1, log)
+
+    def test_r3_adv_a3_an_inherited_select_object_default_never_refuses_a_valid_backend(self) -> None:
+        """r3 (adversary pass 5 A3 on 91cbc8d2): `& Invoke-VenueChain.ps1` inherits its caller's $PSDefaultParameterValues, and with 'Select-Object:Skip' = 1 the
+        canonicalisation pipeline (`... | Select-Object -First 1`) returned nothing, so -Backend cpu ended CHAIN_USAGE BAD_BACKEND, exit 2 (and the quiet probe's verdict line
+        read as none, the same class). It is a plain foreach now, and the script's cmdlets take no caller default (an empty table at entry): the backend canonicalises (CPU as
+        cpu), the quiet verdict is read and the leg runs."""
+        def q(s: str) -> str:   # a parameter name stays bare; every value is one single-quoted literal
+            return s if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", s) else "'" + s.replace("'", "''") + "'"
+        for i, backend in enumerate(("cpu", "CPU")):
+            with self.subTest(backend=backend):
+                rd = self.case / f"lane-R3A3-{i}"
+                args = self.chain_args(rd, [self.specs[0]], "-Backend", backend, "-NoSupplementary")
+                self.assertEqual(args[4:6], ["-File", str(RUNNER)])
+                cmd = "$PSDefaultParameterValues['Select-Object:Skip'] = 1; & " + " ".join(q(a) for a in args[5:]) + "; exit $LASTEXITCODE"
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertNotIn("BAD_BACKEND", r.stdout + r.stderr)
+                self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor")], r.stdout + r.stderr)
+                self.leg_log.unlink(missing_ok=True)
+
+    def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
+        """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
+        The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""
+        chain = RUNNER.read_text(encoding="utf-8")
+        self.assertLess(chain.index("\n$PSDefaultParameterValues = @{}\n"), chain.index("\nImport-Module "))
+        block = chain[chain.index("if ($Backend) {"):chain.index("Stop-Usage \"BAD_BACKEND")]
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        fn = batch[batch.index("function Test-LegUnpacedCpu($Leg) {"):batch.index("Test-VenueUnpacedCpuLeg -Backend $be")]
+        for name, text in (("Invoke-VenueChain.ps1", block), ("Invoke-VenueLeaseBatch.ps1", fn)):
+            with self.subTest(file=name):
+                code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+                self.assertIn("foreach ($cb in @('cuda', 'cpu'))", code)
+                self.assertNotIn("Select-Object", code)
+                self.assertNotIn("Where-Object", code)
 
     def test_r1c_adv_a2_every_supplementary_criterion_is_one_test_dvcriteria_can_grade(self) -> None:
         """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 continuation (adversary A2 on 671d374b): a criterion object with no value (read as 0, so `gt` passed) or an object value

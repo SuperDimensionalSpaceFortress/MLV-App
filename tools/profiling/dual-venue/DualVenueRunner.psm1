@@ -242,6 +242,22 @@ function Test-DvOrdinalIn {
     return $false
 }
 
+function Test-DvLegSpecBackend {
+    <#
+    .SYNOPSIS
+    Does the leg spec list this backend? The ONE membership rule a receipt is bound by: the receipt validator (LEG_SPEC_MISMATCH, Test-DvReceiptValid) and the chain's
+    supplementary offer (VenueChain.psm1 Get-VenueSupplementarySpecSkip) both call this function, so a leg is offered exactly when its receipt can bind. A member is an
+    element of the spec's `backends` whose [string] form is -ceq the backend: letter case counts, and the comparison is PowerShell's culture-aware one, so an ignorable
+    character (U+00AD, U+200D, NUL) is ignored there as it is in the leg's own -notin and the chain's ValidateSet. A spec with no `backends` property lists nothing.
+    #>
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A1 on 91cbc8d2): the offer had its own ordinal copy while the validator kept this rule, so a spec listing
+    # "c" + U+00AD + "pu" bound a cpu receipt but was never offered. This is the validator's former inline test, unchanged; a plain foreach (no pipeline cmdlet).
+    param($Spec, [AllowNull()][AllowEmptyString()][string]$Backend)
+    if ($null -eq $Spec -or $null -eq $Spec.PSObject.Properties['backends']) { return $false }
+    foreach ($e in @($Spec.backends)) { if ($Backend -ceq [string]$e) { return $true } }
+    return $false
+}
+
 function Get-DvProp {
     # A property of a hashtable OR an object, $null when absent (StrictMode-safe). `return ,` keeps an empty array an
     # empty array (it is unrolled once by the caller, so a scalar still arrives as a scalar).
@@ -7204,9 +7220,9 @@ function Test-DvReceiptValid {
                 try { $spec = $leg.text | ConvertFrom-Json -ErrorAction Stop } catch { $invalid.Add('LEG_SPEC_NOT_COMMITTED: the committed leg spec does not parse') }
                 if ($null -ne $spec) {
                     if ([string](Get-DvProp $spec 'legId') -cne $legId -or [string](Get-DvProp $spec 'card') -cne $card -or [string](Get-DvProp $spec 'clipId') -cne $clipId) { $invalid.Add('LEG_SPEC_MISMATCH: the committed leg spec is for another card, leg or clip than the receipt names') }
-                    $specBackends = @()
-                    if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @($spec.backends | ForEach-Object { [string]$_ }) }
-                    if ($backend -cnotin $specBackends) { $invalid.Add('LEG_SPEC_MISMATCH: the receipt backend is not one of the committed leg spec backends') }
+                    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A1 on 91cbc8d2): the ONE membership rule (Test-DvLegSpecBackend), which the chain's supplementary offer
+                    # calls too, so a leg is offered exactly when its receipt binds
+                    if (-not (Test-DvLegSpecBackend -Spec $spec -Backend $backend)) { $invalid.Add('LEG_SPEC_MISMATCH: the receipt backend is not one of the committed leg spec backends') }
                 }
             }
         }
@@ -9705,7 +9721,7 @@ function Get-DvAcceptanceVerdict {
     }
 }
 
-Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
+Export-ModuleMember -Function Test-DvOrdinalIn, Test-DvLegSpecBackend, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,

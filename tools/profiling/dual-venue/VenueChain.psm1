@@ -899,6 +899,15 @@ function Select-VenueQuietWindow {
 # SUPPLEMENTARY LEGS (VENUE-UM-SUPPLEMENTARY-WHEN-BACHELOR-HELD-1). A Bachelor chain may offer the same leg on ultra-magnus as a SUPPLEMENTARY run (Invoke-VenueChain.ps1).
 # These helpers only READ (the spec, the venue's claim and line, the venue's staged-build cache) or run one bounded child; none of them claims, stages, builds or submits.
 
+function ConvertFrom-VenueLegSpecText {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A2 on 91cbc8d2): a JSON string stays a [string]. ConvertFrom-Json reads a date-shaped string ("2026-11-01T01:30:00-05:00")
+    # as a [DateTime] unless -DateKind String is given, which exists from PowerShell 7.5; an older host reads it as before, and its readers treat that [DateTime] as the JSON
+    # string it came from (JSON has no date type).
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { return ($Text | ConvertFrom-Json -DateKind String -ErrorAction Stop) }
+    $Text | ConvertFrom-Json -ErrorAction Stop
+}
+
 function Get-VenueSupplementarySpecSkip {
     <#
     .SYNOPSIS
@@ -908,16 +917,22 @@ function Get-VenueSupplementarySpecSkip {
     param([Parameter(Mandatory)][string]$SpecPath, [string]$Backend = '', [AllowNull()][string]$SpecText = $null)
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5): -SpecText is the text the caller planned the leg from (the bytes its child is bound to); given, the file is never read again
     $spec = $null
-    try { $spec = $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) }) | ConvertFrom-Json -ErrorAction Stop } catch { return 'SPEC_UNREADABLE' }
+    try { $spec = ConvertFrom-VenueLegSpecText -Text $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) }) } catch { return 'SPEC_UNREADABLE' }
     $backends = @($spec.backends | Where-Object { $_ })
     $b = $(if ($Backend) { $Backend } elseif ($backends.Count -gt 0) { [string]$backends[0] } else { '' })
-    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 A8; r1 adversary A2 on d3a2d9e5): membership stays ORDINAL. The leg writes the backend it is handed into its receipt
-    # verbatim and the receipt validator binds it to the committed spec's backends ordinally (DualVenueRunner.psm1 LEG_SPEC_MISMATCH), so a backend that matches only when
-    # letter case is ignored (cpu against a spec's ["CPU"]) can never yield valid evidence and takes no claim or probe. The chain hands this helper the canonical spelling
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 A8; r1 adversary A2 on d3a2d9e5): membership is the RECEIPT's. The leg writes the backend it is handed into its receipt
+    # verbatim and the receipt validator binds it to the committed spec's backends case-sensitively (DualVenueRunner.psm1 LEG_SPEC_MISMATCH), so a backend that matches only
+    # when letter case is ignored (cpu against a spec's ["CPU"]) can never yield valid evidence and takes no claim or probe. The chain hands this helper the canonical spelling
     # (Invoke-VenueChain.ps1 maps -Backend CPU to cpu before planning), which is what closed A8: a CPU chain is offered exactly where a cpu chain is.
-    # r1 continuation (adversary A1 on 671d374b): `-cnotcontains` was not ordinal. It converts the right side to each element's type (backends:[true] held 'cpu') and compares
-    # strings by culture, which ignores U+00AD (backends:["c" + U+00AD + "pu"] held 'cpu'). A member is now a STRING element equal to the backend byte for byte.
-    if ($backends.Count -gt 0 -and @($backends | Where-Object { $_ -is [string] -and [string]::Equals($_, [string]$b, [StringComparison]::Ordinal) }).Count -eq 0) { return 'BACKEND_NOT_IN_SPEC' }
+    # r1 continuation (adversary A1 on 671d374b): `-cnotcontains` converted the backend to each element's type, so backends:[true] held 'cpu' (the validator's [string] reads "True").
+    # r3 (adversary pass 5 A1 on 91cbc8d2): the r1 ordinal rule then refused what the validator binds (backends:["c" + U+00AD + "pu"] with cpu). The test is now the validator's
+    # own function, DualVenueRunner.psm1 Test-DvLegSpecBackend (one function, never a copy), so the offer and the binding can never disagree.
+    if ($backends.Count -gt 0) {
+        if (-not (Get-Command -Name Test-DvLegSpecBackend -ErrorAction SilentlyContinue)) {
+            Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1') -Function Test-DvLegSpecBackend -DisableNameChecking
+        }
+        if (-not (Test-DvLegSpecBackend -Spec $spec -Backend $b)) { return 'BACKEND_NOT_IN_SPEC' }
+    }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary -and $b) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     if ($null -eq $block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
@@ -930,9 +945,12 @@ function Get-VenueSupplementarySpecSkip {
     # runtime data the grader owns (an ordered op on a metric the job writes as text fails there exactly as it did on base, and as an acceptance criterion does).
     # Pass 4 (adversary A1 on 0aa9073e): ConvertFrom-Json reads a date-shaped string as [DateTime], so eq|ne refuse only a non-scalar (null, an object, a list) and
     # never list the scalar types.
+    # r3 (adversary pass 5 A2 on 91cbc8d2): likewise a date-shaped METRIC name ("2026-11-01T01:30:00-05:00") is a JSON string. ConvertFrom-VenueLegSpecText keeps it a [string]
+    # where the host can, and a [DateTime] / [DateTimeOffset] read on an older host is the JSON string it came from (DualVenueRunner.psm1 reads both as a JSON string the same way).
     foreach ($c in @($block.Value)) {
         $m = $c.PSObject.Properties['metric']; $o = $c.PSObject.Properties['op']; $v = $c.PSObject.Properties['value']
-        if ($null -eq $m -or $m.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v -or $null -eq $v.Value) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+        $mIsString = ($null -ne $m -and ($m.Value -is [string] -or $m.Value -is [datetime] -or $m.Value -is [datetimeoffset]))
+        if (-not $mIsString -or [string]::IsNullOrWhiteSpace([string]$m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v -or $null -eq $v.Value) { return 'NO_SUPPLEMENTARY_CRITERIA' }
         $num = ($v.Value -is [int] -or $v.Value -is [long] -or $v.Value -is [double] -or $v.Value -is [decimal] -or $v.Value -is [System.Numerics.BigInteger])
         # [Array]::IndexOf compares strings ordinally (-cin would compare by culture, as A1 found for the backend)
         if ([Array]::IndexOf([string[]]@('gt', 'ge', 'lt', 'le'), [string]$o.Value) -ge 0) { if (-not $num) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
