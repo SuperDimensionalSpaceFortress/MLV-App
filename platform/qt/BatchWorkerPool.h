@@ -58,6 +58,19 @@ public:
      * is signaled, so settled = no active process AND every handle signaled (Windows); elsewhere only the first
      * (public for tests). */
     static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
+    /* r7 (adversary 1159b71c A2): the release rule. A tree whose kill census did not end whole (censusLost) is never
+     * gone: a member it left out may still run. It is held, like a tree whose accounting cannot be read (treeAlive), and
+     * stopAndWaitAll reports it not exited. Otherwise treeSettled decides (public for tests). */
+    static bool treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
+    /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
+     * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
+     * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold
+     * before the job is asked again with room for all (twice what it said it holds), at most censusReads reads. Returns
+     * true only when a read ended Whole and each of its pids was handed on. No read and no hold starts once spent(). */
+    enum class CensusRead { Whole, Short, Failed };
+    enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
+    static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
+                            const std::function<void( quint32 pid )> &hold, const std::function<bool()> &spent );
     /* What is left of one child's stopAndWaitAll wait once elapsedMs of it are spent: the child's process wait and its
      * tree wait share the one waitMs (public for tests). */
     static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );
@@ -124,6 +137,7 @@ private:
          * their pids, from the census (trackMembers). The slot waits for each handle to be signaled. */
         QVector<void*> members;
         QVector<quint32> memberPids;
+        bool censusLost = false; /* r7 (adversary 1159b71c A2): a kill census did not end whole; never confirmed gone */
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
@@ -134,7 +148,8 @@ private:
      * settle()/stopAndWaitAll probe while the job still counts an active process, trackMembers takes a census of the
      * job (JobObjectBasicProcessIdList) and holds a SYNCHRONIZE handle to each listed pid that OpenProcess opens and
      * IsProcessInJob confirms. The slot is given back only when the job counts no active process AND every held handle
-     * is signaled (treeSettled); stopAndWaitAll does the same inside its one waitMs per child.
+     * is signaled, and every kill census ended whole (treeGone); stopAndWaitAll does the same inside its one waitMs per
+     * child, and starts no census step once that wait is spent (takeCensus).
      * ACCEPTED RESIDUALS (documented, not defects of this rule; card BATCH-WORKER-POOL-HANDLE-MEMBERSHIP-1 closes them by
      * knowing members by handle from creation):
      *  (r1) a tree member created after the last census, which can leave the active count unseen by any census;
@@ -146,8 +161,8 @@ private:
      * Not new here, and not closed by it either: a member that had already left the active count before the first
      * census (it was exiting on its own when the kill came) is listed by no census; the base code did not wait for it
      * either. The same card closes it. */
-    static void killTree( Child &child );
-    static void trackMembers( Child &child );
+    static void killTree( Child &child, const std::function<bool()> &spent );
+    static bool trackMembers( Child &child, const std::function<bool()> &spent );
     static bool treeAlive( const Child &child );
     static void closeTree( Child &child );
     void settle( const QString &jobId );

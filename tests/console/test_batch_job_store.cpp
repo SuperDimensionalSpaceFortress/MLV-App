@@ -881,6 +881,113 @@ TEST(BatchWorkerPool, TheTreeWaitSharesOneDeadlineWithTheProcessWait)
     ASSERT_EQ(3000, BatchWorkerPool::treeWaitBudgetMs(3000, 0));
 }
 
+/* r7, adversary 1159b71c A2 (the json's input): the job answers ERROR_MORE_DATA to every read, each time holding one more
+ * process than the room it was given (64/65/64, 81/82/81, ...), and pid 9000, there before the first read, is in no
+ * slice. The census never ended whole, so it is lost, and a lost census never confirms the tree, even with no active
+ * process and every held handle signaled. Siblings: a Failed read is no census either; a Short read's pids are held
+ * before the job is asked again (nothing read is dropped); a huge NumberOfAssignedProcesses asks for no more than
+ * censusMaxCapacity. */
+TEST(BatchWorkerPool, ACensusThatNeverEndsWholeNeverConfirmsTheTree)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    int reads = 0;
+    QVector<quint32> held;
+    const auto hold = [&](quint32 pid) { held.append(pid); };
+    const auto never = []() { return false; };
+    const bool whole = BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            for (quint32 i = 0; i < capacity; ++i) pids.append(10000 + 4 * i);
+            assigned = capacity + 1;
+            return R::Short;
+        },
+        hold, never);
+    ASSERT_TRUE(!whole);
+    ASSERT_EQ((int)BatchWorkerPool::censusReads, reads);
+    ASSERT_TRUE(!held.contains(9000));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(true, false, QVector<void*>()));
+    ASSERT_TRUE(BatchWorkerPool::treeGone(false, false, QVector<void*>()));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, true, QVector<void*>()));
+
+    held.clear();
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &, quint32 &) { return R::Failed; }, hold, never));
+
+    held.clear();
+    reads = 0;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            assigned = 65;
+            if (capacity < 65)
+            {
+                for (quint32 i = 0; i < capacity; ++i) pids.append(10000 + 4 * i);
+                return R::Short;
+            }
+            for (quint32 i = 0; i < 65; ++i) pids.append(10000 + 4 * i);
+            return R::Whole;
+        },
+        hold, never));
+    ASSERT_EQ(2, reads);
+    ASSERT_EQ(64 + 65, held.size());
+
+    quint32 largest = 0;
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &, quint32 &assigned) {
+            largest = qMax(largest, capacity);
+            assigned = 0xFFFFFFFFu;
+            return R::Short;
+        },
+        hold, never));
+    ASSERT_TRUE(largest <= (quint32)BatchWorkerPool::censusMaxCapacity);
+}
+
+/* r7, adversary 1159b71c A1 (the json's input): stopAndWaitAll(3000), the root confirmed at 2900 ms, the census read
+ * starts at 2999 ms and returns at 3025 ms listing unheld pid 9000. The wait is spent, so no hold (OpenProcess) starts,
+ * and the census does not count as whole. TB-01 sweep: a census of one whole read listing n pids (n = 1, 2, 4), started
+ * at every ms from 2900 to 3100 in 5 ms steps, with read durations 0, 1, 10, 25, 50 and 100 ms and hold durations 0 and
+ * 5 ms: no read and no hold ever starts at or after the 3000 ms deadline, and the census is whole exactly when every
+ * step started before it. */
+TEST(BatchWorkerPool, NoCensusStepStartsOnceTheSharedWaitIsSpent)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    qint64 now = 2999;
+    int holds = 0;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    const bool whole = BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) { now = 3025; pids.append(9000); assigned = 1; return R::Whole; },
+        [&](quint32) { ++holds; }, spent);
+    ASSERT_TRUE(!whole);
+    ASSERT_EQ(0, holds);
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int readMs : { 0, 1, 10, 25, 50, 100 })
+            for (int holdMs : { 0, 5 })
+                for (int n : { 1, 2, 4 })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    const bool sweptWhole = BatchWorkerPool::takeCensus(
+                        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                            if (now >= 3000) ++lateStarts;
+                            now += readMs;
+                            for (int i = 0; i < n; ++i) pids.append(9000 + 4 * i);
+                            assigned = n;
+                            return R::Whole;
+                        },
+                        [&](quint32) {
+                            if (now >= 3000) ++lateStarts;
+                            now += holdMs;
+                        },
+                        spent);
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(start < 3000 && start + readMs + (n - 1) * holdMs < 3000, sweptWhole);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 6 * 2 * 3, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles

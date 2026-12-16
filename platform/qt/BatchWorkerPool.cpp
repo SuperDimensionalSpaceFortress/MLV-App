@@ -107,7 +107,8 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         QElapsedTimer clock;
         clock.start();
         const auto elapsedMs = [&clock]() { return ( clock.nsecsElapsed() + 999999 ) / 1000000; }; /* whole ms, rounded up */
-        killTree( child );
+        /* r7 (adversary 1159b71c A1): the kill census is inside the same waitMs; one cut short is a lost census */
+        killTree( child, [&]() { return treeWaitBudgetMs( waitMs, elapsedMs() ) <= 0; } );
         process->kill();
         const int processLeftMs = treeWaitBudgetMs( waitMs, elapsedMs() );
         const bool procFinished = process->state() == QProcess::NotRunning
@@ -117,8 +118,8 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         const bool treeGone = waitForTree( waitMs, elapsedMs,
                                            [&child]( const std::function<bool()> &spent ) {
                                                const bool active = treeAlive( child );
-                                               if( active && !spent() ) trackMembers( child );
-                                               return !spent() && treeSettled( active, child.members );
+                                               if( active && !spent() ) trackMembers( child, spent );
+                                               return !spent() && treeGone( child.censusLost, active, child.members );
                                            },
                                            []( int ms ) { QThread::msleep( static_cast<unsigned long>( ms ) ); } );
         closeTree( child );
@@ -141,15 +142,18 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
     return allExited;
 }
 
-void BatchWorkerPool::killTree( Child &child )
+void BatchWorkerPool::killTree( Child &child, const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN
     /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: a handle to every listed process of the tree is taken while each
-     * still runs, so the slot can wait for each to be signaled (treeSettled). */
-    trackMembers( child );
+     * still runs, so the slot can wait for each to be signaled (treeSettled). r7 (adversary 1159b71c A2): a kill census
+     * that did not end whole may have left a member out, so the tree is never confirmed gone (treeGone). The kill
+     * itself is never skipped. */
+    if( !trackMembers( child, spent ) ) child.censusLost = true;
     /* 0xf291 is the exit code QProcess::kill uses, which QProcess reports as a crash exit */
     if( child.job ) TerminateJobObject( static_cast<HANDLE>( child.job ), 0xf291 );
 #else
+    Q_UNUSED( spent );
     /* The child leads its own group (main.cpp exitWithBatchParent). Before it does, it has started nothing. */
     if( child.pid > 1 ) ::kill( -child.pid, SIGKILL );
 #endif
@@ -173,60 +177,87 @@ bool BatchWorkerPool::treeAlive( const Child &child )
 #endif
 }
 
-void BatchWorkerPool::trackMembers( Child &child )
+bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
+                                  const std::function<void( quint32 pid )> &hold, const std::function<bool()> &spent )
+{
+    /* RED (r7, adversary 1159b71c A1/A2): the 1159b71c loop as it was, behind the seam: no spent() check, the capacity
+     * grows to what the job said plus 16, and a census that never ends whole is reported whole. */
+    Q_UNUSED( spent );
+    quint32 capacity = censusFirstCapacity;
+    QVector<quint32> pids;
+    for( int attempt = 0; attempt < censusReads; ++attempt )
+    {
+        pids.clear();
+        quint32 assigned = 0;
+        const CensusRead answer = read( capacity, pids, assigned );
+        if( answer == CensusRead::Failed ) return true;
+        for( quint32 pid : pids ) hold( pid );
+        if( answer == CensusRead::Whole ) return true;
+        capacity = assigned > capacity ? assigned + 16 : capacity * 2;
+    }
+    return true;
+}
+
+bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
 {
 #ifdef Q_OS_WIN
-    /* The job's census (nested jobs included). Each pid not yet held is opened and kept only when IsProcessInJob
-     * confirms it is still this job's (residual r2 in the header). Holding the handle keeps the pid from being reused.
-     * A short read (ERROR_MORE_DATA) still lists the pids that fit: those are held, and the job is asked again with
-     * room for all of it. Nothing here throws into a kill or a shutdown; what is held stays held. */
-    if( !child.job ) return;
+    /* The job's census (nested jobs included), through takeCensus. Each pid not yet held is opened and kept only when
+     * IsProcessInJob confirms it is still this job's (residual r2 in the header). Holding the handle keeps the pid from
+     * being reused. Nothing here throws into a kill or a shutdown; what is held stays held. Returns whether the census
+     * ended whole (r7, adversary 1159b71c A2). */
+    if( !child.job ) return true;
     HANDLE job = static_cast<HANDLE>( child.job );
+    const auto read = [job]( quint32 capacity, QVector<quint32> &pids, quint32 &assigned ) {
+        std::vector<char> buffer( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
+        auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
+        const bool whole = QueryInformationJobObject( job, JobObjectBasicProcessIdList, list,
+                                                      static_cast<DWORD>( buffer.size() ), nullptr ) != FALSE;
+        if( !whole && GetLastError() != ERROR_MORE_DATA ) return CensusRead::Failed;
+        for( DWORD i = 0; i < list->NumberOfProcessIdsInList && i < capacity; ++i )
+            pids.append( static_cast<quint32>( list->ProcessIdList[i] ) );
+        assigned = list->NumberOfAssignedProcesses;
+        return whole ? CensusRead::Whole : CensusRead::Short;
+    };
+    const auto hold = [&child, job]( quint32 pid ) {
+        if( child.memberPids.contains( pid ) ) return;
+        HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
+        if( !h ) return; /* its object is freed (already signaled), or residual r2 */
+        BOOL inJob = FALSE;
+        if( !IsProcessInJob( h, job, &inJob ) || !inJob )
+        {
+            CloseHandle( h ); /* the pid now names another process: residual r2 */
+            return;
+        }
+        try
+        {
+            child.members.append( h );
+        }
+        catch( ... )
+        {
+            CloseHandle( h );
+            throw;
+        }
+        child.memberPids.append( pid );
+    };
     try
     {
-        DWORD capacity = 64;
-        for( int attempt = 0; attempt < 4; ++attempt )
-        {
-            std::vector<char> buffer( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
-            auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
-            const bool whole = QueryInformationJobObject( job, JobObjectBasicProcessIdList, list,
-                                                          static_cast<DWORD>( buffer.size() ), nullptr ) != FALSE;
-            if( !whole && GetLastError() != ERROR_MORE_DATA ) return;
-            for( DWORD i = 0; i < list->NumberOfProcessIdsInList && i < capacity; ++i )
-            {
-                const quint32 pid = static_cast<quint32>( list->ProcessIdList[i] );
-                if( child.memberPids.contains( pid ) ) continue;
-                HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
-                if( !h ) continue; /* its object is freed (already signaled), or residual r2 */
-                BOOL inJob = FALSE;
-                if( !IsProcessInJob( h, job, &inJob ) || !inJob )
-                {
-                    CloseHandle( h ); /* the pid now names another process: residual r2 */
-                    continue;
-                }
-                try
-                {
-                    child.members.append( h );
-                }
-                catch( ... )
-                {
-                    CloseHandle( h );
-                    throw;
-                }
-                child.memberPids.append( pid );
-            }
-            if( whole ) return;
-            const DWORD needed = list->NumberOfAssignedProcesses;
-            capacity = needed > capacity ? needed + 16 : capacity * 2;
-        }
+        return takeCensus( read, hold, spent );
     }
     catch( ... )
     {
-        /* out of memory: the next census (settle() or stopAndWaitAll, while the job counts an active process) asks again */
+        return false; /* out of memory: a member may be left unheld, so this census is not whole */
     }
 #else
     Q_UNUSED( child );
+    Q_UNUSED( spent );
+    return true;
 #endif
+}
+
+bool BatchWorkerPool::treeGone( bool censusLost, bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
+{
+    Q_UNUSED( censusLost ); /* RED (r7, adversary 1159b71c A2): the 1159b71c rule, a lost census is not looked at */
+    return treeSettled( jobHasActiveProcesses, memberHandles );
 }
 
 bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
@@ -272,6 +303,7 @@ void BatchWorkerPool::closeTree( Child &child )
 #endif
     child.members.clear();
     child.memberPids.clear();
+    child.censusLost = false;
     child.job = nullptr;
     child.pid = 0;
 }
@@ -485,7 +517,7 @@ void BatchWorkerPool::stop( const QString &jobId )
     /* A console child ignores WM_CLOSE on Windows; kill is the only stop that always lands. A CDNG job
      * resumes from the frames already on disk (--resume), so nothing finished is lost. r6 (adversary b5b3d699 A3): the
      * whole tree, so a rendered export's encoder stops with it. */
-    killTree( it.value() );
+    killTree( it.value(), []() { return false; } ); /* no deadline here: the slot is held until the tree is gone */
     it.value().process->kill();
 }
 
@@ -551,7 +583,7 @@ void BatchWorkerPool::finish( const QString &jobId, int exitCode, QProcess::Exit
     it.value().exited = true;
     it.value().exitCode = exitCode;
     it.value().exitStatus = status;
-    killTree( it.value() ); /* r6 A3: a crashed child's encoder too; nothing it started outlives the job */
+    killTree( it.value(), []() { return false; } ); /* r6 A3: a crashed child's encoder too; nothing it started outlives the job */
     drainStdout( jobId, true );
     drainStderr( jobId, true );
     settle( jobId );
@@ -566,8 +598,8 @@ void BatchWorkerPool::settle( const QString &jobId )
      * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every census handle signaled, not only the job's
      * ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then. */
     const bool active = treeAlive( it.value() );
-    if( active ) trackMembers( it.value() );
-    if( !treeSettled( active, it.value().members ) )
+    if( active ) trackMembers( it.value(), []() { return false; } );
+    if( !treeGone( it.value().censusLost, active, it.value().members ) ) /* r7 (adversary 1159b71c A2) */
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;
