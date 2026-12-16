@@ -2544,6 +2544,22 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         self.assertIn("int left = JudgeAndLatch();", wait_for)
         self.assertNotIn("TicksPerMillisecond;", bound, "a truncating division of the wall remainder remains")
 
+    def test_vpgvp1_r8_f8a4916f_a1_a2_no_gate_wait_and_no_revival_after_a_give_up(self) -> None:
+        """adversary pass f8a4916f A1: the judge waited up to one more 50 ms slice for the gate AFTER a 50 ms task slice, so a waiter answered about 98 ms after an end.
+        A2: a worker paused inside its judgement (holding the gate) resumed after its caller had given up without the gate, checked only `expired`, read a wall clock
+        stepped back (both ends live again) and opened the file after its caller returned TIMEOUT. Structural rows (neither interleaving can be scheduled from a test: the
+        first needs a wall-clock step inside a slice, the second a step back while the worker is paused): the gate is only TRIED (no wait: a judge that cannot take it at
+        once judges on its own reading); inside the gate a give-up is checked before AND after the judgement, so a judgement that ran while its caller gave up is never
+        live again and never relabels the give-up."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
+        latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
+        self.assertIn("System.Threading.Monitor.TryEnter(gate)", latch)
+        self.assertNotRegex(bound, r"TryEnter\(gate,", "a judge still waits for the gate")
+        self.assertRegex(latch, r"TryEnter\(gate\)\) \{\s*try \{\s*if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
+                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ byWall = wall; expired = true; \}")
+
     def test_vpgvp1_r8_d91632bc_a1_a_worker_paused_inside_the_gate_never_holds_the_caller(self) -> None:
         """adversary pass d91632bc A1 (introduced by r8's lock): WaitFor took the gate with an unbounded lock, so a worker paused INSIDE its judgement (holding the gate)
         held the caller past both ends (bound 50 ms, wall end 3 s away, the worker paused 3.1 s). The gate is now taken for at most one wait slice; a caller that cannot
