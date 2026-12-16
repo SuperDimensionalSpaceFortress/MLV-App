@@ -840,6 +840,43 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
         self.assertNotIn("Cannot find drive", p.stdout + p.stderr)
 
+    def test_lease_batch_receipt_root_1_adv_a1_r5_a_trend_file_that_names_a_directory_is_refused(self) -> None:
+        # adversary r4b pass 5 A1 (introduced, major): the "must name a file" refusal ran on the CERTIFIED path, and the locality helper trims the trailing separator before it returns
+        # (DualVenueRunner.psm1 `$final.TrimEnd`), so GetFileName answered the directory's own name and `<state>\ls\` (an existing directory) reached BASELINE_PLAN, exit 0; a measured run then
+        # failed opening a directory for append. The spelling is judged on the RAW argument before any normalisation (both separators), and the identity on the certified target (an existing
+        # directory refuses, whatever the spelling: `<state>\ls`, `<state>\ls\.`). A path that does not exist yet and ends in a separator refuses by its spelling alone.
+        existing = self.state / "ls"
+        existing.mkdir(parents=True)
+        spellings = {
+            "existing-dir-backslash": str(existing) + "\\",
+            "existing-dir-forward-slash": str(existing).replace("\\", "/") + "/",
+            "existing-dir-mixed-trailing-slash": str(existing) + "/",
+            "existing-dir-doubled-separator": str(existing) + "\\\\",
+            "existing-dir-no-separator": str(existing),
+            "existing-dir-dot-leaf": str(existing) + "\\.",
+            "missing-dir-backslash": str(self.state / "not-yet") + "\\",
+            "missing-dir-forward-slash": str(self.state / "not-yet").replace("\\", "/") + "/",
+        }
+        for label, spelling in spellings.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+                self.assertIn("must name a file", p.stdout)
+                self.assertNotIn("BASELINE_PLAN", p.stdout)
+                self.assertEqual(self.chain_calls(), [])
+        self.assertFalse((self.state / "not-yet").exists())   # -WhatIf created nothing
+        # the guard does not over-refuse: a file (existing or not) beside that directory still plans
+        (self.state / "present.jsonl").write_text("", encoding="utf-8")
+        for label, spelling in {"existing-file": str(self.state / "present.jsonl"), "new-file-in-existing-dir": str(existing / "trend.jsonl")}.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("BASELINE_PLAN", p.stdout)
+
     # ---------------------------------------------------------------- the cap
     def test_total_wall_clock_cap_kills_a_chain_that_never_returns(self) -> None:
         t0 = time.monotonic()

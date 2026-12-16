@@ -198,6 +198,9 @@ $table = try { Read-DvVenueTable $tablePath } catch { Stop-Baseline 'USAGE' $_.E
 $venueEntry = $table.venues.PSObject.Properties[$Venue]
 if ($null -eq $venueEntry) { Stop-Baseline 'USAGE' "venues.json has no venue '$Venue'" }
 # The trend rows name receipt paths of owner-clip runs: they stay under a .claude-state directory, like the receipts themselves.
+# r5 (adversary r4b pass 5 A1): the trend file must name a FILE. The spelling is judged on the RAW argument, before any normalisation: the locality helper trims a trailing separator from the path it
+# returns, so a check on the certificate never sees one (`<state>\ls\` was certified as `<state>\ls` and planned). Both separators count. The identity is judged on the certified target below.
+if ($TrendFile.EndsWith('\') -or $TrendFile.EndsWith('/')) { Stop-Baseline 'USAGE' "-TrendFile must name a file (it ends in a separator): $TrendFile" }
 $trendCert = Test-DvLocalReceiptRoot -Path $TrendFile
 if (-not $trendCert) { Stop-Baseline 'USAGE' '-TrendFile must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
 # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A1 (adversary r11 A1): the trend file is a FILE-valued output, so the marker must be a DIRECTORY ancestor of it. Test-DvLocalReceiptRoot accepts any exact `.claude-state` segment, the
@@ -219,7 +222,7 @@ for ($anc = $trendParentCert; $anc; $anc = [IO.Path]::GetDirectoryName($anc)) {
     if (($ancAttr -band [IO.FileAttributes]::Directory) -eq 0) { Stop-Baseline 'USAGE' "-TrendFile has an ordinary FILE for an ancestor ('$anc'): the .claude-state it needs must be a directory" }
 }
 $trendLeaf = [IO.Path]::GetFileName($trendCert)
-if ([string]::IsNullOrEmpty($trendLeaf)) { Stop-Baseline 'USAGE' '-TrendFile must name a file (it ends in a separator)' }
+if ([string]::IsNullOrEmpty($trendLeaf)) { Stop-Baseline 'USAGE' "-TrendFile must name a file (it ends in a separator): $TrendFile" }
 $runDirCert = Test-DvLocalReceiptRoot -Path $RunDir
 if (-not $runDirCert) { Stop-Baseline 'USAGE' '-RunDir must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
 # r4 A2: write to the path that was certified. r2 (adversary pass 3 A2): the trend file is retained as the leaf UNDER THE PARENT THAT WAS CERTIFIED AND PROBED above, not as the full path certified earlier, so the directory
@@ -229,6 +232,15 @@ if (-not $runDirCert) { Stop-Baseline 'USAGE' '-RunDir must be a LOCAL path (no 
 # first argument and throws a raw DriveNotFound for a drive letter with no volume, which the locality helper admits (it rejects only a network drive).
 $trendFinal = Test-DvLocalReceiptRoot -Path ([IO.Path]::Combine($trendParentCert, $trendLeaf))
 if (-not $trendFinal -or -not [string]::Equals([IO.Path]::GetDirectoryName($trendFinal), $trendParentCert, [StringComparison]::OrdinalIgnoreCase)) { Stop-Baseline 'USAGE' '-TrendFile does not stay inside the directory that was judged (a link at the file name leads out of it): the rows are appended only where the .claude-state check ran' }
+# r5 (adversary r4b pass 5 A1): the identity. The certified target that already exists as a DIRECTORY (`<state>\ls`, `<state>\ls\.`, whatever the spelling) is refused: the rows would be appended to a directory.
+# Judged by the attribute read the ancestor walk uses, failing CLOSED (only a not-found answer is absence), not Test-Path, which resolves the PowerShell drive and answers $false for an unreadable target.
+$finalAttr = $null
+try { $finalAttr = [IO.File]::GetAttributes($trendFinal) }
+catch {
+    $finalErr = $_.Exception; if ($finalErr.InnerException) { $finalErr = $finalErr.InnerException }
+    if (-not ($finalErr -is [IO.FileNotFoundException] -or $finalErr -is [IO.DirectoryNotFoundException])) { Stop-Baseline 'USAGE' "-TrendFile cannot be judged ('$trendFinal': $($finalErr.GetType().Name)): its attributes cannot be read, so it is not admitted" }
+}
+if ($null -ne $finalAttr -and ($finalAttr -band [IO.FileAttributes]::Directory) -ne 0) { Stop-Baseline 'USAGE' "-TrendFile must name a file ('$trendFinal' is an existing directory)" }
 $TrendFile = $trendFinal; $RunDir = $runDirCert
 
 $legs = [System.Collections.Generic.List[object]]::new()
