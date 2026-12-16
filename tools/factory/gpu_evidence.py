@@ -26,6 +26,10 @@ HEX = re.compile('[0-9a-f]{64}')
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 
 
+def _is_strict_int(value):
+    return type(value) is int
+
+
 def affected(paths):
     cases = set()
     for path in paths:
@@ -33,12 +37,15 @@ def affected(paths):
         if p in ('tools/build-release.ps1', 'tools/install-qtprofileplatform.ps1', 'tools/open-qtplatformholds.ps1'):
             cases.add('preview')
             continue
+        if p.startswith('pixel_maps/') and p.endswith('.fpm'):
+            cases.update(('mesh', 'export', 'preview'))
+            continue
         if not p.startswith(('src/', 'platform/qt/', 'tools/gpu/', 'tools/profiling/',
                              'tools/factory/', 'tests/pipeline/')):
             continue
         if not p.endswith(('.c', '.cc', '.cpp', '.cxx', '.inc', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
                            '.vert', '.comp', '.cl', '.inl', '.pri', '.ps1', '.py', '.psm1', '.pro', '.marxml',
-                           '.map', '.ui', '.qrc')):
+                           '.map', '.ui', '.qrc', '.fpm')):
             continue
         if p.startswith('platform/qt/') and p.endswith(('.pri', '.pro')):
             cases.update(('mesh', 'export', 'preview'))
@@ -56,21 +63,23 @@ def affected(paths):
         if re.search('export|batch|receipt|dng|lj92|codec|compression', p):
             cases.add('export')
         if re.search('playback|mainwindow|render|texture|viewport|display|frame|scheduler|'
-                     'prefetch|glcompute|shader|gpu|preview|slider|'
-                     'decodeworker|stretchfactors|graphicszoomview|run-release-gui-smoke|'
-                     'gui-smoke-process-boundary|invoke-venuebaseline', p):
+                     'prefetch|glcompute|shader|gpu|preview|slider|curves|huevsdiagram|'
+                     'receiptsettings|decodeworker|stretchfactors|graphicszoomview|'
+                     'run-release-gui-smoke|gui-smoke-process-boundary|invoke-venuebaseline', p):
             cases.add('preview')
     return sorted(cases)
 
 
 def profile_ok(p, gpu, sha, compressed, max_ms=None):
     require(p['build_id'] == p['machineFingerprint']['build_sha'] == sha and
-            p['frame_count'] == len(p['frames']) == 16, 'profile identity')
+            _is_strict_int(p['frame_count']) and p['frame_count'] == len(p['frames']) == 16, 'profile identity')
     for key in ('attempted', 'replaced', 'trusted', 'skipped'):
         expected = 16 if (gpu != (key == 'skipped')) else 0
-        require(p['gpu_export_' + key + '_frames'] == expected, key + ' count')
+        val = p['gpu_export_' + key + '_frames']
+        require(_is_strict_int(val) and val == expected, key + ' count')
     for i, r in enumerate(p['frames']):
-        require(r['frame_index'] == i and r['success'] is True and r['gpu_export_rc'] == 0 and
+        require(_is_strict_int(r['frame_index']) and r['frame_index'] == i and
+                r['success'] is True and _is_strict_int(r['gpu_export_rc']) and r['gpu_export_rc'] == 0 and
                 r['raw_output_state'] == ('compressed_raw' if compressed else 'uncompressed_raw') and
                 all(r['gpu_export_' + k] is gpu for k in ('attempted', 'replaced', 'trusted')),
                 'wrong backend frame ' + str(i))
@@ -92,7 +101,8 @@ def fixture(folder, binding, attempt=None):
                        dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper())
     actual_id = dict(data['identity'])
     if attempt is not None:
-        require(actual_id.pop('attempt', None) == attempt, 'wrong attempt')
+        actual_attempt = actual_id.pop('attempt', None)
+        require(_is_strict_int(actual_attempt) and actual_attempt == attempt, 'wrong attempt')
     require(actual_id == expected_id, 'build or host')
     expected = {'amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')}
     expected.update(('amaze-uncompressed-saved', 'mean-lossless-saved', 'mean-uncompressed-saved'))
@@ -132,9 +142,11 @@ def fixture(folder, binding, attempt=None):
 
 
 def check_mesh(log):
-    require(log.count('[dll_test] factory mesh 20 byte-identical repeats PASS') == 1 and
-            re.search(r'\[dll_test\] RESULT: PASS\s*$', log, re.M) is not None and
-            log.count('[dll_test] RESULT: PASS') == 1 and 'RESULT: FAIL' not in log, 'mesh harness')
+    lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
+    require(bool(lines) and log.count('[dll_test] factory mesh 20 byte-identical repeats PASS') == 1 and
+            re.fullmatch(r'\[dll_test\] RESULT: PASS(?:\s+\([^)\r\n]*\))?', lines[-1]) is not None and
+            sum(1 for ln in lines if '[dll_test] RESULT: PASS' in ln) == 1 and
+            'RESULT: FAIL' not in log, 'mesh harness')
     rows = [r for r in log.splitlines() if r.startswith('repeat 1920 x 512 hint=')]
     require(len(rows) == 3, 'mesh case count')
     for hint in range(3):
@@ -227,9 +239,10 @@ def check_modules(folder, binding, plan, row):
     app = gui['inputBindings']['executable']
     start, seen, end = (datetime.fromisoformat(s.replace('Z', '+00:00'))
                         for s in (process['startedAtUtc'], modules['observedUtc'], process['endedAtUtc']))
-    if 'exitedAtUtc' in process:
-        exited = datetime.fromisoformat(process['exitedAtUtc'].replace('Z', '+00:00'))
-        end = min(end, exited)
+    for exit_key in ('exitedAtUtc', 'exitObservedAtUtc'):
+        if exit_key in process:
+            exited = datetime.fromisoformat(process[exit_key].replace('Z', '+00:00'))
+            end = min(end, exited)
     validation = gui['validation']
     presented = validation.get('presentedFrames')
     require(type(presented) is int and presented >= row['frames'], 'insufficient presented frames')
@@ -243,6 +256,11 @@ def check_modules(folder, binding, plan, row):
         observed_scale = gui.get('log', {}).get('summary', {}).get('scale_active_last')
     if observed_scale is not None:
         require(observed_scale == row['actual_scale'], 'preview receipt scale mismatch')
+    capture_image = gui.get('screenshot', {}).get('capture', {}).get('image')
+    if isinstance(capture_image, dict) and 'display_hash' in row:
+        require(capture_image.get('sha256') == row['display_hash'], 'preview receipt screenshot hash mismatch')
+        require(capture_image.get('width') == row['display_width']
+                and capture_image.get('height') == row['display_height'], 'preview receipt screenshot dimensions mismatch')
     if 'displayWidth' in validation or 'displayHeight' in validation:
         require(validation.get('displayWidth') == row['display_width']
                 and validation.get('displayHeight') == row['display_height'], 'preview receipt dimensions mismatch')
@@ -250,6 +268,8 @@ def check_modules(folder, binding, plan, row):
         require(validation['displayHash'] == row['display_hash'], 'preview receipt hash mismatch')
     if 'trace' in validation:
         require(validation['trace'] == row['trace'], 'preview receipt trace mismatch')
+    if 'display_hash' in row:
+        require('displayHash' in validation or isinstance(capture_image, dict), 'missing preview image attestation')
     require(validation['ok'] is True and process['exitCode'] == 0 and not process['timedOut']
             and process['id'] == modules['pid'] > 0 and start <= seen <= end
             and modules['binding'] == digest(folder / 'binding.json')
@@ -358,6 +378,8 @@ def assess(plan, folder):
     terminal = folder / 'result.json'
     baseline = folder / 'venue-baseline.json'
     if not terminal.is_file():
+        if any((folder / name).exists() for name in ('mesh.log', 'oracles.log', 'mesh-run.json')):
+            return 'reconcile', 'occupied mesh request'
         if baseline.is_file():
             summary = json.loads(baseline.read_text(encoding='utf-8-sig'))
             if any(c.get('timedOut') and c.get('killAttempted') and not c.get('terminationConfirmed')
@@ -383,9 +405,9 @@ def assess(plan, folder):
         elif summary.get('reason') != 'AGENT_BUSY':
             require(False, 'missing venue baseline sourceCommit')
         if summary.get('runDir'):
-            if result.get('runDir') and summary['runDir'] != result['runDir']:
+            if Path(summary['runDir']).resolve() != folder.resolve():
                 return 'reconcile', 'venue baseline runDir mismatch'
-            if not result.get('runDir') and Path(summary['runDir']).resolve() != folder.resolve():
+            if result.get('runDir') and summary['runDir'] != result['runDir']:
                 return 'reconcile', 'venue baseline runDir mismatch'
         if summary.get('startedUtc') and result.get('startedAtUtc'):
             s_start = datetime.fromisoformat(summary['startedUtc'].replace('Z', '+00:00'))
@@ -413,6 +435,8 @@ def assess(plan, folder):
     else:
         summary = None
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
+        if summary is not None and (summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0):
+            return 'reconcile', 'baseline disagrees with non-measurement status'
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
@@ -463,13 +487,17 @@ def decision(plan, folder):
 
 
 def plan_for(sha, paths, host, attempt=1):
-    require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3), 'request')
+    require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and _is_strict_int(attempt) and attempt in (1, 2, 3), 'request')
     return dict(source=sha, host=host, attempt=attempt, cases=affected(paths))
 
 
 def publish(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError('reparse point target: ' + str(path))
     tmp = path.with_suffix('.tmp')
+    if tmp.is_symlink():
+        raise ValueError('reparse point temp: ' + str(tmp))
     tmp.write_text(json.dumps(value, indent=2) + '\n')
     tmp.replace(path)
 
@@ -503,6 +531,8 @@ def scan(state, repo, before, head):
                 if 'preview' in plan['cases'] and ref.is_file():
                     path.parent.mkdir(parents=True, exist_ok=True)
                     copy = path.parent / ref.name
+                    if copy.is_symlink():
+                        raise ValueError('reparse point target: ' + str(copy))
                     copy.write_bytes(ref.read_bytes())
                     plan['reference_sha256'] = digest(copy)
                 publish(path, plan)
@@ -572,7 +602,7 @@ def work(state):
         try:
             plan = json.loads(path.read_text())
             sha, host, attempt = plan['source'], plan['host'], plan['attempt']
-            require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3)
+            require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and _is_strict_int(attempt) and attempt in (1, 2, 3)
                     and folder == state / sha / host / str(attempt) and plan['cases']
                     and set(plan['cases']) <= {'mesh', 'export', 'preview'}, 'bad queue record')
             # A queued retry can outlive the evidence that justified it. Reassess

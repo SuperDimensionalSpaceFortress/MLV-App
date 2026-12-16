@@ -100,7 +100,9 @@ def main():
     require(shutil.disk_usage(root.parent).free > 24 * 1024**3, 'projected disk floor')
     require((app.parent / 'platforms/qwindows.dll').is_file(), 'missing Windows platform plugin')
     root.mkdir()
-    shutil.copyfile(args.clip, root / 'input.MLV')
+    staged_clip = root / 'input.MLV'
+    shutil.copyfile(args.clip, staged_clip)
+    require(digest(staged_clip) == CLIP, 'staged clip digest mismatch')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('MLVAPP_', 'QT_'))}
     env.update(QT_OPENGL='desktop', QT_QPA_PLATFORM='windows', QT_PLUGIN_PATH=str(app.parent),
                QT_QPA_PLATFORM_PLUGIN_PATH=str(app.parent / 'platforms'),

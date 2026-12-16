@@ -67,8 +67,10 @@ def read_tags(path):
     require(len(tags) == 3, 'missing DNG exposure, white balance or geometry')
     require(strip_offsets and strip_counts and len(strip_offsets) == len(strip_counts),
             'missing DNG image strips')
+    ifd_end = table + 2 + 12 * count + 4
     for off, cnt in zip(strip_offsets, strip_counts):
-        require(cnt > 0 and off + cnt <= file_size, 'truncated DNG image strip')
+        require(cnt > 0 and off >= 8 and off + cnt <= file_size
+                and not (off < ifd_end and off + cnt > table), 'truncated DNG image strip')
     return tags
 
 
