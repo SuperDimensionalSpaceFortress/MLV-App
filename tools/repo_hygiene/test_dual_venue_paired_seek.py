@@ -20,7 +20,7 @@ import zlib
 from pathlib import Path
 
 from tools.repo_hygiene.test_dual_venue_evidence import DV, GRADE_CORPUS_LEGS, STUB_GENERATOR, RunnerHarness, requires_windows_pwsh, run_pwsh
-from tools.repo_hygiene.test_leg_play_seconds_within_clip import KNOWN_CLIP_PLAYED_FRAMES, KNOWN_CLIP_SOURCE, seek_frames_outside_clip
+from tools.repo_hygiene.test_leg_play_seconds_within_clip import KNOWN_CLIP_PLAYED_FRAMES, clip_seconds, seek_frames_outside_clip, window_overruns_clip
 from tools.repo_hygiene.test_playback_attr_3_cuda_behaviour import ATTRIBUTION_GENERATOR, MODULE, _run_pwsh_file, requires_pwsh
 
 PARAMS_ANCHOR = "$AutomationSettingsDir,$GpuPreLaunches)"
@@ -1862,8 +1862,9 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 expected = dict(source, legId=path.stem, card="LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1", clipId=clip, playSeconds=play_seconds, generatorArgs=gen_args,
                                 look=dict(source["look"], pairedSeekFrames=frames))
                 self.assertEqual(spec, expected, "legId, card, clipId, look.pairedSeekFrames (and a 59.94 fps clip's conform arm and window) are the only differences")
-                clip_frames, clip_fps = KNOWN_CLIP_SOURCE[clip]
-                self.assertLessEqual(spec["playSeconds"], clip_frames / clip_fps, "the window fits the clip (adversary A1)")
+                # r2 (pass 3 A2): the window is bounded by what the gate counts (every part), not by KNOWN_CLIP_SOURCE's first-part header frames
+                self.assertLessEqual(spec["playSeconds"], clip_seconds(clip), "the window fits the clip (adversary A1)")
+                self.assertIsNone(window_overruns_clip(spec))
                 self.assertLess(max(frames), KNOWN_CLIP_PLAYED_FRAMES[clip], "every seek frame is a frame the app loads (adversary A2; pass 2 A1)")
                 self.assertIsNone(seek_frames_outside_clip(spec))
                 self.assertEqual(list(spec), list(source), "the source's keys in the source's order")

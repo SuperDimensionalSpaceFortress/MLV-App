@@ -9013,7 +9013,9 @@ class LegSpecSchemaTests(unittest.TestCase):
         self.schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
 
     def test_the_shipped_legs_validate_and_cover_speed_and_look(self) -> None:
-        legs = sorted((DV / "legs").glob("*.json"))
+        # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r2 (adversary pass 3 A1): every spec FILE under legs/, nested folders included (the runner binds any
+        # committed blob there), so a nested `Look` / `PairedSeekFrames` spelling meets the schema's additionalProperties refusal too
+        legs = sorted(p for p in (DV / "legs").rglob("*.json") if p.is_file())
         self.assertGreaterEqual(len(legs), 2)
         types = set()
         for path in legs:
@@ -9480,7 +9482,9 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(venues["roles"][twin["card"]], venues["roles"][source["card"]], "a twin plays the role of the source it twins")
 
     def test_the_hand_listed_shipped_legs_are_exactly_the_legs_directory(self) -> None:
-        self.assertEqual(sorted(SHIPPED_LEGS), sorted("legs/" + p.name for p in (DV / "legs").glob("*.json")), "SHIPPED_LEGS drifted from the legs/ directory")
+        # r2 (adversary pass 3 A1): nested spec files count too, so a spec under legs/<sub>/ cannot ship without a hand-listed row
+        on_disk = sorted("legs/" + p.relative_to(DV / "legs").as_posix() for p in (DV / "legs").rglob("*.json") if p.is_file())
+        self.assertEqual(sorted(SHIPPED_LEGS), on_disk, "SHIPPED_LEGS drifted from the legs/ directory")
 
     def test_every_non_classic_leg_gates_on_the_flavor_the_app_reports_having_applied(self) -> None:
         """LOOK-ASSIST-FLAVORS-2 landed the flavor reader, so a cinematic leg may ship (VENUE-CINEMATIC-SPEC-1). What it may not do is PASS while the app

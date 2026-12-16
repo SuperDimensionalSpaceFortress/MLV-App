@@ -16,12 +16,24 @@ KNOWN LENGTHS are frame counts at the header fps, taken from the facts the repo 
 test_playback_clip_length_gate.py (test_a_conformed_high_frame_rate_clip_is_gated_in_source_seconds_at_its_native_fps:
 "969 frames at 59.94 fps (M16-1456's shape) ... 1667 frames (M16-1457's)"). No footage is read. A clip with no
 tracked length is SKIPPED and named in the output; a length is never invented.
+
+LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r2 (adversary pass 3 A1, A2, A4, A8): the guards read a spec the way the runner does
+and bound it by what the gate counts. (1) Keys: Invoke-VenueLeg.ps1 reads the spec with PowerShell ConvertFrom-Json and
+PSObject property access, which bind names case-insensitively (`Look.PairedSeekFrames` IS look.pairedSeekFrames) and
+refuse keys that differ only by case; spec_get does the same, and a case-duplicate key is flagged. (2) Window: the gate
+sums every part of a spanned clip (gui-smoke-length-gate.ps1:195-243, compared at :321/:335), so the window is bounded by
+KNOWN_CLIP_PLAYED_FRAMES (two-part M16-1457: 2859 frames = 47.70 s), not by the first part's 1667 header frames.
+(3) playSeconds: Invoke-VenueLeg.ps1:337-338 defaults it to 25 and runs [int] on it (half to even, a numeric string
+converts), so the guard judges that integer; a value [int] cannot convert is flagged. (4) The inventory is files only.
 """
 
 from __future__ import annotations
 
 import json
+import random
+import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,65 +47,136 @@ KNOWN_CLIP_SOURCE = {
 }
 
 
-def clip_seconds(clip_id: str) -> float:
-    frames, fps = KNOWN_CLIP_SOURCE[clip_id]
-    return frames / fps
-
-
-def start_offset_seconds(spec: dict) -> float:
-    """Seconds of footage skipped before Play, when the spec names a start frame (none does today)."""
-    start = (spec.get("generatorArgs") or {}).get("startFrame")
-    if isinstance(start, int) and not isinstance(start, bool) and start > 0 and spec["clipId"] in KNOWN_CLIP_SOURCE:
-        return start / KNOWN_CLIP_SOURCE[spec["clipId"]][1]
-    return 0.0
-
-
-def window_overruns_clip(spec: dict) -> str | None:
-    """A message when the spec's play window exceeds the footage left in its clip, else None (unknown clip -> None)."""
-    clip_id = spec.get("clipId")
-    if clip_id not in KNOWN_CLIP_SOURCE:
-        return None
-    remaining = clip_seconds(clip_id) - start_offset_seconds(spec)
-    window = spec["playSeconds"]
-    if window > remaining + 1e-9:
-        return (f"{spec.get('legId')}: playSeconds={window} exceeds the {remaining:.2f} s of {clip_id} "
-                f"({KNOWN_CLIP_SOURCE[clip_id][0]} frames at {KNOWN_CLIP_SOURCE[clip_id][1]} fps); "
-                f"the app refuses it CLIP_TOO_SHORT before Play")
-    return None
-
-
-# clipId -> the frames the APP loads and can seek to (every part of a spanned clip), as the repo pins them. A listed seek is checked against the app's own
-# loaded frame count (MainWindow), not the first part's header: two-part M16-1457 is 1667 header frames but 2859 played (test_playback_clip_length_gate.py:212
-# "counted 1671 frames where the app plays 2859", :949 total_frames=2859). M16-1456 has no pinned whole-clip count, so its one pinned length (969) stands:
-# conservative, never invented.
+# clipId -> the frames the APP loads and can seek to, and the frames the clip-length gate counts: every part of a spanned clip, as the repo pins them. Both
+# the listed seeks and the play window are bounded by this count, not by the first part's header: two-part M16-1457 is 1667 header frames but 2859 played
+# (test_playback_clip_length_gate.py:212 "counted 1671 frames where the app plays 2859", :949 total_frames=2859; gui-smoke-length-gate.ps1:195-243 sums
+# every probed part). M16-1456 has no pinned whole-clip count, so its one pinned length (969) stands: conservative, never invented.
 KNOWN_CLIP_PLAYED_FRAMES = {
     "M16-1243": 937,    # test_playback_clip_length_gate.py:177 (937 VIDF blocks are indexed)
     "M16-1456": 969,    # the only pinned length (KNOWN_CLIP_SOURCE)
     "M16-1457": 2859,   # test_playback_clip_length_gate.py:212 and :949
 }
 
+# Invoke-VenueLeg.ps1:337: a spec with no playSeconds plays 25 s.
+RUNNER_DEFAULT_PLAY_SECONDS = 25
+_INT32_MAX = 2**31 - 1
+
+
+class AmbiguousKey(ValueError):
+    """Two keys of one JSON object differ only by case; PowerShell ConvertFrom-Json refuses the spec ("keys with different casing")."""
+
+
+def spec_get(obj: object, key: str, default: object = None) -> object:
+    """Read `key` of a JSON object as the runner does: PowerShell binds property names case-insensitively, so `Look` and `PAIREDSEEKFRAMES` are look
+    and pairedSeekFrames. Raises AmbiguousKey when two keys match (the runner's ConvertFrom-Json refuses such a spec). A non-object reads as `default`."""
+    if not isinstance(obj, dict):
+        return default
+    hits = [k for k in obj if isinstance(k, str) and k.lower() == key.lower()]
+    if len(hits) > 1:
+        raise AmbiguousKey(f"keys {sorted(hits)} differ only by case (ConvertFrom-Json refuses the spec)")
+    return obj[hits[0]] if hits else default
+
+
+def _leg_name(spec: dict) -> object:
+    try:
+        return spec_get(spec, "legId")
+    except AmbiguousKey:
+        return "?"
+
+
+def clip_seconds(clip_id: str) -> float:
+    """The seconds the clip-length gate counts: every part's frames at the clip's native fps."""
+    return KNOWN_CLIP_PLAYED_FRAMES[clip_id] / KNOWN_CLIP_SOURCE[clip_id][1]
+
+
+def start_offset_seconds(spec: dict) -> float:
+    """Seconds of footage skipped before Play, when the spec names a start frame (none does today)."""
+    start = spec_get(spec_get(spec, "generatorArgs"), "startFrame")
+    clip_id = spec_get(spec, "clipId")
+    if isinstance(start, int) and not isinstance(start, bool) and start > 0 and clip_id in KNOWN_CLIP_SOURCE:
+        return start / KNOWN_CLIP_SOURCE[clip_id][1]
+    return 0.0
+
+
+def play_seconds_as_run(spec: dict) -> int | None:
+    """The whole seconds the runner plays: Invoke-VenueLeg.ps1:337-338 defaults to 25 and runs [int] on the value, which rounds half to even (Python's
+    round does too) and converts a numeric string. None when [int] cannot convert it (the runner throws)."""
+    raw = spec_get(spec, "playSeconds", RUNNER_DEFAULT_PLAY_SECONDS)
+    if isinstance(raw, bool):
+        return int(raw)
+    if isinstance(raw, str):
+        try:
+            raw = float(raw.strip())
+        except ValueError:
+            return None
+    if isinstance(raw, int):
+        return raw if abs(raw) <= _INT32_MAX else None
+    if isinstance(raw, float):
+        if raw != raw or raw in (float("inf"), float("-inf")):
+            return None
+        value = round(raw)
+        return value if abs(value) <= _INT32_MAX else None
+    return None
+
+
+def window_overruns_clip(spec: dict) -> str | None:
+    """A message when the spec's play window exceeds the footage left in its clip, else None (unknown clip -> None)."""
+    try:
+        clip_id = spec_get(spec, "clipId")
+        if clip_id not in KNOWN_CLIP_SOURCE:
+            return None
+        window = play_seconds_as_run(spec)
+        if window is None:
+            return (f"{_leg_name(spec)}: playSeconds={spec_get(spec, 'playSeconds')!r} is not a number the runner's [int] converts "
+                    f"(Invoke-VenueLeg.ps1:338 throws)")
+        remaining = clip_seconds(clip_id) - start_offset_seconds(spec)
+    except AmbiguousKey as exc:
+        return f"{_leg_name(spec)}: {exc}"
+    if window > remaining + 1e-9:
+        return (f"{_leg_name(spec)}: playSeconds={window} exceeds the {remaining:.2f} s of {clip_id} "
+                f"({KNOWN_CLIP_PLAYED_FRAMES[clip_id]} frames at {KNOWN_CLIP_SOURCE[clip_id][1]} fps, every part); "
+                f"the app refuses it CLIP_TOO_SHORT before Play")
+    return None
+
+
+def listed_seek_frames(spec: dict) -> list:
+    """look.pairedSeekFrames as the runner reads it (case-insensitive keys; PowerShell's @() makes a bare value a one-element list). Raises AmbiguousKey."""
+    frames = spec_get(spec_get(spec, "look"), "pairedSeekFrames")
+    if frames is None:
+        return []
+    return frames if isinstance(frames, list) else [frames]
+
 
 def seek_frames_outside_clip(spec: dict) -> str | None:
     """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r1 (adversary A2): a message when a listed look.pairedSeekFrames target is not a frame of the clip (not an int,
     negative, or >= the frames the app loads, KNOWN_CLIP_PLAYED_FRAMES), else None. The app refuses such a target before the measured Play
     (SEEK_FRAME_OUT_OF_RANGE), and the schema, the play-window guard above and the seek shape refusal all admit it. An unknown clip, or a spec with no list,
-    is None (never guessed). r1 pass 2 (A1): checked against the app's loaded count, so frame 1667 of two-part M16-1457 is admitted."""
-    clip_id = spec.get("clipId")
-    frames = ((spec.get("look") or {}).get("pairedSeekFrames")) or []
+    is None (never guessed). r1 pass 2 (A1): checked against the app's loaded count, so frame 1667 of two-part M16-1457 is admitted. r2 (pass 3 A1): keys
+    are read case-insensitively, as the runner reads them, and a case-duplicate key is flagged."""
+    try:
+        clip_id = spec_get(spec, "clipId")
+        frames = listed_seek_frames(spec)
+    except AmbiguousKey as exc:
+        return f"{_leg_name(spec)}: {exc}"
     if clip_id not in KNOWN_CLIP_PLAYED_FRAMES or not frames:
         return None
     count = KNOWN_CLIP_PLAYED_FRAMES[clip_id]
     outside = [f for f in frames if not isinstance(f, int) or isinstance(f, bool) or f < 0 or f >= count]
     if outside:
-        return f"{spec.get('legId')}: look.pairedSeekFrames {outside} are not frames of {clip_id} ({count} frames, 0..{count - 1})"
+        return f"{_leg_name(spec)}: look.pairedSeekFrames {outside} are not frames of {clip_id} ({count} frames, 0..{count - 1})"
     return None
+
+
+def leg_spec_files(root: Path = LEGS) -> list[Path]:
+    """Every leg spec FILE under root, nested folders included (a directory named like a spec, legs/published/v1.json/, is not one)."""
+    return sorted(p for p in root.rglob("*.json") if p.is_file())
 
 
 class LegPlaySecondsWithinClipTests(unittest.TestCase):
     def load_specs(self) -> dict:
         # r1 pass 2 (A2): every spec under legs/, nested folders included (the runner binds any committed blob there by git ls-tree -r); a top-level spec's
         # key is still its file name
-        specs = {p.relative_to(LEGS).as_posix(): json.loads(p.read_text(encoding="utf-8")) for p in sorted(LEGS.rglob("*.json"))}
+        specs = {p.relative_to(LEGS).as_posix(): json.loads(p.read_text(encoding="utf-8")) for p in leg_spec_files()}
         self.assertGreater(len(specs), 0, "no tracked leg specs found")
         return specs
 
@@ -113,7 +196,7 @@ class LegPlaySecondsWithinClipTests(unittest.TestCase):
         specs = self.load_specs()
         offenders = [msg for spec in specs.values() if (msg := seek_frames_outside_clip(spec))]
         self.assertEqual(offenders, [], "\n".join(offenders))
-        listed = [n for n, s in specs.items() if (s.get("look") or {}).get("pairedSeekFrames")]
+        listed = [n for n, s in specs.items() if listed_seek_frames(s)]
         self.assertGreater(len(listed), 0, "the guard checked no listed seek frame")
 
     def test_the_seek_frame_guard_is_not_vacuous(self) -> None:
@@ -132,7 +215,7 @@ class LegPlaySecondsWithinClipTests(unittest.TestCase):
 
     def test_the_guards_read_specs_in_nested_legs_folders(self) -> None:
         """r1 pass 2 (A2): a spec committed under legs/<sub>/ is bound by the runner (git ls-tree -r), so both guards must see it."""
-        nested = sorted(p.relative_to(LEGS).as_posix() for p in LEGS.rglob("*.json") if p.parent != LEGS)
+        nested = sorted(p.relative_to(LEGS).as_posix() for p in leg_spec_files() if p.parent != LEGS)
         self.assertEqual(sorted(k for k in self.load_specs() if "/" in k), nested)
         overrun = {"legId": "m16-1456-grade-corpus-overrun", "clipId": "M16-1456", "playSeconds": 16, "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 969]}}
         self.assertIsNotNone(seek_frames_outside_clip(overrun), "the pass-2 A2 input is flagged wherever it is committed")
@@ -161,10 +244,104 @@ class LegPlaySecondsWithinClipTests(unittest.TestCase):
         self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": 16}))
         self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 25}))
         self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-9999", "playSeconds": 3000}))   # an untracked clip is skipped
+        # r2 (pass 3 A2): the gate counts both parts of M16-1457 (2859 frames), so a 25 s window (1498.5 frames) fits from start frame 1360, not 1361
         self.assertIsNotNone(window_overruns_clip(
-            {"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 169}}))
+            {"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 1361}}))
         self.assertIsNone(window_overruns_clip(
-            {"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 168}}))
+            {"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 1360}}))
+
+
+class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
+    """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r2 (adversary pass 3 A1, A2, A4, A8): the guards read a spec the way Invoke-VenueLeg.ps1 does -- PowerShell
+    ConvertFrom-Json binds keys case-insensitively and refuses keys that differ only by case, [int] rounds playSeconds half-to-even -- and bound a clip by the
+    frames gui-smoke-length-gate.ps1 counts (every part of a spanned clip)."""
+
+    SEEK_1456 = [80, 240, 400, 560, 720, 969]
+
+    def test_a1_a_seek_list_under_any_key_casing_is_checked(self) -> None:
+        """Pass 3 A1: `PairedSeekFrames` or an outer `Look` reaches the app (PowerShell reads 969), so the guard flags 969 under every spelling."""
+        for spec in ({"legId": "x", "clipId": "M16-1456", "look": {"PairedSeekFrames": self.SEEK_1456}},
+                     {"legId": "x", "clipId": "M16-1456", "Look": {"pairedSeekFrames": self.SEEK_1456}},
+                     {"LegId": "x", "ClipID": "M16-1456", "LOOK": {"PAIREDSEEKFRAMES": self.SEEK_1456}}):
+            with self.subTest(spec=spec):
+                self.assertIn("969", seek_frames_outside_clip(spec) or "")
+        # PowerShell's @() makes a bare number a one-element list: a scalar 969 is a seek target too
+        self.assertIn("969", seek_frames_outside_clip({"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": 969}}) or "")
+        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": 968}}))
+
+    def test_a1_keys_that_differ_only_by_case_are_flagged(self) -> None:
+        """ConvertFrom-Json refuses such a spec ("keys with different casing"); the guard names it instead of reading one of the two."""
+        dup_seek = {"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80], "PairedSeekFrames": [969]}}
+        self.assertIn("case", seek_frames_outside_clip(dup_seek) or "")
+        dup_look = {"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80]}, "Look": {"pairedSeekFrames": [80]}}
+        self.assertIn("case", seek_frames_outside_clip(dup_look) or "")
+        self.assertIn("case", window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": 16, "PlaySeconds": 16}) or "")
+
+    def test_a1_the_window_guard_reads_every_key_case_insensitively(self) -> None:
+        self.assertIsNotNone(window_overruns_clip({"LegId": "x", "ClipId": "M16-1456", "PlaySeconds": 25}))
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "GeneratorArgs": {"StartFrame": 1361}}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "GeneratorArgs": {"StartFrame": 1360}}))
+
+    def test_a1_differential_every_key_casing_reads_as_the_canonical_spelling(self) -> None:
+        """Property: for generated casings of every key the guards read, the verdict equals the verdict on the canonical spelling (the oracle)."""
+        rng = random.Random(20261216)
+
+        def recase(key: str) -> str:
+            return "".join(c.upper() if rng.random() < 0.5 else c.lower() for c in key)
+
+        checked = 0
+        for clip in sorted(KNOWN_CLIP_PLAYED_FRAMES):
+            count = KNOWN_CLIP_PLAYED_FRAMES[clip]
+            for seeks in ([0, count - 1], [count], [5, count + 7], [-1]):
+                for play, start in ((16, 0), (25, 0), (48, 0), (25, 1361), (25, 0)):
+                    canonical = {"legId": "x", "clipId": clip, "playSeconds": play, "generatorArgs": {"startFrame": start},
+                                 "look": {"pairedSeekFrames": seeks}}
+                    for _ in range(8):
+                        variant = {recase("legId"): "x", recase("clipId"): clip, recase("playSeconds"): play,
+                                   recase("generatorArgs"): {recase("startFrame"): start}, recase("look"): {recase("pairedSeekFrames"): seeks}}
+                        self.assertEqual(seek_frames_outside_clip(variant) is None, seek_frames_outside_clip(canonical) is None, variant)
+                        self.assertEqual(window_overruns_clip(variant) is None, window_overruns_clip(canonical) is None, variant)
+                        checked += 1
+        self.assertGreaterEqual(checked, 400)
+
+    def test_a2_two_part_m16_1457_is_bounded_by_the_frames_the_gate_counts(self) -> None:
+        """Pass 3 A2: gui-smoke-length-gate.ps1 sums every part (2859 frames = 47.70 s at 59.94 fps), so a 28 s window fits and 48 s does not."""
+        self.assertIsNone(window_overruns_clip({"legId": "m16-1457-28s-look", "clipId": "M16-1457", "playSeconds": 28}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 47}))
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 48}))
+        self.assertAlmostEqual(clip_seconds("M16-1457"), 2859 / 59.94)
+
+    def test_a2_property_the_window_verdict_matches_an_exact_oracle(self) -> None:
+        """Property over every known clip, window and start frame: the guard flags exactly when window > (counted frames - start) / fps, in exact
+        rational arithmetic (fractions.Fraction; the fps is the decimal the repo pins)."""
+        for clip, (_, fps) in sorted(KNOWN_CLIP_SOURCE.items()):
+            count = KNOWN_CLIP_PLAYED_FRAMES[clip]
+            exact_fps = Fraction(str(fps))
+            for play in range(0, 60):
+                for start in range(0, count + 50, 37):
+                    expected = Fraction(play) > (Fraction(count) - start) / exact_fps
+                    spec = {"legId": "x", "clipId": clip, "playSeconds": play, "generatorArgs": {"startFrame": start}}
+                    self.assertEqual(window_overruns_clip(spec) is not None, expected, (clip, play, start))
+
+    def test_a4_play_seconds_is_judged_as_the_runner_converts_it(self) -> None:
+        """Pass 3 A4: Invoke-VenueLeg.ps1:338 runs [int]$spec.playSeconds (half to even; a numeric string converts), so 16.5 plays 16 s and 17.5
+        plays 18 s; a value [int] cannot convert is flagged, never compared raw."""
+        for raw, overrun in ((16.5, False), ("16", False), (16.4, False), (17.5, True), ("17.5", True), (16.6, True)):
+            with self.subTest(raw=raw):
+                self.assertEqual(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": raw}) is not None, overrun)
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": "sixteen"}))
+        # an absent playSeconds is the runner's default (Invoke-VenueLeg.ps1:337, 25 s), which overruns 969-frame M16-1456 and fits M16-1243
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456"}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1243"}))
+
+    def test_a8_a_directory_named_like_a_spec_is_not_read(self) -> None:
+        """Pass 3 A8: legs/published/v1.json/ is a directory, not a spec; the inventory lists files only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "published" / "v1.json").mkdir(parents=True)
+            (root / "published" / "v1.json" / "leaf.json").write_text("{}", encoding="utf-8")
+            (root / "top.json").write_text("{}", encoding="utf-8")
+            self.assertEqual([p.relative_to(root).as_posix() for p in leg_spec_files(root)], ["published/v1.json/leaf.json", "top.json"])
 
 
 if __name__ == "__main__":
