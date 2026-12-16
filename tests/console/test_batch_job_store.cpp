@@ -1117,6 +1117,113 @@ TEST(BatchWorkerPool, NoHandleWaitStartsOnceTheSharedWaitIsSpent)
     ASSERT_EQ(41 * 6 * 3 * 2, points);
 }
 
+/* r8, adversary 5b052375 A2 (the json's input): concurrency 1, a paused tree of worker 8000 and encoder 9000. Only the
+ * first process-id list query of stop()'s kill census fails (ERROR_NOT_ENOUGH_MEMORY); the next one lists both. The
+ * census asks again inside its censusReads reads, so it ends whole, both are held, and the tree is not lost (it no longer
+ * holds the slot forever). The same for a pid whose check is undecided once (an OpenProcess that fails once): the census
+ * asks again and holds it. Property, against an oracle, over every sequence of censusReads attempts, each a Failed read,
+ * a Whole read with an undecided pid, a Short read or a Whole read with every pid decided: the census is whole exactly
+ * when some attempt is the last kind. Advisory 5b052375 A3 (the json's input): a read that starts at 2999 ms and returns
+ * Whole, listing nothing, at 3025 ms ended after the wait, so the census is not whole. TB-01 sweep: f failed reads
+ * (f = 0, 1, 3), then a Whole read listing one pid, the first read starting at every ms from 2900 to 3100 in 5 ms steps,
+ * each read taking 0, 1, 10, 25, 50 or 100 ms and the hold 0 or 5 ms: no read and no hold starts at or after the 3000 ms
+ * deadline, and the census is whole exactly when the hold returned before it. */
+TEST(BatchWorkerPool, AKillCensusAsksAgainAfterAReadOrPidCheckThatFailedOnce)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    int reads = 0;
+    QVector<quint32> held;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+            if (++reads == 1) return R::Failed;
+            pids << 8000u << 9000u;
+            assigned = 2;
+            return R::Whole;
+        },
+        [&](quint32 pid) { held.append(pid); return true; }, never));
+    ASSERT_EQ(2, reads);
+    ASSERT_TRUE(held.contains(8000u) && held.contains(9000u));
+    const bool lost = BatchWorkerPool::killCensusLatch(false, false, true);
+    ASSERT_TRUE(BatchWorkerPool::treeGone(lost, false, QVector<void*>(), never));
+
+    int opens = 0;
+    held.clear();
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 8000u << 9000u; assigned = 2; return R::Whole; },
+        [&](quint32 pid) {
+            if (held.contains(pid)) return true;
+            if (pid == 9000u && ++opens == 1) return false; /* OpenProcess fails once: undecided */
+            held.append(pid);
+            return true;
+        },
+        never));
+    ASSERT_TRUE(held.contains(9000u));
+
+    int sequences = 0;
+    const int kinds = 4; /* 0 Failed, 1 Whole with an undecided pid, 2 Short, 3 Whole and decided */
+    int total = 1;
+    for (int k = 0; k < BatchWorkerPool::censusReads; ++k) total *= kinds;
+    for (int code = 0; code < total; ++code)
+    {
+        int attempt = 0;
+        bool oracle = false;
+        for (int k = 0, c = code; k < BatchWorkerPool::censusReads; ++k, c /= kinds)
+            if (c % kinds == 3) oracle = true;
+        const bool whole = BatchWorkerPool::takeCensus(
+            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                int c = code;
+                for (int k = 0; k < attempt; ++k) c /= kinds;
+                const int kind = c % kinds;
+                ++attempt;
+                assigned = 1;
+                if (kind == 0) return R::Failed;
+                pids << (kind == 1 ? 7000u : 8000u);
+                return kind == 2 ? R::Short : R::Whole;
+            },
+            [](quint32 pid) { return pid != 7000u; }, never);
+        ASSERT_EQ(oracle, whole);
+        ++sequences;
+    }
+    ASSERT_EQ(total, sequences);
+
+    qint64 now = 2999;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &, quint32 &assigned) { now = 3025; assigned = 0; return R::Whole; },
+        [](quint32) { return true; }, spent));
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int readMs : { 0, 1, 10, 25, 50, 100 })
+            for (int holdMs : { 0, 5 })
+                for (int f : { 0, 1, 3 })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    int sweptReads = 0;
+                    const bool sweptWhole = BatchWorkerPool::takeCensus(
+                        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                            if (now >= 3000) ++lateStarts;
+                            now += readMs;
+                            assigned = 1;
+                            if (sweptReads++ < f) return R::Failed;
+                            pids << 9000u;
+                            return R::Whole;
+                        },
+                        [&](quint32) {
+                            if (now >= 3000) ++lateStarts;
+                            now += holdMs; /* OpenProcess */
+                            return !spent();
+                        },
+                        spent);
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(start + (f + 1) * readMs + holdMs < 3000, sweptWhole);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 6 * 2 * 3, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles
