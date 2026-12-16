@@ -8,6 +8,7 @@
  * only starts, reads and stops children; what a job's events mean is BatchJobStore's business. Everything
  * runs on the UI thread through QProcess signals, so nothing here blocks. */
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
@@ -112,9 +113,9 @@ public:
     static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                              const std::function<bool()> &spent );
     /* What an OpenProcess failure (Windows error code) says of a named pid. ERROR_INVALID_PARAMETER: no such process, gone.
-     * ERROR_ACCESS_DENIED: every member runs as this user, so a pid that the job's census (when it could be read,
-     * censusKnown) does not list is a process of someone else's: gone from this job. Anything else: undecided (public for
-     * tests). */
+     * Anything else, ERROR_ACCESS_DENIED included, is undecided, whatever the census says (censusKnown, pidInCensus): r4
+     * (adversary 73240874 A1) withdraws the b44b6d63 A2 rule, since our own terminating encoder can deny access and be
+     * absent from the census too (public for tests). */
     static MemberCheck openFailure( unsigned long error, bool censusKnown, bool pidInCensus );
     /* Adversary b44b6d63 A1: from here on the job admits no new process (an active-process limit of 1, met or exceeded by
      * whatever already runs), so a kill census taken after it lists every member that can exist before TerminateJobObject.
@@ -201,11 +202,13 @@ private:
         PendingNames pending; /* adversary b44b6d63 A2/A4: names not yet decided, asked again on each probe */
         /* r3 (adversary bd5845f5 A1/A3/A4): the pool lost track of a possible member (a name dropped undecided, a job it
          * could not freeze before the kill census, a census pid it could not keep, a kill census cut short). Sticky: the
-         * tree is never confirmed gone, so the slot stays held and stopAndWaitAll reports it not exited. */
+         * tree is never confirmed gone, so stopAndWaitAll reports it not exited, and settle() gives its slot back only
+         * after unprovenHoldMs, unconfirmed (r4, adversary 73240874 A2). */
         bool unproven = false;
         bool killCensusHeld = false; /* r3 (adversary 247cfe7d A3): a frozen whole kill census was taken */
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
+        QElapsedTimer heldClock; /* r4 (adversary 73240874 A2): started when it ended; times the unproven hold */
         int exitCode = -1;
         QProcess::ExitStatus exitStatus = QProcess::CrashExit;
     };

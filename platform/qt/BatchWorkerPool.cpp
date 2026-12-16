@@ -94,21 +94,6 @@ HANDLE createJobPort( HANDLE job )
     return port;
 }
 
-/* Adversary b44b6d63 A2: whether the job's census lists pid, read into fixed storage (nothing allocated). False when it
- * cannot be told (the query fails, or the job holds more processes than fit). */
-bool censusLists( HANDLE job, quint32 pid, bool *listed )
-{
-    alignas( JOBOBJECT_BASIC_PROCESS_ID_LIST ) char buffer[offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList )
-                                                         + 256 * sizeof( ULONG_PTR )];
-    ZeroMemory( buffer, sizeof( buffer ) );
-    JOBOBJECT_BASIC_PROCESS_ID_LIST *census = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer );
-    if( !job || !QueryInformationJobObject( job, JobObjectBasicProcessIdList, census, sizeof( buffer ), nullptr ) ) return false;
-    *listed = false;
-    for( DWORD i = 0; i < census->NumberOfProcessIdsInList; ++i )
-        if( static_cast<quint32>( census->ProcessIdList[i] ) == pid ) *listed = true;
-    return true;
-}
-
 } // namespace
 #endif
 
@@ -169,7 +154,7 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         delete process;
     }
     m_children.clear();
-    return allExited;
+    return shutdownResult( allExited, m_treeLost ); /* r4 (adversary 247cfe7d A4): a tree lost earlier stays lost */
 }
 
 void BatchWorkerPool::killTree( Child &child, const std::function<bool()> &spent )
@@ -183,8 +168,11 @@ void BatchWorkerPool::killTree( Child &child, const std::function<bool()> &spent
     {
         /* adversary b44b6d63 A1: no process joins between this census and TerminateJobObject. r3 (adversary 247cfe7d A2):
          * no freeze step starts once the wait is spent. */
-        const bool frozen = freezeJob( child.job, spent );
-        const bool censusComplete = frozen && trackMembers( child, spent );
+        bool frozen = false;
+        bool censusComplete = false;
+        /* r4 (adversary 73240874 A2): a failed freeze or census is tried again before the kill */
+        takeKillCensus( [&]() { return freezeJob( child.job, spent ); }, [&]() { return trackMembers( child, spent ); }, spent,
+                        &frozen, &censusComplete );
         /* r3 (adversary bd5845f5 A3/A4, A2 sibling): a census the freeze did not close, or one that lost a pid, backs nothing */
         noteKillCensus( child.killCensusHeld, child.unproven, frozen, censusComplete );
     }
@@ -236,11 +224,8 @@ BatchWorkerPool::MemberCheck BatchWorkerPool::addMember( Child &child, quint32 p
     HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
     if( !h )
     {
-        const DWORD error = GetLastError();
-        if( spent() ) return MemberCheck::Undecided;
-        bool inCensus = false;
-        const bool censusKnown = error == ERROR_ACCESS_DENIED && censusLists( static_cast<HANDLE>( child.job ), pid, &inCensus );
-        return openFailure( error, censusKnown, inCensus ); /* adversary b44b6d63 A2 */
+        /* r4 (adversary 73240874 A1): no census is read for a denial; it decides nothing (openFailure) */
+        return openFailure( GetLastError(), false, false );
     }
     if( spent() )
     {
@@ -395,9 +380,13 @@ BatchWorkerPool::MemberCheck BatchWorkerPool::openFailure( unsigned long error, 
     static_assert( ERROR_ACCESS_DENIED == 5 && ERROR_INVALID_PARAMETER == 87, "Windows error codes" );
 #endif
     if( error == invalidParameter ) return MemberCheck::Gone; /* no process object: gone for good */
-    /* Adversary b44b6d63 A2: every member runs as this user and can be opened; a pid that cannot, and that the job does
-     * not list, names someone else's process. The one named is gone. */
-    if( error == accessDenied && censusKnown && !pidInCensus ) return MemberCheck::Gone;
+    /* r4 (adversary 73240874 A1): a denial is no proof. A pid reused by someone else's process and our own terminating
+     * encoder that denies access both look the same, whatever the census lists, so the name stays undecided: it is asked
+     * again (an exited process soon answers ERROR_INVALID_PARAMETER) and, once out of attempts, leaves the tree unproven,
+     * whose slot goes back only on the bounded unconfirmed hold (settleStep), never as confirmed. */
+    Q_UNUSED( accessDenied );
+    Q_UNUSED( censusKnown );
+    Q_UNUSED( pidInCensus );
     return MemberCheck::Undecided;
 }
 
@@ -423,22 +412,37 @@ bool BatchWorkerPool::freezeJob( void *job )
 void BatchWorkerPool::takeKillCensus( const std::function<bool()> &freeze, const std::function<bool()> &census,
                                       const std::function<bool()> &spent, bool *frozen, bool *censusComplete )
 {
-    Q_UNUSED( spent );
-    *frozen = freeze();
-    *censusComplete = *frozen && census();
+    /* r4 (adversary 73240874 A2): the job is frozen once; the census (re-run safely: a pid held already is Held, one kept
+     * is not asked twice) is tried until it holds. Every try is one of killCensusTries, and none starts once spent(). */
+    *frozen = false;
+    *censusComplete = false;
+    for( int t = 0; t < killCensusTries; ++t )
+    {
+        if( spent() ) return;
+        if( !*frozen ) *frozen = freeze();
+        if( !*frozen ) continue;
+        if( spent() ) return;
+        if( census() )
+        {
+            *censusComplete = true;
+            return;
+        }
+    }
 }
 
 BatchWorkerPool::SettleStep BatchWorkerPool::settleStep( bool settled, bool unproven, qint64 heldMs )
 {
-    Q_UNUSED( unproven );
-    Q_UNUSED( heldMs );
-    return settled ? SettleStep::Release : SettleStep::Wait;
+    /* r4 (adversary 73240874 A2/A1): an unproven tree can never be confirmed, so holding it longer proves nothing; after
+     * unprovenHoldMs its slot goes back, recorded as unconfirmed. A tree that is only not settled yet is still held. */
+    if( settled ) return SettleStep::Release;
+    if( unproven && heldMs >= unprovenHoldMs ) return SettleStep::ReleaseUnconfirmed;
+    return SettleStep::Wait;
 }
 
 bool BatchWorkerPool::shutdownResult( bool allExited, bool &treeLost )
 {
-    Q_UNUSED( treeLost );
-    return allExited;
+    if( !allExited ) treeLost = true; /* r4 (adversary 247cfe7d A4): sticky, for every later call */
+    return allExited && !treeLost;
 }
 
 bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &spent )
@@ -925,6 +929,7 @@ void BatchWorkerPool::finish( const QString &jobId, int exitCode, QProcess::Exit
     auto it = m_children.find( jobId );
     if( it == m_children.end() || it.value().exited ) return;
     it.value().exited = true;
+    it.value().heldClock.start(); /* r4 (adversary 73240874 A2): the unproven hold is timed from here */
     it.value().exitCode = exitCode;
     it.value().exitStatus = status;
     killTree( it.value(), []() { return false; } ); /* r6 A3: a crashed child's encoder too; nothing it started outlives the job */
@@ -940,8 +945,13 @@ void BatchWorkerPool::settle( const QString &jobId )
     /* r6 (adversary b5b3d699 A3): the slot and the job's output are given back only once nothing of its tree runs. A
      * timer, not a wait: the UI thread never blocks here, and the job cannot restart while it is listed.
      * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every tracked process object signaled, not only
-     * the job's ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then. */
-    if( !settledNow( it.value(), []() { return false; } ) ) /* no deadline here: the slot is held until the tree is gone */
+     * the job's ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then.
+     * r4 (adversary 73240874 A2): except for an unproven tree, which can never be confirmed: it is held for unprovenHoldMs,
+     * then given back UNCONFIRMED (settleStep), recorded in treeLost and logged, so the queue never stalls on it. */
+    const bool settled = settledNow( it.value(), []() { return false; } ); /* no deadline inside one probe */
+    const qint64 heldMs = it.value().heldClock.isValid() ? it.value().heldClock.elapsed() : 0;
+    const SettleStep step = settleStep( settled, it.value().unproven, heldMs );
+    if( step == SettleStep::Wait )
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;
@@ -949,6 +959,12 @@ void BatchWorkerPool::settle( const QString &jobId )
     Child child = it.value();
     m_children.erase( it );
     closeTree( child );
+    if( step == SettleStep::ReleaseUnconfirmed )
+    {
+        m_treeLost = true; /* every later stopAndWaitAll reports false, so shutdown keeps its scratch folders */
+        emit jobLog( jobId, QStringLiteral("batch: the job's process tree could not be confirmed gone after %1 ms; its slot "
+                                           "is given back unconfirmed").arg( heldMs ) );
+    }
     if( child.process )
     {
         child.process->disconnect( this );
