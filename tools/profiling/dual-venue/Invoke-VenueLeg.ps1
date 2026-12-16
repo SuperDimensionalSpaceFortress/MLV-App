@@ -858,6 +858,14 @@ if ($isExport) {
     $receipt.export.files = $exportFiles
     $exportSummary = $null
     if ($exportTexts.ContainsKey('summary.json')) { try { $exportSummary = $exportTexts['summary.json'] | ConvertFrom-Json -ErrorAction Stop } catch { $exportSummary = $null } }
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the summary is read as the validator reads it (Test-DvExportReceiptValid), through the module's ONE strict refusal
+    # (Get-DvExportStrictJsonRefusal, called in the module's scope: it is not exported) on the same text: one JSON object, no member named twice (ConvertFrom-Json keeps only the
+    # last, so "venue" twice was bound by its last value). A refusal is typed below.
+    $exportSummaryStrict = $null
+    if ($null -ne $exportSummary) {
+        $exportSummaryStrict = & (Get-Module DualVenueRunner) { param($t) Get-DvExportStrictJsonRefusal $t } ([string]$exportTexts['summary.json'])
+        if ($null -ne $exportSummaryStrict) { $exportSummary = $null }
+    }
     $exportEvidence = Get-DvExportEvidence -Format ([string]$spec.export.format) -MaxFrames ([int]$spec.export.maxFrames) -DualIsoExpected ([bool]$spec.export.dualIsoExpected) `
         -ExpectedBuildId $SourceCommit -ProfileText ([string]$exportTexts['export-profile.json']) -StageLogText ([string]$exportTexts['stage-timing.log']) `
         -BatchLogText ([string]$exportTexts['batch.log']) -OutputManifestText ([string]$exportTexts['output-manifest.json'])
@@ -869,6 +877,7 @@ if ($isExport) {
     # the run IS the leg the receipt names: the hashed summary.json's own identity (the validator checks the same fields)
     $identityProblems = @()
     if (-not $collected) { $identityProblems += 'EVIDENCE_ABSENT: the job published no artifacts directory' }
+    elseif ($null -ne $exportSummaryStrict) { $identityProblems += "EVIDENCE_UNPARSABLE: export/summary.json $exportSummaryStrict, so it is not read" }
     elseif ($null -eq $exportSummary) { $identityProblems += 'EVIDENCE_ABSENT: the job published no readable summary.json' }
     else {
         foreach ($pair in @(@('schema', 'export-stage-job.v1'), @('legType', 'export'), @('format', [string]$spec.export.format), @('clipId', [string]$spec.clipId), @('backend', 'cpu'),

@@ -5873,6 +5873,9 @@ $script:ExportCdngRequiredTimingFields = @('producer_frame_ms', 'llrawproc_dual_
 # (EXPORT-CDNG-TOTAL-CONTAINMENT-1 r2, sol r1 B1 / INV-4: the worker's own total is read by Get-DvExportCdngTotalFrameProblems, so a PRESENT one is schema-checked like every timing above: a string, null,
 # array or over-ceiling value is EXPORT_RECORD_INVALID, never treated as absent. It is not a published stage row, so it joins no window rule: only the value domain is checked, on every frame that carries it.)
 $script:ExportCdngSchemaOnlyTimingFields = @('llrawproc_total_ms')
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3a (adversary A6): the raw text of every JSON number a frame record holds in a member named *_ms is the form dng.c prints its timings in (the per-frame
+# writer, ~:1454, `%.6f`): digits, an optional fraction, no sign and no exponent. -1e-400 parses to -0 and passes the sign check; 1e3 parses to 1000; neither is a record the writer wrote.
+$script:ExportProfileNumberForm = '\A[0-9]{1,12}(?:\.[0-9]{1,9})?\z'
 # Stage-log record: one line, exactly this shape. Every line that carries the tag must match it (the digits are bounded so no value can overflow a cast).
 $script:ExportStageLogTag = '[mlv-stage-timing]'
 $script:ExportStageLogRecord = '^\[mlv-stage-timing\] frame=(?<f>[0-9]{1,12}) stage=(?<s>[a-z0-9_]{1,64}) ms=(?<ms>[0-9]{1,12}(?:\.[0-9]{1,9})?)$'
@@ -5882,6 +5885,13 @@ function Get-DvExportTimingProblem {
     param($Value)
     if ($null -eq $Value) { return 'is JSON null' }
     if (-not ($Value -is [double] -or $Value -is [int] -or $Value -is [long] -or $Value -is [decimal])) { return "is a $(Get-DvTypeName $Value), not a JSON number" }
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3b (adversary A6): a [decimal] (the stage log's exact figure, or an exact per-frame sum of its records) is judged as the decimal it is: after a
+    # [double] cast 86400000.000000001 rounds onto the ceiling and passed it. A decimal is always finite.
+    if ($Value -is [decimal]) {
+        if ($Value -lt [decimal]0) { return 'is negative' }
+        if ($Value -gt [decimal]$script:ExportTimingMaxMs) { return "is past the $($script:ExportTimingMaxMs) ms ceiling" }
+        return $null
+    }
     $d = [double]$Value
     if (-not [double]::IsFinite($d)) { return 'is not finite' }
     if ($d -lt 0) { return 'is negative' }
@@ -5913,20 +5923,51 @@ function Get-DvExportStageRow {
 
 function Test-DvExportCdngProfileRecords {
     # The CDNG profile's `frames` against the tables above. Returns [pscustomobject]@{ rows; ok; problems }: rows = the object records, ok = the successful ones.
-    param($Profile)
+    # -ProfileText (R3a): the text $Profile was parsed from; with it, every *_ms number of a frame record is also held to the writer's number form ($script:ExportProfileNumberForm).
+    param($Profile, [AllowNull()][AllowEmptyString()][string]$ProfileText = '')
     $problems = [System.Collections.Generic.List[string]]::new()
     $list = Get-DvProp $Profile 'frames'
-    $rows = @(); $ok = @()
+    $rows = @(); $ok = @(); $rowAt = [System.Collections.Generic.List[int]]::new()   # ($rowAt: each row's index in `frames`, which the raw-text walk below is keyed by)
     if ($null -ne $list -and $list -isnot [array]) { $problems.Add('EXPORT_RECORD_INVALID: export-profile.json frames is not a JSON array of frame records (one object or a scalar is no list)') }
     elseif ($null -ne $list) {
         $notObject = [System.Collections.Generic.List[string]]::new(); $rows = [System.Collections.Generic.List[object]]::new()
-        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i] -is [System.Management.Automation.PSCustomObject]) { $rows.Add($list[$i]) } else { $notObject.Add([string]$i) } }
+        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i] -is [System.Management.Automation.PSCustomObject]) { $rows.Add($list[$i]); $rowAt.Add($i) } else { $notObject.Add([string]$i) } }
         if ($notObject.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($notObject.Count) profile frame record(s) are not JSON objects (first at index $($notObject[0]))") }
         $rows = @($rows)
         $declared = Get-DvProp $Profile 'frame_count'
         if ($null -ne $declared -and (Get-DvExportInt64 $declared) -ne [int64]$list.Count) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json frame_count is $(ConvertTo-Json -InputObject $declared -Compress -Depth 2) but frames holds $($list.Count) record(s)") }
     }
     if ($rows.Count -eq 0) { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json lists no frame, so there is nothing to read a stage share from') }
+    # R3a: the raw JSON number text of every *_ms member of every frame record, from a System.Text.Json walk of the same text (list index -> the member names not in the writer's
+    # form). Text System.Text.Json does not accept is the strict reader's refusal (Get-DvExportStrictJsonRefusal, typed by the caller), so the walk then finds nothing.
+    $rawForm = @{}
+    if (-not [string]::IsNullOrEmpty($ProfileText)) {
+        try {
+            $doc = [System.Text.Json.JsonDocument]::Parse($ProfileText)
+            try {
+                if ($doc.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                    foreach ($top in $doc.RootElement.EnumerateObject()) {
+                        if (-not [string]::Equals($top.Name, 'frames', [StringComparison]::OrdinalIgnoreCase) -or $top.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { continue }
+                        $j = 0
+                        foreach ($el in $top.Value.EnumerateArray()) {
+                            if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                                foreach ($p in $el.EnumerateObject()) {
+                                    if ($p.Name.EndsWith('_ms', [StringComparison]::OrdinalIgnoreCase) -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and $p.Value.GetRawText() -cnotmatch $script:ExportProfileNumberForm) {
+                                        if (-not $rawForm.ContainsKey($j)) { $rawForm[$j] = [System.Collections.Generic.List[string]]::new() }
+                                        $rawForm[$j].Add($p.Name)
+                                    }
+                                }
+                            }
+                            $j++
+                        }
+                    }
+                }
+            }
+            finally { $doc.Dispose() }
+        }
+        catch { $rawForm = @{} }
+    }
+    $schemaFields = @(@($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields))
     # the per-record schema
     $broken = [ordered]@{}
     $note = { param($field, $why, $at) $k = "$field $why"; if (-not $broken.Contains($k)) { $broken[$k] = [System.Collections.Generic.List[int]]::new() }; $broken[$k].Add($at) }
@@ -5935,10 +5976,17 @@ function Test-DvExportCdngProfileRecords {
         if ((Get-DvProp $r 'success') -isnot [bool]) { & $note 'success' 'is not a JSON boolean' $i }
         $fi = Get-DvProp $r 'frame_index'
         if (-not (($fi -is [int] -or $fi -is [long]) -and [int64]$fi -ge 0)) { & $note 'frame_index' 'is not a non-negative integer' $i }
-        foreach ($field in @($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields)) {
+        foreach ($field in $schemaFields) {
             if ($null -eq $r.PSObject.Properties[$field]) { continue }
             $why = Get-DvExportTimingProblem (Get-DvProp $r $field)
             if ($null -ne $why) { & $note $field $why $i }
+        }
+        # (R3a: a member the schema above already refused for its value is not counted a second time for its form)
+        if ($rawForm.ContainsKey($rowAt[$i])) {
+            foreach ($name in $rawForm[$rowAt[$i]]) {
+                if ($schemaFields -contains $name -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
+                & $note $name "is not in the writer's number form (dng.c %.6f: digits, an optional fraction, no sign, no exponent)" $i
+            }
         }
     }
     foreach ($k in $broken.Keys) { $problems.Add("EXPORT_RECORD_INVALID: profile frame record(s) at index $(@($broken[$k] | Select-Object -First 3) -join ', ')$(if ($broken[$k].Count -gt 3) { " and $($broken[$k].Count - 3) more" }): $k") }
@@ -5956,6 +6004,21 @@ function Test-DvExportCdngProfileRecords {
         if ($missing.Count -gt 0) { $problems.Add("EXPORT_PROFILE_ABSENT: a successful profile frame carries no $($missing -join ' / '), so the stage share and the clip's dual-ISO class cannot be read") }
     }
     [pscustomobject]@{ rows = @($rows); ok = @($ok); problems = @($problems) }
+}
+
+function Get-DvExportStrictJsonRefusal {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): $null when $Text, as its UTF-8 bytes, is a document the strict reader (ConvertFrom-DvStrictJsonBytes) reads; otherwise the reason,
+    # as a predicate for "<document> ...". The callers ask only about a text ConvertFrom-Json already read as ONE JSON object, so a refusal is either a member named twice in one object
+    # (ConvertFrom-Json keeps only the last: `"llrawproc_total_ms":"900","llrawproc_total_ms":40` read 40, and the string the record schema refuses was never seen), or text
+    # System.Text.Json does not accept (a comment, a trailing comma, a non-number literal, depth past 64), which no export writer prints. Pure; never throws.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ($null -ne (ConvertFrom-DvStrictJsonBytes ([Text.UTF8Encoding]::new($false).GetBytes([string]$Text)))) { return $null }
+    $rootKind = $null
+    try { $d = [System.Text.Json.JsonDocument]::Parse([string]$Text); try { $rootKind = $d.RootElement.ValueKind } finally { $d.Dispose() } }
+    catch { return 'is not strict JSON (System.Text.Json does not accept it: a comment, a trailing comma, a non-number literal or depth past 64), which no export writer prints' }
+    # (a root that is not one object: ConvertFrom-Json without -NoEnumerate unwraps a one-element root array into its element)
+    if ($rootKind -ne [System.Text.Json.JsonValueKind]::Object) { return 'is not one JSON object' }
+    'names a member twice in one object (ConvertFrom-Json keeps only the last)'
 }
 
 # EXPORT-RENDER-PIPE-TIMING-2 r2 (fable / opus key3 / sol r7 on 18c52966): ONE line grammar for the three batch.log lines the export reader binds: RENDER_START
@@ -6413,7 +6476,7 @@ function Test-DvExportStageLogRecords {
     $overflow = [System.Collections.Generic.List[string]]::new()
     foreach ($name in $script:ExportRenderedStages) {
         foreach ($f in @($perStage[$name].Keys | Sort-Object { [int64]$_ })) {
-            $why = Get-DvExportTimingProblem $perStage[$name][$f]
+            $why = Get-DvExportTimingProblem $perStageD[$name][$f]   # (EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3b: the EXACT [decimal] sum; the [double] one rounded 86400000.000000001 onto the ceiling)
             if ($null -ne $why) { $overflow.Add("stage $name frame $f (the sum of its records) $why") }
         }
     }
@@ -6538,6 +6601,8 @@ function Get-DvExportEvidence {
         try { $manifest = $OutputManifestText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $problems.Add('EXPORT_OUTPUT_MISMATCH: output-manifest.json does not parse') }
         # adversary r1 A2: JSON null (or an array, a scalar) parses without an exception and is no manifest
         if ($parsed -and $manifest -isnot [System.Management.Automation.PSCustomObject]) { $problems.Add('EXPORT_OUTPUT_MISMATCH: output-manifest.json is not one JSON object'); $manifest = $null }
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text: a manifest naming count twice was read as its last count
+        if ($null -ne $manifest) { $strictWhy = Get-DvExportStrictJsonRefusal $OutputManifestText; if ($null -ne $strictWhy) { $problems.Add("EXPORT_OUTPUT_MISMATCH: output-manifest.json $strictWhy, so the manifest is not read"); $manifest = $null } }
         if ($null -ne $manifest) {
             $count = Get-DvExportInt64 (Get-DvProp $manifest 'count'); $bytes = Get-DvExportInt64 (Get-DvProp $manifest 'totalBytes')
             $kind = [string](Get-DvProp $manifest 'kind'); $wantKind = $(if ($Format -ceq 'prores') { 'mov' } else { 'dng' })
@@ -6578,6 +6643,8 @@ function Get-DvExportEvidence {
             $parsed = $false
             try { $profile = $ProfileText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json does not parse') }
             if ($parsed -and $profile -isnot [System.Management.Automation.PSCustomObject]) { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json is not one JSON object'); $profile = $null }
+            # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text, so a frame that names a timing twice is not read as its last value
+            if ($null -ne $profile) { $strictWhy = Get-DvExportStrictJsonRefusal $ProfileText; if ($null -ne $strictWhy) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json $strictWhy, so the record is not read"); $profile = $null } }
             if ($null -ne $profile -and [string](Get-DvProp $profile 'schema') -cne 'mlvapp.export_stage_profile.v1') { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json is not an mlvapp.export_stage_profile.v1 document'); $profile = $null }
         }
         if ($null -ne $profile) {
@@ -6585,7 +6652,7 @@ function Get-DvExportEvidence {
             if ([string]::IsNullOrEmpty($ExpectedBuildId)) { $problems.Add('EXPORT_PROFILE_FOREIGN: no expected build id (the job summary names no sourceCommit), so export-profile.json cannot be bound to the build the job ran') }
             elseif ([string](Get-DvProp $profile 'build_id') -cne $ExpectedBuildId) { $problems.Add('EXPORT_PROFILE_FOREIGN: export-profile.json build_id is not the build the job ran') }
             # r7: ONE schema (Test-DvExportCdngProfileRecords) validates the container, every frame record, every timing and the frame windows before anything is counted
-            $records = Test-DvExportCdngProfileRecords -Profile $profile
+            $records = Test-DvExportCdngProfileRecords -Profile $profile -ProfileText $ProfileText   # (R3a: the same text, for the writer's number form)
             foreach ($p in $records.problems) { $problems.Add($p) }
             $rows = @($records.rows); $ok = @($records.ok)
             $m.profileFramesSucceeded = [int64]$ok.Count
@@ -7024,6 +7091,8 @@ function Test-DvExportReceiptValid {
         $parsed = $false
         try { $summary = $texts['summary.json'] | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON') }
         if ($parsed -and $summary -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: export/summary.json is not one JSON object'); $summary = $null }
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text: a summary naming venue twice was bound by its last venue
+        if ($null -ne $summary) { $strictWhy = Get-DvExportStrictJsonRefusal $texts['summary.json']; if ($null -ne $strictWhy) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/summary.json $strictWhy, so it is not read"); $summary = $null } }
     }
     elseif ($null -ne $files) { $Incomplete.Add('EVIDENCE_ABSENT: export/summary.json is not listed in export.files') }
     if ($null -ne $summary -and $null -ne $specExport) {
