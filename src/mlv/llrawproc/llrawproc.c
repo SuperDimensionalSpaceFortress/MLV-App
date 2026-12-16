@@ -6424,7 +6424,9 @@ static int scale_restricted_range(struct raw_info * raw_info,
         image_data[i] = scale_restricted_sample(image_data[i], raw_info->black_level, scale_ratio);
     }
     if (mask_white14 && *mask_white14 > 0)
-        *mask_white14 = scale_restricted_sample(*mask_white14, raw_info->black_level, scale_ratio);
+        *mask_white14 = (*mask_white14 > actual_white_level)
+            ? 16384
+            : scale_restricted_sample(*mask_white14, raw_info->black_level, scale_ratio);
     raw_info->white_level = scaled_white_level;
     return 1;
 }

@@ -27,8 +27,20 @@ def saved_curve_check(data, candidate, reference):
             'keyframe change not reflected')
 
 
+def _read_u32_array(buf, kind, n, offset):
+    require(kind in (3, 4) and n >= 1, 'DNG strip tag layout')
+    width = 2 if kind == 3 else 4
+    fmt = '<H' if kind == 3 else '<I'
+    if width * n <= 4:
+        raw = struct.pack('<I', offset)
+        return [struct.unpack_from(fmt, raw, j * width)[0] for j in range(n)]
+    require(offset + width * n <= len(buf), 'truncated DNG strip table')
+    return [struct.unpack_from(fmt, buf, offset + j * width)[0] for j in range(n)]
+
+
 def read_tags(path):
     """Read the numeric IFD entries directly from a little-endian CinemaDNG."""
+    file_size = path.stat().st_size
     with path.open('rb') as f:
         buf = f.read(65536)
     require(buf[:4] == b'II*\x00', 'DNG byte order or header')
@@ -37,9 +49,15 @@ def read_tags(path):
     # Match dng.c's IFD types even when all the signed numerators are positive.
     layout = {50730: (10, 1), 50728: (5, 3), 50718: (5, 2)}
     tags = {}
+    strip_offsets = None
+    strip_counts = None
     for i in range(count):
         tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
-        if tag in layout:
+        if tag == 273:
+            strip_offsets = _read_u32_array(buf, kind, n, offset)
+        elif tag == 279:
+            strip_counts = _read_u32_array(buf, kind, n, offset)
+        elif tag in layout:
             require(tag not in tags and (kind, n) == layout[tag], 'DNG tag layout')
             require(offset + 8 * n <= len(buf), 'truncated DNG rationals')
             fmt = '<ii' if kind == 10 else '<II'
@@ -47,6 +65,10 @@ def read_tags(path):
             require(all(b != 0 for _, b in pairs), 'zero DNG denominator')
             tags[tag] = tuple(a / b for a, b in pairs)
     require(len(tags) == 3, 'missing DNG exposure, white balance or geometry')
+    require(strip_offsets and strip_counts and len(strip_offsets) == len(strip_counts),
+            'missing DNG image strips')
+    for off, cnt in zip(strip_offsets, strip_counts):
+        require(cnt > 0 and off + cnt <= file_size, 'truncated DNG image strip')
     return tags
 
 

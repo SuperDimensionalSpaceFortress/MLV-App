@@ -92,6 +92,7 @@ def main():
     ap.add_argument('--out', required=True, type=Path)
     ap.add_argument('--clip', type=Path, default=HERE.parents[1] / 'tests/fixtures/clips/large_dual_iso.mlv')
     ap.add_argument('--cpu-only', action='store_true', help='local diagnostic, never GPU evidence')
+    ap.add_argument('--attempt', type=int)
     args = ap.parse_args()
     app, root = args.exe.resolve(), args.out.resolve()
     require(re.fullmatch('[0-9a-f]{40}', args.source), 'full source SHA required')
@@ -111,6 +112,8 @@ def main():
     rows = []
     identity = dict(source=args.source, exe=digest(app), clip=CLIP, host=os.environ['COMPUTERNAME'].upper(),
                     dll=None if args.cpu_only else digest(app.with_name('igpu_recon_cuda.dll')))
+    if args.attempt is not None:
+        identity['attempt'] = args.attempt
     for mean in (False, True):
         for codec in ('lossless', 'uncompressed'):
             case = ('mean-' if mean else 'amaze-') + codec

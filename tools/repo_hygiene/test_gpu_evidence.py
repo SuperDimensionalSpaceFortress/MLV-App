@@ -139,12 +139,15 @@ class GpuEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'frame.dng'
             layout = [(50718, 5, 2), (50728, 5, 3), (50730, 10, 1)]
-            data = bytearray(struct.pack('<4sIH', b'II*\x00', 8, len(layout)))
-            offset = len(data) + 12 * len(layout) + 4
+            total_entries = len(layout) + 2
+            data = bytearray(struct.pack('<4sIH', b'II*\x00', 8, total_entries))
+            offset = len(data) + 12 * total_entries + 4
             for tag, kind, count in layout:
                 data.extend(struct.pack('<HHII', tag, kind, count, offset))
                 offset += 8 * count
-            data.extend(bytes(4) + struct.pack('<II', 1, 2) * 6)
+            data.extend(struct.pack('<HHII', 273, 4, 1, offset))
+            data.extend(struct.pack('<HHII', 279, 4, 1, 4))
+            data.extend(bytes(4) + struct.pack('<II', 1, 2) * 6 + b'\x00\x00\x00\x00')
             path.write_bytes(data)
             self.assertEqual(read_tags(path), {tag: (.5,) * count for tag, _, count in layout})
             for i, (tag, kind, _) in enumerate(layout):
@@ -153,7 +156,7 @@ class GpuEvidenceTests(unittest.TestCase):
                 path.write_bytes(changed)
                 with self.subTest(tag=tag), self.assertRaises(ValueError):
                     read_tags(path)
-            struct.pack_into('<I', data, len(data) - 4, 0)
+            struct.pack_into('<I', data, len(data) - 8, 0)
             path.write_bytes(data)
             with self.assertRaises(ValueError):
                 read_tags(path)
@@ -809,3 +812,72 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(fx / 'matrix.json', dict(identity=dict(source=SHA, exe=HEX, dll=HEX, clip='0' * 64, host='BACHELOR'), rows=[]))
             with self.assertRaisesRegex(ValueError, 'build or host'):
                 gate.fixture(fx, binding)
+            gate.publish(fx / 'matrix.json', dict(identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR', attempt=1), rows=[]))
+            with self.assertRaisesRegex(ValueError, 'wrong attempt'):
+                gate.fixture(fx, binding, attempt=2)
+
+    def test_r4_adversary_hardening_gates(self):
+        import struct
+        from tools.factory import gpu_export_check as gec
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. affected includes DecodeWorker / StretchFactors / GraphicsZoomView
+            self.assertEqual(gate.affected(['platform/qt/DecodeWorker.cpp']), ['preview'])
+            self.assertEqual(gate.affected(['platform/qt/StretchFactors.h']), ['preview'])
+            # 2. unresolved termination without result.json -> reconcile
+            pend = root / 'pending'
+            gate.publish(pend / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                chains=[dict(timedOut=True, killAttempted=True, terminationConfirmed=False)]))
+            self.assertEqual(gate.assess(gate.plan_for(SHA, ['src/mlv/llrawproc/dualiso.c'], 'bachelor'), pend)[0], 'reconcile')
+            # 3. embeddedCommit / dirty / scale mismatch in check_modules
+            proot = root / 'p'
+            proot.mkdir()
+            binding = dict(exe=HEX, dll='a'*64, debayer='b'*64)
+            gate.publish(proot / 'binding.json', binding)
+            prow = dict(scale=2, mode='aba', frames=2, cuda_frames=2, actual_scale=2)
+            proc = dict(id=123, exitCode=0, timedOut=False, startedAtUtc='2026-11-19T07:00:00Z', endedAtUtc='2026-11-19T07:00:10Z')
+            mods = dict(binding, host='bachelor', pid=123, attempt=1, scale=2, mode='aba',
+                        binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z')
+            gate.publish(proot / 'preview-2-aba.modules.json', mods)
+            for bad_exec, label in ((dict(sha256=HEX, embeddedCommit='0'*40, dirty=0), 'badCommit'),
+                                    (dict(sha256=HEX, embeddedCommit=SHA, dirty=1), 'dirty1')):
+                with self.subTest(case=label):
+                    gate.publish(proot / 'preview-2-aba.receipt.json', dict(
+                        process=proc, inputBindings=dict(executable=bad_exec),
+                        validation=dict(ok=True, presentedFrames=3), log=dict(summary=dict(scale_active_last=2))))
+                    with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
+                        gate.check_modules(proot, binding, dict(source=SHA, host='bachelor', attempt=1), prow)
+            gate.publish(proot / 'preview-2-aba.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                validation=dict(ok=True, presentedFrames=3), log=dict(summary=dict(scale_active_last=1))))
+            with self.assertRaisesRegex(ValueError, 'scale mismatch'):
+                gate.check_modules(proot, binding, dict(source=SHA, host='bachelor', attempt=1), prow)
+            # 4. HOST line mismatch in verify_export
+            long_log = '\n'.join([
+                'HOST ULTRA-MAGNUS logical=20',
+                'SOURCE ' + SHA,
+                'ARTIFACT MLVApp.exe ' + HEX,
+                'ARTIFACT igpu_recon_cuda.dll ' + HEX,
+            ])
+            with self.assertRaisesRegex(ValueError, 'wrong hardware'):
+                gec.verify_export(long_log, {'frames': 16, 'host': 'bachelor', 'source': SHA, 'MLVApp.exe': HEX, 'igpu_recon_cuda.dll': HEX})
+            # 5. Truncated DNG strip payload rejected by read_tags
+            dng = root / 'bad.dng'
+            ifd_off = 8
+            entries = [
+                (273, 4, 1, 512),     # StripOffsets past EOF
+                (279, 4, 1, 4096),    # StripByteCounts
+                (50718, 5, 2, 100),   # DefaultCropSize
+                (50728, 5, 3, 116),   # AsShotNeutral
+                (50730, 10, 1, 140),  # BaselineExposure
+            ]
+            buf = bytearray(200)
+            struct.pack_into('<4sIH', buf, 0, b'II*\x00', ifd_off, len(entries))
+            for idx, (t, k, n, o) in enumerate(entries):
+                struct.pack_into('<HHII', buf, ifd_off + 2 + 12 * idx, t, k, n, o)
+            for off in range(100, 148, 8):
+                struct.pack_into('<II', buf, off, 1, 1)
+            dng.write_bytes(bytes(buf))
+            with self.assertRaisesRegex(ValueError, 'truncated DNG image strip'):
+                gec.read_tags(dng)
