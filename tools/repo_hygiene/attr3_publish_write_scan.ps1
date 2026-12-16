@@ -1668,6 +1668,7 @@ $script:bindingClosureMemo = [System.Collections.Generic.Dictionary[object, obje
 $script:providerFunctionWrites = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:mergedPrefixes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:censusModulePrefixes = @()
+$script:topLevelFunctionEnds = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:otherBindingIndexes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:engineRouteMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:definedFunctionNames = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -1758,7 +1759,11 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
         $dash = $name.IndexOf('-')
         $start = if ($dash -ge 0) { $dash + 1 } else { 0 }
         $rest = $name.Length - $start
-        for ($length = 1; $length -lt $rest; $length++) {
+        # r2 pass 4 A7: only the lengths the index holds are tried (or every length below $rest, whichever is fewer), so a long name a
+        # one-prefix chain strips one letter at a time costs the chain times the prefix lengths, not its own length squared.
+        $lengths = if ($index.Count -lt $rest) { @($index.Keys) } else { @(1..([Math]::Max(1, $rest - 1))) }
+        foreach ($length in $lengths) {
+            if ($length -ge $rest) { continue }
             $bucket = $null
             if (-not $index.TryGetValue($length, [ref]$bucket)) { continue }
             if ($bucket.Contains($name.Substring($start, $length))) { $queue.Enqueue(($name.Substring(0, $start) + $name.Substring($start + $length)).ToLowerInvariant()) }
@@ -1815,7 +1820,8 @@ function Get-ProviderFunctionWrites($Root) {
     # r2 (r1 pass 3 A2, A5): the bare names of the functions a tree defines through the function: drive, cached per tree: an assignment to
     # ${function:X}, or an item-writing command (Set-Item, New-Item, Copy-Item, ...) whose operand is a function:, alias: or variable: path
     # (Test-EngineDriveOperand). '*' when such a path has no value the scan can read.
-    if ($script:providerFunctionWrites.ContainsKey($Root)) { return $script:providerFunctionWrites[$Root] }
+    # r2 pass 4 A1: the set is returned with the unary comma, so an EMPTY set is not unrolled to $null by the pipeline.
+    if ($script:providerFunctionWrites.ContainsKey($Root)) { return , $script:providerFunctionWrites[$Root] }
     $writes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $script:providerFunctionWrites[$Root] = $writes
     foreach ($n in @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -or $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
@@ -1832,7 +1838,7 @@ function Get-ProviderFunctionWrites($Root) {
             elseif ($null -eq $reduced -or $reduced.value -notmatch '^\s*(?:[A-Za-z0-9_.]+\\)?(?i:alias|variable)::?') { [void]$writes.Add('*') }
         }
     }
-    return $writes
+    return , $writes
 }
 
 function Test-FragmentsCanSpell($Operand, [string[]]$Words) {
@@ -2033,6 +2039,19 @@ function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
                     if ($assignments.Count -eq 1 -and $assignments[0].Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and
                         (Get-AssignmentTarget $assignments[0].Left) -is [System.Management.Automation.Language.VariableExpressionAst]) {
                         $result = Get-ReducedTyped $assignments[0].Right $Root $Visiting $deps
+                        # r2 pass 4 A3: a typed target converts the value it stores (`[char]$ch = 102` holds 'f'): [string] and [char] are
+                        # applied; any other type constraint leaves the variable without a value.
+                        for ($target = $assignments[0].Left; $null -ne $result -and $target -is [System.Management.Automation.Language.AttributedExpressionAst]; $target = $target.Child) {
+                            if ($target -isnot [System.Management.Automation.Language.ConvertExpressionAst]) { $result = $null; break }
+                            $typeName = $target.Type.TypeName.FullName
+                            if ($typeName -match '(?i)^(System\.)?string$') { $result = @{ value = [string]$result.value; kind = 'string' } }
+                            elseif ($typeName -match '(?i)^(System\.)?char$') {
+                                $asChar = $null
+                                try { $asChar = if ($result.kind -eq 'number' -and $result.ContainsKey('raw')) { [string][char]$result.raw } elseif ($result.value.Length -eq 1) { $result.value } else { $null } } catch { $asChar = $null }
+                                $result = if ($null -ne $asChar) { @{ value = $asChar; kind = 'string' } } else { $null }
+                            }
+                            else { $result = $null }
+                        }
                     }
                 } finally { [void]$Visiting.Remove($v.name) }
                 $memo[$v.name] = @{ typed = $result; deps = $deps }
@@ -2079,22 +2098,41 @@ function Test-DeferredBindings($Root, $Deferred) {
     $proven = $script:bindingProofMemo[$Root]
     $memo = $null
     [void]$script:reducedMemo.TryGetValue($Root, [ref]$memo)
-    if (-not $script:bindingClosureMemo.ContainsKey($Root)) { $script:bindingClosureMemo[$Root] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
-    $closed = $script:bindingClosureMemo[$Root]
-    $stack = [System.Collections.Generic.Stack[string]]::new()
-    foreach ($name in $Deferred) { $stack.Push($name) }
-    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    while ($stack.Count -gt 0) {
-        $name = $stack.Pop()
-        # A name whose whole dependency closure an earlier call proved is not walked again.
-        if ($closed.Contains($name) -or -not $seen.Add($name)) { continue }
-        $ok = $false
-        if (-not $proven.TryGetValue($name, [ref]$ok)) { $ok = [bool](Test-SingleBindingVariable $Root $name); $proven[$name] = $ok }
-        if (-not $ok) { return $false }
-        $entry = $null
-        if ($null -ne $memo -and $memo.TryGetValue($name, [ref]$entry)) { foreach ($dep in $entry.deps) { if (-not $seen.Contains($dep)) { $stack.Push($dep) } } }
+    # r2 pass 4 A6: the CLOSURE answer of every name (its own proof and all its dependencies'), true or false, is memoized per tree by
+    # an iterative post-order walk, so a failing closure read n times is walked once, like a passing one.
+    if (-not $script:bindingClosureMemo.ContainsKey($Root)) { $script:bindingClosureMemo[$Root] = [System.Collections.Generic.Dictionary[string, bool]]::new([StringComparer]::OrdinalIgnoreCase) }
+    $closure = $script:bindingClosureMemo[$Root]
+    foreach ($start in $Deferred) {
+        $answer = $false
+        if (-not $closure.TryGetValue($start, [ref]$answer)) {
+            $stack = [System.Collections.Generic.Stack[object]]::new()
+            $stack.Push(@($start, $false))
+            $onPath = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            while ($stack.Count -gt 0) {
+                $frame = $stack.Pop()
+                $name = [string]$frame[0]
+                if ($closure.ContainsKey($name)) { continue }
+                $entry = $null
+                $deps = if ($null -ne $memo -and $memo.TryGetValue($name, [ref]$entry)) { @($entry.deps) } else { @() }
+                if (-not $frame[1]) {
+                    $ok = $false
+                    if (-not $proven.TryGetValue($name, [ref]$ok)) { $ok = [bool](Test-SingleBindingVariable $Root $name); $proven[$name] = $ok }
+                    if (-not $ok) { $closure[$name] = $false; continue }
+                    [void]$onPath.Add($name)
+                    $stack.Push(@($name, $true))
+                    # A dependency already on the walk is a cycle the reducer never produces; it is not followed again.
+                    foreach ($dep in $deps) { if (-not $closure.ContainsKey($dep) -and -not $onPath.Contains($dep)) { $stack.Push(@($dep, $false)) } }
+                    continue
+                }
+                $all = $true
+                foreach ($dep in $deps) { $depAnswer = $true; if ($closure.TryGetValue($dep, [ref]$depAnswer) -and -not $depAnswer) { $all = $false; break } }
+                $closure[$name] = $all
+                [void]$onPath.Remove($name)
+            }
+            $answer = $closure[$start]
+        }
+        if (-not $answer) { return $false }
     }
-    foreach ($name in $seen) { [void]$closed.Add($name) }
     return $true
 }
 
@@ -2200,6 +2238,10 @@ function Get-EngineRuntimeSite($Node, $Root) {
                     return "runtime code ($label with a script block or file path that is not a script block literal)"
                 }
                 if ($setNamed.ContainsKey('ScriptBlock')) { $sawLiteralBlock = $true }
+                # r2 pass 4 A13: -InitializationScript runs too; anything but a literal block there is runtime code.
+                if ($setNamed.ContainsKey('InitializationScript') -and (Get-UnwrappedOperand $setNamed['InitializationScript']) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+                    return "runtime code ($label with an -InitializationScript that is not a script block literal)"
+                }
             }
             if (-not $sawLiteralBlock) { return "runtime code ($label with no literal -ScriptBlock in any parameter set)" }
         }
@@ -2357,6 +2399,26 @@ function Test-EngineS2($Node, $Root) {
             # r2 (r1 pass 3 A3): a module-qualified name (`Microsoft.PowerShell.Utility\Write-Output`) never runs a function a .ps1 defines.
             if ($name.Contains('\')) { return $false }
             $bare = Get-BareCommandName $name
+            # r2 pass 4 A2: the recipient is defined as a DIRECT statement of a named block that encloses the call (the file's, or the
+            # enclosing function's), BEFORE the call -- a definition in a branch, in another function's body or after the call may not
+            # exist when the call runs, and then a session command of that name receives it. (pass 4 A8: a helper function defined in
+            # the same function body as the call counts.) Each block's name -> earliest end offset is read once (cached per block).
+            $definedBefore = $false
+            for ($scope = $parent.Parent; $null -ne $scope -and -not $definedBefore; $scope = $scope.Parent) {
+                if ($scope -isnot [System.Management.Automation.Language.NamedBlockAst]) { continue }
+                if (-not $script:topLevelFunctionEnds.ContainsKey($scope)) {
+                    $ends = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
+                    foreach ($statement in @($scope.Statements)) {
+                        if ($statement -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { continue }
+                        $key = Get-BareCommandName $statement.Name
+                        if (-not $ends.ContainsKey($key) -or $statement.Extent.EndOffset -lt $ends[$key]) { $ends[$key] = $statement.Extent.EndOffset }
+                    }
+                    $script:topLevelFunctionEnds[$scope] = $ends
+                }
+                $definedEnd = 0
+                if ($script:topLevelFunctionEnds[$scope].TryGetValue($bare, [ref]$definedEnd) -and $definedEnd -le $parent.Extent.StartOffset) { $definedBefore = $true }
+            }
+            if (-not $definedBefore) { return $false }
             return ($defined -contains $bare -and @(Get-ResolvedCommandNames $parent | Where-Object { $_ -ne $bare }).Count -eq 0)
         }
         return $false
@@ -2373,7 +2435,9 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
         if ($parent -is [System.Management.Automation.Language.MemberExpressionAst] -and [object]::ReferenceEquals($parent.Expression, $node)) {
             for ($chain = $parent; $true; $chain = $chain.Parent) {
                 $memberName = Get-MemberNameValue $chain.Member
-                if ($chain.Static -or $null -eq $memberName -or $script:engineDataMembers -inotcontains $memberName) { return "the member $($chain.Member.Extent.Text)" }
+                # r2 pass 4 A10: a CALL of a data-named member (`$m.Definition()`, an exported script method) is not a data read.
+                if ($chain.Static -or $chain -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or $null -eq $memberName -or
+                    $script:engineDataMembers -inotcontains $memberName) { return "the member $($chain.Member.Extent.Text)" }
                 if (-not ($chain.Parent -is [System.Management.Automation.Language.MemberExpressionAst] -and [object]::ReferenceEquals($chain.Parent.Expression, $chain))) { return '' }
             }
         }
@@ -2388,7 +2452,12 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
             if ($i -ge 0 -and $i -lt $elements.Count - 1) {
                 $next = $elements[$i + 1]
                 # r1 pass 2 A1: only the stock Out-Null discards -- not a function, module function or alias the scan sees named Out-Null.
-                if ($i + 1 -eq $elements.Count - 1 -and $next -is [System.Management.Automation.Language.CommandAst] -and $next.CommandElements.Count -eq 1 -and
+                # r2 pass 4 A11: a common switch (`Out-Null -Verbose`, `-Debug:$false`) leaves it the discard; a value, a splat or a
+                # parameter that binds a variable does not.
+                $inertTail = @($next.CommandElements | Select-Object -Skip 1 | Where-Object {
+                    -not ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and -not (Test-VariableParameterElement $next $_ @()) -and
+                          ($null -eq $_.Argument -or $null -ne (Get-ConstantString $_.Argument))) }).Count -eq 0
+                if ($i + 1 -eq $elements.Count - 1 -and $next -is [System.Management.Automation.Language.CommandAst] -and $inertTail -and
                     $next.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown -and (Test-StockOutNull $next $Root)) { return '' }
                 return "a pipeline into $(($next.Extent.Text -split "`n")[0])"
             }
@@ -3222,7 +3291,10 @@ if ($SpliceSource.Count -gt 0) {
         $spliced.Add([ordered]@{ module = $entry.module; name = $entry.name; line = $entry.line; bodyLength = $bytes.Length; bodySha256 = $sha; callers = @($entry.callers) })
         $before = $violations.Count
         $script:bodyMode = $true
-        try { Invoke-Scan "$($entry.module)::$($entry.name)" ([string]$entry.body) $moduleFunctions -FunctionBody } finally { $script:bodyMode = $false }
+        # r2 pass 4 A8: a body extracted from a .ps1 helper is parsed under that .ps1 name, as its module pass is (S2 holds in both).
+        $bodyFile = [string]$entry.module
+        if ([IO.Path]::GetExtension($bodyFile) -ine '.ps1') { $bodyFile = '' }
+        try { Invoke-Scan "$($entry.module)::$($entry.name)" ([string]$entry.body) $moduleFunctions -FunctionBody -FileName $bodyFile } finally { $script:bodyMode = $false }
         foreach ($finding in @($violations.GetRange($before, $violations.Count - $before))) {
             $token = if ($finding.Contains('token')) { $finding.token } else { [string]$finding.rule }
             $absolute = if ($finding.line -ge 1) { $entry.line + $finding.line - 1 } else { $entry.line }

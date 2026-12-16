@@ -2495,6 +2495,14 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "P3A7DynamicMember": ("$code = { Write-Output 7 }\n$member = 'Invoke'\n$code.$member()", DEF_CALL),
         # A8: an alias defined through a prefixed Set-Alias replaces Out-Null.
         "P3A8PrefixedSetAlias": ("Import-Module Microsoft.PowerShell.Utility -Prefix Review\nSet-ReviewAlias -Name Out-Null -Value Write-Output\nGet-Command Get-Date | Out-Null", DEF_CALL),
+        # r2 adversary pass 4 (r2 head 4493c98c), verbatim inputs. A2: an S2 recipient defined only in a dead branch is the stock cmdlet.
+        "P4A2DeadRecipient": ("function LocalProbe { 7 }\nif ($false) { function Write-Output { param($Value) } }\nWrite-Output ${function:LocalProbe}", DEF_CALL),
+        # A3: a typed target converts what it stores ([char]$ch = 102 holds 'f').
+        "P4A3CharTypedTarget": ("function LocalProbe { 7 }\n[char]$ch = 102\nGet-Item -LiteralPath ('{0}unction:LocalProbe' -f $ch)", DEF_CALL),
+        # A10: a CALL of a data-named member is no data read.
+        "P4A10DataNamedMethod": ("$m = New-Module -AsCustomObject -ScriptBlock { function Definition { 'fixture marker' }; Export-ModuleMember -Function Definition }\n$m.Definition()", DEF_CALL),
+        # A13: a job's -InitializationScript that is not a literal is runtime code.
+        "P4A13InitializationScript": ("param([scriptblock]$Init)\n$null = Start-ThreadJob -ScriptBlock { 7 } -InitializationScript $Init", DEF_CALL),
     }
     # r1 adversary pass 2 A5, verbatim: [Management.Automation.AliasAttribute('Join-Path')] (a partial namespace) on a source function is a shadow.
     SHADOWS = {
@@ -2532,6 +2540,10 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         "CtlP3A13ThreadJobLiteral": ("$null = Start-ThreadJob -ScriptBlock { 'ok' }", DEF_CALL),
         # A1 control: a format specifier on a path that is not on an engine drive is data.
         "CtlP3A1FormatSpecifierData": ("$n = 'C:\\Windows\\{0:D2}' -f 5\n$names = @(Get-ChildItem -LiteralPath $n -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })", DEF_CALL),
+        # r2 adversary pass 4, verbatim inputs. A1 (blocker): a carrier piped to the stock Out-Null in a source with no function: writes
+        # (the empty write set was unrolled to $null and the scan died). A11: a common switch on Out-Null keeps it the discard.
+        "CtlP4A1PlainOutNull": ("Get-Command Get-Date | Out-Null", DEF_CALL),
+        "CtlP4A11OutNullVerbose": ("Get-Command Get-Date | Out-Null -Verbose", DEF_CALL),
     }
     # (al) a -ModulePath module function carrying [Alias(...)] for a command the scan evaluates, exported.
     ALIAS_ATTRIBUTE = {
@@ -2693,6 +2705,19 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
             a16 = run_scan(templates=[td / "T.ps1"], modules=[td / "Helpers.ps1"])
         self.assertEqual([v for v in a16["violations"] if v["rule"] == "unproven-binding"], [], json.dumps(a16["violations"], indent=2))
 
+    def test_r2_p4_a8_a_body_spliced_from_a_ps1_helper_keeps_s2(self) -> None:
+        """r2 adversary pass 4 A8, verbatim: the body the extractor splices out of a .ps1 helper is re-parsed under the helper's .ps1 name,
+        so the colon-form S2 shape inside it stays contained (its module pass already was)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-engine-p4a8-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module([]), encoding="utf-8")
+            (td / "Helpers.ps1").write_text("function Probe {\n    function LocalProbe { 7 }\n    function Take([scriptblock]$Block) { $Block -is [scriptblock] }\n"
+                                            "    $ok = Take -Block:${function:LocalProbe}\n}\n", encoding="utf-8")
+            (td / "gen.ps1").write_text(f"Import-Module '{td / 'Extractor.psm1'}'\n$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'Helpers.ps1'}'\n", encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1", td / "Helpers.ps1"], splice_sources=[td / "gen.ps1"])
+        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], describe(result["splicedViolations"]))
+        self.assertEqual([f for f in result["splicedViolations"] if f["token"] == "unproven-binding"], [], describe(result["splicedViolations"]))
+
     def scan_seconds(self, td: Path, name: str, body: str) -> float:
         (td / f"{name}.ps1").write_text(body + "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
         started = time.monotonic()
@@ -2712,6 +2737,11 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
             "a11": lambda k: "$p0000 = ''\n" + "".join(f"$p{i:04d} = $p{i - 1:04d} + $p{i - 1:04d}\n" for i in range(1, k + 1))
                              + f"Get-ChildItem -LiteralPath ('C:\\Windows' + $p{k:04d}) | Out-Null\n",
             "a17": lambda k: "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix P{i:04d}\n" for i in range(1, k + 1)) + "Get-Date\n" * k,
+            # r2 adversary pass 4 A6: a chain whose root is bound twice (the closure proof FAILS), read k times.
+            "p4a6": lambda k: "function LocalProbe { 7 }\n$p0000 = 'function:LocalProbe'\nSet-Variable -Name p0000 -Value 'function:LocalProbe'\n"
+                              + "".join(f"$p{i:04d} = $p{i - 1:04d} + ''\n" for i in range(1, k + 1)) + f"Get-Item -LiteralPath $p{k:04d}\n" * k,
+            # r2 adversary pass 4 A7: one prefix X and a command Get-<k X>Date (each unprefixing strips one X).
+            "p4a7": lambda k: "Import-Module Microsoft.PowerShell.Utility -Prefix X\n" + f"function Get-{'X' * k}Date {{ 7 }}\n$v = Get-{'X' * k}Date\n",
         }
         with tempfile.TemporaryDirectory(prefix="attr3-engine-scale-") as tmp:
             td = _long_path(Path(tmp))
