@@ -1802,6 +1802,66 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", old], capture_output=True, text=True, timeout=120)
         self.assertIn("OPENED_AFTER", r.stdout, "the former shape no longer shows the defect, so this row proves nothing\n" + r.stdout + r.stderr)
 
+    @requires_windows_pwsh
+    def test_child_write_identity_r6_a1_no_wrapper_expands_a_short_name_after_its_budget(self) -> None:
+        """adversary 086717ce A1 and its siblings: r5 made the NATIVE steps lexical, but the PowerShell wrappers still ran [IO.Path]::GetFullPath on their paths after the
+        budget was computed and before the native call. On Windows that EXPANDS short names (GetLongPathNameW, a filesystem query a share can stall) whenever the full path
+        holds a '~', so the caller sat outside its budget and a spent budget still started filesystem work. The sites: Read-VenueLegSpecBytesHeld (the chain's planning read),
+        Read-VenueLegSpecBytesWithin, Get-VenueChainOutputRefusal's census lists, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName and the lease batch's own
+        Read-SpecBytesWithin. Each now takes the LEXICAL full path (VenueLegSpecNative.FullPath = Lex, GetFullPathNameW, no I/O) on Windows; off Windows .NET expands nothing
+        and GetFullPath stays. Structural rows (a share that stalls inside a name expansion cannot be set up from a test), then behaviour: a real 8.3 spelling is not
+        expanded where GetFullPath expands it, a relative path resolves as before, and a spent budget answers TIMEOUT."""
+        def ps_body(src: str, start: str, end: str) -> str:
+            return re.sub(r"#[^\n]*", "", src[src.index(start):src.index(end)])
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        helper = ps_body(text, "function ConvertTo-VenueLexicalFullPath {", "function Read-VenueLegSpecBytesWithin {")
+        branch = ("if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) "
+                  "{ [VenueLegSpecNative]::FullPath($Path) } else { [IO.Path]::GetFullPath($Path) }")
+        self.assertIn(branch, helper)
+        self.assertEqual(helper.count("GetFullPath("), 1, "the helper calls GetFullPath outside its off-Windows branch")
+        for start, end in (("function Read-VenueLegSpecBytesWithin {", "function Read-VenueLegSpecBytesHeld {"),
+                           ("function Read-VenueLegSpecBytesHeld {", "function Get-VenueLegSpecSha256 {"),
+                           ("function Get-VenueChainOutputRefusal {", "function Resolve-VenueFileSystemPath {"),
+                           ("function Resolve-VenueFileSystemPath {", "function Write-VenueChainOutput {"),
+                           ("function Lock-VenueChainOutputName {", "function Get-VenueLegDefaultStripDir {")):
+            fn = ps_body(text, start, end)
+            self.assertNotIn("GetFullPath(", fn, f"{start} still runs a .NET full-path call, which expands short names")
+            self.assertIn("ConvertTo-VenueLexicalFullPath", fn, start)
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        rb = ps_body(batch, "function Read-SpecBytesWithin(", "function Get-BytesSha256(")
+        self.assertIn(branch, rb, "the lease batch's bounded read (its body travels alone to a worker) inlines the same lexical branch")
+        self.assertEqual(rb.count("GetFullPath("), 1, "the lease batch's bounded read calls GetFullPath outside its off-Windows branch")
+        native = self.native_source()
+        at = native.index("public static string FullPath(string path) {")
+        full = native[at:native.index("\n    }\n", at)]
+        self.assertIn("return Lex(path);", full)
+        for io in ("File.", "Directory.", "GetLongPathNameW", "GetFullPath(", "GetAttributes"):
+            self.assertNotIn(io, full, f"FullPath performs I/O ({io})")
+        # behaviour
+        long_dir = self.case / "longdirectoryname-r6a1"
+        long_dir.mkdir()
+        spec = long_dir / "spec-cwi-r6a1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r6a1"}), encoding="utf-8")
+        import ctypes
+        buf = ctypes.create_unicode_buffer(2048)
+        short = buf.value if ctypes.windll.kernel32.GetShortPathNameW(str(spec), buf, 2048) else ""
+        probe = short if "~" in short else "C:\\nonexistent-r6a1\\b~1\\c.json"
+        body = (f"$s = '{probe}'; $lex = {{ param($p) & (Get-Module VenueLegSpecPreflight) {{ param($q) ConvertTo-VenueLexicalFullPath $q }} $p }}; "
+                "$l = & $lex $s; $g = [IO.Path]::GetFullPath($s); "
+                "$rel = & $lex 'a\\..\\b~1\\c.json'; $relg = [IO.Path]::Combine([Environment]::CurrentDirectory, 'b~1\\c.json'); "
+                "$z = Read-VenueLegSpecBytesHeld -Path 'C:\\nonexistent-r6a1\\b~1\\c.json' -BoundSec 0; "
+                "$w = Read-VenueLegSpecBytesWithin -Path 'C:\\nonexistent-r6a1\\b~1\\c.json' -BoundSec 0; "
+                f"$h = Read-VenueLegSpecBytesHeld -Path $s -BoundSec 10; if ($h.hold) {{ $h.hold.Dispose() }}; "
+                f"$c = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @($s) -BoundSec 30; "
+                "ConvertTo-Json -Compress -InputObject @($l, $g, $rel, $relg, [string]$z.state, [string]$w.state, [string]$h.state, [string]$c.state)")
+        out = self.preflight(body)
+        self.assertEqual(out[0], probe, "the lexical full path changed the spelling (an expansion)")
+        self.assertEqual(out[2].lower(), out[3].lower(), "a relative path no longer resolves against the process directory")
+        self.assertEqual(out[4:6], ["TIMEOUT", "TIMEOUT"], "a spent budget started filesystem work")
+        if "~" in short:
+            self.assertNotEqual(out[1], probe, "GetFullPath no longer expands the 8.3 name on this host, so the shape this row guards is not shown")
+            self.assertEqual(out[6:], ["OK", "REFUSED"], "the 8.3 spelling no longer reads, or no longer names the judged spec")
+
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
         the wrapper must pass the native read's identity through, never drop it."""

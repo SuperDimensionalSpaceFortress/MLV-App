@@ -225,6 +225,11 @@ public static class VenueLegSpecNative {
         if (n == 0 || n >= sb.Capacity) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot compute the full path of '" + path + "'"); }
         return sb.ToString(0, (int)n);
     }
+    // r6 (adversary 086717ce A1): the same lexical full path for the PowerShell wrappers (ConvertTo-VenueLexicalFullPath), which used [IO.Path]::GetFullPath after their budget
+    // was computed and so sat in the 8.3 expansion before the bounded native call. Windows only (it is a kernel32 call); off Windows .NET expands nothing.
+    public static string FullPath(string path) {
+        return Lex(path);
+    }
     // r5 (adversary dc1a4e68 A1): every .NET file API (FileStream, File.OpenHandle, File.GetAttributes, DirectoryInfo, Directory.Enumerate*) first runs Path.GetFullPath on what
     // it is given, and on Windows that EXPANDS short names (GetLongPathNameW) whenever the full path holds a '~' (a long name such as job~raw.bin included). So a bounded step
     // checked its bound, then sat in that expansion on a slow share, and the open it guarded started after the bound. Quiet is a spelling of the SAME file that no .NET API
@@ -593,6 +598,14 @@ function ConvertTo-VenueBoundMs([double]$BoundSec) {
     [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
 }
 
+function ConvertTo-VenueLexicalFullPath {
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r6 (adversary 086717ce A1): the full path of -Path as LEXICAL string work (GetFullPathNameW: the path and the process directory only).
+    # [IO.Path]::GetFullPath computes the same string but on Windows also EXPANDS 8.3 short names (GetLongPathNameW, a filesystem query a share can stall) whenever the result
+    # holds a '~', so a wrapper that called it after its budget was computed sat outside that budget before its bounded native call. Off Windows nothing is expanded.
+    param([Parameter(Mandatory)][string]$Path)
+    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { [VenueLegSpecNative]::FullPath($Path) } else { [IO.Path]::GetFullPath($Path) }
+}
+
 function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
@@ -600,7 +613,7 @@ function Read-VenueLegSpecBytesWithin {
     Initialize-VenueLegSpecNative
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
-    $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
+    $full = try { ConvertTo-VenueLexicalFullPath $Path } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
     $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
@@ -620,7 +633,8 @@ function Read-VenueLegSpecBytesHeld {
     if ($stale) { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = $stale; identity = ''; hold = $null } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null; $id = $null; $h = $null
-    $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' '); identity = ''; hold = $null } }
+    # r6 (adversary 086717ce A1): the lexical full path, never [IO.Path]::GetFullPath, whose 8.3 expansion could hold this caller past -BoundSec before the bounded call
+    $full = try { ConvertTo-VenueLexicalFullPath $Path } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' '); identity = ''; hold = $null } }
     $rc = [VenueLegSpecNative]::HoldWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $HoldSink, [ref]$b, [ref]$e, [ref]$id, [ref]$h)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; hold = $h }
 }
@@ -776,7 +790,8 @@ function Get-VenueChainOutputRefusal {
     param([Parameter(Mandatory)][string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), [string[]]$OutputDeepDirs = @(),
           [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
     Initialize-VenueLegSpecNative
-    $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
+    # r6 (adversary 086717ce A1 sibling): lexical full paths, so no list spelling is expanded (8.3, a filesystem query) on the caller after -BoundSec is set
+    $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { ConvertTo-VenueLexicalFullPath ([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
     try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
@@ -824,7 +839,9 @@ function Resolve-VenueFileSystemPath {
     $prov = $null; $drv = $null
     $fs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$prov, [ref]$drv) } catch { return '' }
     if ($null -eq $prov -or $prov.Name -cne 'FileSystem' -or -not $fs -or -not [IO.Path]::IsPathFullyQualified($fs)) { return '' }
-    [IO.Path]::GetFullPath($fs)
+    # r6 (adversary 086717ce A1 sibling): lexical, so an 8.3 spelling is not expanded by a filesystem query here
+    Initialize-VenueLegSpecNative
+    try { ConvertTo-VenueLexicalFullPath $fs } catch { '' }
 }
 
 function Write-VenueChainOutput {
@@ -875,7 +892,9 @@ function Lock-VenueChainOutputName {
     if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } }
     Initialize-VenueLegSpecNative
     $h = $null; $e = $null
-    $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
+    # r6 (adversary 086717ce A1 sibling): the lexical full path (no 8.3 expansion query); one that cannot be computed is FAILED, as a pin that cannot be opened is
+    $full = try { ConvertTo-VenueLexicalFullPath $Path } catch { return [pscustomobject]@{ state = 'FAILED'; reason = ($_.Exception.Message -replace '\s+', ' '); pin = $null } }
+    $rc = [VenueLegSpecNative]::PinChecked($full, [string[]]@($SpecKeys), [ref]$h, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
