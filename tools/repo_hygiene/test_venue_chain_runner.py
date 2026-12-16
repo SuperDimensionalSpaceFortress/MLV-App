@@ -2477,8 +2477,55 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             with self.subTest(maxFrames=f):
                 self.assertEqual(code != "", bool(t), f"maxFrames {f}: generator {t!r}, preflight {code!r}")
         rf = self.spec_refusal({**export_spec, "export": {**export_spec["export"], "maxFrames": 21404}}, backend="cpu", planned="export")
-        self.assertEqual(rf["code"], "LEG_SPEC_INVALID", rf)
-        self.assertIn("DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED", rf["reason"])
+        # r7 (adversary 7a343f58 A1): the lease batch's TYPED code for this refusal (its Get-ExportBudgetRefusal route), never the generic LEG_SPEC_INVALID
+        self.assertEqual(rf["code"], "EXPORT_TIME_BUDGET_EXCEEDED", rf)
+        self.assertTrue(rf["reason"].startswith("DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED"), rf)
+
+    def test_vpgvp1_r7_7a343f58_a1_the_batch_keeps_its_typed_export_budget_code(self) -> None:
+        """adversary pass 7a343f58 A1: r7's one-byte export budget refusal came back from the shared predicate as LEG_SPEC_INVALID, and all three lease-batch routes stop on the
+        shape result before their own export-budget route, so the batch's typed EXPORT_TIME_BUDGET_EXCEEDED became the generic code. The predicate now answers the typed code
+        and each batch route passes it on as its budget route does: -LegPlan (Get-LegSpecRefusal -> Stop-PlanRefused <code>), -LegSet and scalar -LegSpec
+        (Get-ScalarLegShapeRefusal -> the typed line, as SPEC_READ_TIMEOUT is)."""
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        scalar = batch[batch.index("function Get-ScalarLegShapeRefusal"):batch.index("# The planned legs: name, spec path, backend")]
+        self.assertIn("if ($rf.code -ceq 'EXPORT_TIME_BUDGET_EXCEEDED') { return \"EXPORT_TIME_BUDGET_EXCEEDED $($rf.message)\" }", scalar)
+        legset = batch[batch.index("} elseif ($LegSet) {"):]
+        self.assertLess(legset.index("if ($shapeRefusal -clike 'EXPORT_TIME_BUDGET_EXCEEDED *')"), legset.index("if ($shapeRefusal) { Stop-Usage \"LEG_SPEC_INVALID '$($e.specPath)'"))
+        scalar_route = legset[legset.index("$shapeRefusal = Get-ScalarLegShapeRefusal $path"):]
+        self.assertLess(scalar_route.index("if ($shapeRefusal -clike 'EXPORT_TIME_BUDGET_EXCEEDED *')"), scalar_route.index("if ($shapeRefusal) { Stop-Usage \"LEG_SPEC_INVALID '$path'"))
+
+    def test_vpgvp1_r7_7a343f58_a4_a_warm_export_call_reuses_its_lift(self) -> None:
+        """adversary pass 7a343f58 A4: every export call re-lifted Get-ExportJobTimeBudget and re-set AttrCudaArtifacts.psm1's three constants, even when every file and the shared
+        lift were kept, and that fresh work was never judged against the room ($loaded stayed false). The export lift is now kept with the others (once, inside a room that is
+        judged after it), so a warm call does no lift at all: a sentinel written over a lifted constant after the first call is still there after the second."""
+        p = self.case / "judged-r7-a4.json"
+        p.write_text((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"), encoding="utf-8")
+        got = self.preflight("$m = Get-Module VenueLegSpecPreflight; & $m { $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                             f"$b = [IO.File]::ReadAllBytes('{p}'); $one = Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend cpu -PlannedLegType export; "
+                             "& $m { $script:AttrCudaMeasuredColdReadMBps = 4242.0 }; "
+                             f"$two = Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend cpu -PlannedLegType export -GeneratorReadBoundSec 0 -GeneratorMonoEndTimestamp 1; "
+                             "[pscustomobject]@{ one = [string]$one.code; two = [string]$two.code; sentinel = [double](& $m { $script:AttrCudaMeasuredColdReadMBps }) } | ConvertTo-Json -Compress")
+        self.assertEqual(got["one"], "", got)
+        self.assertEqual(got["sentinel"], 4242.0, f"a warm export call lifted again: {got}")
+        self.assertEqual(got["two"], "", got)
+
+    def test_vpgvp1_r7_7a343f58_a3_a_caller_default_never_skips_the_generator_checks(self) -> None:
+        """adversary pass 7a343f58 A3: a caller that invoked the chain with & and had set $PSDefaultParameterValues['Get-VenueLegSpecRefusal:NoGeneratorContract'] = $true made
+        the chain's planning call (which omits the switch) skip the dry bind and every generator rule, so a spec the generator refuses (playbackConform 'ON') was probed and
+        claimed. The chain (and the lease batch) now run with no caller parameter defaults: the same spec is refused before any venue work."""
+        spec = self.case / "spec-r7-a3.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r7a3", "generatorArgs": {"playbackConform": "ON"}}), encoding="utf-8")
+        rd = self.case / "lane-r7-7a343f58-A3"
+        args = self.chain_args(rd, [spec], "-NoSupplementary")
+        runner_args = args[args.index("-File") + 1:]
+        quoted = " ".join(a if re.fullmatch(r"-[A-Za-z]+", a) else "'" + a.replace("'", "''") + "'" for a in runner_args[1:])
+        cmd = ("$PSDefaultParameterValues['Get-VenueLegSpecRefusal:NoGeneratorContract'] = $true; "
+               f"& '{runner_args[0]}' {quoted}; exit $LASTEXITCODE")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env())
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_INVALID", spec)
+        self.assertIn("PlaybackConform", r.stderr)
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn("$PSDefaultParameterValues = @{}", batch[:batch.index("$plan = [System.Collections.Generic.List[object]]::new()")])
 
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""
