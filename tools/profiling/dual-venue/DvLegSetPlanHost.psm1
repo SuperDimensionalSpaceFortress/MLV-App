@@ -19,8 +19,11 @@ $g = $A.Gate
 $latch = $g['closed']
 if ($latch.IsEmpty) {
     $wall = [DateTime]::UtcNow.Ticks; $steady = [double]$g['sw'].Elapsed.TotalMilliseconds; $capSeen = ($steady -ge [double]$g['capMs'])
-    if ($g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) { $wall = [DateTime]::UtcNow.Ticks }   # (r5, adversary f4231a8c A3: always re-read after the stopwatch)
-    $endSeen = ($g['endTicks'] -gt 0 -and $wall -ge $g['endTicks'])
+    # (r5, adversary f4231a8c A3 and cd134686 A2: the wall is re-read after the stopwatch, then the stopwatch after the wall, and each end is judged on its last read; the
+    # wall read is at most $wallGap old, so an end within that gap counts as seen)
+    $wallGap = 0.0
+    if ($g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) { $wall = [DateTime]::UtcNow.Ticks; $steadyLast = [double]$g['sw'].Elapsed.TotalMilliseconds; $wallGap = [Math]::Max(0.0, $steadyLast - $steady); $steady = $steadyLast; $capSeen = ($steady -ge [double]$g['capMs']) }
+    $endSeen = ($g['endTicks'] -gt 0 -and ($wall -ge $g['endTicks'] -or (($g['endTicks'] - $wall) / 10000.0) -le $wallGap))
     $why = $(if ($endSeen -and $capSeen) { $(if ([double]$g['capMs'] -lt [double]$g['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) } elseif ($endSeen) { 'DEADLINE' } elseif ($capSeen) { 'TIMEOUT' } else { '' })
     if ($why) { $latch.Push($why) }
 }

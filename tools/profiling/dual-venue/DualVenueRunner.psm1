@@ -3094,13 +3094,24 @@ function Get-DvLegSetPlanGateLook {
     # r5 (adversary f4231a8c A3): the wall is read AGAIN after the stopwatch whenever the first wall read was short of the end, not only when the cap was seen: a thread
     # paused between the first wall read (7999 ms of an 8000 ms end) and the stopwatch read (10010 ms) judged the gate open on the stale wall read. The wall read that
     # decides is now the LAST read of the look.
-    if ($lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) { $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate }
-    $lookEndSeen = ($lookEndTicks -gt 0 -and $lookWallTicks -ge $lookEndTicks)
+    # r5 fix 3 (adversary cd134686 A2): and the stopwatch is read AGAIN after that wall read, so the look's last read is the stopwatch and a pause before the wall re-read
+    # (stopwatch 990 ms, a 20 ms pause, the wall still short of the end) cannot hide a cap that ran out: the cap is judged on the LAST stopwatch read. The wall read is then
+    # at most lookWallGapMs old (the time between the two stopwatch reads around it), so the end counts as seen when the room the wall showed is within that gap, and the
+    # room granted is the wall's room less that gap: neither end is ever judged on a read older than the look's last one.
+    $lookWallGapMs = 0.0
+    if ($lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) {
+        $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
+        $lookSteadyLastMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+        $lookWallGapMs = [Math]::Max(0.0, $lookSteadyLastMs - $lookSteadyMs)
+        $lookSteadyMs = $lookSteadyLastMs
+        $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
+    }
+    $lookEndSeen = ($lookEndTicks -gt 0 -and ($lookWallTicks -ge $lookEndTicks -or (($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond) -le $lookWallGapMs))
     # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
     $lookWhy = $(if ($lookEndSeen -and $lookCapSeen) { $(if ([double]$Gate['capMs'] -lt [double]$Gate['endMsAtEntry']) { 'TIMEOUT' } else { 'DEADLINE' }) }
         elseif ($lookEndSeen) { 'DEADLINE' } elseif ($lookCapSeen) { 'TIMEOUT' } else { '' })
     $lookLeftMs = [double]$Gate['capMs'] - $lookSteadyMs
-    if ($lookEndTicks -gt 0) { $lookLeftMs = [Math]::Min($lookLeftMs, ($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond) }
+    if ($lookEndTicks -gt 0) { $lookLeftMs = [Math]::Min($lookLeftMs, ($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond - $lookWallGapMs) }
     [pscustomobject]@{ why = $lookWhy; leftMs = $(if ($lookWhy) { 0.0 } else { [Math]::Max(0.0, $lookLeftMs) }) }
 }
 

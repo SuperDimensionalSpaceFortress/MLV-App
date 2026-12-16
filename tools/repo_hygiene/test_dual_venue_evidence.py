@@ -7881,6 +7881,9 @@ exit 0
                   "  $end = [DateTime]::UtcNow.AddDays(1).Ticks\n"
                   "  $rows = foreach ($k in @(" + ", ".join(repr(k) for k in ks) + ")) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddDays(2)) -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
                   "    $g['endTicks'] = $end; $g['wallClock'] = New-R4FakeWall @([long]$end + [long]($k * 10000))   # (integer ticks: a double sum of ~6e17 ticks loses 0.0128 ms)\n"
+                  # (r5 fix 3, adversary cd134686 A2: a look now subtracts the time between its two stopwatch reads from the wall's room; a fixed fake stopwatch makes that 0,
+                  # so this row still pins the room and the latch exactly)
+                  "    $g['sw'] = [pscustomobject]@{ Elapsed = [TimeSpan]::FromMilliseconds(1) }\n"
                   "    $left = Get-DvLegSetPlanGateLeftMs -Gate $g\n"
                   "    $g['wallClock'] = New-R4FakeWall @([long]($end - 600000000))\n"
                   "    [ordered]@{ k = $k; left = $left; after = (Test-DvLegSetPlanGate -Gate $g) } }\n"
@@ -8010,6 +8013,42 @@ exit 0
         for row in got:
             with self.subTest(first=row["a"], second=row["b"]):
                 self.assertEqual(row["why"], "DEADLINE" if float(row["b"]) >= 0 else "", row)
+
+    # (r5 fix 3: a fake stopwatch whose Elapsed reads its queue in order and keeps its last value)
+    R5_FAKE_SW = ("  function New-R5FakeSw([double[]]$seq) { $f = [pscustomobject]@{ q = [Collections.Queue]::new($seq) }\n"
+                  "    $f | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { $v = $(if ($this.q.Count -gt 1) { $this.q.Dequeue() } else { $this.q.Peek() }); [TimeSpan]::FromTicks([long]([double]$v * 10000)) }; $f }\n")
+
+    def test_legset_planner_r5c_a2_each_end_is_judged_on_the_looks_last_read_sweep(self) -> None:
+        """TIMING_SWEEP. RED on cd134686d (adversary cd134686 A2: the look re-read the wall after the stopwatch but not the stopwatch after that wall read, so a 20 ms pause
+        between them (stopwatch 990 ms, cap 1000 ms, the wall still 62 s short of the end) answered open with 10 ms of room). Two inputs swept with a fake stopwatch and a fake
+        wall: (1) the stopwatch's read after the wall re-read {990, 999.75, 1000, 1000.25, 1010} ms against the 1000 ms cap: TIMEOUT iff it is at or past the cap, else the room
+        is cap - that read; (2) the wall re-read {0.1, 0.3, 0.6} ms short of the end with 0.5 ms between the stopwatch reads around it (cap 120 s): DEADLINE iff the end lies
+        within that gap (the wall read may be that old), else the room is the wall's room less the gap."""
+        caps = [990.0, 999.75, 1000.0, 1000.25, 1010.0]
+        shorts = [0.1, 0.3, 0.6]
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R4_FAKE_WALL + self.R5_FAKE_SW +
+                  "  $end = [DateTime]::UtcNow.AddDays(1).Ticks\n"
+                  "  function New-R5cGate([double]$capSec, [double[]]$sw, [long[]]$wall) { $g = New-DvLegSetPlanGate -NotAfterUtc ([DateTime]::UtcNow.AddDays(2)) -CapSec $capSec -LegSetPath 'x' -Seam @{}\n"
+                  "    $g['endTicks'] = $end; $g['endMsAtEntry'] = 86400000.0; $g['sw'] = New-R5FakeSw $sw; $g['wallClock'] = New-R4FakeWall $wall; $g }\n"
+                  "  $far = [long]($end - 620000000)\n"
+                  "  $a = foreach ($s in @(" + ", ".join(repr(x) for x in caps) + ")) { [ordered]@{ kind = 'cap'; x = $s;\n"
+                  "    why = (Test-DvLegSetPlanGate -Gate (New-R5cGate 1 @(990.0, $s) @($far, $far))); left = (Get-DvLegSetPlanGateLeftMs -Gate (New-R5cGate 1 @(990.0, $s) @($far, $far))) } }\n"
+                  "  $b = foreach ($r in @(" + ", ".join(repr(x) for x in shorts) + ")) { $w = @([long]($end - 100000), [long]($end - [long]($r * 10000)))\n"
+                  "    [ordered]@{ kind = 'end'; x = $r; why = (Test-DvLegSetPlanGate -Gate (New-R5cGate 120 @(100.0, 100.5) $w)); left = (Get-DvLegSetPlanGateLeftMs -Gate (New-R5cGate 120 @(100.0, 100.5) $w)) } }\n"
+                  "  ConvertTo-Json -InputObject (@($a) + @($b)) -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("[") else []
+        self.assertEqual(len(got), len(caps) + len(shorts), proc.stdout + proc.stderr)
+        for row in got:
+            with self.subTest(kind=row["kind"], x=row["x"]):
+                x = float(row["x"])
+                if row["kind"] == "cap":
+                    self.assertEqual(row["why"], "TIMEOUT" if x >= 1000.0 else "", row)
+                    self.assertAlmostEqual(float(row["left"]), max(0.0, 1000.0 - x), places=3)
+                else:
+                    self.assertEqual(row["why"], "DEADLINE" if x <= 0.5 else "", row)
+                    self.assertAlmostEqual(float(row["left"]), max(0.0, x - 0.5) if x > 0.5 else 0.0, places=3)
 
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
