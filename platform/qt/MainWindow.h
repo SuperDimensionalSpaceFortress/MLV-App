@@ -34,6 +34,7 @@
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "DynamicLookAssistSampler.h"
+#include "DynamicGpuConfigPrewarmSlicer.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
@@ -1364,6 +1365,7 @@ private:
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
         m_dynamicGpuConfigCache.clear();
+        ++m_dynamicGpuConfigCacheEpoch;
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
@@ -2287,9 +2289,14 @@ private:
     std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
     uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
     uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
+    // CPU-S1-FS-PLAY-FREEZE-940MS-1: bumped on every m_dynamicGpuConfigCache.clear(); part of the prewarm pass identity, so a
+    // clear under a sliced prewarm restarts its cursor. The cursor itself (time-sliced while playing, one pass otherwise):
+    uint64_t m_dynamicGpuConfigCacheEpoch = 0;
+    dynamic_prewarm::Slicer m_dynamicGpuConfigPrewarmSlicer;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
-        int exposure, int temperature, int tint );
-    void prewarmDynamicGpuConfigCacheForActiveCurve( void );
+        int exposure, int temperature, int tint, bool *builtOut = nullptr );
+    void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site );
+    void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes );
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;
