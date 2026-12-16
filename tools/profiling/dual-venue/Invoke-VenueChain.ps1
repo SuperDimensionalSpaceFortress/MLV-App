@@ -295,8 +295,15 @@ if ($LegSet) {
     $seq = 0
     foreach ($ref in $LegSpec) {
         $seq++
-        $path = $(if (Test-Path -LiteralPath $ref -PathType Leaf) { $ref } elseif (Test-Path -LiteralPath (Join-Path $here "legs\$ref") -PathType Leaf) { Join-Path $here "legs\$ref" } else { Stop-Usage "no leg spec at '$ref'" })
-        $path = (Resolve-Path -LiteralPath $path).Path
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r7 (adversary 51bb0120 A4): once the deadline is recorded (the sticky $planDeadlineHit: a planning read, or the
+        # generator load the deadline cut short), no later entry's path is looked up at all: Test-Path and Resolve-Path are file-system I/O a stalled share holds past
+        # -DeadlineUtc, and a path missing by then is a usage refusal (exit 2) that would pre-empt the recorded deadline (exit 3). The entry keeps its reference as given;
+        # Read-PlanSpec answers DEADLINE for it without reading, so the plan falls through to the deadline guard.
+        if ($planDeadlineHit) { $path = $ref }
+        else {
+            $path = $(if (Test-Path -LiteralPath $ref -PathType Leaf) { $ref } elseif (Test-Path -LiteralPath (Join-Path $here "legs\$ref") -PathType Leaf) { Join-Path $here "legs\$ref" } else { Stop-Usage "no leg spec at '$ref'" })
+            $path = (Resolve-Path -LiteralPath $path).Path
+        }
         # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1: ONE read of the spec's bytes names the leg AND gives the sha256 its child is bound to (RAW bytes, no line-ending normalisation:
         # the hash Invoke-VenueLeg's -ExpectSpecSha256 takes), decoded BOM-detected as File.ReadAllText does. Bytes that cannot be read here are a usage refusal before any claim:
         # an unread spec has no planned hash to bind the child to.

@@ -2401,8 +2401,9 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
     def test_vpgvp1_r7_51bb0120_a3_no_room_ends_later_than_one_already_granted(self) -> None:
         """adversary pass 51bb0120 A3 (lineage ea5dccb5 A3): a read granted a deadline-bound room (cap 30 s, the caller's end 12 s away: 10 s after its 2 s reserve), whose
         caller was suspended and whose wall clock was stepped BACK during the suspension, was re-judged on the stepped wall clock: 57 s of room appeared and a failed read
-        was GENERATOR_UNREADABLE (chain exit 2), a slow healthy one was kept, instead of the deadline's timeout. The room now never ends later, on the load's monotonic
-        clock, than a room it already granted. Swept on the load's fake clock: the suspension 0, 5, 9.9, 10, 10.5, 13, 29.9, 31 s x the wall step back 0, 60, 3600 s x
+        was GENERATOR_UNREADABLE (chain exit 2), a slow healthy one was kept, instead of the deadline's timeout. Expiry is now sticky on the load's monotonic clock: a room
+        that ran out is never revived by the wall clock (a live room still is: test_vpgvp1_r3_a4_a8's step-back rows). Swept on the load's fake clock: the suspension
+        0, 5, 9.9, 10, 10.5, 13, 29.9, 31 s x the wall step back 0, 60, 3600 s x
         a read that FAILS and one that answers (the post-parse sibling, psm1 :767), plus no deadline (cap 30 s only). Exact oracle: suspension >= room is the timeout,
         labelled the deadline's when the caller's end was the nearer one; under it, the refusal (FAILED) or a load (OK)."""
         rows = [(s, back, mode, na) for mode in ("FAILED", "OK") for na in (12.0, None) for back in (0.0, 60.0, 3600.0)

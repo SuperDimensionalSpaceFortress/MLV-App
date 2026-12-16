@@ -721,6 +721,12 @@ function Get-VenueGeneratorContractSet {
     $cap = $(if ([double]::IsNaN($ReadBoundSec)) { 0.0 } else { [Math]::Max(0.0, [Math]::Min(3600.0, $ReadBoundSec)) })
     # r4 (adversary pass 6 A2): the room also carries the MONOTONIC instant it ends (a Stopwatch timestamp sampled before either clock is read, so it is never later than the
     # room), handed to the read as its monotonic end: a caller suspended between this sample and the read can never open a file after it, whatever the wall clock did.
+    # r7 (adversary 51bb0120 A3): the end of the room last granted, on the load's MONOTONIC clock ($el's: the Stopwatch, or the seam's elapsedSec), and the limit that set
+    # it. Expiry is STICKY (as the reader's is): once the monotonic clock has reached that end, the room has run out, whatever the wall clock reads next. A wall clock
+    # stepped BACK while the caller was suspended past it (or while a read, a parse or a lift ran past it) would otherwise turn a deadline-bound room that had run out into
+    # fresh room, so a failed read was GENERATOR_UNREADABLE (chain exit 2) and a late healthy one was kept, past the caller's deadline. A room that has NOT run out is
+    # re-judged as before (the caller's end is a wall-clock end by contract, read against the wall clock each time: a step back lengthens it, a step forward shortens it).
+    $granted = @{ elEnd = [double]::PositiveInfinity; byDl = $false }
     $room = {
         $ts = [Diagnostics.Stopwatch]::GetTimestamp()
         $el = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
@@ -730,9 +736,12 @@ function Get-VenueGeneratorContractSet {
         if ($MonoEndTimestamp -gt 0) { $capLeft = [Math]::Min([double]$capLeft, ($MonoEndTimestamp - $ts) / [double][Diagnostics.Stopwatch]::Frequency) }
         $dlLeft = $(if ($null -ne $dl) { ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
         $left = [Math]::Min($capLeft, $dlLeft)
+        $byDl = ($dlLeft -le $capLeft)
+        # r7 (51bb0120 A3): a room that ran out stays out, labelled by the limit that ended it; a live one is re-judged and becomes the room granted
+        if ($el -ge $granted.elEnd) { $left = $granted.elEnd - $el; $byDl = [bool]$granted.byDl } else { $granted.elEnd = $el + $left; $granted.byDl = $byDl }
         $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $left) * [Diagnostics.Stopwatch]::Frequency) })
         if ($MonoEndTimestamp -gt 0 -and $monoEnd -gt $MonoEndTimestamp) { $monoEnd = $MonoEndTimestamp }
-        @{ left = $left; byDl = ($dlLeft -le $capLeft); wall = $wall; monoEnd = $monoEnd }
+        @{ left = $left; byDl = $byDl; wall = $wall; monoEnd = $monoEnd }
     }
     $loaded = $false
     $late = { param($Key, $ByDl) "GENERATOR_READ_TIMEOUT '$($paths[$Key])' did not answer a bounded read$(if ($ByDl) { ' before the caller''s deadline' } else { " within $ReadBoundSec s" })" }
@@ -791,6 +800,24 @@ function Get-VenueGeneratorContractSet {
         $lifted = @{ timeBudget = $tbAst.Body.GetScriptBlock(); playSafetyMs = $psAst.Body.GetScriptBlock() }
         $loaded = $true
     }
+    # r7 (adversary 51bb0120 A2): the export generator's own job time budget (Get-ExportJobTimeBudget), lifted from ITS bytes as the playback budget is from the module's:
+    # the window it refuses for every clip (DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED past the agent's 86400 s cap) is refused before a probe or a claim
+    $exportBudget = $null
+    if ($Kind -ceq 'export') {
+        $ebAst = $files['export'].ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Get-ExportJobTimeBudget' }, $true)
+        if ($null -eq $ebAst) { return (& $liftFail "GENERATOR_UNREADABLE the export generator's time budget (Get-ExportJobTimeBudget in export-stage-job.ps1) is not there") }
+        # it calls Get-AttrCudaLegTimeBudget with the module's own defaults for the cold-read rate and the fixed allowances: those script constants, each evaluated from
+        # the module's AST (Get-VenueConstantAstValue) and set in this module's script scope under the same name, where the lifted body reads them (as the length gate's)
+        foreach ($cn in @('AttrCudaMeasuredColdReadMBps', 'AttrCudaMeasuredFixedPreLaunchSeconds', 'AttrCudaAllowancePostRunSeconds')) {
+            $asg = @($files['timeBudgetModule'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                    [string]$a.Left.VariablePath.UserPath -ceq "script:$cn" }.GetNewClosure(), $false))
+            if ($asg.Count -ne 1) { return (& $liftFail "GENERATOR_UNREADABLE AttrCudaArtifacts.psm1 assigns `$script:$cn $($asg.Count) times at its top level (one expected)") }
+            $v = try { Get-VenueConstantAstValue -Ast $asg[0].Right } catch { $null }
+            if ($null -eq $v) { return (& $liftFail "GENERATOR_UNREADABLE AttrCudaArtifacts.psm1 `$script:$cn is not a numeric constant ($($asg[0].Right.Extent.Text))") }
+            Set-Variable -Scope Script -Name $cn -Value $v
+        }
+        $exportBudget = $ebAst.Body.GetScriptBlock()
+    }
     # the generator's own test of the runner (playback-attr-3-cuda-job.ps1: $smokeRunnerCommittedText -match '\[switch\]\$CpuPlayPaceInformational\b'), on the tracked runner
     $cpuPace = ($Kind -ceq 'playback') -and ($files['smokeRunner'].ast.Extent.Text -match '\[switch\]\$CpuPlayPaceInformational\b')
     $digest = Get-VenueGeneratorContractDigest -Sha256 @($script:VenueGeneratorContractKeys[$Kind] | ForEach-Object { $files[$_].sha256 })
@@ -798,7 +825,7 @@ function Get-VenueGeneratorContractSet {
     # found everything kept does no I/O and answers at once. r4 (1ca5946d A8): a lift is kept only when it finished inside the room, so a retry never reuses a late one unjudged.
     if ($loaded) { $r = & $room; if ($r.left -le 0) { return (& $fail (& $late $Kind $r.byDl) $true $r.byDl) } }
     $script:VenueGeneratorLifted = $lifted
-    @{ generator = $files[$Kind]; timeBudget = $lifted.timeBudget; playSafetyMs = $lifted.playSafetyMs; cpuPaceDeclared = $cpuPace; digest = $digest; error = ''; timeout = $false; deadline = $false }
+    @{ generator = $files[$Kind]; timeBudget = $lifted.timeBudget; playSafetyMs = $lifted.playSafetyMs; cpuPaceDeclared = $cpuPace; exportTimeBudget = $exportBudget; digest = $digest; error = ''; timeout = $false; deadline = $false }
 }
 
 function Get-VenueGeneratorContractDigest {
@@ -901,6 +928,22 @@ function Get-VenuePlaybackTimeBudgetRefusal {
     ''
 }
 
+function Get-VenueExportTimeBudgetRefusal {
+    # r7 (adversary 51bb0120 A2): the export generator's own Get-ExportJobTimeBudget (lifted from its bytes, Get-VenueGeneratorContractSet), on the SMALLEST admitted clip
+    # (one byte; more input only adds read time) and the frame count the leg passes it (-MaxFrames, the leg's [int] cast). Its Import-Module of the artifacts module is
+    # answered by the budget function the preflight already lifted from that module's bytes (Get-AttrCudaLegTimeBudget), so nothing is loaded by name. '' when it fits.
+    param([Parameter(Mandatory)][int]$MaxFrames, [Parameter(Mandatory)][hashtable]$ContractSet)
+    if ($null -eq $ContractSet.exportTimeBudget) { return "GENERATOR_UNREADABLE the export generator's time budget was not lifted" }
+    try {
+        $null = & {
+            function Import-Module { }
+            Set-Item -Path function:local:Get-AttrCudaLegTimeBudget -Value $ContractSet.timeBudget
+            & $ContractSet.exportTimeBudget -ClipBytes 1 -Frames $MaxFrames
+        }
+    } catch { return ($_.Exception.Message -replace '\s+', ' ') }
+    ''
+}
+
 function Get-VenueLegSpecRefusal {
     <#
     .SYNOPSIS
@@ -961,6 +1004,11 @@ function Get-VenueLegSpecRefusal {
             if ($contracts.error) { throw "GENERATOR_ARGS_REFUSED $($contracts.error) (the job generator cannot be judged, so neither can what the leg would pass it)" }
             $bindWhy = Get-VenueGeneratorBindRefusal -Contract $contracts.generator -Arguments $genArgs
             if ($bindWhy) { throw "GENERATOR_ARGS_REFUSED $bindWhy (the $genKind job generator refuses what the leg would pass it)" }
+            if ($isExport) {
+                # r7 (adversary 51bb0120 A2): the export generator's job time budget, for every clip (export.maxFrames 21404 needs 86404 s submitted, past the 86400 s cap)
+                $ebWhy = Get-VenueExportTimeBudgetRefusal -MaxFrames ([int]$genArgs['MaxFrames']) -ContractSet $contracts
+                if ($ebWhy) { throw "GENERATOR_ARGS_REFUSED $ebWhy (the export job generator refuses this window for every clip)" }
+            }
             if (-not $isExport) {
                 # the generator's canonical-flavor rule, then its time budget, then its argument-combination rules (playback-attr-3-cuda-job.ps1 :810, Get-AttrCudaLegTimeBudget,
                 # Assert-CorePartitionArgs, the rest; r1 adversary pass 2 A5)
