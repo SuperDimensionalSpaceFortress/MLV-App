@@ -76,8 +76,8 @@ ALLOW_LIST = {
     ): "trivially destructible bool; registers no destructor",
     (
         "platform/qt/GpuDeviceLossBreaker.cpp",
-        "thread_local bool t_cudaProbe = false;",
-    ): "trivially destructible bool with a constant initializer; registers no destructor (CUDA probe thread mark)",
+        "thread_local long long t_cudaProbeStartUtcMs = 0;",
+    ): "trivially destructible long long with a constant initializer; registers no destructor (CUDA probe start mark)",
     (
         "src/processing/ThreadExitCache.h",
         "T & mlvThreadExitCache() { static thread_local T t; return t; }",

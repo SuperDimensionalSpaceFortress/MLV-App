@@ -61,9 +61,12 @@ void install();
  *  deliverPendingSessionLoss(). */
 void onFault(const GpuFieldTelemetry::CudaFault & fault);
 
-/*! PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: called first on every CUDA probe
- *  thread (PlaybackBackend observeCuda). A device loss noted on this thread is
- *  booked against the startup key: a probe processes no clip. */
+/*! PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: called on every CUDA probe thread
+ *  right before the probe's load and create (PlaybackBackend observeCuda); it
+ *  records the wall-clock time. A device loss delivered on this thread is booked
+ *  against the startup key (a probe processes no clip) only when its note is not
+ *  older than that time (r4, adversary 02665260:A1): an older note the probe
+ *  drained keeps the clip key and the capture. */
 void markThisThreadAsCudaProbe();
 
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): main() calls this

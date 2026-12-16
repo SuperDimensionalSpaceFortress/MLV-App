@@ -3937,6 +3937,172 @@ TEST(PlaybackBackendApply, TwoProbeLossesStillSetSafeStartWithAClipOpen)
     ASSERT_EQ(std::string(" @ "), storedIdentity());
 }
 
+// r4 (adversary 02665260:A1): the startup key follows the operation that noted the loss, not the thread that delivers it. A
+// failed probe hands the sink every released note on its channel, an older clip-render note a backend replacement kept included
+// (llrawproc take_refused). Only the note's own time tells them apart: a note from before the probe's create began is not the
+// probe's, so it keeps the clip key and the capture.
+namespace
+{
+// The time the DLL stamped on one note (igpu_cuda_error_t.utc_ms), by its code; every other note carries none (0), as
+// llrpNoteReleasedCudaErrorForTesting leaves it.
+int g_timedNoteCode = 0;
+double g_timedNoteUtcMs = 0.0;
+
+void forwardTheNoteWithItsNoteTime(const char *stage, int rc, double ms, int cudaCode, const char *cudaName, const char *site,
+                                   const char *role, unsigned long long dropped, double notedUtcMs)
+{
+    forwardTheNoteToTheBreaker(stage, rc, ms, cudaCode, cudaName, site, role, dropped,
+                               cudaCode == g_timedNoteCode ? g_timedNoteUtcMs : notedUtcMs);
+}
+
+// A device loss (719) delivered on a fresh thread, noted at noteUtcMs(before, after) (0 = no note time). markFirst: that thread
+// is a CUDA probe thread, marked between before and after (the wall clock read just before and just after the mark).
+void deliverALossOnAThread(bool markFirst, const std::function<double(long long, long long)> &noteUtcMs)
+{
+    std::thread worker([markFirst, &noteUtcMs]() {
+        const long long before = QDateTime::currentMSecsSinceEpoch();
+        if (markFirst) GpuDeviceLossBreaker::markThisThreadAsCudaProbe();
+        const long long after = QDateTime::currentMSecsSinceEpoch();
+        GpuFieldTelemetry::CudaFault loss;
+        loss.dll = "recon";
+        loss.stage = "recon:uncaptured";
+        loss.cudaCode = 719;
+        loss.cudaName = "cudaErrorLaunchFailure";
+        loss.site = "gl_cache:unregister";
+        loss.role = "orphan";
+        loss.utcMs = noteUtcMs(before, after);
+        GpuDeviceLossBreaker::onFault(loss);
+    });
+    worker.join();
+}
+} // namespace
+
+// The adversary's input, literally: clip A 1920x1080x14u under an RTX 3060 on driver 610.74, with an A loss at 1759999940000. A
+// successful backend replacement kept gl_cache:unregister code 719 noted at 1760000000000. A failed preset probe notes code 100
+// and drains both while A stays open. The base counts two A losses and sets the flag; r3 booked the 719 on the startup key.
+TEST(PlaybackBackendApply, AnOlderClipNoteAFailedProbeDrainsKeepsTheClipKey)
+{
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    llrpSetGpuStageTelemetrySink(&forwardTheNoteWithItsNoteTime);
+    g_timedNoteCode = 719;
+    g_timedNoteUtcMs = static_cast<double>(kPinnedClockMs);
+    g_createNotesCode = 100;   // cudaErrorNoDevice: the probe's own create fails, and it is not a device loss
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();
+    seedEarlierLosses({clipLossKey(1920, 1080, 14, false)});   // the A loss at kPinnedClockMs - 60000 = 1759999940000
+    playback_backend::applyAtStartup(false, false);              // CPU: nothing probed at the start
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);   // clip A, open throughout
+    llrpNoteReleasedCudaErrorForTesting(0, 719);                   // kept by the backend replacement, ahead of the probe's own
+    playback_backend::profilingPresetChanged(true);                // the probe's create notes 100; both are drained on its thread
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    g_timedNoteCode = 0;
+    g_timedNoteUtcMs = 0.0;
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(2, (int)keys.size());
+    ASSERT_EQ(clipLossKey(1920, 1080, 14, false), keys.back());
+    ASSERT_EQ(0, countOf(keys, startupLossKey()));
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(std::string("1920x1080x14u"), storedSafeStartClipProfile());
+}
+
+// The bound (TIMING-BOUND-SWEEP): a note on a probe thread books the startup key iff it was noted at or after the probe's mark.
+// Swept from 1000 ms before the mark to 1000 ms after it in 25 ms steps, plus 1 ms on each side of it, plus a note with no time
+// (the telemetry stamps such a note when it records it, after the mark). A note before the wall clock read just before the mark
+// is older than the mark; one at or after the reading just after it is not. A render worker (no mark) books the clip at every
+// point. Each point is a new session with clip A open and a GL surface.
+TEST(PlaybackBackendApply, AProbeThreadBooksTheStartupKeyOnlyForANoteFromAtOrAfterItsMark)
+{
+    Scope scope;
+    BreakerScope breaker;
+    std::vector<long long> offsets;   // < 0: before - |offset|; >= 0: after + offset
+    for (long long ms = -1000; ms <= 1000; ms += 25) offsets.push_back(ms);
+    offsets.push_back(-1);
+    offsets.push_back(1);
+    int points = 0;
+    for (const bool probe : {true, false})
+    {
+        for (int i = 0; i <= (int)offsets.size(); ++i)
+        {
+            const bool timeless = i == (int)offsets.size();
+            const long long offset = timeless ? 0 : offsets[i];
+            const std::string tag = std::string(probe ? "probe" : "render") + " offset="
+                + (timeless ? std::string("none") : std::to_string(offset));
+            breaker.stop();
+            seedEarlierLosses({});
+            breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+            pinTheHandlerClock();
+            breaker.glSurface = true;
+            GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+            deliverALossOnAThread(probe, [timeless, offset](long long before, long long after) {
+                if (timeless) return 0.0;
+                return static_cast<double>(offset < 0 ? before + offset : after + offset);
+            });
+            QCoreApplication::processEvents();
+            const bool own = probe && (timeless || offset >= 0);
+            const std::string want = own ? startupLossKey() : clipLossKey(1920, 1080, 14, false);
+            const std::vector<std::string> keys = storedLossKeys();
+            ASSERT_EQ(tag + " rows=1", tag + " rows=" + std::to_string(keys.size()));
+            ASSERT_EQ(tag + " key=" + want, tag + " key=" + keys.back());
+            ++points;
+        }
+    }
+    ASSERT_EQ(2 * (int)(offsets.size() + 1), points);
+}
+
+// r4 (adversary 02665260:A5, siblings installForTesting and installWithCardInventoryForTesting): a reset and a reinstall start a
+// new simulated session, so a probe mark the calling thread took before either does not classify that session's render loss.
+// Each variant runs on its own thread, so a mark that survives cannot reach another test.
+TEST(PlaybackBackendApply, AResetOrAReinstallClearsTheCallingThreadsProbeMark)
+{
+    Scope scope;
+    BreakerScope breaker;
+    const auto knownGl = []() {
+        GpuFieldTelemetry::GlIdentity id;
+        id.renderer = QString::fromLatin1(kStoredRenderer);
+        id.driver = QStringLiteral("610.74");
+        return id;
+    };
+    for (int variant = 0; variant < 3; ++variant)
+    {
+        const std::string tag = "variant=" + std::to_string(variant);
+        breaker.stop();
+        seedEarlierLosses({});
+        std::thread worker([variant, &knownGl]() {
+            if (variant == 0) GpuDeviceLossBreaker::markThisThreadAsCudaProbe();   // then reset, then reinstall
+            GpuDeviceLossBreaker::resetForTesting();
+            if (variant != 0) GpuDeviceLossBreaker::markThisThreadAsCudaProbe();   // between the reset and the reinstall
+            if (variant == 2)
+                GpuDeviceLossBreaker::installWithCardInventoryForTesting(
+                    []() { return GpuDeviceLossBreakerCore::CardRead(); }, knownGl);
+            else
+                GpuDeviceLossBreaker::installForTesting([]() { return std::vector<Card>(); }, knownGl);
+            pinTheHandlerClock();
+            GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+            GpuFieldTelemetry::CudaFault loss;
+            loss.dll = "recon";
+            loss.stage = "recon:run";
+            loss.rc = -1;
+            loss.cudaCode = 719;
+            loss.cudaName = "cudaErrorLaunchFailure";
+            loss.site = "render worker test";
+            GpuDeviceLossBreaker::onFault(loss);
+        });
+        worker.join();
+        QCoreApplication::processEvents();
+        const std::vector<std::string> keys = storedLossKeys();
+        ASSERT_EQ(tag + " rows=1", tag + " rows=" + std::to_string(keys.size()));
+        ASSERT_EQ(tag + " key=" + clipLossKey(1920, 1080, 14, false), tag + " key=" + keys.back());
+    }
+}
+
 // r20 (adversary a3ad0e1d:A7): the card read keeps its completion through install(). A complete read with no NVIDIA card (the
 // stored RTX 3060 replaced by another vendor's card) clears the stored flag at start; the same empty list from a read that did
 // not complete keeps it.
