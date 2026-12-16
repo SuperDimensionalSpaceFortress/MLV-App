@@ -2438,6 +2438,160 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                     self.assertEqual(res["error"], "", res)
                     self.assertFalse(res["timeout"], res)
 
+    def test_vpgvp1_r8_b1654656_a1_a_room_sampled_across_a_suspension_stays_out(self) -> None:
+        """adversary pass b1654656 A1: the room read the monotonic clock, THEN the wall clock. A caller suspended between the two (monotonic 9 s, the granted deadline-bound
+        room ending at 10 s), whose wall clock was stepped back while it slept and who resumed at 11 s, judged expiry on the 9 s reading (not expired) and the room on the
+        stepped wall clock: a cap room to 30 s was granted after the deadline room had run out, and the load read on. The room now reads the monotonic clock again AFTER the
+        wall clock and judges expiry on that reading; a fresh room is mapped from the EARLIER reading, so it never ends later than the wall end it was read from.
+        Swept on the load's fake clock (cap 30 s, the caller's end 12 s away: 10 s of room after its 2 s reserve; the first read takes 9 s): the monotonic reading the
+        suspension resumes at 9.2, 9.5, 9.8, 10, 10.5, 11, 13, 29.9, 31 s x the wall step back 0, 60, 3600 s, plus no deadline (cap only). Exact oracle (Fraction):
+        resumed at or past the room granted before, or at or past the fresh room mapped from 9 s, is the deadline's timeout; under both, a load."""
+        rows = [(m1, back, na) for na in (12.0, None) for back in (0.0, 60.0, 3600.0) for m1 in (9.2, 9.5, 9.8, 10.0, 10.5, 11.0, 13.0, 29.9, 31.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({m1!r}, {b!r}, {'$null' if na is None else repr(na)})" for m1, b, na in rows) + ")) { "
+                "$s = & $m { param($m1, $back, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; "
+                "$global:FC = @{ m = 0.0; w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); m1 = [double]$m1; back = [double]$back; reads = 0; walls = 0 }; "
+                "$global:FC.w = $global:FC.w0; "
+                # the room after the first read: its wall reading is where the caller slept (monotonic to m1, the wall clock stepped back by `back`)
+                "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { $global:FC.walls += 1; "
+                "if ($global:FC.walls -eq 2) { $global:FC.m = $global:FC.m1; $global:FC.w = $global:FC.w0.AddSeconds($global:FC.m1 - $global:FC.back) }; [datetime]$global:FC.w } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "$global:FC.reads += 1; if ($global:FC.reads -eq 1) { $global:FC.m = 9.0; $global:FC.w = $global:FC.w0.AddSeconds(9.0) }; "
+                "[pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $global:FC.w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row[0] $row[1] $row[2]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (m1, back, na), res in zip(rows, got):
+            m1f = Fraction(m1)
+            if na is None:
+                out = m1f >= 30
+            else:
+                prev_end = min(Fraction(30), Fraction(na) - 2)                     # granted at monotonic 0
+                fresh_end = min(Fraction(30), 9 + (Fraction(na) - 2 - (m1f - Fraction(back))))   # the wall read at m1, mapped from the 9 s reading
+                out = m1f >= prev_end or m1f >= fresh_end
+            with self.subTest(resumed=m1, back=back, end=na):
+                if out:
+                    self.assertTrue(res["timeout"], f"a room that ran out was granted again: {res}")
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertFalse(res["timeout"], res)
+
+    def test_vpgvp1_r8_b1654656_a4_7a343f58_a5_the_native_bound_judges_exact_remainders_under_its_lock(self) -> None:
+        """adversary pass b1654656 A4: Bound.LeftMs truncated a positive sub-millisecond wall remainder to 0 and recorded the wall end as the one that stopped the read, so
+        a cap-bound timeout (monotonic end 30000.0 ms, wall end 30000.2 ms, sampled at 29999.6 ms) became the deadline's (chain exit 3, not 2). 7a343f58 A5: Over() read
+        the wall clock OUTSIDE the latch, so a waiter's later Expire(false) could win over the worker's earlier wall reading. The judgement is now ONE pure function of the
+        three readings (VenueLegSpecNative.BoundLeftMs): over exactly when a remainder is <= 0, the wall end recorded exactly when ITS remainder is <= 0 (raw ticks, never
+        truncated), and a live remainder rounds UP (never 0). Swept with an exact oracle (Fraction, ceiling) over the cap remainder -2..1000 ms, the wall remainder
+        -20000..20000 ticks and none, the monotonic remainder -5000..10001 ticks and none (Stopwatch frequency 10 MHz and 3 MHz): every combination. Structural rows: Over()
+        and WaitFor read the clocks and latch inside lock (gate), through that one function."""
+        cap = 30000
+        caps = (-2, -1, 0, 1, 2, 1000)
+        walls = (-20000, -6000, -1, 0, 1, 2000, 6000, 10000, 20000, None)
+        monos = (-5000, -1, 0, 1, 4000, 10000, 10001, None)
+        freqs = (10_000_000, 3_000_000)
+        now, mono0 = 638_000_000_000_000_000, 5_000_000_000
+        rows = [(rc, rw, rm, f) for f in freqs for rc in caps for rw in walls for rm in monos]
+        body = ("$o = [Collections.Generic.List[object]]::new(); foreach ($row in @(" + ", ".join(
+                    f"@({cap}, {cap - rc}, {0 if rw is None else now + rw}, {now}, {0 if rm is None else mono0 + rm}, {mono0}, {f})" for rc, rw, rm, f in rows) + ")) { "
+                "$w = $false; $l = [VenueLegSpecNative]::BoundLeftMs([long]$row[0], [long]$row[1], [long]$row[2], [long]$row[3], [long]$row[4], [long]$row[5], [long]$row[6], [ref]$w); "
+                "$o.Add(@($l, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (rc, rw, rm, f), (left, wall) in zip(rows, got):
+            wall_over = rw is not None and rw <= 0
+            over = rc <= 0 or wall_over or (rm is not None and rm <= 0)
+            with self.subTest(cap_left_ms=rc, wall_left_ticks=rw, mono_left_ticks=rm, freq=f):
+                self.assertEqual(wall, wall_over, "the wall end was recorded for a remainder that was not spent" if wall else "a spent wall end was not recorded")
+                if over:
+                    self.assertEqual(left, 0)
+                else:
+                    want = Fraction(rc)
+                    if rw is not None:
+                        want = min(want, Fraction(-(-rw // 10000)))
+                    if rm is not None:
+                        want = min(want, Fraction(-(-(rm * 1000) // f)))
+                    self.assertEqual(left, want)
+                    self.assertGreaterEqual(left, 1, "a live bound answered no time left")
+        # A4's input exactly: cap remainder 1 ms (29999 of 30000 elapsed), monotonic 0.4 ms (4000 ticks at 10 MHz), wall 0.6 ms (6000 ticks): live, not the wall's
+        rc, rw, rm = 1, 6000, 4000
+        self.assertEqual(got[rows.index((rc, rw, rm, 10_000_000))], [1, False])
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
+        over = bound[bound.index("public bool Over() {"):bound.index("public void Check(")]
+        self.assertRegex(over, r"^public bool Over\(\) \{\s*lock \(gate\) \{", "Over() reads a clock outside the latch")
+        self.assertNotIn("Past(", over)
+        self.assertIn("Judge(out wall)", over)
+        wait_for = bound[bound.index("public bool WaitFor("):]
+        self.assertRegex(wait_for, r"while \(true\) \{\s*int left;\s*lock \(gate\) \{\s*if \(expired\) \{ return false; \}\s*bool wall;\s*left = Judge\(out wall\);")
+        self.assertNotIn("TicksPerMillisecond;", bound, "a truncating division of the wall remainder remains")
+
+    R8_A2_SWEEP_PS = r"""
+param([string]$Src, [string]$Mod, [string]$Spec, [string]$Rows, [string]$Out)
+$ErrorActionPreference = 'Stop'
+Import-Module $Mod -DisableNameChecking
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+foreach ($n in 'Get-LegSpecRefusal', 'Get-ScalarLegShapeRefusal', 'Read-SpecBytesWithin', 'Get-SpecReadMonoEnd', 'Get-BytesSha256') {
+    $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n }.GetNewClosure(), $true)
+    . ([scriptblock]::Create($f.Extent.Text))
+}
+# the caller slept between its monotonic sample (before the bound) and the spec read: the sample is $row.susp seconds in the past; the real reader and a real file
+function Get-SpecReadTimestamp { [Diagnostics.Stopwatch]::GetTimestamp() - [long]([double]$global:FC.susp * [Diagnostics.Stopwatch]::Frequency) }
+function New-SpecReadClock { [Diagnostics.Stopwatch]::StartNew() }
+function Get-SpecReadBoundSec { [double]$global:FC.bound }
+function Get-VenueLegSpecRefusal { param([byte[]]$Bytes, [string]$Path, [string]$Backend, [string]$PlannedLegType, $NotAfterUtc, [double]$GeneratorReadBoundSec, [long]$GeneratorMonoEndTimestamp = 0)
+    $global:FC.gen = $true; @{ code = ''; reason = ''; judged = $false; sha256 = '' } }
+function Get-VenuePlannedLegType { param([string]$SpecText) 'playback' }
+function Get-BatchNotAfterUtc { $null }
+function Get-SpecDigestKey([string]$Path) { $Path }
+function Get-DvLegSpecShapeRefusal { param($Spec) $null }
+$script:SpecShapeSha256 = @{}
+$res = [Collections.Generic.List[object]]::new()
+foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
+    $global:FC = @{ susp = [double]$row.susp; bound = [double]$row.bound; gen = $false }
+    $code = $(if ($row.route -ceq 'plan') { (@(Get-LegSpecRefusal $Spec 'cpu' ([double]$row.bound)))[0] } else { [string](Get-ScalarLegShapeRefusal $Spec 'cpu') })
+    $res.Add([pscustomobject]@{ code = [string]$code; gen = [bool]$global:FC.gen })
+}
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Depth 3 -Compress -InputObject @($res)))
+"""
+
+    def test_vpgvp1_r8_b1654656_a2_the_spec_read_spends_the_shared_absolute_end(self) -> None:
+        """adversary pass b1654656 A2: Get-LegSpecRefusal sampled its monotonic start and its 120 s bound, then handed the spec read only the RELATIVE bound, so a caller
+        suspended 121 s after the sample started a fresh 120 s read past the shared absolute end (first passed at the generator load). The spec read now takes that absolute
+        end (Read-SpecBytesWithin -MonoEndTimestamp) on both routes that share it with the load (the -LegPlan route's Get-LegSpecRefusal and the scalar routes'
+        Get-ScalarLegShapeRefusal). Swept with the REAL reader on a real file: the suspension 0, 10, 29, 31, 60, 119, 121, 300 s x the bound 30 and 120 s (plan route) and
+        120 s (scalar route). Exact oracle: a suspension at or past the bound is SPEC_READ_TIMEOUT with no generator load; under it, the read and the load."""
+        rows = [{"route": route, "bound": bound, "susp": susp} for route, bounds in (("plan", (30.0, 120.0)), ("scalar", (120.0,))) for bound in bounds
+                for susp in (0.0, 10.0, 29.0, 31.0, 60.0, 119.0, 121.0, 300.0)]
+        spec = self.case / "r8-a2-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        script = self.case / "r8-a2.ps1"
+        script.write_text(self.R8_A2_SWEEP_PS, encoding="utf-8")
+        rows_file = self.case / "r8-a2-rows.json"
+        rows_file.write_text(json.dumps(rows), encoding="utf-8")
+        out = self.case / "r8-a2-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-Spec", str(spec), "-Rows", str(rows_file), "-Out", str(out)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(len(got), len(rows))
+        for row, res in zip(rows, got):
+            with self.subTest(**row):
+                if Fraction(row["susp"]) >= Fraction(row["bound"]):
+                    self.assertIn("SPEC_READ_TIMEOUT", res["code"], f"a read started past the shared absolute end: {res}")
+                    self.assertFalse(res["gen"], res)
+                else:
+                    self.assertEqual(res["code"], "", res)
+                    self.assertTrue(res["gen"], res)
+
     def test_vpgvp1_r7_51bb0120_a4_a_recorded_deadline_stops_every_later_specs_lookup(self) -> None:
         """adversary pass 51bb0120 A4: after the deadline cut the first planning read short (the sticky $planDeadlineHit), the next -LegSpec entry still had its path
         looked up (Test-Path, Resolve-Path) before the sticky check in Read-PlanSpec, so a stalled share held the chain past its deadline, and a missing path was a usage
