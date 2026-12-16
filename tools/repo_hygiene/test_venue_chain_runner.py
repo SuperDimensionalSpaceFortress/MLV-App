@@ -2398,6 +2398,87 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                     self.assertFalse(res["timeout"], res)
                     self.assertTrue(res["error"].startswith("GENERATOR_UNREADABLE"), res)
 
+    def test_vpgvp1_r7_51bb0120_a3_no_room_ends_later_than_one_already_granted(self) -> None:
+        """adversary pass 51bb0120 A3 (lineage ea5dccb5 A3): a read granted a deadline-bound room (cap 30 s, the caller's end 12 s away: 10 s after its 2 s reserve), whose
+        caller was suspended and whose wall clock was stepped BACK during the suspension, was re-judged on the stepped wall clock: 57 s of room appeared and a failed read
+        was GENERATOR_UNREADABLE (chain exit 2), a slow healthy one was kept, instead of the deadline's timeout. The room now never ends later, on the load's monotonic
+        clock, than a room it already granted. Swept on the load's fake clock: the suspension 0, 5, 9.9, 10, 10.5, 13, 29.9, 31 s x the wall step back 0, 60, 3600 s x
+        a read that FAILS and one that answers (the post-parse sibling, psm1 :767), plus no deadline (cap 30 s only). Exact oracle: suspension >= room is the timeout,
+        labelled the deadline's when the caller's end was the nearer one; under it, the refusal (FAILED) or a load (OK)."""
+        rows = [(s, back, mode, na) for mode in ("FAILED", "OK") for na in (12.0, None) for back in (0.0, 60.0, 3600.0)
+                for s in (0.0, 5.0, 9.9, 10.0, 10.5, 13.0, 29.9, 31.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({s!r}, {b!r}, '{mode}', {'$null' if na is None else repr(na)})" for s, b, mode, na in rows) + ")) { "
+                "$s = & $m { param($susp, $back, $mode, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp; back = [double]$back; mode = $mode; done = $false }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "if (-not $global:FC.done) { $global:FC.done = $true; $global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp - $global:FC.back) }; "
+                "if ($global:FC.mode -ceq 'FAILED') { [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = 'The process cannot access the file (r7 sweep)'; identity = ''; byDeadline = $false } } "
+                "else { [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row[0] $row[1] $row[2] $row[3]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (susp, back, mode, na), res in zip(rows, got):
+            room = Fraction(30) if na is None else min(Fraction(30), Fraction(na) - 2)
+            with self.subTest(suspended=susp, back=back, mode=mode, end=na):
+                if Fraction(susp) >= room:
+                    self.assertTrue(res["timeout"], f"a {mode} read resumed past its granted room was not a timeout: {res}")
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                elif mode == "FAILED":
+                    self.assertFalse(res["timeout"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_UNREADABLE"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertFalse(res["timeout"], res)
+
+    def test_vpgvp1_r7_51bb0120_a4_a_recorded_deadline_stops_every_later_specs_lookup(self) -> None:
+        """adversary pass 51bb0120 A4: after the deadline cut the first planning read short (the sticky $planDeadlineHit), the next -LegSpec entry still had its path
+        looked up (Test-Path, Resolve-Path) before the sticky check in Read-PlanSpec, so a stalled share held the chain past its deadline, and a missing path was a usage
+        refusal (exit 2) that pre-empted the recorded deadline (exit 3). Once the deadline is recorded, no later entry's path is touched: the second entry here names no
+        file at all, and the plan still ends exit 3 with every leg NOT_RUN DEADLINE and no probe."""
+        missing = self.case / "no-such-dir-r7-a4" / "second.json"
+        rd = self.case / "lane-r7-51bb0120-A4"
+        r = self.run_chain(rd, [self.specs[0], missing], "-TestSpecReadDelaySec", "20", deadline_sec=8)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("no leg spec at", r.stderr)
+        self.assertEqual({(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]}, {("NOT_RUN", "DEADLINE")})
+        self.assertEqual(self.quiet_calls(), [])
+
+    def test_vpgvp1_r7_51bb0120_a2_an_export_window_the_export_generator_refuses_for_every_clip(self) -> None:
+        """adversary pass 51bb0120 A2: export.maxFrames 21404 passed the preflight (the binder takes 24..100000 and the time budget was judged for playback only), and the
+        export generator refused it at generation (DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED: 86402 s submitted against the agent's 86400 s cap) after the chain had probed and
+        claimed. The preflight now runs the export generator's own Get-ExportJobTimeBudget (lifted from its bytes) for the smallest clip. DIFFERENTIAL against the exact
+        oracle, the export generator itself (-DescribeTimeBudgetBytes 1): every frame count from 21380 to 21420, both range ends and seeded random counts across the range;
+        a count the generator refuses for a one-byte clip is refused in preflight, and one it accepts passes."""
+        export_spec = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
+        rng = random.Random(20261216)
+        frames = sorted(set(list(range(21380, 21421)) + [24, 25, 900, 21000, 99999, 100000] + [rng.randint(24, 100000) for _ in range(10)]))
+        oracle = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                 "$o = foreach ($f in @(" + ", ".join(str(f) for f in frames) + ")) { "
+                                 f"try {{ $null = & '{EXPORT_GEN}' -DescribeTimeBudgetBytes 1 -MaxFrames $f -ErrorAction Stop; '' }} catch {{ [string]$_.Exception.Message }} }}; "
+                                 "ConvertTo-Json -Compress -InputObject @($o)"], capture_output=True, text=True, timeout=300)
+        self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
+        theirs = json.loads(oracle.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(theirs), len(frames))
+        refused = [f for f, t in zip(frames, theirs) if t]
+        self.assertTrue(refused and len(refused) < len(frames), "the oracle is one-sided: re-derive the frame counts around the export budget's edge")
+        for f, t in zip(frames, theirs):
+            if t:
+                self.assertIn("DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED", t)
+        codes = self.spec_refusals([({**export_spec, "export": {**export_spec["export"], "maxFrames": f}}, "export") for f in frames])
+        for f, t, code in zip(frames, theirs, codes):
+            with self.subTest(maxFrames=f):
+                self.assertEqual(code != "", bool(t), f"maxFrames {f}: generator {t!r}, preflight {code!r}")
+        rf = self.spec_refusal({**export_spec, "export": {**export_spec["export"], "maxFrames": 21404}}, backend="cpu", planned="export")
+        self.assertEqual(rf["code"], "LEG_SPEC_INVALID", rf)
+        self.assertIn("DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED", rf["reason"])
+
     def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
         """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""
         spec = self.case / "spec-vpgvp1.json"
