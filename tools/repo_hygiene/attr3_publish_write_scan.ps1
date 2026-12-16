@@ -1803,10 +1803,7 @@ function Test-StockOutNull($Command, $Root) {
     # module defines a function named Out-Null.
     $names = @(Get-ResolvedCommandNames $Command)
     if ($names.Count -ne 1 -or $names[0] -ne 'out-null') { return $false }
-    if (-not $script:definedFunctionNames.ContainsKey($Root)) {
-        $script:definedFunctionNames[$Root] = @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { Get-BareCommandName $_.Name })
-    }
-    if (@($script:definedFunctionNames[$Root]) -contains 'out-null') { return $false }
+    if ((Get-DefinedFunctionNameSet $Root).Contains('out-null')) { return $false }
     # r2 (r1 pass 3 A2): a function the function: drive defines (`${function:Out-Null} = {...}`, `Set-Item Function:Out-Null`), in the tree
     # or in a -ModulePath module, replaces it too; a write to that drive whose name the scan cannot read could be Out-Null.
     foreach ($tree in @(@($Root) + @($script:prefixModuleAsts))) {
@@ -1814,6 +1811,31 @@ function Test-StockOutNull($Command, $Root) {
         if ($writes.Contains('out-null') -or $writes.Contains('*')) { return $false }
     }
     return (@($moduleFunctions | Where-Object { (Get-BareCommandName $_) -eq 'out-null' }).Count -eq 0)
+}
+
+function Get-ItemPathOperands($Command, [string[]]$ItemNames) {
+    # r2 pass 5 A4 (pass 4 A9): the operands an item read binds to -Path / -LiteralPath, bound as the cmdlet binds them (Get-BoundOperands),
+    # so a -Delimiter, -Filter or -Include value is not read as a path. Every operand (fail closed) when the names map to more than one
+    # cmdlet or the binding cannot be read.
+    $cmdletOf = @{ 'get-item' = 'Get-Item'; 'gi' = 'Get-Item'; 'get-childitem' = 'Get-ChildItem'; 'gci' = 'Get-ChildItem'; 'ls' = 'Get-ChildItem'; 'dir' = 'Get-ChildItem'
+                   'get-content' = 'Get-Content'; 'gc' = 'Get-Content'; 'cat' = 'Get-Content'; 'type' = 'Get-Content'; 'get-itemproperty' = 'Get-ItemProperty'; 'gp' = 'Get-ItemProperty'
+                   'get-itempropertyvalue' = 'Get-ItemPropertyValue'; 'gpv' = 'Get-ItemPropertyValue' }
+    $all = @(foreach ($element in @($Command.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } })
+    $cmdlets = @($ItemNames | ForEach-Object { $cmdletOf[$_] } | Where-Object { $_ } | Select-Object -Unique)
+    if ($cmdlets.Count -ne 1 -or $ItemNames.Count -ne @(Get-ResolvedCommandNames $Command).Count) { return $all }
+    $bound = Get-BoundOperands $Command $cmdlets[0]
+    if ($bound.problem) { return $all }
+    return @(foreach ($key in @('Path', 'LiteralPath')) { if ($bound.named.ContainsKey($key)) { $bound.named[$key] } })
+}
+
+function Get-DefinedFunctionNameSet($Root) {
+    # r2 pass 5 A3: the bare names of every function a tree defines, as a SET cached per tree (one walk; a lookup per S2 read, not a scan).
+    if (-not $script:definedFunctionNames.ContainsKey($Root)) {
+        $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($definition in @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))) { [void]$set.Add((Get-BareCommandName $definition.Name)) }
+        $script:definedFunctionNames[$Root] = $set
+    }
+    return , $script:definedFunctionNames[$Root]
 }
 
 function Get-ProviderFunctionWrites($Root) {
@@ -2180,10 +2202,10 @@ function Get-EngineOrigin($Node) {
     }
     if ($Node -is [System.Management.Automation.Language.CommandAst]) {
         if (Test-SessionCarrierCommand $Node) { return "the carrier command $(Get-LiteralCommandName $Node)" }
-        if (@(Get-ResolvedCommandNames $Node | Where-Object { $script:engineItemCommands -contains $_ }).Count -gt 0) {
+        $itemNames = @(Get-ResolvedCommandNames $Node | Where-Object { $script:engineItemCommands -contains $_ })
+        if ($itemNames.Count -gt 0) {
             $root = Get-TreeTop $Node
-            foreach ($element in @($Node.CommandElements | Select-Object -Skip 1)) {
-                $operand = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
+            foreach ($operand in @(Get-ItemPathOperands $Node $itemNames)) {
                 if ($null -ne $operand -and (Test-EngineDriveOperand $operand $root)) { return "the provider command $(Get-LiteralCommandName $Node) on a function:, alias: or variable: path" }
             }
         }
@@ -2375,11 +2397,8 @@ function Test-EngineS2($Node, $Root) {
     if (-not $file -or [IO.Path]::GetExtension($file) -ine '.ps1') { return $false }
     if ($Node.VariablePath.UserPath -notmatch '^(?i:function):(.*)$') { return $false }
     # Memoized per tree (r1 adversary A5): one walk however many ${function:X} reads the file holds.
-    if (-not $script:definedFunctionNames.ContainsKey($Root)) {
-        $script:definedFunctionNames[$Root] = @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { Get-BareCommandName $_.Name })
-    }
-    $defined = $script:definedFunctionNames[$Root]
-    if ($defined -notcontains (Get-BareCommandName (Get-ProviderLeaf $Matches[1]))) { return $false }
+    $defined = Get-DefinedFunctionNameSet $Root
+    if (-not $defined.Contains((Get-BareCommandName (Get-ProviderLeaf $Matches[1])))) { return $false }
     $node = $Node
     while ($true) {
         $parent = $node.Parent
@@ -2419,7 +2438,7 @@ function Test-EngineS2($Node, $Root) {
                 if ($script:topLevelFunctionEnds[$scope].TryGetValue($bare, [ref]$definedEnd) -and $definedEnd -le $parent.Extent.StartOffset) { $definedBefore = $true }
             }
             if (-not $definedBefore) { return $false }
-            return ($defined -contains $bare -and @(Get-ResolvedCommandNames $parent | Where-Object { $_ -ne $bare }).Count -eq 0)
+            return ($defined.Contains($bare) -and @(Get-ResolvedCommandNames $parent | Where-Object { $_ -ne $bare }).Count -eq 0)
         }
         return $false
     }
@@ -2479,6 +2498,8 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
         if ($parent -is [System.Management.Automation.Language.BinaryExpressionAst]) {
             # r1 adversary A2: only `$null -eq <value>` is a boolean test. With the value on the LEFT a collection is FILTERED
             # (`@(Get-Command X) -ne $null` hands back the CommandInfo), so that order flows the value on.
+            # r2 pass 5 A5: -and, -or and -xor hand on only a boolean; their operands are tested in place.
+            if (@('And', 'Or', 'Xor') -contains [string]$parent.Operator) { return '' }
             $leftValue = Get-UnwrappedOperand $parent.Left
             if (@('Ieq', 'Ine', 'Ceq', 'Cne') -contains [string]$parent.Operator -and [object]::ReferenceEquals($parent.Right, $node) -and
                 $leftValue -is [System.Management.Automation.Language.VariableExpressionAst] -and $leftValue.VariablePath.UserPath -ieq 'null') { return '' }

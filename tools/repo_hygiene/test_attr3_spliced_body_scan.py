@@ -2544,6 +2544,9 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
         # (the empty write set was unrolled to $null and the scan died). A11: a common switch on Out-Null keeps it the discard.
         "CtlP4A1PlainOutNull": ("Get-Command Get-Date | Out-Null", DEF_CALL),
         "CtlP4A11OutNullVerbose": ("Get-Command Get-Date | Out-Null -Verbose", DEF_CALL),
+        # r2 adversary pass 5 (head 54c20bc0), verbatim inputs. A5: an -and operand is tested in place. A4: a -Delimiter value is no path.
+        "CtlP5A5AndCondition": ("if ($true -and (Get-Command Get-Date)) { Get-Date }", DEF_CALL),
+        "CtlP5A4ContentDelimiter": ("$text = Get-Content -LiteralPath 'C:\\Windows\\win.ini' -Delimiter 'function:RecordSeparator' -ErrorAction SilentlyContinue\nWrite-Output $text", DEF_CALL),
     }
     # (al) a -ModulePath module function carrying [Alias(...)] for a command the scan evaluates, exported.
     ALIAS_ATTRIBUTE = {
