@@ -2605,6 +2605,17 @@ void BatchManager::finishProof( bool record, bool confirmedFailure )
         }
     }
 
+    /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 r5 (adversary fb56930b A2): a stage released unconfirmed reports a
+     * crash, which lands here as a confirmed failure; its tree was never proved gone, so the scratch folder is kept. */
+    if( !mayCleanProofScratch( m_pool.treeLost() ) && !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && !m_proofRun.cleaning )
+    {
+        qWarning().noquote() << "BatchManager: preserving GPU verification scratch folder because a process tree was not confirmed gone:"
+                             << QDir::toNativeSeparators( m_proofRun.root );
+        m_proofRun.cleanupRefused = m_proofRun.root;
+        finalizeProofCleanupDone();
+        return;
+    }
+
     if( !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && !m_proofRun.cleaning && m_proofRun.runDirPin )
     {
         /* Run recursive cleanup off the GUI thread (early-exit path before compareProof),

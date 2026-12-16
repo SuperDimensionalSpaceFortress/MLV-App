@@ -411,7 +411,8 @@ bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide
         /* r3 (adversary bd5845f5 A1): a name dropped undecided is no evidence that its process is gone; the tree it
          * names stays unproven and is never confirmed (the asks still end here, as b44b6d63 A2 asked). */
         if( answer == MemberCheck::Undecided && unproven ) *unproven = true;
-        if( pending.decidedCount < PendingNames::capacity ) pending.decided[pending.decidedCount++] = pending.pid[i];
+        /* r5 (adversary fb56930b A3): a gone decision the full record cannot hold leaves the tree unproven */
+        if( !noteDecided( pending, pending.pid[i] ) && answer == MemberCheck::Gone && unproven ) *unproven = true;
         --pending.count; /* decided, or out of attempts: it leaves (the last entry takes its place) */
         pending.pid[i] = pending.pid[pending.count];
         pending.attempts[i] = pending.attempts[pending.count];
@@ -535,6 +536,11 @@ bool BatchWorkerPool::batchOver( int asks, int reads )
     return asks >= maxAsksPerCall || reads >= maxReadsPerCall; /* r5 (adversary d1a4e189 A1) */
 }
 
+bool BatchWorkerPool::nameIsHeld( const QVector<quint32> &memberPids, quint32 pid )
+{
+    return memberPids.contains( pid ); /* r5 (adversary fb56930b A4 sibling) */
+}
+
 bool BatchWorkerPool::skippedNameHoldsProbe( const PendingNames &pending, quint32 pid )
 {
     /* r5 (adversary 9ed5ad9f A2): a kept name is still undecided and holds the probe; a duplicate of one decided in this
@@ -549,7 +555,7 @@ bool BatchWorkerPool::countsValid( const PendingNames &pending )
 {
     /* r5 (adversary 9ed5ad9f A7) */
     return pending.count >= 0 && pending.count <= PendingNames::capacity
-        && pending.decidedCount >= 0 && pending.decidedCount <= PendingNames::capacity;
+        && pending.decidedCount >= 0 && pending.decidedCount <= PendingNames::decidedCapacity;
 }
 
 bool BatchWorkerPool::recordLostJob( QStringList &lostJobIds, bool &unrecorded, const QString &jobId,
@@ -584,7 +590,7 @@ BatchWorkerPool::StartupHandles::~StartupHandles()
 bool BatchWorkerPool::noteDecided( PendingNames &pending, quint32 pid )
 {
     /* r4 (adversary 6d317a6a A3): the same record pendingRetry fills; shouldAskName reads it */
-    if( !countsValid( pending ) || pending.decidedCount >= PendingNames::capacity ) return false; /* r5 A7 */
+    if( !countsValid( pending ) || pending.decidedCount >= PendingNames::decidedCapacity ) return false; /* r5 A7 */
     pending.decided[pending.decidedCount++] = pid;
     return true;
 }
@@ -711,6 +717,7 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
         if( message != JOB_OBJECT_MSG_NEW_PROCESS ) continue;
         const quint32 pid = static_cast<quint32>( reinterpret_cast<ULONG_PTR>( overlapped ) );
         if( child.unproven ) continue; /* r3 A5: nothing is asked or kept for an unproven tree */
+        if( nameIsHeld( child.memberPids, pid ) ) continue; /* r5 (adversary fb56930b A4): held already; no news, no ask */
         if( !shouldAskName( child.pending, pid, child.unproven ) ) /* r3 A5: kept, and asked this probe by pendingRetry */
         {
             /* r5 (adversary 9ed5ad9f A2): only one still kept holds the probe; a duplicate of a decided name does not */
@@ -718,14 +725,17 @@ bool BatchWorkerPool::readNews( Child &child, const std::function<bool()> &spent
             continue;
         }
         ++asks;
-        if( addMember( child, pid, spent ) == MemberCheck::Undecided )
+        const MemberCheck answer = addMember( child, pid, spent );
+        if( answer == MemberCheck::Undecided )
         {
             if( spent() ) return false; /* r3 A2: the name is kept below only when the ask was not cut short */
             pendingAdd( child.pending, pid ); /* room was checked above, so it is kept */
             pendingClear = false;
             continue;
         }
-        noteDecided( child.pending, pid ); /* r4 (adversary 6d317a6a A3); r5: a full record leaves it unrecorded */
+        /* r4 (adversary 6d317a6a A3): recorded. r5 (adversary fb56930b A3): a gone decision the full record cannot hold
+         * would be asked again as new once its pid is reused, so the tree is unproven instead (a held one is in memberPids) */
+        if( answer == MemberCheck::Gone && !noteDecided( child.pending, pid ) ) child.unproven = true;
         ++child.membersSeen;
     }
 #else

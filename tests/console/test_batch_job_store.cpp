@@ -11,6 +11,7 @@
 
 #include "../../platform/qt/BatchJobStore.h"
 #include "../../platform/qt/BatchWorkerPool.h"
+#include "../../platform/qt/BatchManager.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -1528,14 +1529,15 @@ TEST(BatchWorkerPool, ADecidedNameStaysDecidedAcrossProbesAndAFullRecordDefersNo
     for (int i = 1; i < BatchWorkerPool::PendingNames::capacity; ++i)
         ASSERT_TRUE(BatchWorkerPool::noteDecided(p, 4104 + 4 * i));
     ASSERT_EQ((int)BatchWorkerPool::PendingNames::capacity, p.decidedCount);
-    ASSERT_TRUE(BatchWorkerPool::mayReadName(p)); /* a full record leaves nothing on the port */
+    ASSERT_TRUE(BatchWorkerPool::mayReadName(p)); /* 32 decisions leave nothing on the port */
     MemberAsks m;
     ASSERT_TRUE(BatchWorkerPool::pendingRetry(p, &askMember, &m, neverSpent)); /* the next probe */
     ASSERT_EQ(0, m.asks);
     ASSERT_TRUE(!BatchWorkerPool::shouldAskName(p, 4104, false));
     ASSERT_TRUE(!BatchWorkerPool::skippedNameHoldsProbe(p, 4104));
-    ASSERT_TRUE(BatchWorkerPool::shouldAskName(p, 9000, false)); /* a new name is asked, unrecorded */
-    ASSERT_TRUE(!BatchWorkerPool::noteDecided(p, 9000));
+    ASSERT_TRUE(BatchWorkerPool::shouldAskName(p, 9000, false));
+    ASSERT_TRUE(BatchWorkerPool::noteDecided(p, 9000)); /* fb56930b A3: the 33rd decision is recorded too */
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(p, 9000, false));
 
     BatchWorkerPool::PendingNames full;
     for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
@@ -1553,6 +1555,55 @@ TEST(BatchWorkerPool, ADecidedNameStaysDecidedAcrossProbesAndAFullRecordDefersNo
         }
     ASSERT_TRUE(!BatchWorkerPool::batchOver(0, 256)); /* the 256th packet a duplicate: the batch goes on */
     ASSERT_TRUE(points > 0);
+}
+
+/* r5, adversary fb56930b A3 (the json's input): 32 recorded decisions 8000..8124, then NEW_PROCESS(9000) decided gone (87),
+ * then a duplicate after 9000 is reused (open error 5). The record has room for every decision of the tree
+ * (decidedCapacity); one it cannot hold leaves the tree unproven rather than asked again as new. A4 sibling: a pid the
+ * tree holds already is no news on the port (nameIsHeld): no ask, no record, no hold. */
+TEST(BatchWorkerPool, AGoneDecisionTheRecordCannotHoldUnprovesTheTreeAndAHeldPidIsNoNews)
+{
+    const int dcap = BatchWorkerPool::PendingNames::decidedCapacity;
+    ASSERT_TRUE(dcap >= 1024);
+    BatchWorkerPool::PendingNames p;
+    for (int i = 0; i < 32; ++i)
+        ASSERT_TRUE(BatchWorkerPool::noteDecided(p, 8000 + 4 * i));
+    ASSERT_TRUE(BatchWorkerPool::noteDecided(p, 9000));
+    ASSERT_TRUE(!BatchWorkerPool::shouldAskName(p, 9000, false)); /* the duplicate is not asked */
+    ASSERT_TRUE(!BatchWorkerPool::skippedNameHoldsProbe(p, 9000));
+
+    BatchWorkerPool::PendingNames full;
+    for (int i = 0; i < dcap; ++i)
+        ASSERT_TRUE(BatchWorkerPool::noteDecided(full, 20000 + 4 * i));
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(full, 4104));
+    MemberAsks gone;
+    gone.answer = BatchWorkerPool::MemberCheck::Gone;
+    bool unproven = false;
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(full, &askMember, &gone, neverSpent, &unproven));
+    ASSERT_EQ(1, gone.asks);
+    ASSERT_TRUE(unproven); /* decided gone, but unrecordable */
+
+    BatchWorkerPool::PendingNames room;
+    ASSERT_TRUE(BatchWorkerPool::pendingAdd(room, 4104));
+    MemberAsks gone2;
+    gone2.answer = BatchWorkerPool::MemberCheck::Gone;
+    bool unproven2 = false;
+    ASSERT_TRUE(BatchWorkerPool::pendingRetry(room, &askMember, &gone2, neverSpent, &unproven2));
+    ASSERT_TRUE(!unproven2);
+
+    QVector<quint32> held;
+    held << 4100 << 4104;
+    ASSERT_TRUE(BatchWorkerPool::nameIsHeld(held, 4104));
+    ASSERT_TRUE(!BatchWorkerPool::nameIsHeld(held, 4108));
+}
+
+/* r5, adversary fb56930b A2 (the json's input; 9ed5ad9f A3, d1a4e189 A5): a CPU or GPU proof with a valid scratch pin, three
+ * failed freeze updates, then the 5000 ms unconfirmed release. The pool reports a crash, which finishProof reads as a
+ * confirmed failure; once the pool has lost a tree, the scratch folder is kept, never deleted. */
+TEST(BatchWorkerPool, AProofScratchFolderIsKeptOnceAPoolTreeWasLost)
+{
+    ASSERT_TRUE(BatchManager::mayCleanProofScratch(false));
+    ASSERT_TRUE(!BatchManager::mayCleanProofScratch(true));
 }
 
 /* r5, adversary 9ed5ad9f A6 start() sibling (the json's input): the job and the port are created, then the attribute
@@ -1604,14 +1655,15 @@ TEST(BatchWorkerPool, StartReleasesWhatItHoldsWhenItLeavesEarly)
 TEST(BatchWorkerPool, PendingNamesCountersOutsideTheirArraysAreRefused)
 {
     const int cap = BatchWorkerPool::PendingNames::capacity;
+    const int dcap = BatchWorkerPool::PendingNames::decidedCapacity;
     int points = 0;
     for (int count : { -1, 0, cap, cap + 1 })
-        for (int decided : { -1, 0, cap, cap + 1 })
+        for (int decided : { -1, 0, dcap, dcap + 1 })
         {
             BatchWorkerPool::PendingNames p;
             p.count = count;
             p.decidedCount = decided;
-            const bool valid = count >= 0 && count <= cap && decided >= 0 && decided <= cap;
+            const bool valid = count >= 0 && count <= cap && decided >= 0 && decided <= dcap;
             ASSERT_EQ(valid, BatchWorkerPool::countsValid(p));
             ++points;
             if (valid) continue;
@@ -1640,10 +1692,10 @@ TEST(BatchWorkerPool, ANameDecidedFromThePortIsNotAskedAgainInTheSameProbe)
     ASSERT_TRUE(!BatchWorkerPool::shouldAskName(pending, 4104, false));
     ASSERT_TRUE(BatchWorkerPool::shouldAskName(pending, 4108, false));
     BatchWorkerPool::PendingNames full;
-    for (int i = 0; i < BatchWorkerPool::PendingNames::capacity; ++i)
+    for (int i = 0; i < BatchWorkerPool::PendingNames::decidedCapacity; ++i)
         ASSERT_TRUE(BatchWorkerPool::noteDecided(full, 9000 + 4 * i));
     ASSERT_TRUE(!BatchWorkerPool::noteDecided(full, 4104));
-    ASSERT_EQ((int)BatchWorkerPool::PendingNames::capacity, full.decidedCount);
+    ASSERT_EQ((int)BatchWorkerPool::PendingNames::decidedCapacity, full.decidedCount);
 }
 
 /* Adversary e242d87f A1 (the json's input): NEW_PROCESS(4100) was read, NEW_PROCESS(4104) never arrived (Windows does not

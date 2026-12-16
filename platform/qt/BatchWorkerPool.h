@@ -80,13 +80,15 @@ public:
      * the slot only for a bounded number of probes. */
     struct PendingNames
     {
-        enum { capacity = 32, maxAttempts = 50 };
+        /* r5 (adversary fb56930b A3): the decision record lasts for the tree, so it has room of its own (decidedCapacity);
+         * a gone decision it cannot hold leaves the tree unproven, never re-asked as new. */
+        enum { capacity = 32, maxAttempts = 50, decidedCapacity = 1024 };
         quint32 pid[capacity] = {};
         int attempts[capacity] = {};
         int count = 0;
-        /* r3 (adversary 247cfe7d A5): the names pendingRetry decided in the current probe, so the port or census does
-         * not ask them again in it. */
-        quint32 decided[capacity] = {};
+        /* r3 (adversary 247cfe7d A5): the names pendingRetry decided, so the port or census does not ask them again; r5
+         * (adversary d1a4e189 A1): for the whole tree, not one probe. */
+        quint32 decided[decidedCapacity] = {};
         int decidedCount = 0;
     };
     /* Keeps pid (once); false only when the list is full, and then the caller leaves the name where it was (public for
@@ -175,11 +177,16 @@ public:
      * undecided name could not be kept) leaves names there; a full decision record does not, since deferring a name past
      * the probe would let its pid be reused before it is read (public for tests). */
     static bool mayReadName( const PendingNames &pending );
-    /* r5 (adversary d1a4e189 A1): whether one readNews call has done its share. It counts asks (each an OpenProcess)
-     * toward maxAsksPerCall; a duplicate or another message costs no ask, so one at the boundary never ends the batch.
-     * maxReadsPerCall bounds the reads in all (public for tests). */
+    /* r5 (adversary d1a4e189 A1): whether one readNews call has done its share. It counts the port's asks (each an
+     * OpenProcess) toward maxAsksPerCall; a duplicate, a held pid or another message costs no ask, so one at the boundary
+     * never ends the batch. maxReadsPerCall bounds the reads in all. pendingRetry asks its kept names first, at most
+     * PendingNames::capacity more, so one call opens at most maxAsksPerCall + capacity processes (fb56930b A4) (public
+     * for tests). */
     enum { maxAsksPerCall = 256, maxReadsPerCall = 4096 };
     static bool batchOver( int asks, int reads );
+    /* r5 (adversary fb56930b A4 sibling): a pid the tree already holds a handle for. Its name on the port is no news: it is
+     * neither asked, nor recorded, nor does it hold the probe (public for tests). */
+    static bool nameIsHeld( const QVector<quint32> &memberPids, quint32 pid );
     /* r5 (adversary 9ed5ad9f A6, start() sibling): the job, port and attribute list start() acquires before the child
      * owns them. Whatever is still held when it goes out of scope (an early return or an exception) is released with
      * closeHandle and deleteList; handOver() gives them to the child (public for tests, with counting closers). */
