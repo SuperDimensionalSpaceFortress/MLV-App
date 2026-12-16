@@ -670,6 +670,66 @@ class AppWiringContractTests(unittest.TestCase):
         between = [ln.strip() for ln in smoke[after:at].splitlines() if ln.strip()]
         self.assertTrue(all(ln.startswith("//") for ln in between), between)
 
+    # r5 (adversary 8b07f68d A5): the runner's evidence-path guard, EXECUTED. Every file the runner itself writes is an
+    # owned output, and two spellings of one file (a junction or symlink on the way) compare equal.
+    def _runner_guard(self, output: str, evidence: str, window: str = "", crop: str = "") -> str:
+        import shutil
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("SKIP no pwsh")
+        text = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        start = text.index("if ($AdditionalArgs.Count -gt 0) {")
+        block = text[start:text.index("    $arguments += $AdditionalArgs", start)] + "}\n"
+
+        def q(s: str) -> str:
+            return "'" + s.replace("'", "''") + "'"
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  f"$outputPath = {q(output)}\n$StageLog = ''; $stageLogPath = $null\n"
+                  "$CaptureScreenshot = $false; $screenshotPath = $null\n"
+                  f"$windowScreenshotPath = {q(window) if window else '$null'}\n"
+                  f"$fpsStatusCropPath = {q(crop) if crop else '$null'}\n"
+                  f"$AdditionalArgs = @('--preview-evidence', {q(evidence)})\n"
+                  "try {\n" + block + "'ADMITTED' } catch { 'REFUSED ' + $_.Exception.Message }\n")
+        proc = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc.stdout.strip()
+
+    def _alias_dir(self, real: Path, alias: Path) -> None:
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real)], check=True, capture_output=True)
+        else:
+            os.symlink(real, alias, target_is_directory=True)
+
+    def test_r5_a5_a_distinct_evidence_path_is_admitted(self):
+        with tempfile.TemporaryDirectory() as t:
+            got = self._runner_guard(str(Path(t) / "result.json"), str(Path(t) / "evidence.jsonl"))
+        self.assertEqual(got, "ADMITTED")
+
+    def test_r5_a5_the_run_log_snapshot_is_an_owned_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t) / "result.json"
+            got = self._runner_guard(str(out), str(out) + ".run.log")
+        self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+
+    def test_r5_a5_the_window_screenshot_and_fps_crop_are_owned_outputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            window, crop = Path(t) / "a-window.png", Path(t) / "a-fps-status.png"
+            for target in (window, crop):
+                got = self._runner_guard(str(Path(t) / "result.json"), str(target), str(window), str(crop))
+                self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), (target, got))
+
+    def test_r5_a5_a_junction_spelling_of_the_output_is_refused_both_ways(self):
+        with tempfile.TemporaryDirectory() as t:
+            real, alias = Path(t) / "real", Path(t) / "alias"
+            real.mkdir()
+            self._alias_dir(real, alias)
+            via_evidence = self._runner_guard(str(real / "result.json"), str(alias / "result.json"))
+            via_output = self._runner_guard(str(alias / "result.json"), str(real / "result.json"))
+            nested = self._runner_guard(str(real / "result.json"), str(alias / "." / "result.json"))
+        for got in (via_evidence, via_output, nested):
+            self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)
         if not exe or not Path(exe).is_file():

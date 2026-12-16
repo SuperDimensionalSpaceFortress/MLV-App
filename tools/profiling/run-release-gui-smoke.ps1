@@ -1700,11 +1700,38 @@ if ($AdditionalArgs.Count -gt 0) {
     $runnerOwnedOutputs = @($outputPath)
     if (-not [string]::IsNullOrWhiteSpace($StageLog)) { $runnerOwnedOutputs += $stageLogPath }
     if ($CaptureScreenshot) { $runnerOwnedOutputs += $screenshotPath }
+    # r5 (adversary 8b07f68d A5): every other file the runner writes is owned too: the run log snapshot it writes beside
+    # -Output, and the window screenshot and FPS status crop whenever they are planned.
+    $runnerOwnedOutputs += "$outputPath.run.log"
+    $runnerOwnedOutputs += @($windowScreenshotPath, $fpsStatusCropPath)
+    # r5 (adversary 8b07f68d A5): two spellings of one file compare equal. Each existing junction or symlink on the path
+    # is replaced by its target (at most 64 hops) before the compare, so an alias directory cannot hide a shared file.
+    $resolvePreviewEvidencePath = {
+        param([string]$Path)
+        $full = [IO.Path]::GetFullPath($Path)
+        for ($hop = 0; $hop -le 64; $hop++) {
+            $probe = $full; $tail = ''; $relinked = $false
+            while (-not [string]::IsNullOrEmpty($probe)) {
+                $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+                if ($null -ne $item -and -not [string]::IsNullOrEmpty([string]$item.LinkTarget)) {
+                    $target = [string]$item.LinkTarget
+                    if (-not [IO.Path]::IsPathRooted($target)) { $target = [IO.Path]::Combine([IO.Path]::GetDirectoryName($probe), $target) }
+                    $full = [IO.Path]::GetFullPath($target + $tail); $relinked = $true; break
+                }
+                $parent = [IO.Path]::GetDirectoryName($probe)
+                if ([string]::IsNullOrEmpty($parent)) { break }
+                $tail = [string][IO.Path]::DirectorySeparatorChar + [IO.Path]::GetFileName($probe) + $tail
+                $probe = $parent
+            }
+            if (-not $relinked) { return $full }
+        }
+        throw "PREVIEW_EVIDENCE_OUTPUT_PATH_UNRESOLVED: $Path has more than 64 links on its way"
+    }
     foreach ($evidencePath in $previewEvidencePaths) {
-        $evidenceFull = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($evidencePath))
+        $evidenceFull = & $resolvePreviewEvidencePath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($evidencePath))
         foreach ($owned in $runnerOwnedOutputs) {
             if ([string]::IsNullOrWhiteSpace([string]$owned)) { continue }
-            if ([string]::Equals($evidenceFull, [IO.Path]::GetFullPath([string]$owned), [StringComparison]::OrdinalIgnoreCase)) {
+            if ([string]::Equals($evidenceFull, (& $resolvePreviewEvidencePath ([string]$owned)), [StringComparison]::OrdinalIgnoreCase)) {
                 throw "PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED: --preview-evidence $evidencePath is the runner's own output $owned"
             }
         }
