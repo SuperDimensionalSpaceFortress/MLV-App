@@ -206,12 +206,25 @@ if (-not $trendCert) { Stop-Baseline 'USAGE' '-TrendFile must be a LOCAL path (n
 $trendParentCert = Test-DvLocalReceiptRoot -Path ([IO.Path]::GetDirectoryName($trendCert))
 if (-not $trendParentCert) { Stop-Baseline 'USAGE' '-TrendFile must have a .claude-state DIRECTORY above it (the file name itself is never the marker): a row names the receipt of an owner-clip run and stays under .claude-state' }
 # adversary pass 2 A2: the helper's link walk steps through an existing ORDINARY FILE (a file named `.claude-state` is certified as the parent of `child\trend.jsonl`), so no ancestor of the trend file may be a regular file.
+# r2 (adversary pass 3 A1): the walk FAILS CLOSED. [IO.File]::Exists answers $false for a path whose attributes cannot be read (access denied), so an unreadable ordinary file counted as "no file". Only a not-found answer is absence;
+# an ancestor whose attributes cannot be read at all cannot be judged and refuses, and so does one that exists and is not a directory.
 for ($anc = $trendParentCert; $anc; $anc = [IO.Path]::GetDirectoryName($anc)) {
-    if ([IO.File]::Exists($anc)) { Stop-Baseline 'USAGE' "-TrendFile has an ordinary FILE for an ancestor ('$anc'): the .claude-state it needs must be a directory" }
+    $ancAttr = $null
+    try { $ancAttr = [IO.File]::GetAttributes($anc) }
+    catch {
+        $ancErr = $_.Exception; if ($ancErr.InnerException) { $ancErr = $ancErr.InnerException }
+        if ($ancErr -is [IO.FileNotFoundException] -or $ancErr -is [IO.DirectoryNotFoundException]) { continue }
+        Stop-Baseline 'USAGE' "-TrendFile has an ancestor that cannot be judged ('$anc': $($ancErr.GetType().Name)): its attributes cannot be read, so it is not admitted"
+    }
+    if (($ancAttr -band [IO.FileAttributes]::Directory) -eq 0) { Stop-Baseline 'USAGE' "-TrendFile has an ordinary FILE for an ancestor ('$anc'): the .claude-state it needs must be a directory" }
 }
+$trendLeaf = [IO.Path]::GetFileName($trendCert)
+if ([string]::IsNullOrEmpty($trendLeaf)) { Stop-Baseline 'USAGE' '-TrendFile must name a file (it ends in a separator)' }
 $runDirCert = Test-DvLocalReceiptRoot -Path $RunDir
 if (-not $runDirCert) { Stop-Baseline 'USAGE' '-RunDir must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
-$TrendFile = $trendCert; $RunDir = $runDirCert   # r4 A2: write to the path that was certified
+# r4 A2: write to the path that was certified. r2 (adversary pass 3 A2): the trend file is retained as the leaf UNDER THE PARENT THAT WAS CERTIFIED AND PROBED above, not as the full path certified earlier, so the directory
+# that was judged is, by construction, the directory the rows are appended in (a directory swapped between the two certificates cannot be kept).
+$TrendFile = Join-Path $trendParentCert $trendLeaf; $RunDir = $runDirCert
 
 $legs = [System.Collections.Generic.List[object]]::new()
 foreach ($rel in $StandardLegs) {

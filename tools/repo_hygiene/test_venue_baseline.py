@@ -730,6 +730,60 @@ class VenueBaselineTests(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn("BASELINE_PLAN", p.stdout)
 
+    def test_lease_batch_receipt_root_1_adv_a1_r2_an_ancestor_that_cannot_be_judged_is_refused_not_read_as_absent(self) -> None:
+        # adversary r1 pass 3 A1 (introduced, major): the ancestor walk read `[IO.File]::Exists`, which answers $false for an access-denied probe, so an ordinary FILE named `.claude-state` whose directory listing and
+        # attributes were denied counted as "no ancestor file" and the plan was admitted. The walk fails CLOSED: only "not found" is absence; an ancestor whose attributes cannot be read refuses.
+        restricted = self.case / "restricted"
+        restricted.mkdir()
+        marker = restricted / ".claude-state"
+        marker.write_text("old trend\n", encoding="utf-8")
+        user = os.environ.get("USERNAME", "")
+        if not user:
+            self.skipTest("no USERNAME to build a deny entry for")
+        # the marker FILE gets its own deny entry (attribute read) and stops inheriting, and its directory is denied a listing: the two routes to its attributes are both closed
+        # (cleanups run last-in first-out: the directory's deny is lifted first, so the marker can be reached to lift its own)
+        self.addCleanup(lambda: subprocess.run(["icacls", str(marker), "/remove:d", user], capture_output=True, text=True))
+        self.addCleanup(lambda: subprocess.run(["icacls", str(restricted), "/remove:d", user], capture_output=True, text=True))
+        made =[subprocess.run(["icacls", str(marker), "/inheritance:d"], capture_output=True, text=True),
+                subprocess.run(["icacls", str(marker), "/deny", f"{user}:(RD,RA)"], capture_output=True, text=True),
+                subprocess.run(["icacls", str(restricted), "/deny", f"{user}:(RD,RA)"], capture_output=True, text=True)]
+        if any(r.returncode != 0 for r in made):
+            self.skipTest("cannot deny access to the marker: " + " ".join(r.stdout + r.stderr for r in made))
+        # the precondition is judged by the probe the script uses (os.stat answers through another route and succeeds): .NET must see an access-denied error, not a missing file
+        probe = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                f"try {{ [void][IO.File]::GetAttributes('{marker}'); 'READABLE' }} catch {{ $e = $_.Exception.InnerException; if ($null -eq $e) {{ $e = $_.Exception }}; $e.GetType().Name }}"],
+                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        if probe.stdout.strip() != "UnauthorizedAccessException":
+            self.skipTest("the deny entry does not make the marker unreadable on this host: " + probe.stdout.strip())
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = str(marker / "child" / "trend.jsonl")
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+        self.assertIn("cannot be judged", p.stdout)
+        self.assertNotIn("BASELINE_PLAN", p.stdout)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_the_retained_trend_path_is_built_from_the_parent_that_was_certified_and_probed(self) -> None:
+        # adversary r1 pass 3 A2 (introduced, major): the parent that is certified and probed for an ordinary-file ancestor was not provably the parent of the path RETAINED (`$TrendFile = $trendCert`): the
+        # trend file's directory could change between the steps (a junction A -> B, then A replaced by a file) and the script kept `A\trend.jsonl`. The retained path is built FROM the certified parent.
+        # The script's own admission block is run against a helper that answers as the swap would: the full path certifies as A\trend.jsonl, the parent judged afterwards answers B.
+        text = BASELINE.read_text(encoding="utf-8")
+        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", text)
+        self.assertIsNotNone(m, "the trend admission block was not found")
+        a_dir = self.state / "swap-a"
+        b_dir = self.state / "swap-b"
+        b_dir.mkdir(parents=True)
+        script = (
+            "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+            f"function Test-DvLocalReceiptRoot {{ param($Path) if ($Path -ceq '{a_dir}\\trend.jsonl') {{ return '{a_dir}\\trend.jsonl' }}; if ($Path -ceq '{a_dir}') {{ return '{b_dir}' }}; return $Path }}\n"
+            "function Test-DvUnderClaudeState { $true }\n"
+            f"$TrendFile = '{a_dir}\\trend.jsonl'; $RunDir = '{self.run_dir}'\n"
+            + m.group(0) + "\n"
+            "'RETAINED ' + $TrendFile\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.strip(), f"RETAINED {b_dir}\\trend.jsonl")
+
     # ---------------------------------------------------------------- the cap
     def test_total_wall_clock_cap_kills_a_chain_that_never_returns(self) -> None:
         t0 = time.monotonic()
