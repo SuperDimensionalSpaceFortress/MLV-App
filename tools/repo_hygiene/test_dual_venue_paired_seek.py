@@ -1880,6 +1880,34 @@ def loads_refusing_duplicates(text: str) -> object:
     return json.loads(text, object_pairs_hook=pairs)
 
 
+def criterion_census_problems(specs: dict) -> list:
+    """r7 (adversary pass 7 A1): one criterion VALUE TYPE and one SPELLING per runtime metric, over every spec given (name -> parsed spec)."""
+    seen: dict = {}
+    spellings: dict = {}
+    for name, spec in specs.items():
+        for role, per_backend in (spec.get("criteria") or {}).items():
+            for backend, criteria in per_backend.items():
+                for criterion in criteria:
+                    folded = criterion["metric"].casefold()
+                    spellings.setdefault(folded, set()).add(criterion["metric"])
+                    seen.setdefault(folded, {}).setdefault(type(criterion["value"]).__name__, []).append(f"{name}:{role}.{backend}")
+    return ([f"{metric}: types {sorted(types)}" for metric, types in seen.items() if len(types) > 1]
+            + [f"{metric}: spellings {sorted(names)}" for metric, names in spellings.items() if len(names) > 1])
+
+
+Q1_LOOK_NAME = re.compile(r"m16-1243-q1-cpu-look-(?:paired-|sameframe-)?(fullscreen|windowed)-s(\d)")
+
+
+def scale_name_problems(specs: dict) -> list:
+    """r7 (adversary pass 7 A2): every Q1 look spec the runner binds, in any folder under legs/, asks for the scale and display mode its own name says."""
+    out = []
+    for rel, spec in specs.items():
+        match = Q1_LOOK_NAME.fullmatch(Path(rel).stem)
+        if match and (spec.get("scaleFactor"), spec.get("displayMode")) != (int(match.group(2)), match.group(1)):
+            out.append(f"{rel}: scaleFactor {spec.get('scaleFactor')!r} displayMode {spec.get('displayMode')!r}")
+    return out
+
+
 # r6 (adversary pass 6 A2, A3, A4): the corpus instrument as a LITERAL, not derived from a file on disk (which a coordinated edit moves with it): the cpu-only,
 # fullscreen scale-2, quality-hq Look Assist Cinematic paired-seek still, no disableLookAssist and no acceptedEffectiveScale, the criteria on the cpu branch of
 # BOTH roles (a spec with backends [cpu] and criteria on "cuda" reads an empty branch and passes informationally), Boolean true typed as Boolean.
@@ -1938,15 +1966,12 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
         the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and
         the three corpus files say scale N in their own name or title: scaleFactor is N, and the display mode is the name's."""
-        q1 = sorted(DV.glob("legs/m16-1243-q1-cpu-look-*-s[0-9].json"))
-        self.assertEqual(len(q1), 10, [p.name for p in q1])
-        for path in q1:
-            with self.subTest(spec=path.name):
-                spec = json.loads(path.read_text(encoding="utf-8"))
-                match = re.fullmatch(r"m16-1243-q1-cpu-look-(?:paired-|sameframe-)?(fullscreen|windowed)-s(\d)", path.stem)
-                self.assertIsNotNone(match, path.name)
+        q1 = {rel: spec for rel, spec in self.tracked_specs().items() if Q1_LOOK_NAME.fullmatch(Path(rel).stem)}
+        self.assertEqual(len(q1), 10, sorted(q1))
+        self.assertEqual(scale_name_problems(q1), [])
+        for rel, spec in q1.items():
+            with self.subTest(spec=rel):
                 self.assertIs(type(spec["scaleFactor"]), int)
-                self.assertEqual((spec["scaleFactor"], spec["displayMode"]), (int(match.group(2)), match.group(1)))
         for rel in GRADE_CORPUS_LEGS:
             self.assertEqual(json.loads((DV / rel).read_text(encoding="utf-8"))["scaleFactor"], 2, rel)
 
@@ -2005,18 +2030,46 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
         """Adversary pass 6 A5: the Q1 copy tests derive each spec from another file on disk, so a numeric 1 spelled in a whole copy chain stayed green while the
         evaluator reads a numeric criterion coercively (numeric telemetry 1 then satisfies it). Swept over EVERY tracked leg, not just the corpus: a metric's
         criterion value has one JSON type everywhere (a Boolean metric is never spelled 1 or 0 in one file), and lookAssistForced is Boolean in all of them."""
-        from tools.repo_hygiene.test_leg_play_seconds_within_clip import leg_spec_files
-        seen: dict = {}
-        for path in leg_spec_files():
-            spec = json.loads(path.read_text(encoding="utf-8"))
-            for role, per_backend in (spec.get("criteria") or {}).items():
-                for backend, criteria in per_backend.items():
-                    for criterion in criteria:
-                        seen.setdefault(criterion["metric"], {}).setdefault(type(criterion["value"]).__name__, []).append(f"{path.name}:{role}.{backend}")
-        mixed = {metric: {t: names[:3] for t, names in types.items()} for metric, types in seen.items() if len(types) > 1}
-        self.assertEqual(mixed, {}, "a metric whose criterion value changes JSON type between specs")
-        self.assertEqual(sorted(seen["lookAssistForced"]), ["bool"])
-        self.assertGreater(sum(len(v) for v in seen["lookAssistForced"].values()), 500)
+        specs = self.tracked_specs()
+        self.assertEqual(criterion_census_problems(specs), [], "a metric whose criterion value changes JSON type, or whose name changes spelling, between specs")
+        forced = [c["value"] for spec in specs.values() for per in (spec.get("criteria") or {}).values() for crits in per.values() for c in crits
+                  if c["metric"].casefold() == "lookassistforced"]
+        self.assertTrue(all(v is True or v is False for v in forced))
+        self.assertGreater(len(forced), 500)
+
+    def tracked_specs(self) -> dict:
+        from tools.repo_hygiene.test_leg_play_seconds_within_clip import LEGS, leg_spec_files
+        return {p.relative_to(LEGS).as_posix(): json.loads(p.read_text(encoding="utf-8")) for p in leg_spec_files()}
+
+    def test_r7_a1_the_metric_census_reads_names_as_the_runtime_does_and_refuses_a_respelt_metric(self) -> None:
+        """Adversary pass 7 A1: the runtime looks a metric up by property name ignoring case, so lookAssistForced eq true respelt LOOKASSISTFORCED eq 1 (and
+        cpuFrames eq 0 respelt CPUFRAMES eq false) is the same measurement judged by another type, and an exact-case census sees two unrelated metrics."""
+        specs = self.tracked_specs()
+        self.assertEqual(criterion_census_problems(specs), [])
+        for name, old, new, value in (("m16-1243-q1-cpu-look-windowed-s4.json", "lookAssistForced", "LOOKASSISTFORCED", 1),
+                                      ("m16-1243-q1-cpu-look-paired-windowed-s4.json", "lookAssistForced", "LOOKASSISTFORCED", 1),
+                                      ("m16-1243-speed.json", "cpuFrames", "CPUFRAMES", False)):
+            with self.subTest(spec=name, metric=old):
+                mutated = {k: json.loads(json.dumps(v)) for k, v in specs.items()}
+                hits = [c for per in mutated[name]["criteria"].values() for crits in per.values() for c in crits if c["metric"] == old]
+                self.assertTrue(hits, "the spec carries that metric")
+                for criterion in hits:
+                    criterion["metric"], criterion["value"] = new, value
+                self.assertNotEqual(criterion_census_problems(mutated), [], f"{old} respelt {new} with value {value!r} must be refused")
+
+    def test_r7_a2_the_scale_name_census_reaches_a_runner_bound_spec_in_a_nested_folder_and_legs_is_flat(self) -> None:
+        """Adversary pass 7 A2: the runner binds every committed file under legs/, nested folders included, and ~20 inventories glob only the top level. A copy of
+        a scale-4 spec named ...-s1.json in legs/published/ asks for the wrong scale unseen. The census now reads the nested name, and legs/ holds no nested file
+        at all, which closes every flat inventory at once."""
+        from tools.repo_hygiene.test_leg_play_seconds_within_clip import LEGS, leg_spec_files
+        specs = self.tracked_specs()
+        self.assertEqual(scale_name_problems(specs), [])
+        q1 = {k: v for k, v in specs.items() if Q1_LOOK_NAME.fullmatch(Path(k).stem)}
+        self.assertEqual(len(q1), 10, sorted(q1))
+        nested = dict(specs)
+        nested["published/m16-1243-q1-cpu-look-paired-windowed-s1.json"] = json.loads(json.dumps(specs["m16-1243-q1-cpu-look-paired-windowed-s4.json"]))
+        self.assertNotEqual(scale_name_problems(nested), [], "a nested ...-s1 spec holding scale 4 must be refused")
+        self.assertEqual([p.relative_to(LEGS).as_posix() for p in leg_spec_files() if p.parent != LEGS], [], "legs/ is flat: no runner-bound spec in a subfolder")
 
     @staticmethod
     def criteria_slots(spec: dict):
