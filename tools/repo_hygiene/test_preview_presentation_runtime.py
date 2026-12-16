@@ -524,7 +524,8 @@ class AppWiringContractTests(unittest.TestCase):
         worker = finish.index("std::thread( [answer, backendInfoMutexWaitMs]() {")
         call = finish.index("llrpGpuPlaybackReconGetBackendInfoWithin( &answer->info, backendInfoMutexWaitMs )")
         detach = finish.index("} ).detach();")
-        wait = finish.index("answered.wait_for( std::chrono::milliseconds( backendInfoBoundMs ) ) != std::future_status::ready")
+        # r6 (A17): the wait is on an absolute deadline, and the verdict reads the reader's own stamp
+        wait = finish.index("answered.wait_until( backendInfoDeadline ) == std::future_status::ready")
         self.assertLess(worker, call)
         self.assertLess(call, detach)
         self.assertLess(detach, wait)
@@ -614,8 +615,8 @@ class AppWiringContractTests(unittest.TestCase):
 
     def test_c_a8_an_unanswered_read_latches_the_wedge_before_teardown(self):   # e5edc7ad A8
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
-        wait = finish.index("answered.wait_for(")
-        wedge = finish.index("if( backendInfoStarted ) llrpGpuPlaybackReconSetWedged( 1 );")
+        wait = finish.index("answered.wait_until(")
+        wedge = finish.index("if( backendInfoStarted && !backendInfoReady ) llrpGpuPlaybackReconSetWedged( 1 );")
         self.assertLess(wait, wedge)
         self.assertLess(wedge, finish.index("writer.abandon( backendInfoStarted"))
 
@@ -690,6 +691,39 @@ class AppWiringContractTests(unittest.TestCase):
             self.assertLess(main_cpp.index(needle), prepare, needle)
             self.assertNotEqual(main_cpp.index(needle), -1)
         self.assertLess(frames, prepare)
+
+    # r6 (adversary 8b07f68d A17): a backend-info answer stamped after the bound is dropped, whenever the GUI thread
+    # looks. The verdict is a pure function; this builds the fake-clock sweep and runs it (no sleeps).
+    def test_r6_a17_backend_info_deadline_sweep(self):
+        import shutil
+        import subprocess
+        import tempfile
+        compiler = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+        if not compiler:
+            self.skipTest("SKIP no C++ compiler on PATH")
+        source = ROOT / "tests" / "console" / "preview_evidence_deadline_sweep.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "preview_evidence_deadline_sweep.exe")
+            build = subprocess.run([compiler, "-std=c++17", "-O0", "-o", exe, str(source)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("SWEEP_OK points=", run.stdout)
+
+    def test_r6_a17_the_wait_is_on_an_absolute_deadline_taken_before_the_thread(self):
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        deadline = finish.index("const auto backendInfoDeadline = backendInfoStartedAt + ")
+        start = finish.index("const auto backendInfoStartedAt = std::chrono::steady_clock::now();")
+        thread = finish.index("std::thread(")
+        self.assertLess(start, deadline)
+        self.assertLess(deadline, thread)
+        self.assertNotIn("answered.wait_for(", finish)
+        self.assertIn("answered.wait_until( backendInfoDeadline )", finish)
+        stamp = finish.index("answer->answeredAtNs = ")
+        self.assertLess(stamp, finish.index("answer->done.set_value();"))
+        self.assertIn("preview_evidence::backendInfoVerdict(", finish)
+        self.assertIn('#include "PreviewEvidenceDeadline.h"', self.MAIN)
 
     # r5 (adversary 8b07f68d A5): the runner's evidence-path guard, EXECUTED. Every file the runner itself writes is an
     # owned output, and two spellings of one file (a junction or symlink on the way) compare equal.

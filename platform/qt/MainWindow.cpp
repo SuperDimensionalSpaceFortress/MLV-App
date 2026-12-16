@@ -1871,6 +1871,7 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "GpuDisplayViewport.h"
 #include "GpuDisplayWindow.h"
 #include "PreviewPresentationEvidence.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1
+#include "PreviewEvidenceDeadline.h"       // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6 (A17)
 #include <QSysInfo>
 #include "FullscreenControlBar.h"   // PLAYER-FULLSCREEN-CONTROL-BAR-1
 #include "GpuWindowViewerInputForwarder.h"
@@ -11608,30 +11609,47 @@ bool MainWindow::finishPreviewEvidenceSession()
     {
         llrpGpuPlaybackReconBackendInfo_t info;
         int read = 0;
+        std::int64_t answeredAtNs = 0;   // steady clock, stamped before set_value (published by it)
         std::promise<void> done;
     };
     const std::shared_ptr<BackendInfoAnswer> answer = std::make_shared<BackendInfoAnswer>();
     memset( &answer->info, 0, sizeof( answer->info ) );
     std::future<void> answered = answer->done.get_future();
     bool backendInfoStarted = false;
+    // r6 (adversary 8b07f68d A17): the deadline is absolute and taken before the thread exists, so the gap between
+    // thread creation and the wait counts against the bound; and a ready future is not enough, because this thread can
+    // be scheduled after the deadline and still find it fulfilled. The reader's own stamp decides
+    // (preview_evidence::backendInfoVerdict, swept in tests/console/preview_evidence_deadline_sweep.cpp).
+    const auto backendInfoStartedAt = std::chrono::steady_clock::now();
+    const auto backendInfoDeadline = backendInfoStartedAt + std::chrono::milliseconds( backendInfoBoundMs );
     try
     {
         std::thread( [answer, backendInfoMutexWaitMs]() {
             answer->read = llrpGpuPlaybackReconGetBackendInfoWithin( &answer->info, backendInfoMutexWaitMs );
+            answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch() ).count();
             answer->done.set_value();
         } ).detach();
         backendInfoStarted = true;
     }
     catch( const std::exception & ) {}
-    if( !backendInfoStarted
-     || answered.wait_for( std::chrono::milliseconds( backendInfoBoundMs ) ) != std::future_status::ready )
+    const bool backendInfoReady = backendInfoStarted
+        && answered.wait_until( backendInfoDeadline ) == std::future_status::ready;
+    const preview_evidence::BackendInfoVerdict backendInfoVerdict = preview_evidence::backendInfoVerdict(
+        backendInfoStarted, backendInfoReady,
+        std::chrono::duration_cast<std::chrono::nanoseconds>( backendInfoStartedAt.time_since_epoch() ).count(),
+        backendInfoReady ? answer->answeredAtNs : 0,
+        std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::milliseconds( backendInfoBoundMs ) ).count() );
+    if( backendInfoVerdict != preview_evidence::BackendInfoVerdict::InTime )
     {
         // r2 continuation (adversary e5edc7ad A8): an unanswered read may still hold the backend mutex (a stuck release).
         // The session is latched wedged, as a timed-out probe is (PlaybackBackend), so teardown's GL-window cleanup takes
-        // that mutex only if it is free and never waits on the stuck holder.
-        if( backendInfoStarted ) llrpGpuPlaybackReconSetWedged( 1 );
+        // that mutex only if it is free and never waits on the stuck holder. A late answer has let the mutex go.
+        if( backendInfoStarted && !backendInfoReady ) llrpGpuPlaybackReconSetWedged( 1 );
         writer.abandon( backendInfoStarted
-            ? QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN bound_ms=%1 (no answer in time)" ).arg( backendInfoBoundMs )
+            ? QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN bound_ms=%1 (%2)" )
+                  .arg( backendInfoBoundMs )
+                  .arg( backendInfoReady ? QStringLiteral( "answered after the bound" ) : QStringLiteral( "no answer in time" ) )
             : QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_THREAD_FAILED" ) );
         qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
         return false;

@@ -472,6 +472,7 @@ HEADERS += MainWindow.h \
     GpuDisplayWindow.h \
     GpuPresentedFrameDigest.h \
     PreviewPresentationEvidence.h \
+    PreviewEvidenceDeadline.h \
     GpuWindowViewerInput.h \
     GpuWindowViewerInputForwarder.h \
     ViewerDoubleClickPolicy.h \

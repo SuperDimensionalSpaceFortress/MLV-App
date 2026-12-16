@@ -25,7 +25,9 @@ since the open with `SOURCE_CHANGED`, and a build whose guard excludes no writer
 At the end, the backend-info read names the loaded recon DLL. Once it holds the backend mutex it also runs the
 queued releases, which every acquisition must do, and a driver call there can take any time. So the read runs on
 its own thread, and the run waits at most 500 ms for its answer. No answer by then ends the run with
-`PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN`, and nothing is written.
+`PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN`, and nothing is written. The 500 ms count from before the thread is
+created, and the thread stamps the time of its answer. An answer stamped after the bound is an overrun too, even
+when the waiting thread is scheduled late and finds the answer ready.
 
 The evidence file must be its own destination. A path equal to the screenshot, window screenshot, input,
 receipt or stress-switch input, or one inside the contact-sheet, seek or visual-capture directory, is refused
