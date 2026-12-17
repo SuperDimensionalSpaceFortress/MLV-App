@@ -1,0 +1,202 @@
+
+#version 430
+#define TILE_SIZE 512
+#define TILE_HALF 256
+#define TILE_SAMPLES 262144
+#define HALF_TILE_SAMPLES 131072
+#define KEPS 1.0e-5
+#define K_ADAPTIVE_RATIO_THRESHOLD 0.75
+#define K_CLIP_POINT 1.0
+#define K_CLIP_POINT8 0.8
+#define K_NYQUIST_THRESHOLD 0.5
+
+#define OFF_CFA        0
+#define OFF_RGBGREEN   262144
+#define OFF_RED        524288
+#define OFF_GREEN      786432
+#define OFF_BLUE       1048576
+#define OFF_DIRWTS0    1310720
+#define OFF_DIRWTS1    1572864
+#define OFF_DELHVSQSUM 1835008
+#define OFF_VCD        2097152
+#define OFF_HCD        2359296
+#define OFF_VCDALT     2621440
+#define OFF_HCDALT     2883584
+#define OFF_DGINTV     3145728
+
+#define OFF_DGINTH     0
+#define OFF_CDDIFFSQ   262144
+#define OFF_VAR_H0     524288
+#define OFF_VAR_H1     786432
+#define OFF_VAR_V0     1048576
+#define OFF_VAR_V1     1310720
+#define OFF_DELP       1572864
+#define OFF_DELM       1703936
+#define OFF_DGRBSQ1P   1835008
+#define OFF_DGRBSQ1M   1966080
+#define OFF_HVWT       2097152
+#define OFF_DGRB0      2228224
+#define OFF_DGRB1      2359296
+#define OFF_DGRB2H     2490368
+#define OFF_DGRB2V     2621440
+#define OFF_RBM        2752512
+#define OFF_RBP        2883584
+#define OFF_PMWT       3014656
+#define OFF_PMWTALT    3145728
+#define OFF_RBINT      3276800
+
+#define OFF_NYQUIST      0
+#define OFF_VAR_H_MAP    131072
+#define OFF_VAR_V_MAP    393216
+#define OFF_VAR_H_CHOICE 655360
+#define OFF_VAR_V_CHOICE 917504
+
+#define FLOAT_WS0_STRIDE 3407872
+#define FLOAT_WS1_STRIDE 3407872
+#define UINT_WS_STRIDE   1179648
+
+layout(std430, binding = 0) coherent buffer WsFloat0 { float f0[]; };
+layout(std430, binding = 1) coherent buffer WsFloat1 { float f1[]; };
+layout(std430, binding = 2) coherent buffer WsUint   { uint  u0[]; };
+layout(std430, binding = 4) readonly buffer AmazeTileGrid
+{
+    int uWidth;
+    int uHeight;
+    int uTilesX;
+    int uTileStartIdx;
+};
+
+#define F0(idx) f0[int(gl_GlobalInvocationID.z) * FLOAT_WS0_STRIDE + (idx)]
+#define F1(idx) f1[int(gl_GlobalInvocationID.z) * FLOAT_WS1_STRIDE + (idx)]
+#define U0(idx) u0[int(gl_GlobalInvocationID.z) * UINT_WS_STRIDE + (idx)]
+
+void getTileBounds(out int top, out int left, out int rr1, out int cc1)
+{
+    int globalTile = int(gl_GlobalInvocationID.z) + uTileStartIdx;
+    int tileY = globalTile / uTilesX;
+    int tileX = globalTile - tileY * uTilesX;
+    top = -16 + tileY * 480;
+    left = -16 + tileX * 480;
+    int bottom = min(top + TILE_SIZE, uHeight + 16);
+    int right = min(left + TILE_SIZE, uWidth + 16);
+    rr1 = bottom - top;
+    cc1 = right - left;
+}
+
+void getTileDims(out int rr1, out int cc1)
+{
+    int top, left;
+    getTileBounds(top, left, rr1, cc1);
+}
+
+int reflect_index(int value, int limit)
+{
+    if (value < 0) return -value;
+    if (value >= limit) return 2 * limit - value - 2;
+    return value;
+}
+
+int fc_rggb(int row, int col)
+{
+    int row2 = row & 1;
+    int col2 = col & 1;
+    if (row2 == 0 && col2 == 0) return 0;
+    if (row2 == 1 && col2 == 1) return 2;
+    return 1;
+}
+
+float sqr_f(float value) { return value * value; }
+
+float coerce_f(float x, float lo, float hi)
+{
+    return max(min(x, hi), lo);
+}
+
+float ulim_f(float a, float b, float c)
+{
+    return (b < c) ? coerce_f(a, b, c) : coerce_f(a, c, b);
+}
+
+float xdiv2f_probe(float value)
+{
+    uint u = floatBitsToUint(value);
+    if ((u & 0x7fffffffu) != 0u) u -= (1u << 23);
+    return uintBitsToFloat(u);
+}
+
+float xmul2f_probe(float value)
+{
+    uint u = floatBitsToUint(value);
+    if ((u & 0x7fffffffu) != 0u) u += (1u << 23);
+    return uintBitsToFloat(u);
+}
+
+float xdivf_probe(float value, int exponentDelta)
+{
+    uint u = floatBitsToUint(value);
+    if ((u & 0x7fffffffu) != 0u) u -= (uint(exponentDelta) << 23);
+    return uintBitsToFloat(u);
+}
+
+float double_twice_div_probe(float value, float denominator)
+{
+    return float((double(value) * 2.0) / double(denominator));
+}
+
+float gauss_odd(int index)
+{
+    if (index == 0) return 0.14659727707323927;
+    if (index == 1) return 0.103592713382435;
+    if (index == 2) return 0.0732036125103057;
+    return 0.0365543548389495;
+}
+
+float gauss_grad(int index)
+{
+    if (index == 0) return 0.07384411893421103;
+    if (index == 1) return 0.06207511968171489;
+    if (index == 2) return 0.0521818194747806;
+    if (index == 3) return 0.03687419286733595;
+    if (index == 4) return 0.03099732204057846;
+    return 0.018413194161458882;
+}
+
+float gquinc(int index)
+{
+    if (index == 0) return 0.169917;
+    if (index == 1) return 0.108947;
+    if (index == 2) return 0.069855;
+    return 0.0287182;
+}
+
+float gauss_seven(int index)
+{
+    return (index == 0) ? 0.13719494435797422 : 0.05640252782101291;
+}
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(std430, binding = 3) readonly buffer InputBayer16 { uint inBayer16[]; };
+uniform int uBlackLevel;
+uniform uvec2 uWbR; // the double's bits (low word first), unpacked with packDouble2x32
+uniform uvec2 uWbG;
+uniform uvec2 uWbB;
+void main()
+{
+    int uTop, uLeft, uRr1, uCc1;
+    getTileBounds(uTop, uLeft, uRr1, uCc1);
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr >= uRr1 || cc >= uCc1) return;
+
+    int row = reflect_index(uTop + rr, uHeight);
+    int col = reflect_index(uLeft + cc, uWidth);
+    int channel = fc_rggb(row, col);
+    double wb = (channel == 0) ? packDouble2x32(uWbR) : ((channel == 2) ? packDouble2x32(uWbB) : packDouble2x32(uWbG));
+    int srcIdx = row * uWidth + col;
+    uint union = inBayer16[uint(srcIdx) >> 1u];
+    uint rawU16 = (union >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
+    float normalized = float((double(rawU16) - double(uBlackLevel)) * wb) / 65535.0;
+    int idx = rr * TILE_SIZE + cc;
+    F0(OFF_CFA + idx) = normalized;
+    F0(OFF_RGBGREEN + idx) = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
+}

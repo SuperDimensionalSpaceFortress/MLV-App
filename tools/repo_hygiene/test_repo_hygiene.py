@@ -1137,7 +1137,7 @@ class RepoHygieneTests(unittest.TestCase):
         bridge_workflow = (ROOT / ".github" / "workflows" / "factory-bridge.yml").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(workflow.count('python-version-file: ".python-version"'), 11)
+        self.assertEqual(workflow.count('python-version-file: ".python-version"'), 12)
         self.assertEqual(bridge_workflow.count('python-version-file: ".python-version"'), 1)
         # The moved job retains the same locked dependency policy; count both
         # reviewed workflow surfaces so relocation cannot weaken its checks.
@@ -1294,6 +1294,7 @@ class RepoHygieneTests(unittest.TestCase):
             "windows-product-oracles": 5,
             "windows-gui-pilot": 60,
             "batch-compile": 30,
+            "glsl-offline-compile": 10,
         }
         jobs_text = workflow[workflow.index("\njobs:") :]
         # Exact equality on the parsed job-level value, not a substring: a step-level
@@ -1303,7 +1304,7 @@ class RepoHygieneTests(unittest.TestCase):
         expected_remote_uses = [
             ("actions/checkout", "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09", "v5"),
             ("actions/setup-python", "ece7cb06caefa5fff74198d8649806c4678c61a1", "v6"),
-        ] * 11 + [
+        ] * 12 + [
             ("actions/upload-artifact", "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", "v7"),
         ] * 3
         uses_entries = []
@@ -1342,7 +1343,7 @@ class RepoHygieneTests(unittest.TestCase):
             r"\s+persist-credentials: false\s*$",
             workflow,
         )
-        self.assertEqual(len(checkout_blocks), 11)
+        self.assertEqual(len(checkout_blocks), 12)
 
         aqt_steps = re.findall(
             r"(?ms)^      - name: Install Qt 6\.10\.2 \+ MinGW 13\.1\r?\n"
@@ -2733,8 +2734,10 @@ class RepoHygieneTests(unittest.TestCase):
             {
                 # WINDOWS-RELEASE-CUDA-DLL-PACKAGING-1: Windows.yml's cuda-backend job adds one
                 # checkout and one upload; its build job downloads that artifact (download v8).
-                ("actions/checkout", "v5"): 18,
-                ("actions/setup-python", "v6"): 16,
+                # GL-COMPUTE-GLSL-OFFLINE-STRICT-COMPILE-1: tests.yml's glsl-offline-compile job adds
+                # one checkout and one setup-python.
+                ("actions/checkout", "v5"): 19,
+                ("actions/setup-python", "v6"): 17,
                 ("actions/upload-artifact", "v7"): 14,
                 ("actions/download-artifact", "v8"): 1,
                 ("ConorMacBride/install-package", "v1"): 3,
