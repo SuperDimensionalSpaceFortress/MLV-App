@@ -4305,7 +4305,9 @@ function Write-LeaseBatchReceipt {
         cultureName = [Globalization.CultureInfo]::CurrentCulture.Name
     }
     try {
-        $line = (([pscustomobject]$rec) | ConvertTo-Json -Compress -Depth 6) -replace '[^\x20-\x7E]', '?'
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9: -creplace, so the line is printable ASCII before it is encoded (an ignore-case -replace kept U+0130, U+0131 and
+        # U+212A, which case-fold into the range, and only the ASCII encoding below turned them into '?')
+        $line = (([pscustomobject]$rec) | ConvertTo-Json -Compress -Depth 6) -creplace '[^\x20-\x7E]', '?'
         [System.IO.File]::AppendAllText((Join-Path $logs "lease-batch-$($Batch.token).jsonl"), $line + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
     }
     catch { }

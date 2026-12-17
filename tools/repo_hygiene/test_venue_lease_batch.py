@@ -2457,9 +2457,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual((got["state"], got["n"], got["readType"], got["readNotAfterReturn"]), ("FOUND", 1, "DateTime", True), got)
 
     @staticmethod
-    def _r5_other_job_oracle(why: str, tok: str) -> bool:
+    def _r5_other_job_oracle(why: str, tok: str, published: bool = True) -> bool:
         # the agent's identity rules on the LITERAL id (ultra-magnus-agent.ps1 Invoke-QueuedJob, Sync-LeaseBatchForJob, Get-LeaseBatchToken, Test-LeaseBatchCloseJobId): a
         # receipt the writer can produce for a gated job of another batch. Python's '$' matches before a final newline as .NET's does.
+        # r9: published=True is a line of today's agent (its default patterns published, en-US); published=False a line of an agent that predates the published patterns,
+        # whose job is one it classified gated under whatever override it ran (r8, adversary-35b95289.json A2): no light or stage rule applies to it
         if not why.startswith("job="):
             return False
         jid = why[4:]
@@ -2472,6 +2474,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             return False
         if re.match(r"^lease-batch-close-[A-Za-z0-9._-]*-lb[0-9a-f]{12}$", jid) is not None:
             return False
+        if not published:
+            return True
         # adversary-dcf55b69.json A2: Get-GateExemptClass with the agent's defaults: light (-match, ignoring case) or stage (case-sensitive, \z)
         if re.search(r"^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$", jid, re.IGNORECASE):
             return False
@@ -2501,11 +2505,17 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                      f"lease-batch-close-c-lb{tok}", "mix\u202842", "a" * 247, "a" * 248, "   ", "", f"leg-lb{tok}\n",
                      "venue-quiet-probe-caps-fixture", "dve-x-health", "\U0001F600" * 123, "\U0001F600" * 124):
             whys.append("job=" + edge)
-        want = [self._r5_other_job_oracle(w, tok) for w in whys]
+        # r9: each why twice, as today's agent writes it (its default patterns published, en-US) and as an agent that predates the published patterns writes it (r8 A2:
+        # no light or stage rule); r8 had left this test on the legacy line with the published-line oracle
+        modes = [True] * len(whys) + [False] * len(whys)
+        whys = whys + whys
+        want = [self._r5_other_job_oracle(w, tok, p) for w, p in zip(whys, modes)]
         self.assertGreater(sum(want), 60)
         self.assertGreater(len(want) - sum(want), 60)
+        self.assertTrue(any(x != self._r5_other_job_oracle(w, tok, True) for w, x in zip(whys, want)), "the legacy half must differ from the published half somewhere")
         lines = [json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job", "why": w,
-                             "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) for w in whys]
+                             "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **(agent_published_fields() if p else {})})
+                 for w, p in zip(whys, modes)]
         lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
         lf.write_text(json.dumps(lines), encoding="ascii")
         script = (
@@ -2518,11 +2528,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "  $res.Add($null -ne $ae -and (Get-LeaseAgentEndClass $ae) -ceq 'FOREIGN_JOB_IN_LEASE') }\n"
             "ConvertTo-Json -InputObject $res.ToArray() -Compress\n"
         )
-        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240)
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=480)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         got = json.loads(out.stdout)
         self.assertEqual(len(got), len(whys))
-        bad = [(w, g, x) for w, g, x in zip(whys, got, want) if g != x]
+        bad = [(w, p, g, x) for w, p, g, x in zip(whys, modes, got, want) if g != x]
         self.assertEqual(bad, [], f"{len(bad)} of {len(whys)} disagree with the agent-rule oracle")
 
     def test_foreign_job_admit_r5_adv11_a1_a_stop_of_a_replacement_lease_never_types_this_lease_end(self) -> None:
@@ -3201,6 +3211,80 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(got["cls"], {"upper": "", "lower": "light"}, got)
         self.assertEqual(json.loads(got["line"])["cultureName"], "tr-TR", got["line"])
         self.assertEqual(self._r6_classes({"tr": got["line"]}), {"tr": "FOREIGN_JOB_IN_LEASE"})
+
+    @staticmethod
+    def _r9_printable_oracle(s: str) -> str:
+        # the exact form a receipt line hands a text field back in: each UTF-16 code unit outside U+0000-U+007E, U+0085, U+2028 and U+2029 is '?' (ConvertTo-Json writes C0
+        # controls and those three as \u escapes, so they come back; every other unit outside printable ASCII is '?' on the line), whatever culture wrote or reads it
+        b = s.encode("utf-16-le", "surrogatepass")
+        units = [int.from_bytes(b[i:i + 2], "little") for i in range(0, len(b), 2)]
+        return "".join(chr(u) if u <= 0x7E or u in (0x85, 0x2028, 0x2029) else "?" for u in units)
+
+    def test_foreign_job_admit_r9_the_printable_rule_is_the_writers_under_every_culture_differential(self) -> None:
+        # r9 (the GREEN run on b7e4fb68: a1_invariant_dotted_capital read no evidence): ConvertTo-AgentReceiptPrintable used -replace, which ignores case under the RUNNER's
+        # culture, so a character that case-folds into the kept range (U+0130 to 'i' under en-US, U+0131 to 'I' under tr-TR, U+212A to 'k') kept its place where the writer's
+        # line holds '?'; the line's why then never equalled the printable form of its whyB64 and the agent's genuine other-job end for "MİX-render" was discarded.
+        # Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): generated whys go through the agent's OWN Write-LeaseBatchReceipt under four writer cultures and the runner's
+        # ConvertTo-AgentReceiptPrintable under three runner cultures, each against the exact oracle above, and every line the agent wrote reads back through the runner's
+        # Get-AgentReceiptWhy as its exact why under each runner culture.
+        import random
+        rnd = random.Random(20261217)
+        pool = list("aiIkKsSmx-=?. ") + ["İ", "ı", "K", "ſ", "Å", "é", "ß", "ẞ", "\u007f", "\u0085", " ", " ", "\t", "\n",
+                                          "\U0001F600"]
+        whys = ["job=MİX-render", "job=mıx-render", "job=Kelvin", "job=ſwap", "job=MIX-render"]
+        whys += ["job=" + "".join(rnd.choice(pool) for _ in range(rnd.randrange(1, 12))) for _ in range(120)]
+        want = [self._r9_printable_oracle(w) for w in whys]
+        # the generated set holds each case-folding character the bug kept, and plain-ASCII controls
+        for c in ("İ", "ı", "K", "ſ"):
+            self.assertTrue(any(c in w for w in whys), c)
+        self.assertTrue(any(w == x for w, x in zip(whys, want)))
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        wf = case / "whys.json"
+        wf.write_text(json.dumps(whys), encoding="ascii")
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        writer_cultures = ["en-US", "tr-TR", "az-Latn-AZ", ""]
+        reader_cultures = ["en-US", "tr-TR", ""]
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            f"{ps_parse_source(agent)}\n"
+            "foreach ($n in 'Write-LeaseBatchReceipt', 'ConvertTo-LeaseBatchReceiptB64') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }\n"
+            "$LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateExemptJobPattern = '\\Amix-'; $GateStageJobPattern = '^x\\z'\n"
+            f"$whys = @([IO.File]::ReadAllText('{psq(wf)}') | ConvertFrom-Json)\n"
+            "$l = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
+            "$out = [ordered]@{ writer = [ordered]@{}; printable = [ordered]@{}; exact = [ordered]@{} }; $k = 0\n"
+            f"foreach ($wc in {', '.join(repr(c) for c in writer_cultures)}) {{\n"
+            "  $k++; [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($wc)\n"
+            f"  $logs = Join-Path '{psq(case)}' \"w$k\"; $null = New-Item -ItemType Directory -Path $logs\n"
+            "  foreach ($w in $whys) { Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why $w -Stop $null }\n"
+            "  $out.writer[\"c$wc\"] = @([IO.File]::ReadAllLines((Join-Path $logs 'lease-batch-0123456789ab.jsonl'), [Text.Encoding]::ASCII)) }\n"
+            f"foreach ($rc in {', '.join(repr(c) for c in reader_cultures)}) {{\n"
+            "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($rc)\n"
+            "  $out.printable[\"c$rc\"] = @(foreach ($w in $whys) { [string](ConvertTo-AgentReceiptPrintable $w) })\n"
+            "  $ex = [ordered]@{}\n"
+            "  foreach ($wk in @($out.writer.Keys)) { $ex[$wk] = @(for ($i = 0; $i -lt $whys.Count; $i++) { $line = $out.writer[$wk][$i]; $r = Get-AgentReceiptWhy ($line | ConvertFrom-Json) $line;"
+            " [bool]($r.ok -and $r.exact -and [string]::Equals([string]$r.why, [string]$whys[$i], [StringComparison]::Ordinal)) }) }\n"
+            "  $out.exact[\"c$rc\"] = $ex }\n"
+            "$out | ConvertTo-Json -Compress -Depth 6 -EscapeHandling EscapeNonAscii\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=480)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        for wc in writer_cultures:
+            lines = got["writer"]["c" + wc]
+            self.assertEqual(len(lines), len(whys), wc)
+            recs = [json.loads(x) for x in lines]
+            self.assertEqual({r["cultureName"] for r in recs}, {wc}, wc)
+            bad = [(w, r["why"], x) for w, r, x in zip(whys, recs, want) if r["why"] != x]
+            self.assertEqual(bad, [], f"writer culture {wc!r}: {len(bad)} of {len(whys)} lines differ from the printable oracle")
+        for rc in reader_cultures:
+            bad = [(w, g, x) for w, g, x in zip(whys, got["printable"]["c" + rc], want) if g != x]
+            self.assertEqual(bad, [], f"runner culture {rc!r}: {len(bad)} of {len(whys)} ConvertTo-AgentReceiptPrintable results differ from the oracle")
+            for wc in writer_cultures:
+                ex = got["exact"]["c" + rc]["c" + wc]
+                bad = [w for w, e in zip(whys, ex) if not e]
+                self.assertEqual(bad, [], f"runner culture {rc!r}, writer culture {wc!r}: {len(bad)} of {len(whys)} lines do not read back as their exact why")
 
     def test_foreign_job_admit_r8_adv17_a3_a4_a5_each_value_is_one_the_batch_lease_writes(self) -> None:
         # adversary-35b95289.json A3: job-not-completed took any "pre-launch busy|holder-lost: <text>", and lease-ended took owner-mismatch and pending whys, which a batch

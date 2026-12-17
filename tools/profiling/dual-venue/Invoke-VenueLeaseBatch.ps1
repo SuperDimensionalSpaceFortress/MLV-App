@@ -2356,7 +2356,10 @@ function ConvertTo-AgentReceiptPrintable([string]$Text) {
     # ASCII becomes '?'). ConvertTo-Json writes a C0 control, U+0085, U+2028 and U+2029 as ASCII \uXXXX escapes (pwsh 7 and Windows PowerShell 5.1 alike), so those pass the
     # '?' rule and the JSON read returns them as they were; every other character outside U+0020-U+007E (DEL, Latin-1, a surrogate half, ...) reads back as '?'.
     # r7 pass 15 (adversary-12aebb2e.json A1): U+2028 and U+2029 are built from their code points, so this script stays ASCII
-    $Text -replace ('[^\x00-\x7E\x85' + [char]0x2028 + [char]0x2029 + ']'), '?'
+    # r9: -creplace, never -replace: -replace ignores case under the runner's culture, so a character that case-folds into the kept range (U+0130 to 'i' under en-US, U+0131
+    # to 'I' under tr-TR, the Kelvin sign U+212A to 'k') was kept, and the line's why ("job=M?X-render") never equalled the printable form of its whyB64 ("job=M<U+0130>X-render").
+    # The writer's line holds '?' for each such character (its ASCII encoding writes one for any code unit its -replace kept), whatever its culture.
+    $Text -creplace ('[^\x00-\x7E\x85' + [char]0x2028 + [char]0x2029 + ']'), '?'
 }
 
 function Test-AgentNumberText([string]$Text, [string]$Kind) {
@@ -2686,7 +2689,8 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     $f = @{}; foreach ($k in 'endReason', 'why', 'heldSec', 'wrapperRc', 'releaseRc', 'endedUtc') { $f[$k] = ([string]$Ae.$k) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' }
     # r7 pass 15 (adversary-12aebb2e.json A7): the why printed is the line's, where the writer's '?' stands for any non-ASCII character, so "caf?" names cafe-acute and
     # cafe-grave alike; when the agent wrote its exact why (whyB64, the text the record was judged by) that is printed too, so the event names the one job it decoded
-    if ((Test-AgentWhyExact $Ae) -and $Ae.whyB64 -is [string]) { $f['why'] = "$($f['why']) (whyB64=$(([string]$Ae.whyB64) -replace '[^A-Za-z0-9+/=]', '?'))" }
+    # r9: -creplace (an ignore-case class keeps U+212A, the Kelvin sign, as 'k'), so only the base64 alphabet is printed
+    if ((Test-AgentWhyExact $Ae) -and $Ae.whyB64 -is [string]) { $f['why'] = "$($f['why']) (whyB64=$(([string]$Ae.whyB64) -creplace '[^A-Za-z0-9+/=]', '?'))" }
     # adversary-3bfddea5.json A8: a whole Int32 exit code, as Stop-QuietLease's $p.ExitCode writes it (\z: no trailing newline; TryParse: no 2147483648)
     $wrc = 0
     # r7 pass 15 (adversary-12aebb2e.json A4): and the writer's own text for it ([string]$Stop.rc: no "000", "-0" or "+0"), Test-AgentNumberText
