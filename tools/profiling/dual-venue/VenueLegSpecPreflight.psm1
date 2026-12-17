@@ -132,6 +132,18 @@ public static class VenueLegSpecNative {
             if (pause > 0) { System.Threading.Thread.Sleep(pause); }
         }
     }
+    // r11 (adversary ed221746 A2): offline test seam only, 0 in production: a judgement on a thread that is NOT a pool thread (the caller's) pauses this long between
+    // its clock readings, once, after TestJudgeSampleSkip such judgements were let through unpaused, so test_venue_chain_runner.py can deschedule the caller's FINAL
+    // judgement (after its wait saw the read complete) between two of its readings
+    public static int TestJudgeSamplePauseMs;
+    public static int TestJudgeSampleSkip;
+    static void PauseBetweenJudgeSamples() {
+        if (TestJudgeSamplePauseMs > 0 && !System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
+            if (System.Threading.Interlocked.Decrement(ref TestJudgeSampleSkip) >= 0) { return; }
+            int pause = System.Threading.Interlocked.Exchange(ref TestJudgeSamplePauseMs, 0);
+            if (pause > 0) { System.Threading.Thread.Sleep(pause); }
+        }
+    }
     public static int BoundLeftMs(long capMs, long elapsedMs, long notAfterTicks, long nowTicks, long monoEnd, long monoNow, long monoFrequency, out bool wallSeen) {
         wallSeen = notAfterTicks > 0 && nowTicks >= notAfterTicks;
         if (wallSeen || elapsedMs >= capMs || (monoEnd > 0 && monoNow >= monoEnd)) { return 0; }
@@ -173,6 +185,7 @@ public static class VenueLegSpecNative {
             // r11 (adversary 48f3d56a A5 sibling): the monotonic readings first, the wall clock LAST (arguments are evaluated left to right, and the monotonic timestamp
             // used to be read after the wall clock), so a judge descheduled between its readings never labels a wall-stopped bound from a stale wall sample
             long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
+            PauseBetweenJudgeSamples();
             return BoundLeftMs(capMs, sw.ElapsedMilliseconds, notAfter, DateTime.UtcNow.Ticks, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
         }
         // r8 (adversary d91632bc A1): the judgement and its latch, never an unbounded lock on the gate (a holder paused inside its judgement would hold the caller past

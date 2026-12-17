@@ -2194,6 +2194,72 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             self.assertEqual(got["move"]["hook"], "REFUSED", got["move"])
             self.assertEqual(got["move"]["shas"], [hashed], got["move"])
 
+    def test_vpgvp1_r11_ed221746_a3_a_junctioned_root_re_pointed_after_the_hash_never_passes(self) -> None:
+        """adversary pass ed221746 A3 (introduced by r11's no-follow hold): OpenNoFollow judged and held only the components BELOW the root, so a checkout reached
+        through a junction (the root itself, or a folder above it) re-pointed after the hash sent the generator's load by name into another checkout. Every component
+        from the volume root down is now opened without following a link, refused when it is a reparse point, and held. Rows: the root is a junction re-pointed to
+        another checkout by the offline seam $script:VenueContractAfterHashHook (refused, or the bytes hashed are the bytes now at the name), a root junction left in
+        place (refused), and a plain root (held and hashed)."""
+        out = {}
+        for case in ("repoint", "junction", "plain"):
+            base = self.case / f"r11-a3-{case}"
+            for name, text in (("A", b"# checkout A\n"), ("B", b"# checkout B\n")):
+                (base / name / "sub").mkdir(parents=True)
+                (base / name / "sub" / "gen.ps1").write_bytes(text)
+            out[case] = base
+        hashed = hashlib.sha256(b"# checkout A\n").hexdigest()
+        body = "$o = [ordered]@{}; $m = Get-Module VenueLegSpecPreflight; "
+        for case, base in out.items():
+            root = base / ("A" if case == "plain" else "J")
+            if case != "plain":
+                body += f"[void](New-Item -ItemType Junction -Path '{root}' -Target '{base / 'A'}'); "
+            hook = (f"{{ try {{ [IO.Directory]::Delete('{root}'); [void](New-Item -ItemType Junction -Path '{root}' -Target '{base / 'B'}'); $global:R11A3 = 'REPOINTED' }} "
+                    "catch { $global:R11A3 = 'REFUSED' } }") if case == "repoint" else "$null"
+            path = root / "sub" / "gen.ps1"
+            body += (f"$global:R11A3 = 'NONE'; & $m {{ param($h) $script:VenueContractAfterHashHook = $h }} {hook}; "
+                     f"try {{ $r = Lock-VenueGeneratorContract -Paths @('{path}') -RepoRoot '{root}' }} finally {{ & $m {{ $script:VenueContractAfterHashHook = $null }} }}; "
+                     f"$now = try {{ $s = [IO.FileStream]::new('{path}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); "
+                     "try { ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() } } catch { 'UNREADABLE' }; "
+                     "foreach ($l in $r.locks) { $l.Dispose() }; "
+                     f"$o['{case}'] = [ordered]@{{ shas = @($r.shas); now = $now; hook = $global:R11A3 }}; ")
+        body += "[pscustomobject]$o | ConvertTo-Json -Compress -Depth 4"
+        got = self.preflight(body)
+        rp = got["repoint"]
+        with self.subTest(case="repoint"):
+            self.assertTrue(len(rp["shas"]) == 0 or rp["shas"] == [rp["now"]],
+                            f"a root junction re-pointed after the hash passed: hashed {rp['shas']}, the name now reads {rp['now']} ({rp['hook']})")
+        with self.subTest(case="junction"):
+            self.assertEqual(got["junction"]["shas"], [], got["junction"])
+        with self.subTest(case="plain"):
+            self.assertEqual(got["plain"]["shas"], [hashed], got["plain"])
+
+    def test_vpgvp1_r11_ed221746_a2_a_final_judgement_never_answers_ok_from_a_stale_monotonic_reading(self) -> None:
+        """adversary pass ed221746 A2 (introduced by r11's reorder): Judge read the monotonic timestamp FIRST, so a caller descheduled inside its final judgement
+        (after its wait saw the read complete) judged the absolute monotonic end on a reading older than the pause and answered OK past that end. The monotonic
+        readings are now taken LAST (after the wall clock), and a bound judged over re-reads the wall clock only to label it. The pause is the native offline seam
+        TestJudgeSamplePauseMs on the caller's thread, after TestJudgeSampleSkip=1 (the wait's own judgement) is let through: so it lands in the final Over().
+        Swept: the pause 0, 150, 300, 600 ms x the monotonic end 100 and 200 ms away (cap 30 s, no wall end), after one warm-up read: a pause at least 50 ms past
+        the end is TIMEOUT (not the wall's); an unpaused read is OK."""
+        p = self.case / "r11-ed221746-a2.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, end) for end in (100, 200) for pause in (0, 150, 300, 600)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); $f = [Diagnostics.Stopwatch]::Frequency; "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {end})" for pause, end in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestJudgeSampleSkip = 1; $T::TestJudgeSamplePauseMs = [int]$row[0]; "
+                "$me = [Diagnostics.Stopwatch]::GetTimestamp() + [long]($f * [int]$row[1] / 1000.0); "
+                f"$rc = $T::ReadWithin('{p}', 0, 30000, [long]0, $me, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestJudgeSamplePauseMs = 0; $T::TestJudgeSampleSkip = 0; $o.Add(@($rc, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, end), (rc, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, mono_end_ms=end):
+                if pause >= end + 50:
+                    self.assertEqual(rc, 2, "a read whose final judgement was paused past its monotonic end answered OK")
+                    self.assertFalse(wall, "a monotonic-end timeout was labelled the wall end's")
+                elif pause == 0:
+                    self.assertEqual(rc, 0, "an unpaused read was not OK")
+
     def test_vpgvp1_r4_p7_a7_a8_bytes_only_mode_adds_no_generator_rule_and_every_bound_kind_resolves(self) -> None:
         """r4 adversary pass 7 A7: -NoGeneratorContract (the content guard's mode for changed bytes) still ran this card's argument build and combination rules, so a spec
         changed only by generatorArgs.qualityMode 'hq' on cuda was LEG_SPEC_INVALID (DUAL_VENUE_QUALITY_MODE_CPU_ONLY) where the base answered SPEC_CHANGED_AFTER_PREFLIGHT.
