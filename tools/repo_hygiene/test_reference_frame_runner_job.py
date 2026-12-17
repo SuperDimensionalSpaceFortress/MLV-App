@@ -1071,6 +1071,70 @@ class GeneratorTests(_GeneratorCase):
                 self.assertEqual((lines.get("OBJ_STARTFRAME_INT"), lines.get("OBJ_FILES"), lines.get("OBJ_FILE0")), ("True", "2", "capture-reference-frame.ps1"), proc.stdout)
                 self.assertIn(f"$JobId = '{lines.get('OBJ_JOBID')}'", out.read_text(encoding="utf-8"))
 
+    def test_the_isolated_run_keeps_the_public_contract_of_an_in_process_run(self) -> None:
+        # adversary pass-17 on 5cdbc92f, the isolation's own contract, each case its finding's own input:
+        # A1: a direct CLI run with the child marker set (to anything) still prints the public RESULT line and exits 0;
+        # A2: a relative -RepoRoot resolves from the caller's PowerShell location, not the process working directory;
+        # A3: a caller's $PSDefaultParameterValues for the generator's own parameters is refused, typed, never forwarded as if the caller had passed it.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        out = self.tmp / "contract-a1-marker.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)],
+                    env={**env, "MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-17 A1: a public run with the marker set printed no RESULT line")
+        self.assertTrue(out.exists())
+        out = self.tmp / "contract-a2-relative.job.ps1"
+        command = (f"Push-Location -LiteralPath {_q(str(self.repo / 'tools'))}; "
+                   f"$lines = @(& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot '..' -OutFile {_q(str(out))}); "
+                   "Write-Output \"CODE=$LASTEXITCODE\"; $lines | ForEach-Object { [string]$_ }")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("CODE=0", proc.stdout, "adversary pass-17 A2: a relative -RepoRoot did not resolve from the caller's location: " + proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+        for label, defaults in (("adversary-pass17-A3", "$PSDefaultParameterValues['*:GpuPlaybackRecon'] = 'on'; $PSDefaultParameterValues['*:Seconds'] = 3600; "),
+                                ("by-script-name", "$PSDefaultParameterValues['reference-frame-runner-*.ps1:AgentRoot'] = 'C:\\elsewhere'; ")):
+            with self.subTest(label=label):
+                out = self.tmp / f"contract-{label}.job.ps1"
+                command = (f"{defaults}$lines = @(& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} "
+                           f"-RepoRoot {_q(str(self.repo))} -OutFile {_q(str(out))}); Write-Output \"CODE=$LASTEXITCODE\"; $lines | ForEach-Object {{ [string]$_ }}")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout, proc.stdout + proc.stderr)
+                self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS", proc.stdout)
+                self.assertFalse(out.exists())
+
+    def test_a_generator_file_replaced_before_its_child_starts_is_a_typed_refusal(self) -> None:
+        # adversary pass-17 A5 on 5cdbc92f, its own input: the generator file was replaced (with the base generator) after the caller's session loaded it and
+        # before the child started, so the child ran other code, and the session threw untyped. The child now runs as the child only when the marker carries
+        # the sha256 of the text the session LOADED and its own loaded text has that hash, and the session accepts only an emitted record that names that hash:
+        # anything else is the typed refusal REFERENCE_FRAME_GENERATOR_CHANGED.
+        clone = self.tmp / "replaced-generator-clone"
+        if not clone.exists():
+            _GeneratorCase.clone_fixture_repo(clone, self.head)
+        generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
+        generator.write_bytes(GENERATOR.read_bytes())  # the generator under test, whatever the clone's commit holds
+        base_text = _git("show", "e538cbe13aa279c761323d2d0f3d0fdf6472a366:tools/profiling/bachelor/reference-frame-runner-job.ps1")
+        out = self.tmp / "replaced-generator.job.ps1"
+        # A line breakpoint (a test-harness hook, with an action and no break) on the session's own Process.Start line replaces the file exactly between the
+        # session's load and the child's start; the child then reads the replacement.
+        start_line = next(number for number, line in enumerate(generator.read_text(encoding="utf-8").splitlines(), 1)
+                          if "[System.Diagnostics.Process]::Start($childStart)" in line)
+        base_copy = self.tmp / "replaced-generator-base.ps1.bytes"
+        base_copy.write_bytes(base_text)
+        command = (f"$global:target = {_q(str(generator))}; $global:bytes = [IO.File]::ReadAllBytes({_q(str(base_copy))}); $global:replaced = $false; "
+                   f"$null = Set-PSBreakpoint -Script $global:target -Line {start_line} -Action {{ if (-not $global:replaced) {{ [IO.File]::WriteAllBytes($global:target, $global:bytes); $global:replaced = $true }} }}; "
+                   f"$lines = @(try {{ & $global:target -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} -OutFile {_q(str(out))} "
+                   "| ForEach-Object { [string]$_ } } catch { 'THREW ' + $_.Exception.Message }); "
+                   "Write-Output \"REPLACED=$global:replaced\"; $lines")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("REPLACED=True", proc.stdout, "control: no child process was seen, so this case proves nothing: " + proc.stdout + proc.stderr)
+        self.assertEqual(generator.read_bytes(), base_text)
+        self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "the session forwarded a result its child's other code produced")
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
+
     def test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command(self) -> None:
         # r7, the class of adversary pass-15 A1 and pass-16 A1/A2: any command the generator looks up in the caller's session can be the caller's function, alias
         # or default. Everything before the ISOLATION (end) marker (the part a caller's session runs) is language and .NET calls only: no CommandAst at all.
@@ -1113,6 +1177,38 @@ class GeneratorTests(_GeneratorCase):
         self.assertNotEqual(os.path.normcase(os.path.basename(selected)), "py.exe", proc.stdout)
         expected = subprocess.run([launcher, "-3", "-I", "-S", "-c", "import sys; print(sys.executable)"], capture_output=True, text=True, env=env).stdout.strip()
         self.assertEqual(os.path.normcase(selected), os.path.normcase(expected))
+
+    def test_the_interpreter_the_launcher_selects_is_read_exactly_whatever_its_path_holds(self) -> None:
+        # adversary pass-17 A4 on 5cdbc92f, its own input: the launcher's answer was read as native text, which PowerShell decodes with the console's code page,
+        # so an interpreter under C:\Users\José\... came back as another path and a working Python was refused (REFERENCE_FRAME_NO_PYTHON). The interpreter now
+        # prints its path as the hex of its UTF-8 bytes (ASCII), decoded exactly. Driven with a venv under a directory named with an e-acute, whose own
+        # launcher stand-in (a py.cmd beside its python.exe, ASCII text only: it drops the -3 and runs %~dp0python.exe) the function's application lookup finds.
+        venv = self.tmp / "venv-Jos\u00e9"
+        if not (venv / "Scripts" / "python.exe").exists():
+            subprocess.run([*_generator_python(), "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
+        stand_in = venv / "Scripts" / "py.cmd"
+        stand_in.write_text('@"%~dp0python.exe" %2 %3 %4 %5 %6 %7 %8 %9\r\n', encoding="ascii")
+        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(GENERATOR)) + ", [ref]$null, [ref]$null); "
+                   "$f = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Resolve-ReferenceFramePython' }, $true); "
+                   "function Stop-Refused([string]$Code) { [Console]::Out.WriteLine(\"REFUSED=$Code\"); exit 21 }; "
+                   f"$standIn = [pscustomobject]@{{ Source = {_q(str(stand_in))} }}; "
+                   "function Get-Command { param([string]$Name, $CommandType, $ErrorAction) if ($Name -ceq 'py.exe') { return $standIn }; return $null }; "
+                   "Invoke-Expression $f.Extent.Text; $r = @(Resolve-ReferenceFramePython); "
+                   "Write-Output ('COUNT=' + $r.Count); if ($r.Count -ge 1) { Write-Output ('HEX=' + [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes([string]$r[0]))) }")
+        # control: the stand-in starts the venv's interpreter, which reports the non-ASCII path, so a refusal below is the reading, not the stand-in
+        control = subprocess.run(["cmd.exe", "/c", str(stand_in), "-3", "-I", "-S", "-c", "import sys; print(sys.executable.encode('utf-8').hex())"], capture_output=True, text=True)
+        self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+        self.assertIn("José", bytes.fromhex(control.stdout.strip()).decode("utf-8"), "control: the stand-in did not start the venv's interpreter")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
+        self.assertNotIn("REFUSED=", proc.stdout, "adversary pass-17 A4: a working interpreter under a non-ASCII path was refused: " + proc.stdout)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line}
+        self.assertEqual(lines.get("COUNT"), "1", proc.stdout)
+        selected = bytes.fromhex(lines["HEX"]).decode("utf-8")
+        actual = subprocess.run([str(venv / "Scripts" / "python.exe"), "-I", "-S", "-c", "import sys; print(sys.executable.encode('utf-8').hex())"],
+                                capture_output=True, text=True).stdout.strip()
+        self.assertEqual(selected, bytes.fromhex(actual).decode("utf-8"))
+        self.assertIn("Jos\u00e9", selected)
 
     def test_a_startup_module_in_the_interpreters_own_site_packages_never_runs_in_the_generators_python(self) -> None:
         # adversary pass-14 A2 on 9a632fbb, its own input: -I does not turn site initialisation off, so a sitecustomize.py in the site-packages of a virtual
