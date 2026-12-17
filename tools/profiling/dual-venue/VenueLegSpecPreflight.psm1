@@ -115,6 +115,8 @@ public static class VenueLegSpecNative {
     // that started after its caller gave up
     public static int TestAfterJudgePauseMs;
     public static int TestSpecOpens;
+    // r10 (adversary 48f3d56a A1): offline test seam only, 0 in production (Bound.PauseAfterGiveUpLatch)
+    public static int TestAfterLatchPauseMs;
     public static int BoundLeftMs(long capMs, long elapsedMs, long notAfterTicks, long nowTicks, long monoEnd, long monoNow, long monoFrequency, out bool wallSeen) {
         wallSeen = notAfterTicks > 0 && nowTicks >= notAfterTicks;
         if (wallSeen || elapsedMs >= capMs || (monoEnd > 0 && monoNow >= monoEnd)) { return 0; }
@@ -176,9 +178,17 @@ public static class VenueLegSpecNative {
             }
             if (expired || abandoned) { return 0; }
             left = Judge(out wall);
-            if (left <= 0) { Latch(wall); abandoned = true; }
+            if (left <= 0) { Latch(wall); PauseAfterGiveUpLatch(); abandoned = true; }
             if (left > 0) { PauseAfterLiveJudgement(); }
             return left;
+        }
+        // r10 (adversary 48f3d56a A1): offline test seam only, 0 in production: the next give-up on a thread that is NOT a pool thread (the caller's wait) pauses this long
+        // between its latch (first) and its sticky flag (abandoned), once, so test_venue_chain_runner.py can resume a worker inside that window
+        static void PauseAfterGiveUpLatch() {
+            if (TestAfterLatchPauseMs > 0 && !System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
+                int pause = System.Threading.Interlocked.Exchange(ref TestAfterLatchPauseMs, 0);
+                if (pause > 0) { System.Threading.Thread.Sleep(pause); }
+            }
         }
         // r9 (adversary 1da91301 A1): a live answer of JudgeAndLatch is a remainder READ BEFORE its caller acts on it, and a worker can be descheduled between its last
         // give-up check and that act for as long as the scheduler likes, while its caller gives up (abandoned) and returns TIMEOUT. So a live judgement counts only when

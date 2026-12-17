@@ -2619,6 +2619,82 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 elif pause == 0:
                     self.assertEqual((rc, opens), (0, 1), "an unpaused read did not read the file once")
 
+    def test_vpgvp1_r10_48f3d56a_a1_a_worker_resumed_between_a_give_ups_latch_and_its_flag_opens_nothing(self) -> None:
+        """adversary pass 48f3d56a A1 (introduced by r10's latch): the caller's gate-miss give-up published its latch (first) by compare-and-swap BEFORE it wrote
+        `abandoned`, and the worker's re-read after a live judgement (Latched()) read only the two flags, so a worker resumed between the latch and the flag opened the spec
+        after the end was latched. Latched() now reads the latch itself. Seams (0 in production): TestAfterJudgePauseMs holds the worker after its live judgement (inside the
+        gate, so the caller misses it), TestAfterLatchPauseMs holds the caller between its latch and its flag. Swept on the bound 50 ms (wall end 10 s away): the worker
+        pause 100, 200, 300 ms x the caller pause 400, 700 ms (every worker pause ends inside the caller's window): TIMEOUT (the cap's) with NO open; the unpaused control
+        reads the file once."""
+        p = self.case / "r10-48f3d56a-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(w, c) for c in (400, 700) for w in (100, 200, 300)] + [(0, 0)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({w}, {c})" for w, c in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSpecOpens = 0; $T::TestAfterJudgePauseMs = [int]$row[0]; $T::TestAfterLatchPauseMs = [int]$row[1]; "
+                f"$rc = $T::ReadWithin('{p}', 0, 50, [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestAfterJudgePauseMs = 0; $T::TestAfterLatchPauseMs = 0; [Threading.Thread]::Sleep(500); "
+                "$o.Add(@($rc, $w, $T::TestSpecOpens)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (wp, cp), (rc, wall, opens) in zip(rows, got):
+            with self.subTest(worker_pause_ms=wp, caller_pause_ms=cp):
+                if cp:
+                    self.assertEqual(rc, 2, "a read whose caller gave up was not a timeout")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+                    self.assertEqual(opens, 0, "the worker opened the spec after its caller had latched the end")
+                else:
+                    self.assertEqual((rc, opens), (0, 1), "an unpaused read did not read the file once")
+
+    R10_A2_TWO_RUNSPACES_PS = r"""
+param([string]$Src, [string]$Mod, [string]$ModB, [string]$Spec, [string]$Out)
+$ErrorActionPreference = 'Stop'
+Import-Module $Mod -DisableNameChecking
+# the lease batch's reader body, lifted as the batch defines it
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Read-SpecBytesWithin' }, $true)
+. ([scriptblock]::Create($f.Extent.Text))
+$res = [ordered]@{ before = [string](Read-SpecBytesWithin $Spec 5.0).state }
+# ANOTHER build of the module imported in a second runspace of this process (its reader answers FAILED 'fixture-B')
+$ps = [powershell]::Create()
+[void]$ps.AddScript("Import-Module '$ModB' -DisableNameChecking; 'imported'")
+$res['b'] = [string]@($ps.Invoke())[0]
+$res['bErrors'] = [string]($ps.Streams.Error -join ' ')
+$ps.Dispose()
+$r = Read-SpecBytesWithin $Spec 5.0
+$res['after'] = [string]$r.state
+$res['afterError'] = [string]$r.error
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Compress -InputObject $res))
+"""
+
+    def test_vpgvp1_r10_48f3d56a_a2_another_runspaces_module_build_never_answers_this_batchs_read(self) -> None:
+        """adversary pass 48f3d56a A2 (introduced by r10's process-wide slot): the lease batch's lifted reader took the native type from one AppDomain slot that every
+        import of the module set, so a second build imported in another runspace of the same process replaced it and this batch read through that build's ReadWithin. The
+        reader now takes the type its own session's module compiled (the batch's variable, which the claim-guard worker receives by value, else the session's
+        Get-VenueLegSpecNativeType), never a process-wide slot. A copy of the module whose eight-argument ReadWithin answers FAILED 'fixture-B' is imported in a second
+        runspace between two reads of a valid spec: both read OK."""
+        spec = self.case / "r10-a2-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        bdir = self.case / "r10-a2-build-b"
+        bdir.mkdir()
+        src = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        anchor = ("bool byWall;\n        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, monoEndTimestamp, out bytes, out error, out identity, out byWall);")
+        self.assertIn(anchor, src, "the eight-argument ReadWithin this fixture replaces is gone")
+        (bdir / "VenueLegSpecPreflight.psm1").write_text(src.replace(anchor, 'bytes = null; error = "fixture-B"; identity = null; return 1;'), encoding="utf-8")
+        (bdir / "DualVenueRunner.psm1").write_bytes((DV / "DualVenueRunner.psm1").read_bytes())
+        script = self.case / "r10-a2.ps1"
+        script.write_text(self.R10_A2_TWO_RUNSPACES_PS, encoding="utf-8")
+        out = self.case / "r10-a2-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-ModB", str(bdir / "VenueLegSpecPreflight.psm1"), "-Spec", str(spec), "-Out", str(out)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(got.get("b"), "imported", got)
+        self.assertEqual(got.get("before"), "OK", got)
+        self.assertEqual(got.get("after"), "OK", f"the batch read through another runspace's module build: {got}")
+
     R9_A3_STALE_TYPE_PS = r"""
 param([string]$Src, [string]$Mod, [string]$Spec, [string]$Dir, [string]$Out)
 $ErrorActionPreference = 'Stop'
