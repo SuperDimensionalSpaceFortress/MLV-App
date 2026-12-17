@@ -113,14 +113,22 @@ elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != H
 function Enter-BuildPackageLock {
     param([Parameter(Mandatory = $true)][string]$DestPath)
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)
-    $full = [IO.Path]::GetFullPath($full)
-    try {
-        $resolved = (& py -3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" $full 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($resolved)) {
-            $full = $resolved.Trim()
-        }
-    } catch {}
-    $full = $full.TrimEnd('\', '/')
+    $full = [IO.Path]::GetFullPath($full).TrimEnd('\', '/')
+    $suffix = [System.Collections.Generic.List[string]]::new()
+    $cur = $full
+    while ($cur -and -not (Test-Path -LiteralPath $cur)) {
+        $parent = [IO.Path]::GetDirectoryName($cur)
+        if (-not $parent -or $parent -eq $cur) { break }
+        $suffix.Insert(0, [IO.Path]::GetFileName($cur))
+        $cur = $parent
+    }
+    if ($cur -and (Test-Path -LiteralPath $cur)) {
+        $info = [IO.DirectoryInfo]::new($cur)
+        $target = $info.ResolveLinkTarget($true)
+        if ($null -ne $target) { $cur = $target.FullName.TrimEnd('\', '/') }
+    }
+    foreach ($part in $suffix) { $cur = [IO.Path]::Combine($cur, $part) }
+    $full = [IO.Path]::GetFullPath($cur).TrimEnd('\', '/')
     if ($full -match '^[A-Za-z]:$') { $full += '\' }
     $destBytes = [Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant())
     $destHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($destBytes)).Replace('-', '').Substring(0, 16)

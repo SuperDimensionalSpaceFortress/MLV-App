@@ -99,7 +99,7 @@ $manifest = @{ deploy = $deploy }
             build = (ROOT / "tools/build-release.ps1").read_text()
             self.assertLess(build.index("Install-QtProfilePlatform.ps1"),
                             build.index("Start-Process -FilePath $destExe"))
-            self.assertIn("os.path.realpath", build)
+            self.assertIn("ResolveLinkTarget", build)
             if os.name == "nt":
                 real_root = Path(tmp) / "real-out"
                 real_root.mkdir()
