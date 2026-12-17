@@ -32,7 +32,7 @@ NON-PROMISES:
   is not spelled on one source line, and a command assembled from variables or one joined string,
   are not seen). A script that does not parse cannot be tokenized and fails as could-not-check. Test files are not scanned. A call that
   needs no path text (exit code, emptiness, a count) is listed in GIT_PATHLIST_ALLOW with its
-  reason; git_paths() in tools/coordination/doctrine_outbox.py adds -z itself. Every ls-tree
+  reason; git_paths() and git_paths_committed() in tools/coordination/doctrine_outbox.py add -z themselves. Every ls-tree
   form (long form `ls-tree -r` included; only --object-only is exempt) and `status --short|-s|-sb`
   count, as well as --name-only, --name-status and --porcelain.
   Under tools/repo_hygiene/ and for the Python files directly under tools/ (CHECK-DOC-SIZE-UTF8-1;
@@ -96,6 +96,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -426,8 +427,50 @@ def _git_pathlist_safe(tokens: set[str]) -> bool:
 
 
 _PS_TOKEN = re.compile(r"--?[\w=.:-]+|[\w=.:-]+")
-# Calls to these helpers add `-z` themselves (tools/coordination/doctrine_outbox.py git_paths).
-_GIT_PATHLIST_HELPERS = frozenset(("git_paths",))
+# Calls to these helpers add `-z` themselves (tools/coordination/doctrine_outbox.py git_paths, and
+# git_paths_committed, its replace-refs-ignored twin: both insert -z right after the subcommand).
+_GIT_PATHLIST_HELPERS = frozenset(("git_paths", "git_paths_committed"))
+
+
+_HELPER_HOME = "tools/coordination/doctrine_outbox.py"
+
+
+_HELPER_MODULE = "tools.coordination.doctrine_outbox"
+
+
+def _holds_name(node: ast.AST, name: str) -> bool:
+    """Whether ANY field of this one node holds `name` as a string (whole, or as one part of a dotted name)."""
+    for _field, value in ast.iter_fields(node):
+        for part in value if isinstance(value, list) else [value]:
+            if isinstance(part, str) and name in part.split("."):
+                return True
+    return False
+
+
+def _exempt_helper_names(tree: ast.Module, rel: str) -> set[str]:
+    """The helper names (_GIT_PATHLIST_HELPERS) whose calls in `rel` are calls of the real helper. A closed rule, not a list
+    of the ways Python can bind a name (a list of eight missed the ninth, adversary A1 of adversary-ec5df448.json): the name
+    must be bound by exactly one plain top-level statement (its undecorated def in _HELPER_HOME; elsewhere `from
+    tools.coordination.doctrine_outbox import <name>` with no alias), and every other node of the file that holds the name in
+    ANY field must be a plain load in a call position. A star import could bind anything, so it removes every exemption.
+    A name spelled only at run time (exec, a built string) is not seen, as with the rest of this scan."""
+    nodes = list(ast.walk(tree))
+    if any(isinstance(node, ast.alias) and node.name == "*" for node in nodes):
+        return set()
+    called = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
+    exempt: set[str] = set()
+    for name in _GIT_PATHLIST_HELPERS:
+        if rel == _HELPER_HOME:
+            bindings: list[ast.AST] = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef)
+                                       and stmt.name == name and not stmt.decorator_list]
+        else:
+            bindings = [alias for stmt in tree.body if isinstance(stmt, ast.ImportFrom) and stmt.module == _HELPER_MODULE
+                        and stmt.level == 0 for alias in stmt.names if alias.name == name and alias.asname is None]
+        mentions = [node for node in nodes if _holds_name(node, name) and not (
+            isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) in called)]
+        if len(bindings) == 1 and len(mentions) == 1 and mentions[0] is bindings[0]:
+            exempt.add(name)
+    return exempt
 
 
 _PS_NEWLINE = re.compile(r"\r\n|\n|\r")
@@ -489,11 +532,12 @@ def scan_git_pathlist(root: Path, rel_paths: list[str]) -> list[tuple[Violation,
                 tree = ast.parse(text)
             except SyntaxError as exc:
                 raise CouldNotCheck(f"{rel} does not parse as Python: {exc}") from exc
+            exempt = _exempt_helper_names(tree, rel)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.List, ast.Tuple)):
                     parts = node.elts
                 elif isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Name) and node.func.id in _GIT_PATHLIST_HELPERS:
+                    if isinstance(node.func, ast.Name) and node.func.id in exempt:
                         continue
                     parts = node.args
                 else:
@@ -877,11 +921,13 @@ FIXTURES: dict[str, dict[str, dict[str, str]]] = {
         },
         "green": {
             "tools/a.py": "import subprocess\n"
+                          "from tools.coordination.doctrine_outbox import git_paths, git_paths_committed\n"
                           "def f(repo):\n"
                           "    subprocess.run(['git', '-C', repo, 'ls-files', '-z'])\n"
                           "    subprocess.run(['git', '-c', 'core.quotepath=false', 'diff-tree', '--name-only', '-r', 'HEAD'])\n"
                           "    git(repo, 'diff', '--name-only', '-z', 'a', 'b')\n"
                           "    git_paths(repo, 'ls-tree', '-r', '--name-only', 'HEAD')\n"
+                          "    git_paths_committed(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')\n"
                           "    run_git(repo, ['ls-files', '--error-unmatch', '--', 'x'])\n"
                           "    run_git(repo, ['worktree', 'list', '--porcelain'])\n"
                           "    run_git(repo, ['blame', '--porcelain', 'f'])\n"
@@ -1185,6 +1231,121 @@ class GuardFixtureTests(_PwshMixin, unittest.TestCase):
             rels = _write_tree(root, {"tools/elsewhere.ps1": f"$x = (& git -C {needle})\n"})
             self.assertNotEqual(rels, [path])
             self.assertEqual(len(check_git_pathlist(root, rels)), 1)
+
+    def test_git_pathlist_helper_name_is_trusted_only_when_it_is_bound_to_the_helper(self) -> None:
+        """Adversary A2 (adversary-af88250e.json): the helper exemption read the called NAME, so
+        `from ...doctrine_outbox import git as git_paths_committed` hid an unsafe `git` call. The rule is closed
+        (adversary A1 of adversary-ec5df448.json, sol r7: a match-case capture was a ninth binding form the list of eight
+        missed): outside the helpers' own file a name is exempt only through ONE plain top-level import from
+        tools.coordination.doctrine_outbox, and ANY other mention of it that is not a plain call makes every call an
+        ordinary one, which needs -z in its own arguments."""
+        call = "paths = {name}(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')\n"
+        genuine = "from tools.coordination.doctrine_outbox import {name}\n"
+        bound_elsewhere = {
+            "alias": "from tools.coordination.doctrine_outbox import git as {name}\n",
+            "other_module": "from tools.coordination.other import {name}\n",
+            "relative_import": "from .doctrine_outbox import {name}\n",
+            "unbound": "",
+            "nested_import": "if True:\n    from tools.coordination.doctrine_outbox import {name}\n",
+            "renamed_import": "from tools.coordination.doctrine_outbox import {name} as other\n",
+            "import_as": "import subprocess as {name}\n",
+            "import_dotted": "import {name}.sub\n",
+        }
+        # Each of these sits beside the genuine import and still removes the exemption.
+        rebinding = {
+            "second_import": "from tools.coordination.doctrine_outbox import {name}\n",
+            "twice_in_one_import": "from tools.coordination.doctrine_outbox import git as {name}\n",
+            "star_import": "from tools.coordination.other import *\n",
+            "assigned": "{name} = git\n",
+            "annotated": "{name}: object = git\n",
+            "tuple_assigned": "{name}, other = git, None\n",
+            "starred": "*{name}, other = git, git, None\n",
+            "walrus": "print({name} := git)\n",
+            "local_def": "def {name}(repo, *args):\n    return git(repo, *args)\n",
+            "async_def": "async def {name}(repo, *args):\n    return git(repo, *args)\n",
+            "class": "class {name}:\n    pass\n",
+            "param": "def run({name}, repo):\n    return repo\n",
+            "keyword_only_param": "def run(repo, *, {name}=None):\n    return repo\n",
+            "vararg": "def run(*{name}):\n    return 1\n",
+            "kwarg": "def run(**{name}):\n    return 1\n",
+            "lambda_param": "run = lambda {name}: 1\n",
+            "loop_var": "for {name} in (git,):\n    pass\n",
+            "comprehension": "runs = [1 for {name} in (git,)]\n",
+            "with_as": "with ctx() as {name}:\n    pass\n",
+            "except_as": "try:\n    pass\nexcept GitCall as {name}:\n    pass\n",
+            "match_capture": "match git:\n    case {name}:\n        pass\n",
+            "match_as": "match git:\n    case str() as {name}:\n        pass\n",
+            "match_star": "match git:\n    case [*{name}]:\n        pass\n",
+            "match_mapping_value": "match git:\n    case {{'runner': {name}}}:\n        pass\n",
+            "match_mapping_rest": "match git:\n    case {{**{name}}}:\n        pass\n",
+            "match_class_keyword": "match git:\n    case C({name}=x):\n        pass\n",
+            "global": "def run():\n    global {name}\n",
+            "nonlocal": "def run():\n    other = 1\n    def inner():\n        nonlocal {name}\n",
+            "del": "del {name}\n",
+            "augmented": "{name} += git\n",
+            "attribute_store": "ob.{name} = git\n",
+            "keyword_argument": "globals().update({name}=git)\n",
+            "string_key": "globals()['{name}'] = git\n",
+            "passed_as_a_value": "swap({name})\n",
+        }
+        if sys.version_info >= (3, 12):
+            rebinding.update({
+                "type_alias": "type {name} = int\n",
+                "type_parameter": "def run[{name}](): pass\n",
+                "type_parameter_tuple": "def run[*{name}](): pass\n",
+                "param_spec": "def run[**{name}](): pass\n",
+            })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in sorted(_GIT_PATHLIST_HELPERS):
+                rows = {**bound_elsewhere, **{label: genuine + extra for label, extra in rebinding.items()}}
+                for label, binding in rows.items():
+                    src = binding.format(name=name) + call.format(name=name)
+                    rels = _write_tree(root, {f"tools/coordination/probe_{name}_{label}.py": src})
+                    self.assertEqual(len(check_git_pathlist(root, rels)), 1, f"{name} bound by {label} must still be flagged")
+                for label, trusted in {"alone": genuine, "beside_another": genuine.replace("{name}", "git, {name}")}.items():
+                    src = trusted.format(name=name) + call.format(name=name) + "def f():\n    return " + call.format(name=name).partition("= ")[2]
+                    rels = _write_tree(root, {f"tools/coordination/probe_{name}_{label}.py": src})
+                    self.assertEqual(check_git_pathlist(root, rels), [], f"{name} via {label} is the real helper")
+            # The adversary's literal input, with no import of the helper at all.
+            probe = ("from tools.coordination.doctrine_outbox import git\nmatch git:\n    case git_paths_committed:\n"
+                     "        paths = git_paths_committed(repo, 'diff-tree', '--name-only', '-r', 'HEAD')\n")
+            self.assertEqual(len(check_git_pathlist(root, _write_tree(root, {"tools/coordination/probe.py": probe}))), 1)
+            home_def = "def git_paths_committed(repo, *args):\n    return []\n"
+            home_call = call.format(name="git_paths_committed")
+            home = "tools/coordination/doctrine_outbox.py"
+            self.assertEqual(check_git_pathlist(root, _write_tree(root, {home: home_def + home_call})), [])
+            for extra in ("git_paths_committed = git\n", "match git:\n    case git_paths_committed:\n        pass\n", home_def):
+                self.assertEqual(len(check_git_pathlist(root, _write_tree(root, {home: home_def + extra + home_call}))), 1, extra)
+
+    def test_git_pathlist_helper_exemption_is_removed_by_every_ast_field_that_can_hold_a_name(self) -> None:
+        """Generated, not listed: every `identifier` field of every node type in this Python's own grammar (read from the
+        ast classes' ASDL signatures) holds the helper name in turn, beside the one genuine import and call, and each one
+        removes the exemption. A node type a later Python adds is covered without an edit here."""
+        fields: list[tuple[type, str, bool]] = []
+        for cls in vars(ast).values():
+            if not (isinstance(cls, type) and issubclass(cls, ast.AST) and cls.__doc__):
+                continue
+            signature = cls.__doc__.split("\n", 1)[0]
+            if signature.startswith(cls.__name__ + "("):
+                fields.extend((cls, field, mark == "*") for mark, field in re.findall(r"\bidentifier([?*]?) (\w+)", signature))
+        seen = {(cls.__name__, field) for cls, field, _many in fields}
+        # The enumeration itself is checked, so an empty or partial one cannot pass silently.
+        self.assertLessEqual({("Name", "id"), ("FunctionDef", "name"), ("ClassDef", "name"), ("arg", "arg"), ("alias", "name"),
+                              ("alias", "asname"), ("ExceptHandler", "name"), ("MatchAs", "name"), ("MatchStar", "name"),
+                              ("MatchMapping", "rest"), ("MatchClass", "kwd_attrs"), ("Global", "names"),
+                              ("Nonlocal", "names"), ("Attribute", "attr"), ("keyword", "arg")}, seen)
+        for name in sorted(_GIT_PATHLIST_HELPERS):
+            src = f"from tools.coordination.doctrine_outbox import {name}\n{name}(repo, 'ls-files')\n"
+            self.assertEqual(_exempt_helper_names(ast.parse(src), "tools/coordination/probe.py"), {name})
+            for cls, field, many in fields:
+                node = cls(**{f: None for f in cls._fields})
+                if "ctx" in cls._fields:
+                    node.ctx = ast.Load()
+                setattr(node, field, [name] if many else name)
+                tree = ast.parse(src)
+                tree.body.append(node)
+                self.assertEqual(_exempt_helper_names(tree, "tools/coordination/probe.py"), set(), f"{cls.__name__}.{field}")
 
     def test_hook_walk_bound_red_fails(self) -> None:
         self._assert_red("DG-HOOK-WALK-BOUND", {
