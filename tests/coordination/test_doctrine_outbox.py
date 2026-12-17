@@ -4321,3 +4321,141 @@ def test_hermetic_the_dropped_names_are_exactly_what_git_reports_as_repository_l
     reported = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True).stdout.split()
     assert reported and "GIT_DIR" in reported and "GIT_INDEX_FILE" in reported and "GIT_WORK_TREE" in reported
     assert set(_GIT_LOCAL_ENV_VARS) == set(reported)
+
+
+# ---------- DOCTRINE-OUTBOX-CHECK-PATH-TRACKED-1: a card's `check:` path must be tracked ----------
+# CoS G2 prevention (PR 1011): a card cited a check script that existed only in an untracked run dir, and the bus took it.
+
+def _check_repo(tmp_path: Path) -> Path:
+    """A git worktree with one tracked script (tools/checks/ok.py) and one untracked (tools/checks/loose.py)."""
+    repo = tmp_path / "wt"
+    (repo / "tools" / "checks").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "master", str(repo)], check=True, capture_output=True)
+    (repo / "tools" / "checks" / "ok.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / "tools" / "checks" / "ok.ps1").write_text("exit 0\n", encoding="utf-8")
+    (repo / "tools" / "checks" / "loose.py").write_text("print(2)\n", encoding="utf-8")
+    git(repo, "add", "tools/checks/ok.py", "tools/checks/ok.ps1")
+    git(repo, "commit", "-q", "-m", "seed")
+    return repo
+
+
+def _check_card(repo: Path, check: str, name: str = "20261206-check-path.md") -> Path:
+    body = CARD_BODY.replace("check: py -3 -m pytest tests/coordination -q", f"check: {check}")
+    assert f"check: {check}\n" in body
+    return _write_card_item(repo, body, name)
+
+
+def _validate_check(repo: Path, check: str, capsys) -> tuple[int, str]:
+    item = _check_card(repo, check)
+    code = ob.main(["--repo", str(repo), "validate", str(item)])
+    return code, capsys.readouterr().err
+
+
+def test_validate_refuses_a_card_whose_check_names_an_untracked_path(tmp_path, capsys):
+    repo = _check_repo(tmp_path)
+    code, err = _validate_check(repo, "tools/checks/loose.py", capsys)
+    assert code != 0
+    lines = [ln for ln in err.splitlines() if "CHECK_PATH_" in ln]
+    assert lines == ["CHECK_PATH_UNTRACKED card=mlv-app/example-card path=tools/checks/loose.py"]
+
+
+def test_validate_accepts_a_card_whose_check_names_a_tracked_path(tmp_path, capsys):
+    repo = _check_repo(tmp_path)
+    for check in ("tools/checks/ok.py", "tools\\checks\\ok.ps1", "./tools/checks/ok.py", "`tools/checks/ok.py`"):
+        code, err = _validate_check(repo, check, capsys)
+        assert (code, "CHECK_PATH_" in err) == (0, False), check
+
+
+@pytest.mark.parametrize("check", [
+    "py -3 tools/checks/loose.py",
+    "py -3 tools/checks/loose.py --flag value",
+    "pwsh -NoProfile -File tools/checks/loose.ps1",
+    "pwsh -NoProfile -File \"tools/checks/loose.ps1\" -Arg 1",
+    "`py -3 tools/checks/loose.py`",
+    "bash tools/checks/loose.sh",
+])
+def test_validate_refuses_a_command_check_whose_script_path_is_untracked(tmp_path, capsys, check):
+    repo = _check_repo(tmp_path)
+    code, err = _validate_check(repo, check, capsys)
+    assert code != 0
+    assert err.count("CHECK_PATH_UNTRACKED card=mlv-app/example-card path=tools/checks/loose.") == 1, err
+
+
+def test_validate_accepts_a_command_check_whose_script_path_is_tracked(tmp_path, capsys):
+    repo = _check_repo(tmp_path)
+    for check in ("py -3 tools/checks/ok.py --x 1", "pwsh -NoProfile -File tools/checks/ok.ps1"):
+        code, err = _validate_check(repo, check, capsys)
+        assert (code, "CHECK_PATH_" in err) == (0, False), check
+
+
+@pytest.mark.parametrize("check", [
+    "the reviewer reads the diff and compares the screenshots",
+    "n/a",
+    "py -3 -m pytest tests/coordination -q",
+    "pytest -q",
+    "see the ledger entry",
+    "https://example.invalid/some/page.md",
+])
+def test_validate_leaves_a_prose_or_bare_command_check_alone(tmp_path, capsys, check):
+    repo = _check_repo(tmp_path)
+    code, err = _validate_check(repo, check, capsys)
+    assert (code, "CHECK_PATH_" in err) == (0, False), check
+
+
+@pytest.mark.parametrize("check", [
+    "../outside/escape.py",
+    "py -3 ../outside/escape.py",
+    "tools/../../outside/escape.py",
+    "/etc/passwd.py",
+    "C:\\Windows\\system.py",
+])
+def test_validate_refuses_a_check_path_that_leaves_the_repo(tmp_path, capsys, check):
+    repo = _check_repo(tmp_path)
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "escape.py").write_text("print(3)\n", encoding="utf-8")
+    code, err = _validate_check(repo, check, capsys)
+    assert code != 0
+    assert err.count("CHECK_PATH_UNTRACKED card=mlv-app/example-card path=") == 1, err
+
+
+def test_validate_reports_check_path_unknown_when_git_cannot_answer(tmp_path, capsys, monkeypatch):
+    repo = _check_repo(tmp_path)
+
+    def no_git(*_args, **_kwargs):
+        raise FileNotFoundError("git")
+    monkeypatch.setattr(ob, "_run_git", no_git)
+    code, err = _validate_check(repo, "tools/checks/ok.py", capsys)
+    assert code != 0
+    lines = [ln for ln in err.splitlines() if "CHECK_PATH_" in ln]
+    assert len(lines) == 1 and lines[0].startswith("CHECK_PATH_UNKNOWN card=mlv-app/example-card path=tools/checks/ok.py reason="), err
+
+
+def test_validate_reports_check_path_unknown_outside_a_git_repository(tmp_path, capsys, monkeypatch):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))   # a scratch dir inside a checkout must not find that checkout
+    code, err = _validate_check(plain, "tools/checks/ok.py", capsys)
+    assert code != 0
+    assert "CHECK_PATH_UNKNOWN card=mlv-app/example-card path=tools/checks/ok.py reason=" in err
+    assert "CHECK_PATH_UNTRACKED" not in err
+
+
+def test_validate_does_not_read_a_glob_or_a_directory_as_a_tracked_path(tmp_path, capsys):
+    repo = _check_repo(tmp_path)
+    code, err = _validate_check(repo, "tools/checks/*.py", capsys)
+    assert code != 0 and "CHECK_PATH_UNTRACKED card=mlv-app/example-card path=tools/checks/*.py" in err
+
+
+def test_validate_reads_a_bold_bullet_check_field_too(tmp_path, capsys):
+    repo = _check_repo(tmp_path)
+    body = CARD_BODY.replace("check: py -3 -m pytest tests/coordination -q", "- **check:** py -3 tools/checks/loose.py")
+    item = _write_card_item(repo, body, "20261206-bold-check.md")
+    assert ob.main(["--repo", str(repo), "validate", str(item)]) != 0
+    assert "CHECK_PATH_UNTRACKED card=mlv-app/example-card path=tools/checks/loose.py" in capsys.readouterr().err
+
+
+def test_validate_does_not_apply_the_check_path_rule_to_other_targets(tmp_path, capsys):
+    repo = _check_repo(tmp_path)
+    item = repo / "20261206-not-a-card.md"
+    item.write_text(item_text(body="### heading\ncheck: tools/checks/loose.py\n"), encoding="utf-8")
+    assert ob.main(["--repo", str(repo), "validate", str(item)]) == 0
