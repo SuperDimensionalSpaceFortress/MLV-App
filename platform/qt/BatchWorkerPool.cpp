@@ -407,9 +407,11 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
     if( spent() ) return false; /* r9 (adversary e59820bd A4): no OpenProcess after a lookup that took the wait */
     unsigned long openError = 0;
     void *h = open( pid, openError );
-    if( h && spent() ) /* r7 (adversary 2354944c A2): no membership check once the wait is spent */
+    /* r7 (adversary 2354944c A2): no membership check once the wait is spent. r11 (advisory f6ae05a8 A3): an open that
+     * ended after it decides nothing, a failed one (a late ERROR_INVALID_PARAMETER) as much as one that gave a handle */
+    if( spent() )
     {
-        close( h );
+        if( h ) close( h );
         return false;
     }
     bool inJob = false;
