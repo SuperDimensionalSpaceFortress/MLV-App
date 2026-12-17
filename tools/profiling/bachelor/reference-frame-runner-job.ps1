@@ -276,12 +276,13 @@ if (-not $referenceFrameIsChild) {
         $childStart = [System.Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME, $childPwsh))
         foreach ($argument in $referenceFrameChildPrefix) { $childStart.ArgumentList.Add($argument) }
         $childStart.ArgumentList.Add($PSCommandPath)
-        # every parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes exactly);
-        # an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on
+        # every other parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes
+        # exactly); an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on. The five free-text
+        # parameters go on the child's standard input instead ($referenceFrameStdinParameters, above).
         # THE CHILD WRITES NO FILE OF THE CALLER'S; THE SESSION WRITES THE VERIFIED BYTES (adversary pass-18 A1 on 64279fce: a child running other code, A5
         # below, wrote the requested job before the session refused it). The child's -OutFile is the NULL DEVICE, so whatever code it runs writes nothing a
         # caller can see; the child's record carries the job's exact bytes and their sha256, and only a verified record is written to -OutFile, by the session,
-        # exactly as the base wrote it (WriteAllBytes: the file created or overwritten in place, its directory created when missing).
+        # as the base wrote it (the file created or overwritten in place, its directory created when missing; the open and the write are separate steps, below).
         # r8, adversary pass-20 on cd967270: r7/r8 had the child write a staging file the session renamed onto -OutFile. Every finding was a property of that file:
         # A1, the deletes that cleaned it up were pathname deletes outside the owner-footage census; A2, the rename replaced a previous job before its bytes were
         # verified; A3, a refused run deleted, by the public name, a concurrent run's verified job; A4, a reader holding the staging file kept the rename and
