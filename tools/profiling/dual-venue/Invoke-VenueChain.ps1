@@ -482,8 +482,14 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 # (pass 20 A1 on 7748bfd4): the decisions are computed HERE, once, inline, for every plan entry, and every consumer reads the table: a script function that served the
 # decision was itself called by name, and a caller's global alias of THAT name split the census again. No function call and no pipeline cmdlet sits between the table and
 # its readers ($suppDecision[<name>].eligible at the claim census and the venue alternation; .why / .err at the offer).
+# r10 (adversary pass 22 A3 on ee3ab711): the table is computed only when an offer can be made: a Bachelor chain with supplementary legs enabled ($suppEnabled's own rule,
+# below) whose plan the deadline did not cut short. Every entry was judged before, also each one the deadline left unread (its text '', the helper still importing the
+# membership module per entry) and under -NoSupplementary, where base judged none. No reader is reached without it: $suppAnyEligible walks the table's own entries,
+# the venue alternation reads an entry only under $suppPossible (true only with a judged eligible entry), the offer runs only under $suppEnabled (the same venue and
+# -NoSupplementary rule), and the deadline guard ends a cut-short plan before the first leg's offer.
 $suppDecision = @{}
-foreach ($sdE in $plan) {
+$suppJudge = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and -not $planDeadlineHit)
+foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
     $sdD = @{ why = ''; err = $null; eligible = $true }
     try {
         if ($null -eq $suppSkipCommand) { throw "VENUE_HELPER_MISSING $vcPath exports no Get-VenueSupplementarySpecSkip of its own (a sibling from another revision?); no supplementary leg is offered" }
@@ -504,7 +510,7 @@ if (-not $planDeadlineHit) {
     # r2 adversary A3: ultra-magnus's claim file is an output only when a planned leg can be offered there (its planned text has the supplementary block for its backend), and its
     # ticket folder never is (the supplementary path only READS ultra-magnus tickets; its claim request takes no ticket)
     $suppAnyEligible = $false
-    foreach ($sdE in $plan) { if ($suppDecision[[string]$sdE.name].eligible) { $suppAnyEligible = $true } }
+    foreach ($sdV in $suppDecision.Values) { if ($sdV.eligible) { $suppAnyEligible = $true } }   # (r10 pass 22 A3: the judged entries; an unjudged plan has none)
     $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and $suppAnyEligible)
     if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
     # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png

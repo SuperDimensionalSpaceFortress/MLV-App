@@ -4131,6 +4131,94 @@ $out | ConvertTo-Json -Compress -Depth 3
                     self.assertEqual(self.starts(), [], "no leg starts on a refused plan")
                 at_claim.unlink(missing_ok=True)
 
+    def test_r10_p22_a1_the_offer_helper_calls_its_own_functions_and_cmdlets_never_a_callers_alias(self) -> None:
+        """r10 (adversary pass 22 A1 on ee3ab711): Get-VenueSupplementarySpecSkip called its own module's Get-VenueSupplementaryBlockSkip (and ConvertFrom-VenueLegSpecText, and
+        the ConvertFrom-Json / Get-Command / Where-Object cmdlets) BY NAME, and a caller's global alias outranks every function and cmdlet in PowerShell's command lookup: an alias
+        answering $null for the block made criteria.supplementary.cpu = null an offer, the census listed ultra-magnus's claim file and a judged spec there ended the chain
+        LEG_SPEC_IS_CHAIN_OUTPUT before CHAIN_START. The helper now invokes its module's function objects (${function:...}) and module-qualified cmdlets.
+        (1) The chain, in process: the adversary's input and no alias (control) each run the Bachelor leg with one NO_SUPPLEMENTARY_CRITERIA skip, the spec intact and the
+        alias never consulted. (A cmdlet alias set by the caller would answer the chain's own planner too, so the cmdlet rows are judged at the helper, below.)
+        (2) The helper, imported with a caller alias of each name it resolves (its two module functions, ConvertFrom-Json, Get-Command, Where-Object) and with none: an unusable
+        block (cpu null) is NO_SUPPLEMENTARY_CRITERIA, a usable one (one criterion) is eligible (''), and no alias is ever called."""
+        for i, alias in enumerate(("Get-VenueSupplementaryBlockSkip", "")):
+            with self.subTest(chain_alias=alias or "none"):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                self.claims.mkdir(parents=True, exist_ok=True)
+                at_claim = self.claims / "ultra-magnus.claim.json"
+                spec_text = json.dumps({**SUPP_SPEC_BASE, "legId": "p22a1", "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": None}}})
+                at_claim.write_text(spec_text, encoding="utf-8")
+                prelude = ("function global:Get-P22Alias { param($Block) $global:p20n++; $null }\n"
+                           f"Set-Alias -Name {alias} -Value Get-P22Alias -Scope Global\n") if alias else ""
+                r = self._p20_inproc(RUNNER, [at_claim], prelude, "-Backend", "cpu", "-SupplementaryHeldSec", "0", rd=self.case / f"lane-P22A1-{i}")
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stdout + r.stderr)
+                self.assertEqual(at_claim.read_text(encoding="utf-8"), spec_text, "the judged spec at the ultra-magnus claim path was replaced or deleted")
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=0", "CALLS=0"], out)
+                self.assertEqual([(l, v) for l, v, _ in self.starts()], [("ultra-magnus.claim.json", "bachelor")], out)
+                res = chain_result(r.stdout)
+                self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "NO_SUPPLEMENTARY_CRITERIA")], res["supplementary"])
+                self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], out)
+                at_claim.unlink(missing_ok=True)
+        usable_obj = ("[pscustomobject]@{ backends = @('cpu'); criteria = [pscustomobject]@{ supplementary = [pscustomobject]@{ "
+                      "cpu = @([pscustomobject]@{ metric = 'm'; op = 'eq'; value = 1 }) } } }")
+        fns = {
+            "Get-VenueSupplementaryBlockSkip": "function global:Get-P22Alias { param($Block) $global:p20n++; $null }",
+            "ConvertFrom-VenueLegSpecText": "function global:Get-P22Alias { param($Text) $global:p20n++; " + usable_obj + " }",
+            "ConvertFrom-Json": ("function global:Get-P22Alias { param([Parameter(ValueFromPipeline)]$InputObject, $DateKind, $Depth, [switch]$AsHashtable) "
+                                 "process { $global:p20n++; " + usable_obj + " } }"),
+            "Get-Command": "function global:Get-P22Alias { param([Parameter(Position = 0)]$Name) $global:p20n++; [pscustomobject]@{ Parameters = @{ DateKind = 1 } } }",
+            "Where-Object": "function global:Get-P22Alias { param([Parameter(ValueFromPipeline)]$InputObject, [Parameter(Position = 0)]$FilterScript) process { $global:p20n++; 'x' } }",
+            # (the alias answers, and counts, only the offer's import path; the imported module's own load-time Join-Path, exposure-bands.json, gets the real answer)
+            "Join-Path": ("function global:Get-P22Alias { param([Parameter(Position = 0)]$Path, [Parameter(Position = 1)]$ChildPath) "
+                          "if ([string]$ChildPath -ceq 'DualVenueRunner.psm1') { $global:p20n++; 'C:\\p22-no-such-dir\\DualVenueRunner.psm1' } "
+                          "else { Microsoft.PowerShell.Management\\Join-Path $Path $ChildPath } }"),
+            "": "",
+        }
+        null_text = '{"backends":["cpu"],"criteria":{"supplementary":{"cpu":null}}}'
+        usable_text = '{"backends":["cpu"],"criteria":{"supplementary":{"cpu":[{"metric":"m","op":"eq","value":1}]}}}'
+        for alias, fn in fns.items():
+            with self.subTest(helper_alias=alias or "none"):
+                script = (f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking\n$global:p20n = 0\n"
+                          + (f"{fn}\nSet-Alias -Name {alias} -Value Get-P22Alias -Scope Global\n" if alias else "")
+                          + f"try {{ 'NULL=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{null_text}') }} catch {{ 'NULL=THREW ' + $_.Exception.Message }}\n"
+                          f"try {{ 'USABLE=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{usable_text}') }} catch {{ 'USABLE=THREW ' + $_.Exception.Message }}\n"
+                          "'CALLS=' + $global:p20n\n")
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("NULL=", "USABLE=", "CALLS="))],
+                                 ["NULL=NO_SUPPLEMENTARY_CRITERIA", "USABLE=", "CALLS=0"], r.stdout + r.stderr)
+
+    def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
+        """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's
+        text is '', and the helper still imported the membership module for it) and under -NoSupplementary, where base judged nothing (its census short-circuited). No offer
+        is ever made on either path: the deadline guard ends the plan before the first leg's offer, and -NoSupplementary disables the offer. The table is now computed only for
+        a Bachelor chain with supplementary legs enabled whose plan the deadline did not cut short. The oracle counts calls of the sibling module's helper; the last row
+        (enabled, deadline ahead, -Repeats 2) proves the counter: one judgement per entry."""
+        runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
+        vc = runner.parent / "VenueChain.psm1"
+        text = vc.read_text(encoding="utf-8")
+        anchor = "    param([Parameter(Mandatory)][string]$SpecPath, [string]$Backend = '', [AllowNull()][string]$SpecText = $null)\n"
+        self.assertEqual(text.count(anchor), 1)
+        vc.write_text(text.replace(anchor, anchor + "    $global:p20n++\n"), encoding="utf-8")
+        past = utc_iso(datetime.now(timezone.utc) - timedelta(hours=1))
+        rows = (("deadline-nosupp", ["-NoSupplementary", "-Repeats", "5"], past, ["EXIT=3", "CALLS=0"]),
+                ("deadline-supp", ["-Repeats", "5"], past, ["EXIT=3", "CALLS=0"]),
+                ("nosupp", ["-NoSupplementary", "-Repeats", "2"], None, ["EXIT=0", "CALLS=0"]),
+                ("counter-control", ["-Repeats", "2"], None, ["EXIT=0", "CALLS=2"]))
+        for i, (name, extra, deadline, want) in enumerate(rows):
+            with self.subTest(row=name):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                args = self.chain_args(self.case / f"lane-P22A3-{i}", [self.specs[0]], "-Backend", "cpu", *extra, runner=runner)
+                if deadline:
+                    args[args.index("-DeadlineUtc") + 1] = deadline
+                quoted = " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else "'" + a.replace("'", "''") + "'" for a in args[args.index("-File") + 2:])
+                script = "$global:p20n = 0\n" + f"& '{runner}' {quoted}\n'EXIT=' + $LASTEXITCODE\n'CALLS=' + $global:p20n\n"
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], want, r.stdout[-3000:] + r.stderr[-3000:])
+
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
         The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""
