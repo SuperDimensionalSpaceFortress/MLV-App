@@ -283,10 +283,60 @@ param(
     # path, as the memo answers every later call) answer <ms> late, so a test can time out one lookup (its bound is 1 s) while the others answer. Offline only: refused with the real um-run.ps1.
     [string]$SpecDigestKeyDelay = ''
 )
+# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 (adversary-86d0baab.json A3): a caller's $PSDefaultParameterValues is inherited by `& script` too, and an entry such as
+# 'Resolve-Path:OutVariable'='deadlineGiven' overwrote this script's own variables from any cmdlet call. The cmdlets this script calls use no caller default, so its scope
+# starts with none (the reset below the preferences). (r3, adversary-65e4787d.json A1/A2: a default naming one of THIS script's own parameters is a caller argument, bound by
+# PowerShell before any line here runs, as on base aec316cb for every parameter. It is not detected in the body: wildcard names, invocation aliases and a scriptblock default
+# each defeated such a check.)
+# r8 (adversary-a1cc9796.json A3): a caller map that is AllScope (one variable shared by every scope, so the reset would replace the CALLER's map) cannot be reset in this
+# scope alone; it is refused typed (exit 2), nothing changed or written. Read with the engine API, never a cmdlet, so no caller default reaches the read.
+# r10 (adversary-bea5afe6.json A2): ReadOnly or Constant alone is NOT shared: run with & (or by path) this script has its own scope, and the reset makes a new variable
+# there, leaving the caller's map as it is, so it is not refused. What does reach the caller is AllScope, and a DOT-SOURCED run, whose scope IS the caller's: the
+# reset would replace the caller's writable map (or throw untyped on a ReadOnly one). Both are refused typed (exit 2) before the reset, nothing changed or written.
+# r11 (adversary-b44af20f.json A1, introduced by the r10 refusal): in a dot-sourced run EVERY assignment writes the caller's scope, so the refusal is the FIRST statement after
+# param() and assigns nothing: the preferences below ($ErrorActionPreference, $PSNativeCommandUseErrorActionPreference) were changed in the caller before it, and a caller's
+# ReadOnly $pdpVar / $pdpShared / $pdpWhy made the refusal's own assignments throw VariableNotWritable, untyped. Its message is built by concatenating single-quoted text, so
+# it holds no quoted literal inside $(...) of an expandable string (test_pwsh_string_array_file_params's scanner left such a nested literal open and stopped crediting the
+# -LegSpec split below: hosted CI red on bd71f3d4). The parameters themselves are bound into the caller's scope by PowerShell before any line here runs, as on the base.
+# r12 (adversary-adddfc75.json A1, introduced by the r10/r11 refusal): the dot is only ONE way to share the caller's scope. Invoke-Command -NoNewScope, ForEach-Object -Process
+# and InvokeScript($false, ...) on this script's script block run it in the caller's scope too, with no '.' InvocationName. In every such form the run has no $MyInvocation
+# of its own: it reads the caller's (its MyCommand names the caller) or one with no command. A run in its own scope (by path, -File, & on the path or on this script's
+# script block) has $MyInvocation.MyCommand = this file's script (ExternalScriptInfo by path; FunctionInfo for & on the script block of this [CmdletBinding()] script, ScriptInfo
+# for a plain one) whose ScriptBlock.File is this file, read lexically from {}.File. So
+# only such a run is admitted; any other is refused typed before the first assignment. Fail-closed: a script-block call that does start a scope but sets no $MyInvocation
+# (Invoke-Command without -NoNewScope, .Invoke(), InvokeScript($true, ...)) is refused too; the documented invocation is -File or & by path.
+# r13 (adversary-e9c32694.json A1, DISTINGUISH): this test reads $MyInvocation, which a caller can assign ($MyInvocation = [InvocationInfo]::Create(<this script>, ...))
+# before running the script block with -NoNewScope; the debugger's call stack reports that same assigned object, and no public API names the current scope. Such a caller
+# forges the engine's record of this script on purpose, so the test guards against a mistaken shared-scope call, not a forged one (probe: r13 run dir, probe-a1.out.txt).
+# r13 (adversary-e9c32694.json A2, introduced): an AllScope variable is ONE variable in every scope, so a caller's AllScope $deadlineGiven WAS this script's: ReadOnly, the
+# setup's assignment threw VariableNotWritable untyped; writable, the setup overwrote the caller's value. The r8 test covered $PSDefaultParameterValues alone, while every
+# name this script writes (an assignment, a [ref] argument, the $Matches a -match fills, a function parameter) shares that hazard. So ANY AllScope variable the engine
+# did not make is refused typed (CALLER_ALLSCOPE_VARIABLE, exit 2) here, before the first assignment; the map keeps its own PS_DEFAULT_PARAMETER_VALUES_SHARED text. The
+# variables are listed through the provider API (no cmdlet, so no caller default reaches the read), with an ORDINAL name test against the engine's own AllScope names
+# (test_venue_lease_batch.py pins that list against a fresh pwsh); a session whose variables cannot be listed is refused too.
+# r13 iteration 1 (adversary-5e8e506a.json A1, introduced by that census): a caller's own drive named Variable (FileSystem, made in its scope) shadows the built-in one,
+# so 'Variable:\' listed files and the census saw no AllScope variable. The census now requires the Variable drive seen here to be the variable provider and every item
+# it lists to be a PSVariable, and the map's AllScope test reads the variable directly again (PSVariable.Get looks a name up through the scopes, never through a drive).
+# r14 (adversary-60b1bbd1.json A1, introduced by that census): an engine NAME was admitted, not the engine's variable. Eight engine AllScope variables are ReadOnly, not
+# Constant (HOME, IsCoreCLR, IsLinux, IsMacOS, IsWindows, PSCulture, PSUICulture and ?), so Remove-Variable -Force removes them and a caller can make its own of that
+# name: an AllScope $IsWindows = $false was admitted and reached DualVenueRunner.psm1 (Start-DvGitInJob) in place of the engine's. An AllScope variable is now admitted
+# only when '<name>|<type>|<options>' is the engine's exactly (QuestionMarkVariable, PSCultureVariable, PSUICultureVariable, else PSVariable; a re-made one is a plain
+# PSVariable), and for the four Is* names '|<value>:<value type>' too, read from .NET ([OperatingSystem]; fixed for the process). Every engine name must also resolve here to an AllScope variable that IS the global one, so a removed engine variable, or one re-made without AllScope
+# (the modules read it through the global scope), is refused as well. A Constant engine variable cannot be removed, so its type and options are the whole test.
+# A caller that re-makes a removed ReadOnly variable with the engine's type, options and value is not told apart (no public API does); that variable reads as the engine's.
+# r14 iteration 1 (adversary-049327fe.json A1, introduced): $HOME is NOT value-checked. The engine read it from USERPROFILE (HOME off Windows) once, at start, and a session
+# may change that environment variable later, so the live value is not the engine's and an intact $HOME was refused. Its type and options are still checked; a re-made
+# ReadOnly, AllScope $HOME with another value reads as the engine's, and nothing in tools/profiling/dual-venue reads $HOME (test_venue_lease_batch.py pins that).
+# The message tests the map, the dot and the scope first and the census last (the census is the else), so the census lists are spelled twice, not three times.
+if ([string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal) -or $null -eq {}.File -or -not (($MyInvocation.MyCommand -is [Management.Automation.ExternalScriptInfo] -or $MyInvocation.MyCommand -is [Management.Automation.ScriptInfo] -or $MyInvocation.MyCommand -is [Management.Automation.FunctionInfo]) -and [string]::Equals($MyInvocation.MyCommand.ScriptBlock.File, {}.File, [StringComparison]::Ordinal)) -or ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope)) -or $(try { $ExecutionContext.SessionState.Drive.Get('Variable').Provider.ImplementingType -ne [Microsoft.PowerShell.Commands.VariableProvider] -or (@($ExecutionContext.InvokeProvider.ChildItem.Get('Variable:\', $false)) + [string[]]@('?', 'EnabledExperimentalFeatures', 'ExecutionContext', 'false', 'HOME', 'Host', 'IsCoreCLR', 'IsLinux', 'IsMacOS', 'IsWindows', 'PID', 'PSCulture', 'PSEdition', 'PSHOME', 'PSUICulture', 'PSVersionTable', 'ShellId', 'true')).Where({ if ($_ -is [string]) { $null -eq $ExecutionContext.SessionState.PSVariable.Get($_) -or -not ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [Management.Automation.ScopedItemOptions]::AllScope) -or -not [object]::ReferenceEquals($ExecutionContext.SessionState.PSVariable.Get($_), $ExecutionContext.SessionState.PSVariable.Get('global:' + $_)) } else { -not ($_ -is [Management.Automation.PSVariable]) -or (($_.Options -band [Management.Automation.ScopedItemOptions]::AllScope) -and -not [Linq.Enumerable]::Contains([string[]]@('?|System.Management.Automation.QuestionMarkVariable|ReadOnly, AllScope', 'EnabledExperimentalFeatures|System.Management.Automation.PSVariable|Constant, AllScope', 'ExecutionContext|System.Management.Automation.PSVariable|Constant, AllScope', 'false|System.Management.Automation.PSVariable|Constant, AllScope', 'HOME|System.Management.Automation.PSVariable|ReadOnly, AllScope', 'Host|System.Management.Automation.PSVariable|Constant, AllScope', 'IsCoreCLR|System.Management.Automation.PSVariable|ReadOnly, AllScope|True:System.Boolean', ('IsLinux|System.Management.Automation.PSVariable|ReadOnly, AllScope|' + [OperatingSystem]::IsLinux() + ':System.Boolean'), ('IsMacOS|System.Management.Automation.PSVariable|ReadOnly, AllScope|' + [OperatingSystem]::IsMacOS() + ':System.Boolean'), ('IsWindows|System.Management.Automation.PSVariable|ReadOnly, AllScope|' + [OperatingSystem]::IsWindows() + ':System.Boolean'), 'PID|System.Management.Automation.PSVariable|Constant, AllScope', 'PSCulture|System.Management.Automation.PSCultureVariable|ReadOnly, AllScope', 'PSEdition|System.Management.Automation.PSVariable|Constant, AllScope', 'PSHOME|System.Management.Automation.PSVariable|Constant, AllScope', 'PSUICulture|System.Management.Automation.PSUICultureVariable|ReadOnly, AllScope', 'PSVersionTable|System.Management.Automation.PSVariable|Constant, AllScope', 'ShellId|System.Management.Automation.PSVariable|Constant, AllScope', 'true|System.Management.Automation.PSVariable|Constant, AllScope'), [string]$_.Name + '|' + $_.GetType().FullName + '|' + $_.Options + $(if ([Linq.Enumerable]::Contains([string[]]@('IsCoreCLR', 'IsLinux', 'IsMacOS', 'IsWindows'), [string]$_.Name, [StringComparer]::Ordinal)) { '|' + [string]$_.Value + ':' + $(if ($null -eq $_.Value) { '' } else { $_.Value.GetType().FullName }) }), [StringComparer]::Ordinal)) } }, 'First').Count -gt 0 } catch { $true })) {
+    [Console]::Error.WriteLine('BATCH_USAGE ' + $(if ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope)) { 'PS_DEFAULT_PARAMETER_VALUES_SHARED the caller''s $PSDefaultParameterValues is ' + $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options + ': this script cannot start its own scope with no caller default without changing the caller''s map; run it with & or by path; nothing was written' } elseif ([string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) { 'PS_DEFAULT_PARAMETER_VALUES_SHARED this script was dot-sourced, so its scope is the caller''s: this script cannot start its own scope with no caller default without changing the caller''s map; run it with & or by path; nothing was written' } elseif ($null -eq {}.File -or -not (($MyInvocation.MyCommand -is [Management.Automation.ExternalScriptInfo] -or $MyInvocation.MyCommand -is [Management.Automation.ScriptInfo] -or $MyInvocation.MyCommand -is [Management.Automation.FunctionInfo]) -and [string]::Equals($MyInvocation.MyCommand.ScriptBlock.File, {}.File, [StringComparison]::Ordinal))) { 'PS_DEFAULT_PARAMETER_VALUES_SHARED this script has no scope of its own (its $MyInvocation is not this script''s: Invoke-Command -NoNewScope, ForEach-Object -Process or a script-block call), so its scope may be the caller''s: this script cannot start its own scope with no caller default without changing the caller''s map; run it with & or by path; nothing was written' } else { 'CALLER_ALLSCOPE_VARIABLE ' + $(try { if ($ExecutionContext.SessionState.Drive.Get('Variable').Provider.ImplementingType -ne [Microsoft.PowerShell.Commands.VariableProvider]) { 'the Variable: drive seen here is a ' + $ExecutionContext.SessionState.Drive.Get('Variable').Provider.Name + ' drive (a caller drive of that name shadows the variable provider), so the caller''s variables cannot be listed and an AllScope one this script would write cannot be ruled out' } else { 'the caller''s ' + ((@($ExecutionContext.InvokeProvider.ChildItem.Get('Variable:\', $false)) + [string[]]@('?', 'EnabledExperimentalFeatures', 'ExecutionContext', 'false', 'HOME', 'Host', 'IsCoreCLR', 'IsLinux', 'IsMacOS', 'IsWindows', 'PID', 'PSCulture', 'PSEdition', 'PSHOME', 'PSUICulture', 'PSVersionTable', 'ShellId', 'true')).Where({ if ($_ -is [string]) { $null -eq $ExecutionContext.SessionState.PSVariable.Get($_) -or -not ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [Management.Automation.ScopedItemOptions]::AllScope) -or -not [object]::ReferenceEquals($ExecutionContext.SessionState.PSVariable.Get($_), $ExecutionContext.SessionState.PSVariable.Get('global:' + $_)) } else { -not ($_ -is [Management.Automation.PSVariable]) -or (($_.Options -band [Management.Automation.ScopedItemOptions]::AllScope) -and -not [Linq.Enumerable]::Contains([string[]]@('?|System.Management.Automation.QuestionMarkVariable|ReadOnly, AllScope', 'EnabledExperimentalFeatures|System.Management.Automation.PSVariable|Constant, AllScope', 'ExecutionContext|System.Management.Automation.PSVariable|Constant, AllScope', 'false|System.Management.Automation.PSVariable|Constant, AllScope', 'HOME|System.Management.Automation.PSVariable|ReadOnly, AllScope', 'Host|System.Management.Automation.PSVariable|Constant, AllScope', 'IsCoreCLR|System.Management.Automation.PSVariable|ReadOnly, AllScope|True:System.Boolean', ('IsLinux|System.Management.Automation.PSVariable|ReadOnly, AllScope|' + [OperatingSystem]::IsLinux() + ':System.Boolean'), ('IsMacOS|System.Management.Automation.PSVariable|ReadOnly, AllScope|' + [OperatingSystem]::IsMacOS() + ':System.Boolean'), ('IsWindows|System.Management.Automation.PSVariable|ReadOnly, AllScope|' + [OperatingSystem]::IsWindows() + ':System.Boolean'), 'PID|System.Management.Automation.PSVariable|Constant, AllScope', 'PSCulture|System.Management.Automation.PSCultureVariable|ReadOnly, AllScope', 'PSEdition|System.Management.Automation.PSVariable|Constant, AllScope', 'PSHOME|System.Management.Automation.PSVariable|Constant, AllScope', 'PSUICulture|System.Management.Automation.PSUICultureVariable|ReadOnly, AllScope', 'PSVersionTable|System.Management.Automation.PSVariable|Constant, AllScope', 'ShellId|System.Management.Automation.PSVariable|Constant, AllScope', 'true|System.Management.Automation.PSVariable|Constant, AllScope'), [string]$_.Name + '|' + $_.GetType().FullName + '|' + $_.Options + $(if ([Linq.Enumerable]::Contains([string[]]@('IsCoreCLR', 'IsLinux', 'IsMacOS', 'IsWindows'), [string]$_.Name, [StringComparer]::Ordinal)) { '|' + [string]$_.Value + ':' + $(if ($null -eq $_.Value) { '' } else { $_.Value.GetType().FullName }) }), [StringComparer]::Ordinal)) } }).ForEach({ if ($_ -is [string]) { '$' + $_ + ' (' + $(if ($null -eq $ExecutionContext.SessionState.PSVariable.Get($_)) { 'removed' } elseif (-not ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [Management.Automation.ScopedItemOptions]::AllScope)) { 're-made without AllScope' } else { 'not the global one' }) + ')' } else { '$' + ([string]$_.Name -replace '[\p{C}\p{Zl}\p{Zp}]', '?') + ' (' + $_.Options + ')' } }) -join ', ') + ' is not the engine''s own variable: an AllScope variable the engine did not make (a name this script does not expect, or an engine name whose type, options or value are not the engine''s) is one variable in every scope, so this script''s own assignments would write it (or throw on a ReadOnly one), and an engine variable a caller removed or re-made would reach this script''s modules in place of the engine''s' } } catch { 'the session''s variables cannot be listed (' + ($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?') + '), so an AllScope caller variable this script would write cannot be ruled out' }) + ': remove the AllScope option and leave the engine''s variables as they are, or run this script with pwsh -File; nothing was written' }))
+    exit 2
+}
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
+$PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force
@@ -390,13 +440,225 @@ else {
     $evCert = Test-DvLocalReceiptRoot -Path (Join-Path (Split-Path -Parent $ReceiptRoot) 'evidence')
     if (-not $evCert) { Stop-Usage 'RECEIPT_ROOT_MUST_STAY_LOCAL the evidence directory beside -ReceiptRoot must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: the run evidence names an owner clip''s run' }
 }
-New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
-$RunDir = (Resolve-Path -LiteralPath $RunDir).Path
-$jobDir = Join-Path $RunDir 'batch-jobs'
-New-Item -ItemType Directory -Force -Path $jobDir | Out-Null
-$batchLog = Join-Path $RunDir 'batch.log'
+# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 (#1002 adversary pass-6 A8 / Grok G9): -DeadlineUtc is read BEFORE -RunDir or anything else is written. A bare Parse after the mkdir threw
+# an untyped exception on a value it could not read (and left -RunDir and batch-jobs behind), read an offsetless value in THIS host's zone, and took a deadline already past.
+# Trimmed first: blank is "not given" (the default deadline below), as an empty string always was. Otherwise only an ISO 8601 date-time with Z or +hh:mm / -hh:mm is read
+# (ASCII digits, upper-case T and Z, InvariantCulture, no AssumeLocal): an offsetless one is DEADLINE_UTC_NO_OFFSET, anything else (or a field out of range) is
+# DEADLINE_UTC_UNREADABLE, and an instant at or before the pre-write check (its sampling time included) is DEADLINE_UTC_PAST; each is BATCH_USAGE, exit 2, nothing written. An explicit value keeps no upper
+# cap. One that passes during the -RunDir setup is DEADLINE_UTC_EXPIRED_IN_SETUP (BATCH_USAGE, exit 2), before the run starts, with what New-Item made left in place.
+$DeadlineUtc = $(if ($null -eq $DeadlineUtc) { '' } else { $DeadlineUtc.Trim() })
+$deadlineGiven = $null
+if ($DeadlineUtc) {
+    $dlShown = $DeadlineUtc -replace '[\p{C}\p{Zl}\p{Zp}]', '?'   # (adversary-5f1f722f.json A5: every control, format and line-break character, so the refusal stays one line)
+    $dlDateTime = '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,7})?)?'
+    $dlParsed = [DateTimeOffset]::MinValue
+    if ($DeadlineUtc -cmatch "$dlDateTime(?:Z|[+-][0-9]{2}:[0-9]{2})\z" -and [DateTimeOffset]::TryParse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dlParsed)) {
+        $deadlineGiven = $dlParsed.UtcDateTime
+    } elseif ($DeadlineUtc -cmatch "$dlDateTime\z" -and [DateTimeOffset]::TryParse("${DeadlineUtc}Z", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dlParsed)) {
+        # (adversary-0d1dfc34.json A1: NO_OFFSET only for a date-time that reads once Z is added; an impossible field with no offset is UNREADABLE, below)
+        Stop-Usage "DEADLINE_UTC_NO_OFFSET -DeadlineUtc must carry Z or an explicit offset (+hh:mm or -hh:mm); '$dlShown' would be read in this host's time zone"
+    } else {
+        Stop-Usage "DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got '$dlShown'"
+    }
+}
+# r2 (adversary-610009d2.json A4): whether the deadline has passed since the pre-write check is read on BOTH clocks. The wall clock is the deadline's own reference, so a
+# wall instant at or past it has passed; the monotonic time since the check catches a wall clock stepped back during the setup, which alone let an expired deadline through.
+# Passed iff CheckedUtc + Elapsed >= DeadlineUtc or NowUtc >= DeadlineUtc.
+function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [TimeSpan]$Elapsed, [DateTime]$NowUtc) {
+    return [bool](($CheckedUtc.Ticks + $Elapsed.Ticks) -ge $DeadlineUtc.Ticks -or $NowUtc.Ticks -ge $DeadlineUtc.Ticks)
+}
+# (adversary-86d0baab.json A2 + adversary-894a1026.json A3): no two clocks can be read at one instant, so the check's wall read is BRACKETED by two monotonic reads and taken
+# again until the bracket is at most $TightTicks wide (1 ms), at most $Tries times. From a tight bracket the elapsed time is counted from its END, so it never refuses a
+# deadline early (a stall before the wall read over-counted, pass-4 A2) and under-counts by at most the bracket's width, 1 ms (a stall after the wall read used to make
+# that unbounded, pass-5 A3: with the clock also stepped back, both legs missed an expired deadline).
+# r3 (adversary-65e4787d.json A3): when NO try is tight, the elapsed time is counted from the last bracket's START, which is at or before its wall read, so it can only
+# over-count and is never late, whatever the stall. In that pathological case (every one of $Tries brackets wider than 1 ms) it may refuse up to that bracket's width early.
+# r3 (adversary-65e4787d.json A4) + r4 (adversary-3fc7e0c4.json A1): EVERY try's wall read is kept, each aged from its OWN bracket (its end when tight, its start when
+# loose), so a read already at or past the deadline is never discarded when the wall clock steps back before a later try, and an earlier loose read is never aged only
+# from the anchor's later point (that was late by up to the earlier bracket's width). checkedWall = max_k(wall_k - ref_k) + the anchor's ref: the check's wall instant at
+# monoTicks. It is never late for any try by more than that try's own tight width, and early by at most a loose try's own width (the same trade as a loose anchor, above).
+# r6 (adversary-1e1d7a76.json A2, the submillisecond case): a tight read aged from its bracket's END was still late by up to that width (1 ms), so a deadline 0.95 ms after a
+# wall read taken at the start of a tight bracket, with the wall clock stepped back, was let through. EVERY read is now aged from its bracket's START (ref_k = m1_k): a wall
+# read is never taken before its bracket starts, so checkedWall + the time since monoTicks is never late for any try; it is early by at most that try's own width (1 ms when
+# tight). Tightness still decides when to stop trying, which keeps that early margin small.
+function Get-DvClockAnchor([scriptblock]$Mono, [scriptblock]$Wall, [int]$Tries, [long]$TightTicks) {
+    $aged = [long]::MinValue
+    for ($i = 1; ; $i++) {
+        $m1 = [long](& $Mono); $w = [DateTime](& $Wall); $m2 = [long](& $Mono)
+        $tight = ($m2 - $m1 -le $TightTicks)
+        $ref = $m1
+        if ($w.Ticks - $ref -gt $aged) { $aged = $w.Ticks - $ref }
+        if ($tight -or $i -ge $Tries) {
+            $checked = [DateTime]::new([Math]::Min($aged + $ref, [DateTime]::MaxValue.Ticks), [DateTimeKind]::Utc)
+            return [pscustomobject]@{ wall = $w; checkedWall = $checked; monoTicks = $ref; widthTicks = $m2 - $m1; tries = $i; tight = $tight }
+        }
+    }
+}
+# (adversary-0d1dfc34.json A2: the check reads its own clock; the run start $t0, the 6 h default's anchor, is read after the run-dir setup exactly as before this card)
+$dlClock = [Diagnostics.Stopwatch]::StartNew()
+$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000
+function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }
+# r7 (adversary-ef043158.json A1): a check compared its own wall read and then dropped it, so a wall clock stepped forward before a check (read just short of the deadline)
+# and back after the write let the later re-checks accept a deadline that read, aged, had reached. EVERY wall read of every check is now kept as the anchor's are: aged
+# from a monotonic read taken just before it (never late; early by at most that read's own bracket) into $dlAnchor.checkedWall, the one instant every check compares.
+function Add-DvWallSeen([DateTime]$Wall, [long]$MonoBefore) {
+    $aged = $Wall.Ticks - $MonoBefore + $dlAnchor.monoTicks
+    if ($aged -gt $dlAnchor.checkedWall.Ticks) { $dlAnchor.checkedWall = [DateTime]::new([Math]::Min($aged, [DateTime]::MaxValue.Ticks), [DateTimeKind]::Utc) }
+}
+# One check's reads: monotonic, wall (kept, aged from that monotonic read), then monotonic LAST; passed on either clock.
+function Read-DvDeadlineClocks {
+    $m0 = $dlClock.Elapsed.Ticks
+    $wall = [DateTime]::UtcNow
+    Add-DvWallSeen $wall $m0
+    $since = Get-DvSinceCheck
+    return [pscustomobject]@{ wall = $wall; since = $since; passed = (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $since $wall) }
+}
+# r4 (adversary-3fc7e0c4.json A2): the time spent sampling counts too, on both clocks, so a deadline that passed inside the anchor's last bracket is refused here, before
+# the mkdir, and not afterwards as EXPIRED_IN_SETUP.
+# r6 (adversary-1e1d7a76.json A2 blocker): the check read the monotonic time FIRST and the wall clock after it, so a pause between the two (with the wall clock stepped back
+# in it) left both readings stale and let an expired deadline through to the write. The check now reads the wall clock first and the monotonic clock LAST: a pause anywhere
+# in the check lands before its monotonic read, which no step moves back. It runs here and again right before the one setup write (after the -RunDir resolution), so the
+# time the resolution takes counts too.
+# r7 (adversary-8dc21bae.json A2, DISTINGUISH): what the check guarantees is per clock, at that clock's own last read: a deadline reached in elapsed (monotonic) time by the
+# check's monotonic read, or on the wall clock by its wall read, is refused. No order of reads can promise both clocks at one instant: whichever clock is read last, the
+# other can change after its own last read (a wall step after the wall read, or a pause after the monotonic read). Elapsed time is the clock that cannot step, so it is
+# read last; a wall step after the wall read is seen by the next check (the run start below reads the wall clock first).
+function Assert-DvDeadlineAhead {
+    if ($null -eq $deadlineGiven) { return }
+    $dlNow = Read-DvDeadlineClocks
+    if ($dlNow.passed) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check ($($dlAnchor.checkedWall.ToString('o')) on the wall clock, then $([Math]::Round($dlNow.since.TotalSeconds, 3)) s of sampling on the monotonic clock); nothing was written" }
+}
+# r7 (adversary-8dc21bae.json A3): a -RunDir refusal inside the setup re-checks the deadline first, so a deadline that passed during the resolution (a slow drive lookup, a
+# suspended process) is reported as DEADLINE_UTC_PAST (nothing was written either way), never as a path refusal.
+function Stop-DvRunDirUsage([string]$Message) { Assert-DvDeadlineAhead; Stop-Usage $Message }
+Assert-DvDeadlineAhead
+# r2 (adversary-610009d2.json A1-A3, adversary-86d0baab.json A1/A4): the setup is ONE write, made right after the check above: New-Item -Force makes batch-jobs and every
+# missing directory above it (-RunDir included) in one call, so no setup write is left to run after a later check has seen the deadline pass. A deadline that passes during
+# it is refused typed (DEADLINE_UTC_EXPIRED_IN_SETUP, exit 2) at the run start below, or at once when that write fails after it passed (a plain file named batch-jobs);
+# a failure with the deadline still ahead is the write's own error, as before this card. Nothing is ever removed: the r1 rollback deleted a directory a pre-mkdir read had
+# seen absent (another writer, or an inherited PathType parameter default, could make that read wrong), missed parents New-Item made and swallowed a failed delete.
+# A check cannot stop a write that starts after it (a stall between the check and the call): such a write is refused at the next check, with what it made left in place.
+# (adversary-894a1026.json A4: the -RunDir resolution is inside the same catch, so a setup that fails there after the deadline passed is typed too.)
+# r5 (keys r4b B1, adversary r4c A2): -RunDir is resolved to its provider path FIRST, against the PowerShell location, and the write and every later path are built from that
+# one value. Joined raw, a bare drive spec ('C:') made C:\batch-jobs at the drive root while Resolve-Path named the drive's current directory as the run dir.
+# (adversary-e8faec83.json A1: a -RunDir on another provider, HKCU:\Software or Env:\x, resolves to a bare provider path the write would read relative to the file-system
+# location; one whose provider path is not a fully qualified file-system path is refused typed, before the write. adversary-8b676e8a.json A1: the write and the
+# resolution then name the FileSystem provider and join natively, so a non-file-system PowerShell location, Env: for one, cannot re-read a \\?\ or UNC run dir in its
+# own provider; ProviderPath is the native path every later .NET call opens.)
+# r6 (adversary-1e1d7a76.json A1, the class "a path resolved at one site, consumed unresolved at another"): every later consumer (L, the output guards, the quiet probe,
+# the job files, the receipts: Join-Path, the path probes, Get-ChildItem, Add-Content) reads $RunDir UNQUALIFIED, in the provider of the PowerShell location, so from Env: a
+# \\?\C:\ run dir was made by the write and then read in the Environment provider (OUTPUT_ZONE_UNRESOLVED, JOB_WRITE_FAILED, bare file names). A \\?\ or \\.\ drive path
+# that names the same file as its drive-letter form is used in that form (a drive path is read through its own FileSystem drive from any location); and the value every
+# consumer reads must resolve, unqualified from THIS location, to the FileSystem provider and to itself, or it is refused typed before the write (a UNC run dir from Env:).
+# r7 (adversary-8dc21bae.json A1): a provider-qualified spelling keeps the caller's text ('/' separators, '\.', '\x\..', a doubled separator) while the unqualified re-read
+# normalises it, so the comparison refused a valid run dir. The resolved value is canonicalised once (GetFullPath; a \\?\ path is left as it is) before the re-read.
+# r8 (adversary-c47aee4a.json A1, sibling the \\?\ drive-form test): a drive letter is case-insensitive, and the qualified resolution and GetFullPath keep the caller's case
+# ('FileSystem::c:\x' stays 'c:\x') while the unqualified re-read names the PSDrive root ('C:\x'), so the case-sensitive comparison refused a valid run dir. Two spellings
+# that differ ONLY in the case of a leading drive letter are the same path; everything after the letter is still compared exactly, and the re-read's spelling is used.
+# (adversary-a1cc9796.json A5: every comparison here is ORDINAL; PowerShell's -ceq is culture-aware and calls 'run' and 'ru<U+00AD>n', a soft hyphen inside, equal)
+function Test-DvSameSpelling([string]$A, [string]$B) {
+    if ([string]::Equals($A, $B, [StringComparison]::Ordinal)) { return $true }
+    return [bool]($A -cmatch '\A[A-Za-z]:' -and $B -cmatch '\A[A-Za-z]:' -and [string]::Equals($A.Substring(0, 1), $B.Substring(0, 1), [StringComparison]::OrdinalIgnoreCase) -and [string]::Equals($A.Substring(1), $B.Substring(1), [StringComparison]::Ordinal))
+}
+# r8 (adversary-a1cc9796.json A1): the drive-letter form of a \\?\ / \\.\ drive path, or $null when it may name another file. GetFullPath also expands an existing 8.3 alias
+# ('LA1CD2~1'), which names the same file, so a segment that differs ONLY that way (same segment count, the given segment holds '~' and does not end in '.' or ' ', which
+# a \\?\ path keeps and the drive form strips) is accepted and the long form is returned; any other difference ('.', '..', a trailing dot) keeps the \\?\ form.
+# r8 iteration 2 (adversary-e4af385c.json A1 blocker, A2): comparing segments was a heuristic: 'foo~bar/../x' passed it (GetFullPath ran the '..' that \\?\ keeps
+# literal) and an ancestor whose on-disk case differs ('MLVTMP' for 'mlvtmp') failed it. The test is now on the GIVEN text alone: the drive form names the same file as the
+# \\?\ form unless the text holds something only the drive form rewrites: a '/', a '.' or '..' segment, an empty segment (a doubled separator), a segment ending in '.' or
+# ' ', or a DOS device name (CON, NUL, COM1, ...). Otherwise GetFullPath only expands 8.3 aliases (and their ancestors' case), which name the same file; its result is used.
+# r9 (adversary-a915a1f7.json A1, A2): the device names are the DOCUMENTED reserved set only (COM1-COM9, LPT1-LPT9 and the superscripts 1-3; COM0 and LPT0 are ordinary
+# names), matched case-insensitively WITHOUT culture folding; and the '.' / '..' / trailing '.' or ' ' tests are ORDINAL: EndsWith(string) and -ceq are culture-aware and
+# read 'run.' + U+00AD (a soft hyphen) as a trailing dot and '.' + U+00AD as a '.' segment, so the \\?\ form was kept and refused from Env:.
+# r9 iteration 1 (adversary-c45a9d7b.json A1): the extension rule ('NUL.txt' is NUL) is for those documented names only; CONIN$ and CONOUT$ are devices only when spelled
+# whole, so 'CONIN$.txt' and 'CONOUT$.log' are ordinary names and keep the drive form.
+# r10 (hosted CI run 49195096843, the runner's TEMP is C:\Users\RUNNER~1\...): GetFullPath also EXPANDS every existing 8.3 alias in the path (.NET calls GetLongPathName
+# whenever the normalised text holds '~'), so the run dir was renamed to its long form and every path the run reports (runDir, RECEIPT_PERSIST_FAILED file=, BATCH_WRITE_REFUSED
+# file=) and every output-zone comparison against the caller's own spelling of its inputs stopped matching, where the base kept the caller's spelling (Resolve-Path never
+# expands). Both canonicalisations here are now LEXICAL only (GetFullPathName: separators, '.', '..', doubled separators, trailing dots and spaces): each '~' is held as a
+# private-use character the text does not contain, which GetFullPathName treats as an ordinary character, and put back afterwards, so no alias is expanded. A \\?\ drive
+# path that passes the filter above is therefore used in its drive form exactly as spelled, 8.3 aliases included, as a plain run dir is.
+# (adversary-bea5afe6.json A3: a valid path holding every private-use character, and no '~', exhausted the hold search and was refused. Text with no '~' needs no hold:
+# both callers pass a fully qualified path, whose GetFullPathName result holds only characters of the text, so GetFullPath finds no '~' and expands nothing. Otherwise the
+# hold is the first character the text does not hold, private-use first, then every other BMP character GetFullPathName treats as ordinary (U+0100 up, no surrogate):
+# over 63,000 candidates for a path of at most 32,767 characters, so one is always free; $null is kept only as a typed refusal should that ever fail.)
+function Get-DvFullPathAsSpelled([string]$Path) {
+    if ($Path.IndexOf('~') -lt 0) { return [IO.Path]::GetFullPath($Path) }
+    $seen = [bool[]]::new(65536)
+    foreach ($c in $Path.ToCharArray()) { $seen[[int]$c] = $true }
+    foreach ($span in @(@(0xE000, 0xF8FF), @(0x0100, 0xD7FF), @(0xF900, 0xFFFD))) {
+        for ($h = $span[0]; $h -le $span[1]; $h++) {
+            if (-not $seen[$h]) { $hold = [char]$h; return [IO.Path]::GetFullPath($Path.Replace('~', $hold)).Replace($hold, '~') }
+        }
+    }
+    return $null
+}
+function Get-DvDriveFormOf([string]$Inner) {
+    if ($Inner.Contains('/')) { return $null }
+    $segs = $Inner.Substring(3).Split('\')
+    for ($i = 0; $i -lt $segs.Count; $i++) {
+        $s = $segs[$i]
+        if ($s.Length -eq 0) { if ($i -eq $segs.Count - 1) { continue }; return $null }
+        if ([string]::Equals($s, '.', [StringComparison]::Ordinal) -or [string]::Equals($s, '..', [StringComparison]::Ordinal) -or $s.EndsWith('.', [StringComparison]::Ordinal) -or $s.EndsWith(' ', [StringComparison]::Ordinal)) { return $null }
+        if ([regex]::IsMatch($s, '\A(?:(?:CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\..*)?|CONIN\$|CONOUT\$)\z', [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Singleline')) { return $null }
+    }
+    $full = Get-DvFullPathAsSpelled $Inner
+    if ($null -eq $full -or $full.Length -lt 3 -or -not (Test-DvSameSpelling $full.Substring(0, 3) $Inner.Substring(0, 3))) { return $null }
+    return $full
+}
+$dlWriteStarted = $false
+try {
+    $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
+    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
+    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
+    $rdFull = Get-DvFullPathAsSpelled $RunDir
+    if ($null -eq $rdFull) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' leaves no character free to hold its '~', so it cannot be canonicalised without expanding its 8.3 aliases; nothing was written" }
+    $RunDir = $rdFull
+    if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z') { $rdDriveForm = Get-DvDriveFormOf $Matches[1]; if ($null -ne $rdDriveForm) { $RunDir = $rdDriveForm } }
+    $rdReadProvider = $null; $rdReadDrive = $null
+    $rdRead = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive) } catch { $null })
+    if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $null -eq $rdRead -or -not (Test-DvSameSpelling $rdRead $RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
+    $RunDir = $rdRead
+    Assert-DvDeadlineAhead
+    $dlWriteStarted = $true
+    New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
+    # r8 (adversary-a1cc9796.json A2): New-Item -Force returns WITHOUT an error over an existing plain file named batch-jobs, so the write is proved, not assumed: the
+    # failure is then classified by the catch below like any failed write (EXPIRED_IN_SETUP once the deadline has passed, otherwise this error).
+    # r11 (adversary-b44af20f.json A2, introduced by r8): the proof read the directory BEFORE the final resolution, so a run dir replaced between the two (renamed away, an
+    # empty directory put in its place) passed the proof and every later consumer used the replacement, whose batch-jobs is missing. The proof now reads the resolved value,
+    # the one $RunDir every later consumer joins.
+    # r12 (adversary-adddfc75.json A2, DISTINGUISH): the proof binds by PATH, not by directory identity. A replacement that already holds its own batch-jobs, swapped in
+    # between the write and the resolve, passes it, and the run then uses that replacement throughout: the same run as a caller naming that directory (an existing run dir
+    # is accepted, as on the base, whose mkdir-then-resolve had the same gap). A swap after the proof is the by-path gap every later reader and writer has, base included.
+    # Binding the made directory to every later use needs a directory handle held for the run, which this script does not take.
+    $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
+    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw "BATCH_JOBS_NOT_A_DIRECTORY the setup write did not make the directory $([IO.Path]::Combine($RunDir, 'batch-jobs') -replace '[\p{C}\p{Zl}\p{Zp}]', '?') (a file of that name is in the way)" }
+}
+catch {
+    # r7 (the r6 A2 sibling): this re-check read the monotonic clock before the wall clock, so a pause between the two with the wall clock stepped back left both readings
+    # stale and reported an expired deadline as the write's own error. It reads the clocks as every check does (Read-DvDeadlineClocks: monotonic LAST).
+    # r7 (adversary-ef043158.json A2): a failure before the write started (the first resolver on a missing drive) wrote nothing, so a deadline that passed first is
+    # DEADLINE_UTC_PAST, never EXPIRED_IN_SETUP's "while -RunDir and batch-jobs were made"; with the deadline ahead the failure's own error is rethrown.
+    if ($null -ne $deadlineGiven) {
+        if (-not $dlWriteStarted) { Assert-DvDeadlineAhead; throw }
+        $dlFail = Read-DvDeadlineClocks
+        if ($dlFail.passed) {
+            Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round($dlFail.since.TotalSeconds, 3)) s after the clock anchor on the monotonic clock), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
+        }
+    }
+    throw
+}
+$jobDir = [IO.Path]::Combine($RunDir, 'batch-jobs')   # (r5, adversary-8b676e8a.json A1 sibling: joined natively, as the write above, whatever the PowerShell location)
+$batchLog = [IO.Path]::Combine($RunDir, 'batch.log')
+$t0Mono = $dlClock.Elapsed.Ticks   # (r7, adversary-ef043158.json A1: the run start's wall read is kept too, aged from this read)
 $t0 = [DateTime]::UtcNow
-$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })
+Add-DvWallSeen $t0 $t0Mono
+$t0Since = Get-DvSinceCheck   # (r8, adversary-c47aee4a.json A3: read once, so the refusal reports the elapsed time that decided it)
+if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $t0Since $t0)) {
+    # (adversary-86d0baab.json A5: the refusal names both clocks, since a wall clock stepped back can put the run's start before the deadline it passed)
+    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round($t0Since.TotalSeconds, 3)) s after the clock anchor on the monotonic clock (every wall read so far, aged to that anchor: $($dlAnchor.checkedWall.ToString('o'))), the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
+}
+$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath
 if (-not $Purpose) { $Purpose = "Invoke-VenueLeaseBatch $(Split-Path -Leaf $RunDir)" }
 
@@ -1146,8 +1408,10 @@ function Invoke-InputGuard {
 
 function Assert-TempOutsideRunDir([string]$RunDirPath, [string]$TempPath, [string]$Shown) {
     # TEMP set inside -RunDir would put the close redirect back in it: a pure comparison of two spellings (no file system call), thrown as the redirect's failure
-    $runDirPrefix = Remove-TrailingSeparator $RunDirPath; if (-not $runDirPrefix.EndsWith('\')) { $runDirPrefix += '\' }
-    $tp = Remove-TrailingSeparator ([IO.Path]::GetFullPath($TempPath)); if (-not $tp.EndsWith('\')) { $tp += '\' }
+    # (r9 sibling of adversary-a915a1f7.json A2: the separator test is ORDINAL; the culture-aware EndsWith('\') read a run dir ending in '\' + U+00AD as ending in '\', so
+    # the prefix lost its separator and a sibling TEMP, 'C:\x\<U+00AD>other', was refused as inside -RunDir)
+    $runDirPrefix = Remove-TrailingSeparator $RunDirPath; if (-not $runDirPrefix.EndsWith('\', [StringComparison]::Ordinal)) { $runDirPrefix += '\' }
+    $tp = Remove-TrailingSeparator ([IO.Path]::GetFullPath($TempPath)); if (-not $tp.EndsWith('\', [StringComparison]::Ordinal)) { $tp += '\' }
     if ($tp.StartsWith($runDirPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "TEMP ($Shown) is inside -RunDir (physical $TempPath)" }
 }
 
