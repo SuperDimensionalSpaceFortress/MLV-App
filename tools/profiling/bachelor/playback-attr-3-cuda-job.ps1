@@ -7815,36 +7815,228 @@ $corePartitionScalars = Get-CorePartitionScalars $corePartitionHelperRecord $cor
 # Spliced verbatim into a -UtilSample job (Get-CorePartitionFunctionSource); test_util_sample_leg lifts them from this file by AST (*UtilSample*).
 # FAIL OPEN: each one returns a typed status and catches its own failures; nothing here sets an exit code or touches a verdict.
 
-# nvidia-smi as start-release-cuda-playback.ps1 (Resolve-NvidiaSmiCommand) finds it: PATH, then System32, then NVSMI. '' when none.
-function Resolve-UtilSampleNvidiaSmi {
+# BENCH-GPU-CLOCKS-FLUSH-1: the GPU side's pre-launch deadline. ONE Stopwatch and budget ($utilSampleGpuPreLaunchMs, started once before the resolver)
+# is passed to every pre-launch probe: Open-UtilSampleNvidiaSmi, the dGPU-state read, New-UtilSampleOwnedFile, Process.Start and the image read. No
+# probe is issued with under 1000 ms left; a probe whose answer or failure comes back after the deadline, or that fails with under 1000 ms left (the
+# deadline cut it), is refused with the same reason, never its own: unavailable(pre-launch-deadline), and a started pid is killed. r3 (sol S2, opus
+# TB-01): each probe is told to $CallLog (a test seam, $null in production) just before it is issued, which is where a fake clock advances in the sweep.
+function New-UtilSampleDeadline([double]$BudgetMs) { [ordered]@{ watch = [Diagnostics.Stopwatch]::StartNew(); budgetMs = $BudgetMs } }
+# Milliseconds left on it; an unreadable deadline (no stopwatch, no budget, a non-finite value) has none left (fail closed).
+function Get-UtilSampleTimeLeftMs($Deadline) {
     try {
-        # PATH walked by hand (a Get-Command result would make the whole job file a session-carrier tree to the attr3 spliced-body scan).
-        # adversary b544cdb8 A1: one directory at a time, each in its own try, so a PATH entry on an absent drive (Join-Path throws there under
-        # ErrorActionPreference=Stop) is skipped instead of ending the whole search with '' while System32 holds the executable.
-        # r4 key note: the System32 / NVSMI candidates are plain strings (no Join-Path outside the per-entry try), and an empty root is skipped
-        $dirs = [Collections.Generic.List[string]]::new()
-        foreach ($d in ([string]$env:PATH -split ';')) { $dirs.Add($d) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$env:SystemRoot)) { $dirs.Add([string]$env:SystemRoot + '\System32') }
-        if (-not [string]::IsNullOrWhiteSpace([string]$env:ProgramFiles)) { $dirs.Add([string]$env:ProgramFiles + '\NVIDIA Corporation\NVSMI') }
-        foreach ($d in $dirs) {
-            try {
-                if ([string]::IsNullOrWhiteSpace($d)) { continue }
-                $p = [IO.Path]::Combine($d.Trim().Trim('"'), 'nvidia-smi.exe')
-                if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
-            } catch { }
+        $e = $Deadline.watch.Elapsed
+        if ($e -isnot [TimeSpan] -or -not $Deadline.Contains('budgetMs')) { return [double]-1 }
+        $left = [double]$Deadline.budgetMs - [double]$e.TotalMilliseconds
+        if ([double]::IsNaN($left) -or [double]::IsInfinity($left)) { return [double]-1 }
+        return $left
+    } catch { return [double]-1 }
+}
+# r3: a probe's failure after it returned: pre-launch-deadline when it came back with under 1000 ms left (cut by, or past, the deadline), else $Own.
+function Get-UtilSampleLateWhy($Deadline, [string]$Own) { if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { 'pre-launch-deadline' } else { $Own } }
+# r3 adversary A3: the guard immediately before a probe: 1000 ms or more left, then $CallLog is told the probe, then the time is read AGAIN (so an
+# interval spent between the first read and the dispatch, the seam's or a scheduler's, is never credited to the probe). $true = issue it now.
+function Test-UtilSampleProbeLeft($Deadline, $CallLog, [string]$What) {
+    if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { return $false }
+    # r4 adversary A8: whatever the log's Add returns is discarded, so the guard's output is the one Boolean below
+    if ($null -ne $CallLog) { [void]$CallLog.Add($What) }
+    return ((Get-UtilSampleTimeLeftMs $Deadline) -ge 1000)
+}
+# r3 (sol S1, adversary A1): one no-follow walk of a candidate path, from its drive root down to the leaf, each component read as itself
+# (Get-AttrCudaFileId without -FollowLinks). Open-UtilSampleNvidiaSmi runs it before the hold is opened and again after. Returns { why; ids }: why
+# $null with one identity per component, else absent (Win32 2/3), nvidia-smi-reparse, nvidia-smi-open-failed or pre-launch-deadline.
+function Get-UtilSampleSmiWalk([string]$Path, $Parts, $Deadline, $CallLog) {
+    $w = @{ why = $null; ids = [Collections.Generic.List[object]]::new() }
+    $cur = $Path.Substring(0, 3); $pp = $cur
+    foreach ($seg in @(@('') + @($Parts))) {
+        if ($seg -ne '') { $pp = $cur; $cur = $cur.TrimEnd('\') + '\' + $seg }
+        if (-not (Test-UtilSampleProbeLeft $Deadline $CallLog "fileid $cur")) { $w.why = 'pre-launch-deadline'; break }
+        $id = $null; $fw = $null
+        try { $id = Get-AttrCudaFileId -Path $cur }
+        catch { $fw = Get-UtilSampleLateWhy $Deadline $(if ([string]$_.Exception.Message -match 'Win32 error [23]\)') { 'absent' } else { 'nvidia-smi-open-failed' }) }
+        if ($null -ne $fw) { $w.why = $fw; break }
+        if ((Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $w.why = 'pre-launch-deadline'; break }
+        if ($id.IsReparsePoint) { $w.why = 'nvidia-smi-reparse'; break }
+        # r4 adversary A5: a by-name read follows links in every component but its last, so a parent swapped for a junction after its own read would
+        # make this read land behind it. The parent is read again, as itself, right after: it must still be the identity read before and no
+        # reparse point, so a swap during the walk is refused before any handle is opened on the target (what is left after the walk's last read is
+        # the post-hold walk's to refuse)
+        if ($w.ids.Count -gt 0) {
+            if (-not (Test-UtilSampleProbeLeft $Deadline $CallLog "fileid $pp")) { $w.why = 'pre-launch-deadline'; break }
+            $pid2 = $null
+            try { $pid2 = Get-AttrCudaFileId -Path $pp } catch { $w.why = Get-UtilSampleLateWhy $Deadline 'nvidia-smi-identity-mismatch'; break }
+            if ((Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $w.why = 'pre-launch-deadline'; break }
+            if ($pid2.IsReparsePoint) { $w.why = 'nvidia-smi-reparse'; break }
+            $pa = $w.ids[$w.ids.Count - 1]
+            if ($pid2.VolumeSerialNumber -ne $pa.VolumeSerialNumber -or $pid2.FileIndexHigh -ne $pa.FileIndexHigh -or $pid2.FileIndexLow -ne $pa.FileIndexLow) { $w.why = 'nvidia-smi-identity-mismatch'; break }
         }
-    } catch { }
-    ''
+        $w.ids.Add($id)
+    }
+    $w
+}
+
+# nvidia-smi.exe, opened and held before it is trusted. Exactly two candidates (the System32 directory, then NVSMI under Program Files; -Candidates
+# replaces them in a test); no search path is read. For each candidate, after its text (a drive-letter root, plain components, no reserved device
+# name) and its drive type: (i) read every component from the drive root down to the leaf by its own name (Get-AttrCudaFileId without -FollowLinks),
+# BEFORE anything is opened through a link (r3 sol S1): any reparse point, live or dangling, refuses it with no handle on its target, and a component
+# that does not exist (Win32 2/3) makes the candidate absent; (ii) open the leaf for read, sharing read only: that handle is the HOLD, so the file
+# cannot be written, deleted or renamed while it is held; (iii) the held handle's identity must be the walked leaf's (a link swapped into the path
+# between (i) and (ii) opens another file and is refused here). Any refusal disposes the hold. Returns { path; hold; id; reason } (reason $null when
+# held). An absent candidate (or an empty one) moves on to the next; when none is held, reason is the first refusal, else nvidia-smi-missing.
+# $CallLog (a test seam, $null in production) is told each probe before it is issued. Every probe is under the one $Deadline (see
+# New-UtilSampleDeadline). The hold is released only by Stop-UtilSampleAll, once nvidia-smi has stopped or never started (Start-UtilSampleGpu keeps
+# it as smiHold).
+# CASES (BENCH-GPU-CLOCKS-FLUSH-1):
+#   case mid_segment_junction: a junction in a middle directory of the candidate path is refused (nvidia-smi-reparse)
+#   case last_segment_junction: a junction as the last directory (the one holding nvidia-smi.exe) is refused (nvidia-smi-reparse)
+#   case file_symlink_leaf: nvidia-smi.exe itself a symbolic link is refused (nvidia-smi-reparse)
+#   case not_local_root: a root that is not a drive letter (UNC, a \\?\ or \\.\ device path, provider-qualified, relative, drive-relative) is refused by its text, before any probe (nvidia-smi-not-local)
+#   case non_fixed_drive: a drive letter whose DriveInfo type is not Fixed (network, removable, absent) is refused after that one read (nvidia-smi-not-local)
+#   case non_canonical_path: a path Windows would rewrite ('.', '..', an empty component, a trailing dot or space, a stream colon, a forward slash) is refused by its text, before any probe (nvidia-smi-not-local)
+#   case missing_candidates: no candidate exists: nvidia-smi-missing; an empty candidate is skipped without ending the search
+#   case open_failed: a candidate that exists but cannot be opened for read (another handle shares nothing), or whose walk cannot be read, is refused (nvidia-smi-open-failed)
+#   case identity_mismatch: the leaf's own identity (volume serial + file index, read on its name) is not the held handle's: refused (nvidia-smi-identity-mismatch)
+#   case plain_file_accepted: a plain local file comes back with its live hold and the id that both its name and the hold carry
+#   case hold_blocks_rename_and_delete: the hold shares read only, so the leaf cannot be deleted or renamed, nor its directory renamed, while it is held
+#   case hold_released_after_stop: the hold stays in the GPU start record and is released only once nvidia-smi has stopped (or never started)
+#   case swap_between_check_and_start: a swap of the leaf's directory between the check and Process.Start is refused by the hold, or caught by the image check
+#   case image_mismatch_killed: the started process's image file is not the held file: that pid only is killed (nvidia-smi-image-mismatch)
+#   case image_unverified_killed: the started process's image identity cannot be read: that pid only is killed (nvidia-smi-image-unverified)
+#   case dgpu_probe_cut_at_deadline: each CIM read of the dGPU state carries -OperationTimeoutSec inside what is left of the one budget (pre-launch-deadline)
+#   case no_probe_under_1000ms: with under 1000 ms of the budget left no probe is issued at all: unavailable(pre-launch-deadline), no process, no CSV
+#   case late_result_refused: a probe (CIM read, file identity, Process.Start) that answers after the deadline is refused with the same reason; a started pid is killed
+#   case synchronous_residual: what the deadline cannot cut (the RESIDUAL line below); every CIM call is time-limited and no PnP cmdlet or search-path read remains
+#   case tail_not_flushed: a window whose last GPU row lags its end by more than max(500 ms, 2 x the median row gap) is unavailable(gpu-tail-not-flushed), never ok
+#   case flush_bytes_measured: gpu-util.csv's length is recorded just before nvidia-smi is killed and just after it exited (tail.bytesAtStop / bytesAfterExit)
+#   case names_have_fixtures: every case named here has a test_case_<name> fixture in tools/repo_hygiene/test_util_sample_leg.py, and the reverse
+# RESIDUAL (case synchronous_residual): a synchronous local CreateFileW (IO.File.Open, Get-AttrCudaFileId) or Process.Start on a Fixed local drive cannot be cut in-process; the deadline is checked before and after each, never during.
+function Open-UtilSampleNvidiaSmi($Candidates = $null, $Deadline = $null, $CallLog = $null) {
+    $o = [ordered]@{ path = ''; hold = $null; id = $null; reason = 'nvidia-smi-missing' }
+    $first = $null
+    try {
+        if ($null -eq $Deadline) { $Deadline = New-UtilSampleDeadline 15000 }
+        if ($null -eq $Candidates) {
+            $Candidates = @(([string][Environment]::SystemDirectory).TrimEnd('\') + '\nvidia-smi.exe')
+            if (-not [string]::IsNullOrWhiteSpace([string]$env:ProgramFiles)) { $Candidates += ([string]$env:ProgramFiles).TrimEnd('\') + '\NVIDIA Corporation\NVSMI\nvidia-smi.exe' }
+        }
+        foreach ($c in @($Candidates)) {
+            $p = [string]$c
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            $why = $null; $hold = $null
+            try {
+                # the text first, with no probe: a drive-letter root, then plain components only (no reserved device name such as NUL or COM1)
+                $parts = @($p.Substring([math]::Min(3, $p.Length)).Split('\'))
+                if ($p -cnotmatch '^[A-Za-z]:\\' -or @($parts | Where-Object { $_ -eq '' -or $_ -match '^\.+$' -or $_ -match '[. ]$' -or $_ -match '[/:*?"<>|\x00-\x1f]' -or $_ -match '^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(\..*)?$' }).Count -gt 0) { $why = 'nvidia-smi-not-local' }
+                elseif ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { $why = 'pre-launch-deadline' }
+                elseif (-not (Test-UtilSampleProbeLeft $Deadline $CallLog "drive $($p.Substring(0, 2))")) { $why = 'pre-launch-deadline' }
+                else {
+                    $dt = [IO.DriveInfo]::new($p.Substring(0, 1)).DriveType
+                    if ((Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $why = 'pre-launch-deadline' }
+                    elseif ($dt -ne [IO.DriveType]::Fixed) { $why = 'nvidia-smi-not-local' }
+                }
+                # (i) the walk, each component read as itself, before any open that would follow a link
+                $w1 = $null
+                if ($null -eq $why) { $w1 = Get-UtilSampleSmiWalk $p $parts $Deadline $CallLog; $why = $w1.why }
+                # (ii) the hold
+                if ($null -eq $why) {
+                    if (-not (Test-UtilSampleProbeLeft $Deadline $CallLog "open $p")) { $why = 'pre-launch-deadline' }
+                    else {
+                        try { $hold = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) }
+                        catch {
+                            $ex = $_.Exception
+                            while ($ex -is [Management.Automation.MethodInvocationException] -and $null -ne $ex.InnerException) { $ex = $ex.InnerException }
+                            $why = Get-UtilSampleLateWhy $Deadline $(if ($ex -is [IO.FileNotFoundException] -or $ex -is [IO.DirectoryNotFoundException]) { 'absent' } else { 'nvidia-smi-open-failed' })
+                        }
+                        if ($null -eq $why -and (Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $why = 'pre-launch-deadline' }
+                    }
+                }
+                # (ii-b) r3 adversary A1: the walk again, now that the hold is open (the held file's ancestors cannot be renamed while it is held):
+                # every component must be the one the first walk read and none a reparse point, so a junction swapped into the path during the
+                # first walk (which a no-follow read of the last component alone cannot see) is refused
+                $leafId = $null
+                if ($null -eq $why) {
+                    $w2 = Get-UtilSampleSmiWalk $p $parts $Deadline $CallLog
+                    $why = $(if ($w2.why -ceq 'absent') { 'nvidia-smi-identity-mismatch' } else { $w2.why })
+                    if ($null -eq $why) {
+                        if ($w2.ids.Count -ne $w1.ids.Count) { $why = 'nvidia-smi-identity-mismatch' }
+                        else { for ($k = 0; $k -lt $w2.ids.Count; $k++) { $a = $w1.ids[$k]; $b = $w2.ids[$k]; if ($a.VolumeSerialNumber -ne $b.VolumeSerialNumber -or $a.FileIndexHigh -ne $b.FileIndexHigh -or $a.FileIndexLow -ne $b.FileIndexLow) { $why = 'nvidia-smi-identity-mismatch'; break } } }
+                        if ($null -eq $why) { $leafId = $w2.ids[$w2.ids.Count - 1] }
+                    }
+                }
+                # (iii) the hold's identity is the walked leaf's
+                if ($null -eq $why) {
+                    if (-not (Test-UtilSampleProbeLeft $Deadline $CallLog 'fileid <hold>')) { $why = 'pre-launch-deadline' }
+                    else {
+                        $hid = Get-AttrCudaFileId -Stream $hold
+                        if ((Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $why = 'pre-launch-deadline' }
+                        elseif ($hid.VolumeSerialNumber -ne $leafId.VolumeSerialNumber -or $hid.FileIndexHigh -ne $leafId.FileIndexHigh -or $hid.FileIndexLow -ne $leafId.FileIndexLow) { $why = 'nvidia-smi-identity-mismatch' }
+                        else { $o.path = $p; $o.hold = $hold; $o.id = $hid; $o.reason = $null; $hold = $null; return $o }
+                    }
+                }
+            } catch { $why = Get-UtilSampleLateWhy $Deadline 'nvidia-smi-open-failed' }
+            finally { if ($null -ne $hold) { try { $hold.Dispose() } catch { } } }
+            if ($why -ceq 'pre-launch-deadline') { $o.reason = $why; return $o }
+            if ($why -cne 'absent' -and $null -eq $first) { $first = $why }
+        }
+        if ($null -ne $first) { $o.reason = $first }
+    } catch { if ($null -eq $o.hold) { $o.reason = 'nvidia-smi-open-failed' } }
+    $o
+}
+
+# The production image-identity read for Start-UtilSampleGpu: the file identity (Get-AttrCudaFileId) of the started process's main module, read
+# through Process.MainModule (the job template defines no native type); the loader may not have mapped it yet, so it is read again for up to about
+# 2 s. $null when it cannot be read (the process ended first, or the read is refused): the caller then kills that pid (nvidia-smi-image-unverified).
+# r3 (sol S2): the retry consults the one pre-launch $Deadline: no attempt is issued with under 1000 ms of it left ($null; the caller reads that as
+# cut by the deadline).
+# r3 adversary A2: the deadline is read again after each step of an attempt (the module read, the identity read, the exit read), so no further
+# read or sleep begins once under 1000 ms are left.
+function Get-UtilSampleImageId($Proc, $Deadline = $null) {
+    $short = { $null -ne $Deadline -and (Get-UtilSampleTimeLeftMs $Deadline) -lt 1000 }
+    for ($i = 0; $i -lt 40; $i++) {
+        if (& $short) { return $null }
+        $f = $null
+        try { $Proc.Refresh(); $f = [string]$Proc.MainModule.FileName } catch { }
+        if (& $short) { return $null }
+        if (-not [string]::IsNullOrEmpty($f)) { try { return (Get-AttrCudaFileId -Path $f) } catch { } }
+        if (& $short) { return $null }
+        try { if ($Proc.HasExited) { return $null } } catch { return $null }
+        if (& $short) { return $null }
+        Start-Sleep -Milliseconds 50
+    }
+    $null
 }
 
 # The dGPU's power state from the PnP record (DEVPKEY_Device_PowerData bytes 4-7: 1 = D0 .. 4 = D3), which sends the device no I/O and does not
 # wake it (project memory bachelor-dgpu-nvidia-smi-wake-trap-20261011). Wait-VenueQuiet.ps1 reads it the same way; the reason tokens are its own.
-function Get-UtilSampleDgpuState {
+# BENCH-GPU-CLOCKS-FLUSH-1: read through CIM (Win32_PnPEntity, then its GetDeviceProperties method: the provider the PnP cmdlets wrap) so that each
+# call carries -OperationTimeoutSec, the whole seconds left of the one pre-launch $Deadline (at least 1: none is issued with under 1000 ms left). A
+# call that fails with under 1000 ms left (its timeout or the deadline cut it), or that answers after the deadline, is pre-launch-deadline, never a
+# D-state; an answer that comes back before the deadline is read (opus key3 r2: the comment and the code now say the same). The filter's doubled
+# backslash is WQL's string escape for one backslash (r3, sol S3: executed against real WMI, where the single-backslash form is an invalid query).
+function Get-UtilSampleDgpuState($Deadline = $null, $CallLog = $null) {
     try {
-        $d = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction Stop | Where-Object { [string]$_.InstanceId -like 'PCI\VEN_10DE*' })
+        if ($null -eq $Deadline) { $Deadline = New-UtilSampleDeadline 15000 }
+        $late = @{ state = $null; reason = 'pre-launch-deadline' }
+        if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { return $late }
+        $d = $null
+        if ($null -ne $CallLog) { [void]$CallLog.Add('cim-instance Win32_PnPEntity') }
+        # r3 adversary A3: the timeout comes from a read taken right before the call, never an earlier one
+        $left = Get-UtilSampleTimeLeftMs $Deadline
+        if ($left -lt 1000) { return $late }
+        try { $d = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass = 'Display' AND DeviceID LIKE 'PCI\\VEN[_]10DE%' AND Present = TRUE" -OperationTimeoutSec ([int][math]::Floor($left / 1000)) -ErrorAction Stop) }
+        catch { if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { return $late }; throw }
+        if ((Get-UtilSampleTimeLeftMs $Deadline) -le 0) { return $late }
+        $d = @($d | Where-Object { [string]$_.DeviceID -like 'PCI\VEN_10DE*' })
         if ($d.Count -eq 0) { return @{ state = 'absent'; reason = 'no-dgpu' } }
         if ($d.Count -gt 1) { return @{ state = $null; reason = 'multi-dgpu-ambiguous' } }
-        $data = [byte[]]@((Get-PnpDeviceProperty -InstanceId ([string]$d[0].InstanceId) -KeyName 'DEVPKEY_Device_PowerData' -ErrorAction Stop).Data)
+        if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { return $late }
+        $pr = $null
+        if ($null -ne $CallLog) { [void]$CallLog.Add('cim-method GetDeviceProperties') }
+        $left = Get-UtilSampleTimeLeftMs $Deadline
+        if ($left -lt 1000) { return $late }
+        try { $pr = Invoke-CimMethod -InputObject $d[0] -MethodName GetDeviceProperties -Arguments @{ devicePropertyKeys = [string[]]@('DEVPKEY_Device_PowerData') } -OperationTimeoutSec ([int][math]::Floor($left / 1000)) -ErrorAction Stop }
+        catch { if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { return $late }; throw }
+        if ((Get-UtilSampleTimeLeftMs $Deadline) -le 0) { return $late }
+        $data = [byte[]]@(@($pr.deviceProperties | Where-Object { [string]$_.KeyName -ceq 'DEVPKEY_Device_PowerData' } | Select-Object -First 1).Data)
         $raw = $null
         if ($data.Count -ge 8) { $raw = [BitConverter]::ToInt32($data, 4) }
         if ($null -ne $raw -and $raw -ge 1 -and $raw -le 4) { return @{ state = "D$($raw - 1)"; reason = $null } }
@@ -7854,16 +8046,29 @@ function Get-UtilSampleDgpuState {
 
 # WAKE RULE: a cuda leg always starts nvidia-smi (and says it can wake the dGPU before the app does); any other leg reads the D-state first ($DState)
 # and starts it only in D0, else skipped_wake_risk with the state's reason and no process. Status running | skipped_wake_risk | unavailable.
-function Start-UtilSampleGpu([string]$Backend, [string]$SmiPath, [string]$CsvPath, $DState) {
-    $r = [ordered]@{ status = 'unavailable'; reason = $null; why = $null; proc = $null; pid = $null; startTicks = $null; dState = $null; wakeDisclosure = $null; owned = $false; hold = $null }
+# BENCH-GPU-CLOCKS-FLUSH-1: $Smi is Open-UtilSampleNvidiaSmi's record. Its hold is copied into this record first (smiHold), so the Stop-UtilSampleAll
+# call that releases gpu-util.csv's hold releases it too, once nvidia-smi has stopped or was never started. $Deadline is the one pre-launch deadline:
+# the D-state read, the CSV creation and Process.Start each need 1000 ms of it left, and one that answers after it is refused (a started pid is
+# killed). The held path is launched as checked, with no second look at the name; then the image the process mapped must be the held file
+# ($ImageId, a test seam whose production default is Get-UtilSampleImageId): a different file, or one that cannot be read, kills that pid only.
+# r3 (sol S2): the image read is a probe of the same deadline (none with under 1000 ms left; an answer after it is refused), and so is the launch:
+# a Process.Start that throws after the deadline is pre-launch-deadline. $Launch is a test seam ($null in production: Process.Start of the held
+# path) and $CallLog is told each probe (dstate, create, hold, start, image) just before it is issued; nothing runs between the last check and the launch.
+function Start-UtilSampleGpu([string]$Backend, $Smi, [string]$CsvPath, $DState, $Deadline = $null, $ImageId = $null, $Launch = $null, $CallLog = $null) {
+    $r = [ordered]@{ status = 'unavailable'; reason = $null; why = $null; proc = $null; pid = $null; startTicks = $null; dState = $null; wakeDisclosure = $null; owned = $false; hold = $null; smiHold = $null; bytesAtKill = $null; killedAtStart = $false }
+    try { if ($null -ne $Smi) { $r.smiHold = $Smi.hold } } catch { }
     try {
+        if ($null -eq $Deadline) { $Deadline = New-UtilSampleDeadline 15000 }
+        if ($null -eq $ImageId) { $ImageId = ${function:Get-UtilSampleImageId} }
         # adversary 9d648094 A5: the backend is compared lower-cased (a 'CUDA' leg is a cuda leg); A4: the PnP record is read on every backend, so
         # nvidia-smi only ever runs against exactly one NVIDIA adapter (and -i 0 binds its rows to that one).
         $be = ([string]$Backend).ToLowerInvariant()
+        if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { $r.reason = 'pre-launch-deadline'; return $r }
         $ds = $null
-        try { $ds = & $DState } catch { $ds = @{ state = $null; reason = 'pnp-read-failed' } }
+        try { $ds = & $DState $Deadline $CallLog } catch { $ds = @{ state = $null; reason = (Get-UtilSampleLateWhy $Deadline 'pnp-read-failed') } }
         if ($null -eq $ds) { $ds = @{ state = $null; reason = 'pnp-read-failed' } }
         $r.dState = $ds.state
+        if ($ds.reason -ceq 'pre-launch-deadline' -or (Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $r.reason = 'pre-launch-deadline'; return $r }
         if ($ds.state -ceq 'absent') { $r.reason = 'no-dgpu'; return $r }
         if ($be -ceq 'cuda') {
             if ($ds.reason -ceq 'multi-dgpu-ambiguous' -or $ds.reason -ceq 'pnp-read-failed') { $r.reason = [string]$ds.reason; return $r }
@@ -7876,41 +8081,104 @@ function Start-UtilSampleGpu([string]$Backend, [string]$SmiPath, [string]$CsvPat
             }
             $r.wakeDisclosure = 'non-cuda leg: the dGPU read D0 before nvidia-smi started; its 250 ms polling can keep the dGPU awake for the run'
         }
-        if ([string]::IsNullOrEmpty($SmiPath) -or -not (Test-Path -LiteralPath $SmiPath -PathType Leaf)) { $r.reason = 'nvidia-smi-missing'; return $r }
+        # BENCH-GPU-CLOCKS-FLUSH-1: only a held nvidia-smi.exe is started (the resolver's refusal is the reason otherwise)
+        if ($null -eq $Smi -or $null -eq $Smi.hold -or [string]::IsNullOrEmpty([string]$Smi.path)) { $r.reason = $(if ($null -ne $Smi -and $Smi.reason) { [string]$Smi.reason } else { 'nvidia-smi-missing' }); return $r }
         # sol r4 B3: nvidia-smi -f truncates its file, so the job creates it first (New-UtilSampleOwnedFile): a name that is already there is
         # unavailable(gpu-util-occupied) with no process and its bytes untouched; the name stays held until nvidia-smi is stopped.
-        $own = New-UtilSampleOwnedFile $CsvPath
-        if ($null -eq $own.hold) { $r.reason = "gpu-util-$($own.reason)"; $r.why = $own.why; return $r }
+        $own = New-UtilSampleOwnedFile $CsvPath $Deadline $CallLog
+        if ($null -eq $own.hold) { if ($own.reason -ceq 'pre-launch-deadline') { $r.reason = $own.reason } else { $r.reason = "gpu-util-$($own.reason)" }; $r.why = $own.why; return $r }
         $r.hold = $own.hold; $r.owned = $true
-        $psi =[Diagnostics.ProcessStartInfo]::new($SmiPath, ('--query-gpu=timestamp,utilization.gpu,utilization.memory,clocks.sm,pstate,power.draw --format=csv,noheader,nounits -i 0 -lms 250 -f "' + $CsvPath + '"'))
+        $psi =[Diagnostics.ProcessStartInfo]::new([string]$Smi.path, ('--query-gpu=timestamp,utilization.gpu,utilization.memory,clocks.sm,pstate,power.draw --format=csv,noheader,nounits -i 0 -lms 250 -f "' + $CsvPath + '"'))
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
-        $p = [Diagnostics.Process]::Start($psi)
+        if (-not (Test-UtilSampleProbeLeft $Deadline $CallLog "start $([string]$Smi.path)")) { $r.reason = 'pre-launch-deadline'; return $r }
+        $p = $(if ($null -ne $Launch) { & $Launch $psi } else { [Diagnostics.Process]::Start($psi) })
         $r.proc = $p; $r.pid = $p.Id
-        try { $r.startTicks = $p.StartTime.ToUniversalTime().Ticks } catch { }
+        $usBad = $null
+        # r3 adversary A2: nothing else is read off the process (its start time, its image) once under 1000 ms are left
+        if ((Get-UtilSampleTimeLeftMs $Deadline) -lt 1000) { $usBad = 'pre-launch-deadline' }
+        else { try { $r.startTicks = $p.StartTime.ToUniversalTime().Ticks } catch { } }
+        if ($null -eq $usBad -and -not (Test-UtilSampleProbeLeft $Deadline $CallLog "image $($p.Id)")) { $usBad = 'pre-launch-deadline' }
+        if ($null -eq $usBad) {
+            $usImg = $null
+            try { $usImg = & $ImageId $p $Deadline } catch { $usImg = $null }
+            if ((Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $usBad = 'pre-launch-deadline' }
+            elseif ($null -eq $usImg) { $usBad = Get-UtilSampleLateWhy $Deadline 'nvidia-smi-image-unverified' }
+            elseif ($usImg.VolumeSerialNumber -ne $Smi.id.VolumeSerialNumber -or $usImg.FileIndexHigh -ne $Smi.id.FileIndexHigh -or $usImg.FileIndexLow -ne $Smi.id.FileIndexLow) { $usBad = 'nvidia-smi-image-mismatch' }
+        }
+        if ($null -ne $usBad) {
+            # that pid only (Process.Kill without the tree), retried once; the process stays in the record so the stop proves it ended before the holds go
+            # r3 adversary A6: this is that sampler's first kill, so gpu-util.csv's length is read just before it (bytesAtKill; Stop-UtilSampleAll
+            # carries it as bytesAtStop and reads bytesAfterExit once it observes the exit)
+            # r4 adversary A6: killedAtStart marks that this kill's pre-kill read was taken, so an unknown one ($null: the read threw) stays unknown
+            # through every later stop, never replaced by a later read labelled bytesAtStop
+            $r.reason = $usBad; $r.killedAtStart = $true
+            try { if ($null -ne $r.hold -and -not $p.HasExited) { $r.bytesAtKill = [int64]$r.hold.get_Length() } } catch { }
+            try { if (-not $p.HasExited) { $p.Kill() } } catch { try { $p.Kill() } catch { $r.why = 'kill-failed: ' + ([string]$_.Exception.Message -replace '\s+', ' ') } }
+            try { [void]$p.WaitForExit(5000) } catch { }
+            return $r
+        }
         $r.status = 'running'
-    } catch { $r.status = 'unavailable'; $r.reason = 'nvidia-smi-failed'; $r.why = ([string]$_.Exception.Message -replace '\s+', ' ') }
+    } catch {
+        $r.status = 'unavailable'; $r.reason = $(if ($null -ne $Deadline) { Get-UtilSampleLateWhy $Deadline 'nvidia-smi-failed' } else { 'nvidia-smi-failed' }); $r.why = ([string]$_.Exception.Message -replace '\s+', ' ')
+        # a process that did start before the throw is ended (that pid only), its length read first; the stop still proves it before the holds go
+        if ($null -ne $r.proc) { $r.killedAtStart = $true }
+        try { if ($null -ne $r.proc -and $null -ne $r.hold -and -not $r.proc.HasExited) { $r.bytesAtKill = [int64]$r.hold.get_Length() } } catch { }
+        try { if ($null -ne $r.proc -and -not $r.proc.HasExited) { $r.proc.Kill() } } catch { }
+    }
     $r
 }
 
 # adversary 01d6ad51 A3: a sampler CSV the job owns from creation to the writer's stop. CreateNew (a name already there is 'occupied', its bytes
 # untouched), then a read handle that shares read/write but NOT delete is opened before the create handle closes, so the name cannot be deleted,
 # renamed or replaced (a hard link swapped in) while the writer runs; the writer opens this same empty file. hold = that handle ($null on refusal).
-function New-UtilSampleOwnedFile([string]$Path) {
+# BENCH-GPU-CLOCKS-FLUSH-1: $Deadline (the GPU side's pre-launch deadline, optional): under 1000 ms left creates nothing, and a create that answers
+# after it gives its hold back; both are reason pre-launch-deadline. r3 (sol S2): each of its three probes (the CreateNew, the hold's open, and the
+# existence read that tells occupied from create-failed) needs 1000 ms left, and a failure that comes back with under 1000 ms left is
+# pre-launch-deadline, never its own cause. $CallLog (a test seam) is told each probe just before it is issued.
+function New-UtilSampleOwnedFile([string]$Path, $Deadline = $null, $CallLog = $null) {
     $o = [ordered]@{ hold = $null; reason = $null; why = $null }
+    $short = { $null -ne $Deadline -and (Get-UtilSampleTimeLeftMs $Deadline) -lt 1000 }
+    if (& $short) { $o.reason = 'pre-launch-deadline'; return $o }
     $c = $null
+    # r3 adversary A3: each probe's guard reads the time again after the probe is logged (Test-UtilSampleProbeLeft), right before it is issued
+    $go = { param($What) $null -eq $Deadline -or (Test-UtilSampleProbeLeft $Deadline $CallLog $What) }
     try {
+        if (-not (& $go "create $Path")) { $o.reason = 'pre-launch-deadline'; return $o }
         $c = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        $o.hold = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        if (-not (& $go "hold $Path")) { $o.reason = 'pre-launch-deadline' }
+        else { $o.hold = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite) }
+        if ($null -ne $Deadline -and $null -ne $o.hold -and (Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $o.hold.Dispose(); $o.hold = $null; $o.reason = 'pre-launch-deadline' }
     } catch {
-        $o.reason = $(if ($null -eq $c -and (Test-Path -LiteralPath $Path)) { 'occupied' } else { 'create-failed' })
         $o.why = ([string]$_.Exception.Message -replace '\s+', ' ')
-    } finally { if ($null -ne $c) { $c.Dispose() } }
+        if (& $short) { $o.reason = 'pre-launch-deadline' }
+        elseif ($null -ne $c) { $o.reason = 'create-failed' }
+        elseif (-not (& $go "exists $Path")) { $o.reason = 'pre-launch-deadline' }
+        else {
+            $ex = Test-Path -LiteralPath $Path
+            if ($null -ne $Deadline -and (Get-UtilSampleTimeLeftMs $Deadline) -le 0) { $o.reason = 'pre-launch-deadline' } elseif ($ex) { $o.reason = 'occupied' } else { $o.reason = 'create-failed' }
+        }
+    } finally {
+        if ($null -ne $c) {
+            # r4 adversary A4: a refusal after this CreateNew (the hold refused, failed or answered after the deadline) removes the empty file it
+            # made, so it never leaves a gpu-util.csv behind and a retry on the name is not 'occupied'. Only the file this create made: its identity
+            # is read through the create handle (which shares no write or delete, so nothing else can have changed it), and the delete goes through
+            # Remove-AttrCudaFileById, which removes the name only if it is still that exact object (never a pathname delete)
+            $cid = $null
+            if ($null -eq $o.hold) { try { $cid = Get-AttrCudaFileId -Stream $c } catch { } }
+            $c.Dispose()
+            if ($null -ne $cid) {
+                $rm = 'LEFT_UNAVAILABLE'
+                try { $rm = [string](Remove-AttrCudaFileById -Path $Path -FileId $cid) } catch { }
+                if ($rm -cne 'DELETED') { $o.why = (([string]$o.why + " residue-kept: $rm").Trim()) }
+            }
+        }
+    }
     $o
 }
 
 # The CPU sampler child: a bounded pwsh (-EncodedCommand; Invoke-UtilSampleCpuLoop), BelowNormal, on $Affinity when non-zero. Status running | unavailable.
-function Start-UtilSampleCpu([string]$PwshPath, [string]$Encoded, [string]$CsvPath, [string]$StopFile, [string]$AppName, [int64]$Affinity, [int64]$DeadlineMs, [int]$GpuPid, [int64]$GpuStartTicks, [string]$AppPath = '') {
+function Start-UtilSampleCpu([string]$PwshPath, [string]$Encoded, [string]$CsvPath, [string]$StopFile, [string]$AppName, [int64]$Affinity, [int64]$DeadlineMs, [int]$GpuPid, [int64]$GpuStartTicks, [string]$AppPath = '', [string]$GpuCsvPath = '') {
     $r = [ordered]@{ status = 'unavailable'; reason = $null; why = $null; proc = $null; pid = $null; affinityObserved = $null; priorityObserved = $null }
     try {
         if ([string]::IsNullOrEmpty($PwshPath) -or -not (Test-Path -LiteralPath $PwshPath -PathType Leaf)) { $r.reason = 'cpu-sampler-start-failed'; $r.why = 'pwsh not found'; return $r }
@@ -7930,6 +8198,8 @@ function Start-UtilSampleCpu([string]$PwshPath, [string]$Encoded, [string]$CsvPa
         $psi.Environment['MLV_US_PARENT_START'] = [string]$pst
         $psi.Environment['MLV_US_GPU_PID'] = [string]$GpuPid
         $psi.Environment['MLV_US_GPU_START'] = [string]$GpuStartTicks
+        # r4 adversary A3: the GPU CSV whose length the child reads before a deadline kill of nvidia-smi
+        $psi.Environment['MLV_US_GPU_CSV'] = $GpuCsvPath
         $p = [Diagnostics.Process]::Start($psi)
         $r.proc = $p; $r.pid = $p.Id; $r.status = 'running'
         try {
@@ -8033,7 +8303,7 @@ function Get-UtilSampleAppSnapshot($Procs, [string]$AppPath, $Watch = $null, $Br
 # read is bracketed by two monotonic reads; a bracket wider than 50 ms, a failed read, or a previous read that failed or was unbracketed leaves
 # counterMs empty, and the summary refuses a window holding a cpuTotalPct without one (cpu-counter-interval-unbound). res.created is set only once
 # CreateNew succeeded (A2: the child's exit 0 is its positive ownership signal). $SnapSeam: a test seam for the app snapshot ($null = Get-Process).
-function Invoke-UtilSampleCpuLoop([string]$CsvPath, [string]$StopFile, [string]$AppName, [int]$IntervalMs, [int64]$DeadlineMs, $ReadTotal, [int]$ParentPid, [int64]$ParentStartTicks, [int]$GpuPid, [int64]$GpuStartTicks, $UtcTicks = $null, [string]$AppPath = '', $SnapSeam = $null) {
+function Invoke-UtilSampleCpuLoop([string]$CsvPath, [string]$StopFile, [string]$AppName, [int]$IntervalMs, [int64]$DeadlineMs, $ReadTotal, [int]$ParentPid, [int64]$ParentStartTicks, [int]$GpuPid, [int64]$GpuStartTicks, $UtcTicks = $null, [string]$AppPath = '', $SnapSeam = $null, [string]$GpuCsvPath = '') {
     $res = [ordered]@{ endedBy = $null; rows = 0; counterErrors = 0; gpuKilled = $false; created = $false; written = $false }
     if ($null -eq $UtcTicks) { $UtcTicks = { [DateTime]::UtcNow.Ticks } }
     $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -8124,7 +8394,11 @@ function Invoke-UtilSampleCpuLoop([string]$CsvPath, [string]$StopFile, [string]$
     # created alone is no ownership signal: written is set only once the last write and the close both succeeded (the child exits 0 on it alone)
     $res.written = $wrote
     if ($null -ne $gHeld) {
-        try { if ($res.endedBy -cne 'stop-file' -and -not $gHeld.HasExited) { $gHeld.Kill(); $res.gpuKilled = $true } } catch { }
+        # r4 adversary A3: gpu-util.csv's length is read just before this kill (through its own read handle; the job's hold shares read/write) and
+        # written, with CreateNew, to <gpu csv>.killbytes, where the parent's Stop-UtilSampleAll reads it as that kill's bytesAtStop
+        try { if ($res.endedBy -cne 'stop-file' -and -not $gHeld.HasExited) {
+            if (-not [string]::IsNullOrEmpty($GpuCsvPath)) { try { $kf = [IO.File]::Open($GpuCsvPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); try { $kb = $kf.get_Length() } finally { $kf.Dispose() }; $kw = [IO.File]::Open($GpuCsvPath + '.killbytes', [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); try { $kx = $u8.GetBytes([string][int64]$kb); $kw.Write($kx, 0, $kx.Length) } finally { $kw.Dispose() } } catch { } }
+            $gHeld.Kill(); $res.gpuKilled = $true } } catch { }
         try { $gHeld.Dispose() } catch { }
     }
     $res
@@ -8170,7 +8444,7 @@ function Test-UtilSampleStopped($Rec) {
 # adversary c0d9d471 A3: $Prev is the record of an earlier stop (the outer finally's retry passes it). A side that record already shows stopped is
 # kept as it was, never stopped again: a CPU child that exited 0 on the first stop would otherwise read as exited before the retry's stop, which
 # drops the ownership of a file it did create.
-function Stop-UtilSampleAll($GpuStart, $CpuStart, $WriteStop, [int]$WaitMs, $Prev = $null) {
+function Stop-UtilSampleAll($GpuStart, $CpuStart, $WriteStop, [int]$WaitMs, $Prev = $null, [string]$ChildKillBytesPath = '') {
     $r = [ordered]@{ gpu = $null; cpu = $null; stopFileWhy = $null }
     $pg = $null; $pc = $null
     try { if ($null -ne $Prev -and $null -ne $Prev.gpu -and $Prev.gpu.stopped) { $pg = $Prev.gpu } } catch { }
@@ -8181,7 +8455,32 @@ function Stop-UtilSampleAll($GpuStart, $CpuStart, $WriteStop, [int]$WaitMs, $Pre
     $gpuExitedBefore = $null; $cpuExitedBefore = $null
     try { if ($null -eq $pg -and $null -ne $Prev -and $null -ne $Prev.gpu -and $Prev.gpu.Contains('preStop') -and $null -ne $Prev.gpu.preStop) { $gpuExitedBefore = [bool]$Prev.gpu.preStop } } catch { }
     try { if ($null -eq $pc -and $null -ne $Prev -and $null -ne $Prev.cpu -and $Prev.cpu.Contains('preStop') -and $null -ne $Prev.cpu.preStop) { $cpuExitedBefore = [bool]$Prev.cpu.preStop } } catch { }
-    if ($null -ne $pg) { $r.gpu = $pg } else { $r.gpu = Stop-UtilSampleProcess $(if ($null -ne $GpuStart) { $GpuStart.proc }) $WaitMs $true $gpuExitedBefore }
+    if ($null -ne $pg) { $r.gpu = $pg } else {
+        # BENCH-GPU-CLOCKS-FLUSH-1 (measure, fail closed): gpu-util.csv's length through its own hold just before the kill and just after the exit, so
+        # a summary can see rows nvidia-smi had not written when it was killed (the tail check in Get-UtilSampleGpuSummary refuses that window)
+        # r3 (sol S4, fable A6): bytesAtStop is the FIRST stop's snapshot (a retry keeps the earlier record's, never re-reads it), and bytesAfterExit
+        # is read only once this stop observed the exit (stopped); a stop that left nvidia-smi running records $null there, never a live length
+        $usGpuProc = $(if ($null -ne $GpuStart) { $GpuStart.proc })
+        # r3 adversary A4: the earlier stop's observation is kept even when it was unknown ($null); A6: a sampler Start-UtilSampleGpu already
+        # killed carries the length read before that kill (bytesAtKill), and a process already ended before this stop has no pre-kill length
+        $usBytesAtStop = $null; $usPrevAtStop = $false
+        try { if ($null -ne $Prev -and $null -ne $Prev.gpu -and $Prev.gpu.Contains('bytesAtStop')) { $usBytesAtStop = $Prev.gpu.bytesAtStop; $usPrevAtStop = $true } } catch { }
+        if (-not $usPrevAtStop) {
+            # r4 adversary A6: a start that killed its process (killedAtStart) took the pre-kill read then; its value is kept even when unknown ($null)
+            try { if ($null -ne $GpuStart -and (($GpuStart.Contains('killedAtStart') -and $GpuStart.killedAtStart) -or ($GpuStart.Contains('bytesAtKill') -and $null -ne $GpuStart.bytesAtKill))) { $usBytesAtStop = $GpuStart.bytesAtKill; $usPrevAtStop = $true } } catch { }
+        }
+        # r4 adversary A3: the CPU child kills nvidia-smi at its own deadline (a delayed parent); it reads gpu-util.csv's length just before that kill
+        # and writes it to $ChildKillBytesPath (Invoke-UtilSampleCpuLoop), so a process that ended before this stop with no read of the job's own
+        # has that pre-kill length here
+        if (-not $usPrevAtStop -and -not [string]::IsNullOrEmpty($ChildKillBytesPath)) {
+            try { if ($null -ne $usGpuProc -and $usGpuProc.HasExited -and (Test-Path -LiteralPath $ChildKillBytesPath -PathType Leaf)) { $usBytesAtStop = [int64]::Parse(([IO.File]::ReadAllText($ChildKillBytesPath)).Trim(), [Globalization.CultureInfo]::InvariantCulture); $usPrevAtStop = $true } } catch { }
+        }
+        if (-not $usPrevAtStop) { try { if ($null -ne $usGpuProc -and $null -ne $GpuStart.hold -and -not $usGpuProc.HasExited) { $usBytesAtStop = [int64]$GpuStart.hold.get_Length() } } catch { } }
+        $r.gpu = Stop-UtilSampleProcess $usGpuProc $WaitMs $true $gpuExitedBefore
+        $usBytesAfterExit = $null; try { if ($null -ne $usGpuProc -and $null -ne $GpuStart.hold -and $r.gpu.stopped) { $usBytesAfterExit = [int64]$GpuStart.hold.get_Length() } } catch { }
+        # (a FileStream's Length is read through get_Length(): PowerShell turns a property getter's exception into $null, which [int64] makes 0)
+        $r.gpu['bytesAtStop'] = $usBytesAtStop; $r.gpu['bytesAfterExit'] = $usBytesAfterExit
+    }
     $cp = $(if ($null -ne $CpuStart) { $CpuStart.proc })
     if ($null -ne $pc) { $cp = $null }
     if ($null -ne $cp) {
@@ -8191,6 +8490,8 @@ function Stop-UtilSampleAll($GpuStart, $CpuStart, $WriteStop, [int]$WaitMs, $Pre
     if ($null -ne $pc) { $r.cpu = $pc } else { $r.cpu = Stop-UtilSampleProcess $cp $WaitMs $false $cpuExitedBefore }
     # adversary 01d6ad51 A3: gpu-util.csv's name is released only once nvidia-smi is stopped (or never started)
     try { if ($null -ne $GpuStart -and $null -ne $GpuStart.hold -and ($r.gpu.stopped -or $r.gpu.why -ceq 'not-started')) { $GpuStart.hold.Dispose() } } catch { }
+    # BENCH-GPU-CLOCKS-FLUSH-1: and so is nvidia-smi.exe's (Open-UtilSampleNvidiaSmi's hold, kept in the start record as smiHold)
+    try { if ($null -ne $GpuStart -and $null -ne $GpuStart.smiHold -and ($r.gpu.stopped -or $r.gpu.why -ceq 'not-started')) { $GpuStart.smiHold.Dispose() } } catch { }
     $r
 }
 
@@ -8415,6 +8716,31 @@ function Get-UtilSampleStats($Values) {
     @{ n = $v.Count; mean = [math]::Round($mean, 3); p95 = [math]::Round($sorted[[int][math]::Ceiling(0.95 * $sorted.Count) - 1], 3) }
 }
 
+# BENCH-GPU-CLOCKS-FLUSH-1: a number, or $null when it is absent, not a number or not finite (never 0).
+# r3 (sol hardening): a boolean, an empty or non-numeric string is not a number either ($null, never the 0 or 1 a cast would make of it).
+function ConvertTo-UtilSampleFinite($Value) {
+    try {
+        # adversary A10: nor a char or an enum (a cast would make 65 of 'A')
+        if ($null -eq $Value -or $Value -is [bool] -or $Value -is [char] -or $Value -is [enum]) { return $null }
+        $d = 0.0
+        if ($Value -is [string]) { if (-not [double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $null } }
+        else { $d = [double]$Value }
+        if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $null }
+        return $d
+    } catch { return $null }
+}
+
+# BENCH-GPU-CLOCKS-FLUSH-1: median (the mean of the middle two for an even count) and maximum of the non-null values (3 decimals); each $null for none
+# or a non-finite result.
+function Get-UtilSampleMedianMax($Values) {
+    $v = @(@($Values) | ForEach-Object { ConvertTo-UtilSampleFinite $_ } | Where-Object { $null -ne $_ } | Sort-Object)
+    if ($v.Count -eq 0) { return @{ n = 0; median = $null; max = $null } }
+    $k = [int][math]::Floor($v.Count / 2)
+    $med = $(if ($v.Count % 2 -eq 1) { $v[$k] } else { ($v[$k - 1] + $v[$k]) / 2.0 })
+    $med = ConvertTo-UtilSampleFinite $med; $mx = ConvertTo-UtilSampleFinite $v[$v.Count - 1]
+    @{ n = $v.Count; median = $(if ($null -ne $med) { [math]::Round($med, 3) }); max = $(if ($null -ne $mx) { [math]::Round($mx, 3) }) }
+}
+
 # Duration-weighted mean of one field of interval rows (sol r4 B4): each row weighs the interval it measured (intervalMs, adversary 01d6ad51 A2),
 # so a row that covers a 5 s stall weighs five times a 1 s row and the row after a stalled read weighs only its own span; rows with a $null value or
 # no weight are left out. n is the rows used; mean $null for none or non-finite.
@@ -8524,12 +8850,20 @@ function Test-UtilSampleClockSteady($Rows) {
 # gpuUtilStatus: ok | partial(no_window) | skipped_wake_risk | unavailable(<token>). Statistics are utilization.gpu over the rows inside the window.
 # adversary 9d648094 A7: $Stop (the gpu side of the stop record, optional) with exitedBeforeStop is unavailable(nvidia-smi-exited-early): a sampler
 # that died mid-window leaves rows that do not cover it. A8: a non-finite mean is unavailable(non-finite), never ok with no number.
+# BENCH-GPU-CLOCKS-FLUSH-1: over the same rows inside the window, smMhz {median, max} (clocks.sm) and powerW {mean, max} (power.draw); rowGapMs {n, median,
+# max} between consecutive rows inside it; tail {bytesAtStop, bytesAfterExit (the stop record's gpu-util.csv lengths), lastRowLagMs (the window's end
+# minus the last row's stamp)}. A window whose last row lags its end by more than max(500 ms, 2 x the median row gap) was cut short (rows nvidia-smi
+# never wrote before it was killed): unavailable(gpu-tail-not-flushed), with no statistics, never ok over a truncated window.
 function Get-UtilSampleGpuSummary($Parsed, $Start, $Window, $Stop = $null) {
-    $s = [ordered]@{ status = 'unavailable(start-not-reached)'; mean = $null; p95 = $null; rowsInWindow = 0; rowsTotal = 0; disclosure = $null; skipReason = $null }
+    $s = [ordered]@{ status = 'unavailable(start-not-reached)'; mean = $null; p95 = $null; rowsInWindow = 0; rowsTotal = 0; disclosure = $null; skipReason = $null
+        smMhz = $null; powerW = $null; rowGapMs = $null; tail = $null }
     try {
         if ($null -eq $Start) { return $s }
         $s.disclosure = $Start.wakeDisclosure
         if ($Start.status -ceq 'skipped_wake_risk') { $s.status = 'skipped_wake_risk'; $s.skipReason = $Start.reason; return $s }
+        # r3 adversary A6: the stop record's byte measurements are carried for a refused start too (a sampler Start-UtilSampleGpu killed)
+        $s.tail = [ordered]@{ bytesAtStop = $null; bytesAfterExit = $null; lastRowLagMs = $null }
+        try { if ($null -ne $Stop) { $s.tail.bytesAtStop = $Stop.bytesAtStop; $s.tail.bytesAfterExit = $Stop.bytesAfterExit } } catch { }
         if ($Start.status -cne 'running') { $s.status = "unavailable($($Start.reason))"; return $s }
         $s.rowsTotal = $Parsed.rows.Count
         if ($null -ne $Stop -and $Stop.exitedBeforeStop) { $s.status = 'unavailable(nvidia-smi-exited-early)'; return $s }
@@ -8540,6 +8874,24 @@ function Get-UtilSampleGpuSummary($Parsed, $Start, $Window, $Stop = $null) {
         if ($null -ne $Window -and -not (Test-UtilSampleClockSteady $Parsed.rows)) { $s.status = 'unavailable(sample-clock-unverified)'; return $s }
         $in = @(Select-UtilSampleWindowRows $Parsed.rows $Window)
         $s.rowsInWindow = $in.Count
+        $gaps = [Collections.Generic.List[double]]::new()
+        for ($i = 1; $i -lt $in.Count; $i++) { $gaps.Add(($in[$i].utc - $in[$i - 1].utc).TotalMilliseconds) }
+        $gm = Get-UtilSampleMedianMax $gaps
+        $s.rowGapMs = [ordered]@{ n = $gm.n; median = $gm.median; max = $gm.max }
+        $all = @($Parsed.rows)
+        $lagRaw = $null
+        if ($null -ne $Window -and $all.Count -gt 0) { $lagRaw = ConvertTo-UtilSampleFinite ($Window.endUtc - $all[$all.Count - 1].utc).TotalMilliseconds }
+        if ($null -ne $lagRaw) { $s.tail.lastRowLagMs = [math]::Round([double]$lagRaw, 3) }
+        # r3 (sol S5): the tail gate comes first and does not depend on utilization being supported (or on any row being inside the window): a
+        # truncated window is gpu-tail-not-flushed with no statistics (adversary A7: the cadence figures included), never not-supported /
+        # no-rows-in-window; adversary A9: the raw lag is compared, not its rounded copy
+        $lim = 500.0; if ($null -ne $gm.median) { $lim = [math]::Max(500.0, 2.0 * [double]$gm.median) }
+        if ($null -ne $lagRaw -and [double]$lagRaw -gt $lim) { $s.status = 'unavailable(gpu-tail-not-flushed)'; $s.rowGapMs = $null; return $s }
+        # and the clock / power figures are their own measurements: kept when utilization is not supported or not finite
+        $sm = Get-UtilSampleMedianMax @($in | ForEach-Object { $_.sm })
+        $s.smMhz = [ordered]@{ median = $sm.median; max = $sm.max }
+        $pw = @($in | ForEach-Object { $_.power })
+        $s.powerW = [ordered]@{ mean = (Get-UtilSampleStats $pw).mean; max = (Get-UtilSampleMedianMax $pw).max }
         $st = Get-UtilSampleStats @($in | ForEach-Object { $_.util })
         if ($st.n -eq 0) {
             if ($in.Count -eq 0) { $s.status = 'unavailable(no-rows-in-window)' } else { $s.status = 'unavailable(not-supported)' }
@@ -8597,12 +8949,23 @@ function Get-UtilSampleCpuSummary($Parsed, $Start, $Window, $Stop = $null) {
 # usable), partial (one usable, or no window), unavailable (neither). utilSampleReason names every side that is not ok ('+'-joined), or $null.
 function Get-UtilSampleScalars($Gpu, $Cpu, [bool]$HasWindow) {
     $o = [ordered]@{ utilSampleStatus = 'unavailable'; utilSampleReason = 'scalars-failed'; gpuUtilStatus = $null; gpuUtilMean = $null; gpuUtilP95 = $null; gpuRowsInWindow = $null
-        gpuRowsTotal = $null; gpuUtilDisclosure = $null; cpuTotalMean = $null; appCpuMeanCores = $null; cpuRowsInWindow = $null; cpuRowsTotal = $null }
+        gpuRowsTotal = $null; gpuUtilDisclosure = $null; cpuTotalMean = $null; appCpuMeanCores = $null; cpuRowsInWindow = $null; cpuRowsTotal = $null
+        gpuSmClockMhzMedian = $null; gpuSmClockMhzMax = $null; gpuPowerWMean = $null; gpuPowerWMax = $null; gpuRowGapMsMedian = $null; gpuRowGapMsMax = $null; gpuTailLagMs = $null
+        gpuTailBytesAtStop = $null; gpuTailBytesAfterExit = $null }
     try {
         $gs = 'unavailable(summary-failed)'; $cs = 'unavailable(summary-failed)'
         if ($null -ne $Gpu) {
             $gs = [string]$Gpu.status
             $o.gpuUtilMean = $Gpu.mean; $o.gpuUtilP95 = $Gpu.p95; $o.gpuRowsInWindow = $Gpu.rowsInWindow; $o.gpuRowsTotal = $Gpu.rowsTotal; $o.gpuUtilDisclosure = $Gpu.disclosure
+            # BENCH-GPU-CLOCKS-FLUSH-1: the clocks / power / cadence / tail figures (a non-finite one is $null, never 0)
+            try {
+                $o.gpuSmClockMhzMedian = ConvertTo-UtilSampleFinite $Gpu.smMhz.median; $o.gpuSmClockMhzMax = ConvertTo-UtilSampleFinite $Gpu.smMhz.max
+                $o.gpuPowerWMean = ConvertTo-UtilSampleFinite $Gpu.powerW.mean; $o.gpuPowerWMax = ConvertTo-UtilSampleFinite $Gpu.powerW.max
+                $o.gpuRowGapMsMedian = ConvertTo-UtilSampleFinite $Gpu.rowGapMs.median; $o.gpuRowGapMsMax = ConvertTo-UtilSampleFinite $Gpu.rowGapMs.max
+                $o.gpuTailLagMs = ConvertTo-UtilSampleFinite $Gpu.tail.lastRowLagMs
+                # r3 (sol S4): the gpu-util.csv lengths at the kill and after the observed exit reach summary.json
+                $o.gpuTailBytesAtStop = ConvertTo-UtilSampleFinite $Gpu.tail.bytesAtStop; $o.gpuTailBytesAfterExit = ConvertTo-UtilSampleFinite $Gpu.tail.bytesAfterExit
+            } catch { }
         }
         if ($null -ne $Cpu) {
             $cs = [string]$Cpu.status
@@ -8652,7 +9015,7 @@ if ($utilSampleEmit) {
 $pc = $null
 try { $pc = [Diagnostics.PerformanceCounter]::new('Processor', '% Processor Time', '_Total') } catch { }
 $rt = { if ($null -eq $pc) { throw 'counter-unavailable' }; $pc.NextValue() }
-$us = Invoke-UtilSampleCpuLoop ([string]$env:MLV_US_CSV) ([string]$env:MLV_US_STOP) ([string]$env:MLV_US_APP) 1000 ([int64]$env:MLV_US_DEADLINE_MS) $rt ([int]$env:MLV_US_PARENT) ([int64]$env:MLV_US_PARENT_START) ([int]$env:MLV_US_GPU_PID) ([int64]$env:MLV_US_GPU_START) $null ([string]$env:MLV_US_APP_PATH)
+$us = Invoke-UtilSampleCpuLoop ([string]$env:MLV_US_CSV) ([string]$env:MLV_US_STOP) ([string]$env:MLV_US_APP) 1000 ([int64]$env:MLV_US_DEADLINE_MS) $rt ([int]$env:MLV_US_PARENT) ([int64]$env:MLV_US_PARENT_START) ([int]$env:MLV_US_GPU_PID) ([int64]$env:MLV_US_GPU_START) $null ([string]$env:MLV_US_APP_PATH) $null ([string]$env:MLV_US_GPU_CSV)
 if ($null -ne $us -and $us.created -and $us.written) { exit 0 }
 exit 6
 '@
@@ -8661,7 +9024,7 @@ exit 6
     if ($usEncoded.Length -gt 32000) { throw "DUAL_VENUE_UTIL_SAMPLE_CHILD_TOO_LONG the encoded CPU sampler is $($usEncoded.Length) chars (limit 32000, one command line)" }
     $usAffinity = [int64]0
     if ($CorePartitionHelperMask) { $usAffinity = ConvertFrom-CorePartitionMask $CorePartitionHelperMask 'CorePartitionHelperMask' }
-    $usFunctions = Get-CorePartitionFunctionSource @(${function:Resolve-UtilSampleNvidiaSmi}, ${function:Get-UtilSampleDgpuState}, ${function:New-UtilSampleOwnedFile}, ${function:Start-UtilSampleGpu}, ${function:Start-UtilSampleCpu}, ${function:Stop-UtilSampleProcess}, ${function:Test-UtilSampleStopped}, ${function:Stop-UtilSampleAll}, ${function:Test-UtilSampleCpuOwned},${function:Read-UtilSampleText}, ${function:Split-UtilSampleLines}, ${function:ConvertFrom-UtilSampleGpuRow}, ${function:ConvertFrom-UtilSampleGpuCsv}, ${function:ConvertFrom-UtilSampleCpuRow}, ${function:ConvertFrom-UtilSampleCpuCsv}, ${function:Get-UtilSamplePlayWindow},${function:Get-UtilSampleStats}, ${function:Get-UtilSampleWeightedMean}, ${function:Select-UtilSampleWindowRows}, ${function:Get-UtilSampleClockWitness}, ${function:Get-UtilSampleHostZone}, ${function:Resolve-UtilSampleCaptureZone}, ${function:Get-UtilSampleWindowClockWhy}, ${function:Test-UtilSampleClockSteady}, ${function:Get-UtilSampleGpuSummary}, ${function:Get-UtilSampleCpuSummary}, ${function:Get-UtilSampleScalars}) "`n"
+    $usFunctions = Get-CorePartitionFunctionSource @(${function:New-UtilSampleDeadline}, ${function:Get-UtilSampleTimeLeftMs}, ${function:Get-UtilSampleLateWhy}, ${function:Test-UtilSampleProbeLeft}, ${function:Get-UtilSampleSmiWalk}, ${function:Open-UtilSampleNvidiaSmi}, ${function:Get-UtilSampleImageId}, ${function:Get-UtilSampleDgpuState}, ${function:New-UtilSampleOwnedFile}, ${function:Start-UtilSampleGpu}, ${function:Start-UtilSampleCpu}, ${function:Stop-UtilSampleProcess}, ${function:Test-UtilSampleStopped}, ${function:Stop-UtilSampleAll}, ${function:Test-UtilSampleCpuOwned},${function:Read-UtilSampleText}, ${function:Split-UtilSampleLines}, ${function:ConvertFrom-UtilSampleGpuRow}, ${function:ConvertFrom-UtilSampleGpuCsv}, ${function:ConvertFrom-UtilSampleCpuRow}, ${function:ConvertFrom-UtilSampleCpuCsv}, ${function:Get-UtilSamplePlayWindow},${function:Get-UtilSampleStats}, ${function:ConvertTo-UtilSampleFinite}, ${function:Get-UtilSampleMedianMax}, ${function:Get-UtilSampleWeightedMean}, ${function:Select-UtilSampleWindowRows}, ${function:Get-UtilSampleClockWitness}, ${function:Get-UtilSampleHostZone}, ${function:Resolve-UtilSampleCaptureZone}, ${function:Get-UtilSampleWindowClockWhy}, ${function:Test-UtilSampleClockSteady}, ${function:Get-UtilSampleGpuSummary}, ${function:Get-UtilSampleCpuSummary}, ${function:Get-UtilSampleScalars}) "`n"
     $usLaunchLine = "Write-JobTrace 'step smoke-launch start (app launch + load + playback)'"
     $usDoneLine = 'Write-JobTrace "step smoke-launch done rc=$smokeRc"'
     $usStart = $usOpen + "`n" + $usFunctions + "`n" + "`$utilSampleBackend = '$(([string]$Backend).ToLowerInvariant())'`n`$utilSampleAffinity = [int64]$usAffinity`n`$utilSampleEncoded = '$usEncoded'`n" + @'
@@ -8689,26 +9052,39 @@ function Publish-UtilSampleFiles {
 }
 # adversary 1697fe31 A2: the host zone nvidia-smi will stamp in, read before it starts (and again at the stop)
 try { $utilSampleZoneAtStart = Get-UtilSampleHostZone } catch { }
-try { $utilSampleGpuStart = Start-UtilSampleGpu $utilSampleBackend (Resolve-UtilSampleNvidiaSmi) $utilSampleGpuCsv ${function:Get-UtilSampleDgpuState} } catch { }
+# BENCH-GPU-CLOCKS-FLUSH-1: ONE pre-launch deadline for the GPU side, started here, before the resolver, and passed to every pre-launch probe
+$utilSampleGpuPreLaunchMs = 15000
+$utilSampleGpuDeadline = New-UtilSampleDeadline $utilSampleGpuPreLaunchMs
+try { $utilSampleGpuStart = Start-UtilSampleGpu $utilSampleBackend (Open-UtilSampleNvidiaSmi -Deadline $utilSampleGpuDeadline) $utilSampleGpuCsv ${function:Get-UtilSampleDgpuState} $utilSampleGpuDeadline } catch { }
 $utilSampleGpuPid = 0; $utilSampleGpuTicks = [int64]0
 if ($null -ne $utilSampleGpuStart.pid) { $utilSampleGpuPid = [int]$utilSampleGpuStart.pid }
 if ($null -ne $utilSampleGpuStart.startTicks) { $utilSampleGpuTicks = [int64]$utilSampleGpuStart.startTicks }
 # bounded: the smoke process timeout + 90 s, on the child's own monotonic clock
-try { $utilSampleCpuStart = Start-UtilSampleCpu "$env:ProgramFiles\PowerShell\7\pwsh.exe" $utilSampleEncoded $utilSampleCpuCsv $utilSampleStopFile ([IO.Path]::GetFileNameWithoutExtension($exePath)) $utilSampleAffinity ([int64](30000 + [double]$SmokeProcessTimeoutMs + 60000)) $utilSampleGpuPid $utilSampleGpuTicks ([string]$exePath) } catch { }
+try { $utilSampleCpuStart = Start-UtilSampleCpu "$env:ProgramFiles\PowerShell\7\pwsh.exe" $utilSampleEncoded $utilSampleCpuCsv $utilSampleStopFile ([IO.Path]::GetFileNameWithoutExtension($exePath)) $utilSampleAffinity ([int64](30000 + [double]$SmokeProcessTimeoutMs + 60000)) $utilSampleGpuPid $utilSampleGpuTicks ([string]$exePath) $(if ($utilSampleGpuStart.owned) { $utilSampleGpuCsv } else { '' }) } catch { }
 Write-JobTrace "step util-sample start gpu=$($utilSampleGpuStart.status) gpuReason=$($utilSampleGpuStart.reason) gpuPid=$($utilSampleGpuStart.pid) dState=$($utilSampleGpuStart.dState) cpu=$($utilSampleCpuStart.status) cpuReason=$($utilSampleCpuStart.reason) cpuPid=$($utilSampleCpuStart.pid) cpuAffinity=$($utilSampleCpuStart.affinityObserved) cpuPriority=$($utilSampleCpuStart.priorityObserved)"
 '@ + "`n" + $usClose + "`n"
     $text = Edit-UtilSampleText $text ($usLaunchLine + "`n") ($usStart + $usLaunchLine + "`n") 'start the samplers before the measured launch at'
     $usStop = $usOpen + "`n" + @'
 try {
-    $utilSampleStopRecord = Stop-UtilSampleAll $utilSampleGpuStart $utilSampleCpuStart { [void](Publish-AttrCudaText -Path $utilSampleStopFile -Value 'stop') } 5000
+    $utilSampleStopRecord = Stop-UtilSampleAll $utilSampleGpuStart $utilSampleCpuStart { [void](Publish-AttrCudaText -Path $utilSampleStopFile -Value 'stop') } 5000 -ChildKillBytesPath ($utilSampleGpuCsv + '.killbytes')
     $utilSampleStopped = Test-UtilSampleStopped $utilSampleStopRecord
     try { $utilSampleZoneAtStop = Get-UtilSampleHostZone } catch { }
-    Write-JobTrace "step util-sample stop site=smoke-launch-done gpuStopped=$($utilSampleStopRecord.gpu.stopped) gpuKilled=$($utilSampleStopRecord.gpu.killed) cpuStopped=$($utilSampleStopRecord.cpu.stopped) cpuKilled=$($utilSampleStopRecord.cpu.killed) cpuExit=$($utilSampleStopRecord.cpu.exitCode) stopFile=$($utilSampleStopRecord.stopFileWhy)"
+    Write-JobTrace "step util-sample stop site=smoke-launch-done gpuStopped=$($utilSampleStopRecord.gpu.stopped) gpuKilled=$($utilSampleStopRecord.gpu.killed) gpuBytesAtStop=$($utilSampleStopRecord.gpu.bytesAtStop) gpuBytesAfterExit=$($utilSampleStopRecord.gpu.bytesAfterExit) cpuStopped=$($utilSampleStopRecord.cpu.stopped) cpuKilled=$($utilSampleStopRecord.cpu.killed) cpuExit=$($utilSampleStopRecord.cpu.exitCode) stopFile=$($utilSampleStopRecord.stopFileWhy)"
 } catch { Write-JobTrace "step util-sample stop site=smoke-launch-done error=$([string]$_.CategoryInfo.Reason)" }
 '@ + "`n" + $usClose + "`n"
     $text = Edit-UtilSampleText $text ($usDoneLine + "`n") ($usDoneLine + "`n" + $usStop) 'stop the samplers after the measured launch at'
     $usMetricsAnchor = '# A SUCCESS summary.json, which the failure paths above all write but the success path did not:'
     $usMetrics = $usOpen + "`n" + @'
+# r4 adversary A2: a first stop that left nvidia-smi running is retried here (up to twice, on its own count; the outer finally keeps its two), BEFORE
+# the summary is computed, so summary.json carries the stop record those retries end with: the first pre-kill length, and the length after the exit
+# once a retry observes it. Only an unstopped GPU side starts a retry (the CPU side's retries stay the finally's).
+try {
+    for ($utilSampleSummaryTry = 0; $utilSampleSummaryTry -lt 2 -and $null -ne $utilSampleStopRecord -and $null -ne $utilSampleStopRecord.gpu -and -not ($utilSampleStopRecord.gpu.stopped -or $utilSampleStopRecord.gpu.why -ceq 'not-started'); $utilSampleSummaryTry++) {
+        $utilSampleStopRecord = Stop-UtilSampleAll $utilSampleGpuStart $utilSampleCpuStart { [void](Publish-AttrCudaText -Path $utilSampleStopFile -Value 'stop') } 5000 $utilSampleStopRecord ($utilSampleGpuCsv + '.killbytes')
+        $utilSampleStopped = Test-UtilSampleStopped $utilSampleStopRecord
+        Write-JobTrace "step util-sample stop site=summary try=$utilSampleSummaryTry gpuStopped=$($utilSampleStopRecord.gpu.stopped) gpuBytesAtStop=$($utilSampleStopRecord.gpu.bytesAtStop) gpuBytesAfterExit=$($utilSampleStopRecord.gpu.bytesAfterExit) cpuStopped=$($utilSampleStopRecord.cpu.stopped)"
+    }
+} catch { Write-JobTrace "step util-sample stop site=summary error=$([string]$_.CategoryInfo.Reason)" }
 try {
     $utilSampleWindow = Get-UtilSamplePlayWindow $rawLog
     $utilSampleStopGpu = $null; $utilSampleStopCpu = $null
@@ -8739,7 +9115,8 @@ Write-JobTrace "step util-sample summary status=$($utilSampleScalars['utilSample
     $usKeysAnchor = '    cpuFrames = $gpuSummary.cpuFrames' + $usEol
     $usKeysAt = $text.IndexOf($usKeysAnchor, $usMetricsAt, [StringComparison]::Ordinal)
     if ($usKeysAt -lt 0) { throw 'DUAL_VENUE_UTIL_SAMPLE_ANCHOR_MISSING the success summary has no cpuFrames line to put the sampler scalars after' }
-    $usKeyNames = @('utilSampleStatus', 'utilSampleReason', 'gpuUtilStatus', 'gpuUtilMean', 'gpuUtilP95', 'gpuRowsInWindow', 'gpuRowsTotal', 'gpuUtilDisclosure', 'cpuTotalMean', 'appCpuMeanCores', 'cpuRowsInWindow', 'cpuRowsTotal')
+    $usKeyNames = @('utilSampleStatus', 'utilSampleReason', 'gpuUtilStatus', 'gpuUtilMean', 'gpuUtilP95', 'gpuRowsInWindow', 'gpuRowsTotal', 'gpuUtilDisclosure', 'cpuTotalMean', 'appCpuMeanCores', 'cpuRowsInWindow', 'cpuRowsTotal',
+        'gpuSmClockMhzMedian', 'gpuSmClockMhzMax', 'gpuPowerWMean', 'gpuPowerWMax', 'gpuRowGapMsMedian', 'gpuRowGapMsMax', 'gpuTailLagMs', 'gpuTailBytesAtStop', 'gpuTailBytesAfterExit')
     $usKeyLines = @("    $usOpen") + @($usKeyNames | ForEach-Object { "    $_ = `$utilSampleScalars['$_']" }) + @("    $usClose")
     $text = $text.Substring(0, $usKeysAt + $usKeysAnchor.Length) + (($usKeyLines -join $usEol) + $usEol) + $text.Substring($usKeysAt + $usKeysAnchor.Length)
     $usFinallyAnchor = "    if (`$OwnerClipDir) {`n        Close-AttrCudaOwnerFootageWorkspace -Handles `$ownerViewHandles -Views @(`$ownerViews)`n"
@@ -8748,9 +9125,9 @@ Write-JobTrace "step util-sample summary status=$($utilSampleScalars['utilSample
         try {
             # adversary 9d648094 A6: a stop that left a sampler running (a Kill that threw twice) is retried here, up to twice, on every exit
             for ($utilSampleTry = 0; -not $utilSampleStopped -and $utilSampleTry -lt 2; $utilSampleTry++) {
-                $utilSampleStopRecord = Stop-UtilSampleAll $utilSampleGpuStart $utilSampleCpuStart { [void](Publish-AttrCudaText -Path $utilSampleStopFile -Value 'stop') } 5000 $utilSampleStopRecord
+                $utilSampleStopRecord = Stop-UtilSampleAll $utilSampleGpuStart $utilSampleCpuStart { [void](Publish-AttrCudaText -Path $utilSampleStopFile -Value 'stop') } 5000 $utilSampleStopRecord ($utilSampleGpuCsv + '.killbytes')
                 $utilSampleStopped = Test-UtilSampleStopped $utilSampleStopRecord
-                Write-JobTrace "step util-sample stop site=finally try=$utilSampleTry gpuStopped=$($utilSampleStopRecord.gpu.stopped) cpuStopped=$($utilSampleStopRecord.cpu.stopped)"
+                Write-JobTrace "step util-sample stop site=finally try=$utilSampleTry gpuStopped=$($utilSampleStopRecord.gpu.stopped) gpuBytesAtStop=$($utilSampleStopRecord.gpu.bytesAtStop) gpuBytesAfterExit=$($utilSampleStopRecord.gpu.bytesAfterExit) cpuStopped=$($utilSampleStopRecord.cpu.stopped)"
             }
             Publish-UtilSampleFiles
         } catch { Write-JobTrace "step util-sample finally error=$([string]$_.CategoryInfo.Reason)" }
@@ -8759,8 +9136,17 @@ Write-JobTrace "step util-sample summary status=$($utilSampleScalars['utilSample
     $text = Edit-UtilSampleText $text $usFinallyAnchor ($usFinally + $usFinallyAnchor) 'stop and publish the samplers in the outer finally at'
     # fable r4 hardening: the worst stop path, not the usual one: region 2 (gpu kill + 5 s wait; cpu 5 s wait, kill, 5 s wait) is 15 s, and the
     # outer finally retries that twice more when a side is still running (30 s)
-    $timeBudget['utilSampleSec'] = 45
-    $timeBudget['jobTimeoutSec'] = [int]($timeBudget.jobTimeoutSec + 45)
+    # r3 adversary A12: plus the GPU pre-launch deadline ($utilSampleGpuPreLaunchMs, 15 s) the start now spends before the measured launch.
+    # r4 adversary A1 / Grok G4: the worst sampler time, summed from its parts (test_r4_adv_a1_g4_the_time_budget_is_the_sum_of_its_parts pins each
+    # part against the code it counts, and the sum):
+    #   preLaunch         15 s  the one GPU pre-launch deadline; the image read's retries run inside it (none is issued with under 1000 ms left)
+    #   refusedStartWait   5 s  Start-UtilSampleGpu's WaitForExit(5000) after it kills a refused start, which runs after that deadline
+    #   stopPasses        75 s  five stop passes of 15 s each (gpu kill + 5 s wait; cpu 5 s wait, kill, 5 s wait): region 2, up to two GPU retries
+    #                           before the summary (r4 A2), and up to two in the outer finally
+    #   margin            10 s  the synchronous work between them (trace lines, the CSV reads and parses, the publication copies)
+    $usBudgetSec = [ordered]@{ preLaunch = 15; refusedStartWait = 5; stopPasses = 5 * 15; margin = 10 }
+    $timeBudget['utilSampleSec'] = [int](($usBudgetSec.Values | Measure-Object -Sum).Sum)
+    $timeBudget['jobTimeoutSec'] = [int]($timeBudget.jobTimeoutSec + $timeBudget['utilSampleSec'])
 }
 
 $outDir = Split-Path -Parent $OutFile
