@@ -2010,9 +2010,15 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     first_in is re-derived from the clone's own history of the file and must agree (B3), and the tip's cards are added with their
     derived first_in (B4). The snapshot time is None once a tip was read: the tip, not the snapshot, then says what is on the bus."""
     meta = meta if meta is not None else load_bus_card_ids_fixture()
+    # a mapping before any field is read (adversary 8214b669 A6)
+    assert isinstance(meta, dict), f"fixture manifest is a {type(meta).__name__}, not a mapping"
     # every width check is a fullmatch: `$` admits a trailing LF (adversary df8c3bdc A14)
     assert isinstance(meta.get("bus_sha"), str) and _HEX40_RE.fullmatch(meta["bus_sha"]) and meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name, "fixture bus_sha"
-    assert meta.get("path") == mod.CARDS_TARGET, f"fixture path {meta.get('path')!r} is not {mod.CARDS_TARGET}"
+    # the fixture's file is the cards file the drain writes when the two names are one file on the bus checkout's volume
+    # (specs/mlv-app/CARDS.md is cards.md: adversary 8214b669 A4); a name only an unknown alias could match (an 8.3 short
+    # name, a stream) is refused, since a fixture read for another file would under-report
+    assert isinstance(meta.get("path"), str) and _surely_same_bus_file(meta["path"], mod.CARDS_TARGET), (
+        f"fixture path {meta.get('path')!r} is not {mod.CARDS_TARGET}")
     assert isinstance(meta.get("sha256_lf"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["sha256_lf"]), "fixture sha256_lf"
     assert type(meta.get("bus_committed_at")) is int and 0 < meta["bus_committed_at"] < 2 ** 32, "fixture bus_committed_at"
     key_ok = re.compile(r"[0-9a-f]{16}").fullmatch
@@ -2145,19 +2151,29 @@ def _same_bus_file(path: str, other: str) -> bool:
     a long name merely holding a `~` (`legacy~archive-cards.md`) is its own file (adversary 6a3d07fb A5). It errs only toward
     `same`: test_r6_a2_every_spelling_the_filesystem_opens_as_the_cards_file_is_the_cards_file checks it against the filesystem
     the test runs on."""
+    return path == other or _bus_alias_unknown(path, other) or _bus_alias(path) == _bus_alias(other)
+
+
+def _surely_same_bus_file(path: str, other: str) -> bool:
+    """_same_bus_file without its fail-closed branch: the two names are one file on any volume the bus checkout may sit on, by
+    the case, separator, trailing dot/space and NFC folding alone (an 8.3 short name or a `:` stream is never sure)."""
+    return path == other or (not _bus_alias_unknown(path, other) and _bus_alias(path) == _bus_alias(other))
+
+
+def _bus_name_parts(name: str) -> list[str]:
+    return [p for p in (p.rstrip(". ") for p in name.replace("\\", "/").split("/")) if p]
+
+
+def _bus_alias(name: str) -> str:
     import unicodedata
+    return "/".join(unicodedata.normalize("NFC", p).casefold() for p in _bus_name_parts(name))
 
-    def parts(name: str) -> list[str]:
-        return [p for p in (p.rstrip(". ") for p in name.replace("\\", "/").split("/")) if p]
 
+def _bus_alias_unknown(path: str, other: str) -> bool:
     def short_name(part: str) -> bool:
         return re.fullmatch(r"[^.~\s]{0,7}~[0-9]{1,7}(?:\.[^.\s]{0,3})?", part) is not None and len(part.split(".")[0]) <= 8
 
-    def alias(name: str) -> str:
-        return "/".join(unicodedata.normalize("NFC", p).casefold() for p in parts(name))
-
-    unknown = ":" in path + other or any(short_name(p) for p in parts(path) + parts(other))
-    return path == other or unknown or alias(path) == alias(other)
+    return ":" in path + other or any(short_name(p) for p in _bus_name_parts(path) + _bus_name_parts(other))
 
 
 def _bus_validator_verdicts(blocks: list[tuple[str, str]], stripped: frozenset[str]) -> list[tuple[bool, bool]]:
@@ -2201,6 +2217,40 @@ def _bus_validator_refuses(blocks: list[tuple[str, str]], stripped: frozenset[st
     return [own or dup for own, dup in _bus_validator_verdicts(blocks, stripped)]
 
 
+def _bus_validator_in_context(tip_text: str, project: str, blocks: list[str], stripped: frozenset[str]) -> list[bool]:
+    """For each rendered cards block, in the drain's order, whether the drain's invalid_cards refuses it against the bus tip
+    for a reason the guard does not name itself (adversary 8214b669 A3: a `no-card:` id the tip already holds). As
+    invalid_cards does, each block is appended (append_block_to_file's separator rule) to the tip plus the blocks kept before
+    it, and the vendored validator reads that whole file; an error on one of the block's own rows refuses it, and the file
+    kept grows only by a block with no error on its rows. A duplicate card id is left out of the verdict (CARD_ID_ALREADY_ON_BUS
+    and DUPLICATE_CARD_ID_IN_OUTBOX are the guard's own findings, and such a block is not kept), and so is an `applies` entry
+    the roster lacks (the roster is the bus's, unknown here). With no node nothing is refused (fail closed). Pinned against the
+    drain's own composition by test_r7_a3_the_in_context_verdict_matches_the_drains_sequential_validation_on_generated_tips."""
+    import tempfile
+    node = shutil.which("node")
+    if not blocks or node is None:
+        return [False] * len(blocks)
+    script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
+              "const [tip, project, blocks] = JSON.parse(readFileSync(0, 'utf8'));\n"
+              "let kept = tip;\n"
+              "process.stdout.write(JSON.stringify(blocks.map((block) => {\n"
+              "  const sep = kept === '' || kept.endsWith('\\n\\n') ? '' : kept.endsWith('\\n') ? '\\n' : '\\n\\n';\n"
+              "  const text = kept + sep + block;\n"
+              "  const start = (kept + sep).split('\\n').length;\n"
+              "  const own = parseCardsFile(text, project, [project]).errors.filter((e) => e.line >= start);\n"
+              "  if (own.length === 0) kept = text;\n"
+              "  return own.some((e) => !e.reason.startsWith('duplicate card id') && !e.reason.startsWith('applies names '));\n"
+              "})));\n")
+    env = {k: v for k, v in os.environ.items() if k.upper() not in stripped}
+    with tempfile.TemporaryDirectory(prefix="outbox-guard-node-cwd-") as child_cwd:
+        result = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps([tip_text, project, blocks]),
+                                capture_output=True, text=True, encoding="utf-8", timeout=180, env=env, cwd=child_cwd)
+    assert result.returncode == 0, f"the vendored bus validator did not run: {result.stderr[:400]}"
+    verdicts = json.loads(result.stdout)
+    assert isinstance(verdicts, list) and len(verdicts) == len(blocks) and all(type(v) is bool for v in verdicts), result.stdout[:400]
+    return verdicts
+
+
 def _drain_admits(module, it: dict) -> bool:
     """Whether doctrine_outbox.drain, configured as `module`, gets past its refusals for this loaded item (the ones it makes
     before a `published_as` claim is set aside or a key rendered): a loader error, a PENDING source commit, an unratified ruling,
@@ -2230,10 +2280,12 @@ def _drain_would_offer(module, it: dict) -> bool:
 
 def _outbox_versions_since(mod, repo: Path, sha: str, since: int, carriers: dict[str, list[str]] | None = None) -> list[str]:
     """The outbox versions the drain could have published after `since`, each named by the newest first-parent commit that
-    touched the outbox at or before the commit carrying it: for EVERY first-parent commit of `sha` dated after `since` (one that
-    did not touch the outbox still carries its ancestor's version: adversary df8c3bdc A2), plus the version the newest commit
-    dated at or before `since` carries. Commit times need not fall along the line, so none of this stops at the first old one
-    (82669b17 A2). Newest first."""
+    touched the outbox at or before the commit carrying it: for EVERY first-parent commit of `sha` from the tip down to the
+    OLDEST one dated after `since` (one that did not touch the outbox still carries its ancestor's version: adversary df8c3bdc
+    A2), whatever the dates of the commits between (one that reached the line after a commit dated past `since` may have been
+    drained after it, its own old date notwithstanding: 8214b669 A1), plus the version the commit just below that oldest one
+    carries (the tip's alone when no commit is dated after `since`). Commit times need not fall along the line, so none of this
+    stops at the first old one (82669b17 A2). Newest first."""
     # a commit that changes the config changes what the drain reads from the same outbox bytes (sent_dir, law4_extra...), so it
     # starts a version too, and each version is read under its own committed config (adversary 0ef79dc9 A1)
     touching = mod.git(repo, "log", "--first-parent", "--format=%H", sha, "--", mod.OUTBOX_DIR, mod.CONFIG_NAME).split()
@@ -2250,27 +2302,38 @@ def _outbox_versions_since(mod, repo: Path, sha: str, since: int, carriers: dict
         last = commit_sha if commit_sha in touched else last
         carried[commit_sha] = last
     versions: list[str] = []
-    baseline = False
-    for commit_sha, ct in line:
-        if int(ct) > since or not baseline:
-            baseline = baseline or int(ct) <= since
-            version = carried[commit_sha]
-            if version is not None and version not in versions:
-                versions.append(version)
-            if version is not None and carriers is not None:
-                # every commit of the window that carries the version: the drain may run at any of them (adversary 6a3d07fb A1)
-                carriers.setdefault(version, []).append(commit_sha)
+    # the window is a stretch of the line by position, never a filter by date (8214b669 A1): the tip down to the oldest commit
+    # dated after `since`, plus the one just below it (the baseline; with none dated after `since`, the tip alone)
+    oldest_new = max((i for i, (_c, ct) in enumerate(line) if int(ct) > since), default=-1)
+    for commit_sha, _ct in line[:oldest_new + 2]:
+        version = carried[commit_sha]
+        if version is not None and version not in versions:
+            versions.append(version)
+        if version is not None and carriers is not None:
+            # every commit of the window that carries the version: the drain may run at any of them (adversary 6a3d07fb A1)
+            carriers.setdefault(version, []).append(commit_sha)
     return versions
 
 
 def _tool_may_run_at(module, repo: Path, commit_sha: str) -> bool:
-    """False only when the tree of `commit_sha` holds no file at the tool_rel `module` is configured with, so the drain's own
-    preflight (require_tool_at_ref) answers TOOL_ABSENT_AT_REF there and it publishes nothing (adversary b8f7e762 A7). The tree
-    is listed, never a blob read, and a listing that does not read raises GitError: a failed read is never absence (6a3d07fb
-    A7). A tool_pin is judged by a pins-file blob, so a pinned config always may run here (fail closed)."""
+    """False only when the drain's own preflight (require_tool_at_ref) finds no tool at `commit_sha` under the tool_rel `module`
+    is configured with, so it answers TOOL_ABSENT_AT_REF there and publishes nothing (adversary b8f7e762 A7). The tool is read as
+    the drain reads it, `git cat-file -e <commit>:<tool_rel>`, never through a pathspec listing: a Windows pathspec reads `\\` as
+    `/` and lists a tool the drain's read does not find, and a leading `/` fails the listing outright (8214b669 A2). When that
+    read fails, it is absence only if every tree of the commit reads (a recursive listing, which raises GitError when one does
+    not) and the name resolves to no entry (`rev-parse --verify`, which walks the same trees without reading the blob); a name
+    that resolves to a blob that does not read is a read failure and raises: a failed read is never absence (6a3d07fb A7). A
+    tool_pin is judged by a pins-file blob, so a pinned config always may run here (fail closed). Pinned against the drain's
+    preflight by test_r7_a2_the_tool_check_answers_as_the_drains_preflight_on_generated_spellings."""
     if module.TOOL_PIN:
         return True
-    return bool(module.git(repo, "ls-tree", "-z", "--name-only", commit_sha, "--", module.TOOL_REL))
+    spec = f"{commit_sha}:{module.TOOL_REL}"
+    if module.git_try(repo, "cat-file", "-e", spec)[0] == 0:
+        return True
+    module.git(repo, "ls-tree", "-r", "-t", "-z", "--name-only", commit_sha)
+    if module.git_try(repo, "rev-parse", "--verify", "--quiet", spec)[0] == 0:
+        raise module.GitError(f"git cat-file -e {spec} (in {repo}): the tree names {module.TOOL_REL} but its object does not read")
+    return False
 
 
 def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since: int) -> dict[str, str]:
@@ -2326,18 +2389,18 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
 
 def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str], *,
                              retired: dict[str, tuple[str, tuple[str, ...]]], snapshot_ct: int | None,
-                             clone: str = "", tip: str = "") -> list[str]:
+                             clone: str = "", tip: str = "", tip_text: str | None = None) -> list[str]:
     """_tracked_card_id_problems_in_env with every git the tool runs for it (project reads and verify_published_as's clone reads)
     under the guard's git environment (_guard_git_environ), whoever calls it: a refs/replace object cannot swap the tree it
     judges (adversary df8c3bdc A10) and a configured trace2 target gets no trace (A11)."""
     with _guard_git_environ():
         return _tracked_card_id_problems_in_env(mod, repo, ref, on_bus, bus_keys, retired=retired, snapshot_ct=snapshot_ct,
-                                                clone=clone, tip=tip)
+                                                clone=clone, tip=tip, tip_text=tip_text)
 
 
 def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str], *,
                                      retired: dict[str, tuple[str, tuple[str, ...]]], snapshot_ct: int | None,
-                                     clone: str = "", tip: str = "") -> list[str]:
+                                     clone: str = "", tip: str = "", tip_text: str | None = None) -> list[str]:
     """Each committed cards item on `ref` the drain would refuse as a duplicate card id, named: an id two cards share (in two
     items or one), or an item with no `published_as` whose key is not on the bus while one of its ids is (the drain would append
     it again). A `published_as` is admitted only on an item `retired` lists with that exact claim and id list (B1), and must name
@@ -2347,7 +2410,10 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
     that version since. What offline CANNOT see: a card written onto the bus by hand after the snapshot under an id a tracked,
     never-re-keyed item also carries, whenever that item was committed; FACTORY_BUS_CLONE sees it, and the drain's own validator
     refuses it before any push (pinned by test_a_card_hand_published_after_the_snapshot_is_the_clone_route_s_and_the_offline_limit_is_pinned).
-    `ref` is resolved once, so every read is of one commit (A10). Unparseable items are other tests' business."""
+    `ref` is resolved once, so every read is of one commit (A10). On the clone route `tip_text` is the cards file at the bus tip:
+    a block the drain's invalid_cards would refuse against it for another reason (a `no-card:` id the tip holds) never appends,
+    so it shares no id (adversary 8214b669 A3, _bus_validator_in_context); offline (None) the tip's rows are unknown and such a
+    block still counts (fail closed). Unparseable items are other tests' business."""
     seen: dict[str, str] = {}
     problems: list[str] = []
     sha = mod.git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
@@ -2382,8 +2448,15 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
     # the drain's validator refuses a block on its own rows before any append, whatever it is appended to (b8f7e762 A1)
     verdicts = iter(_bus_validator_verdicts([(mod.PROJECT, rendered[1]) for _it, rendered in entries if rendered is not None],
                                             mod.CARD_VALIDATOR_STRIPPED_ENV))
+    # on the clone route, the candidates the drain validates against the tip (an offered block whose key the bus does not hold),
+    # in its order: one invalid_cards refuses there appends nothing either (adversary 8214b669 A3)
+    candidates = [rendered[1] for _it, rendered in entries if rendered is not None and rendered[0] not in bus_keys]
+    in_context = iter(_bus_validator_in_context(tip_text, mod.PROJECT, candidates, mod.CARD_VALIDATOR_STRIPPED_ENV)
+                      if tip_text is not None else [False] * len(candidates))
     for it, rendered in entries:
         refused_alone = next(verdicts)[0] if rendered is not None else False
+        if rendered is not None and rendered[0] not in bus_keys:
+            refused_alone = next(in_context) or refused_alone
         item = it["item"]
         claim = item["meta"].get("published_as")
         # the cards file as the bus checkout's filesystem names it (adversary 258f9418 A2, applied here as in the version walk)
@@ -2465,8 +2538,12 @@ def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds(monkeypatch):
             f"{REPO_ROOT} is a partial clone (or its config does not read) and git {version} may lazy-fetch into it")
     clone = os.environ.get("FACTORY_BUS_CLONE", "")
     on_bus, bus_keys, tip, snapshot_ct = _bus_cards_on_record(mod, clone=clone)
+    # on the clone route, the tip's cards file (the reader proved it a regular file at the fixture's path) judges each block in
+    # context, as the drain's invalid_cards does (adversary 8214b669 A3)
+    tip_text = _bus_git(clone, "show", f"{tip}:{load_bus_card_ids_fixture()['path']}") if tip else None
+    assert tip_text is not None or not tip, f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} cards file does not read"
     problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, retired=RETIRED_CARDS,
-                                        snapshot_ct=snapshot_ct, clone=clone, tip=tip)
+                                        snapshot_ct=snapshot_ct, clone=clone, tip=tip, tip_text=tip_text)
     assert not problems, "\n".join(problems)
 
 
@@ -2967,8 +3044,10 @@ def test_r5_outbox_versions_since_reads_every_carried_version_once_on_generated_
     """The reader the freshness scan rests on since r5 (it replaces the grep batching of 82669b17 A8, so no id is on a command
     line), over 500 generated first-parent lines: commit times on both sides of the cutoff and random outbox-touching commits.
     Oracle, a forward scan: a commit's version is the first touching commit at or after it toward the root; the window is every
-    commit dated after the cutoff plus the first one dated at or before it; the answer is those versions, newest first, once
-    each. A line with no touching commit is an unread history (assert), never an empty answer."""
+    commit from the tip down to the OLDEST one dated after the cutoff, whatever the dates between (a commit that reached the
+    line after one dated past the cutoff may have been drained after it: adversary 8214b669 A1), plus the commit just below it
+    (the tip alone when none is dated after the cutoff); the answer is those versions, newest first, once each. A line with no
+    touching commit is an unread history (assert), never an empty answer."""
     import random
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
     rng = random.Random(20261216)
@@ -2978,8 +3057,8 @@ def test_r5_outbox_versions_since_reads_every_carried_version_once_on_generated_
         touching = [c for c, _ct in line if rng.random() < 0.4]
         mod.git = lambda _repo, *args, line=line, touching=touching, **_kw: (
             "\n".join(touching) if "--" in args else "\n".join(f"{c} {ct}" for c, ct in line))
-        first_old = next((i for i, (_c, ct) in enumerate(line) if ct <= since), None)
-        window = sorted({i for i, (_c, ct) in enumerate(line) if ct > since} | ({first_old} if first_old is not None else set()))
+        oldest_new = max((i for i, (_c, ct) in enumerate(line) if ct > since), default=-1)
+        window = range(min(oldest_new + 2, len(line)))
         want: list[str] = []
         for i in window:
             version = next((c for c, _ct in line[i:] if c in touching), None)
@@ -3935,3 +4014,191 @@ def test_r6c_a7_the_tool_check_lists_the_tree_and_a_failed_listing_is_never_abse
     pinned = load_tool(project / "doctrine-outbox.config.json")
     pinned.TOOL_PIN = "doctrine-outbox"
     assert _tool_may_run_at(pinned, project, gone)
+
+
+# ---------- adversary pass 8214b669 (A1-A4, A6): the literal inputs, RED on 8214b669 ----------
+
+def test_r7_a1_a_version_that_reached_the_line_after_a_commit_dated_past_the_cutoff_counts_whatever_its_own_date(tmp_path):
+    """8214b669 A1: snapshot S (R4_SNAPSHOT), cutoff S-86400. First-parent A (S+1) touches the outbox with no card, B (cutoff-1)
+    files mlv-app/sol-freshness-probe `rule: Old.`, C (cutoff-2) changes the rule to `New.`, D (S+2) carries C. B reached the line
+    after A, which is dated past the cutoff, so the drain may have published B since: CARD_FRESHNESS_UNKNOWN. Both cards carry
+    the explicit source commit 1*40. Control: A dated before the cutoff too leaves B older than the window: clean."""
+    for name, a_ct, want in (("after", R4_SNAPSHOT + 1, ["CARD_FRESHNESS_UNKNOWN"]), ("control", R5_CUTOFF - 3, [])):
+        project, cfg, mod = _r4_project(tmp_path, f"r7a1-{name}")
+        path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+        commit(project, {f"{cfg['outbox_dir']}/README.md": "# outbox, edited\n"}, "A\n", env=_at(a_ct))
+        commit(project, {path: _r6b_card(mod, "Old.", "1" * 40)}, "B\n", env=_at(R5_CUTOFF - 1))
+        commit(project, {path: _r6b_card(mod, "New.", "1" * 40)}, "C\n", env=_at(R5_CUTOFF - 2))
+        commit(project, {"notes.txt": "D\n"}, "D\n", env=_at(R4_SNAPSHOT + 2))
+        assert (name, _r4_codes(mod, project)) == (name, want)
+
+
+def test_r7_a2_a_version_whose_tool_rel_the_drains_read_does_not_find_was_never_published(tmp_path):
+    """8214b669 A2: at S+1 the committed config spells tool_rel with `\\` (no tool_pin) and files `rule: Old.`; at S+2 the slash
+    spelling is back and the rule is New. The tree stores the slash path. The drain's preflight reads the tool as
+    `git cat-file -e <commit>:<tool_rel>`, which finds no entry for the backslash spelling (a Windows pathspec listing does
+    find one), so that version published nothing: clean."""
+    project, cfg, mod = _r4_project(tmp_path, "r7a2")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    back = cfg["tool_rel"].replace("/", "\\")
+    commit(project, {"doctrine-outbox.config.json": json.dumps({**cfg, "tool_rel": back}), path: _r5b_card(mod, "Old.")}, "S+1\n",
+           env=_at(R4_SNAPSHOT + 1))
+    s1 = git(project, "rev-parse", "HEAD")
+    assert subprocess.run(["git", "-C", str(project), "cat-file", "-e", f"{s1}:{back}"], capture_output=True).returncode != 0, (
+        "control: the drain's own read finds no tool at the backslash spelling")
+    commit(project, {"doctrine-outbox.config.json": json.dumps(cfg), path: _r5b_card(mod, "New.")}, "S+2\n", env=_at(R4_SNAPSHOT + 2))
+    assert _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project) == []
+
+
+def test_r7_a2_the_tool_check_answers_as_the_drains_preflight_on_generated_spellings(tmp_path):
+    """8214b669 A2, differential against the drain: 40 generated tool_rel spellings (the stored path; `\\` separators; `./`, `//`,
+    a leading or trailing `/`; a `..` detour; case flips; a trailing dot; another name). _tool_may_run_at answers True exactly
+    when the drain's own preflight (require_tool_at_ref) gets past the tool at that commit. A blob the tree names but that
+    does not read is a read failure (GitError), never absence."""
+    import random
+    project, cfg, mod = _r4_project(tmp_path, "r7a2d")
+    head = git(project, "rev-parse", "HEAD")
+    rng = random.Random(20261217)
+    stored = cfg["tool_rel"]
+    seen = {True: 0, False: 0}
+    for _ in range(40):
+        parts = stored.split("/")
+        if rng.random() < 0.2:
+            parts = ["".join(c.upper() if rng.random() < 0.3 else c for c in p) for p in parts]
+        if rng.random() < 0.15:
+            parts.insert(1, "..")
+            parts.insert(1, parts[0])
+        if rng.random() < 0.1:
+            parts[-1] += "."
+        if rng.random() < 0.1:
+            parts[-1] = "absent-outbox.py"
+        spelled = rng.choice(["/", "/", "\\", "//"]).join(parts)
+        spelled = rng.choice(["", "", "./", "/"]) + spelled + rng.choice(["", "", "", "/"])
+        mod.TOOL_REL = spelled
+        try:
+            mod.require_tool_at_ref(project, head)
+            drain_runs = True
+        except mod.Unknown:
+            drain_runs = False
+        ours = _tool_may_run_at(mod, project, head)
+        seen[drain_runs] += 1
+        assert (spelled, ours) == (spelled, drain_runs)
+    assert seen[True] and seen[False], f"control: the spellings hold both answers {seen}"
+    # a tree naming the tool whose blob does not read: the read failed, it is not absence
+    mod.TOOL_REL = stored
+    blob = git(project, "rev-parse", f"{head}:{stored}")
+    obj = project / ".git" / "objects" / blob[:2] / blob[2:]
+    assert obj.is_file(), "control: the tool blob is a loose object"
+    obj.chmod(0o644)
+    obj.unlink()
+    with pytest.raises(mod.GitError):
+        _tool_may_run_at(mod, project, head)
+
+
+def _r7_item(mod, body: str) -> str:
+    return f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: {'a' * 40}\nlaw4: attested\n---\n" + _r6_valid_cards(body)
+
+
+def test_r7_a3_on_the_clone_route_a_block_the_tip_refuses_is_no_outbox_duplicate(tmp_path):
+    """8214b669 A3: the tip holds `no-card: T101 Already explained.`. The first item carries a valid mlv-app/sol-shared, then
+    `no-card: T101 Explained here too.`, then a valid mlv-app/sol-extra; the second item carries a valid mlv-app/sol-shared with
+    another rule. The drain validates each block against the tip (invalid_cards): the first is refused for the repeated
+    no-card T101, the second appends, so there is no DUPLICATE_CARD_ID_IN_OUTBOX. Without node the guard cannot tell and names
+    it (fail closed). Controls: a tip without T101 makes the two blocks the duplicate; offline (no tip text) the tip's
+    no-card rows are unknown and the pair is named (DISTINGUISH 6a3d07fb A3, fail closed)."""
+    project, cfg, mod = _r4_project(tmp_path, "r7a3")
+    shared, extra = f"## {mod.PROJECT}/sol-shared", f"## {mod.PROJECT}/sol-extra"
+    commit(project, {f"{cfg['outbox_dir']}/20261215-sol-first.md": _r7_item(mod, f"{shared}\nrule: First.\nno-card: T101 Explained here too.\n"
+                                                                             f"{extra}\nrule: Extra.\n"),
+                     f"{cfg['outbox_dir']}/20261216-sol-second.md": _r7_item(mod, f"{shared}\nrule: Second.\n")}, "both\n")
+
+    def codes(tip_text: str | None) -> list[str]:
+        return [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", {}, set(), retired={}, snapshot_ct=None,
+                                                                  tip_text=tip_text)]
+
+    assert codes(mod.CARDS_TITLE + "\nno-card: T101 Already explained.\n") == ([] if shutil.which("node") else ["DUPLICATE_CARD_ID_IN_OUTBOX"])
+    assert codes(mod.CARDS_TITLE) == ["DUPLICATE_CARD_ID_IN_OUTBOX"]
+    assert codes(None) == ["DUPLICATE_CARD_ID_IN_OUTBOX"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
+def test_r7_a3_the_in_context_verdict_matches_the_drains_sequential_validation_on_generated_tips(tmp_path):
+    """8214b669 A3, differential: 120 generated cases, each a valid tip (the title, then valid cards and no-card rows) and one to
+    four blocks the drain rendered (valid cards from a small id pool, a no-card row from a small pool, a bad field, a foreign
+    heading). Oracle, the drain's own composition: in order, each block is appended to the file kept so far with the tool's
+    append_block_to_file, and the vendored validator reads the whole file. A block is refused in context when an error falls on
+    its own rows for a reason other than a duplicate card id or the roster; the file kept grows only by a block with no error
+    on its rows (invalid_cards keeps a card only when the file passes). _bus_validator_in_context must give the same list."""
+    import random
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    rng = random.Random(20261218)
+    fields = R6_CARD_FIELDS.rstrip("\n").split("\n")
+    cases: list[tuple[str, list[str]]] = []
+    for n in range(120):
+        tip = mod.CARDS_TITLE
+        for i in range(rng.randint(0, 3)):
+            tip += rng.choice([f"\n## {mod.PROJECT}/t{rng.randint(0, 3)}-{n}-{i}\nrule: t.\n" + "\n".join(fields) + "\n",
+                               f"\nno-card: T{rng.randint(100, 103)}{n}{i} tip reason.\n"])
+        blocks = []
+        for _j in range(rng.randint(1, 4)):
+            rows = [f"## {mod.PROJECT}/s{rng.randint(0, 2)}", "rule: s."] + fields
+            rows += rng.sample([f"no-card: T{rng.randint(100, 103)}{n}0 block reason.", "unknown: x", f"## other-app/s{n}",
+                                f"## {mod.PROJECT}/t0-{n}-0\nrule: t.\n" + "\n".join(fields), "evidence: reported"], k=rng.randint(0, 1))
+            item = {"meta": {"target": mod.CARDS_TARGET}, "body": "\n".join(rows) + "\n"}
+            blocks.append(mod.render_block(item, "a" * 40, mod.PROJECT)[1])
+        cases.append((tip, blocks))
+    stripped = {k: v for k, v in os.environ.items() if k.upper() not in mod.CARD_VALIDATOR_STRIPPED_ENV}
+    script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
+              "const cases = JSON.parse(readFileSync(0, 'utf8'));\n"
+              "process.stdout.write(JSON.stringify(cases.map(([text, start, project]) => {\n"
+              "  const own = parseCardsFile(text, project, [project]).errors.filter((e) => e.line >= start);\n"
+              "  return [own.some((e) => !e.reason.startsWith('duplicate card id') && !e.reason.startsWith('applies names ')), own.length === 0];\n"
+              "})));\n")
+    kept = [tip for tip, _blocks in cases]
+    want: list[list[bool]] = [[] for _ in cases]
+    trial = tmp_path / "trial.md"
+    for step in range(4):
+        live = [k for k, (_tip, blocks) in enumerate(cases) if step < len(blocks)]
+        if not live:
+            break
+        files, starts = [], []
+        for k in live:
+            trial.write_bytes(kept[k].encode("utf-8"))
+            mod.append_block_to_file(trial, cases[k][1][step])
+            text = trial.read_bytes().decode("utf-8")
+            files.append(text)
+            starts.append(text[:len(text) - len(cases[k][1][step])].count("\n") + 1)
+        oracle = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
+                                input=json.dumps([[f, s, mod.PROJECT] for f, s in zip(files, starts)]),
+                                capture_output=True, text=True, encoding="utf-8", timeout=180, env=stripped)
+        assert oracle.returncode == 0, oracle.stderr
+        for k, text, (refused, clean) in zip(live, files, json.loads(oracle.stdout)):
+            want[k].append(refused)
+            kept[k] = text if clean else kept[k]
+    got = [_bus_validator_in_context(tip, mod.PROJECT, blocks, mod.CARD_VALIDATOR_STRIPPED_ENV) for tip, blocks in cases]
+    assert got == want
+    flat = [v for row in want for v in row]
+    assert any(flat) and not all(flat), "control: the generated blocks hold both verdicts"
+
+
+def test_r7_a4_a_case_aliased_cards_target_reads_the_fixture_of_the_cards_file():
+    """8214b669 A4: the live cards_target is specs/mlv-app/CARDS.md and the pinned fixture names specs/mlv-app/cards.md. On a
+    case-insensitive bus checkout both name one file, so the fixture is read (offline and on the clone route) instead of
+    raising a path mismatch. A name only an unknown alias could match (an 8.3 short name, a stream) or another file is still
+    refused by name. A6 (advisory): a manifest that is not a mapping is a fixture error, not an AttributeError."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    upper = meta["path"].replace("cards.md", "CARDS.md")
+    assert upper != meta["path"]
+    mod.CARDS_TARGET = upper
+    assert _bus_cards_on_record(mod, meta, "")[3] == meta["bus_committed_at"]
+    fake_meta, bus = _fake_bus(meta)
+    bus.tip_text = bus.pinned
+    assert _bus_cards_on_record(mod, fake_meta, "clone", bus)[2] == bus.tip
+    for other in (meta["path"].replace("cards.md", "CARDS~1.MD"), meta["path"] + "::$DATA", meta["path"].replace("cards.md", "legacy-cards.md")):
+        mod.CARDS_TARGET = other
+        with pytest.raises(AssertionError, match="fixture path"):
+            _bus_cards_on_record(mod, meta, "")
+    for bad in ([], "manifest", 7):
+        with pytest.raises(AssertionError, match="fixture manifest"):
+            _bus_cards_on_record(mod, bad, "")
