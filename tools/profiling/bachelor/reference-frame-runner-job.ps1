@@ -169,10 +169,24 @@ param(
 # first REFERENCE_FRAME_* token of its error text (REFERENCE_FRAME_GENERATOR_FAILED when it has none). This block runs in the caller's session, so it is
 # language and .NET calls ONLY, no command lookup at all (test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command): no function, alias
 # or default of the caller's session can reach it, and it never writes the caller's environment (the child's marker is set in its ProcessStartInfo alone).
+# r7 adversary pass-17 on 5cdbc92f, the isolation's own contract:
+#  - A5: the child runs whatever file is at this path when it starts, which can differ from the text this session loaded. The marker's value is therefore the
+#    sha256 of the LOADED text ($MyInvocation's script block, never a re-read of the file), a process is the child only when its own loaded text has that hash,
+#    and the session accepts only an emitted record that names it: anything else after a clean exit is REFERENCE_FRAME_GENERATOR_CHANGED (typed, exit 21).
+#  - A1: a process recognised as the child still prints the public RESULT line, so a direct CLI run with the marker set keeps the public contract.
+#  - A2: the child starts in the caller's current FILESYSTEM location (the session's, not the process's working directory), so a relative -RepoRoot, -OutFile,
+#    -ConsentPath or -VenueTablePath resolves where the caller's own Resolve-Path would resolve it.
+#  - A3: PowerShell binds the caller's $PSDefaultParameterValues into $PSBoundParameters, indistinguishable from a value the caller typed, so a default for one
+#    of this script's own parameters would be forwarded as if typed (an 'on' job with a 3600 s timeout from a '*:GpuPlaybackRecon' default). A run whose
+#    session holds such a default (its command part matches this script's name or path, its parameter part one of the parameters below, wildcards as
+#    PowerShell matches them; not when the dictionary is Disabled) is refused, typed, REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS, before the child starts.
 $referenceFrameChildMarker = 'MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD'
 $referenceFrameChildPrefix = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')
+$referenceFrameParameters = @('SourceCommit', 'ToolsCommit', 'BuildManifestSha256', 'ClipId', 'OutFile', 'Venue', 'GateProfile', 'Seconds', 'PresentedFrames', 'GpuPlaybackRecon',
+                              'AgentRoot', 'RepoRoot', 'OfflineTestMode', 'ConsentPath', 'VenueTablePath')
+$referenceFrameSelfSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes([string]$MyInvocation.MyCommand.ScriptBlock.Ast.Extent.Text))).ToLowerInvariant()
 $referenceFrameIsChild = $false
-if ([string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildMarker), '1', [StringComparison]::Ordinal)) {
+if ([string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildMarker), $referenceFrameSelfSha256, [StringComparison]::Ordinal)) {
     $referenceFrameCommandLine = [Environment]::GetCommandLineArgs()
     if ($referenceFrameCommandLine.Length -gt $referenceFrameChildPrefix.Length + 1) {
         $referenceFrameIsChild = $true
@@ -187,6 +201,25 @@ if ([string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildM
     }
 }
 if (-not $referenceFrameIsChild) {
+    $callerDefaults = $PSDefaultParameterValues
+    if ($callerDefaults -is [System.Collections.IDictionary] -and -not ($callerDefaults['Disabled'] -is [bool] -and $callerDefaults['Disabled'])) {
+        $scriptNames = @([IO.Path]::GetFileName($PSCommandPath), $PSCommandPath)
+        foreach ($defaultKey in @($callerDefaults.Keys)) {
+            $defaultText = [string]$defaultKey
+            $defaultColon = $defaultText.LastIndexOf(':')
+            if ($defaultColon -le 0) { continue }
+            $commandPattern = [System.Management.Automation.WildcardPattern]::new($defaultText.Substring(0, $defaultColon).Trim(), [System.Management.Automation.WildcardOptions]::IgnoreCase)
+            $parameterPattern = [System.Management.Automation.WildcardPattern]::new($defaultText.Substring($defaultColon + 1).Trim(), [System.Management.Automation.WildcardOptions]::IgnoreCase)
+            $commandMatches = $false
+            foreach ($scriptName in $scriptNames) { if ($commandPattern.IsMatch($scriptName)) { $commandMatches = $true } }
+            $parameterMatches = $false
+            foreach ($parameterName in $referenceFrameParameters) { if ($parameterPattern.IsMatch($parameterName)) { $parameterMatches = $true } }
+            if ($commandMatches -and $parameterMatches) {
+                'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS'
+                exit 21
+            }
+        }
+    }
     $childExit = -1
     $childStdout = ''
     $childStderr = ''
@@ -197,8 +230,7 @@ if (-not $referenceFrameIsChild) {
         $childStart.ArgumentList.Add($PSCommandPath)
         # every parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes exactly);
         # an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on
-        foreach ($name in @('SourceCommit', 'ToolsCommit', 'BuildManifestSha256', 'ClipId', 'OutFile', 'Venue', 'GateProfile', 'Seconds', 'PresentedFrames', 'GpuPlaybackRecon',
-                            'AgentRoot', 'RepoRoot', 'OfflineTestMode', 'ConsentPath', 'VenueTablePath')) {
+        foreach ($name in $referenceFrameParameters) {
             if (-not $PSBoundParameters.ContainsKey($name)) { continue }
             $value = $PSBoundParameters[$name]
             if ($value -is [System.Management.Automation.SwitchParameter]) {
@@ -208,7 +240,8 @@ if (-not $referenceFrameIsChild) {
             $valueText = if ($value -is [int]) { $value.ToString([Globalization.CultureInfo]::InvariantCulture) } else { [string]$value }
             if ($valueText.Length -eq 0) { $childStart.ArgumentList.Add("-$name"); $childStart.ArgumentList.Add('') } else { $childStart.ArgumentList.Add("-${name}:$valueText") }
         }
-        $childStart.Environment[$referenceFrameChildMarker] = '1'
+        $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256
+        $childStart.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
         $childStart.UseShellExecute = $false
         $childStart.CreateNoWindow = $true
         $childStart.RedirectStandardInput = $true
@@ -239,13 +272,15 @@ if (-not $referenceFrameIsChild) {
         exit 21
     }
     if ($childExit -eq 0 -and $null -ne $childEmitted) {
-        # the record is { line: <the RESULT line>, object: <the result object> }: strings, integers and one array of { name, sha256 } (files)
+        # the record is { generator: <sha256 of the child's loaded text>, line: <the RESULT line>, object: <the result object> }: strings, integers and one array of
+        # { name, sha256 } (files); a record whose generator is not this session's loaded text came from other code (A5) and is not accepted
         $childLineOut = $null
         $childObjectOut = $null
         try {
             $childDocument = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($childEmitted)))
             try {
                 $kind = [System.Text.Json.JsonValueKind]
+                if (-not [string]::Equals($childDocument.RootElement.GetProperty('generator').GetString(), $referenceFrameSelfSha256, [StringComparison]::Ordinal)) { throw 'generator' }
                 $childLineOut = $childDocument.RootElement.GetProperty('line').GetString()
                 $childFields = [ordered]@{}
                 foreach ($childProperty in $childDocument.RootElement.GetProperty('object').EnumerateObject()) {
@@ -270,6 +305,11 @@ if (-not $referenceFrameIsChild) {
             $childObjectOut
             exit 0
         }
+    }
+    if ($childExit -eq 0) {
+        # a clean exit with no record of THIS generator: the child ran other code (the file changed after this session loaded it), whatever it wrote
+        'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED'
+        exit 21
     }
     $childToken = [regex]::Match($childStderr, 'REFERENCE_FRAME_[A-Z0-9_]+').Value
     if ($childToken.Length -eq 0) { $childToken = 'REFERENCE_FRAME_GENERATOR_FAILED' }
@@ -532,12 +572,18 @@ function Resolve-ReferenceFramePython {
     # every time it starts, so a probe, a validator and a resolver each started through it could run three interpreters. It is started ONCE, isolated like
     # every other Python here, to print the interpreter it selects (sys.executable); every Python step then runs that file. An answer that is not exactly one
     # absolute path of an existing file is no Python (fail closed).
+    # The path is printed as the HEX of its UTF-8 bytes (adversary pass-17 A4 on 5cdbc92f): native output is decoded with the console's code page, so a path
+    # under C:\Users\José\ came back as another path and a working Python was refused. Hex is ASCII in every code page; a path that is not valid UTF-8 (a lone
+    # surrogate) makes the interpreter fail, which is the refusal.
     $selected = @()
     $selectedExit = -1
-    try { $selected = @(& $launcher.Source -3 -I -B -S -c 'import sys; print(sys.executable)' 2>$null); $selectedExit = $LASTEXITCODE } catch { $selected = @() }
-    if ($selectedExit -ne 0 -or $selected.Count -ne 1 -or [string]::IsNullOrEmpty([string]$selected[0]) -or -not [IO.Path]::IsPathFullyQualified([string]$selected[0]) -or
-        -not [IO.File]::Exists([string]$selected[0])) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
-    return @([string]$selected[0])
+    try { $selected = @(& $launcher.Source -3 -I -B -S -c "import sys; print(sys.executable.encode('utf-8').hex())" 2>$null); $selectedExit = $LASTEXITCODE } catch { $selected = @() }
+    $selectedPath = ''
+    if ($selectedExit -eq 0 -and $selected.Count -eq 1 -and ([string]$selected[0]) -cmatch '^(?:[0-9a-f]{2})+\z') {
+        try { $selectedPath = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromHexString([string]$selected[0])) } catch { $selectedPath = '' }
+    }
+    if ([string]::IsNullOrEmpty($selectedPath) -or -not [IO.Path]::IsPathFullyQualified($selectedPath) -or -not [IO.File]::Exists($selectedPath)) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
+    return @($selectedPath)
 }
 
 # git's own object id of a blob holding exactly these bytes: sha1 over the header 'blob <decimal length>' NUL, then the bytes. Equal to the id the commit's tree
@@ -1636,6 +1682,7 @@ $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } e
 # the child's one emitted record (ISOLATION): its RESULT line and its result object, as base64 of UTF-8 JSON on ONE line, so the console encoding of the child's
 # redirected stdout cannot change a character of either (the job path is in both); the caller's session emits the line and the object rebuilt from it
 $emittedRecord = [ordered]@{
+    generator = $referenceFrameSelfSha256
     line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
     object = $null
 }
@@ -1654,5 +1701,7 @@ $emittedRecord.object = [ordered]@{
     files = @($closure | ForEach-Object { [ordered]@{ name = [string]$_.name; sha256 = [string]$_.sha256 } })
     agentRoot = $AgentRoot
 }
-Write-Output ('REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $emittedRecord -Compress -Depth 5))))
+# the public RESULT line first (adversary pass-17 A1: a direct CLI run recognised as the child keeps the public contract; the caller's session ignores it)
+Write-Output $emittedRecord.line
+Write-Output ('REFERENCE_FRAME_CHILD_EMITTED=' +[Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $emittedRecord -Compress -Depth 5))))
 exit 0
