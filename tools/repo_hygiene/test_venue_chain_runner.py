@@ -2160,6 +2160,60 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(mseen, want * 41, "the module wrapper handed a stale type a spelling its .NET open expands after the check")
         self.assertEqual(bseen, want * 41, "the lease batch's read handed a stale type a spelling its .NET open expands after the check")
 
+    @requires_windows_pwsh
+    def test_child_write_identity_r11_adv2_stale_with_full_path_bound_first_no_nul_ordinal_mark(self) -> None:
+        """adversary aa9ffbb9. A1: an earlier revision WITH FullPath (whose Quiet passes \\\\.\\ through) was not respelled, because "stale" meant "no FullPath": the
+        module wrapper now asks Get-VenueLegSpecNativeStale, and the lease batch's read (whose worker cannot ask) respells for every type. A2: ReadWithin and HoldWithin
+        started their ONE bound after Quiet, so a caller suspended inside Quiet got a fresh budget; the bound now starts first. A3: a prefixed path skipped the only NUL
+        check (Lex), and kernel32 reads a name up to its first NUL, so '\\\\?\\C:\\x\\out.txt' + NUL + 'suffix' wrote C:\\x\\out.txt; every spelling helper refuses a NUL.
+        A6: the revision mark was compared with culture-aware -ceq, which ignores a soft hyphen appended to this revision's mark; it is compared ordinally now."""
+        with self.subTest("A1 a stale type with FullPath gets the \\\\?\\ spelling"):
+            ins = ["\\\\.\\UNC\\srv-r11\\share\\job~raw.json", "C:\\nonexistent-r11a1\\b~1\\c.json", "C:\\nonexistent-r11a1\\plain.json"]
+            want = ["\\\\?\\UNC\\srv-r11\\share\\job~raw.json", "\\\\?\\C:\\nonexistent-r11a1\\b~1\\c.json", "C:\\nonexistent-r11a1\\plain.json"]
+            batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+            fn_file = self.case / "r11adv2-read-spec.ps1"
+            fn_file.write_text(batch[batch.index("function Read-SpecBytesWithin("):batch.index("function Get-BytesSha256(")], encoding="utf-8")
+            stub = ("Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public const string SourceSha256 = \"" + "1" * 64 + "\"; "
+                    "public static System.Collections.Generic.List<string> Seen = new System.Collections.Generic.List<string>(); public static string FullPath(string p) { return p; } "
+                    "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { Seen.Add(p); b = new byte[] { 123, 125 }; e = null; return 0; } "
+                    "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e, out string i) { Seen.Add(p); b = new byte[] { 123, 125 }; e = null; i = \"\"; return 0; } }'; ")
+            listed = ", ".join("'" + p.replace("'", "''") + "'" for p in ins)
+            cmd = stub + (f". '{fn_file}'; Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; $ins = @({listed}); "
+                          "foreach ($p in $ins) { $null = Read-VenueLegSpecBytesWithin -Path $p -BoundSec 5 }; $mseen = @([VenueLegSpecNative]::Seen); [VenueLegSpecNative]::Seen.Clear(); "
+                          "foreach ($p in $ins) { $null = Read-SpecBytesWithin -Path $p -BoundSec 5 }; $bseen = @([VenueLegSpecNative]::Seen); "
+                          "ConvertTo-Json -Compress -InputObject @(@($mseen), @($bseen))")
+            r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=180, env=self.env())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            mseen, bseen = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertEqual(mseen, want, "the module wrapper handed a stale type that has FullPath a spelling its .NET open expands")
+            self.assertEqual(bseen, want, "the lease batch's read handed a stale type that has FullPath a spelling its .NET open expands")
+        with self.subTest("A2 the bound starts before Quiet"):
+            native = self.native_source()
+            for sig in ("public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {",
+                        "public static int HoldWithin("):
+                at = native.index(sig)
+                fn = native[at:native.index("\n    }\n", at)]
+                self.assertLess(fn.index("Bound b = new Bound(timeoutMs, notAfterTicks);"), fn.index("try { path = Quiet(path); }"), sig)
+        with self.subTest("A3 a NUL in a prefixed path is refused before any open"):
+            out = self.case / "out-r11a3.txt"
+            p = "\\\\?\\" + str(out)
+            body = (f"$p = '{p}' + [char]0 + 'suffix'; $w = Write-VenueChainOutput -Path $p -Text 'x'; $o = Open-VenueChainOutput -Path $p; if ($o.stream) {{ $o.stream.Dispose() }}; "
+                    "$k = Lock-VenueChainOutputName -Path $p; if ($k.pin) { $k.pin.Dispose() }; $r = Read-VenueLegSpecBytesWithin -Path $p -BoundSec 5; "
+                    "ConvertTo-Json -Compress -InputObject @([string]$w.state, [string]$o.state, [string]$k.state, [string]$r.state, [string]$w.reason)")
+            res = self.preflight(body)
+            self.assertEqual(res[:4], ["FAILED"] * 4, res)
+            self.assertIn("null character", res[4])
+            self.assertFalse(out.exists(), "a name cut at its NUL was created and written")
+        with self.subTest("A6 the revision mark is compared ordinally"):
+            got = self.preflight("ConvertTo-Json -Compress -InputObject @(& (Get-Module VenueLegSpecPreflight) { $script:VenueLegSpecNativeSha })")
+            sha = got[0] if isinstance(got, list) else got
+            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+            stub = ("Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public const string SourceSha256 = \"" + sha + "\\u00AD\"; "
+                    "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { b = null; e = null; return 1; } }'; ")
+            cmd = stub + f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; \"STALE=$(Get-VenueLegSpecNativeStale)\""
+            r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120, env=self.env())
+            self.assertIn("STALE=NATIVE_TYPE_STALE", r.stdout, r.stdout + r.stderr)
+
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
         the wrapper must pass the native read's identity through, never drop it."""

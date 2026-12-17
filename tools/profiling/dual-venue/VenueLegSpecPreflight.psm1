@@ -53,6 +53,8 @@ public static class VenueLegSpecNative {
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        // r11 (adversary aa9ffbb9 A2): the ONE bound starts here, before the spelling work below, so a caller suspended inside Quiet never gets a fresh budget after it
+        Bound b = new Bound(timeoutMs, notAfterTicks);
         // r5 (adversary dc1a4e68 A1 sibling): the FileStream below is given a spelling it does not expand (Quiet: no I/O), so its open is the first I/O after the check
         try { path = Quiet(path); } catch (Exception e) { error = e.Message; return 1; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
@@ -61,7 +63,6 @@ public static class VenueLegSpecNative {
         // suspended between the launch and the wait can never take an answer that came after the bound.
         // r2 adversary pass 2 A5: the relative cap is counted on the MONOTONIC clock (a wall-clock step cannot stretch it), the absolute end on the wall clock, and both are checked
         // again after the wait, so a result that completed before a suspended caller resumed past the end is still TIMEOUT.
-        Bound b = new Bound(timeoutMs, notAfterTicks);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
@@ -101,9 +102,10 @@ public static class VenueLegSpecNative {
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
         // r6 pass 9 (adversary fcb3fa75 A3): a sink whose Add could wait is refused before any read (no hold is ever taken for it)
         if (!SinkCannotWait(sink)) { error = "the hold registry is a " + sink.GetType().FullName + ", whose Add can wait past the bound; give a plain List[object] or ArrayList"; return 1; }
+        // r11 (adversary aa9ffbb9 A2): the ONE bound starts before the spelling work below (as in ReadWithin)
+        Bound b = new Bound(timeoutMs, notAfterTicks);
         // r5 (adversary dc1a4e68 A1 sibling): File.OpenHandle below is given a spelling it does not expand (Quiet: no I/O), so its open is the first I/O after the check
         try { path = Quiet(path); } catch (Exception e) { error = e.Message; return 1; }
-        Bound b = new Bound(timeoutMs, notAfterTicks);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
@@ -203,7 +205,14 @@ public static class VenueLegSpecNative {
     // MAX_PATH (260) characters or more, or one ending in a period or a space, gets the \\?\ (UNC: \\?\UNC\) prefix, so it opens with LongPathsEnabled=0 as the base's
     // FileStream did; any other path is passed as spelled. A path already in \\?\, \\.\ or \??\ form is passed as it is.
     // r5 (adversary dc1a4e68 A1): the full path is LEXICAL (Lex), never Path.GetFullPath, which expands 8.3 short names with a filesystem query whenever the path holds a '~'.
+    // r11 (adversary aa9ffbb9 A3): a prefixed path skips Lex, whose null-character check was the only one, and a kernel32 call reads its name only up to the first NUL, so
+    // '\\?\C:\x\out.txt' + NUL + 'suffix' wrote C:\x\out.txt. Every spelling helper (Ext, FullPath, Quiet) refuses a NUL first, whatever the prefix.
+    static string NoNul(string path) {
+        if (path != null && path.IndexOf('\0') >= 0) { throw new ArgumentException("the path '" + path.Replace("\0", "") + "' holds a null character"); }
+        return path;
+    }
     static string Ext(string path) {
+        NoNul(path);
         if (string.IsNullOrEmpty(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal)) { return path; }
         string full = Lex(path);
         char last = full[full.Length - 1];
@@ -232,6 +241,7 @@ public static class VenueLegSpecNative {
     // r6 pass 9 (adversary fcb3fa75 A1): a \\?\ or \??\ path is returned AS GIVEN, as .NET's GetFullPath returns it: GetFullPathNameW would normalise it (drop a trailing
     // dot or space, fold . and ..), so '\\?\C:\x\spec.json.' would name another file than the one spelled.
     public static string FullPath(string path) {
+        NoNul(path);   // r11 (adversary aa9ffbb9 A3)
         if (!string.IsNullOrEmpty(path) && (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal))) { return path; }
         return Lex(path);
     }
@@ -252,6 +262,7 @@ public static class VenueLegSpecNative {
     // therefore made lexically full (GetFullPathNameW normalises it as .NET would, with no query) and, with a '~', respelled \\?\ + the same rest (both prefixes name \??\
     // + that rest to the kernel), which .NET passes through untouched.
     static string Quiet(string path) {
+        NoNul(path);   // r11 (adversary aa9ffbb9 A3)
         if (string.IsNullOrEmpty(path) || !RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { return path; }
         if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal)) { return path; }
         string full = Lex(path);
@@ -590,7 +601,8 @@ function Get-VenueLegSpecNativeStale {
     $f = ([type]'VenueLegSpecNative').GetFields() | Where-Object { $_.IsStatic -and $_.IsPublic -and $_.Name -ceq 'SourceSha256' } | Select-Object -First 1
     $have = ''
     if ($null -ne $f) { try { $have = [string]$f.GetValue($null) } catch { $have = '' } }
-    if ($have -ceq $script:VenueLegSpecNativeSha) { return '' }
+    # r11 (adversary aa9ffbb9 A6): ORDINAL equality; -ceq is culture-aware and ignores a soft hyphen (U+00AD) appended to a mark of this revision
+    if ([string]::Equals($have, $script:VenueLegSpecNativeSha, [StringComparison]::Ordinal)) { return '' }
     "NATIVE_TYPE_STALE this PowerShell process already compiled another revision of VenueLegSpecNative (source sha256 '$have', this module's '$($script:VenueLegSpecNativeSha)'); a compiled type cannot be replaced in a process, so run the chain in a new pwsh process"
 }
 
@@ -651,8 +663,10 @@ function ConvertTo-VenueStaleReadSpelling {
     # to a .NET file API after its bound check, and .NET expands a '~' there (GetLongPathNameW) before the open: the open could start after the bound. On Windows, under such
     # a type, a full path holding a '~' is respelled behind \\?\ (UNC: \\?\UNC\; a \\.\ device spelling: \\?\ + the same rest), which .NET never expands and the kernel
     # opens as the same file (Quiet's rule). Any other path, the current type, or another platform: -FullPath as given.
+    # r11 (adversary aa9ffbb9 A1): "stale" is ANY other revision (Get-VenueLegSpecNativeStale), not only one with no FullPath: an earlier revision of this card has
+    # FullPath but a Quiet that passes a \\.\ spelling through, so it is respelled too
     param([Parameter(Mandatory)][string]$FullPath)
-    if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -or $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { return $FullPath }
+    if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -or -not (Get-VenueLegSpecNativeStale)) { return $FullPath }
     if ($FullPath.IndexOf([char]'~') -lt 0 -or $FullPath.StartsWith('\\?\', [StringComparison]::Ordinal) -or $FullPath.StartsWith('\??\', [StringComparison]::Ordinal)) { return $FullPath }
     if ($FullPath.StartsWith('\\.\', [StringComparison]::Ordinal)) { return '\\?\' + $FullPath.Substring(4) }
     if ($FullPath.StartsWith('\\', [StringComparison]::Ordinal)) { return '\\?\UNC\' + $FullPath.Substring(2) }
