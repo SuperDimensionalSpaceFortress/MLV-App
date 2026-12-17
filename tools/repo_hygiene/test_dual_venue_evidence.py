@@ -8767,6 +8767,70 @@ exit 0
         self.assertEqual(got.get("a"), "planned 6", proc.stdout + proc.stderr)
         self.assertTrue(str(got.get("b", "")).startswith("DVE_LEGSET_UNREADABLE ") and "planner host module" in str(got.get("b", "")), got)
 
+    # r8 pass 2 (adversary 6bd99af6 A1, A3, A4, A5, A7, A8): each row below is RED on 6bd99af6f.
+    R8C_READ_LINE = "        $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $boundSec -DelayMs $DelayMs -NotAfterUtc $readEnd\n"
+    R8C_AFTER_READ = "        $state = [string]$read.state; $err = $read.error\n"
+    R8C_BUILT = "                $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full\n"
+
+    def test_legset_planner_r8c_a1_a_pause_before_the_read_never_carries_it_past_the_cap(self) -> None:
+        """RED on 6bd99af6f (adversary 6bd99af6 A1: the native reader got a RELATIVE bound sampled before a pause and no absolute end, so with no deadline a 1.1 s pause
+        after sampling 0.9 s of a 1 s cap let the read wait until about 2 s). The copy pauses 1.1 s right before the read; cap 1 s, host held 2 s: back by 1.1 s + 350 ms,
+        TIMEOUT."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R8C_READ_LINE, "        [Threading.Thread]::Sleep(1100)\n" + self.R8C_READ_LINE)])
+        got = self.run_host_loader(dv, "-CapSec 1 -NotAfterUtc $null -DelayMs 2000")
+        self.assertEqual(got.get("state"), "TIMEOUT", got)
+        self.assertLess(float(got.get("ms", 99999)), 1450.0, got)
+
+    def test_legset_planner_r8c_a3_a_load_late_after_its_construction_is_never_published(self) -> None:
+        """RED on 6bd99af6f (adversary 6bd99af6 A3: no look between the module's construction and its GLOBAL publication). The copy pauses 1.5 s right after the
+        construction; cap 1 s: TIMEOUT and no host command published."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R8C_BUILT, self.R8C_BUILT + "                [Threading.Thread]::Sleep(1500)\n")])
+        got = self.run_host_loader(dv, "-CapSec 1 -NotAfterUtc $null -DelayMs 0")
+        self.assertEqual(got.get("state"), "TIMEOUT", got)
+        self.assertFalse(got.get("installed"), got)
+
+    def test_legset_planner_r8c_a4_a_host_that_cannot_be_read_is_the_plans_typed_refusal(self) -> None:
+        """RED on 6bd99af6f (adversary 6bd99af6 A4: a host read that FAILED (held without sharing) left the refusal empty, so a host left over from an earlier load in the
+        same session planned the set). FAILED carries the typed DVE_LEGSET_UNREADABLE refusal naming the host."""
+        dv = self.mutated_runner([])
+        with self.held_without_sharing(dv / "DvLegSetPlanHost.psm1"):
+            got = self.run_host_loader(dv, "-CapSec 30 -NotAfterUtc $null -DelayMs 0")
+        self.assertEqual(got.get("state"), "FAILED", got)
+        self.assertTrue(str(got.get("refusal", "")).startswith("DVE_LEGSET_UNREADABLE ") and "DvLegSetPlanHost.psm1" in str(got.get("refusal", "")), got)
+
+    def test_legset_planner_r8c_a5_both_ends_seen_at_one_look_name_the_one_that_came_first(self) -> None:
+        """RED on 6bd99af6f (adversary 6bd99af6 A5: with both ends past at the look after the read, DEADLINE was named because the wall end had passed too, though the cap
+        ran out first). Cap 1 s, reserved end 1.1 s away, host held 2 s, the copy pauses 400 ms after the read answered: TIMEOUT (the cap came first)."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R8C_AFTER_READ, self.R8C_AFTER_READ + "        [Threading.Thread]::Sleep(400)\n")])
+        got = self.run_host_loader(dv, "-CapSec 1 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(3.1)) -DelayMs 2000")
+        self.assertEqual(got.get("state"), "TIMEOUT", got)
+        self.assertTrue(str(got.get("refusal", "")).startswith("DVE_LEGSET_READ_TIMEOUT "), got)
+
+    def test_legset_planner_r8c_a7_a_global_function_never_stands_in_for_a_host_command(self) -> None:
+        """RED on 6bd99af6f (adversary 6bd99af6 A7: the identity check read the genuine host's answer, then the plan called the UNQUALIFIED worker command, which a global
+        function defined after the import shadowed: HOST_SHADOW escaped untyped). The host commands are called module-qualified: the plan answers as if no shadow existed."""
+        dv = self.mutated_runner([])
+        script = (host_preload(dv) + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                  "function global:New-DvLegSetPlanHostWorker { throw 'HOST_SHADOW' }\n"
+                  f"try {{ 'planned ' + @((Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60).plan).Count }} catch {{ $_.Exception.Message }}")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "", "planned 6", proc.stdout + proc.stderr)
+
+    def test_legset_planner_r8c_a8_the_chain_and_batch_refuse_a_bad_backend_through_their_usage_exit(self) -> None:
+        """RED on 6bd99af6f (adversary 6bd99af6 A8: the chain's and the batch's refusal of a backend that is not ordinally cuda/cpu was a bare throw, exit 1, bypassing the
+        documented usage exit 2 and its CHAIN_USAGE / BATCH_USAGE line)."""
+        bad = "c­pu"
+        runs = {"Invoke-VenueChain.ps1": ["-LegSet", "display-matrix", "-Backend", bad, "-RunDir", str(self.tmp / "r8c-a8-chain"), "-SourceCommit", "0" * 40,
+                                          "-BuildManifestSha256", "0" * 64],
+                "Invoke-VenueLeaseBatch.ps1": ["-LegSet", "display-matrix", "-Backend", bad, "-RunDir", str(self.tmp / "r8c-a8-batch"), "-SourceCommit", "0" * 40,
+                                               "-BuildManifestSha256", "0" * 64]}
+        for name, args in runs.items():
+            with self.subTest(caller=name):
+                proc = run_pwsh(["-File", str(DV / name), *args], timeout=180)
+                usage = "CHAIN_USAGE " if name == "Invoke-VenueChain.ps1" else "BATCH_USAGE "
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(usage + "DVE_BACKEND_INVALID ", proc.stderr, proc.stderr)
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
@@ -8803,7 +8867,7 @@ exit 0
         for banned in ("StartNew", "ReadAllBytes", "CancellationTokenSource", "FileStream", "Import-Module (", "Import-Module -", "Core\\Import-Module", "Get-Module -", "Core\\Get-Module", "-ListAvailable"):
             self.assertNotIn(banned, body, banned)
         self.assertNotIn("Function:", body)
-        self.assertIn("$hostSeen = try { Get-DvLegSetPlanHostPath } catch { $null }", body)
+        self.assertIn("$hostSeen = try { DvLegSetPlanHost\\Get-DvLegSetPlanHostPath } catch { $null }", body)   # (r8 pass 2, adversary 6bd99af6 A7: module-qualified)
 
     def test_legset_planner_r5b_a7_only_a_plan_the_core_could_return_crosses_the_worker_boundary(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A7: repeats = [int]0 with empty cells and plan passed the shallow type check, so -PlanOnly printed LEGS=0 and exited 0; a cell
