@@ -191,26 +191,33 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$psi.RedirectStandardOutput = $true",
     "$psi.RedirectStandardError = $true",
     "foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }",
-    "$sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new(\"$OutputPath.$stream\", 'Create', 'Write', 'ReadWrite', 1) })",
+    "$sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new(\"$OutputPath.$stream.txt\", 'Create', 'Write', 'ReadWrite', 1) })",
     "$process = [System.Diagnostics.Process]::new()",
     "$process.StartInfo = $psi",
     "if (-not $process.Start()) { throw \"failed to start pipeline child $Name\" }",
     "return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }",
     "}",
     "function Wait-BoundedPipelineChild {",
-    "param($Child, [int]$WaitMilliseconds = 240000, [int]$GraceMilliseconds = 15000)",
+    "param(",
+    "$Child,",
+    "[ValidateRange(0, 3600000)]",
+    "[int]$GraceMilliseconds = 15000,",
+    "[ValidateRange(0, 3600000)]",
+    "[int]$WaitMilliseconds = 240000",
+    ")",
     "$process = $Child.Process",
     "$timedOut = -not $process.WaitForExit($WaitMilliseconds)",
     "$note = ''",
     "if ($timedOut) {",
-    "$kill = 'kill=ok'",
+    "$kill = 'kill=requested'",
     "try { $process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }",
     "$note += \"BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))\"",
     "}",
-    "try { [void][System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
-    "$drained = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0",
+    "$drained = $false",
+    "try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
+    "$drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0",
     "if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += \" BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds\" }",
-    "$combined = -join @(foreach ($stream in 'stdout', 'stderr') { $reader = [System.IO.StreamReader]::new([System.IO.File]::Open(\"$($Child.OutputPath).$stream\", 'Open', 'Read', 'ReadWrite'), $Child.Encoding); $reader.ReadToEnd(); $reader.Dispose() })",
+    "$combined = -join @(foreach ($stream in 'stdout', 'stderr') { $file = [System.IO.File]::Open(\"$($Child.OutputPath).$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $file.Dispose(); $Child.Encoding.GetString($bytes) })",
     "if ($note) { $combined += \"`n$($note.Trim())`n\" }",
     "Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8",
     "return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }",
@@ -767,7 +774,14 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # r2 (EXACT94-SOLO-GUARD-END-ANCHOR-ALL-SIX-1, three r1 seats): the longer name is fed for EACH of the six, not two.
         solo_pattern = _solo_pattern(self.part_job)
         self.assertEqual(_raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), solo_pattern), [])
-        self.assertEqual(len(RAW_LEVELS_NEIGHBOURS), 4 + 2 * len(RAW_LEVELS_LOOK_ASSIST_SOLOS))
+        self.assertEqual(len(RAW_LEVELS_NEIGHBOURS), 4 + 3 * len(RAW_LEVELS_LOOK_ASSIST_SOLOS))
+        # A9: a solo alternative added for a first-letter case variant is caught by that neighbour.
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            with self.subTest(case_alternative=name):
+                variant = name.split(".", 1)[0] + "." + name.split(".", 1)[1][0].lower() + name.split(".", 1)[1][1:]
+                mutated = solo_pattern + "|^" + variant.replace(".", "\\.") + "$"
+                made_solo = _raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), mutated)
+                self.assertIn(variant, made_solo)
 
     def test_dropping_the_end_anchor_of_any_one_solo_name_is_caught(self) -> None:
         # The mutation the hardening exists for: the end anchor dropped on ONE of the six names (that name moved to its own
@@ -802,6 +816,8 @@ RAW_LEVELS_NEIGHBOURS = (
     "RawLevelsPipeline.R13B1_HeaderOnly",
     *(name + "_HeaderOnly" for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
     *(name.lower() for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+    # Adversary r2 pass 1 A9: the spelling that differs only in the test name's first letter (RawLevelsPipeline.p5_...).
+    *(name.split(".", 1)[0] + "." + name.split(".", 1)[1][0].lower() + name.split(".", 1)[1][1:] for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
 )
 
 
@@ -1049,7 +1065,7 @@ PWSH = shutil.which("pwsh")
 # re-measure the seeds when it adds work, then re-pin.
 # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2: re-pinned for the Display parity step's bounded runner (same filter, same
 # 900 s bound, no added work; sol B2), so the seeds are not re-measured.
-PART_JOB_SHA256 = "fdba8f55d453b8e12b7012e2e5917f82de5fe4049e3ec1c501f1a06097bd068e"
+PART_JOB_SHA256 = "e1930d1341611b9bf502e6cf953383715c2ca29c1c382471dec665a61f3f984b"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

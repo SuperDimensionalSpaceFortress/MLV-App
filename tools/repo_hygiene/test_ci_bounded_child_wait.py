@@ -37,6 +37,10 @@ _PARAMETERLESS_TASK_WAIT = re.compile(r"\.Wait\(\s*\)", re.I)
 _WAIT_ALL_WITHOUT_TIMEOUT = re.compile(r"\]::WaitAll\(\s*[^,()]*(?:\([^()]*\))?[^,()]*\)", re.I)
 _GET_RESULT = re.compile(r"\.GetAwaiter\(\s*\)\.GetResult\(", re.I)
 _SYNC_STREAM_READ = re.compile(r"\.Standard(?:Output|Error)\.ReadToEnd(?:Async)?\(", re.I)
+# Adversary r2 pass 1 A7: an infinite timeout (-1, [Timeout]::Infinite) is no bound, and a wait whose arguments start on a later
+# line cannot be read here, so it is refused rather than trusted.
+_INFINITE_WAIT = re.compile(r"(?:\.|::)(?:WaitForExit|Wait|WaitAll|WaitAny)\((?:[^()]|\([^()]*\))*?(?:(?<![\w.])-\s*1\b|Infinite)", re.I)
+_SPLIT_WAIT = re.compile(r"(?:\.|::)(?:WaitForExit|Wait|WaitAll|WaitAny)\(\s*(?:`\s*)?$", re.I)
 _KILL = re.compile(r"\.Kill\(", re.I)
 _EMPTY_CATCH = re.compile(r"\bcatch\s*(?:\[[^\]]*\]\s*)*\{\s*\}", re.I)
 # One line: `try { <x>.Kill($true) } catch { $<v> = "...$($_.Exception..." }`: the catch keeps the exception's text.
@@ -60,6 +64,8 @@ def unbounded_waits(body: str) -> list[str]:
             (_WAIT_ALL_WITHOUT_TIMEOUT, "WaitAll without a timeout"),
             (_GET_RESULT, "GetAwaiter().GetResult() waits without a bound"),
             (_SYNC_STREAM_READ, "a child stream read to its end waits for every descendant without a bound"),
+            (_INFINITE_WAIT, "an infinite timeout is no bound"),
+            (_SPLIT_WAIT, "a wait whose arguments are on a later line is not read as bounded"),
         ):
             if pattern.search(code):
                 found.append(f"{number}: {reason}")
@@ -136,12 +142,17 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "post-kill wait loses its bound": ("$process.WaitForExit($GraceMilliseconds)", "$process.WaitForExit()"),
             "first wait loses its bound": ("$process.WaitForExit($WaitMilliseconds)", "$process.WaitForExit()"),
             "drain loses its timeout": ("WaitAll($Child.Pumps, $GraceMilliseconds)", "WaitAll($Child.Pumps)"),
-            "drain waits on each task": ("[void][System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds)", "foreach ($pump in $Child.Pumps) { $pump.Wait() }"),
+            "drain waits on each task": ("$drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds)", "$drained = foreach ($pump in $Child.Pumps) { $pump.Wait() }"),
             "kill failure swallowed": ("catch { $kill = \"kill=failed(", "catch { } #"),
             "kill failure replaced by a constant": ("$kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\"", "$kill = 'kill=failed'"),
-            "output read to its end": ("$reader.ReadToEnd()", "$process.StandardOutput.ReadToEnd()"),
-            "output awaited": ("$reader.ReadToEnd()", "$process.StandardOutput.ReadToEndAsync().GetAwaiter().GetResult()"),
+            "output read to its end": ("$file.ReadExactly($bytes)", "$bytes = $process.StandardOutput.ReadToEnd()"),
+            "output awaited": ("$file.ReadExactly($bytes)", "$bytes = $process.StandardOutput.ReadToEndAsync().GetAwaiter().GetResult()"),
             "lower-case parameterless wait": ("$process.WaitForExit($GraceMilliseconds)", "$process.waitforexit( )"),
+            # Adversary r2 pass 1 A7.
+            "post-kill wait made infinite": ("$process.WaitForExit($GraceMilliseconds)", "$process.WaitForExit(-1)"),
+            "drain made infinite": ("WaitAll($Child.Pumps, $GraceMilliseconds)", "WaitAll($Child.Pumps, -1)"),
+            "drain made Timeout::Infinite": ("WaitAll($Child.Pumps, $GraceMilliseconds)", "WaitAll($Child.Pumps, [System.Threading.Timeout]::Infinite)"),
+            "wait split across lines": ("$process.WaitForExit($GraceMilliseconds)", "$process.WaitForExit(\n)"),
         }
         for label, (old, new) in mutations.items():
             with self.subTest(mutation=label):
@@ -200,6 +211,20 @@ function Start-Stub([string]$Name, [string]$Command) {
     Start-BoundedPipelineChild -Name $Name -Arguments @('-NoProfile', '-NonInteractive', '-Command', $Command) -OutputPath (Join-Path $env:BC_TMP "pipeline-tests-$Name.txt")
 }
 $talk = "[Console]::Out.WriteLine('child-started'); [Console]::Out.Flush(); [Console]::Error.WriteLine('child-err'); [Console]::Error.Flush()"
+# Adversary r2 pass 1 A12: a timeout fixture arms its wait only once the stub has written both lines to the spools, so a slow
+# stub start cannot be read as lost output.
+function Wait-StubTalked($Child) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $seen = -join @(foreach ($stream in 'stdout', 'stderr') {
+            $file = [System.IO.File]::Open("$($Child.OutputPath).$stream.txt", 'Open', 'Read', 'ReadWrite')
+            try { [System.IO.StreamReader]::new($file).ReadToEnd() } finally { $file.Dispose() }
+        })
+        if ($seen -match 'child-started' -and $seen -match 'child-err') { return }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'the stub never wrote its start lines'
+}
 """
 
 
@@ -225,6 +250,7 @@ $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 60000 -GraceMilli
     def test_a_timed_out_child_is_killed_and_returns_124_with_its_output(self) -> None:
         out = run_ps(_CHILD + r"""
 $child = Start-Stub 'hang' "$talk; Start-Sleep -Seconds 120"
+Wait-StubTalked $child
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1500 -GraceMilliseconds 10000
 [pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; drained = $r.Drained; output = $r.Output; ms = $clock.ElapsedMilliseconds
@@ -235,7 +261,8 @@ $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1500 -GraceMillis
         self.assertTrue(out["drained"])
         self.assertFalse(out["alive"])
         self.assertIn("child-started", out["output"])
-        self.assertIn("kill=ok exitedAfterKill=True", out["output"])
+        self.assertIn("kill=requested exitedAfterKill=True", out["output"])
+        self.assertIn("child-err", out["output"])
         self.assertLess(out["ms"], 1500 + 2 * 10000)
 
     def test_a_kill_that_throws_still_returns_124_bounded_with_the_output_read_so_far(self) -> None:
@@ -243,6 +270,7 @@ $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1500 -GraceMillis
         # later wait is bounded, and the output the child wrote before the hang is returned.
         out = run_ps(_CHILD + r"""
 $child = Start-Stub 'stuck' "$talk; Start-Sleep -Seconds 120"
+Wait-StubTalked $child
 $real = $child.Process
 $wrapper = [pscustomobject]@{ Real = $real; Waits = [System.Collections.Generic.List[object]]::new() }
 $wrapper | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
@@ -286,7 +314,8 @@ foreach ($wait in 0, 1, 25, 1000, 240000, 900000) {
     $exits = @(0, ([Math]::Max(0, $wait - 1)), ($wait), ($wait + 1), ($wait + $grace), ($wait + $grace + 1), ($never))
     foreach ($exitAt in $exits) {
       foreach ($killMode in 'ok', 'ok-late', 'throws') {
-        foreach ($drains in $true, $false) {
+        foreach ($drainMode in 'closes', 'never', 'closes-after-deadline', 'faulted') {
+          $drains = $drainMode -eq 'closes'
           $points++
           $fake = [pscustomobject]@{ Now = [long]0; ExitAt = [long]$exitAt; Waits = [System.Collections.Generic.List[object]]::new(); Kills = 0; Mode = $killMode; Grace = $grace }
           $fake | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
@@ -307,15 +336,29 @@ foreach ($wait in 0, 1, 25, 1000, 240000, 900000) {
           }
           $fake | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { 7 }
           $path = Join-Path $tmp ("sweep-{0}.txt" -f $points)
-          $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$path.$stream", 'Create', 'Write', 'ReadWrite', 1) })
+          $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$path.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
           $sinks[0].Write([byte[]][char[]]'early-out', 0, 9); $sinks[1].Write([byte[]][char[]]'early-err', 0, 9)
-          $pumps = if ($drains) { [System.Threading.Tasks.Task[]]@([System.Threading.Tasks.Task]::CompletedTask, [System.Threading.Tasks.Task]::CompletedTask) } else { [System.Threading.Tasks.Task[]]@([System.Threading.Tasks.TaskCompletionSource[object]]::new().Task, [System.Threading.Tasks.Task]::CompletedTask) }
-          $child = [pscustomobject]@{ Name = "p$points"; Process = $fake; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; Pumps = $pumps }
+          $pending = [System.Threading.Tasks.TaskCompletionSource[object]]::new()
+          $done = [System.Threading.Tasks.Task]::CompletedTask
+          $pumps = switch ($drainMode) {
+            'closes' { [System.Threading.Tasks.Task[]]@($done, $done) }
+            'faulted' { [System.Threading.Tasks.Task[]]@([System.Threading.Tasks.Task]::FromException([System.IO.IOException]::new('spool write failed (fake)')), $done) }
+            default { [System.Threading.Tasks.Task[]]@($pending.Task, $done) }
+          }
+          # closes-after-deadline (adversary r2 pass 1 A3): the pending pump completes on the SECOND read of Pumps, i.e. after the
+          # bounded WaitAll has returned false and before any later status sample; the verdict must stay "not drained".
+          $child = [pscustomobject]@{ Name = "p$points"; Process = $fake; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; PumpList = $pumps; Reads = 0; Pending = $pending; Mode = $drainMode }
+          $child | Add-Member -MemberType ScriptProperty -Name Pumps -Value {
+            $this.Reads++
+            if ($this.Mode -eq 'closes-after-deadline' -and $this.Reads -ge 2) { [void]$this.Pending.TrySetResult($null) }
+            , $this.PumpList
+          }
           $clock = [Diagnostics.Stopwatch]::StartNew()
           $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds $wait -GraceMilliseconds $grace
           $realMs = $clock.ElapsedMilliseconds
           if (-not $drains) { foreach ($sink in $sinks) { $sink.Dispose() } }
-          $id = "wait=$wait grace=$grace exitAt=$exitAt kill=$killMode drains=$drains"
+          $id = "wait=$wait grace=$grace exitAt=$exitAt kill=$killMode drain=$drainMode"
+          if ($drainMode -eq 'faulted' -and $r.Output -notmatch 'pump=failed\(spool write failed \(fake\)\)') { $violations.Add("$id pump failure not recorded") }
           $expectTimedOut = $exitAt -gt $wait
           if ($r.TimedOut -ne $expectTimedOut) { $violations.Add("$id timedOut=$($r.TimedOut)") }
           $expectExit = if ($expectTimedOut) { 124 } else { 7 }
@@ -328,7 +371,8 @@ foreach ($wait in 0, 1, 25, 1000, 240000, 900000) {
           if ($realMs -gt $grace + 2000) { $violations.Add("$id realMs=$realMs") }
           if (-not $r.Output.StartsWith('early-outearly-err')) { $violations.Add("$id output=$($r.Output)") }
           if ($expectTimedOut -and $killMode -eq 'throws' -and $r.Output -notmatch 'kill=failed\(InvalidOperationException: kill refused \(fake\)\)') { $violations.Add("$id kill failure not recorded") }
-          if ($expectTimedOut -and $killMode -ne 'throws' -and $r.Output -notmatch 'kill=ok') { $violations.Add("$id kill=ok missing") }
+          if ($expectTimedOut -and $killMode -ne 'throws' -and $r.Output -notmatch 'kill=requested') { $violations.Add("$id kill=requested missing") }
+          if ($r.Output -match 'kill=ok') { $violations.Add("$id a kill reported as ok before the exit is confirmed") }
           if ($expectTimedOut -and $killMode -eq 'ok' -and $r.Output -notmatch 'exitedAfterKill=True') { $violations.Add("$id kill ok but not exited") }
           if ($expectTimedOut -and $killMode -eq 'ok-late' -and $exitAt -gt $wait + $grace -and $r.Output -notmatch 'exitedAfterKill=False') { $violations.Add("$id late exit read as exited") }
           if (-not $drains -and $r.Output -notmatch "BOUNDED-CHILD-UNDRAINED name=p$points graceMs=$grace") { $violations.Add("$id undrained not reported") }
@@ -338,7 +382,13 @@ foreach ($wait in 0, 1, 25, 1000, 240000, 900000) {
     }
   }
 }
-[pscustomobject]@{ points = $points; violations = @($violations | Select-Object -First 20); count = $violations.Count } | ConvertTo-Json -Compress
+# Adversary r2 pass 1 A7: an infinite (-1) or out-of-range budget is refused at binding, never waited on.
+$refused = 0
+foreach ($bad in @{ WaitMilliseconds = -1 }, @{ GraceMilliseconds = -1 }, @{ WaitMilliseconds = 3600001 }, @{ GraceMilliseconds = [int]::MaxValue }) {
+  try { [void](Wait-BoundedPipelineChild -Child $null @bad); $violations.Add("budget $($bad.Keys) = $($bad.Values) accepted") }
+  catch [System.Management.Automation.ParameterBindingException] { $refused++ }
+}
+[pscustomobject]@{ points = $points; refused = $refused; violations = @($violations | Select-Object -First 20); count = $violations.Count } | ConvertTo-Json -Compress
 """
 
 
@@ -349,11 +399,14 @@ class BoundedRunnerTimingSweepTests(unittest.TestCase):
     def test_every_timing_input_is_bounded_across_its_bound(self) -> None:
         # Inputs: the wait budget (0 .. 900000 ms), the grace budget (0 .. 25 ms), the child's exit time (0, the budget - 1,
         # at, + 1, + grace, + grace + 1, never), the kill (succeeds at once, succeeds one ms after the grace, throws) and the
-        # drain (closes or never closes). At every point: a timeout iff the exit is after the budget, exit 124 iff timed out,
-        # at most two process waits and each bounded, fake elapsed at most wait + grace, real elapsed at most grace (+ slack),
-        # the early output returned, a kill failure recorded with its exception, an open drain reported.
+        # drain (closes; never closes; closes only after the bounded drain wait returned, adversary r2 A3; a pump that faulted,
+        # A2). At every point: a timeout iff the exit is after the budget, exit 124 iff timed out, at most two process waits and
+        # each bounded, fake elapsed at most wait + grace, real elapsed at most grace (+ slack), the early output returned, a
+        # kill failure recorded with its exception, a kill never reported as ok (A8), drained only when every pump closed in
+        # time, a pump failure recorded, and an out-of-range budget refused at binding (A7).
         out = run_ps(_SWEEP)
-        self.assertEqual(out["points"], 6 * 4 * 7 * 3 * 2)
+        self.assertEqual(out["points"], 6 * 4 * 7 * 3 * 4)
+        self.assertEqual(out["refused"], 4)
         self.assertEqual(out["count"], 0, out["violations"])
 
 

@@ -807,10 +807,12 @@ jobs:
       # window's budget no longer depends on how many of them sort into it. The six that only set levels stay shared.
       #
       # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2 (sol B2): every wait on a pipeline_tests child is bounded
-      # (Start-/Wait-BoundedPipelineChild). The child's stdout and stderr stream into <OutputPath>.stdout and .stderr as they
-      # arrive, so the output is readable even when Kill throws and the child lives on. A Kill failure is recorded in the output;
-      # the post-kill wait and the output drain each take at most $GraceMilliseconds (never a wait with no bound); a timeout
-      # always returns exit 124 with the output read so far; an exited child whose output does not close in time is a failure.
+      # (Start-/Wait-BoundedPipelineChild). The child's stdout and stderr stream into <OutputPath>.stdout.txt and .stderr.txt as
+      # they arrive (uploaded with the forensics), so the output is readable even when Kill throws and the child lives on. A Kill
+      # failure is recorded in the output; the post-kill wait and the output drain each take at most $GraceMilliseconds (never a
+      # wait with no bound; the drain counts only when WaitAll itself returned true and every pump ran to completion); the
+      # spools are read up to their length at that moment, so a live writer cannot hold the read; a timeout always returns exit
+      # 124 with the output read so far; an exited child whose output does not close in time, or whose pump failed, is a failure.
       # The Display parity step repeats the two functions (steps share no functions, and a new file would be missing on a PR
       # head older than it); tools/repo_hygiene/test_ci_bounded_child_wait.py keeps the copies identical and bounded.
       - name: Run pipeline_tests --check-golden (bounded shards)
@@ -920,26 +922,33 @@ jobs:
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
-            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream", 'Create', 'Write', 'ReadWrite', 1) })
+            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
             $process = [System.Diagnostics.Process]::new()
             $process.StartInfo = $psi
             if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
             return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
-            param($Child, [int]$WaitMilliseconds = 240000, [int]$GraceMilliseconds = 15000)
+            param(
+              $Child,
+              [ValidateRange(0, 3600000)]
+              [int]$GraceMilliseconds = 15000,
+              [ValidateRange(0, 3600000)]
+              [int]$WaitMilliseconds = 240000
+            )
             $process = $Child.Process
             $timedOut = -not $process.WaitForExit($WaitMilliseconds)
             $note = ''
             if ($timedOut) {
-              $kill = 'kill=ok'
+              $kill = 'kill=requested'
               try { $process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }
               $note += "BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))"
             }
-            try { [void][System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
-            $drained = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0
+            $drained = $false
+            try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
+            $drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0
             if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
-            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $reader = [System.IO.StreamReader]::new([System.IO.File]::Open("$($Child.OutputPath).$stream", 'Open', 'Read', 'ReadWrite'), $Child.Encoding); $reader.ReadToEnd(); $reader.Dispose() })
+            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $file = [System.IO.File]::Open("$($Child.OutputPath).$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $file.Dispose(); $Child.Encoding.GetString($bytes) })
             if ($note) { $combined += "`n$($note.Trim())`n" }
             Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8
             return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }
@@ -1119,26 +1128,33 @@ jobs:
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
-            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream", 'Create', 'Write', 'ReadWrite', 1) })
+            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
             $process = [System.Diagnostics.Process]::new()
             $process.StartInfo = $psi
             if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
             return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
-            param($Child, [int]$WaitMilliseconds = 240000, [int]$GraceMilliseconds = 15000)
+            param(
+              $Child,
+              [ValidateRange(0, 3600000)]
+              [int]$GraceMilliseconds = 15000,
+              [ValidateRange(0, 3600000)]
+              [int]$WaitMilliseconds = 240000
+            )
             $process = $Child.Process
             $timedOut = -not $process.WaitForExit($WaitMilliseconds)
             $note = ''
             if ($timedOut) {
-              $kill = 'kill=ok'
+              $kill = 'kill=requested'
               try { $process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }
               $note += "BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))"
             }
-            try { [void][System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
-            $drained = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0
+            $drained = $false
+            try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
+            $drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0
             if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
-            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $reader = [System.IO.StreamReader]::new([System.IO.File]::Open("$($Child.OutputPath).$stream", 'Open', 'Read', 'ReadWrite'), $Child.Encoding); $reader.ReadToEnd(); $reader.Dispose() })
+            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $file = [System.IO.File]::Open("$($Child.OutputPath).$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $file.Dispose(); $Child.Encoding.GetString($bytes) })
             if ($note) { $combined += "`n$($note.Trim())`n" }
             Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8
             return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }
