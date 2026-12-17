@@ -1292,6 +1292,15 @@ Add-Content "$PSScriptRoot/calls" $Id
             bad_lj92.write_bytes(trunc_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
+            one_sof3 = struct.pack('>BHHBBBB', 16, 1536, 1920, 1, 0, 0x11, 0)
+            mismatch_hdr = b'\xff\xd8\xff\xc3' + struct.pack('>H', 2 + len(one_sof3)) + one_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos + b'\xff\xd9'
+            mismatch_buf = bytearray(200 + len(mismatch_hdr))
+            mismatch_buf[:200] = buf[:200]
+            struct.pack_into('<I', mismatch_buf, 10 + 12 * 5 + 8, len(mismatch_hdr))
+            mismatch_buf[200:200 + len(mismatch_hdr)] = mismatch_hdr
+            bad_lj92.write_bytes(mismatch_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             lj92_hdr = b'\xff\xd8\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos
             big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
             big_buf[200 + big_cnt - 2:200 + big_cnt] = b'\xff\xd9'

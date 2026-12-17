@@ -137,7 +137,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                 require(len(hdr) >= 4 and hdr[:2] == b'\xff\xd8' and eoi == b'\xff\xd9',
                         'invalid lossless JPEG DNG strip')
                 pos = 2
-                saw_sof3 = False
+                sof_ids = None
                 saw_sos = False
                 limit = len(hdr) - (2 if cnt <= 4096 else 0)
                 while pos < limit:
@@ -156,22 +156,30 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     require(seg_len >= 2 and pos + seg_len <= limit, 'invalid lossless JPEG DNG strip')
                     if marker == 0xC3:
                         require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
+                        precision = hdr[pos + 2]
                         sof_h, sof_w = struct.unpack_from('>HH', hdr, pos + 3)
                         comps = hdr[pos + 7]
                         require(seg_len == 8 + 3 * comps, 'invalid lossless JPEG DNG strip')
+                        require(2 <= precision <= 16 and (img_bps is None or precision <= img_bps)
+                                and (img_bps != 8 or precision == 8),
+                                'invalid lossless JPEG DNG strip')
                         require(sof_w > 0 and sof_h > 0 and comps > 0
                                 and ((sof_w == img_width and sof_h * comps == img_height)
                                      or (sof_h == img_height and sof_w * comps == img_width)),
                                 'invalid lossless JPEG DNG strip')
-                        saw_sof3 = True
+                        sof_ids = [hdr[pos + 8 + 3 * j] for j in range(comps)]
+                        require(len(set(sof_ids)) == comps, 'invalid lossless JPEG DNG strip')
                     elif marker == 0xDA:
-                        require(seg_len >= 6, 'invalid lossless JPEG DNG strip')
+                        require(sof_ids is not None and seg_len >= 6, 'invalid lossless JPEG DNG strip')
                         ns = hdr[pos + 2]
-                        require(ns > 0 and seg_len == 6 + 2 * ns, 'invalid lossless JPEG DNG strip')
+                        require(1 <= ns <= len(sof_ids) and seg_len == 6 + 2 * ns, 'invalid lossless JPEG DNG strip')
+                        sos_ids = [hdr[pos + 3 + 2 * j] for j in range(ns)]
+                        require(len(set(sos_ids)) == ns and set(sos_ids).issubset(sof_ids),
+                                'invalid lossless JPEG DNG strip')
                         saw_sos = True
                         break
                     pos += seg_len
-                require(saw_sof3 and saw_sos, 'invalid lossless JPEG DNG strip')
+                require(sof_ids is not None and saw_sos, 'invalid lossless JPEG DNG strip')
     return tags
 
 
