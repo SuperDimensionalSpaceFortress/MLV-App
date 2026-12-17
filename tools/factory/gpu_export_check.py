@@ -297,6 +297,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                 require(b_pos == b_len and 0 <= nbits < 8, 'invalid lossless JPEG DNG strip')
                 if nbits:
                     pad = acc & ((1 << nbits) - 1)
+                    # liblj92 (src/mlv/liblj92/lj92.c:2009-2015) zero-pads the final partial byte; ITU-T T.81 uses 1-bits.
                     require(pad == 0 or pad == (1 << nbits) - 1, 'invalid lossless JPEG DNG strip')
     return tags
 

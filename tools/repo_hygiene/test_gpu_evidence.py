@@ -1334,6 +1334,27 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
+            pad_dng = root / 'pad_lj92.dng'
+            pad_sof3 = struct.pack('>BHHBBBB', 16, 1, 1, 1, 0, 0x11, 0)
+            pad_sos = b'\x01\x00\x00\x01\x00\x00'
+            pad_dht = b'\x00\x01' + b'\x00' * 15 + b'\x00'
+            pad_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(pad_dht)) + pad_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(pad_sof3)) + pad_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
+            pad_cnt = len(pad_hdr) + 3
+            pad_buf = bytearray(200 + pad_cnt)
+            pad_buf[:200] = buf[:200]
+            struct.pack_into('<I', pad_buf, 10 + 8, 1)
+            struct.pack_into('<I', pad_buf, 10 + 12 * 1 + 8, 1)
+            struct.pack_into('<I', pad_buf, 10 + 12 * 5 + 8, pad_cnt)
+            pad_buf[200:200 + len(pad_hdr)] = pad_hdr
+            pad_buf[200 + len(pad_hdr) + 1:200 + pad_cnt] = b'\xff\xd9'
+            for ok_byte in (0x00, 0x7F):
+                pad_buf[200 + len(pad_hdr)] = ok_byte
+                pad_dng.write_bytes(pad_buf)
+                self.assertEqual(len(read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)), 3)
+            pad_buf[200 + len(pad_hdr)] = 0x2A
+            pad_dng.write_bytes(pad_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
             extra_buf = bytearray(200 + big_cnt + 1)
             extra_buf[:200 + big_cnt - 2] = big_buf[:200 + big_cnt - 2]
             struct.pack_into('<I', extra_buf, 10 + 12 * 5 + 8, big_cnt + 1)
