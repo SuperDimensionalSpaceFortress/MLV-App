@@ -8874,8 +8874,10 @@ exit 0
     def test_legset_planner_r9_a2_the_loader_names_the_end_that_came_first_on_its_own_clock(self) -> None:
         """RED on 851a3c12a (adversary 851a3c12 A2: the reserved end's place on the loader's clock came from a wall sample taken AFTER the clock started, so a pause between
         the two moved the end earlier by the pause, and a look that then saw both ends named DEADLINE though the cap came first). The copy pauses 300 ms right after the
-        loader's clock starts; cap 1 s, the reserved end about 1.15 s after the call, host held 3 s: TIMEOUT (the cap, at 1 s on the clock, came first)."""
-        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R9_CLOCK, self.R9_CLOCK + "    if ($env:R9_A2_PAUSE) { [Threading.Thread]::Sleep(300) }\n")])
+        loader's clock starts and 400 ms after the read answered (so the look sees both ends); cap 1 s, the reserved end about 1.15 s after the call, host held 3 s:
+        TIMEOUT (the cap, at 1 s on the clock, came first)."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R9_CLOCK, self.R9_CLOCK + "    if ($env:R9_A2_PAUSE) { [Threading.Thread]::Sleep(300) }\n"),
+                                  ("VenueLegSpecPreflight.psm1", self.R8C_AFTER_READ, self.R8C_AFTER_READ + "        if ($env:R9_A2_PAUSE) { [Threading.Thread]::Sleep(400) }\n")])
         os.environ["R9_A2_PAUSE"] = "1"
         try:
             got = self.run_host_loader(dv, "-CapSec 1 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(3.15)) -DelayMs 3000")
