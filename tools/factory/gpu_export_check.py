@@ -205,10 +205,9 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         require(2 <= precision <= 16 and (img_bps is None or precision <= img_bps)
                                 and (img_bps != 8 or precision == 8),
                                 'invalid lossless JPEG DNG strip')
-                        require(sof_w > 0 and sof_h > 0 and comps > 0
-                                and ((sof_w == img_width and sof_h * comps == img_height)
-                                     or (sof_h == img_height and sof_w * comps == img_width)
-                                     or (comps == 1 and sof_w == 2 * img_width and 2 * sof_h == img_height)),
+                        require(sof_w > 0 and sof_h > 0 and comps == 1
+                                and ((sof_w == img_width and sof_h == img_height)
+                                     or (img_height % 2 == 0 and sof_w == 2 * img_width and 2 * sof_h == img_height)),
                                 'invalid lossless JPEG DNG strip')
                         sof_dims = (sof_w, sof_h)
                         sof_ids = []

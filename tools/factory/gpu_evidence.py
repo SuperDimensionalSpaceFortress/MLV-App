@@ -707,8 +707,8 @@ def plan_for(sha, paths, host, attempt=1):
 
 
 @contextlib.contextmanager
-def _pin_directory(directory):
-    """Hold a non-share-delete handle on Windows so directory/ancestors cannot be renamed to junctions."""
+def _pin_directory(directory, root=None):
+    """Hold non-share-delete handles for directory (and ancestors under root) on Windows."""
     if os.name != 'nt':
         yield
         return
@@ -721,21 +721,34 @@ def _pin_directory(directory):
     k32.CreateFileW.restype = wintypes.HANDLE
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
-    handle = k32.CreateFileW(str(directory), 0x80, 3, None, 3, 0x02200000, None)
     invalid = wintypes.HANDLE(-1).value
-    if not handle or handle == invalid:
-        raise ctypes.WinError(ctypes.get_last_error())
+    targets = []
+    if root is not None:
+        cur = root
+        targets.append(cur)
+        for part in directory.relative_to(root).parts:
+            cur = cur / part
+            targets.append(cur)
+    else:
+        targets.append(directory)
+    handles = []
     try:
+        for target in targets:
+            handle = k32.CreateFileW(str(target), 0x80, 3, None, 3, 0x02200000, None)
+            if not handle or handle == invalid:
+                raise ctypes.WinError(ctypes.get_last_error())
+            handles.append(handle)
         yield
     finally:
-        k32.CloseHandle(handle)
+        for handle in reversed(handles):
+            k32.CloseHandle(handle)
 
 
 def _write_xb_pinned(path, data, root=None):
     check_root = root if root is not None else path.parent
     _reject_reparse_point(check_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _pin_directory(path.parent):
+    with _pin_directory(path.parent, root=check_root):
         _reject_reparse_point(check_root, path)
         with path.open('xb') as stream:
             stream.write(data)
@@ -745,7 +758,7 @@ def publish(path, value, root=None):
     check_root = root if root is not None else path.parent
     _reject_reparse_point(check_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _pin_directory(path.parent):
+    with _pin_directory(path.parent, root=check_root):
         _reject_reparse_point(check_root, path)
         tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
         _reject_reparse_point(check_root, tmp)
