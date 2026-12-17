@@ -810,6 +810,81 @@ class GeneratorTests(_GeneratorCase):
         self.assertIn("CODE=REFERENCE_FRAME_GIT_NO_LAZY_FETCH_UNSUPPORTED", proc.stdout)
         self.assertFalse(out.exists())
 
+    def test_a_tooling_file_a_partial_clone_lacks_is_a_typed_refusal(self) -> None:
+        # adversary pass-12 A1 on 5f2bb0c2, its own input: with lazy fetch off, a capture-closure blob a partial clone lacks made the closure read throw out of
+        # AttrCudaArtifacts, an untyped error instead of exit 21 and a RESULT code. It is now REFERENCE_FRAME_TOOLING_BUNDLE_UNRESOLVED, and nothing is fetched.
+        if subprocess.run(["git", "--no-lazy-fetch", "version"], capture_output=True).returncode != 0:
+            self.skipTest("this git predates --no-lazy-fetch (2.44); the generator's refusal of such a git is pinned by the shim test")
+        server_config = self.tmp / "promisor-closure-server.gitconfig"
+        server_config.write_text("[uploadpack]\n\tallowFilter = true\n\tallowAnySHA1InWant = true\n", encoding="utf-8")
+        clone = self.tmp / "promisor-closure-clone"
+        serve = {**os.environ, "GIT_CONFIG_GLOBAL": str(server_config)}
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--single-branch", "--filter=blob:none", "--no-checkout", ROOT.as_uri(), str(clone)], check=True, env=serve)
+        if _git("rev-parse", "HEAD", cwd=clone).decode().strip() != self.head:
+            self.skipTest("the shallow clone's HEAD is not this checkout's HEAD")
+        missing_rel = "tools/profiling/gui-smoke-length-gate.ps1"
+        subprocess.run(["git", "-C", str(clone), "sparse-checkout", "set", "--no-cone", "/tools/", f"!/{missing_rel}"], check=True, env=serve)
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q", self.head], check=True, env=serve)
+        subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/fork/master", self.head], check=True)
+        missing_blob = _git("rev-parse", f"HEAD:{missing_rel}", cwd=clone).decode().strip()
+
+        def missing_blob_present() -> bool:
+            return subprocess.run(["git", "--no-lazy-fetch", "-C", str(clone), "cat-file", "-e", missing_blob], capture_output=True).returncode == 0
+        if missing_blob_present():
+            self.skipTest("the clone already holds the closure blob: this git did not make a partial clone")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        out = self.tmp / "promisor-closure.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID,
+                     "-RepoRoot", str(clone), "-OutFile", str(out)], env=env)
+        self.assertEqual(proc.returncode, REFUSED_EXIT, proc.stdout + proc.stderr)
+        self.assertIn("CODE=REFERENCE_FRAME_TOOLING_BUNDLE_UNRESOLVED", proc.stdout)
+        self.assertFalse(out.exists())
+        self.assertFalse(missing_blob_present(), "a git started by the generator fetched the missing closure blob")
+
+    def test_every_process_the_generator_starts_and_every_tooling_read_is_inside_a_try_with_a_catch(self) -> None:
+        # adversary pass-12 A2 on 5f2bb0c2, its class: with $ErrorActionPreference = 'Stop', a native program that cannot START throws instead of setting an exit
+        # code, so the validator's launch (and the resolver's, the python probe's, git's) left the generator untyped. Every native launch (&) and every module
+        # call that reads tooling from git is now inside a try with a catch that refuses typed. Checked over the generator's whole AST (the emitted job is text
+        # there, not commands), so a new launch site outside a try reds this test.
+        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(GENERATOR)) + ", [ref]$null, [ref]$null); "
+                   "$reads = @('Resolve-AttrCudaSmokeRunnerClosure', 'Resolve-AttrCudaCommittedBlobId', 'Save-AttrCudaCommittedBlobBytes'); "
+                   "foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) { "
+                   "$native = $c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand; "
+                   "if (-not $native -and $reads -notcontains $c.GetCommandName()) { continue }; "
+                   "$guarded = $false; $p = $c.Parent; "
+                   "while ($null -ne $p) { if ($p -is [System.Management.Automation.Language.TryStatementAst] -and $p.CatchClauses.Count -gt 0) { $guarded = $true; break }; $p = $p.Parent }; "
+                   "Write-Output ('SITE ' + $c.Extent.StartLineNumber + ' ' + $guarded) }")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        sites = [line.split() for line in proc.stdout.splitlines() if line.startswith("SITE ")]
+        self.assertGreaterEqual(len(sites), 8, proc.stdout)
+        unguarded = [line for _, line, guarded in sites if guarded != "True"]
+        self.assertEqual(unguarded, [], f"generator lines that start a process or read tooling outside a try with a catch: {unguarded}")
+
+    def test_running_the_generator_in_a_session_leaves_that_sessions_git_environment_as_it_was(self) -> None:
+        # adversary pass-12 A4 on 5f2bb0c2, its own input: run with & in a session, the generator set that process's git environment and left it changed
+        # (GIT_OPTIONAL_LOCKS=0 and the rest) after a typed refusal. The caller's GIT_* variables are now recorded first and put back in a finally, on every way out.
+        repo_root_missing = self.tmp / "no-such-repo-root"
+        for label, extra in (("adversary-A4-typed-refusal", "-GpuPlaybackRecon OFF"), ("emitted", ""), ("untyped-error", "")):
+            with self.subTest(label=label):
+                out = self.tmp / f"session-env-{label}.job.ps1"
+                repo = _q(str(repo_root_missing if label == "untyped-error" else self.repo))
+                command = ("$env:GIT_OPTIONAL_LOCKS = '1'; $env:GIT_TRACE2_EVENT = '0'; $env:GIT_CONFIG_NOSYSTEM = 'true'; $env:GIT_PAGER = 'cat'; "
+                           "$snap = { @(Get-ChildItem Env: | Where-Object { $_.Name -like 'GIT_*' } | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.Value }) -join ';' }; "
+                           "$before = & $snap; $code = 'none'; "
+                           f"try {{ & {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {repo} -OutFile {_q(str(out))} {extra} | Out-Null; $code = $LASTEXITCODE }} "
+                           "catch { $code = 'threw' }; $after = & $snap; "
+                           "Write-Output \"CODE=$code\"; Write-Output \"BEFORE=$before\"; Write-Output \"AFTER=$after\"")
+                env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith(("CODE=", "BEFORE=", "AFTER="))}
+                expected_code = {"adversary-A4-typed-refusal": "21", "emitted": "0", "untyped-error": "threw"}[label]
+                self.assertEqual(lines.get("CODE"), expected_code, proc.stdout + proc.stderr)
+                self.assertIn("GIT_OPTIONAL_LOCKS=1", lines["BEFORE"])
+                self.assertEqual(lines["AFTER"], lines["BEFORE"], "the generator left the caller's git environment changed")
+
     def test_an_inherited_git_repository_variable_never_redirects_what_the_generator_reads(self) -> None:
         # adversary pass-7 A5 on ecf8ffd5 (advisory, the same class as A2: the ambient git environment steering the generator's git): an inherited GIT_DIR sent
         # the default HEAD lookup, and every blob read after it, to another repository, and the job recorded that repository's commit as the tooling commit.
@@ -2791,6 +2866,11 @@ foreach ($case in @([IO.File]::ReadAllText($InputPath) | ConvertFrom-Json)) {
         } catch { $bound = $false } finally { $oracle.Dispose() }
         $results.Add([ordered]@{ bound = [bool]$bound })
     } else {
+        # a type accelerator registered in THIS process only (adversary pass-12 A3 on 5f2bb0c2): the venue's fresh pwsh never has it
+        if ($null -ne $case.PSObject.Properties['accelerators']) {
+            $accelerators = [psobject].Assembly.GetType('System.Management.Automation.TypeAccelerators')
+            foreach ($accelerator in @($case.accelerators)) { [void]$accelerators::Remove([string]$accelerator.name); $accelerators::Add([string]$accelerator.name, [type][string]$accelerator.type) }
+        }
         $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameCaptureParameters -Text ([Text.Encoding]::UTF8.GetString($bytes)) -StartFrame ([int]$case.startFrame) -PlaybackProcessing ([string]$case.processing) `
             -Seconds ([int]$case.seconds) -PresentedFrames ([int]$case.presentedFrames) -Commit ([string]$case.commit) -ProfileId ([string]$case.profile)) })
     }
@@ -3114,9 +3194,36 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii"), "startFrame": start, "processing": processing,
                      "seconds": 30, "presentedFrames": -1, "commit": "0123456789abcdef0123456789abcdef01234567", "profile": "wb_locked"}
                     for _, body, _, start, processing in cases]
-        results = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
+        results = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
         self.assertEqual(len(results), len(cases))
         for (label, _, expected, _, _), got in zip(cases, results):
+            with self.subTest(case=label):
+                self.assertIs(got["ok"], expected)
+
+    def test_a_type_or_attribute_name_only_this_process_resolves_is_refused(self) -> None:
+        # adversary pass-12 A3 on 5f2bb0c2, its own input, and its class: the check resolved each type and attribute name in the generator's own process, whose
+        # type accelerators a caller that runs it with & can extend, so [ReferenceFrameInt]$StartFrame passed as Int32 and then failed to resolve in the venue's
+        # fresh pwsh. Names are now judged by an exact table of spellings every pwsh resolves alike; a class or enum the script defines is refused too.
+        text = self.text
+        int32 = [{"name": "ReferenceFrameInt", "type": "System.Int32"}]
+        range_attribute = [{"name": "ReferenceFrameRange", "type": "System.Management.Automation.ValidateRangeAttribute"},
+                           {"name": "ReferenceFrameRangeAttribute", "type": "System.Management.Automation.ValidateRangeAttribute"}]
+        start = "[ValidateRange(0, 2147483647)][int]$StartFrame"
+        cases = [("adversary-A3-accelerator-type", text.replace(start, "[ValidateRange(0, 2147483647)][ReferenceFrameInt]$StartFrame"), False, int32),
+                 ("accelerator-attribute", text.replace(start, "[ReferenceFrameRange(0, 2147483647)][int]$StartFrame"), False, range_attribute),
+                 ("accelerator-type-on-an-unpassed-parameter", text.replace("[int]$SettleMs = 3000,", "[ReferenceFrameInt]$SettleMs = 3000,"), False, int32),
+                 ("script-class", text + "\nclass ReferenceFrameUnused { [int]$Value }\n", False, []),
+                 ("full-type-name-is-still-admitted", text.replace(start, "[ValidateRange(0, 2147483647)][System.Int32]$StartFrame"), True, int32),
+                 ("full-attribute-name-is-still-admitted", text.replace(start, "[System.Management.Automation.ValidateRangeAttribute(0, 2147483647)][int]$StartFrame"), True, [])]
+        for label, body, _, _ in cases:
+            self.assertNotEqual(body, text, f"{label}: mutation anchor vanished")
+        payloads = [{"b64": base64.b64encode(body.encode("utf-8")).decode("ascii"), "startFrame": 120, "processing": "subset", "seconds": 30, "presentedFrames": -1,
+                     "commit": "0123456789abcdef0123456789abcdef01234567", "profile": "wb_locked", "accelerators": accelerators}
+                    for _, body, _, accelerators in cases]
+        results = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters",
+                                           "Test-ReferenceFrameCaptureParameters", payloads)
+        self.assertEqual(len(results), len(cases))
+        for (label, _, expected, _), got in zip(cases, results):
             with self.subTest(case=label):
                 self.assertIs(got["ok"], expected)
 
@@ -3134,15 +3241,15 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         types = ["", "[string]", "[string[]]", "[int]", "[long]", "[double]", "[int[]]", "[bool]", "[switch]", "[hashtable]"]
         defaults = ["'false'", "'true'", "'abc'", "'5'", "''", "5", "-5", "0", "1", "3000000000", "-3000000000", "1.5", "$true", "$false", "$null", "@{}"]
         extras = [f"{type_}$Extra = {default}" for type_ in types for default in defaults]
-        names = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "ListVariableNames", [{"b64": ""}])[0]["names"]
+        names = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters", "ListVariableNames", [{"b64": ""}])[0]["names"]
         self.assertIn("PID", names, "the fresh runspace listed no variables: the name half of this oracle is vacuous")
         extras += ["[string]${" + name.replace("}", "`}") + "} = ''" for name in names + ["args", "input", "this", "_", "PSItem", "MyInvocation", "PSBoundParameters",
                    "PSScriptRoot", "PSCommandPath", "ExecutionContext", "Error", "Matches", "LASTEXITCODE", "PSCmdlet", "foreach", "switch", "Event", "Sender"]]
         payloads = [{"b64": base64.b64encode((self.ORACLE_HEAD + "    " + extra + "\n)\n'BOUND'\n").encode("utf-8")).decode("ascii"), "startFrame": 120,
                      "processing": "subset", "seconds": 30, "presentedFrames": -1, "commit": "0123456789abcdef0123456789abcdef01234567", "profile": "wb_locked"}
                     for extra in extras]
-        checked = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
-        bound = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Test-ReferenceFrameCaptureParameters", "BindOracle", payloads)
+        checked = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters", "Test-ReferenceFrameCaptureParameters", payloads)
+        bound = _run_generator_functions(self.tmp, "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters", "BindOracle", payloads)
         self.assertEqual((len(checked), len(bound)), (len(extras), len(extras)))
         admitted_but_unbindable = [extra for extra, c, b in zip(extras, checked, bound) if c["ok"] and not b["bound"]]
         self.maxDiff = None
