@@ -9037,6 +9037,128 @@ exit 0
                     self.assertIn("-StartTimestamp ", call)
                     self.assertIn("-CapMs ", call)
 
+    # r10 (adversary 6c007f2d A1, A2, A4, A5, A7, A12 and a4991426 A8): each row below is RED on 6c007f2d2.
+    R10_PREV_HOST = "                $prevHost = @(Get-Module -Name 'DvLegSetPlanHost') | Select-Object -Last 1\n"
+
+    def r10_probe_bound(self, cases: list[dict]) -> list:
+        """Runs VenueLegSpecNative.ProbeBound (a Bound on a SCRIPTED timeline: each clock read and the cap timer's arming first advance the timeline by the next pause)
+        for each case, in one pwsh; answers [over, wallFirst, dueMs] per case."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            script = (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                      "& (Get-Module VenueLegSpecPreflight) { Initialize-VenueLegSpecNative }\n"
+                      f"$cases = Get-Content -Raw -LiteralPath '{str(path)}' | ConvertFrom-Json\n"
+                      "$rows = foreach ($c in $cases) { ,@([VenueLegSpecNative]::ProbeBound([long]$c.cap, [long]$c.wallEnd, [long[]]@($c.pauses))) }\n"
+                      "ConvertTo-Json -Compress -Depth 4 -InputObject @($rows)\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+            proc = run_pwsh(["-Command", script], timeout=300)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("[")]
+        self.assertTrue(lines, proc.stdout + proc.stderr)
+        return json.loads(lines[-1])
+
+    def test_legset_planner_r10_a1_a2_the_bound_names_the_true_first_end_and_wakes_at_the_cap_sweep(self) -> None:
+        """RED on 6c007f2d2 (adversary 6c007f2d A1: Over() sampled the CAP before the wall, so a pause between the two samples set WallFirst on a stale cap sample (cap
+        ended at 1000 ms, wall at 1100 ms, cap read at 990, wall at 1150: DEADLINE named); A2: the cap timer was armed RELATIVE to a sample taken before a pause, so it
+        was due the pause after the cap's end). On a scripted timeline (no real sleeps): A1 sweep, cap 1000 ms, wall end w in 900..1100 step 25, the look's first read at
+        t1 in 950..1150 step 25 and a pause p in {0, 50, 160} before its second read: whenever WallFirst is set the wall end really came first (w < 1000 or a tie
+        w = 1000 is not claimed), and Over is true whenever either end had passed at the first read. A2 sweep, cap 1000 ms, no wall end, the arming reached after an
+        entry delay s in {0, 500, 900, 990} and a pause q in 0..200 step 10 between the remaining-time sample and the arming: the timer is never due past the cap's end
+        plus the 2 ms bracket and 1 ms of rounding."""
+        cases, meta = [], []
+        for w in range(900, 1101, 25):
+            for t1 in range(950, 1151, 25):
+                for p in (0, 50, 160):
+                    # reads: ctor before, arm, ctor after, look wall/cap (the order the code takes them is the code's; each read advances the timeline by its pause)
+                    cases.append({"cap": 1000, "wallEnd": w, "pauses": [0, 0, 0, t1, p]})
+                    meta.append(("a1", w, t1, p))
+        for s in (0, 500, 900, 990):
+            for q in range(0, 201, 10):
+                cases.append({"cap": 1000, "wallEnd": 0, "pauses": [s, q, 0, 0, 0, 0, 0, 0]})
+                meta.append(("a2", s, q, 0))
+        rows = self.r10_probe_bound(cases)
+        self.assertEqual(len(rows), len(cases))
+        for (kind, x, y, z), row in zip(meta, rows):
+            over, wall_first, due = bool(row[0]), bool(row[1]), float(row[2])
+            with self.subTest(kind=kind, x=x, y=y, z=z):
+                if kind == "a1":
+                    if wall_first:
+                        self.assertLess(x, 1000, row)
+                    if x <= y or 1000 <= y:
+                        self.assertTrue(over, row)
+                else:
+                    self.assertLessEqual(due, 1000.0 + 2.0 + 1.0, row)
+
+    def test_legset_planner_r10_a4_a_replacement_host_missing_exports_is_refused(self) -> None:
+        """RED on 6c007f2d2 (adversary 6c007f2d A4: a second load whose bytes were '# truncated host' published an EMPTY module, reported LOADED and left the earlier host's
+        exports in place for the plan). Load the genuine host, then the same path holding '# truncated host': FAILED with DVE_LEGSET_UNREADABLE naming a missing export."""
+        dv = self.mutated_runner([])
+        host = str(dv / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  f"$a = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 30 -NotAfterUtc $null -DelayMs 0\n"
+                  f"[IO.File]::WriteAllText('{host}', '# truncated host')\n"
+                  f"$b = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 30 -NotAfterUtc $null -DelayMs 0\n"
+                  "[ordered]@{ a = [string]$a.state; b = [string]$b.state; refusal = [string]$b.refusal } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertEqual((got.get("a"), got.get("b")), ("LOADED", "FAILED"), proc.stdout + proc.stderr)
+        self.assertTrue(str(got.get("refusal", "")).startswith("DVE_LEGSET_UNREADABLE ") and "New-DvLegSetPlanHostWorker" in str(got.get("refusal", "")), got)
+
+    def test_legset_planner_r10_a5_a_refused_load_restores_the_callers_own_function(self) -> None:
+        """RED on 6c007f2d2 (adversary 6c007f2d A5: the rollback re-published the earlier host, so a caller's own global Get-DvLegSetPlanHostPath that the refused
+        publication had overwritten was lost). Genuine host loaded, the caller's function defined, a second load paused 1.5 s after publication with a 1 s cap: TIMEOUT,
+        and the caller's function answers again."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R9_PUBLISHED, self.R9_PUBLISHED + "                if ($env:R10_A5_PAUSE) { [Threading.Thread]::Sleep(1500) }\n")])
+        host = str(dv / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  f"$a = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 30 -NotAfterUtc $null -DelayMs 0\n"
+                  "function global:Get-DvLegSetPlanHostPath { 'caller-marker' }\n$env:R10_A5_PAUSE = '1'\n"
+                  f"$b = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 1 -NotAfterUtc $null -DelayMs 0\n"
+                  "$p = try { [string](Get-DvLegSetPlanHostPath) } catch { 'GONE' }\n"
+                  "[ordered]@{ a = [string]$a.state; b = [string]$b.state; p = $p } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertEqual((got.get("a"), got.get("b"), got.get("p")), ("LOADED", "TIMEOUT", "caller-marker"), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r10_a7_an_ambient_new_module_default_never_changes_the_load(self) -> None:
+        """RED on 6c007f2d2 (adversary 6c007f2d A7: $PSDefaultParameterValues['New-Module:ReturnResult'] = $true made New-Module return the (empty) script output
+        instead of the module, so the stock host was refused). With that default set, and Import-Module:Prefix too, the stock host is LOADED under its own names."""
+        dv = self.mutated_runner([])
+        host = str(dv / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  "$global:PSDefaultParameterValues['New-Module:ReturnResult'] = $true\n$global:PSDefaultParameterValues['Import-Module:Prefix'] = 'Zz'\n"
+                  f"$r = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 30 -NotAfterUtc $null -DelayMs 0\n"
+                  "[ordered]@{ state = [string]$r.state; refusal = [string]$r.refusal; installed = [bool](Get-Command Get-DvLegSetPlanHostPath -ErrorAction Ignore) } | ConvertTo-Json -Compress\n"
+                  "[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertEqual((got.get("state"), got.get("installed")), ("LOADED", True), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r10_a12_a_load_late_before_publication_never_starts_it(self) -> None:
+        """RED on 6c007f2d2 (adversary 6c007f2d A12: the look before publication was followed by the earlier-host lookup, so a pause there let publication START after the
+        cap; the rollback only caught it afterwards). The copy pauses 1.5 s inside that lookup and marks every publication; cap 1 s: TIMEOUT, nothing installed, and no
+        publication was ever started."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R10_PREV_HOST, self.R10_PREV_HOST + "                [Threading.Thread]::Sleep(1500)\n"),
+                                  ("VenueLegSpecPreflight.psm1", self.R9_PUBLISHED, self.R9_PUBLISHED + "                $env:R10_A12_PUBLISHED = '1'\n")])
+        got = self.run_host_loader(dv, "-CapSec 1 -NotAfterUtc $null -DelayMs 0", after="Write-Output ('{\"published\":\"' + [string]$env:R10_A12_PUBLISHED + '\"}')\n")
+        self.assertEqual(got.get("published"), "", got)
+
+    def test_legset_planner_r10_a4991426_a8_a_nested_leg_reference_or_a_duplicate_member_is_refused(self) -> None:
+        """RED on 6c007f2d2 (adversary a4991426 A8: a legs entry that is itself an array was cast to one string and planned, and a duplicate schema member passed because
+        ConvertFrom-Json keeps the last). Each copy: the plan answers DVE_LEGSET_INVALID."""
+        nested = ('    "legs/m16-1243-display-windowed-s4.json"\n  ]', '    ["legs/m16-1243-display-windowed-s4.json"]\n  ]')
+        dup = ('  "schema": "mlv-app/dual-venue-legset/v1",\n', '  "schema": "not-the-schema",\n  "schema": "mlv-app/dual-venue-legset/v1",\n')
+        for label, (old, new) in (("nested", nested), ("duplicate", dup)):
+            with self.subTest(case=label):
+                dv = self.mutated_runner([("legsets/display-matrix.json", old, new)])
+                script = (host_preload(dv) + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                          f"try {{ 'planned ' + @((Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60).plan).Count }} catch {{ $_.Exception.Message }}")
+                proc = run_pwsh(["-Command", script], timeout=180)
+                last = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+                self.assertTrue(last.startswith("DVE_LEGSET_INVALID "), proc.stdout + proc.stderr)
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
