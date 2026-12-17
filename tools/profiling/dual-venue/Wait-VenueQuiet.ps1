@@ -273,7 +273,9 @@ function Write-Gate([string]$Line) {
 # $script:GateLogAppender literal, this file its only writer) and is waited for on the MONOTONIC clock only until the cutoff, as the um-run call is (Invoke-UmRunByHardCutoff). An
 # append still running then is asked to stop and not waited for, and the log is given up for the rest of the run (no later line waits on a sink that already stalled). An append
 # that fails (a sharing violation) loses that line only. Neither changes stdout or any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
-$script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 (the #1000 pass-7 A9 class): the appender is Add-Content, Write-Gate's own writer without a hard cutoff, which appends in an existing file's
+# BOM encoding. [IO.File]::AppendAllText wrote UTF-8 into a UTF-16 gate.log, and the BOM-aware reader (ConvertFrom-VenueGateLog) then missed the PROBE lines.
+$script:GateLogAppender = { param($path, $text) Add-Content -LiteralPath $path -Value $text -NoNewline }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
 function Add-GateLogLineByHardCutoff([string]$Line) {

@@ -2117,6 +2117,44 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertNotRegex(um, r"(?m)^\s*Write-Gate\b|\bWrite-Gate \"", um)
         self.assertIn("exit 3", um)
 
+    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r1 (the #1000 pass-7 A9 class, its gate.log member): an append to an existing log whose encoding the writer does not own keeps that
+    # file's encoding, as Add-Content (Write-Gate's writer without a hard cutoff) does. With a hard cutoff the line went through $script:GateLogAppender, [IO.File]::AppendAllText,
+    # which writes UTF-8 whatever the file holds: a UTF-16 gate.log (a lease batch always passes -HardCutoffUtc) then held mixed encodings, and the BOM-aware reader
+    # (ConvertFrom-VenueGateLog, ReadAllLines) missed the probe's PROBE line. The real script beside the fake um-run, each BOM shape, with and without a hard cutoff: the file keeps
+    # its BOM, decodes whole in its own codec, and the module's reader finds the one PROBE record.
+    def test_encoding_preserve_1_a_gate_log_append_keeps_the_files_encoding_with_or_without_a_hard_cutoff(self) -> None:
+        cases = (("utf-16-le-bom", "utf-16-le", b"\xff\xfe"), ("utf-16-be-bom", "utf-16-be", b"\xfe\xff"), ("utf-8-bom", "utf-8", b"\xef\xbb\xbf"), ("utf-8-no-bom", "utf-8", b""))
+        quiet, _root = self.fake_umrun_tree("encoding-preserve", [{"samples": [1, 1, 1]}])
+        for cut in ("hard-cutoff", "no-cutoff"):
+            for label, codec, bom in cases:
+                with self.subTest(cutoff=cut, encoding=label):
+                    share = self.case / f"share-enc-{cut}-{label}"
+                    (share / "inbox").mkdir(parents=True)
+                    (share / "running").mkdir()
+                    work = self.case / f"quiet-work-enc-{cut}-{label}"
+                    work.mkdir()
+                    log = work / "gate.log"
+                    log.write_bytes(bom + "PRIOR é line\r\n".encode(codec))
+                    extra = ["-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=150))] if cut == "hard-cutoff" else []
+                    argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
+                            "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                            "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *extra]
+                    text, hung = self.run_reaped(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 120)
+                    self.assertFalse(hung, text)
+                    self.assertRegex(text, r"(?m)^QUIET mean=", text)
+                    raw = log.read_bytes()
+                    self.assertTrue(raw.startswith(bom), raw[:8])
+                    decoded = raw[len(bom):].decode(codec, errors="replace")
+                    lines = decoded.splitlines()
+                    self.assertEqual(lines[0], "PRIOR é line", decoded[:200])
+                    self.assertNotIn("�", decoded, f"the gate log holds bytes its own encoding cannot read (mixed encodings): {raw[:160]!r}")
+                    self.assertTrue(any(l.startswith("PROBE venue-quiet-probe-") for l in lines), f"no PROBE line in the file's own encoding: {decoded[:400]!r}")
+                    read = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                          f"Import-Module '{MODULE}' -Force; @(ConvertFrom-VenueGateLog -Path @('{log}') -Venue bachelor).Count"],
+                                         capture_output=True, text=True, timeout=120)
+                    self.assertEqual(read.returncode, 0, read.stdout + read.stderr)
+                    self.assertEqual(read.stdout.strip().splitlines()[-1], "1", f"the BOM-aware reader missed the probe's PROBE line: {read.stdout} {read.stderr}")
+
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
         # ToLocalTime), so no deadline, gate end, retry check or recheck can compare local DateTimes again
