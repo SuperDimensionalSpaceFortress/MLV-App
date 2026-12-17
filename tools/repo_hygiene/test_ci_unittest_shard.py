@@ -203,7 +203,8 @@ MAX_CAP_SHARE_USED = 0.85
 # the workflow and the heavy set.
 WINDOWS_LIGHT_SHARDS = 7
 # CI-TESTS-WALL-TIME-1: 14 -> 23 with the windows rows re-derived from hosted logs (see ci_unittest_heavy_set.json).
-WINDOWS_HEAVY_PARTS = 23
+# WORKSTATION-PS1-SUITES-CI-WIRE-1: 23 -> 24 for test_workstation_state_suite (the whole workstation .ps1 suite, weighted 600 s).
+WINDOWS_HEAVY_PARTS = 24
 # CI-UBUNTU-UNITTEST-SHARD-HEADROOM-1: the ubuntu analogue. Three light shards held 1274 s of weight each
 # (hosted jobs measured 14.5-30.3 min, median 18 / 20.6 / 22.1 min for shards 1-3, 20 runs), so shard 3/4
 # hit its 30 min cap on #928 71ef6f07 (job 140856692786). The ubuntu suite weighs 3822 s, so six light
