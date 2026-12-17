@@ -1499,7 +1499,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertRegex(latch, r"if \(left <= 0\) \{ Latch\(wall\); PauseAfterGiveUpLatch\(\); abandoned = true; \}")
         self.assertNotIn("expired || abandoned)", bound.replace("return expired || abandoned ||", ""), "a flag-only 'already over' read remains")
         self.assertNotIn("lock (gate)", bound, "an unbounded lock on the gate remains")
-        self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 1, "the bound reads the wall clock in one place (Judge)")
+        # r12 (adversary 0d93e1bc A1, A5): the bracketed snapshot reads the wall clock twice, both in Judge (before and after its monotonic reading)
+        self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 2, "the bound reads the wall clock in one place (Judge's bracket)")
+        judge = bound[bound.index("int Judge(bool entry, out bool wall) {"):bound.index("const int SnapshotAttempts")]
+        self.assertEqual(judge.count("DateTime.UtcNow.Ticks"), 2, "a wall reading outside Judge's bracket")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
         """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
@@ -1746,8 +1749,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r3 (adversary pass 4 A4): the end is no longer one wall-clock instant; the room is re-judged on a monotonic clock before every read and after every parse. The
         # behaviour is swept on a fake clock in test_vpgvp1_r3_a4_a8_the_load_room_sweep_on_a_fake_clock; here only that every read and every kept parse asks the room first.
         # before each read, after each parse, after the lift (r3 pass 5 A3), and before a lift refusal is answered (r4 pass 6 A4); r4 pass 7 A4: never after a timed-out
-        # read (it is labelled by the room that bounded it); r11 (48f3d56a A6): and before each parse or hash, before the shared lift and before the export budget's lift
-        self.assertEqual(body.count("$r = & $room"), 7, body)
+        # read (it is labelled by the room that bounded it); r11 (48f3d56a A6): and before each parse or hash, before the shared lift and before the export budget's lift;
+        # r12 (0d93e1bc A4): and $outOfRoom, the step check between the lift's steps (the decode and the parse ask the room through $live)
+        self.assertEqual(body.count("$r = & $room"), 8, body)
+        self.assertIn("-Live $live", body)
         self.assertLess(body.index("$room = {"), body.index("foreach ($k in $keys)"))
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         for fn in ("function Get-BatchNotAfterUtc", "function Get-SpecReadBoundSec"):
@@ -2691,8 +2696,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 else:
                     self.assertEqual(res["error"], "", res)
         native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        # (r11, 48f3d56a A5: the entry's ONE judgement labels its TIMEOUT by the wall end, read last)
-        self.assertIn("out entryWall) <= 0) {\n            byWall = entryWall || Past(notAfterTicks); return 2;", native)
+        # (r11, 48f3d56a A5: the entry's ONE judgement labels its TIMEOUT; r12, 0d93e1bc A2/A5: on the bound built at entry, by its bracketed snapshot's first end)
+        self.assertIn("if (b.EntryLeftMs(out entryWall) <= 0) {\n            byWall = entryWall; return 2;", native)
 
     def test_vpgvp1_r6_ea5dccb5_a3_a_failed_read_the_caller_resumed_from_past_its_room_is_a_timeout(self) -> None:
         """adversary pass ea5dccb5 A3: a generator read that FAILED (a sharing violation) at once, whose caller was suspended after the return and resumed past its room,

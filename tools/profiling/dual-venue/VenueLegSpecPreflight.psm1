@@ -69,20 +69,20 @@ public static class VenueLegSpecNative {
         // Bound.Judge). The entry judged the wall end alone first, so a caller descheduled before its monotonic check (the wall end passed meanwhile) returned TIMEOUT
         // with byWall=false from the stale wall sample, and the load reported the cap (chain exit 2) instead of the deadline (exit 3). An entry judged over re-reads the
         // wall clock for its label, so that pause is labelled the wall end's. (timeoutMs <= 0 is no bound at all: the cap is spent at elapsed 0.)
-        long entryWallTicks = DateTime.UtcNow.Ticks;
-        if (TestSamplePausePoint == 0) { PauseBetweenEntrySamples(); }
+        // r12 (adversary 0d93e1bc A2): the bound is built FIRST, so the cap counts from entry; the entry judged with an elapsed time of 0 and built the bound after
+        // its judgement, so a caller paused inside or after it got the pause back (BoundSec 0.050 with a 200 ms pause answered OK after about 205 ms). The entry is
+        // judged on that bound, by the same bracketed snapshot as every other judgement (Bound.Judge).
+        Bound b = new Bound(timeoutMs, notAfterTicks, monoEndTimestamp);
         bool entryWall;
-        if (BoundLeftMs(timeoutMs, 0, notAfterTicks, entryWallTicks, monoEndTimestamp, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out entryWall) <= 0) {
-            byWall = entryWall || Past(notAfterTicks); return 2;
+        if (b.EntryLeftMs(out entryWall) <= 0) {
+            byWall = entryWall; return 2;
         }
-        if (TestSamplePausePoint == 1) { PauseBetweenEntrySamples(); }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
         // suspended between the launch and the wait can never take an answer that came after the bound.
         // r2 adversary pass 2 A5: the relative cap is counted on the MONOTONIC clock (a wall-clock step cannot stretch it), the absolute end on the wall clock, and both are checked
         // again after the wait, so a result that completed before a suspended caller resumed past the end is still TIMEOUT.
-        Bound b = new Bound(timeoutMs, notAfterTicks, monoEndTimestamp);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
@@ -158,6 +158,20 @@ public static class VenueLegSpecNative {
         if (monoEnd > 0) { left = Math.Min(left, (long)Math.Min((double)long.MaxValue, Math.Ceiling((monoEnd - monoNow) * 1000.0 / monoFrequency))); }
         return (int)Math.Max(1L, Math.Min((long)int.MaxValue, left));
     }
+    // r12 (adversary 0d93e1bc A5): the LABEL of a spent bound from ONE snapshot, a pure function (test_venue_chain_runner.py sweeps it against an exact oracle): the
+    // wall end names the stop exactly when it is spent (wallSpent) and it passed no later than every other SPENT end. Each end's overshoot (how long ago it passed) is
+    // measured at the monotonic reading monoNow: the wall's from wallTicks (the wall reading taken just before monoNow, in 100-ns ticks), the cap's and the monotonic
+    // end's from Stopwatch timestamps. Compared exactly (decimal products, no division); a tie is the wall's.
+    public static bool FirstEndIsWall(bool wallSpent, long capMs, long startTs, long notAfterTicks, long wallTicks, long monoEnd, long monoNow, long monoFrequency) {
+        if (!wallSpent || notAfterTicks <= 0) { return false; }
+        decimal f = monoFrequency;
+        decimal wallOver = (decimal)(wallTicks - notAfterTicks) * f;   // ticks x frequency
+        decimal capOver = (decimal)(monoNow - startTs) * TimeSpan.TicksPerSecond - (decimal)capMs * TimeSpan.TicksPerMillisecond * f;
+        bool capSpent = capMs <= 0 || (decimal)(monoNow - startTs) * 1000m >= (decimal)capMs * f;
+        if (capSpent && capOver > wallOver) { return false; }
+        if (monoEnd > 0 && monoNow >= monoEnd && (decimal)(monoNow - monoEnd) * TimeSpan.TicksPerSecond > wallOver) { return false; }
+        return true;
+    }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5), plus (r4 pass 6 A2)
     // an optional absolute end on the monotonic clock, fixed by the caller
     sealed class Bound {
@@ -183,7 +197,8 @@ public static class VenueLegSpecNative {
         // r8 (adversary b1654656 A4, 7a343f58 A5): ONE reading of each clock, judged by BoundLeftMs (exact remainders, the wall end recorded only when ITS remainder is
         // spent), and ALWAYS taken under the gate by the caller, together with the latch it may set: a waiter's reading can no longer land between the worker's reading and
         // its latch (the worker saw the wall end pass, the waiter latched the cap's), so the end recorded is the end that a reading under the gate saw first.
-        int Judge(out bool wall) {
+        int Judge(out bool wall) { return Judge(false, out wall); }
+        int Judge(bool entry, out bool wall) {
             if (TestJudgePauseMs > 0 && System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
                 int pause = System.Threading.Interlocked.Exchange(ref TestJudgePauseMs, 0);
                 if (pause > 0) { System.Threading.Thread.Sleep(pause); }
@@ -195,14 +210,35 @@ public static class VenueLegSpecNative {
             // wall end's); a wall end once seen is never unseen (ea5dccb5 A1).
             // r11 (adversary 89165ab9 A2): ONE monotonic reading serves the cap and the absolute monotonic end: the cap's elapsed time is derived from the same
             // timestamp (two readings let a judge descheduled between them judge the cap on the older one and answer OK past it)
-            long wallNow = DateTime.UtcNow.Ticks;
-            if (TestSamplePausePoint == 0) { PauseBetweenJudgeSamples(); }
-            long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
-            long elapsedNow = (long)Math.Floor((monoNow - startTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
-            int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
-            if (left <= 0 && !wall) { if (TestSamplePausePoint == 1) { PauseBetweenJudgeSamples(); } wall = Past(notAfter); }
-            return left;
+            // r12 (adversary 0d93e1bc A1, A5): every single-pass order of the readings left one of them stale (A1: a pause after the wall reading judged the wall end
+            // on the stale sample and answered OK after it; A5: the label's wall RE-READ, paused, relabelled a cap timeout the deadline's). The judgement is now ONE
+            // BRACKETED snapshot: the wall clock, the monotonic clock, the wall clock again. A bound is live only when no end is spent at its reading: the monotonic
+            // ends at the monotonic reading, the wall end at the LATER wall reading (or the earlier one, if a step back came between: once seen, never unseen), so
+            // at the monotonic reading every end was still ahead (the wall clock read then lay between the two wall readings). A spent bound is labelled by the end
+            // that passed FIRST (FirstEndIsWall, every overshoot measured at the monotonic reading), from a bracket no wider than SnapshotTightTicks; a wider one
+            // (a pause between the readings) is taken again, at most SnapshotAttempts times (the last one labels from its earlier wall reading).
+            long freq = System.Diagnostics.Stopwatch.Frequency;
+            for (int attempt = 1; ; attempt++) {
+                long wall1 = DateTime.UtcNow.Ticks;
+                if (TestSamplePausePoint == 0) { PauseBetweenSamples(entry); }
+                long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (TestSamplePausePoint == 1) { PauseBetweenSamples(entry); }
+                long wall2 = DateTime.UtcNow.Ticks;
+                long wallNow = Math.Max(wall1, wall2);
+                long elapsedNow = (long)Math.Floor((monoNow - startTs) * 1000.0 / freq);
+                int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
+                if (left > 0) { return left; }
+                if (Math.Abs(wall2 - wall1) <= SnapshotTightTicks || attempt >= SnapshotAttempts) {
+                    wall = FirstEndIsWall(wall, capMs, startTs, notAfter, wall1, monoEnd, monoNow, freq);
+                    return 0;
+                }
+            }
         }
+        const int SnapshotAttempts = 4;
+        const long SnapshotTightTicks = 10000L;   // 1 ms in 100-ns ticks
+        static void PauseBetweenSamples(bool entry) { if (entry) { PauseBetweenEntrySamples(); } else { PauseBetweenJudgeSamples(); } }
+        // r12 (adversary 0d93e1bc A2): ReadWithin's entry judgement, on the bound built at entry (no latch: a spent entry returns at once)
+        public int EntryLeftMs(out bool wall) { return Judge(true, out wall); }
         // r8 (adversary d91632bc A1): the judgement and its latch, never an unbounded lock on the gate (a holder paused inside its judgement would hold the caller past
         // both ends). A judge that cannot take the gate judges on its own reading and, when the bound is spent, gives up without the gate (abandoned). 0 = over;
         // otherwise what is left (ms).
@@ -526,11 +562,13 @@ public static class VenueLegSpecNative {
     public static int CollectWithin(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
                                     out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error) {
         specKeys = null; outPaths = null; outKeys = null; error = null;
-        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
         // r2 adversary A4 / pass 2 A5, A6: the same entry-fixed bound as ReadWithin (monotonic cap + absolute end); the worker checks it before EVERY metadata call, listing step
         // and identity read and after the pass, so it starts no new filesystem work after its bound and hands back no answer that came after it. r2 adversary A11: an omitted list
         // is an empty one.
+        // r12 (adversary 0d93e1bc A2 sibling): built FIRST and the entry judged on it (as ReadWithin's), so the cap counts from entry
         Bound cutoff = new Bound(timeoutMs, notAfterTicks);
+        bool entryWall;
+        if (cutoff.EntryLeftMs(out entryWall) <= 0) { return 2; }
         specs = specs ?? new string[0]; files = files ?? new string[0]; topDirs = topDirs ?? new string[0]; topPatterns = topPatterns ?? new string[0]; deepDirs = deepDirs ?? new string[0];
         if (topPatterns.Length != topDirs.Length) { error = "each output folder needs its own leaf pattern"; return 1; }
         System.Threading.Tasks.Task<string[][]> t = System.Threading.Tasks.Task.Run(() => {
@@ -875,11 +913,16 @@ function Get-VenueGeneratorArguments {
 function ConvertTo-VenueGeneratorContract {
     # One generator file's bytes (already read, bounded, by Get-VenueGeneratorContractSet) parsed: @{ params = name -> its attributes' text; ast; sha256 (of the RAW bytes judged);
     # error } -- error set (fail closed) when it does not parse. Decoded BOM-detected, as File.ReadAllText and pwsh -File read a script.
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    # r12 (adversary 0d93e1bc A4): -Live (optional) answers whether the caller's room is still live; it is judged before the decode and before the parse, so a hash that
+    # ended past the room starts neither (the answer is then @{ spent = $true }, no AST, and the caller's room check after it answers the timeout)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes, [scriptblock]$Live = $null)
     $sha = Get-VenueLegSpecSha256 -Bytes $Bytes
+    $spent = @{ params = $null; ast = $null; sha256 = $sha; error = $null; spent = $true }
+    if ($null -ne $Live -and -not (& $Live)) { return $spent }
     $text = try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes), [Text.UTF8Encoding]::new($false), $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { $null }
     if ($null -eq $text) { return @{ params = $null; ast = $null; sha256 = $sha; error = "GENERATOR_UNREADABLE '$Path' cannot be decoded" } }
     $tok = $null; $perr = $null
+    if ($null -ne $Live -and -not (& $Live)) { return $spent }
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$perr)
     if (@($perr).Count -gt 0) { return @{ params = $null; ast = $null; sha256 = $sha; error = "GENERATOR_UNREADABLE '$Path' does not parse" } }
     $params = @{}
@@ -955,8 +998,11 @@ function Get-VenueGeneratorContractSet {
         # read at or after it), so it never ends later than the wall end it was read from; what is left is counted from the later one.
         $el = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
         $capEnd = $cap
-        # r6 (3c75e363 A2): the caller's absolute monotonic end is part of the bound (not the deadline), read against the same timestamp
-        if ($MonoEndTimestamp -gt 0) { $capEnd = [Math]::Min([double]$capEnd, $el0 + ($MonoEndTimestamp - $ts) / [double][Diagnostics.Stopwatch]::Frequency) }
+        # r6 (3c75e363 A2): the caller's absolute monotonic end is part of the bound (not the deadline)
+        # r12 (adversary 0d93e1bc A6): mapped onto the load's clock from a timestamp read AFTER the last elapsed reading ($el), never from $ts (read before $el0): a
+        # caller paused between $ts and the elapsed readings kept the older remainder on top of the newer elapsed time and was granted room past its end. Read after
+        # $el, a pause can only make the end look nearer.
+        if ($MonoEndTimestamp -gt 0) { $tsEl = [Diagnostics.Stopwatch]::GetTimestamp(); $capEnd = [Math]::Min([double]$capEnd, $el + ($MonoEndTimestamp - $tsEl) / [double][Diagnostics.Stopwatch]::Frequency) }
         $dlEnd = $(if ($null -ne $dl) { $el0 + ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
         $byDl = ($dlEnd -le $capEnd)
         # r7 (51bb0120 A3): a room that ran out stays out, labelled by the limit that ended it; a live one is re-judged and becomes the room granted
@@ -968,6 +1014,10 @@ function Get-VenueGeneratorContractSet {
         @{ left = $left; byDl = $byDl; wall = $wall; monoEnd = $monoEnd }
     }
     $loaded = $false
+    # r12 (adversary 0d93e1bc A4): the room judged before every decode, parse and lift STEP, not only before each file and each lift: $live for
+    # ConvertTo-VenueGeneratorContract, $outOfRoom (the timeout answer, or $null while the room is live) between the lift's steps
+    $live = { (& $room).left -gt 0 }
+    $outOfRoom = { $r = & $room; if ($r.left -le 0) { & $fail (& $late $Kind $r.byDl) $true $r.byDl } }
     $late = { param($Key, $ByDl) "GENERATOR_READ_TIMEOUT '$($paths[$Key])' did not answer a bounded read$(if ($ByDl) { ' before the caller''s deadline' } else { " within $ReadBoundSec s" })" }
     # r4 (adversary pass 6 A4): a refusal found while lifting is judged AFTER the clock: a lift that ran past the room is the timeout (the caller's deadline exit), never an
     # unreadable generator reported late
@@ -1000,9 +1050,9 @@ function Get-VenueGeneratorContractSet {
         $r = & $room
         if ($r.left -le 0) { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
         $c = $(if ($k -in $script:VenueGeneratorHashOnlyKeys) { @{ params = $null; ast = $null; sha256 = (Get-VenueLegSpecSha256 -Bytes ([byte[]]$readOut.bytes)); error = $null } }
-               else { ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$readOut.bytes) })
+               else { ConvertTo-VenueGeneratorContract -Path ([string]$paths[$k]) -Bytes ([byte[]]$readOut.bytes) -Live $live })
         $r = & $room
-        if ($r.left -le 0) { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
+        if ($r.left -le 0 -or $c.spent) { return (& $fail (& $late $k $r.byDl) $true $r.byDl) }
         if ($c.error) { return (& $fail $c.error $false $false) }
         $script:VenueGeneratorFiles[$k] = $c
     }
@@ -1019,10 +1069,12 @@ function Get-VenueGeneratorContractSet {
         if ($null -eq $tbAst) { return (& $liftFail "GENERATOR_UNREADABLE the generator's time budget (Get-AttrCudaLegTimeBudget in AttrCudaArtifacts.psm1) is not there") }
         # r2 (adversary pass 2 A1): the cpu leg's pace ceiling, Get-GuiSmokePlaySafetyMs lifted the same way with the length gate's script constants it reads, each evaluated from
         # its AST (Get-VenueConstantAstValue) and set in this module's script scope under the same name, where the lifted body reads it
+        $x = & $outOfRoom; if ($x) { return $x }   # r12 (0d93e1bc A4)
         $psAst = & $fn $files['lengthGate'] 'Get-GuiSmokePlaySafetyMs'
         if ($null -eq $psAst) { return (& $liftFail "GENERATOR_UNREADABLE the cpu pace ceiling (Get-GuiSmokePlaySafetyMs in gui-smoke-length-gate.ps1) is not there") }
         foreach ($cn in @('GuiSmokeMinSustainedPaceFraction', 'GuiSmokeCpuInformationalMinPaceFraction', 'GuiSmokePlaySafetyMarginMs')) {
-            $asg = @($files['lengthGate'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            $x = & $outOfRoom; if ($x) { return $x }   # r12 (0d93e1bc A4): before each constant's lift
+            $asg =@($files['lengthGate'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
                     [string]$a.Left.VariablePath.UserPath -ceq "script:$cn" }.GetNewClosure(), $false))
             if ($asg.Count -ne 1) { return (& $liftFail "GENERATOR_UNREADABLE gui-smoke-length-gate.ps1 assigns `$script:$cn $($asg.Count) times at its top level (one expected)") }
             $v = try { Get-VenueConstantAstValue -Ast $asg[0].Right } catch { $null }
@@ -1045,7 +1097,8 @@ function Get-VenueGeneratorContractSet {
         # it calls Get-AttrCudaLegTimeBudget with the module's own defaults for the cold-read rate and the fixed allowances: those script constants, each evaluated from
         # the module's AST (Get-VenueConstantAstValue) and set in this module's script scope under the same name, where the lifted body reads them (as the length gate's)
         foreach ($cn in @('AttrCudaMeasuredColdReadMBps', 'AttrCudaMeasuredFixedPreLaunchSeconds', 'AttrCudaAllowancePostRunSeconds')) {
-            $asg = @($files['timeBudgetModule'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            $x = & $outOfRoom; if ($x) { return $x }   # r12 (0d93e1bc A4): before each constant's lift
+            $asg =@($files['timeBudgetModule'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
                     [string]$a.Left.VariablePath.UserPath -ceq "script:$cn" }.GetNewClosure(), $false))
             if ($asg.Count -ne 1) { return (& $liftFail "GENERATOR_UNREADABLE AttrCudaArtifacts.psm1 assigns `$script:$cn $($asg.Count) times at its top level (one expected)") }
             $v = try { Get-VenueConstantAstValue -Ast $asg[0].Right } catch { $null }
@@ -1055,7 +1108,8 @@ function Get-VenueGeneratorContractSet {
         $exportBudget = $ebAst.Body.GetScriptBlock()
     }
     # the generator's own test of the runner (playback-attr-3-cuda-job.ps1: $smokeRunnerCommittedText -match '\[switch\]\$CpuPlayPaceInformational\b'), on the tracked runner
-    $cpuPace = ($Kind -ceq 'playback') -and ($files['smokeRunner'].ast.Extent.Text -match '\[switch\]\$CpuPlayPaceInformational\b')
+    if ($loaded) { $x = & $outOfRoom; if ($x) { return $x } }   # r12 (0d93e1bc A4): the runner match and the digest start only inside the room
+    $cpuPace =($Kind -ceq 'playback') -and ($files['smokeRunner'].ast.Extent.Text -match '\[switch\]\$CpuPlayPaceInformational\b')
     $digest = Get-VenueGeneratorContractDigest -Sha256 @($script:VenueGeneratorContractKeys[$Kind] | ForEach-Object { $files[$_].sha256 })
     # r3 pass 5 A3 / r4 pass 6 A4: a call that read, parsed or lifted anything answers only with room left after ALL of it (the runner match and the digest included); one that
     # found everything kept does no I/O and answers at once. r4 (1ca5946d A8): a lift is kept only when it finished inside the room, so a retry never reuses a late one unjudged.
