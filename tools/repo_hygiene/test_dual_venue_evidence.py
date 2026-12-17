@@ -8341,6 +8341,77 @@ exit 0
         for banned in ("[Threading.Thread]::Sleep(", "AsyncWaitHandle.WaitOne("):
             self.assertNotIn(banned, plan, banned)
 
+    # r7, the in-scope advisories of pass 11 (663fdb9b A7, A8 minor and introduced; A9 minor, the base's own): each row below is RED on 866df03f6.
+    def test_legset_planner_r7_a7_the_vanish_seam_never_moves_a_fixture_through_its_destination(self) -> None:
+        """RED on 866df03f6 (adversary 663fdb9b A7: only the source and its folders were checked, so a `<spec>.vanished` sibling that is a junction to a folder outside the
+        tree took the fixture: Move-Item moved the file INTO that folder). The destination must not exist at all (file, folder or link): a typed DVE_LEGSET_USAGE, and the
+        fixture is where it was."""
+        import _winapi
+        dv = self.mutated_runner([])
+        target = dv / "legs" / "m16-1243-display-windowed-s1.json"
+        outside = self.tmp / "r7-a7-outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        _winapi.CreateJunction(str(outside), str(target) + ".vanished")
+        _, msg, _ = self.planner_outcome(dv, f"-TestSeam @{{ vanishStep = 'spec-read'; vanishPath = '{target}' }}")
+        self.assertTrue(target.is_file(), msg)
+        self.assertEqual(list(outside.iterdir()), [], msg)
+        self.assertTrue(msg.startswith("DVE_LEGSET_USAGE "), msg)
+
+    def test_legset_planner_r7_a8_a_failed_link_flip_leaves_no_link_beside_the_fixture(self) -> None:
+        """RED on 866df03f6 (adversary 663fdb9b A8: the fresh `.<guid>.link` sibling was made, the move over the spec failed (a holder without delete sharing), and the sibling
+        stayed). A flip that fails removes its own link; the spec is untouched and the answer is the typed DVE_LEGSET_UNREADABLE of the failed step."""
+        import _winapi
+        dv = self.mutated_runner([])
+        legs = dv / "legs"
+        target, to = legs / "m16-1243-display-windowed-s1.json", legs / "m16-1243-display-fullscreen-s2.json"
+        try:
+            os.symlink(to, self.tmp / "r7-a8-probe.json")
+        except OSError as exc:
+            self.skipTest(f"no symlink privilege on this host: {exc}")
+        before = target.read_bytes()
+        handle = _winapi.CreateFile(str(target), 0x80000000, 1, 0, 3, 0x80, 0)   # GENERIC_READ, FILE_SHARE_READ only: no delete sharing, so a replace of it fails
+        try:
+            _, msg, _ = self.planner_outcome(dv, f"-TestSeam @{{ linkStep = 'spec-read'; linkPath = '{target}'; linkTo = '{to}' }}")
+        finally:
+            _winapi.CloseHandle(handle)
+        self.assertEqual(sorted(p.name for p in legs.iterdir() if p.name.endswith(".link")), [], msg)
+        self.assertEqual(target.read_bytes(), before, msg)
+        self.assertTrue(msg.startswith("DVE_LEGSET_UNREADABLE "), msg)
+
+    def test_legset_planner_r7_a9_a_name_is_matched_to_the_end_of_its_text_property(self) -> None:
+        """RED on 866df03f6 (adversary 663fdb9b A9: '^...$' matched "display-matrix" followed by a final LF, because the dollar anchor matches before it, so the set was planned
+        and the name split Invoke-VenueLeg's summary line). The planner's ONE name rule (Test-DvLegSetPlanName, legSet and the sibling legId) is checked against an exact
+        oracle (Python re.fullmatch of the same ASCII grammar) on generated names: valid ones, each with a final LF, CR LF, NEL, U+2028 or space, case and look-alike
+        letters, lengths 0 .. 66. The set itself is refused too, and Invoke-VenueLeg's -LegSet pattern ends at \\z."""
+        import random
+        rng = random.Random(20261217)
+        alphabet = "abcz09-AZ_ .\n\r\u0085 Kı"
+        names = ["display-matrix", "ab", "a", "-ab", "a" * 63, "a" * 64]
+        names += [n + s for n in ("display-matrix", "ab", "a" * 63) for s in ("\n", "\r\n", "\u0085", " ", " ", "\n\n")]
+        names += ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 66))) for _ in range(150)]
+        names += ["".join(rng.choice("abz09-") for _ in range(rng.randint(0, 66))) + rng.choice(["", "\n", "\r\n"]) for _ in range(150)]
+        oracle = [bool(re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", n)) for n in names]
+        cases = self.tmp / "r7-a9-names.json"
+        cases.write_text(json.dumps(names, ensure_ascii=True), encoding="utf-8")
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"$names = Get-Content -Raw -LiteralPath '{cases}' -Encoding utf8 | ConvertFrom-Json\n"
+                  "& (Get-Module DualVenueRunner) { param($names) ConvertTo-Json -InputObject @($names | ForEach-Object { [bool](Test-DvLegSetPlanName ([string]$_)) }) -Compress } $names")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("[") else []
+        self.assertEqual(len(got), len(names), proc.stdout + proc.stderr)
+        for name, want, seen in zip(names, oracle, got):
+            with self.subTest(name=name):
+                self.assertEqual(seen, want, repr(name))
+        dv = self.mutated_runner([])
+        setf = dv / "legsets" / "display-matrix.json"
+        doc = json.loads(setf.read_text(encoding="utf-8"))
+        doc["legSet"] = "display-matrix\n"
+        setf.write_text(json.dumps(doc), encoding="utf-8")
+        _, msg, _ = self.planner_outcome(dv, "")
+        self.assertTrue(msg.startswith("DVE_LEGSET_INVALID ") and "leg-set name" in msg, msg)
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("[ValidatePattern('\\A[a-z0-9][a-z0-9-]{1,62}\\z')][string]$LegSet", leg)
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
