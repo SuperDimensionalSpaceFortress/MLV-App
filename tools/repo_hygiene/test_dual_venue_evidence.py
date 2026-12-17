@@ -8976,6 +8976,67 @@ exit 0
         code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
         self.assertIsNone(re.search(r"\$Gate\['[A-Za-z]+'\]\s*=[^=]", code), "the worker's step check writes into the synchronized gate table")
 
+    # r9 fix iteration 1 (adversary a4991426 A1, A3, A5, A7): each row below is RED on a49914266.
+    def test_legset_planner_r9b_a1_a_read_that_faulted_before_the_wait_is_a_typed_failure(self) -> None:
+        """RED on a49914266 (adversary a4991426 A1: the wait returned true for a task that had already FAULTED, and its Result then threw outside the catch, so a sharing
+        violation escaped raw). A missing file read 40 times through both overloads: every answer is rc 1 (FAILED) with the error text, never a throw."""
+        missing = str(self.tmp / "r9b-a1-missing.json").replace("'", "''")
+        script = (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  "& (Get-Module VenueLegSpecPreflight) { Initialize-VenueLegSpecNative }\n"
+                  "$rows = foreach ($i in 1..40) { $b = $null; $er = $null; $id = $null\n"
+                  f"  $a = try {{ [string][VenueLegSpecNative]::ReadWithinFrom('{missing}', 0, [Diagnostics.Stopwatch]::GetTimestamp(), [long]30000, [long]0, [ref]$b, [ref]$er, [ref]$id) }} catch {{ 'THREW ' + $_.Exception.GetType().Name }}\n"
+                  f"  $c = try {{ [string][VenueLegSpecNative]::ReadWithin('{missing}', 0, 30000, [long]0, [ref]$b, [ref]$er, [ref]$id) }} catch {{ 'THREW ' + $_.Exception.GetType().Name }}\n"
+                  "  $a + '/' + $c }\n@($rows | Sort-Object -Unique) | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("[")]
+        self.assertEqual(json.loads(lines[-1]) if lines else None, ["1/1"], proc.stdout + proc.stderr)
+
+    def test_legset_planner_r9b_a3_the_end_the_native_read_saw_first_is_the_loaders_answer(self) -> None:
+        """RED on a49914266 (adversary a4991426 A3: the native read ended on the WALL end, answered a plain TIMEOUT, and the loader, whose own look no longer saw that end,
+        named the cap by the entry projection). ReadWithinFrom now answers which end it saw: rc 3 when the wall end ended it (cap 5 s, wall end 300 ms away, host held
+        2 s), rc 2 when the cap did (cap 300 ms, no wall end); Read-VenueLegSpecBytesWithin keeps state TIMEOUT for both and names the end (end DEADLINE / TIMEOUT)."""
+        host = str(DV / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  "& (Get-Module VenueLegSpecPreflight) { Initialize-VenueLegSpecNative }\n"
+                  "$b = $null; $er = $null; $id = $null\n"
+                  f"$w = [VenueLegSpecNative]::ReadWithinFrom('{host}', 2000, [Diagnostics.Stopwatch]::GetTimestamp(), [long]5000, [DateTime]::UtcNow.AddMilliseconds(300).Ticks, [ref]$b, [ref]$er, [ref]$id)\n"
+                  f"$c = [VenueLegSpecNative]::ReadWithinFrom('{host}', 2000, [Diagnostics.Stopwatch]::GetTimestamp(), [long]300, [long]0, [ref]$b, [ref]$er, [ref]$id)\n"
+                  f"$r = Read-VenueLegSpecBytesWithin -Path '{host}' -BoundSec 0 -DelayMs 2000 -NotAfterUtc ([DateTime]::UtcNow.AddMilliseconds(300)) -StartTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) -CapMs 5000\n"
+                  "[ordered]@{ w = $w; c = $c; state = [string]$r.state; end = [string]$r.end } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertEqual((got.get("w"), got.get("c"), got.get("state"), got.get("end")), (3, 2, "TIMEOUT", "DEADLINE"), proc.stdout + proc.stderr)
+
+    def test_legset_planner_r9b_a5_a_load_taken_back_leaves_the_earlier_host_in_place(self) -> None:
+        """RED on a49914266 (adversary a4991426 A5: a second load of the host, refused after its global publication, removed the functions it had just published and so took
+        away the EARLIER host's too). Load once (LOADED), then again with the copy pausing 1.5 s after the publication and a 1 s cap: TIMEOUT, and the first host's
+        command still answers."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R9_PUBLISHED, self.R9_PUBLISHED + "                if ($env:R9B_A5_PAUSE) { [Threading.Thread]::Sleep(1500) }\n")])
+        host = str(dv / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  f"$a = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 30 -NotAfterUtc $null -DelayMs 0\n$env:R9B_A5_PAUSE = '1'\n"
+                  f"$b = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 1 -NotAfterUtc $null -DelayMs 0\n"
+                  "$p = try { [string](Get-DvLegSetPlanHostPath).path } catch { 'GONE' }\n"
+                  "[ordered]@{ a = [string]$a.state; b = [string]$b.state; p = $p } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertEqual((got.get("a"), got.get("b")), ("LOADED", "TIMEOUT"), proc.stdout + proc.stderr)
+        self.assertTrue(str(got.get("p", "")).endswith("DvLegSetPlanHost.psm1"), got)
+
+    def test_legset_planner_r9b_a7_every_spec_read_binds_both_clock_arguments(self) -> None:
+        """RED on a49914266 (adversary a4991426 A7: a caller's $PSDefaultParameterValues entry for Read-VenueLegSpecBytesWithin:StartTimestamp/CapMs bound the new
+        branch into the chain's own reads, which then ignored their -BoundSec). Every call passes both explicitly (0 = not used), as every other seam here is."""
+        for name in ("Invoke-VenueChain.ps1", "VenueLegSpecPreflight.psm1"):
+            code = "\n".join(l for l in (DV / name).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+            calls = re.findall(r"Read-VenueLegSpecBytesWithin -Path[^\n]*", code)
+            self.assertTrue(calls, name)
+            for call in calls:
+                with self.subTest(caller=name, call=call[:60]):
+                    self.assertIn("-StartTimestamp ", call)
+                    self.assertIn("-CapMs ", call)
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
