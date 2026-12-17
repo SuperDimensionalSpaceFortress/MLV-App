@@ -1280,6 +1280,11 @@ Add-Content "$PSScriptRoot/calls" $Id
             dup_dng.write_bytes(dup_buf)
             with self.assertRaisesRegex(ValueError, 'duplicate DNG image width'):
                 read_tags(dup_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
+            struct.pack_into('<HHII', dup_buf, 10, 256, 4, 1, 1920)
+            struct.pack_into('<HHII', dup_buf, 22, 256, 1, 1, 7)
+            dup_dng.write_bytes(dup_buf)
+            with self.assertRaisesRegex(ValueError, 'duplicate DNG image width'):
+                read_tags(dup_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             # 4. DEVICE NVIDIA-compatible, stage > seq*1000, and MLVApp.exe pin mismatch rejected
             log, pins = trial_log()
             with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):
