@@ -5694,6 +5694,15 @@ PLACEMENT_TAIL = 'target_screen="\\\\.\\DISPLAY1" presentation_screen="\\\\.\\DI
 WINDOWED_PLACEMENT = 'gui_smoke.window_placement mode=windowed screen="\\\\.\\DISPLAY1" verified=1 window=0,23 2560x1529 preview=2380x1373 ' + PLACEMENT_TAIL
 FULLSCREEN_PLACEMENT = 'gui_smoke.window_placement mode=fullscreen screen="\\\\.\\DISPLAY1" verified=1 window=0,0 2560x1600 preview=2560x1600 ' + PLACEMENT_TAIL
 UNVERIFIED_WINDOWED_PLACEMENT = WINDOWED_PLACEMENT.replace("verified=1", "verified=0")
+# VENUE-LEG-FOREGROUND-VERIFIED-GATE-1: the app's own foreground lines, verbatim from the e0ae29e4 (r2) run log, except session=3 (this harness's measured
+# session) in place of session=1. The app logs foreground_request twice per run, before and after the placement; the LAST one describes the measured window.
+FG_REQ_UNVERIFIED = '[2026-12-12T11:12:15.751Z] [INFO] [0x1905c] gui_smoke.foreground_request requested=1 verified=0'
+FG_REQ_UNVERIFIED_2 = '[2026-12-12T11:12:16.203Z] [INFO] [0x1905c] gui_smoke.foreground_request requested=1 verified=0'
+FG_SESSION_BACKGROUND = ('[2026-12-12T11:12:41.423Z] [INFO] [0x1905c] playback_smoke.foreground session=3 telemetry_enabled=1 foreground_at_begin=0 foreground_at_gate=0 '
+                         'foreground_lost_count=0 fullscreen_at_begin=1 fullscreen_at_gate=1 viewport_at_begin=2559x1599 viewport_at_gate=2559x1599 fullscreen_lost_count=0')
+FG_REQ_VERIFIED = FG_REQ_UNVERIFIED.replace("verified=0", "verified=1")
+FG_REQ_VERIFIED_2 = FG_REQ_UNVERIFIED_2.replace("verified=0", "verified=1")
+FG_SESSION_FOREGROUND = FG_SESSION_BACKGROUND.replace("foreground_at_begin=0 foreground_at_gate=0", "foreground_at_begin=1 foreground_at_gate=1")
 # the twelve cells of the standard display matrix, in the order a run walks them (backend-major; a full-screen cell and its windowed twin are neighbours)
 MATRIX_CELLS = [f"{backend}-{mode}-s{scale}" for backend in ("cuda", "cpu") for scale in (1, 2, 4) for mode in ("fullscreen", "windowed")]
 
@@ -5708,7 +5717,7 @@ class DisplayModeIsRequestedAndObservedTests(EvidenceFactory, ModuleMutationMixi
         self.make_harness()
 
     def leg(self, display_mode: str | None, placement: str | None, backend: str = "cpu", **opts):
-        self.write_artifacts(extra_log_lines=[placement] if placement else [])
+        self.write_artifacts(extra_log_lines=[placement, FG_REQ_VERIFIED] if placement else [])
         return self.run_leg("ultra-magnus", self.write_spec(display_mode=display_mode), extra=["-Backend", backend], **opts)
 
     # -- the schema default -----------------------------------------------------------------------------------------------------------
@@ -5995,6 +6004,264 @@ class DisplayModeIsRequestedAndObservedTests(EvidenceFactory, ModuleMutationMixi
         mutated = self.mutated_module([("if ($displayVerdict.blocks) { $invalid.Add(", "if ($false) { $invalid.Add(")])
         self.assertEqual(self.status_batch(repo, [(receipt, ev)], module=mutated)[0][0], "ADVISORY",
                          "with the derivation removed the forged PASS re-derives; so the derivation is what refuses it")
+
+
+# e0ae29e4 (r2): both foreground requests unverified and the measured session in the background. dc7300aa: the same run shape with the window in the foreground.
+E0AE29E4_LINES = [FG_REQ_UNVERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED_2, FG_SESSION_BACKGROUND]
+DC7300AA_LINES = [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, FG_SESSION_FOREGROUND]
+
+
+@requires_windows_pwsh
+class ForegroundVerifiedGateTests(EvidenceFactory, ModuleMutationMixin, unittest.TestCase):
+    """VENUE-LEG-FOREGROUND-VERIFIED-GATE-1: a fullscreen playback leg (fullscreen requested AND observed) whose run log does not prove the app window was the OS
+    foreground is a typed INVALID with FOREGROUND_NOT_VERIFIED in outcomeDetail, never a PASS or FAIL. Proof is the LAST gui_smoke.foreground_request record
+    (verified=1) and, when the measured session logged playback_smoke.foreground with telemetry_enabled=1, foreground_at_begin=1, foreground_at_gate=1 and
+    foreground_lost_count=0. No foreground_request record on a fullscreen leg fails closed. A windowed leg is recorded, not gated; an export leg does not apply."""
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    def leg(self, lines: list[str], display_mode: str | None = "fullscreen", token: tuple[str, int] | None = None, **opts):
+        if token is None:
+            self.write_artifacts(extra_log_lines=lines)
+        else:
+            self.write_artifacts(source_frames=False, exact_summary=real_failure_summary(token[0], gpuReconReadbackFrames=900), extra_log_lines=lines)
+            (self.artifacts / "evidence-manifest.json").unlink()   # the job writes none on a product-failure terminal
+        return self.run_leg("ultra-magnus", self.write_spec(display_mode=display_mode), extra=["-Backend", "cuda"], token=token, **opts)
+
+    def assertForegroundInvalid(self, receipt: dict, verdict: str) -> None:
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("FOREGROUND_NOT_VERIFIED", receipt["outcomeDetail"])
+        self.assertEqual((receipt["foreground"]["verdict"], receipt["foreground"]["blocks"]), (verdict, True), receipt["foreground"])
+
+    # -- the writer ----------------------------------------------------------------------------------------------------------------------
+    def test_the_e0ae29e4_leg_a_product_fail_with_the_window_in_the_background_is_invalid(self) -> None:
+        proc, receipt, _ = self.leg(E0AE29E4_LINES, token=("PRESENTMON_UNAVAILABLE", 23))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
+        self.assertIn("job result was FAIL", receipt["outcomeDetail"])
+        self.assertIn("gui_smoke.foreground_request verified=0 (last of 2)", receipt["outcomeDetail"])
+        fg = receipt["foreground"]
+        self.assertEqual((fg["applies"], fg["requestLineCount"], fg["requestVerified"], fg["sessionRecordPresent"]), (True, 2, False, True))
+        self.assertEqual((fg["foregroundAtBegin"], fg["foregroundAtGate"], fg["foregroundLostCount"]), (0, 0, 0))
+        self.assertIn("DVE_OUTCOME=INVALID", proc.stdout)
+
+    def test_the_same_lines_on_a_captured_run_that_would_pass_are_invalid(self) -> None:
+        _, receipt, _ = self.leg(E0AE29E4_LINES)
+        self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
+        self.assertIn("job result was PASS", receipt["outcomeDetail"])
+
+    def test_the_dc7300aa_leg_with_the_window_in_the_foreground_passes(self) -> None:
+        _, receipt, _ = self.leg(DC7300AA_LINES)
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        self.assertEqual((receipt["foreground"]["verdict"], receipt["foreground"]["blocks"], receipt["foreground"]["requestVerified"]), ("VERIFIED", False, True))
+        self.assertIn("display", receipt)
+
+    def test_a_fullscreen_leg_with_no_foreground_request_record_fails_closed(self) -> None:
+        _, receipt, _ = self.leg([FULLSCREEN_PLACEMENT])
+        self.assertForegroundInvalid(receipt, "UNKNOWN")
+        self.assertIsNone(receipt["foreground"]["requestVerified"])
+        self.assertEqual(receipt["foreground"]["requestLineCount"], 0)
+
+    def test_a_verified_request_does_not_rescue_a_measured_session_that_was_not_in_the_foreground(self) -> None:
+        cases = {
+            "begin-0": FG_SESSION_FOREGROUND.replace("foreground_at_begin=1", "foreground_at_begin=0"),
+            "gate-0": FG_SESSION_FOREGROUND.replace("foreground_at_gate=1", "foreground_at_gate=0"),
+            "lost-1": FG_SESSION_FOREGROUND.replace("foreground_lost_count=0", "foreground_lost_count=1"),
+            "begin-duplicated": FG_SESSION_FOREGROUND.replace("foreground_at_begin=1", "foreground_at_begin=1 foreground_at_begin=1"),
+            "begin-absent": FG_SESSION_FOREGROUND.replace("foreground_at_begin=1 ", ""),
+        }
+        for case, session in cases.items():
+            with self.subTest(case=case):
+                _, receipt, _ = self.leg([FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, session])
+                self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
+                self.assertIn("playback_smoke.foreground", receipt["outcomeDetail"])
+                self.assertIn("measured session 3", receipt["outcomeDetail"])
+
+    def test_the_last_foreground_request_governs(self) -> None:
+        _, receipt, _ = self.leg([FG_REQ_UNVERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, FG_SESSION_FOREGROUND])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        self.assertEqual((receipt["foreground"]["verdict"], receipt["foreground"]["requestLineCount"]), ("VERIFIED", 2))
+        _, receipt, _ = self.leg([FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED_2, FG_SESSION_FOREGROUND])
+        self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
+
+    # r1 adversary pass (5fab62da) A1-A5: each input verbatim; each must refuse the leg ---------------------------------------------------------
+    def test_r1_adversary_inputs_never_read_as_verified(self) -> None:
+        good_session = FG_SESSION_FOREGROUND
+        bad_canonical = FG_SESSION_FOREGROUND.replace("foreground_at_begin=1 foreground_at_gate=1 foreground_lost_count=0", "foreground_at_begin=0 foreground_at_gate=0 foreground_lost_count=1")
+        cases = {
+            # A1: a telemetry_enabled that is neither 1 nor absent skipped every check
+            "A1-telemetry-2": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical.replace("telemetry_enabled=1", "telemetry_enabled=2")],
+            "A1-telemetry-0": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical.replace("telemetry_enabled=1", "telemetry_enabled=0")],
+            # A2: a zero-width space after the value equals "0" under PowerShell's culture comparison
+            "A2-zwsp-lost-count": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, good_session.replace("foreground_lost_count=0", "foreground_lost_count=0​")],
+            # A3: a malformed header, a bad canonical record followed by a good one, a second session key
+            "A3-double-space-header": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical.replace("playback_smoke.foreground session=3", "playback_smoke.foreground  session=3")],
+            "A3-bad-then-good": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, bad_canonical, good_session],
+            "A3-second-session-key": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, good_session + " session=4"],
+            # A4: proof fields in the bracketed prefix, and a tab that hides a conflicting duplicate inside another value
+            "A4-prefix-fields": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2,
+                                 "[telemetry_enabled=1 foreground_at_begin=1 foreground_at_gate=1 foreground_lost_count=0 ] playback_smoke.foreground session=3"],
+            "A4-tab-hidden-duplicate": [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, good_session + " x=y\tforeground_lost_count=1"],
+            # A5: the only verified request precedes the placement, so it does not describe the measured window
+            "A5-request-before-placement": ["gui_smoke.foreground_request requested=1 verified=1", FULLSCREEN_PLACEMENT],
+        }
+        for case, lines in cases.items():
+            with self.subTest(case=case):
+                _, receipt, _ = self.leg(lines)
+                self.assertEqual(receipt["outcome"], "INVALID", f"{case}: {receipt['outcomeDetail']}")
+                self.assertIn("FOREGROUND_NOT_VERIFIED", receipt["outcomeDetail"])
+                self.assertTrue(receipt["foreground"]["blocks"], receipt["foreground"])
+
+    # r2 adversary pass (44e173b9) A1-A2 and A4-A6: each input verbatim (A2 in the harness's order: its summary closes the log, so the late request precedes it)
+    def test_r2_adversary_inputs_never_read_as_verified(self) -> None:
+        cases = {
+            # A1: a location path that spells a bogus placement eclipses the genuine one in the display parser (observed UNKNOWN on a legacy leg)
+            "A1-placement-eclipsed": (None, E0AE29E4_LINES + ["diagnostic (C:/!build/gui_smoke.window_placement mode=bogus screen=DISPLAY1 verified=1 window=0,0 2560x1600 preview=2560x1600 x/MainWindow.cpp:38448)"]),
+            # A2: a failed request after the placement is not overwritten by a later success
+            "A2-late-success": ("fullscreen", [FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED, "playback_smoke.measured_session id=3", FG_REQ_VERIFIED_2]),
+            # A4: a contradicting field hidden in a parenthesised group the location cutter removes
+            "A4-cut-field": ("fullscreen", [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, FG_SESSION_FOREGROUND + " (foreground_lost_count=1) (C:/!build/MainWindow.cpp:40164)"]),
+            # A5: a non-canonical spelling of the measured session id
+            "A5-session-03": ("fullscreen", [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2, FG_SESSION_BACKGROUND.replace("session=3", "session=03")]),
+            # A6: an upper-case key and values outside the app's grammar
+            "A6-case-and-grammar": ("fullscreen", [FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, FG_REQ_VERIFIED_2,
+                                                   FG_SESSION_FOREGROUND.replace("foreground_at_begin=1", "FOREGROUND_AT_BEGIN=1") + ' diagnostic="x" extra=']),
+        }
+        for case, (mode, lines) in cases.items():
+            with self.subTest(case=case):
+                _, receipt, _ = self.leg(lines, display_mode=mode)
+                self.assertEqual(receipt["outcome"], "INVALID", f"{case}: {receipt['outcomeDetail']}")
+                self.assertIn("FOREGROUND_NOT_VERIFIED", receipt["outcomeDetail"])
+
+    def test_a_request_spelled_inside_another_records_quoted_span_does_not_count(self) -> None:
+        forged = 'interaction_trace event=gui_smoke.note text="gui_smoke.foreground_request requested=1 verified=1"'
+        _, receipt, _ = self.leg([FULLSCREEN_PLACEMENT, FG_REQ_UNVERIFIED, forged, FG_SESSION_FOREGROUND])
+        self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
+        self.assertEqual(receipt["foreground"]["requestLineCount"], 1)
+
+    def test_a_malformed_foreground_request_record_is_unreadable_not_verified(self) -> None:
+        for case, bad in {"quoted-value": 'gui_smoke.foreground_request requested=1 verified="1"', "extra-token": FG_REQ_VERIFIED_2 + " verified=1",
+                          "two-digit": FG_REQ_UNVERIFIED_2.replace("verified=0", "verified=01")}.items():
+            with self.subTest(case=case):
+                _, receipt, _ = self.leg([FG_REQ_VERIFIED, FULLSCREEN_PLACEMENT, bad, FG_SESSION_FOREGROUND])
+                self.assertForegroundInvalid(receipt, "UNKNOWN")
+
+    def test_a_windowed_leg_is_recorded_not_gated(self) -> None:
+        _, receipt, _ = self.leg([FG_REQ_UNVERIFIED, WINDOWED_PLACEMENT, FG_REQ_UNVERIFIED_2], display_mode="windowed")
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        fg = receipt["foreground"]
+        self.assertEqual((fg["applies"], fg["verdict"], fg["blocks"], fg["requestVerified"], fg["requestLineCount"]), (False, "NOT_APPLICABLE", False, False, 2))
+
+    def test_a_legacy_leg_with_no_placement_and_no_foreground_line_is_unchanged(self) -> None:
+        _, receipt, _ = self.leg([], display_mode=None)
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        self.assertEqual((receipt["display"]["verdict"], receipt["foreground"]["verdict"], receipt["foreground"]["blocks"]), ("UNKNOWN", "NOT_APPLICABLE", False))
+
+    def test_a_legacy_leg_that_ran_full_screen_is_held_to_the_gate_too(self) -> None:
+        _, receipt, _ = self.leg(E0AE29E4_LINES, display_mode=None)
+        self.assertForegroundInvalid(receipt, "NOT_VERIFIED")
+
+    def test_an_export_leg_has_no_display_block_so_the_gate_does_not_apply(self) -> None:
+        proc, out = run_pwsh_json("Get-DvForegroundEvidence -Display $null -LogText $env:DVE_LOG | ConvertTo-Json -Compress", DVE_LOG="\n".join(E0AE29E4_LINES) + "\n")
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["applies"], out["verdict"], out["blocks"], out["requestVerified"]), (False, "NOT_APPLICABLE", False, False))
+
+    def test_a_venue_condition_stays_a_venue_condition_and_still_records_the_foreground_state(self) -> None:
+        self.write_artifacts(source_frames=False, summary={"result": "DISPLAY_ASLEEP"}, extra_log_lines=E0AE29E4_LINES)
+        _, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(display_mode="fullscreen"), extra=["-Backend", "cuda"], token=("DISPLAY_ASLEEP", 23))
+        self.assertEqual(receipt["outcome"], "VENUE_UNHEALTHY", receipt["outcomeDetail"])
+        self.assertNotIn("FOREGROUND_NOT_VERIFIED", receipt["outcomeDetail"])
+        self.assertEqual(receipt["foreground"]["verdict"], "NOT_VERIFIED")
+
+    def test_the_gate_sits_after_the_display_gate_and_before_the_presentmon_gap_block(self) -> None:
+        src = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        gate = src.index("if ($outcome -in @('PASS', 'FAIL') -and $null -ne $foreground -and $foreground.blocks) {")
+        self.assertLess(src.index("but DISPLAY_MODE_NOT_HONOURED:"), gate)
+        self.assertLess(gate, src.index("$presentMonGapVerdict = Get-DvPresentMonGapVerdict"))
+        self.assertEqual(src.count("FOREGROUND_NOT_VERIFIED"), 1, "one writer gate")
+
+    # -- the production validator re-derives the verdict from the HASHED log -------------------------------------------------------------
+    def production(self, name: str, lines: list[str], foreground: dict | None = None, outcome: str = "PASS"):
+        spec = self.write_spec(display_mode="fullscreen")
+        repo = self.prod_repo(spec=spec)
+        ev = self.evidence("fg-" + name, backend="cuda", extra_log_lines=lines)
+        receipt = self.receipt_for(repo, ev, backend="cuda", outcome=outcome)
+        receipt["display"] = DisplayModeIsRequestedAndObservedTests.derive_display(ev, spec)
+        if foreground is not None:
+            receipt["foreground"] = foreground
+        return repo, ev, receipt
+
+    def test_a_pass_over_the_e0ae29e4_log_does_not_re_derive(self) -> None:
+        repo, _, receipt = self.production("e0ae", E0AE29E4_LINES)
+        reasons = self.assertNotValid(receipt, repo, "FOREGROUND_NOT_VERIFIED", status="INVALID")
+        self.assertTrue(any("verified=0 (last of 2)" in r for r in reasons), reasons)
+
+    # An INDEPENDENT mirror of the block the writer stores for the dc7300aa log (every member, so a stored block is compared whole).
+    DC7300AA_BLOCK = {"applies": True, "requestLineCount": 2, "requestVerified": True, "sessionRecordPresent": True, "foregroundAtBegin": 1, "foregroundAtGate": 1,
+                      "foregroundLostCount": 0, "verdict": "VERIFIED", "reason": None, "blocks": False}
+
+    def test_a_pass_over_the_dc7300aa_log_re_derives_as_advisory_with_or_without_the_block(self) -> None:
+        repo, _, receipt = self.production("dc73", DC7300AA_LINES, foreground=dict(self.DC7300AA_BLOCK))
+        self.assertAdvisory(receipt, repo)
+        repo, _, receipt = self.production("dc73-old", DC7300AA_LINES)
+        self.assertAdvisory(receipt, repo)
+
+    def test_a_foreground_block_that_misstates_the_log_does_not_re_derive(self) -> None:
+        repo, _, receipt = self.production("forged", E0AE29E4_LINES, foreground=dict(self.DC7300AA_BLOCK))
+        self.assertNotValid(receipt, repo, "FOREGROUND_NOT_FROM_EVIDENCE: foreground.verdict", status="INVALID")
+        repo, _, receipt = self.production("forged-req", DC7300AA_LINES, foreground=dict(self.DC7300AA_BLOCK, requestVerified=False))
+        self.assertNotValid(receipt, repo, "FOREGROUND_NOT_FROM_EVIDENCE: foreground.requestVerified", status="INVALID")
+
+    def test_r1_adversary_a6_a7_a_stored_block_is_compared_whole_and_ordinally(self) -> None:
+        cases = {
+            # A6: a soft hyphen inside the verdict equals VERIFIED under PowerShell's culture comparison
+            "A6-soft-hyphen-verdict": (dict(self.DC7300AA_BLOCK, verdict="VERI­FIED"), "foreground.verdict"),
+            # A7: every other member is compared too, and a member the derivation does not have is refused
+            "A7-contradicting-fields": (dict(self.DC7300AA_BLOCK, applies=False, requestLineCount=0, sessionRecordPresent=False, foregroundAtBegin=0, foregroundAtGate=0,
+                                             foregroundLostCount=99, blocks=True), "foreground.foregroundLostCount"),
+            "A7-extra-member": (dict(self.DC7300AA_BLOCK, verifiedBy="hand"), "foreground.verifiedBy"),
+            "A7-not-an-object": ("VERIFIED", "foreground is not an object"),
+        }
+        for case, (block, needle) in cases.items():
+            with self.subTest(case=case):
+                repo, _, receipt = self.production("a67-" + case, DC7300AA_LINES, foreground=block)
+                self.assertNotValid(receipt, repo, "FOREGROUND_NOT_FROM_EVIDENCE: " + needle, status="INVALID")
+
+    def test_r1_adversary_a6_duplicate_foreground_members_in_the_receipt_text_are_refused(self) -> None:
+        repo, _, receipt = self.production("a6-dup", DC7300AA_LINES, foreground=dict(self.DC7300AA_BLOCK))
+        good = json.dumps(receipt)
+        member = '"foreground": ' + json.dumps(self.DC7300AA_BLOCK)
+        self.assertEqual(good.count(member), 1)
+        texts = {"inner": good.replace(member, member[:-1] + ', "verdict": "VERIFIED"}'),
+                 "outer": good.replace(member, '"foreground": ' + json.dumps(dict(self.DC7300AA_BLOCK, verdict="NOT_VERIFIED")) + ", " + member),
+                 # r2 adversary A3: a last `foreground: null` hid the duplicate from a check that only ran on a non-null parsed block
+                 "outer-last-null": good.replace(member, '"foreground": {"verdict": "NOT_VERIFIED"}, "foreground": null')}
+        for case, text in texts.items():
+            with self.subTest(case=case):
+                proc = _ps_json(f"$v = Test-DvReceiptValid -Receipt ($env:DVE_RECEIPT_TEXT | ConvertFrom-Json) -RepoRoot '{repo.root}' -ReceiptText $env:DVE_RECEIPT_TEXT\n"
+                                "Write-Output ('STATUS=' + $v.status)\n$v.reasons | ForEach-Object { Write-Output ('REASON=' + $_) }\n",
+                                DV / "DualVenueRunner.psm1", {"DVE_RECEIPT_TEXT": text})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("STATUS=INVALID", proc.stdout)
+                self.assertIn("FOREGROUND_DUPLICATE_MEMBER", proc.stdout)
+
+    # -- one mutation per rule ------------------------------------------------------------------------------------------------------------
+    def test_mutation_without_the_writer_gate_the_e0ae29e4_leg_is_a_counted_fail(self) -> None:
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", "if ($outcome -in @('PASS', 'FAIL') -and $null -ne $foreground -and $foreground.blocks) {", "if ($false) {")])
+        _, receipt, _ = self.leg(E0AE29E4_LINES, token=("PRESENTMON_UNAVAILABLE", 23), dv=dv)
+        self.assertEqual(receipt["outcome"], "FAIL", "with the gate removed the background run is a counted FAIL; so the gate is what refuses it")
+
+    def test_mutation_without_the_absence_rule_a_leg_with_no_request_record_passes(self) -> None:
+        dv = self.mutated_runner([("DualVenueRunner.psm1", "if ($requestCount -eq 0) { $verdict = 'UNKNOWN'", "if ($requestCount -eq 0) { $verdict = 'VERIFIED'")])
+        _, receipt, _ = self.leg([FULLSCREEN_PLACEMENT], dv=dv)
+        self.assertEqual(receipt["outcome"], "PASS", "with the absence rule flipped a fullscreen leg with no foreground record passes; so that rule is what stops it")
+
+    def test_mutation_without_the_validator_refusal_a_background_pass_is_believed(self) -> None:
+        repo, ev, receipt = self.production("mut", E0AE29E4_LINES)
+        mutated = self.mutated_module([("if ($outcome -in @('PASS', 'FAIL') -and $foregroundVerdict.blocks) {", "if ($false) {")])
+        self.assertEqual(self.status_batch(repo, [(receipt, ev)], module=mutated)[0][0], "ADVISORY",
+                         "with the refusal removed the background PASS re-derives; so the refusal is what stops it")
 
 
 def conform_line(session: int = 3, clip: str = "23.976", play: str = "23.976", active: int = 0, env_override: int | None = 0) -> str:
@@ -6810,7 +7077,7 @@ class DisplayMatrixRunTests(EvidenceFactory, unittest.TestCase):
         try:
             self.write_artifacts(sheet=True, summary={"lookAssistForced": True, "lookFlavorReported": "cinematic"},
                                  line={"scale_request_last": eff, "scale_active_last": eff, "presented_fps": fps, "avg_render_work_ms": 28.5},
-                                 extra_log_lines=[placement,
+                                 extra_log_lines=[placement, FG_REQ_VERIFIED,
                                                   "playback_smoke.pace_summary session=3 first_present_ms=1000.000 paced_elapsed_ms=30000.000 timeline_fps_after_first_present=19.40 presented_fps_after_first_present=12.5 pace_fps=23.976 first_present_catchup_frames=0",
                                                   "playback_smoke.cpu_summary session=3 avg_llrawproc_total_ms=26.000 avg_llrawproc_dual_iso_ms=25.5 avg_processing_ms=5.000"],
                                  host_load=host_load if host_load is not None else MATRIX_QUIET_HOSTLOAD)
