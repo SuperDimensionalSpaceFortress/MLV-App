@@ -1423,7 +1423,11 @@ TEST(BatchWorkerPool, AnOwedPidIsCheckedAgainOnAnAttemptWhoseReadFailed)
                     }
                 },
                 [&](quint32 pid) { return pid != 7000u || ++checks7000 >= decideAt; }, never, sequenceOwed);
-            ASSERT_EQ(qMin(decideAt, (int)BatchWorkerPool::censusReads), checks7000);
+            /* r11: a copy, never qMin's reference. qMin returns a const reference to its smaller argument; when that is the
+             * temporary (int)censusReads (decideAt >= censusReads), ASSERT_EQ's `const auto &` bound a reference to a
+             * temporary that died with the full expression, and the optimised build read 0 (expected=0, actual=4). */
+            const int expectedChecks7000 = qMin(decideAt, (int)BatchWorkerPool::censusReads);
+            ASSERT_EQ(expectedChecks7000, checks7000);
             ASSERT_EQ(decideAt > BatchWorkerPool::censusReads, sequenceOwed.contains(7000u));
             ASSERT_TRUE(!sequenceOwed.contains(8000u));
             ASSERT_EQ(oracleWhole, whole);
