@@ -2781,7 +2781,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 v[k] = x
             if "gap" in v and not v["gap"] > v["stale"]:
                 return False
-            if "min" in v and not v["rem"] < v["min"]:
+            if "min" in v and not (v["rem"] < v["min"] and 30 <= v["min"] <= 2700):   # r7 pass 16 A1: the agent's ValidateRange(30, 2700)
                 return False
             if "guard" in v and not v["rem"] <= v["guard"]:
                 return False
@@ -2952,7 +2952,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a4_guard_11": ("job-stopped-lease-end", f"{own} 11s left before until=1797318360 (guard 11s)", None),
             "a4_pid_0": ("job-stopped-lease-lost", f"{own} lease wrapper pid=0 exited rc=1", None),
             "a4_until_0": ("job-stopped-lease-end", f"{own} 5s left before until=0 (guard 10s)", None),
-            "a4_short_param": ("remaining-short", "28s left < 29s", "LEASE_AGENT_ENDED"),   # DISTINGUISH: -LeaseBatchMinRemainingSec is a launch parameter
+            # r7 pass 16 (adversary-043d91ec.json A1): -LeaseBatchMinRemainingSec is a launch parameter within ValidateRange(30, 2700)
+            "p16_a1_min_29": ("remaining-short", "28s left < 29s", None), "p16_a1_min_29_job": ("remaining-short", f"{own} found 28s left < 29s", None),
+            "p16_a1_min_2701": ("remaining-short", "28s left < 2701s", None), "p16_a1_min_0": ("remaining-short", "-5s left < 0s", None),
+            "p16_a1_min_neg": ("remaining-short", "-5s left < -1s", None),
+            "min_30": ("remaining-short", "28s left < 30s", "LEASE_AGENT_ENDED"), "min_2700": ("remaining-short", "28s left < 2700s", "LEASE_AGENT_ENDED"),
             # adversary-12aebb2e.json A2: a free-text part may hold a line break (stderr "flag not found\r\n")
             "a2_prelaunch_crlf": ("job-not-completed", "pre-launch holder-lost: pre-launch lease renew rc=1 did not return this lease's active flag (slot 1, pid 2): out=[] err=[flag not found\r\n]", "LEASE_AGENT_ENDED"),
             "a2_owner_lf": ("lease-ended", "owner-mismatch: owner a\nb", "LEASE_AGENT_ENDED"),
@@ -3117,6 +3121,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         guard = re.search(r"^\$script:LeaseBatchJobGuardSec = ([0-9]+)\s*$", agent, re.M).group(1)
         self.assertIn(f"(?<int_stale>{stale})s", runner)
         self.assertIn(f"\\(guard (?<int_guard>{guard})s\\)", runner)
+        # r7 pass 16 (adversary-043d91ec.json A1): and the remaining-time minimum's range is the agent's ValidateRange
+        lo, hi = re.search(r"\[ValidateRange\(([0-9]+), ([0-9]+)\)\]\s*\[int\]\$LeaseBatchMinRemainingSec\b", agent).groups()
+        self.assertIn(f"$val['min'] -lt {lo} -or $val['min'] -gt {hi}", runner)
         # and the runner script stays ASCII (U+2028 / U+2029 are built from code points)
         self.assertTrue(RUNNER.read_bytes().isascii())
 

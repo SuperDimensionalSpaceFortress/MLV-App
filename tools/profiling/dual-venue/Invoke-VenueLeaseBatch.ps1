@@ -2262,7 +2262,8 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     $why = $wr.why
     # r7 pass 15 (adversary-12aebb2e.json A4): and each number is one the writer can produce: the renew gap is ConvertTo-RenewGapCeilingSec's (whole tenths of a second:
     # at most one decimal), the stale bound and the job guard are the agent's constants ($script:LeaseRenewStaleSec = 120, $script:LeaseBatchJobGuardSec = 10; pinned equal
-    # to the agent's by test_venue_lease_batch.py); the remaining-time minimum stays any int (-LeaseBatchMinRemainingSec is a launch parameter).
+    # to the agent's by test_venue_lease_batch.py); the remaining-time minimum is the launch parameter -LeaseBatchMinRemainingSec, within its ValidateRange(30, 2700)
+    # (r7 pass 16 A1: Test-AgentWhyText).
     # adversary-12aebb2e.json A2: a free-text part (a stderr line, the owner check's text, the pre-launch why) is any text, line breaks included ([\s\S]*)
     $gapTail = '(?<double_gap>[0-9]+(?:\.[0-9])?)s between successful renews > (?<int_stale>120)s'
     $shortTail = '(?<int_rem>-?[0-9]+)s left < (?<int_min>-?[0-9]+)s'
@@ -2378,6 +2379,8 @@ function Test-AgentWhyText($Text, [string]$Pattern) {
     }
     if ($val.ContainsKey('gap') -and $val.ContainsKey('stale') -and -not ($val['gap'] -gt $val['stale'])) { return $false }
     if ($val.ContainsKey('rem') -and $val.ContainsKey('min') -and -not ($val['rem'] -lt $val['min'])) { return $false }
+    # r7 pass 16 (adversary-043d91ec.json A1): the minimum is the agent's -LeaseBatchMinRemainingSec, [ValidateRange(30, 2700)] (pinned equal by test_venue_lease_batch.py)
+    if ($val.ContainsKey('min') -and ($val['min'] -lt 30 -or $val['min'] -gt 2700)) { return $false }
     if ($val.ContainsKey('rem') -and $val.ContainsKey('guard') -and -not ($val['rem'] -le $val['guard'])) { return $false }
     if (($val.ContainsKey('pid') -and $val['pid'] -le 0) -or ($val.ContainsKey('until') -and $val['until'] -le 0)) { return $false }
     $true
