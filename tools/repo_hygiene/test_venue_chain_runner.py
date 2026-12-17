@@ -2588,6 +2588,61 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         rows = [l.split() for l in sha_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([(v, s) for _, v, s in rows], [("bachelor", want), ("ultra-magnus", want), ("bachelor", want), ("ultra-magnus", want)], rows)
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 (PR #1000 pass-7 A8)
+    SUPP_REREAD_LINE = "    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline\n"
+
+    def multi_mutated_runner(self, edits: list[tuple[str, str]]) -> Path:
+        """The real runner with each (old, new) applied once (each anchor must occur exactly once)."""
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        for old, new in edits:
+            self.assertEqual(text.count(old), 1, f"mutation anchor count changed: {old!r}")
+            text = text.replace(old, new)
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text, encoding="utf-8")
+        return d / RUNNER.name
+
+    def supp_reread_rows(self, runner: Path, label: str) -> list[dict]:
+        rd = self.case / f"lane-REREAD-{label}"
+        r = self.run_chain(rd, [self.specs[0]], runner=runner)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], "a supplementary leg ran on a re-read that never answered")
+        self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed on a re-read that never answered")
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+        sup = chain_result(r.stdout)["supplementary"]
+        self.assertGreaterEqual(len(sup), 1, r.stdout)
+        return sup
+
+    def test_supp_reread_cut_by_the_wall_clock_end_is_the_deadline_class(self) -> None:
+        """PR #1000 pass-7 A8: the supplementary re-read classified a TIMEOUT by its original bound only, so a re-read handed the full 30 s cap and then cut early by the
+        wall-clock end (-NotAfterUtc: the clock stepped toward -DeadlineUtc during the read) was reported SPEC_READ_TIMEOUT 'bounded 30 s re-read'. It is now classified by the
+        room it actually had, as the main read (Read-PlanSpec) and the census are: the deadline's class, DEADLINE_NEAR. Seam: in a copy of the runner the function-local
+        deadline moves to 1 s out after the full-cap bound is taken (the wall clock stepping forward), and the re-read stalls 6 s."""
+        mut = self.multi_mutated_runner([(self.SUPP_REREAD_LINE, "    $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 "))])
+        sup = self.supp_reread_rows(mut, "wallclock")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
+        self.assertTrue(all("the leg spec's re-read" in s["detail"] and "30 s" not in s["detail"] for s in sup), sup)
+
+    def test_supp_reread_that_used_its_whole_cap_with_room_left_stays_spec_read_timeout(self) -> None:
+        """The other side of pass-7 A8: a re-read that used its whole cap while the deadline is still far is the typed SPEC_READ_TIMEOUT (retried), never the deadline's.
+        The cap is cut to 1 s in a copy of the runner so the row does not wait 30 s; the re-read stalls 6 s with ~170 s of room left."""
+        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                         (self.SUPP_REREAD_LINE, self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 "))])
+        sup = self.supp_reread_rows(mut, "fullcap")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
+        self.assertTrue(all("bounded 1 s re-read" in s["detail"] for s in sup), sup)
+
+    def test_supp_reread_timeout_is_judged_by_the_room_now_as_the_main_read_is(self) -> None:
+        """Pass-7 A8 class sweep (static): every deadline-bounded read in the runner judges a TIMEOUT by the room left NOW (more than the 2 s reserve) as well as by whether its
+        bound was the full cap: Read-PlanSpec, the identity census and the supplementary re-read."""
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }", text)
+        self.assertIn("if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }", text)
+        core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
+        self.assertTrue("if ($sBound -lt $suppSpecReadCapSec -or $sRoomNow -le 2.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
+                        "the supplementary re-read judges a TIMEOUT by its bound alone, not by the room left now")
+
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected
     def test_busy_ultra_magnus_is_a_typed_skip_and_bachelor_is_unaffected(self) -> None:
         fixture = self.write_um_claim()
