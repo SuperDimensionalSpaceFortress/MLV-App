@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -863,6 +864,130 @@ class GeneratorTests(_GeneratorCase):
                     self.assertFalse(out.exists())
                 self.assertFalse(marker.exists(), "a committed filter driver ran during admission")
 
+    def test_admission_reads_only_the_attributes_committed_at_its_revision(self) -> None:
+        # adversary r11 pass-2 on 15fb5be1, A1, A2 and A3, their own inputs. A1: a committed literal `filter=unset` (venue table) or `filter=unspecified`
+        # (consent) printed like git's own states in `check-attr filter`, so it passed and the unchanged source was admitted. A2: a committed
+        # `-text !eol filter=audit` row with `text eol=lf -filter` in info/attributes (which git ranks above the committed rows), core.safecrlf=false and a
+        # CRLF working copy: the local row hid the filter and converted the edit. Its isolated form: a committed `-text !eol` row, `text eol=lf` in
+        # info/attributes, a CRLF edit. A3: the committed root .gitattributes (`-text !eol filter=audit` for the consent) is not in the object store, so git
+        # reads that layer as absent (exit 0, unspecified), and core.autocrlf=true converts a CRLF edit. Each is refused, typed, and nothing is written.
+        # Control: an info/attributes file that holds only a comment and a blank line, with an untouched source, is admitted.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        dv = "tools/profiling/dual-venue"
+        consent = "venue-clip-consent.json"
+        for label, leaf, row, setup, admitted in (("adversary-r11p2-A1-filter-unset-venue-table", "venues.json", "filter=unset", "untouched", False),
+                                                  ("adversary-r11p2-A1-filter-unspecified-consent", consent, "filter=unspecified", "untouched", False),
+                                                  ("adversary-r11p2-A2-info-attributes-venue-table", "venues.json", "-text !eol filter=audit", "info-crlf", False),
+                                                  ("adversary-r11p2-A2-isolated-info-attributes-consent", consent, "-text !eol", "info-crlf", False),
+                                                  ("control-info-attributes-comment-only", "venues.json", "-text !eol", "info-comment", True),
+                                                  ("adversary-r11p2-A3-missing-attributes-blob-consent", consent, "-text !eol filter=audit", "missing-blob", False)):
+            with self.subTest(label=label):
+                repo = self.tmp / f"committed-attrs-{label}"
+                self.clone_fixture_repo(repo, self.head)
+
+                def git(*args: str) -> bytes:
+                    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                          check=True, capture_output=True, env=env).stdout
+                git("config", "core.autocrlf", "false")
+                git("config", "core.safecrlf", "false")
+                target = repo / dv / leaf
+                attributes = repo / ".gitattributes"
+                attributes.write_bytes(attributes.read_bytes() + f"\n{dv}/{leaf} {row}\n".encode("ascii"))
+                git("commit", "-q", "-m", row, "--", ".gitattributes")
+                git("update-ref", "refs/remotes/fork/master", git("rev-parse", "HEAD").decode().strip())
+                self.assertNotIn(b"\r\n", git("cat-file", "blob", f"HEAD:{dv}/{leaf}"), "premise: the committed blob is LF")
+                if setup.startswith("info-"):
+                    info = Path(git("rev-parse", "--git-path", "info/attributes").decode().strip())
+                    info = info if info.is_absolute() else repo / info
+                    info.parent.mkdir(parents=True, exist_ok=True)
+                    local = "text eol=lf -filter" if "filter" in row else "text eol=lf"
+                    info.write_bytes(f"{dv}/{leaf} {local}\n".encode("ascii") if setup == "info-crlf" else b"# a comment only\n\n")
+                if setup in ("info-crlf", "missing-blob"):
+                    target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                if setup == "missing-blob":
+                    git("config", "core.autocrlf", "true")
+                    blob = git("rev-parse", "HEAD:.gitattributes").decode().strip()
+                    loose = repo / ".git" / "objects" / blob[:2] / blob[2:]
+                    os.chmod(loose, stat.S_IREAD | stat.S_IWRITE)
+                    loose.unlink()
+                    gone = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", blob], capture_output=True, env=env).returncode
+                    self.assertNotEqual(gone, 0, "premise: the committed root .gitattributes blob is not in the object store")
+                out = self.tmp / f"committed-attrs-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(repo), "-OutFile", str(out)], env=env)
+                if admitted:
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+                else:
+                    self.assertEqual(proc.returncode, REFUSED_EXIT, f"adversary r11 pass-2 {label}: the source was admitted: " + proc.stdout + proc.stderr)
+                    self.assertIn("CODE=ADMISSION_SOURCE_DIRTY", proc.stdout)
+                    self.assertFalse(out.exists())
+
+    def test_every_admission_read_names_the_one_revision_resolved_first(self) -> None:
+        # adversary r11 pass-2 A4 on 15fb5be1, its own input: commit A has the LF consent under `-text !eol` and no filter; commit B keeps that blob and
+        # replaces the row with `text eol=lf filter=audit` (no audit driver configured); the working consent is CRLF, core.autocrlf=false,
+        # core.safecrlf=false; HEAD moves from A to B after the attribute check returns and before the hash runs. The check passed under A and the hash
+        # converted under B, so the edit was admitted. Advisory r11 pass-2 A6 (and r11 pass-1 A4), the same class one level up: HEAD moves after the
+        # venue table is read and before the consent is, and admission returned table A with headCommit B. A seam in the module's own scope wraps
+        # Invoke-DvGit and moves the branch at that instant. Control: the same CRLF edit with no move is refused under A.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        dv = "tools/profiling/dual-venue"
+        module = ROOT / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1"
+        for label in ("adversary-r11p2-A4-head-moves-before-the-hash", "control-no-move", "adversary-r11p2-A6-head-moves-between-the-two-sources"):
+            with self.subTest(label=label):
+                repo = self.tmp / f"one-revision-{label}"
+                self.clone_fixture_repo(repo, self.head)
+
+                def git(*args: str) -> bytes:
+                    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                          check=True, capture_output=True, env=env).stdout
+                git("config", "core.autocrlf", "false")
+                git("config", "core.safecrlf", "false")
+                attributes = repo / ".gitattributes"
+                pristine = attributes.read_bytes()
+                if label.startswith("adversary-r11p2-A6"):
+                    commit_a = git("rev-parse", "HEAD").decode().strip()
+                    table = repo / dv / "venues.json"
+                    table_bytes = table.read_bytes()
+                    table.write_bytes(table_bytes + b"\n")
+                    git("commit", "-q", "-m", "B", "--", f"{dv}/venues.json")
+                    commit_b = git("rev-parse", "HEAD").decode().strip()
+                    git("update-ref", "HEAD", commit_a)
+                    table.write_bytes(table_bytes)
+                    trigger, call = "cat-file blob", "Resolve-DvAdmissionSources -RepoRoot $repo"
+                else:
+                    attributes.write_bytes(pristine + f"\n{dv}/venue-clip-consent.json -text !eol\n".encode("ascii"))
+                    git("commit", "-q", "-m", "A", "--", ".gitattributes")
+                    commit_a = git("rev-parse", "HEAD").decode().strip()
+                    attributes.write_bytes(pristine + f"\n{dv}/venue-clip-consent.json text eol=lf filter=audit\n".encode("ascii"))
+                    git("commit", "-q", "-m", "B", "--", ".gitattributes")
+                    commit_b = git("rev-parse", "HEAD").decode().strip()
+                    git("update-ref", "HEAD", commit_a)
+                    target = repo / dv / "venue-clip-consent.json"
+                    target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                    trigger = "never" if label == "control-no-move" else "check-attr"
+                    call = f"Get-DvCommittedFile -RepoRoot $repo -RelativePath '{dv}/venue-clip-consent.json'"
+                command = (f"$repo = {_q(str(repo))}; $m = Import-Module {_q(str(module))} -Force -PassThru; "
+                           f"& $m {{ $script:origGit = ${{function:Invoke-DvGit}}; $script:moved = $false; $script:moveTo = '{commit_b}'; $script:trigger = '{trigger}'; "
+                           "function script:Invoke-DvGit { param([string]$RepoRoot, [string[]]$GitArgs, [hashtable]$Environment = @{}) "
+                           "$r = if ($Environment.Count -gt 0) { & $script:origGit -RepoRoot $RepoRoot -GitArgs $GitArgs -Environment $Environment } else { & $script:origGit -RepoRoot $RepoRoot -GitArgs $GitArgs }; "
+                           "$hit = if ($script:trigger -ceq 'cat-file blob') { ($GitArgs -ccontains 'cat-file') -and ($GitArgs -ccontains 'blob') } else { $GitArgs -ccontains $script:trigger }; "
+                           "if ($hit -and -not $script:moved) { $null = & git -C $RepoRoot update-ref HEAD $script:moveTo; $script:moved = $true }; $r } }; "
+                           f"$r = {call}; $moved = & $m {{ $script:moved }}; "
+                           "Write-Output \"OK=$($r.ok) REASON=$($r.reason) HEAD=$($r.headCommit) TABLE=$($r.venueTableBlobSha) MOVED=$moved\"")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(git("rev-parse", "HEAD").decode().strip(), commit_a if label == "control-no-move" else commit_b,
+                                 "premise: the seam moved HEAD (or, in the control, did not): " + proc.stdout + proc.stderr)
+                if label.startswith("adversary-r11p2-A6"):
+                    table_a = git("rev-parse", f"{commit_a}:{dv}/venues.json").decode().strip()
+                    self.assertIn("OK=True ", proc.stdout, proc.stdout + proc.stderr)
+                    self.assertIn(f" HEAD={commit_a} ", proc.stdout, "advisory r11 pass-2 A6: headCommit is not the revision both sources were read at: " + proc.stdout)
+                    self.assertIn(f" TABLE={table_a} ", proc.stdout, proc.stdout)
+                else:
+                    self.assertIn("OK=False REASON=ADMISSION_SOURCE_DIRTY ", proc.stdout,
+                                  f"adversary r11 pass-2 A4 ({label}): a CRLF edit of a -text source was admitted: " + proc.stdout + proc.stderr)
+
     def test_an_output_folder_that_cannot_be_created_is_the_typed_refusal(self) -> None:
         # adversary r10 pass A4 on d3253915, its second (deterministic) input: -OutFile '<tmp>\occupied\reference.job.ps1' where 'occupied' is an existing
         # FILE. CreateDirectory fails having created nothing, but the session marked the folder as created before the attempt and threw the untyped
@@ -1647,18 +1772,23 @@ class GeneratorTests(_GeneratorCase):
             "      'start-frame-negative' { $old = [string]$r['object']['startFrame']; $r['object']['startFrame'] = -1; $r['line'] = $r['line'].Replace(' START_FRAME=' + $old + ' ', ' START_FRAME=-1 ') }\n"
             "      'bundle-digest-text' { $old = [string]$r['object']['bundleDigest']; $r['object']['bundleDigest'] = 'not-a-digest'; $r['line'] = $r['line'].Replace(' BUNDLE_DIGEST=' + $old, ' BUNDLE_DIGEST=not-a-digest') }\n"
             "      'bundle-digest-hex' { $old = [string]$r['object']['bundleDigest']; $new = ('a' * 64); $r['object']['bundleDigest'] = $new; $r['line'] = $r['line'].Replace(' BUNDLE_DIGEST=' + $old, ' BUNDLE_DIGEST=' + $new) }\n"
+            # adversary r11 pass-2 A5 on 15fb5be1, its own input: the genuine 'off' record given to an 'on' request, object.gpuPlaybackRecon set to on
+            # and GPU_PLAYBACK_RECON=on inserted before JOB= in the RESULT line; the job bytes (which assign the recon 'off') left genuine
+            "      'recon-on-object-and-line' { $r['object']['gpuPlaybackRecon'] = 'on'; $r['line'] = $r['line'].Replace(' JOB=', ' GPU_PLAYBACK_RECON=on JOB=') }\n"
             "    }\n"
             "    'REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $r -Compress -Depth 6)))\n"
             "  } else { $line }\n"
             "}\n"
             "exit 0\n", encoding="utf-8")
-        for mutation in ("none", "files-empty", "start-frame-string", "files-row-repeated", "files-sha-other", "start-frame-negative", "bundle-digest-text", "bundle-digest-hex"):
+        for mutation in ("none", "files-empty", "start-frame-string", "files-row-repeated", "files-sha-other", "start-frame-negative", "bundle-digest-text", "bundle-digest-hex",
+                         "recon-on-object-and-line"):
             with self.subTest(label=f"adversary-r10-A3-{mutation}"):
                 original = generator.read_bytes()
                 out = self.tmp / f"mutated-record-{mutation}.job.ps1"
+                recon = "-GpuPlaybackRecon on " if mutation.startswith("recon-on") else ""
                 command = (f"$global:target = {_q(str(generator))}; $global:bytes = [IO.File]::ReadAllBytes({_q(str(mutated))}); $global:replaced = $false; "
                            f"$null = Set-PSBreakpoint -Script $global:target -Line {start_line} -Action {{ if (-not $global:replaced) {{ [IO.File]::WriteAllBytes($global:target, $global:bytes); $global:replaced = $true }} }}; "
-                           f"$lines = @(try {{ & $global:target -SourceCommit {self.head} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} -BuildManifestSha256 {other_manifest} "
+                           f"$lines = @(try {{ & $global:target -SourceCommit {self.head} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} -BuildManifestSha256 {other_manifest} {recon}"
                            f"-Seconds 60 -PresentedFrames 5 -OutFile {_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
                            "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"REPLACED=$global:replaced\"; $lines")
                 try:
