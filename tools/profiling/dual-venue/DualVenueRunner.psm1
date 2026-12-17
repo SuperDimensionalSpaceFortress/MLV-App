@@ -3009,7 +3009,7 @@ function New-DvLegSetPlanGate {
     ABSOLUTE end is the caller's deadline less the 2 s reserve (a wall-clock instant, so no stale relative bound is ever handed on), and the cap is counted on a monotonic
     stopwatch started here. Shared by reference between the caller (the waiter) and the planner's worker runspace.
     #>
-    param([AllowNull()][Nullable[datetime]]$NotAfterUtc, [double]$CapSec, [string]$LegSetPath, [hashtable]$Seam)
+    param([AllowNull()][Nullable[datetime]]$NotAfterUtc, [double]$CapSec, [string]$LegSetPath, [hashtable]$Seam, [Diagnostics.Stopwatch]$Clock = $null)
     $na = ConvertTo-DvLegSetPlanDeadline $NotAfterUtc
     # r1 fix 2 (adversary dfb7ac4f A5): the reserve is taken off in TICKS, clamped, so a deadline at the start of the calendar (0001-01-01) is an end already passed (1 tick), never an
     # AddSeconds underflow that threw before any typed answer existed
@@ -3020,7 +3020,8 @@ function New-DvLegSetPlanGate {
     # r3 (adversary 57dd17e4 A4): the stopwatch starts FIRST and the wall clock is sampled after it, at stopwatch time >= e0, so the end's projection on the cap's clock
     # (e0 + the room seen at the sample) is NEVER later than the true one: a pause between the two samples can only move the projection earlier (a tie names DEADLINE), and
     # TIMEOUT is named only when the cap truly ran out first on the steady clock. (A wall clock stepped after entry is not observable on the steady clock: DISTINGUISHED.)
-    $gateClock = [Diagnostics.Stopwatch]::StartNew()
+    # r8 pass 1 (adversary 0d8c3676 A5): a RUNNING clock the caller hands in (its bounded host load's) is the cap's clock, counted from that clock's own start
+    $gateClock = $(if ($null -ne $Clock -and $Clock.IsRunning) { $Clock } else { [Diagnostics.Stopwatch]::StartNew() })
     # r4 (adversary 55a889bf A3, the sample gap): the entry sample is a BRACKET (stopwatch, wall, stopwatch), retaken while it is wider than 0.5 ms, at most 4 times (a count,
     # no sleep), and the tightest bracket is kept: a thread paused between the stopwatch read and the wall read (40 ms, say) no longer moves the end's projection by the pause.
     # What is left is the kept bracket's width (recorded as entryGapMs), the resolution of the projection. (wallClock is an offline seam: a fake wall, $null in production.)
@@ -3341,7 +3342,8 @@ function Import-DvLegSetPlanHost {
     DVE_LEGSET_UNREADABLE naming the host, after the gate's own answer.
     #>
     param([Parameter(Mandatory)][hashtable]$Gate)
-    if ($script:LegSetPlanHostLoaded) { return }
+    # (r8 pass 1, adversary 0d8c3676 A7: no cached first attach; every plan checks the path and exports of the host it is about to call, since another host module of
+    # that name can be loaded between two plans)
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
     $Gate['step'] = 'the attach of the planner host module'
     # (joined by the cmdlet's module-qualified name, so a caller's Join-Path function never moves it: r2 fix 3, adversary 57dd17e4 A7; a string join, no file access)
@@ -3555,9 +3557,12 @@ function Get-DvLegSetPlan {
     (120 s, also with no deadline), on a monotonic clock. A plan that cannot answer is one typed throw: DVE_LEGSET_READ_DEADLINE (the deadline's: the caller's deadline path),
     DVE_LEGSET_READ_TIMEOUT (the cap ran out first) or DVE_LEGSET_UNREADABLE (a file system step failed: a sharing violation, a file gone, a denied folder). A caller tells them
     apart by that first token. -ReadDelayMs and -TestSeam are offline test seams (0 and none in production).
+    r8 pass 1 (adversary 0d8c3676 A5): -CapClock is the RUNNING clock the cap is counted on, from its own start: a planner caller hands the clock its bounded host load
+    started (Import-VenueLegSetPlanHostWithin), so the load and the plan share ONE -ReadCapSec and no pause between them is uncounted. None (or a stopped clock): a fresh one.
     #>
     param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '',
-        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 120.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null)
+        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 120.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null,
+        [Diagnostics.Stopwatch]$CapClock = $null)
     $seam = @{}
     # (r7 fix 2, adversary 5034ba9b A10: the KEY LIST by its method; $TestSeam.Keys read an entry named 'Keys', so the other entries were never copied or checked)
     if ($null -ne $TestSeam) { foreach ($k in @($TestSeam.get_Keys())) { $seam[[string]$k] = $TestSeam[$k] } }
@@ -3578,7 +3583,7 @@ function Get-DvLegSetPlan {
     # the set path as a file system path, without touching the file system (adversary dde0f984 A10: a FileSystem:: spelling is the native path; a relative one is the PowerShell location's)
     # r1 fix 2 (adversary dfb7ac4f A8): the provider is asked too: an item of another provider (Env:, Variable:, ...) is no leg set, never its internal name read as a file
     # r3 (adversary 57dd17e4 A1): the gate exists FIRST and the host module (which also resolves the path) loads behind it, so an expired caller opens no file at all
-    $gate = New-DvLegSetPlanGate -NotAfterUtc $NotAfterUtc -CapSec $ReadCapSec -LegSetPath $LegSetPath -Seam $seam
+    $gate = New-DvLegSetPlanGate -NotAfterUtc $NotAfterUtc -CapSec $ReadCapSec -LegSetPath $LegSetPath -Seam $seam -Clock $CapClock
     if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }   # no room: no host load, no worker, no step
     Import-DvLegSetPlanHost -Gate $gate
     $resolved = try { Resolve-DvLegSetPlanHostPath -Path $LegSetPath } catch { throw "DVE_LEGSET_INVALID no leg set at the given path ($($_.Exception.Message -replace '\s+', ' '))" }

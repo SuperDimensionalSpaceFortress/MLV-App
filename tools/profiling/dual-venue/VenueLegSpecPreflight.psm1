@@ -427,24 +427,51 @@ function Import-VenueLegSetPlanHostWithin {
     # planner's gate to answer its typed DEADLINE or TIMEOUT. capLeftSec is the cap LEFT after this load (never under 0.001 s, the planner's -ReadCapSec floor): the caller
     # hands it to Get-DvLegSetPlan -ReadCapSec, so the host load and the plan share ONE cap. state LOADED | FAILED | TIMEOUT; a host not LOADED is left unloaded and the
     # planner answers its typed refusal. The module is told the file its bytes came from (-ArgumentList), which the planner compares with its own folder's host.
+    # r8 pass 1 (adversary 0d8c3676 A2-A5): the load is ONE gate of its own, judged on two fixed ends: the RESERVED end (the deadline less the 2 s reserve, an absolute
+    # instant the read itself is handed, A3) and the cap on this loader's monotonic clock, which is RETURNED (clock) so the plan counts the same cap on it (Get-DvLegSetPlan
+    # -CapClock: no snapshot of the cap left, no 1 ms floor, A5). The answer is typed here (A2): DEADLINE once the reserved end is reached (a tie is the deadline's), else
+    # TIMEOUT once the cap ran out, each with its DVE_LEGSET_READ_* refusal the caller throws as the plan's answer. The gate is asked before the read, after it and after the
+    # install (A4): an answer that became late is never installed, and a host installed after an end is refused all the same.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$CapSec, $NotAfterUtc = $null, [int]$DelayMs = 0)
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $bound = $(if ($null -ne $NotAfterUtc) { Get-VenueLegSpecReadBoundSec -DeadlineUtc $NotAfterUtc -CapSec $CapSec } else { $CapSec })
-    $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs $DelayMs -NotAfterUtc $NotAfterUtc
-    $state = [string]$read.state; $err = $read.error
-    if ($state -ceq 'OK') {
-        try {
-            $full = [IO.Path]::GetFullPath($Path)
-            # decoded BOM-detected (UTF-8 default), as a script module file is read
-            $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$read.bytes), [Text.Encoding]::UTF8, $true)
-            $text = try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
-            $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full
-            Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking
-            $state = 'LOADED'
-        } catch { $state = 'FAILED'; $err = $_.Exception.Message -replace '\s+', ' ' }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $capMs = [Math]::Floor([Math]::Max(0.0, [Math]::Min(120.0, $CapSec)) * 1000.0)
+    $readEnd = $null
+    $naTicks = ConvertTo-VenueNotAfterTicks $NotAfterUtc   # (0 = no end: $null or DateTime.MaxValue; an unreadable value is an end already passed)
+    if ($naTicks -gt 0) { $readEnd = [datetime]::new([Math]::Max(1L, $naTicks - 2L * [TimeSpan]::TicksPerSecond), [DateTimeKind]::Utc) }
+    $closedWhy = {
+        if ($null -ne $readEnd -and [DateTime]::UtcNow -ge $readEnd) { 'DEADLINE' } elseif ($clock.Elapsed.TotalMilliseconds -ge $capMs) { 'TIMEOUT' } else { '' }
     }
-    $spent = $sw.Elapsed.TotalSeconds
-    [pscustomobject]@{ state = $state; error = $err; elapsedSec = $spent; capLeftSec = [Math]::Max(0.001, [Math]::Min(120.0, $CapSec - $spent)) }
+    $state = ''; $err = $null
+    $why = & $closedWhy
+    if (-not $why) {
+        $boundSec = ($capMs - $clock.Elapsed.TotalMilliseconds) / 1000.0
+        $boundIsEnd = $false
+        if ($null -ne $readEnd) { $endRoomSec = ($readEnd - [DateTime]::UtcNow).TotalSeconds; if ($endRoomSec -le $boundSec) { $boundSec = $endRoomSec; $boundIsEnd = $true } }
+        $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $boundSec -DelayMs $DelayMs -NotAfterUtc $readEnd
+        $state = [string]$read.state; $err = $read.error
+        $why = & $closedWhy
+        # (a read the native bound ended a hair before either end is seen here: it is the end that bounded it)
+        if (-not $why -and $state -ceq 'TIMEOUT') { $why = $(if ($boundIsEnd) { 'DEADLINE' } else { 'TIMEOUT' }) }
+        if (-not $why -and $state -ceq 'OK') {
+            try {
+                $full = [IO.Path]::GetFullPath($Path)
+                # decoded BOM-detected (UTF-8 default), as a script module file is read
+                $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$read.bytes), [Text.Encoding]::UTF8, $true)
+                $text = try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
+                $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full
+                Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking
+                $state = 'LOADED'
+            } catch { $state = 'FAILED'; $err = $_.Exception.Message -replace '\s+', ' ' }
+            $why = & $closedWhy
+        }
+    }
+    $refusal = ''
+    if ($why) {
+        $state = $why
+        $refusal = "DVE_LEGSET_READ_$why the leg-set planner host module '$Path' was not loaded " + $(if ($why -ceq 'DEADLINE') { 'before the deadline less its 2 s reserve' } else { "within the planner's $([Math]::Round($capMs / 1000.0, 3)) s cap" })
+    }
+    $spent = $clock.Elapsed.TotalSeconds
+    [pscustomobject]@{ state = $state; error = $err; refusal = $refusal; clock = $clock; capSec = [Math]::Max(0.001, $capMs / 1000.0); elapsedSec = $spent; capLeftSec = [Math]::Max(0.001, ($capMs / 1000.0) - $spent) }
 }
 
 function Get-VenueLegSpecSha256 {

@@ -8662,7 +8662,8 @@ exit 0
         for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
             with self.subTest(caller=name):
                 code = "\n".join(l for l in (DV / name).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
-                norm = code.find("if ($Backend) { $Backend = $Backend.ToLowerInvariant() }")
+                # (r8 pass 1, adversary 0d8c3676 A6: the canonical spelling by an ordinal any-case match, never a lower-casing of whatever bound)
+                norm = code.find("if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' }")
                 self.assertTrue(0 <= norm < code.find("Get-DvLegSetPlan -LegSetPath"), f"{name}: the backend is not put in its canonical spelling before the plan")
 
     # r8 pass 1 (adversary 0d8c3676 A2-A7): each row below is RED on 0d8c36766.

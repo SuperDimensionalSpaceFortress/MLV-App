@@ -126,7 +126,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5 sibling): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
 # core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here (to the planner and to every leg child).
-if ($Backend) { $Backend = $Backend.ToLowerInvariant() }
+# r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
+if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { throw "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind" }) }
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`, and with Stop it turns a
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.
@@ -264,14 +265,17 @@ if ($LegSet) {
     # typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
     # r8 (adversary 40cfccfe A1 = 5034ba9b A2, blocker): through ONE bounded read under this chain's deadline and the planner's cap, never a synchronous Import-Module of
     # the file (a host held for 130 s kept the chain from its exit-3 terminal); the plan below gets the cap this load left, so both share one cap.
-    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec $specReadCapSec -NotAfterUtc $deadline
+    # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, thrown into the catch below, and the plan counts the same cap on the
+    # loader's running clock; every seam is bound here, so no caller default reaches one)
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec $specReadCapSec -NotAfterUtc $deadline -DelayMs 0
     $setPath = Join-Path $here "legsets\$LegSet.json"
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2): the planner's own reads of the set and its specs are the bounded read too, under this chain's deadline and
     # read cap (it used to read both synchronously, BEFORE the bounded re-read below: a stalled share held the chain past -DeadlineUtc, and a sharing violation on an expired
     # deadline was a usage exit 2 with no CHAIN_RESULT). A read the deadline cut short (DVE_LEGSET_READ_DEADLINE) is the deadline's: the set is left unplanned and the chain ends
     # through the deadline guard (exit 3, CHAIN_RESULT); a read that used its whole cap with room left is the typed SPEC_READ_TIMEOUT, as the -LegSpec route's.
     $sp = $null
-    try { $sp = Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec $hostLoad.capLeftSec -ReadDelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -TestSeam $null }   # (r2, adversary dc761279 A9: both seams explicit, so no $PSDefaultParameterValues entry binds one)
+    try { if ($hostLoad.refusal) { throw $hostLoad.refusal }
+        $sp = Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec $specReadCapSec -CapClock $hostLoad.clock -ReadDelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -TestSeam $null }   # (r2, adversary dc761279 A9: both seams explicit, so no $PSDefaultParameterValues entry binds one)
     catch {
         $planMsg = [string]$_.Exception.Message
         if ($planMsg -cmatch '^DVE_LEGSET_READ_DEADLINE ') { $planDeadlineHit = $true; $legSetUnplanned = $planMsg -replace '\s+', ' ' }

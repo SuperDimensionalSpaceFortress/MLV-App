@@ -286,7 +286,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5 sibling): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
 # core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here (to the planner and to every leg child).
-if ($Backend) { $Backend = $Backend.ToLowerInvariant() }
+# r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
+if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { throw "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind" }) }
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
@@ -1837,11 +1838,13 @@ if ($legPlanMode) {
     # typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
     # r8 (adversary 40cfccfe A1 sibling, blocker): through ONE bounded read under -DeadlineUtc and the planner's 120 s cap, never a synchronous Import-Module of the file (a
     # host held for 130 s kept the batch from its typed SPEC_READ_TIMEOUT); the plan below gets the cap this load left, so both share one cap.
-    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $deadline
+    # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, and the plan counts the same cap on the loader's running clock)
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $deadline -DelayMs 0
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2, batch sibling): the planner reads the set and its specs through the bounded read, under -DeadlineUtc and
     # the 120 s cap, so a stalled share never holds the batch past its deadline and no read starts after it. Either no-answer is this route's typed SPEC_READ_TIMEOUT (the
     # scalar route's code for a read the deadline or the cap ended: Get-ScalarLegShapeRefusal), before any claim or lease.
-    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec $hostLoad.capLeftSec -ReadDelayMs 0 -TestSeam $null }   # (r2, adversary dc761279 A9: both seams explicit, so no $PSDefaultParameterValues entry binds one)
+    $sp = try { if ($hostLoad.refusal) { throw $hostLoad.refusal }
+        Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec 120.0 -CapClock $hostLoad.clock -ReadDelayMs 0 -TestSeam $null }   # (r2, adversary dc761279 A9: both seams explicit, so no $PSDefaultParameterValues entry binds one)
     catch { $planMsg = [string]$_.Exception.Message; if ($planMsg -cmatch '^DVE_LEGSET_READ_(DEADLINE|TIMEOUT) ') { Stop-Usage "SPEC_READ_TIMEOUT $planMsg; no claim or lease is taken" } else { Stop-Usage $planMsg } }
     foreach ($e in $sp.plan) {
         $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)   # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the entry's own backend) CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does

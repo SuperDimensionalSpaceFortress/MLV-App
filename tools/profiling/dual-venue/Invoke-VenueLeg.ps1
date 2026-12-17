@@ -96,7 +96,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
 # core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here.
-if ($Backend) { $Backend = $Backend.ToLowerInvariant() }
+# r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
+if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { throw "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind" }) }
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -130,10 +131,12 @@ if ($PSCmdlet.ParameterSetName -eq 'Set') {
     # r8 (adversary 40cfccfe A1 sibling, blocker): through ONE bounded read under the planner's 120 s cap (VenueLegSpecPreflight.psm1's loader, from this folder), never a
     # synchronous Import-Module of the file (a host held for 130 s spent the whole cap before the planner's own started); the plan gets the cap this load left.
     Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking
-    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $null
+    # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, and the plan counts the same cap on the loader's running clock)
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $null -DelayMs 0
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was
     # abandoned at its cap ends this process at once (no VenueChain is loaded here yet, so Complete-VenueProcess cannot): the host would otherwise wait for the stuck read at exit
-    try { $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -NotAfterUtc $null -ReadCapSec $hostLoad.capLeftSec -ReadDelayMs 0 -TestSeam $null }   # (r2 fix 2, adversary 111b87c7 A9: the bound explicit too)
+    try { if ($hostLoad.refusal) { throw $hostLoad.refusal }
+        $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -NotAfterUtc $null -ReadCapSec 120.0 -CapClock $hostLoad.clock -ReadDelayMs 0 -TestSeam $null }   # (r2 fix 2, adversary 111b87c7 A9: the bound explicit too)
     catch {
         if ((Get-DvLegSetPlanAbandonedCount) -gt 0) { [Console]::Error.WriteLine([string]$_.Exception.Message); [Console]::Out.Flush(); [Console]::Error.Flush(); [Environment]::Exit(1) }
         throw
