@@ -420,8 +420,9 @@ def check_modules(folder, binding, plan, row):
                 and validation.get('displayHeight') == row['display_height'], 'preview receipt dimensions mismatch')
     if 'displayHash' in validation:
         require(validation['displayHash'] == row['display_hash'], 'preview receipt hash mismatch')
-    if 'trace' in validation:
-        require(validation['trace'] == row['trace'], 'preview receipt trace mismatch')
+    if 'trace' in row or 'trace' in validation:
+        require('trace' in row and 'trace' in validation and validation['trace'] == row['trace'],
+                'preview receipt trace mismatch')
     if 'display_hash' in row:
         require(isinstance(capture_image, dict), 'missing preview image attestation')
     require(validation['ok'] is True
@@ -455,11 +456,15 @@ def build_identity(plan, folder, archive):
     build = json.loads(app.read_text(encoding='utf-8-sig'))
     cuda = json.loads(pair.read_text(encoding='utf-8-sig'))
     source = plan['source']
+    describe = build.get('describe')
     require(re.fullmatch('[a-f0-9]{40}', source) and plan['host'] in HOSTS and
             build['head'] == build['provenanceStampSha'] == source and
-            build['dirty'] is False and build['provenanceStampDirty'] == 0 and
-            build['provenanceStampShaMatchesHead'] is True and build['selfContained'] is True,
-            'unverified release')
+            build['dirty'] is False and
+            _is_strict_int(build['provenanceStampDirty']) and build['provenanceStampDirty'] == 0 and
+            build['provenanceStampShaMatchesHead'] is True and build['selfContained'] is True and
+            isinstance(describe, str) and not describe.endswith('-dirty') and
+            (describe == source or describe.endswith('-g' + source)),
+            f'unverified release: head={source} describe={describe!r}')
     require(cuda['schema'] == 'mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1' and
             cuda['sourceCommit'] == source and HEX.fullmatch(archive) and
             cuda['sourceArchiveSha256'].lower() == archive, 'wrong CUDA source')
@@ -586,10 +591,14 @@ def assess(plan, folder):
         if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
             if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
                 return 'reconcile', 'venue baseline build mismatch'
-        pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and summary.get('exitCode') == 20
+        if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
+            require(False, 'invalid baseline')
+        if 'measuredRows' in summary and not _is_strict_int(summary.get('measuredRows')):
+            require(False, 'invalid baseline')
+        pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
         if not pre_launch_busy:
-            if not isinstance(chains, list) or ((summary.get('measuredRows', 0) > 0 or summary.get('exitCode', 0) != 0) and not chains):
+            if not isinstance(chains, list) or (((summary.get('measuredRows') or 0) > 0 or (summary.get('exitCode') or 0) != 0) and not chains):
                 return 'reconcile', 'missing venue process history'
         if isinstance(chains, list):
             for chain in chains:
@@ -621,6 +630,8 @@ def assess(plan, folder):
         if summary['reason'] == 'NO_MEASUREMENT':
             if _is_occupied_dir(folder):
                 return 'reconcile', 'occupied request directory'
+            if _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0:
+                return 'reconcile', 'baseline disagrees with non-measurement status'
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(_is_strict_int(summary.get('exitCode')) and summary['exitCode'] == 0
                 and summary['reason'] == 'OK' and

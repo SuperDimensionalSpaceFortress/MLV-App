@@ -360,7 +360,7 @@ function Get-Process {
             harness, oracle = root / 'dll_test.exe', root / 'pipeline_tests.exe'
             harness.write_bytes(b'harness|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
             oracle.write_bytes(b'oracle|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
-            build = dict(head=SHA, dirty=False, provenanceStampShaMatchesHead=True,
+            build = dict(head=SHA, describe=SHA, dirty=False, provenanceStampShaMatchesHead=True,
                          provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
                          sha256=gate.digest(exe).upper())
             pair = dict(schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
@@ -374,7 +374,8 @@ function Get-Process {
                 with self.assertRaises(ValueError):
                     gate.bind(root, exe, dll, HEX, harness, oracle)
             gate.publish(root / 'recon-manifest.json', pair)
-            for change in (dict(dirty=True), dict(provenanceStampSha='0'*40), dict(sha256='0'*64)):
+            for change in (dict(dirty=True), dict(provenanceStampDirty=False), dict(provenanceStampSha='0'*40),
+                           dict(describe='0'*40), dict(describe=SHA + '-dirty'), dict(describe=None), dict(sha256='0'*64)):
                 gate.publish(root / 'build-manifest.json', dict(build, **change))
                 with self.assertRaises(ValueError):
                     gate.bind(root, exe, dll, HEX, harness, oracle)
@@ -739,7 +740,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             harness.write_bytes(b'harness')
             oracle.write_bytes(b'oracle')
             gate.publish(mroot / 'build-manifest.json', dict(
-                head=SHA, dirty=False, provenanceStampShaMatchesHead=True,
+                head=SHA, describe=SHA, dirty=False, provenanceStampShaMatchesHead=True,
                 provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
                 sha256=gate.digest(exe)))
             gate.publish(mroot / 'recon-manifest.json', dict(
@@ -1082,6 +1083,15 @@ Add-Content "$PSScriptRoot/calls" $Id
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
                 gate.check_modules(proot, binding, plan, row)
+            # Missing validation.trace rejected when row requires trace
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'preview receipt trace mismatch'):
+                gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
@@ -1091,6 +1101,15 @@ Add-Content "$PSScriptRoot/calls" $Id
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
                 gate.check_modules(proot, binding, plan, row)
+            # Missing validation.trace rejected when row requires trace
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'preview receipt trace mismatch'):
+                gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
@@ -1123,7 +1142,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'wrong request'):
                 gate.assess(bplan, bdir)
             gate.publish(bdir / 'build-manifest.json', dict(
-                head=SHA, provenanceStampSha=SHA, dirty=False, provenanceStampDirty=0,
+                head=SHA, describe=SHA, provenanceStampSha=SHA, dirty=False, provenanceStampDirty=0,
                 provenanceStampShaMatchesHead=True, selfContained=True, sha256=HEX))
             gate.publish(bdir / 'recon-manifest.json', dict(
                 schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1',
@@ -1159,7 +1178,18 @@ Add-Content "$PSScriptRoot/calls" $Id
                 schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
                 reason='AGENT_BUSY', exitCode=20, startedUtc='2026-12-15T04:00:00Z', chains=[]))
             self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'stale venue baseline timestamp'))
+            gate.publish(vdir / 'result.json', dict(bplan, status='busy', running=False))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='AGENT_BUSY', exitCode=20.0, measuredRows=0, chains=[]))
+            with self.assertRaisesRegex(ValueError, 'invalid baseline'):
+                gate.assess(bplan, vdir)
             gate.publish(vdir / 'result.json', dict(bplan, status='measured', running=False))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='NO_MEASUREMENT', exitCode=0, measuredRows=5,
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]))
+            self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'baseline disagrees with non-measurement status'))
             for bad_exit, bad_rows in ((False, 1), (0, True), (0, 1.0)):
                 gate.publish(vdir / 'venue-baseline.json', dict(
                     schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
