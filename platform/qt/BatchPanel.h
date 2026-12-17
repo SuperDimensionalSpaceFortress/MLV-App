@@ -36,7 +36,7 @@ public:
     /* A job carrying the current preset, destination and naming rule, without clips or id.
      * False with *error when no destination is set. */
     bool jobTemplate( BatchJob *job, QString *error ) const;
-    /* "Use GPU" is ticked and unlocked (a valid GPU export proof exists for this machine). */
+    /* "Use GPU" is ticked and available (the dev proof is recorded and this machine's CUDA backend is usable). */
     bool gpuExportChecked() const;
 
     static QString formatDuration( qint64 ms );
@@ -59,6 +59,8 @@ private slots:
     void saveChoices();
     void updateGpuGate();
     void verifyGpuExport();
+    /* A compare found a delta: show the defect report (selectable text) and ask the user to raise a defect. */
+    void showGpuCompareDelta( const QString &defectReport, const QString &reportPath );
 
 private:
     struct Preset

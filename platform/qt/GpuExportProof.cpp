@@ -1,8 +1,8 @@
 #include "GpuExportProof.h"
 
 #include "AtomicFileReplace.h"
-#include "AutomationSettings.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -255,13 +255,7 @@ int openRelativeNoFollowPosix( int rootFd, const QString &relPath, qint64 *sizeO
 
 bool readExactInt64( const QJsonObject &o, const QString &key, qint64 *out )
 {
-    const QJsonValue v = o.value( key );
-    if( !v.isDouble() ) return false;
-    const double d = v.toDouble();
-    if( !std::isfinite( d ) || std::floor( d ) != d ) return false;
-    if( d < -9007199254740992.0 || d > 9007199254740992.0 ) return false;
-    *out = static_cast<qint64>( d );
-    return true;
+    return gpu_export_proof::exactJsonInteger( o.value( key ), out );
 }
 
 bool readExactInt( const QJsonObject &o, const QString &key, int *out )
@@ -596,6 +590,75 @@ bool GpuExportIdentity::complete() const
         && !driverVersion.trimmed().isEmpty();
 }
 
+bool GpuExportIdentity::backendUsable( QString *why ) const
+{
+    auto fail = [why]( const QString &reason ) {
+        if( why ) *why = reason;
+        return false;
+    };
+    if( reconDllPath.trimmed().isEmpty() || !QFileInfo( reconDllPath ).isFile() )
+        return fail( QStringLiteral("CUDA backend igpu_recon_cuda.dll not found (%1)")
+                         .arg( QDir::toNativeSeparators( reconDllPath ) ) );
+    if( !gpu_export_proof::isValidSha256Hex( reconDllSha256 ) )
+        return fail( QStringLiteral("CUDA backend %1 could not be read").arg( QDir::toNativeSeparators( reconDllPath ) ) );
+#ifdef Q_OS_WIN
+    /* adversary 14b07074 A6: a file LoadLibraryExW cannot load is no backend; the child would then reconstruct every
+     * frame on the CPU with the trusted switches set. "MZ" at 0, e_lfanew at 0x3C, "PE\0\0" at e_lfanew. */
+    {
+        QFile dll( reconDllPath );
+        bool pe = false;
+        if( dll.open( QIODevice::ReadOnly ) )
+        {
+            const QByteArray dos = dll.read( 0x40 );
+            if( dos.size() == 0x40 && dos.startsWith( "MZ" ) )
+            {
+                const quint32 lfanew = static_cast<quint8>( dos.at( 0x3C ) )
+                                     | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3D ) ) ) << 8 )
+                                     | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3E ) ) ) << 16 )
+                                     | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3F ) ) ) << 24 );
+                if( lfanew >= 0x40 && static_cast<qint64>( lfanew ) + 24 <= dll.size() && dll.seek( lfanew ) )
+                {
+                    const QByteArray nt = dll.read( 6 );
+                    pe = nt.size() == 6 && nt.startsWith( QByteArray( "PE\0\0", 4 ) );
+#if defined( Q_PROCESSOR_X86_64 )
+                    /* adversary ad126a4c A5: built for this process (IMAGE_FILE_MACHINE_AMD64) */
+                    pe = pe && static_cast<quint8>( nt.at( 4 ) ) == 0x64 && static_cast<quint8>( nt.at( 5 ) ) == 0x86;
+#endif
+                }
+            }
+        }
+        dll.close();
+        if( pe )
+        {
+            /* adversary ad126a4c A5: right signatures are not enough; Windows must map it as an image. Mapped as an image
+             * resource: no code runs and no dependency loads. */
+            const HMODULE mapped = LoadLibraryExW( reinterpret_cast<LPCWSTR>( QDir::toNativeSeparators( reconDllPath ).utf16() ),
+                                                   nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE );
+            pe = mapped != nullptr;
+            if( mapped ) FreeLibrary( mapped );
+        }
+        if( !pe )
+            return fail( QStringLiteral("CUDA backend %1 is not a Windows DLL (no PE image header)")
+                             .arg( QDir::toNativeSeparators( reconDllPath ) ) );
+    }
+#endif
+    if( singlePinnedGpuUuid().isEmpty() )
+    {
+        /* The probe's own reason (selectGpuIdentityFromDevices / queryNvidiaSmiIdentity) when it gave one. */
+        if( !gpuError.trimmed().isEmpty() ) return fail( gpuError.trimmed() );
+        if( gpuUuid.trimmed().isEmpty() && gpuName.trimmed().isEmpty() )
+            return fail( QStringLiteral("no NVIDIA GPU found") );
+        return fail( QStringLiteral("no single NVIDIA GPU to pin (several GPUs and no CUDA_DEVICE_ORDER=PCI_BUS_ID / "
+                                    "CUDA_VISIBLE_DEVICES=<GPU-UUID>, or an invalid GPU UUID)") );
+    }
+    if( gpuName.trimmed().isEmpty() )
+        return fail( QStringLiteral("no NVIDIA GPU name reported by nvidia-smi") );
+    if( driverVersion.trimmed().isEmpty() )
+        return fail( QStringLiteral("no NVIDIA driver version reported by nvidia-smi") );
+    if( why ) why->clear();
+    return true;
+}
+
 QString GpuExportIdentity::singlePinnedGpuUuid() const
 {
     const QString t = gpuUuid.trimmed();
@@ -652,6 +715,7 @@ bool GpuExportProof::passed( QString *why ) const
         return false;
     };
     if( !comparisonError.isEmpty() ) return fail( comparisonError );
+    if( partial ) return fail( partialReason ); /* adversary ad126a4c A10: an incomplete comparison never passes */
     if( cpuExitCode != 0 ) return fail( QStringLiteral("the CPU reference export failed (exit %1)").arg( cpuExitCode ) );
     if( gpuExitCode != 0 ) return fail( QStringLiteral("the GPU export failed (exit %1)").arg( gpuExitCode ) );
     if( filesCompared <= 0 ) return fail( QStringLiteral("no files were compared") );
@@ -746,34 +810,149 @@ bool GpuExportProof::passed( QString *why ) const
     return true;
 }
 
-bool GpuExportProof::validFor( const GpuExportIdentity &current, QString *why ) const
+namespace {
+
+/* "M16-1327/M16-1327_000086.dng" -> clip "M16-1327", frame 86; false when no frame number can be parsed. */
+bool parseFrameFromRelativeDng( const QString &rel, QString *clipOut, qint64 *frameOut )
 {
-    if( !passed( why ) ) return false;
-    if( !current.complete() )
-    {
-        if( why ) *why = QStringLiteral("this machine has no usable NVIDIA GPU and CUDA backend");
-        return false;
-    }
-    if( !identity.complete() || identity != current )
-    {
-        if( why )
-        {
-            if( !identity.complete() ) *why = QStringLiteral("the saved GPU export proof has an invalid or incomplete machine identity");
-            else if( identity.appSha256 != current.appSha256 ) *why = QStringLiteral("MLV App was updated since the GPU export was verified");
-            else if( identity.reconDllSha256 != current.reconDllSha256 ) *why = QStringLiteral("the CUDA backend changed since the GPU export was verified");
-            else if( identity.gpuUuid != current.gpuUuid || identity.gpuName != current.gpuName )
-                *why = QStringLiteral("the GPU changed since the GPU export was verified");
-            else if( identity.driverVersion != current.driverVersion )
-                *why = QStringLiteral("the GPU driver changed since the GPU export was verified");
-            else if( identity.cudaVisibleDevices != current.cudaVisibleDevices )
-                *why = QStringLiteral("CUDA_VISIBLE_DEVICES changed since the GPU export was verified");
-            else
-                *why = QStringLiteral("CUDA_DEVICE_ORDER changed since the GPU export was verified");
-        }
-        return false;
-    }
-    if( why ) why->clear();
+    const int slash = rel.indexOf( QLatin1Char('/') );
+    if( clipOut ) *clipOut = slash > 0 ? rel.left( slash ) : QString();
+    if( !rel.endsWith( QLatin1String(".dng"), Qt::CaseInsensitive ) ) return false;
+    const QString base = QFileInfo( rel ).completeBaseName();
+    int end = base.size();
+    int start = end;
+    while( start > 0 && base.at( start - 1 ).isDigit() ) --start;
+    if( start == end || end - start > 12 ) return false;
+    bool ok = false;
+    const qint64 frame = base.mid( start, end - start ).toLongLong( &ok );
+    if( !ok ) return false;
+    if( frameOut ) *frameOut = frame;
     return true;
+}
+
+QString appVersionText()
+{
+    const QString v = QCoreApplication::applicationVersion();
+    if( !v.isEmpty() ) return v;
+#if defined( VERSION_MAJOR ) && defined( VERSION_MINOR )
+    return QStringLiteral("%1.%2").arg( VERSION_MAJOR ).arg( VERSION_MINOR );
+#else
+    return QStringLiteral("unknown");
+#endif
+}
+
+QString orUnknown( const QString &s )
+{
+    return s.trimmed().isEmpty() ? QStringLiteral("unknown") : s;
+}
+
+} // namespace
+
+QString GpuExportProof::defectReport() const
+{
+    /* Group every listed path by its clip folder, keeping the clip order of the job (then any other folder). */
+    struct ClipLines
+    {
+        QList<qint64> frames;
+        QStringList differing;
+        QStringList unparsed;
+        QStringList missing;
+        QStringList extra;
+    };
+    QStringList order;
+    QHash<QString, ClipLines> byClip;
+    auto clipOf = [&]( const QString &rel ) {
+        const int slash = rel.indexOf( QLatin1Char('/') );
+        const QString clip = slash > 0 ? rel.left( slash ) : QStringLiteral("(job folder)");
+        if( !order.contains( clip ) ) order << clip;
+        return clip;
+    };
+    for( const QString &c : expectedClips )
+        if( !order.contains( c ) ) order << c;
+    for( const QString &rel : mismatched )
+    {
+        ClipLines &l = byClip[clipOf( rel )];
+        l.differing << rel;
+        qint64 frame = 0;
+        if( parseFrameFromRelativeDng( rel, nullptr, &frame ) ) l.frames << frame;
+        else l.unparsed << rel;
+    }
+    for( const QString &rel : missingInGpu ) byClip[clipOf( rel )].missing << rel;
+    for( const QString &rel : extraInGpu ) byClip[clipOf( rel )].extra << rel;
+
+    QStringList out;
+    out << QStringLiteral("MLV App GPU/CPU CinemaDNG export compare");
+    out << QStringLiteral("Job: %1").arg( orUnknown( jobName ) );
+    out << QStringLiteral("Created: %1").arg( orUnknown( createdUtc ) );
+    out << QStringLiteral("Files compared: %1 (%2 CinemaDNG), GPU frames: %3")
+               .arg( filesCompared ).arg( dngFilesCompared ).arg( gpuFramesTotal() );
+    out << QStringLiteral("Differing files: %1").arg( mismatchedCount );
+    out << QStringLiteral("Missing in GPU export: %1").arg( missingInGpuCount );
+    out << QStringLiteral("Only in GPU export: %1").arg( extraInGpuCount );
+    if( partial ) out << QStringLiteral("PARTIAL: %1").arg( partialReason ); /* adversary 14b07074 A3 */
+    if( !comparisonError.isEmpty() ) out << QStringLiteral("Note: %1").arg( comparisonError );
+    for( const QString &clip : order )
+    {
+        if( !byClip.contains( clip ) ) continue;
+        ClipLines l = byClip.value( clip );
+        std::sort( l.frames.begin(), l.frames.end() );
+        out << QString();
+        out << QStringLiteral("Clip %1").arg( clip );
+        if( !l.frames.isEmpty() )
+        {
+            QStringList nums;
+            for( qint64 f : l.frames ) nums << QString::number( f );
+            out << QStringLiteral("  frames: %1").arg( nums.join( QStringLiteral(", ") ) );
+        }
+        for( const QString &rel : l.differing ) out << QStringLiteral("  differs: %1").arg( rel );
+        for( const QString &rel : l.missing ) out << QStringLiteral("  missing in GPU export: %1").arg( rel );
+        for( const QString &rel : l.extra ) out << QStringLiteral("  only in GPU export: %1").arg( rel );
+    }
+    const qint64 unlisted = ( mismatchedCount - mismatched.size() ) + ( missingInGpuCount - missingInGpu.size() )
+                          + ( extraInGpuCount - extraInGpu.size() );
+    if( unlisted > 0 ) out << QString() << QStringLiteral("(%1 more not listed)").arg( unlisted );
+    out << QString();
+    out << QStringLiteral("GPU: %1 (%2)").arg( orUnknown( identity.gpuName ), orUnknown( identity.gpuUuid ) );
+    out << QStringLiteral("Driver: %1").arg( orUnknown( identity.driverVersion ) );
+    out << QStringLiteral("App version: %1").arg( appVersionText() );
+    out << QStringLiteral("App SHA-256: %1").arg( orUnknown( identity.appSha256 ) );
+    out << QStringLiteral("CUDA backend: %1").arg( orUnknown( identity.reconDllPath ) );
+    out << QStringLiteral("CUDA backend SHA-256: %1").arg( orUnknown( identity.reconDllSha256 ) );
+    if( !identity.cudaVisibleDevices.isEmpty() )
+        out << QStringLiteral("CUDA_VISIBLE_DEVICES: %1").arg( identity.cudaVisibleDevices );
+    if( !identity.cudaDeviceOrder.isEmpty() )
+        out << QStringLiteral("CUDA_DEVICE_ORDER: %1").arg( identity.cudaDeviceOrder );
+    return out.join( QLatin1Char('\n') ) + QLatin1Char('\n');
+}
+
+QString GpuExportProof::deltaSummary() const
+{
+    QStringList order;
+    QHash<QString, QList<qint64>> frames;
+    for( const QStringList *list : { &mismatched, &missingInGpu, &extraInGpu } )
+    {
+        for( const QString &rel : *list )
+        {
+            QString clip;
+            qint64 frame = 0;
+            const bool hasFrame = parseFrameFromRelativeDng( rel, &clip, &frame );
+            if( clip.isEmpty() ) clip = QStringLiteral("(job folder)");
+            if( !order.contains( clip ) ) order << clip;
+            QList<qint64> &f = frames[clip];
+            if( hasFrame && !f.contains( frame ) ) f << frame;
+        }
+    }
+    QStringList parts;
+    for( const QString &clip : order )
+    {
+        QList<qint64> f = frames.value( clip );
+        std::sort( f.begin(), f.end() );
+        QStringList nums;
+        for( qint64 n : f ) nums << QString::number( n );
+        parts << ( nums.isEmpty() ? QStringLiteral("clip %1").arg( clip )
+                                  : QStringLiteral("clip %1, frames %2").arg( clip, nums.join( QStringLiteral(", ") ) ) );
+    }
+    return parts.join( QStringLiteral("; ") );
 }
 
 QJsonObject GpuExportProof::toJson() const
@@ -796,6 +975,11 @@ QJsonObject GpuExportProof::toJson() const
     o.insert( QStringLiteral("extraInGpu"), QJsonArray::fromStringList( extraInGpu ) );
     if( !comparisonError.isEmpty() )
         o.insert( QStringLiteral("comparisonError"), comparisonError );
+    if( partial )
+    {
+        o.insert( QStringLiteral("partial"), true );
+        o.insert( QStringLiteral("partialReason"), partialReason );
+    }
     QJsonArray clipArray;
     for( const GpuExportProofClip &c : clips )
     {
@@ -818,8 +1002,7 @@ QJsonObject GpuExportProof::toJson() const
 
 bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QString *error )
 {
-    /* Trust boundary: gpu-export-proof.json is an accidental-mismatch / staleness gate stored in the
-     * user-owned batch directory (same trust boundary as QSettings / MLVAPP_GPU_EXPORT_TRUSTED).
+    /* A compare report read back from the user-owned batch directory (it gates nothing).
      * Every required structural field, counter, diagnostic array, and clip count must be strictly valid. */
     const QJsonValue schemaVal = o.value( QStringLiteral("schema") );
     if( !schemaVal.isString() || schemaVal.toString() != QLatin1String( kSchema ) )
@@ -866,6 +1049,18 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
             return false;
         }
         p.comparisonError = errVal.toString();
+    }
+    /* adversary 14b07074 A3: optional; when present "partial" is a bool and a true one carries its reason. */
+    if( o.contains( QStringLiteral("partial") ) )
+    {
+        const QJsonValue reasonVal = o.value( QStringLiteral("partialReason") );
+        if( !readBoolStrict( o, QStringLiteral("partial"), &p.partial )
+         || ( p.partial && ( !reasonVal.isString() || reasonVal.toString().trimmed().isEmpty() ) ) )
+        {
+            if( error ) *error = QStringLiteral("proof file has a malformed partial flag or no partialReason");
+            return false;
+        }
+        p.partialReason = reasonVal.toString();
     }
     if( !readStringArrayStrict( o, QStringLiteral("mismatched"), &p.mismatched )
      || !readStringArrayStrict( o, QStringLiteral("missingInGpu"), &p.missingInGpu )
@@ -944,26 +1139,11 @@ bool GpuExportProof::save( const QString &path, QString *error ) const
         if( error ) *error = QStringLiteral("cannot write %1").arg( path );
         return false;
     }
-    /* Clear any persistent revocation marker only when a new passing proof successfully persists. */
-    if( passed() )
-    {
-        QString clearErr;
-        if( !gpu_export_proof::clearRevocationMarker( path, &clearErr ) )
-        {
-            if( error ) *error = clearErr.isEmpty() ? QStringLiteral("cannot clear proof revocation marker") : clearErr;
-            return false;
-        }
-    }
     return true;
 }
 
 bool GpuExportProof::load( const QString &path, GpuExportProof *out, QString *error )
 {
-    if( gpu_export_proof::isRevoked( path ) )
-    {
-        if( error ) *error = QStringLiteral("GPU export proof was revoked after a failed verification");
-        return false;
-    }
     if( gpu_export_proof::hasLinkedAncestorOrSelf( path ) )
     {
         if( error ) *error = QStringLiteral("proof file %1 crosses a symlink or reparse point").arg( path );
@@ -1236,6 +1416,16 @@ void GpuExportProof::addGpuEvent( const QJsonObject &event )
 
 namespace gpu_export_proof {
 
+bool exactJsonInteger( const QJsonValue &value, qint64 *out )
+{
+    if( !value.isDouble() ) return false;
+    const double d = value.toDouble();
+    /* Strict bounds: 2^53 + 1 already reads back as 2^53, so +-2^53 does not name one integer. Also refuses NaN. */
+    if( !( d > -9007199254740992.0 && d < 9007199254740992.0 ) || std::floor( d ) != d ) return false;
+    if( out ) *out = static_cast<qint64>( d );
+    return true;
+}
+
 bool isValidSha256Hex( const QString &hex )
 {
     if( hex.size() != 64 ) return false;
@@ -1482,129 +1672,6 @@ bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
         "or CUDA_DEVICE_ORDER=PCI_BUS_ID to verify GPU export." ) );
 }
 
-static QString revocationSettingsKey( const QString &proofPath )
-{
-    const QFileInfo fi( proofPath );
-    const QString canonicalDir = fi.dir().canonicalPath();
-    const QString normPath = canonicalDir.isEmpty()
-        ? QDir::cleanPath( fi.absoluteFilePath() )
-        : QDir::cleanPath( QDir( canonicalDir ).filePath( fi.fileName() ) );
-#ifdef Q_OS_WIN
-    const QByteArray keyBytes = normPath.toLower().toUtf8();
-#else
-    const QByteArray keyBytes = normPath.toUtf8();
-#endif
-    const QByteArray digest = QCryptographicHash::hash( keyBytes, QCryptographicHash::Sha256 ).toHex();
-    return QStringLiteral("batchQueue/gpuProofRevoked/%1").arg( QString::fromLatin1( digest ) );
-}
-
-QString revocationMarkerPath( const QString &proofPath )
-{
-    return proofPath.isEmpty() ? QString() : ( proofPath + QStringLiteral(".revoked") );
-}
-
-bool isRevoked( const QString &proofPath )
-{
-    if( proofPath.isEmpty() ) return false;
-    const QString marker = revocationMarkerPath( proofPath );
-    if( hasLinkedAncestorOrSelf( marker ) || QFileInfo::exists( marker ) )
-        return true;
-    auto settings = automation_settings::openAppSettings();
-    return settings && settings->contains( revocationSettingsKey( proofPath ) );
-}
-
-bool writeRevocationMarker( const QString &proofPath, const QString &reason, QString *error )
-{
-    if( proofPath.isEmpty() )
-    {
-        if( error ) *error = QStringLiteral("invalid revocation marker path");
-        return false;
-    }
-    /* Secondary persistent revocation in QSettings (keyed by canonical proof path) guarantees lockout
-     * persists across restarts even when the proof directory itself is read-only or unwritable. */
-    bool settingsOk = false;
-    {
-        auto settings = automation_settings::openAppSettings();
-        if( settings )
-        {
-            settings->setValue( revocationSettingsKey( proofPath ),
-                                reason.isEmpty() ? QStringLiteral("revoked") : reason );
-            settings->sync();
-            settingsOk = ( settings->status() == QSettings::NoError );
-        }
-    }
-
-    bool fileOk = false;
-    QString fileErr;
-    const QString marker = revocationMarkerPath( proofPath );
-    if( hasLinkedAncestorOrSelf( marker ) )
-    {
-        fileErr = QStringLiteral("refused link at revocation marker path %1").arg( marker );
-    }
-    else
-    {
-        const QString parentDir = QFileInfo( marker ).absolutePath();
-        if( hasLinkedAncestorOrSelf( parentDir ) )
-        {
-            fileErr = QStringLiteral("refused link at revocation marker parent directory %1").arg( parentDir );
-        }
-        else
-        {
-            QDir().mkpath( parentDir );
-            QJsonObject o;
-            o.insert( QStringLiteral("revoked"), true );
-            o.insert( QStringLiteral("reason"), reason );
-            fileOk = writeAtomically( marker, QJsonDocument( o ).toJson( QJsonDocument::Compact ) );
-            if( !fileOk ) fileErr = QStringLiteral("could not write %1").arg( marker );
-        }
-    }
-
-    if( !fileOk && !settingsOk )
-    {
-        if( error ) *error = fileErr.isEmpty() ? QStringLiteral("could not persist proof revocation") : fileErr;
-        return false;
-    }
-    return true;
-}
-
-bool clearRevocationMarker( const QString &proofPath, QString *error )
-{
-    if( proofPath.isEmpty() ) return true;
-    bool fileOk = true;
-    const QString marker = revocationMarkerPath( proofPath );
-    if( hasLinkedAncestorOrSelf( marker ) )
-    {
-        if( error ) *error = QStringLiteral("refused link at revocation marker %1").arg( marker );
-        fileOk = false;
-    }
-    else if( QFileInfo::exists( marker ) )
-    {
-        if( !QFile::remove( marker ) && QFileInfo::exists( marker ) )
-        {
-            if( error ) *error = QStringLiteral("could not remove revocation marker %1").arg( marker );
-            fileOk = false;
-        }
-    }
-    if( !fileOk ) return false;
-
-    auto settings = automation_settings::openAppSettings();
-    if( settings )
-    {
-        const QString key = revocationSettingsKey( proofPath );
-        if( settings->contains( key ) )
-        {
-            settings->remove( key );
-            settings->sync();
-            if( settings->status() != QSettings::NoError )
-            {
-                if( error ) *error = QStringLiteral("could not clear proof revocation in settings");
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 QString reconDllPath( const QString &appPath )
 {
     /* Relative override paths resolve against the executable's directory, matching BatchWorkerPool's
@@ -1725,13 +1792,176 @@ GpuExportIdentity currentIdentity( const QString &appPath )
     id.appSha256 = fileSha256( appPath );
     id.reconDllPath = reconDllPath( appPath );
     id.reconDllSha256 = fileSha256( id.reconDllPath );
-    if( !queryNvidiaSmiIdentity( &id ) )
+    if( !queryNvidiaSmiIdentity( &id, &id.gpuError ) )
     {
         id.gpuUuid.clear();
         id.gpuName.clear();
         id.driverVersion.clear();
     }
     return id;
+}
+
+} // namespace gpu_export_proof
+
+namespace gpu_export_dev_proof {
+
+/* Flip to true ONLY in the commit that records a passing docs/receipts/gpu-export-dev-proof.json
+ * ("status":"passed"); DevProofReceiptIsRecordedAndPassing fails if the two disagree. */
+constexpr bool kRecorded = false;
+/* adversary 14b07074 A4: flipped together with kRecorded: the recorded receipt's sourceCommit and evidencePacketSha256.
+ * Empty while the receipt is pending, so no receipt validates against this build. */
+constexpr const char *kRecordedSourceCommit = "";
+constexpr const char *kRecordedEvidencePacketSha256 = "";
+
+bool recorded()
+{
+    return kRecorded;
+}
+
+const char *receiptPath()
+{
+    return "docs/receipts/gpu-export-dev-proof.json";
+}
+
+QStringList requiredDevTests()
+{
+    /* The GPU byte-exact tests (they skip without MLVAPP_GPU_EXPORT_TEST_DLL, so a skip proves nothing). */
+    return QStringList()
+        << QStringLiteral("DualIsoPipeline.GpuExportCudaBackendIsByteExactForCompressedAndUncompressedDng")
+        << QStringLiteral("DualIsoPipeline.GpuExportTrustedCudaBackendIsByteExactForCompressedAndUncompressedDng")
+        << QStringLiteral("DualIsoPipeline.GpuExportParityMatrixIsByteExactAcrossEligibleConfigs")
+        << QStringLiteral("DualIsoGpuAmazeExport.GpuExportAmazeParityMatrixIsByteExact");
+}
+
+ReceiptBinding compiledBinding()
+{
+    ReceiptBinding b;
+    b.sourceCommit = QString::fromLatin1( kRecordedSourceCommit );
+    b.evidencePacketSha256 = QString::fromLatin1( kRecordedEvidencePacketSha256 );
+    b.requiredTests = requiredDevTests();
+    return b;
+}
+
+bool validateReceipt( const QJsonObject &o, QString *why )
+{
+    return validateReceiptAgainst( o, compiledBinding(), why );
+}
+
+bool validateReceiptAgainst( const QJsonObject &o, const ReceiptBinding &binding, QString *why )
+{
+    auto fail = [why]( const QString &reason ) {
+        if( why ) *why = reason;
+        return false;
+    };
+    auto text = [&o]( const char *key ) { return o.value( QLatin1String( key ) ).toString().trimmed(); };
+    auto isText = [&o]( const char *key ) {
+        const QJsonValue v = o.value( QLatin1String( key ) );
+        return v.isString() && !v.toString().trimmed().isEmpty();
+    };
+    auto nonZeroSha = [&o]( const char *key ) {
+        const QString h = o.value( QLatin1String( key ) ).toString();
+        return gpu_export_proof::isValidSha256Hex( h ) && h != QString( 64, QLatin1Char('0') );
+    };
+    auto count = []( const QJsonObject &from, const char *key, qint64 *out ) {
+        return readExactInt64( from, QString::fromLatin1( key ), out );
+    };
+
+    if( o.value( QStringLiteral("schema") ).toString() != QLatin1String("mlvapp.gpu-export-dev-proof/1") )
+        return fail( QStringLiteral("unsupported dev proof schema") );
+    if( o.value( QStringLiteral("status") ).toString() != QLatin1String("passed") )
+        return fail( QStringLiteral("dev proof status is '%1', not passed").arg( text( "status" ) ) );
+    for( const char *key : { "host", "gpuName", "driverVersion", "evidencePacket" } )
+        if( !isText( key ) ) return fail( QStringLiteral("dev proof field %1 is missing or blank").arg( QLatin1String( key ) ) );
+    const QString commit = o.value( QStringLiteral("sourceCommit") ).toString();
+    bool commitHex = commit.size() == 40;
+    for( const QChar c : commit )
+        if( !( ( c >= QLatin1Char('0') && c <= QLatin1Char('9') ) || ( c >= QLatin1Char('a') && c <= QLatin1Char('f') ) ) ) commitHex = false;
+    if( !commitHex ) return fail( QStringLiteral("dev proof sourceCommit is not a 40-hex commit") );
+    for( const char *key : { "appSha256", "reconDllSha256", "evidencePacketSha256" } )
+        if( !nonZeroSha( key ) ) return fail( QStringLiteral("dev proof field %1 is not a SHA-256").arg( QLatin1String( key ) ) );
+    /* adversary 14b07074 A4: bound to the build. An empty binding (a pending receipt) admits no receipt. */
+    if( binding.sourceCommit.isEmpty() || binding.evidencePacketSha256.isEmpty() || binding.requiredTests.isEmpty() )
+        return fail( QStringLiteral("this build binds no dev proof receipt (kRecorded is false)") );
+    if( commit != binding.sourceCommit )
+        return fail( QStringLiteral("dev proof sourceCommit %1 is not the commit this build records (%2)")
+                         .arg( commit, binding.sourceCommit ) );
+    if( o.value( QStringLiteral("evidencePacketSha256") ).toString() != binding.evidencePacketSha256 )
+        return fail( QStringLiteral("dev proof evidencePacketSha256 is not the packet this build records") );
+    {
+        /* adversary ad126a4c A4: the packet is committed beside the receipt (docs/receipts/...), so the activation test
+         * (DevProofReceiptIsRecordedAndPassing) opens it and matches its SHA-256; an absolute, parent-relative or
+         * out-of-repo path is evidence nothing can open. */
+        const QString packet = o.value( QStringLiteral("evidencePacket") ).toString().trimmed();
+        if( !packet.startsWith( QLatin1String("docs/receipts/") ) || packet.contains( QLatin1Char('\\') )
+         || packet.contains( QLatin1Char(':') ) || packet.split( QLatin1Char('/') ).contains( QStringLiteral("..") )
+         || QDir::cleanPath( packet ) != packet )
+            return fail( QStringLiteral("dev proof evidencePacket %1 is not a repo path under docs/receipts/").arg( packet ) );
+    }
+    {
+        /* A UTC time with its zone: "Z" or "+hh:mm" / "-hh:mm". A bare local time means nothing on another machine. */
+        const QString created = o.value( QStringLiteral("createdUtc") ).toString().trimmed();
+        const QDateTime when = QDateTime::fromString( created, Qt::ISODate );
+        const bool zoned = created.endsWith( QLatin1Char('Z') )
+                        || ( created.size() > 6 && ( created.at( created.size() - 6 ) == QLatin1Char('+')
+                                                  || created.at( created.size() - 6 ) == QLatin1Char('-') )
+                             && created.at( created.size() - 3 ) == QLatin1Char(':') );
+        if( !when.isValid() || !zoned || when.timeSpec() == Qt::LocalTime )
+            return fail( QStringLiteral("dev proof createdUtc is not an ISO date with a time zone (Z or +hh:mm)") );
+    }
+
+    const QJsonValue testsVal = o.value( QStringLiteral("tests") );
+    if( !testsVal.isArray() || testsVal.toArray().isEmpty() ) return fail( QStringLiteral("dev proof lists no tests") );
+    qint64 passedTotal = 0;
+    QSet<QString> provenTests;
+    for( const QJsonValue &t : testsVal.toArray() )
+    {
+        const QJsonObject to = t.toObject();
+        qint64 passed = -1, skipped = -1, failed = -1;
+        /* adversary 14b07074 A4: the failed counter is required (missing = invalid), like passed and skipped. */
+        if( !t.isObject() || to.value( QStringLiteral("name") ).toString().trimmed().isEmpty()
+         || !count( to, "passed", &passed ) || !count( to, "skipped", &skipped ) || !count( to, "failed", &failed )
+         || passed < 0 || skipped < 0 || failed != 0 )
+            return fail( QStringLiteral("dev proof test entry is malformed, lacks a failed counter, or has failures") );
+        if( !checkedAddInt64( passedTotal, passed, &passedTotal ) ) return fail( QStringLiteral("dev proof test counts overflow") );
+        if( passed > 0 && skipped == 0 ) provenTests.insert( to.value( QStringLiteral("name") ).toString().trimmed() );
+    }
+    if( passedTotal <= 0 ) return fail( QStringLiteral("dev proof tests passed nothing") );
+    for( const QString &name : binding.requiredTests )
+        if( !provenTests.contains( name ) )
+            return fail( QStringLiteral("dev proof does not show %1 passed with nothing skipped").arg( name ) );
+
+    qint64 files = 0, pairs = 0, gpuFrames = 0, mismatched = -1;
+    if( !count( o, "filesCompared", &files ) || !count( o, "dngPairsMatched", &pairs )
+     || !count( o, "gpuReplacedFrames", &gpuFrames ) || !count( o, "mismatched", &mismatched ) )
+        return fail( QStringLiteral("dev proof counts are missing or not whole numbers") );
+    if( mismatched != 0 ) return fail( QStringLiteral("dev proof has %1 mismatched file(s)").arg( mismatched ) );
+    if( files <= 0 || pairs <= 0 || gpuFrames <= 0 ) return fail( QStringLiteral("dev proof compared nothing on the GPU") );
+    if( pairs > files || gpuFrames > pairs )
+        return fail( QStringLiteral("dev proof counts contradict (files %1, DNG pairs %2, GPU frames %3)")
+                         .arg( files ).arg( pairs ).arg( gpuFrames ) );
+    if( why ) why->clear();
+    return true;
+}
+
+} // namespace gpu_export_dev_proof
+
+namespace gpu_export_proof {
+
+bool exportBackendSelectorUsable( QString *why )
+{
+    const char *names[] = { "MLVAPP_GPU_EXPORT_BACKEND", "MLVAPP_GPU_RECON_BACKEND" };
+    for( const char *name : names )
+    {
+        const QByteArray value = qgetenv( name );
+        if( value.isEmpty() ) continue; /* the loader skips an unset or empty variable */
+        if( value == "cuda" ) break;
+        if( why )
+            *why = QStringLiteral("%1=%2 selects a backend the CUDA DLL does not accept (it takes exactly \"cuda\")")
+                       .arg( QLatin1String( name ), QString::fromLocal8Bit( value ) );
+        return false;
+    }
+    if( why ) why->clear();
+    return true;
 }
 
 } // namespace gpu_export_proof
