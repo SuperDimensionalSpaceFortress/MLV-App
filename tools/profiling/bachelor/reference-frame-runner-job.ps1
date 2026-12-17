@@ -202,8 +202,10 @@ if ([string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildM
 }
 if (-not $referenceFrameIsChild) {
     $callerDefaults = $PSDefaultParameterValues
-    if ($callerDefaults -is [System.Collections.IDictionary] -and -not ($callerDefaults['Disabled'] -is [bool] -and $callerDefaults['Disabled'])) {
-        $scriptNames = @([IO.Path]::GetFileName($PSCommandPath), $PSCommandPath)
+    # read as the binder reads it (adversary pass-18 on 64279fce): A3, any TRUE Disabled value (1, 'x', $true) turns every default off, so none is refused then;
+    # A2, a key may name the command by the name it was invoked with (an alias of this script), so that name is matched too
+    if ($callerDefaults -is [System.Collections.IDictionary] -and -not [System.Management.Automation.LanguagePrimitives]::IsTrue($callerDefaults['Disabled'])) {
+        $scriptNames = @([IO.Path]::GetFileName($PSCommandPath), $PSCommandPath, [string]$MyInvocation.InvocationName)
         foreach ($defaultKey in @($callerDefaults.Keys)) {
             $defaultText = [string]$defaultKey
             $defaultColon = $defaultText.LastIndexOf(':')
@@ -221,6 +223,7 @@ if (-not $referenceFrameIsChild) {
         }
     }
     $childExit = -1
+    $childStarted = $false
     $childStdout = ''
     $childStderr = ''
     try {
@@ -230,6 +233,14 @@ if (-not $referenceFrameIsChild) {
         $childStart.ArgumentList.Add($PSCommandPath)
         # every parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes exactly);
         # an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on
+        # THE CHILD WRITES A STAGING FILE, NEVER -OutFile (adversary pass-18 A1 on 64279fce): a child running other code (A5 below) wrote the requested job before
+        # the session refused it. The child is handed a fresh staging name beside the job (-OutFile's full path from the caller's location, plus a random
+        # .<guid>.staging), and the job's public path in MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE for its RESULT line and result object; only a VERIFIED
+        # record moves the staging file onto -OutFile (one rename, replacing a file already there as the generator always has). Other code leaves at most that
+        # staging file, never the requested job.
+        $callerLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        $finalOutFile = [IO.Path]::GetFullPath([string]$OutFile, $callerLocation)
+        $stagingOutFile = $finalOutFile + '.' + [Guid]::NewGuid().ToString('N') + '.staging'
         foreach ($name in $referenceFrameParameters) {
             if (-not $PSBoundParameters.ContainsKey($name)) { continue }
             $value = $PSBoundParameters[$name]
@@ -238,10 +249,12 @@ if (-not $referenceFrameIsChild) {
                 continue
             }
             $valueText = if ($value -is [int]) { $value.ToString([Globalization.CultureInfo]::InvariantCulture) } else { [string]$value }
+            if ([string]::Equals($name, 'OutFile', [StringComparison]::Ordinal)) { $valueText = $stagingOutFile }
             if ($valueText.Length -eq 0) { $childStart.ArgumentList.Add("-$name"); $childStart.ArgumentList.Add('') } else { $childStart.ArgumentList.Add("-${name}:$valueText") }
         }
         $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256
-        $childStart.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        $childStart.Environment['MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE'] = [string]$OutFile
+        $childStart.WorkingDirectory = $callerLocation
         $childStart.UseShellExecute = $false
         $childStart.CreateNoWindow = $true
         $childStart.RedirectStandardInput = $true
@@ -250,6 +263,7 @@ if (-not $referenceFrameIsChild) {
         $childStart.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
         $childStart.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
         $childProcess = [System.Diagnostics.Process]::Start($childStart)
+        $childStarted = $true
         try {
             $childProcess.StandardInput.Close()
             $childStderrRead = $childProcess.StandardError.ReadToEndAsync()
@@ -259,6 +273,12 @@ if (-not $referenceFrameIsChild) {
             $childExit = $childProcess.ExitCode
         } finally { $childProcess.Dispose() }
     } catch { $childExit = -1 }
+    # a child that could not be started (adversary pass-18 A5 on 64279fce: the caller's location removed just before the start; any failure before it, such as an
+    # -OutFile that is no path) is a typed refusal, and nothing was written
+    if (-not $childStarted) {
+        'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHILD_UNSTARTABLE'
+        exit 21
+    }
     $childRefused = $null
     $childEmitted = $null
     foreach ($childLine in $childStdout.Split("`n")) {
@@ -301,6 +321,13 @@ if (-not $referenceFrameIsChild) {
             } finally { $childDocument.Dispose() }
         } catch { $childLineOut = $null }
         if ($childLineOut -is [string] -and $childLineOut.StartsWith('RESULT=REFERENCE_FRAME_JOB_EMITTED ', [StringComparison]::Ordinal)) {
+            # the verified job moves onto -OutFile (header of the staging name above); a move that fails is a typed refusal
+            $childPublished = $false
+            try { [IO.File]::Move($stagingOutFile, $finalOutFile, $true); $childPublished = $true } catch { $childPublished = $false }
+            if (-not $childPublished) {
+                'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED'
+                exit 21
+            }
             $childLineOut
             $childObjectOut
             exit 0
@@ -315,8 +342,12 @@ if (-not $referenceFrameIsChild) {
     if ($childToken.Length -eq 0) { $childToken = 'REFERENCE_FRAME_GENERATOR_FAILED' }
     throw "$childToken the generator's isolated run failed untyped (exit $childExit)"
 }
-# the child: the marker is not passed on to anything it starts
+# the child: the marker is not passed on to anything it starts. -OutFile is the session's staging name; the job's public path (for the RESULT line and the
+# result object) is the one the session handed over, or -OutFile itself for a direct run
 [Environment]::SetEnvironmentVariable($referenceFrameChildMarker, [NullString]::Value)
+$referenceFramePublicOutFile = [Environment]::GetEnvironmentVariable('MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE')
+if ([string]::IsNullOrEmpty($referenceFramePublicOutFile)) { $referenceFramePublicOutFile = $OutFile }
+[Environment]::SetEnvironmentVariable('MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE', [NullString]::Value)
 # --- ISOLATION (end) ---
 
 $ErrorActionPreference = 'Stop'
@@ -1683,11 +1714,11 @@ $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } e
 # redirected stdout cannot change a character of either (the job path is in both); the caller's session emits the line and the object rebuilt from it
 $emittedRecord = [ordered]@{
     generator = $referenceFrameSelfSha256
-    line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
+    line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$referenceFramePublicOutFile"
     object = $null
 }
 $emittedRecord.object = [ordered]@{
-    jobFile = $OutFile
+    jobFile = $referenceFramePublicOutFile
     jobId = $jobId
     jobIdentitySha256 = $jobIdentitySha256
     sourceCommit = $SourceCommit
