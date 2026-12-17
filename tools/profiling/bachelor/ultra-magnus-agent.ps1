@@ -3412,7 +3412,10 @@ function Resolve-HeavySlotMode {
     elseif (Test-Path -LiteralPath $heavySlotModeFile -PathType Leaf) {
         $raw = $null
         try { $raw = ([System.IO.File]::ReadAllText($heavySlotModeFile)).Trim().ToLowerInvariant() } catch { $raw = "unreadable: $($_.Exception.Message)" }
-        if ($raw -ceq "lease" -or $raw -ceq "status") { $mode = $raw; $source = "file" }
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9 (adversary-80378a1c.json A1): the mode is the literal word, never the file's spelling: -ceq compares by
+        # culture and ignores U+00AD, U+200B, DEL, most C0 controls and the like, so "sta<U+00AD>tus" read as status and its spelling reached the mode-<mode> receipt
+        if ($raw -ceq "lease") { $mode = "lease"; $source = "file" }
+        elseif ($raw -ceq "status") { $mode = "status"; $source = "file" }
         else { $source = "default (heavy-slot-mode.txt ignored: '$(($raw -replace '[^\x20-\x7E]', '?'))')" }
     }
     $key = "$mode|$source"

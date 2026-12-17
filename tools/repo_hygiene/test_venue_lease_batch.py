@@ -2182,7 +2182,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                # r7 (adversary-453e83b8.json A1, A3; pass 10 A8): the writer's printable rule, the agent's number text, the whole-why rule, the endedUtc print
                " 'ConvertTo-AgentReceiptPrintable', 'Test-AgentNumberText', 'Test-AgentWhyText', 'Format-AgentEndedUtcText', 'Test-AgentWhyExact',"
                # r8 (adversary-35b95289.json A1, A4): the writer's culture and the regex built under it, the receipt's until as the agent prints it
-               " 'Get-AgentReceiptCulture', 'Test-AgentRegexMatch', 'Get-AgentReceiptUntilText', 'Get-JsonRawNumberMember') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Get-AgentReceiptCulture', 'Test-AgentRegexMatch', 'Get-AgentReceiptUntilText', 'Get-JsonRawNumberMember',"
+               # r9 (adversary-80378a1c.json A1): the mode end's reason as the agent spells it
+               " 'Test-AgentModeEndReason') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
@@ -3285,6 +3287,165 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 ex = got["exact"]["c" + rc]["c" + wc]
                 bad = [w for w, e in zip(whys, ex) if not e]
                 self.assertEqual(bad, [], f"runner culture {rc!r}, writer culture {wc!r}: {len(bad)} of {len(whys)} lines do not read back as their exact why")
+
+    # ---------------------------------------------------------------- r9: adversary-80378a1c.json (pass 18) A1, A2
+    def _r9_agent_mode_accepts(self, texts: list[str], cultures: list[str]) -> dict:
+        # the agent's Resolve-HeavySlotMode rule for heavy-slot-mode.txt, run in PowerShell under each culture: the text trimmed and lowercased (ToLowerInvariant), and
+        # whether it -ceq "status" (the comparison an agent before r9 accepted the file's spelling by, and kept it)
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "texts.json"
+        lf.write_text(json.dumps(texts), encoding="ascii")
+        script = (
+            f"$t = @([IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json); $out = [ordered]@{{ lowered = @(foreach ($x in $t) {{ [string]$x.Trim().ToLowerInvariant() }}) }}\n"
+            f"foreach ($cn in {', '.join(repr(c) for c in cultures)}) {{ [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($cn)\n"
+            "  $out[\"c$cn\"] = @(foreach ($x in $t) { [bool]($x.Trim().ToLowerInvariant() -ceq 'status') }) }\n"
+            "$out | ConvertTo-Json -Compress -Depth 4 -EscapeHandling EscapeNonAscii\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return json.loads(out.stdout)
+
+    def test_foreign_job_admit_r9_adv18_a1_a_mode_end_in_the_agents_spelling_is_evidence(self) -> None:
+        # adversary-80378a1c.json A1: heavy-slot-mode.txt holding "sta<U+00AD>tus" -ceq "status" under the agent's culture (PowerShell compares by culture and ignores
+        # U+00AD), an agent before r9 kept that spelling, and its mode end's receipt reads endReason "mode-sta?tus"; the runner refused the '?' and missed a genuine release.
+        # Rows: the adversary's input and the class either side of it (published default patterns: mix42 is gated).
+        ln = self._r6_line
+        rows = {
+            "a1_shy": (ln("mode-sta?tus", "job=mix42"), "LEASE_AGENT_ENDED"),
+            "a1_c01": (ln("mode-sta\u0001tus", "job=mix42"), "LEASE_AGENT_ENDED"),
+            "a1_lead_bom": (ln("mode-?status", "job=mix42"), "LEASE_AGENT_ENDED"),
+            "a1_trail_vs16": (ln("mode-status?", "job=mix42"), "LEASE_AGENT_ENDED"),
+            "a1_many": (ln("mode-?s\u001ft?a\u0000tus??", "job=mix42"), "LEASE_AGENT_ENDED"),
+            "param_status": (ln("mode-status", "job=mix42"), "LEASE_AGENT_ENDED"),
+            "param_case": (ln("mode-StAtUs", "job=mix42"), "LEASE_AGENT_ENDED"),
+            "light_job": (ln("mode-sta?tus", "job=venue-quiet-probe-x"), None),
+            "tab_not_ignored": (ln("mode-sta\ttus", "job=mix42"), None),
+            "vt_not_ignored": (ln("mode-sta\u000btus", "job=mix42"), None),
+            "nel_kept": (ln("mode-sta\u0085tus", "job=mix42"), None),
+            "upper_with_q": (ln("mode-STA?TUS", "job=mix42"), None),
+            "short": (ln("mode-sta?tu", "job=mix42"), None),
+            "extra": (ln("mode-sta?tusx", "job=mix42"), None),
+            "only_q": (ln("mode-??", "job=mix42"), None),
+            "empty_mode": (ln("mode-", "job=mix42"), None),
+            "lease_word": (ln("mode-lea?se", "job=mix42"), None),
+            "prefix_case": (ln("MODE-sta?tus", "job=mix42"), None),
+            "space": (ln("mode-sta tus", "job=mix42"), None),
+            "dotted_capital": (ln("mode-st\u0130tus", "job=mix42"), None),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r9_adv18_a1_the_mode_rule_is_the_agents_comparison_differential(self) -> None:
+        # A1 (FIX-ROUND-CLASS-SWEEP-1 item 4): generated heavy-slot-mode.txt texts (ignorable and non-ignorable characters in and around status, lease and other words). The
+        # exact oracle is the agent's OWN comparison run under en-US, tr-TR and invariant: (completeness) every text an agent before r9 accepted as status, printed as its
+        # writer prints the endReason, reads as a mode end; (soundness) every endReason the runner accepts has a text the agent accepts that prints to it (each '?' put back
+        # as U+00AD), and an all-ASCII endReason with no '?' is accepted exactly when the agent accepts that very text.
+        import random
+        rnd = random.Random(1806)
+        ign = ["\u00ad", "\u200b", "\u200d", "\ufeff", "\ufe0f", "\u0001", "\u0000", "\u001f", "\u007f", "\u000e"]
+        other = ["\t", "\u000b", " ", "?", "x", "S", "\u00e9", "\u0085", "\u2028", "\u0130", "\u212a"]
+        texts: list[str] = []
+        for _ in range(260):
+            word = list(rnd.choice(["status", "status", "status", "lease", "statu", "statuss"]))
+            for _ in range(rnd.randrange(0, 4)):
+                word.insert(rnd.randrange(0, len(word) + 1), rnd.choice(ign if rnd.random() < 0.75 else other))
+            texts.append(("  " if rnd.random() < 0.1 else "") + "".join(word) + ("\r\n" if rnd.random() < 0.2 else ""))
+        cultures = ["en-US", "tr-TR", ""]
+        acc = self._r9_agent_mode_accepts(texts, cultures)
+        for cn in cultures[1:]:
+            self.assertEqual(acc["c" + cn], acc["c" + cultures[0]], f"the agent's acceptance differs between en-US and {cn!r}")
+        accepted = acc["c" + cultures[0]]
+        self.assertGreater(sum(accepted), 60)
+        self.assertGreater(len(accepted) - sum(accepted), 60)
+        reasons = ["mode-" + self._r9_printable_oracle(lw) for lw in acc["lowered"]]
+        rows = {f"t{i}": self._r6_line(r, "job=mix42") for i, r in enumerate(reasons)}
+        got = self._r6_classes(rows)
+        # completeness
+        missed = [(texts[i], reasons[i]) for i in range(len(texts)) if accepted[i] and got[f"t{i}"] != "LEASE_AGENT_ENDED"]
+        self.assertEqual(missed, [], f"{len(missed)} genuine mode ends read as no evidence")
+        # soundness: a preimage of each accepted endReason, judged by the agent's own comparison
+        runner_ok = [got[f"t{i}"] == "LEASE_AGENT_ENDED" for i in range(len(texts))]
+        pre = [reasons[i][5:].replace("?", "\u00ad") for i in range(len(texts))]
+        pacc = self._r9_agent_mode_accepts(pre, cultures[:1])["c" + cultures[0]]
+        unsound = [(reasons[i], pre[i]) for i in range(len(texts)) if runner_ok[i] and not pacc[i]]
+        self.assertEqual(unsound, [], f"{len(unsound)} accepted endReasons no agent text prints to")
+        ascii_exact = [(texts[i], runner_ok[i], accepted[i]) for i in range(len(texts))
+                       if "?" not in reasons[i] and all(ord(c) < 0x7F for c in reasons[i]) and runner_ok[i] != accepted[i]]
+        self.assertEqual(ascii_exact, [], "an all-ASCII mode is accepted exactly when the agent accepts it")
+
+    def test_foreign_job_admit_r9_adv18_a1_the_agent_writes_the_literal_mode(self) -> None:
+        # A1 (agent side): Resolve-HeavySlotMode returns the literal word for a file the culture comparison accepts, so an r9 agent's receipt reads "mode-status"
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        texts = {"shy": "sta\u00adtus", "c01": "\u0001status\r\n", "lease_shy": "lea\u00adse", "plain": "status", "bad": "sta tus"}
+        tf = case / "texts.json"
+        tf.write_text(json.dumps(texts), encoding="ascii")
+        script = (
+            f"{ps_parse_source(agent)}\n"
+            "$fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Resolve-HeavySlotMode' }, $true); . ([scriptblock]::Create($fn.Extent.Text))\n"
+            "function Add-AgentLogLine { param($m) }\n"
+            f"$heavySlotModeFile = '{psq(case / 'heavy-slot-mode.txt')}'; $HeavySlotMode = 'lease'; $script:HeavySlotModeExplicit = $false\n"
+            f"$t = [IO.File]::ReadAllText('{psq(tf)}') | ConvertFrom-Json; $out = [ordered]@{{}}\n"
+            "foreach ($p in $t.PSObject.Properties) { [IO.File]::WriteAllText($heavySlotModeFile, [string]$p.Value, [Text.UTF8Encoding]::new($false)); $out[$p.Name] = [string](Resolve-HeavySlotMode) }\n"
+            "$out | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), {"shy": "status", "c01": "status", "lease_shy": "lease", "plain": "status", "bad": "lease"})
+
+    def test_foreign_job_admit_r9_adv18_a2_a_wrapper_gone_before_the_release_confirms_nothing(self) -> None:
+        # adversary-80378a1c.json A2: the wrapper had exited before Stop-QuietLease ran (releaseRc "not-needed", wrapperRc its exit code 1), so no release call and no
+        # process-tree stop happened, and the lease's holder may be a live child of that wrapper (Test-QuietLeaseOwnerPid admits one); the runner read the exit code as a
+        # completed release and moved the lease's end to the agent's endedUtc. Confirmed is the agent's own release call answering 0 and the wrapper's exit seen.
+        exited = "exited: lease request exited rc=1 after it was active: "
+        rows = {
+            "a2_lease_ended_not_needed": ("lease-ended", exited, "1", "not-needed"),
+            "a2_other_job_not_needed": ("other-job", "job=mix42", "0", "not-needed"),
+            "not_done": ("other-job", "job=mix42", "0", "not-done (timeout after 30 s)"),
+            "release_failed": ("other-job", "job=mix42", "0", "1"),
+            "release_padded": ("other-job", "job=mix42", "0", "0 "),
+            "release_000": ("other-job", "job=mix42", "0", "000"),
+            "release_number": ("other-job", "job=mix42", "0", 0),
+            "release_absent": ("other-job", "job=mix42", "0", None),
+            "ok": ("other-job", "job=mix42", "0", "0"),
+            "ok_lease_ended": ("lease-ended", exited, "1", "0"),
+        }
+        lines = {}
+        for k, (reason, why, wrc, rrc) in rows.items():
+            d = json.loads(self._r6_line(reason, why, wrapperRc=wrc, releaseRc=rrc))
+            if rrc is None:
+                d.pop("releaseRc")
+            lines[k] = json.dumps(d)
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
+        lf.write_text(json.dumps(lines), encoding="ascii")
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            "$script:logs = [Collections.Generic.List[string]]::new(); function LogBest([string]$m) { $script:logs.Add($m) }\n"
+            "$t0 = [DateTime]::SpecifyKind([DateTime]'2026-12-15T07:00:00', [DateTimeKind]::Utc); $AgentShare = 'X:\\none'; $out = [ordered]@{}\n"
+            f"$lines = [IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json\n"
+            "foreach ($p in $lines.PSObject.Properties) { $script:line = [string]$p.Value\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $r = $script:line | ConvertFrom-Json; [pscustomobject]@{ state = 'FOUND'; record = $r; records = @([pscustomobject]@{ record = $r; line = $script:line }); readUtc = $t0.AddMinutes(10); error = $null } }\n"
+            "  $script:leaseStartUtc = $t0; $script:leaseEnd = $t0.AddMinutes(30); $script:logs.Clear()\n"
+            "  $B = [pscustomobject]@{ batch = 1; leaseId = 'L1'; leaseEndUtc = $null; endReason = $null; endDetail = $null; legsAttempted = 0 }\n"
+            "  $Ae = Get-LeaseAgentEnd '0123456789ab' 'L1'\n"
+            "  if ($null -eq $Ae) { $out[$p.Name] = $null; continue }\n"
+            "  Set-BatchLeaseAgentEnded $B $Ae 'leg' 'tail' 'why'\n"
+            "  $out[$p.Name] = [ordered]@{ cls = $B.endReason; detail = $B.endDetail; log = ($script:logs -join '|'); end = $script:leaseEnd.ToString('o') } }\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        for k, (reason, _why, _wrc, _rrc) in rows.items():
+            with self.subTest(row=k):
+                g = got[k]
+                self.assertIsNotNone(g, f"{k}: the line is evidence of an agent end")
+                self.assertEqual(g["cls"], "FOREIGN_JOB_IN_LEASE" if reason == "other-job" else "LEASE_AGENT_ENDED", g)
+                if k.startswith("ok"):
+                    self.assertIn("release=confirmed", g["log"], g)
+                    self.assertTrue(g["end"].startswith("2026-12-15T07:06:00"), g)
+                else:
+                    self.assertIn("release=unconfirmed", g["log"], g)
+                    self.assertIn("release UNCONFIRMED", g["detail"], g)
+                    self.assertTrue(g["end"].startswith("2026-12-15T07:30:00"), g)
 
     def test_foreign_job_admit_r8_adv17_a3_a4_a5_each_value_is_one_the_batch_lease_writes(self) -> None:
         # adversary-35b95289.json A3: job-not-completed took any "pre-launch busy|holder-lost: <text>", and lease-ended took owner-mismatch and pending whys, which a batch

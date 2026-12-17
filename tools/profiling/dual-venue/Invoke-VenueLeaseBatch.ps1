@@ -2202,7 +2202,8 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     if (-not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
     # r4 (sol r3b A2/A4): the agent's reasons are short tokens (other-job, closed, demoted, mode-<mode>, ...); one with a space, a line break or another character none of
     # them has is no evidence
-    if ($Rec.endReason -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z') { return $null }
+    # r9 (adversary-80378a1c.json A1): but a mode end keeps the mode's spelling, which may hold the writer's '?' or a control character (Test-AgentModeEndReason)
+    if ($Rec.endReason -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -and -not (Test-AgentModeEndReason $Rec.endReason)) { return $null }
     # r6 pass 13 (adversary-bd83d992.json A1, A2): the why every check below reads, exact (Get-AgentReceiptWhy: the agent's lossless whyB64 when it wrote one, else the line's
     # why string as its text holds it); a why that is not one JSON string, or a whyB64 that does not decode to it, is no evidence
     $wr = Get-AgentReceiptWhy $Rec $Line
@@ -2273,7 +2274,7 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     elseif ([string]::Equals($r, 'closed', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why '' $ex
         $ok = ($null -ne $jid -and (Test-AgentCloseJobId $jid) -and (Test-AgentOwnBatchJobId $jid $Token))
-    } elseif ($r -cmatch '\Amode-(?i:status)\z') {
+    } elseif (Test-AgentModeEndReason $r) {
         $jid = Get-AgentReceiptJobId $why '' $ex
         $ok = ($null -ne $jid -and (Test-AgentGatedJobId $jid $Rec $Line))
     } elseif ([string]::Equals($r, 'close-queued', [StringComparison]::Ordinal)) {
@@ -2360,6 +2361,19 @@ function ConvertTo-AgentReceiptPrintable([string]$Text) {
     # to 'I' under tr-TR, the Kelvin sign U+212A to 'k') was kept, and the line's why ("job=M?X-render") never equalled the printable form of its whyB64 ("job=M<U+0130>X-render").
     # The writer's line holds '?' for each such character (its ASCII encoding writes one for any code unit its -replace kept), whatever its culture.
     $Text -creplace ('[^\x00-\x7E\x85' + [char]0x2028 + [char]0x2029 + ']'), '?'
+}
+
+function Test-AgentModeEndReason($Reason) {
+    # r9 (adversary-80378a1c.json A1): is <Reason> an endReason the agent writes for a mode end: "mode-$Mode" (Sync-LeaseBatchForJob, for a mode -ne "lease"). The mode
+    # is the -HeavySlotMode word as its ValidateSet took it (status in any ASCII case), or, from an agent that predates r9, heavy-slot-mode.txt's text trimmed and lowercased
+    # that -ceq "status" under the agent's culture: PowerShell's -ceq compares by culture, so the C0 controls other than TAB-CR, DEL and the non-ASCII characters that
+    # comparison ignores (U+00AD, U+200B, U+200D, U+FE0F, U+FEFF, ...) may stand anywhere in it, and the agent kept that spelling. The writer prints DEL and every
+    # non-ASCII character as '?' and hands a C0 control back through its \u escape, so "mode-sta?tus" and "mode-sta<U+0001>tus" are genuine. A '?' there is never the
+    # file's own '?' (-ceq does not ignore it). Compared ordinally (never -ceq, which would ignore those characters itself). An agent of r9 writes the literal word.
+    if ($Reason -isnot [string] -or -not $Reason.StartsWith('mode-', [StringComparison]::Ordinal)) { return $false }
+    $m = $Reason.Substring(5)
+    if ($m -cmatch '\A[Ss][Tt][Aa][Tt][Uu][Ss]\z') { return $true }
+    ($m -cmatch '\A[stau?\x00-\x08\x0E-\x1F]*\z') -and [string]::Equals(($m -creplace '[?\x00-\x08\x0E-\x1F]', ''), 'status', [StringComparison]::Ordinal)
 }
 
 function Test-AgentNumberText([string]$Text, [string]$Kind) {
@@ -2694,8 +2708,12 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # adversary-3bfddea5.json A8: a whole Int32 exit code, as Stop-QuietLease's $p.ExitCode writes it (\z: no trailing newline; TryParse: no 2147483648)
     $wrc = 0
     # r7 pass 15 (adversary-12aebb2e.json A4): and the writer's own text for it ([string]$Stop.rc: no "000", "-0" or "+0"), Test-AgentNumberText
+    # r9 (adversary-80378a1c.json A2): and the agent's own release call answered 0 (releaseRc "0": Stop-QuietLease's [string] of `lease release`'s rc). A wrapper that
+    # had exited BEFORE Stop-QuietLease ran gets no release call and no process-tree stop (releaseRc "not-needed", wrapperRc its exit code), and the lease's holder may
+    # be a live child of that wrapper (Test-QuietLeaseOwnerPid admits one), so its exit code is no evidence the slot was given back; neither is a release call that did
+    # not complete ("not-done (...)") or failed. Unconfirmed: the lease's end is not moved and the event says so
     $released = ($Ae.wrapperRc -is [string] -and $Ae.wrapperRc -cmatch '\A-?[0-9]{1,10}\z' -and [int]::TryParse($Ae.wrapperRc, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$wrc) -and
-        (Test-AgentNumberText $Ae.wrapperRc 'int'))
+        (Test-AgentNumberText $Ae.wrapperRc 'int') -and $Ae.releaseRc -is [string] -and [string]::Equals($Ae.releaseRc, '0', [StringComparison]::Ordinal))
     # r4 (sol r3b, pass 3 A5): the start floor applies to the RESULTING end, not to the candidate: an end an earlier on-lease result already set before the start (a host clock
     # stepped back) is raised to the start, so the recorded end never precedes the recorded start
     if ($released -and $null -ne $aeAt -and $null -ne $script:leaseEnd) {
