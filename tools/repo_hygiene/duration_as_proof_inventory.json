@@ -4630,7 +4630,7 @@
       "clock": "other",
       "justification": "CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 treeWaitBudgetMs: elapsedMs is the QElapsedTimer time already spent of one child's stopAndWaitAll wait; when none is spent the whole wait is left. Selects the remaining wait budget, never decides whether any stage ran.",
       "lines": [
-        440
+        485
       ]
     },
     {
@@ -4640,7 +4640,7 @@
       "clock": "other",
       "justification": "CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: processLeftMs is what is left of one child's stopAndWaitAll wait (treeWaitBudgetMs on its QElapsedTimer). A spent budget starts no process wait; the child then counts as finished only if QProcess already reports NotRunning. Selects whether a wait is started, fails closed, never proves that a stage ran.",
       "lines": [
-        115
+        134
       ]
     },
     {

@@ -95,12 +95,14 @@ public:
         }
     }
     /* r10 (adversary cb701453 A1): one census of a tree (trackMembers): takeCensus over read and hold, through
-     * censusOrLost (public for tests). */
+     * censusOrLost. read and hold reach takeCensus by reference (std::cref): a std::function made from a
+     * std::reference_wrapper never throws ([func.wrap.func.con]), so setting up a census copies nothing and allocates
+     * nothing, and an allocation that fails before anything is read can never lose the tree (public for tests). */
     template <typename Read, typename Hold>
     static bool censusOf( const Read &read, const Hold &hold, const std::function<bool()> &spent, QVector<quint32> &owed,
                           bool &censusLost )
     {
-        return censusOrLost( [&]() { return takeCensus( read, hold, spent, owed ); }, censusLost );
+        return censusOrLost( [&]() { return takeCensus( std::cref( read ), std::cref( hold ), spent, owed ); }, censusLost );
     }
     /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
@@ -123,7 +125,11 @@ public:
      * pid an attempt unites (a deadline met there ends the census as a late read does) and before owed is published.
      * r9 (adversary 58774617 A3): the census gives pids room for capacity before it asks spent() and calls read, so the
      * read's only setup is its own query buffer and collecting a list never allocates; a reserve that throws counts as a
-     * failed read. */
+     * failed read. r10 (adversary cb701453 A1): nothing it records after the read allocates either: the same setup gives
+     * owed (a late read's hand-over), the union and the undecided room for every pid the attempt may hold. Should the
+     * union still throw (no room was set up), the read's pids are handed to owed and the job is asked again; should
+     * recording the undecided throw, every pid of the attempt is already owed and the job is asked again. Only a hand-over
+     * that throws can drop a listed pid, and that alone is left to censusOrLost. */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
@@ -250,7 +256,9 @@ private:
      * active count, so nothing could prove it signaled. A query that fails once is asked again (r8). A pid that stays
      * undecided (its open denied for as long as its process object lives) holds the slot until a check decides it; an
      * exited process whose object is freed answers ERROR_INVALID_PARAMETER and is then Gone. A census whose own
-     * bookkeeping throws loses the tree the same way, whenever it runs (r9, censusOrLost). */
+     * bookkeeping throws loses the tree the same way, whenever it runs (r9, censusOrLost), but since r10 (adversary
+     * cb701453 A1) only one that may have dropped a listed pid: its setup copies nothing (censusOf) and an allocation
+     * that fails before or after the read is a read asked again (takeCensus). */
     static void killTree( Child &child, const std::function<bool()> &spent );
     static bool trackMembers( Child &child, const std::function<bool()> &spent );
     static bool treeAlive( const Child &child );
