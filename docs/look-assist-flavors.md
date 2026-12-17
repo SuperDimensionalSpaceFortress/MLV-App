@@ -252,15 +252,31 @@ pre-registered v3 candidates (with their C++ table gates printed). Each table is
 computes `T_ch[T_Y[c * 257]]` and divides by 257, rounding, and writes a Cinematic | v1 re-grade | v2 re-grade strip
 plus `regrade-metrics.json` with S, GA and MAD per tile. With `--v3-table` it adds a v3 column (four 960 px columns,
 `regrade-cinematic-v1-v2-v3.png`), the v3 metrics, `dSRatioV3OverV2` and the warm-cool lean change `dLean` of each
-re-grade; without it the outputs are byte-identical to before. Gradation is the last stage before AgX, LUT and filter, so the
-re-grade is the engine's picture only when the capture had all three **off** (the state file says so; otherwise the tool
-refuses, `REGRADE_INVALID`) and was rendered at **Film's own tone row**. Film lays its own tone row, not Cinematic's, and
-nothing the regrade mode reads binds a render setting to the capture: a state file's own claim is not a binding. So a
-**Film re-grade is refused until a capture binding exists**: the tool always answers `REGRADE_INVALID` (exit 18) with the
-reason `film-tone-unbound`, whatever the state file says, before any table or frame is read. A capture-bound,
-hash-checked input is queued as LOOK-REGRADE-CAPTURE-BOUND-STATE-1. The app's default receipt has AgX on
-(`ReceiptSettings`), so a venue capture without a receipt also carries the AgX reason. `--illustrative` still composes an
-eyeball-only strip, marked `valid=false` with every reason; it is never evidence.
+re-grade; without it the re-graded tiles are byte-identical to before (the sheet header and `regrade-metrics.json` now
+also carry the capture-bound state and `stateDisagreements`). Gradation is the last stage before AgX, LUT and filter, so the
+re-grade is the engine's picture only when the capture had all three **off**, was rendered at **Film's own tone row**
+and had **no grade laid yet** (a graded capture would be graded twice). A state file's own claim is not a binding, so
+since LOOK-REGRADE-CAPTURE-BOUND-STATE-1 the tool **derives** that state from the capture's own records, each read by
+path and hash-checked from the sha256 the caller pins for the capture's dual-venue receipt (`--capture-receipt`,
+`--capture-receipt-sha256`): the tone from the receipt's flavor fields (one flavor, reported and honoured by the app),
+the grade from the `result.json` the receipt hashes (`visualQuality.lookAssist.presetGrade`), and AgX, LUT and filter
+from the committed look receipt (`.marxml`) its leg spec binds. Any field no record binds, a receipt that is missing or
+not the pinned bytes, or two flavors named, is `REGRADE_INVALID` (exit 18) with a named reason, before any table or frame
+is read. `--cinematic-state` is now an annotation: where it contradicts the receipt the tool says so
+(`REGRADE_STATE_DISAGREES`, `stateDisagreements`) and the receipt wins. Round r2 tightened the chain: only a production
+receipt with a PASS or FAIL outcome is read; its committed leg spec must be for the same leg, card and clip, and
+`admission.headCommit` must be a commit; the `result.json` must also show the app applied that look (`log.visualState`
+with `look_assist_enabled=1` at the derived flavor and `receipt_supplied=1`, `log.lookAssistApply` naming the flavor
+and the same grade, `inputBindings.receipt` hashing to the look receipt); the look receipt is read only in the canonical
+shape the app's `ReceiptLoader` reads identically; every bound frame is checked (plain files that hash to the manifest,
+PNG signatures, strict sidecars with unique integer indices) before any imaging import; and the clip, venue, build and
+receipt labels must be the capture's own (`capture-label-mismatch`). The receipt itself is judged by the one dual-venue
+validator every receipt reader uses (`Test-DvReceiptValid`, through `tools/profiling/regrade-receipt-verdict.ps1`, as
+`New-VenueFlavorPair.ps1` does): only status `ADVISORY` on the pinned bytes, for a look leg, is evidence. The app's
+literal trace lines (`log.raw`) and the hashed run log must say what the parsed records say, and a valid run takes no
+`--film-*` side (`film-side-unbound`: that side is bound to no receipt). The app lays Film's grade whenever it applies
+Film, so no capture today is Film-toned and ungraded: a valid Film re-grade waits on a producer for one.
+`--illustrative` still composes an eyeball-only strip, marked `valid=false` with every reason; it is never evidence.
 
 Licence: the control points are original and are evaluated by the already-vendored `tk::spline`; no third-party
 LUT or colour-science maths is borrowed.
