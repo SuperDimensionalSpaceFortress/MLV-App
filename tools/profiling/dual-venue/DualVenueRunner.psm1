@@ -3354,7 +3354,9 @@ function Import-DvLegSetPlanHost {
     # through). So the planner only asks the host itself: Get-DvLegSetPlanHostPath answers the host's own file and the commands it exports (the host may name the
     # session; this file may not, and a Function: drive path is read as a possible shadow too). r7 fix 3 (adversary 40cfccfe A3): every host command the planner calls
     # must be exported, or the answer is typed here. The host must also be the one from THIS module's folder, compared as a string.
-    $hostSeen = try { Get-DvLegSetPlanHostPath } catch { $null }
+    # (r8 pass 2, adversary 6bd99af6 A7: every host command is called MODULE-QUALIFIED, DvLegSetPlanHost\..., so the commands checked here are the ones the plan calls:
+    # a global function of the same name, defined after the import, never stands in for one)
+    $hostSeen = try { DvLegSetPlanHost\Get-DvLegSetPlanHostPath } catch { $null }
     if ($null -eq $hostSeen) {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
         throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' is not loaded (a planner caller loads it beside DualVenueRunner.psm1, before any gate)")
@@ -3448,7 +3450,7 @@ function Get-DvLegSetPlanAbandonedCount {
     # r2 (adversary dc761279 A2): how many planner workers this process abandoned; a caller with no VenueChain Complete-VenueProcess ends the process itself when it is above 0
     # (r3: 0 while the host was never loaded: no worker was ever created)
     if (-not $script:LegSetPlanHostLoaded) { return 0 }
-    try { [int](Get-DvLegSetPlanHostAbandonedCount) } catch { 0 }
+    try { [int](DvLegSetPlanHost\Get-DvLegSetPlanHostAbandonedCount) } catch { 0 }
 }
 
 function Read-DvLegSetPlanFileBytes {
@@ -3586,7 +3588,7 @@ function Get-DvLegSetPlan {
     $gate = New-DvLegSetPlanGate -NotAfterUtc $NotAfterUtc -CapSec $ReadCapSec -LegSetPath $LegSetPath -Seam $seam -Clock $CapClock
     if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }   # no room: no host load, no worker, no step
     Import-DvLegSetPlanHost -Gate $gate
-    $resolved = try { Resolve-DvLegSetPlanHostPath -Path $LegSetPath } catch { throw "DVE_LEGSET_INVALID no leg set at the given path ($($_.Exception.Message -replace '\s+', ' '))" }
+    $resolved = try { DvLegSetPlanHost\Resolve-DvLegSetPlanHostPath -Path $LegSetPath } catch { throw "DVE_LEGSET_INVALID no leg set at the given path ($($_.Exception.Message -replace '\s+', ' '))" }
     $setPathFs = [string]$resolved.path
     if (-not [string]::Equals([string]$resolved.provider, 'FileSystem', [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID no leg set at the given path (it names an item of the $([string]$resolved.provider) provider, not a file)" }
     $gate['legSet'] = $setPathFs
@@ -3597,11 +3599,11 @@ function Get-DvLegSetPlan {
     # (r7 fix 2, adversary 5034ba9b A4: AFTER the wake is armed, whose own look may have latched the gate)
     if (Test-DvLegSetPlanGate -Gate $gate) { $gate['wake'].Dispose(); throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }
     # r2 (adversary dc761279 A3): the worker runspace OPENS asynchronously, and this caller waits for the open under the gate, as for the plan itself
-    $worker = New-DvLegSetPlanHostWorker -ModulePath $script:LegSetPlanModuleFile -Arguments @{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate }
+    $worker = DvLegSetPlanHost\New-DvLegSetPlanHostWorker -ModulePath $script:LegSetPlanModuleFile -Arguments @{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate }
     $why = ''
     while ($true) {
         $why = Test-DvLegSetPlanGate -Gate $gate
-        $state = Get-DvLegSetPlanHostWorkerState -Worker $worker
+        $state = DvLegSetPlanHost\Get-DvLegSetPlanHostWorkerState -Worker $worker
         if ($why -or ($state -cne 'BeforeOpen' -and $state -cne 'Opening')) { break }
         # (r7, A5 sibling: the 5 ms open poll is a wait on the end wake, never a sleep a pause could carry past the end)
         Wait-DvLegSetPlanGateSlice -Gate $gate -SliceWaitHandle $null -SliceMaxMs 5
@@ -3610,11 +3612,11 @@ function Get-DvLegSetPlan {
     # gate's refusal, and the pipeline is never started then. A worker that did not open is stopped and counted before the typed line, as an abandoned one is.
     if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }
     if (-not $why -and $state -cne 'Opened') {
-        Stop-DvLegSetPlanHostWorker -Worker $worker
+        DvLegSetPlanHost\Stop-DvLegSetPlanHostWorker -Worker $worker
         throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker runspace did not open (state $state)")
     }
     if (-not $why) {
-        Start-DvLegSetPlanHostWorker -Worker $worker
+        DvLegSetPlanHost\Start-DvLegSetPlanHostWorker -Worker $worker
         while ($true) {
             $why = Test-DvLegSetPlanGate -Gate $gate
             if ($why -or $worker.async.IsCompleted) { break }
@@ -3626,7 +3628,7 @@ function Get-DvLegSetPlan {
     $gate['wake'].Dispose()
     if (-not $why -and [int]$seam['holdAnswerMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdAnswerMs']) }   # offline seam: this caller suspended after the worker answered
     $answer = $null
-    if (-not $why) { $answer = Complete-DvLegSetPlanHostWorker -Worker $worker }
+    if (-not $why) { $answer = DvLegSetPlanHost\Complete-DvLegSetPlanHostWorker -Worker $worker }
     $res = $(if ($null -ne $answer -and @($answer.out).Count -gt 0) { @($answer.out)[0] } else { $null })
     # r2 fix 2 (adversary 111b87c7 A8): only the worker's own envelope is an answer: ONE object carrying plan and error, exactly one of them set. Anything else (a bare 42 from a
     # module replaced under its path, an envelope with neither) is the typed unreadable below, never a strict-mode member error
@@ -3642,7 +3644,7 @@ function Get-DvLegSetPlan {
     if ($why) {
         Close-DvLegSetPlanGate -Gate $gate -Reason $why
         # an abandoned worker (a stalled step, or a runspace still opening) is stopped, never joined, and COUNTED (r2, adversary dc761279 A2) so the process exit never waits for it
-        if ($null -eq $answer) { Stop-DvLegSetPlanHostWorker -Worker $worker }
+        if ($null -eq $answer) { DvLegSetPlanHost\Stop-DvLegSetPlanHostWorker -Worker $worker }
         throw (Get-DvLegSetPlanGateRefusal -Gate $gate)
     }
     # (r5, adversary 55a889bf A11: every line thrown from here is one line, Format-DvLegSetPlanLine)

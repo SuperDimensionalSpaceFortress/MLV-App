@@ -287,7 +287,9 @@ $ErrorActionPreference = 'Stop'
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5 sibling): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
 # core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here (to the planner and to every leg child).
 # r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
-if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { throw "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind" }) }
+# r8 pass 2 (adversary 6bd99af6 A8): the refusal is the batch's documented usage exit (BATCH_USAGE, exit 2), raised just after Stop-Usage exists, never a bare throw (exit 1).
+$backendRefusal = ''
+if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { $backendRefusal = "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind"; 'cpu' }) }
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
@@ -308,6 +310,7 @@ $ThermalDispatchGraceSec = 1
 $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that already has a batch receipt; the typed refusal prints the summary just before its exit 2
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }
+if ($backendRefusal) { Stop-Usage $backendRefusal }   # (r8 pass 2, adversary 6bd99af6 A8)
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json is split on commas (an entry that is itself an existing path is kept whole;
 # PWSH-FILE-ARRAY-PASSTHRU-1, test_pwsh_string_array_file_params.py).

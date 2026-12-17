@@ -127,7 +127,9 @@ $ErrorActionPreference = 'Stop'
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5 sibling): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
 # core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here (to the planner and to every leg child).
 # r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
-if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { throw "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind" }) }
+# r8 pass 2 (adversary 6bd99af6 A8): the refusal is the chain's documented usage exit (CHAIN_USAGE, exit 2), raised just after Stop-Usage exists, never a bare throw (exit 1).
+$backendRefusal = ''
+if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { $backendRefusal = "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind"; 'cpu' }) }
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`, and with Stop it turns a
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.
@@ -141,6 +143,7 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }   # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2, adversary dc761279 A2: a planner worker abandoned at its cap never holds the exit)
+if ($backendRefusal) { Stop-Usage $backendRefusal }   # (r8 pass 2, adversary 6bd99af6 A8)
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).

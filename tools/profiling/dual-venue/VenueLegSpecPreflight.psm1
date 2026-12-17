@@ -434,19 +434,28 @@ function Import-VenueLegSetPlanHostWithin {
     # install (A4): an answer that became late is never installed, and a host installed after an end is refused all the same.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$CapSec, $NotAfterUtc = $null, [int]$DelayMs = 0)
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $entryWall = [DateTime]::UtcNow   # (sampled after the clock started: the entry instant on both clocks)
     $capMs = [Math]::Floor([Math]::Max(0.0, [Math]::Min(120.0, $CapSec)) * 1000.0)
-    $readEnd = $null
+    $reservedEnd = $null
     $naTicks = ConvertTo-VenueNotAfterTicks $NotAfterUtc   # (0 = no end: $null or DateTime.MaxValue; an unreadable value is an end already passed)
-    if ($naTicks -gt 0) { $readEnd = [datetime]::new([Math]::Max(1L, $naTicks - 2L * [TimeSpan]::TicksPerSecond), [DateTimeKind]::Utc) }
+    if ($naTicks -gt 0) { $reservedEnd = [datetime]::new([Math]::Max(1L, $naTicks - 2L * [TimeSpan]::TicksPerSecond), [DateTimeKind]::Utc) }
+    # r8 pass 2 (adversary 6bd99af6 A1): the native reader is handed an ABSOLUTE end, the earlier of the reserved end and the cap's own end projected on the wall from the
+    # entry sample, so a relative allowance computed before a pause never admits a read after the cap. (A5: the reserved end's projection on the loader's clock at entry
+    # says which end comes first when both are seen at one look; a tie is the deadline's.)
+    $capEndUtc = $entryWall.AddMilliseconds($capMs)
+    $endMsAtEntry = $(if ($null -ne $reservedEnd) { ($reservedEnd - $entryWall).TotalMilliseconds } else { [double]::PositiveInfinity })
+    $readEnd = $(if ($null -ne $reservedEnd -and $reservedEnd -le $capEndUtc) { $reservedEnd } else { $capEndUtc })
     $closedWhy = {
-        if ($null -ne $readEnd -and [DateTime]::UtcNow -ge $readEnd) { 'DEADLINE' } elseif ($clock.Elapsed.TotalMilliseconds -ge $capMs) { 'TIMEOUT' } else { '' }
+        $endSeen = ($null -ne $reservedEnd -and [DateTime]::UtcNow -ge $reservedEnd)
+        $capSeen = ($clock.Elapsed.TotalMilliseconds -ge $capMs)
+        if ($endSeen -and $capSeen) { $(if ($capMs -lt $endMsAtEntry) { 'TIMEOUT' } else { 'DEADLINE' }) } elseif ($endSeen) { 'DEADLINE' } elseif ($capSeen) { 'TIMEOUT' } else { '' }
     }
     $state = ''; $err = $null
     $why = & $closedWhy
     if (-not $why) {
         $boundSec = ($capMs - $clock.Elapsed.TotalMilliseconds) / 1000.0
         $boundIsEnd = $false
-        if ($null -ne $readEnd) { $endRoomSec = ($readEnd - [DateTime]::UtcNow).TotalSeconds; if ($endRoomSec -le $boundSec) { $boundSec = $endRoomSec; $boundIsEnd = $true } }
+        if ($null -ne $reservedEnd) { $endRoomSec = ($reservedEnd - [DateTime]::UtcNow).TotalSeconds; if ($endRoomSec -le $boundSec) { $boundSec = $endRoomSec; $boundIsEnd = $true } }
         $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $boundSec -DelayMs $DelayMs -NotAfterUtc $readEnd
         $state = [string]$read.state; $err = $read.error
         $why = & $closedWhy
@@ -459,17 +468,27 @@ function Import-VenueLegSetPlanHostWithin {
                 $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$read.bytes), [Text.Encoding]::UTF8, $true)
                 $text = try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
                 $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full
+                # r8 pass 2 (adversary 6bd99af6 A3): asked again after the decode and the construction, right before the GLOBAL publication: a load that became late
+                # here is never published
+                $why = & $closedWhy
+                if (-not $why) {
                 Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking
                 $state = 'LOADED'
+                }
             } catch { $state = 'FAILED'; $err = $_.Exception.Message -replace '\s+', ' ' }
-            $why = & $closedWhy
+            if (-not $why) { $why = & $closedWhy }
         }
     }
     $refusal = ''
     if ($why) {
         $state = $why
         $refusal = "DVE_LEGSET_READ_$why the leg-set planner host module '$Path' was not loaded " + $(if ($why -ceq 'DEADLINE') { 'before the deadline less its 2 s reserve' } else { "within the planner's $([Math]::Round($capMs / 1000.0, 3)) s cap" })
+    } elseif ($state -cne 'LOADED') {
+        # r8 pass 2 (adversary 6bd99af6 A4): a host that could not be read or built is this plan's typed refusal, never a plan run on a host left over from an earlier load
+        $refusal = "DVE_LEGSET_UNREADABLE the leg-set planner host module '$Path' could not be loaded ($err)"
     }
+    # (adversary 6bd99af6 A11: one physical line, whatever the path or the error carries)
+    $refusal = $refusal -replace '\s+', ' '
     $spent = $clock.Elapsed.TotalSeconds
     [pscustomobject]@{ state = $state; error = $err; refusal = $refusal; clock = $clock; capSec = [Math]::Max(0.001, $capMs / 1000.0); elapsedSec = $spent; capLeftSec = [Math]::Max(0.001, ($capMs / 1000.0) - $spent) }
 }
