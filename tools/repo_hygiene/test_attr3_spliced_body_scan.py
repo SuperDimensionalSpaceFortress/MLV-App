@@ -3209,7 +3209,8 @@ class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
         for index, (_, prefixes, name) in enumerate(cases):
             leaf = f"p{index:02d}"
             rows[leaf] = "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix {p}\n" for p in prefixes) + f"{name}\n"
-            expected[leaf] = ["unproven-binding"] if peeled_name_count(name, prefixes) > ENGINE_PEEL_LIMIT else []
+            # r9: the original name is one of the limit's names, as test_r3_p5_a1 pins (63 peeled names bind, 64 do not).
+            expected[leaf] = ["unproven-binding"] if peeled_name_count(name, prefixes) + 1 > ENGINE_PEEL_LIMIT else []
         self.assertIn(["unproven-binding"], expected.values(), "the generator should reach the limit")
         self.assertIn([], expected.values())
         result = self.scan_rows(rows, "attr3-r8-a4-")

@@ -1986,7 +1986,9 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
                 # The limit is per ORIGINAL name, the unit Get-CommandPrefixes checks, so names that each stay under it are never cut short
                 # because several of them were peeled in one call. A walk reaches each of its offsets once, so a name past the limit is
                 # found after at most the limit plus one more per walk.
-                if ($distinct.Add($peeled) -and $distinct.Count -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
+                # r9: the original name is one of the limit's names (the r3 contract the r2 pass 5 A1 test pins: 63 peeled names and the
+                # original bind, 64 peeled names do not); a peel always shortens the name, so a peeled name is never the original.
+                if ($distinct.Add($peeled) -and $distinct.Count + 1 -gt $script:prefixPeelLimit) { $script:prefixPeelOverflow = $true; return @($seen) }
             }
             $rest = $original.Length - $start - $offset
             # r5 (pass 6 A3): one trie walk from this offset; every prefix that ends strictly before the end of the name is a peel. The
