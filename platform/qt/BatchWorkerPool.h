@@ -76,7 +76,9 @@ public:
      * never latched either; a member only it could have seen is residual r1 (public for tests). */
     static bool killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole );
     /* r9 (adversary 9ca82620 A2): runs one census (census, a takeCensus call) and answers whether it ended whole. Nothing
-     * it throws reaches a kill or a shutdown (public for tests). */
+     * it throws reaches a kill or a shutdown. A census that throws (out of memory in its own bookkeeping) may have
+     * dropped a listed pid before it was owed, so it is not whole and it sets censusLost: like a first kill census that
+     * did not end whole, the tree is then never confirmed gone, and its slot stays held (public for tests). */
     static bool censusOrLost( const std::function<bool()> &census, bool &censusLost );
     /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
@@ -90,7 +92,12 @@ public:
      * asked again (same capacity) while attempts remain, so a query, an allocation or an open that fails once does not
      * lose the tree; a hold that throws leaves its pid owed. Returns true when a read ended Whole (the job's list was
      * whole) and the wait was not spent when the census ended (r8, advisory 5b052375 A3); what it could not decide stays
-     * in owed either way. No read and no hold starts once spent(). */
+     * in owed either way. No read and no hold starts once spent(). r9 (adversary 9ca82620 A1): the owed are checked also
+     * on an attempt whose read failed or threw. A3: every pid of an attempt (the owed, then what its read listed) is owed
+     * before its first hold, and nothing more is recorded once spent(): a read that ends after the wait hands its pids to
+     * owed and the census ends; a hold cut short, or one that ends after the wait, ends it with owed as it was before the
+     * holds (a pid already decided in that attempt is then checked again by the next census). A2: what its own
+     * bookkeeping throws is left to the caller (censusOrLost). */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
@@ -202,7 +209,8 @@ private:
      * tree, and its slot stays held: once the kill has run, no later census can list a member that already left the
      * active count, so nothing could prove it signaled. A query that fails once is asked again (r8). A pid that stays
      * undecided (its open denied for as long as its process object lives) holds the slot until a check decides it; an
-     * exited process whose object is freed answers ERROR_INVALID_PARAMETER and is then Gone. */
+     * exited process whose object is freed answers ERROR_INVALID_PARAMETER and is then Gone. A census whose own
+     * bookkeeping throws loses the tree the same way, whenever it runs (r9, censusOrLost). */
     static void killTree( Child &child, const std::function<bool()> &spent );
     static bool trackMembers( Child &child, const std::function<bool()> &spent );
     static bool treeAlive( const Child &child );

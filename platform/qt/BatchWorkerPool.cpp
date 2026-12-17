@@ -191,7 +191,11 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
      * again with room for twice what it said it holds (never more than censusMaxCapacity). r8 (adversary 5b052375 A2,
      * 5e4e1ad5 A3): a Failed or throwing read, or a Whole one that leaves a pid owed, is asked again too; every attempt
      * counts against censusReads. r8 (adversary 5e4e1ad5 A1/A2): every owed pid is checked again on every attempt,
-     * listed or not, and leaves owed only once decided; nothing listed is ever dropped undecided. */
+     * listed or not, and leaves owed only once decided; nothing listed is ever dropped undecided. r9 (adversary 9ca82620
+     * A1): also on an attempt whose read failed or threw. A3: every pid of an attempt is owed before its first hold, and
+     * nothing is recorded once the wait is spent: a read that ends after it only hands its pids to owed, and a hold cut
+     * short or ending after it leaves owed as it was before the holds. A2: what this bookkeeping throws is the caller's
+     * (censusOrLost): it may have dropped a listed pid. */
     quint32 capacity = censusFirstCapacity;
     QVector<quint32> pids;
     bool listed = false;
@@ -209,34 +213,41 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         {
             answer = CensusRead::Failed; /* r8 (adversary 5e4e1ad5 A3): out of memory once: ask again */
         }
-        if( answer == CensusRead::Failed ) continue;
-        if( answer == CensusRead::Whole ) listed = true;
-        QVector<quint32> check = owed;
-        for( quint32 pid : pids )
-            if( !check.contains( pid ) ) check.append( pid );
-        QVector<quint32> undecided;
-        for( int i = 0; i < check.size(); ++i )
+        if( answer == CensusRead::Failed ) pids.clear(); /* r9 (9ca82620 A1): lists nothing; the owed are still checked */
+        if( spent() )
         {
-            if( spent() )
-            {
-                for( int j = i; j < check.size(); ++j ) undecided.append( check[j] ); /* cut short: owed, never dropped */
-                owed = undecided;
-                return false;
-            }
+            owed += pids; /* r9 (adversary 9ca82620 A3): a read that ended after the wait: its pids are owed, nothing more */
+            return false;
+        }
+        if( answer == CensusRead::Whole ) listed = true;
+        QVector<quint32> check;
+        const QVector<quint32> &owedBefore = owed;
+        const QVector<quint32> &listedNow = pids;
+        for( quint32 pid : owedBefore )
+            if( !check.contains( pid ) ) check.append( pid );
+        for( quint32 pid : listedNow )
+            if( !check.contains( pid ) ) check.append( pid );
+        owed = check; /* r9 (adversary 9ca82620 A3): all owed before the first hold, so a check cut short records nothing */
+        QVector<quint32> undecided;
+        const QVector<quint32> &toCheck = check; /* shared with owed: read only, never detached */
+        for( quint32 pid : toCheck )
+        {
+            if( spent() ) return false; /* cut short: every pid of the attempt stays owed, never dropped */
             bool decided = false;
             try
             {
-                decided = hold( check[i] );
+                decided = hold( pid );
             }
             catch( ... )
             {
                 decided = false; /* r8 (adversary 5e4e1ad5 A3): a check that threw leaves its pid owed */
             }
-            if( !decided ) undecided.append( check[i] ); /* r7 (2354944c A2/A3): undecided, or cut short */
+            if( spent() ) return false; /* r9 (adversary 9ca82620 A3): a check that ended after the wait records nothing */
+            if( !decided ) undecided.append( pid ); /* r7 (2354944c A2/A3): undecided */
         }
         owed = undecided;
         if( answer == CensusRead::Whole && owed.isEmpty() ) break;
-        if( answer == CensusRead::Whole ) continue;
+        if( answer != CensusRead::Short ) continue; /* Failed, or Whole leaving a pid owed: asked again, same capacity */
         const quint64 next = 2ull * qMax( assigned, capacity );
         capacity = next > quint64( censusMaxCapacity ) ? quint32( censusMaxCapacity ) : quint32( next );
     }
@@ -254,6 +265,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
     HANDLE job = static_cast<HANDLE>( child.job );
     const auto read = [job, &spent]( quint32 capacity, QVector<quint32> &pids, quint32 &assigned ) {
         std::vector<char> buffer( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
+        pids.reserve( static_cast<int>( capacity ) ); /* r9 (adversary 9ca82620 A2 class): collecting a list never allocates */
         if( spent() ) return CensusRead::Failed; /* r7 (adversary 2354944c A2): no query after a buffer that took the wait */
         auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
         const bool whole = QueryInformationJobObject( job, JobObjectBasicProcessIdList, list,
@@ -318,14 +330,16 @@ bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool 
 
 bool BatchWorkerPool::censusOrLost( const std::function<bool()> &census, bool &censusLost )
 {
-    Q_UNUSED( censusLost );
     try
     {
         return census();
     }
     catch( ... )
     {
-        return false; /* out of memory: a member may be left unheld, so this census is not whole */
+        /* r9 (adversary 9ca82620 A2): out of memory in the census's own bookkeeping, which may have dropped a listed pid
+         * before it was owed: nothing could later prove that pid signaled, so the tree is lost */
+        censusLost = true;
+        return false;
     }
 }
 
