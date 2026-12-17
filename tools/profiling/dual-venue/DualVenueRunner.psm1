@@ -3350,6 +3350,14 @@ function Import-DvLegSetPlanHost {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
         throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' is not loaded (a planner caller loads it beside DualVenueRunner.psm1, before any gate)")
     }
+    # (r7 fix 3, adversary 40cfccfe A3: every host command the planner calls is EXPORTED by the loaded host, or the answer is typed here; a host whose export list named only
+    # Resolve-DvLegSetPlanHostPath attached, and the call of the missing worker command escaped raw, past the wake's disposal)
+    $hostMissing = @(@('Resolve-DvLegSetPlanHostPath', 'New-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostWorkerState', 'Start-DvLegSetPlanHostWorker', 'Stop-DvLegSetPlanHostWorker',
+            'Complete-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostAbandonedCount') | Where-Object { -not $hostLoaded[$hostLoaded.Count - 1].ExportedFunctions.ContainsKey($_) })
+    if ($hostMissing.Count -gt 0) {
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' does not export $($hostMissing -join ', ')")
+    }
     try { Microsoft.PowerShell.Core\Import-Module -ModuleInfo $hostLoaded[$hostLoaded.Count - 1] -DisableNameChecking -ErrorAction Stop }
     catch {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
@@ -3392,6 +3400,9 @@ function New-DvLegSetPlanGateWake {
         $Gate['wake'] = $wakeArmed
         if ($null -ne $wakeBefore) { $wakeBefore.Dispose() }
     }
+    # (r7 fix 3, adversary 40cfccfe A2: the room left from the arming on is recorded as wakeLeftMs, and the slice is taken from it, never from a second look: a wall clock
+    # stepped forward between two looks left a short slice on a wake still due at the old end. 0 when the gate is closed or the due time was reached.)
+    $Gate['wakeLeftMs'] = 0.0
     $wakeLook = Get-DvLegSetPlanGateLook -Gate $Gate
     if ($wakeLook.why) { [void](Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $wakeLook.why) }
     if (Get-DvLegSetPlanGateReason -Gate $Gate) { $wakeArmed.Cancel(); return }
@@ -3402,6 +3413,7 @@ function New-DvLegSetPlanGateWake {
         $wakeArmed.CancelAfter([int][Math]::Min([double][int]::MaxValue, [Math]::Ceiling($wakeDueMs - $wakeFromMs)))
         $wakeToMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
     } while ($wakeToMs - $wakeFromMs -gt 0.5)
+    $Gate['wakeLeftMs'] = [Math]::Max(0.0, $wakeDueMs - $wakeToMs)
 }
 
 function Wait-DvLegSetPlanGateSlice {
@@ -3415,7 +3427,8 @@ function Wait-DvLegSetPlanGateSlice {
     param([Parameter(Mandatory)][hashtable]$Gate, [AllowNull()][Threading.WaitHandle]$SliceWaitHandle, [ValidateRange(0, 50)][int]$SliceMaxMs = 50)
     # (r7 fix 2, adversary 5034ba9b A3: the wake is re-armed for THIS slice from a fresh look's due time, before the slice is computed)
     New-DvLegSetPlanGateWake -Gate $Gate
-    $sliceMs = [Math]::Min($SliceMaxMs, (Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate)))
+    # (r7 fix 3, adversary 40cfccfe A2: the slice is taken from the room the wake's own look saw, so the slice and its wake come from ONE look)
+    $sliceMs = [Math]::Min($SliceMaxMs, (Get-DvLegSetPlanWaitSliceMs -LeftMs ([double]$Gate['wakeLeftMs'])))
     $sliceHandles = [Collections.Generic.List[Threading.WaitHandle]]::new()
     if ($null -ne $SliceWaitHandle) { $sliceHandles.Add($SliceWaitHandle) }
     $sliceHandles.Add($Gate['wake'].Token.WaitHandle)
@@ -3489,7 +3502,8 @@ function Test-DvLegSetPlanShape {
             # (displayMode is the spec's own string when present, so the core can carry an empty one; every other member is never empty there)
             if ($null -eq $shapeItemProps[$shapeName] -or $shapeItemProps[$shapeName].Value -isnot [string] -or ($shapeItemProps[$shapeName].Value.Length -eq 0 -and $shapeName -cne 'displayMode')) { return $false }
         }
-        if ($shapeItemProps['specSha256'].Value -cnotmatch '^[0-9a-f]{64}$' -or $null -eq $shapeItemProps['scaleFactor'] -or $shapeItemProps['scaleFactor'].Value -isnot [int]) { return $false }
+        if ($shapeItemProps['specSha256'].Value -cnotmatch '\A[0-9a-f]{64}\z' -or   # (r7 fix 3, adversary 40cfccfe A8: to the END; '$' admitted a final LF)
+ $null -eq $shapeItemProps['scaleFactor'] -or $shapeItemProps['scaleFactor'].Value -isnot [int]) { return $false }
         if ($shapeOne.walk) {
             $shapeSeq++
             if ($null -eq $shapeItemProps['seq'] -or $shapeItemProps['seq'].Value -isnot [int] -or $shapeItemProps['seq'].Value -ne $shapeSeq) { return $false }
@@ -3542,6 +3556,10 @@ function Get-DvLegSetPlan {
     $seam = @{}
     # (r7 fix 2, adversary 5034ba9b A10: the KEY LIST by its method; $TestSeam.Keys read an entry named 'Keys', so the other entries were never copied or checked)
     if ($null -ne $TestSeam) { foreach ($k in @($TestSeam.get_Keys())) { $seam[[string]$k] = $TestSeam[$k] } }
+    # (r7 fix 3, adversary 40cfccfe A7: no supplied seam value is dropped before it is checked: two keys that differ only in case collapsed here to the last one, and
+    # -ReadDelayMs replaced a readDelayMs entry; either is a typed usage refusal)
+    if ($null -ne $TestSeam -and $seam.Count -ne @($TestSeam.get_Keys()).Count) { throw 'DVE_LEGSET_USAGE two offline seam keys differ only in case' }
+    if ($ReadDelayMs -gt 0 -and $seam.ContainsKey('readDelayMs')) { throw 'DVE_LEGSET_USAGE the offline seam readDelayMs is given twice (-ReadDelayMs and -TestSeam)' }
     if ($ReadDelayMs -gt 0) { $seam['readDelayMs'] = $ReadDelayMs }
     # r2 (adversary 034e4899 A12): a seam hold or delay that is not a whole number of ms in [0, 600000] is refused, typed, before any step (never cast unchecked later)
     foreach ($k in $script:LegSetPlanSeamMsKeys) {
@@ -3643,8 +3661,13 @@ function Get-DvLegSetPlanCore {
     $setDir = Split-Path -Parent $setFull
     $dvDir = Split-Path -Parent $setDir
     # (r2, adversary dc761279 A4: the gated read asks the gate before the open, after it, and before every content read)
-    $set = ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFileBytes -Path $setFull -Gate $Gate -Step "the read of '$setFull'" -StepId 'set-read') | ConvertFrom-Json
-    if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
+    # (r7 fix 3, adversary 40cfccfe A4, the base's own: the set is ONE JSON object (-NoEnumerate: a one-element array root was unwrapped into its member), its schema ONE
+    # string equal to the v1 token, ordinal (schema = [] compared to an empty, false result), and its legs a LIST (a single string was wrapped as one reference))
+    $set = ConvertFrom-Json -InputObject (ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFileBytes -Path $setFull -Gate $Gate -Step "the read of '$setFull'" -StepId 'set-read')) -NoEnumerate
+    if ($set -isnot [System.Management.Automation.PSCustomObject]) { throw 'DVE_LEGSET_INVALID the set is not one JSON object' }
+    $setSchemaRaw = Get-DvProp $set 'schema'
+    if ($setSchemaRaw -isnot [string] -or -not [string]::Equals($setSchemaRaw, [string]$script:LegSetSchema, [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
+    if ((Get-DvProp $set 'legs') -isnot [object[]]) { throw 'DVE_LEGSET_INVALID the set lists no legs' }
     # (r7 fix 2, adversary 5034ba9b A9, the base's own: each of the three is ONE string; ["display-matrix"] became the string display-matrix through [string])
     $setNameRaw = Get-DvProp $set 'legSet'
     if ($setNameRaw -isnot [string] -or -not (Test-DvLegSetPlanName $setNameRaw)) { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }   # (r7, adversary 663fdb9b A9: to the END of the text)
@@ -3679,7 +3702,8 @@ function Get-DvLegSetPlanCore {
         $specSha256 = Get-DvSha256OfBytes $specBytes
         $specText = ConvertFrom-DvLegSetPlanBytes $specBytes
         $spec = $specText | ConvertFrom-Json
-        if ([string]$spec.clipId -cne $clipId -or [string]$spec.card -cne $card) { throw "DVE_LEGSET_INVALID leg '$($spec.legId)' does not name the set's clip and card" }
+        # (r7 fix 3, adversary 40cfccfe A9, the base's own: ORDINAL; -cne ignored a U+00AD in the set's card, so a differing card matched every spec)
+        if (-not [string]::Equals([string]$spec.clipId, $clipId, [StringComparison]::Ordinal) -or -not [string]::Equals([string]$spec.card, $card, [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID leg '$($spec.legId)' does not name the set's clip and card" }
         # r6: refused by the RESOLVED spec (its legId and its file leaf), so no spelling of the reference gets a visual twin into a speed-cell matrix
         if ((Test-DvVisualTwinName $spec.legId) -or (Test-DvVisualTwinName ([IO.Path]::GetFileName($full)))) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a visual twin: its fps is capture-perturbed and is never a measured matrix speed cell"

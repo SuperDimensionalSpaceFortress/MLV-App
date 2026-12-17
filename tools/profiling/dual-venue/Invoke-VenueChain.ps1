@@ -728,7 +728,8 @@ if ($legSetUnplanned) {
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the deadline ended the -LegSet planner before it produced an entry, so the leg loop below has no leg to stop: the plan ends here, as an
     # expired deadline does (exit 3, CHAIN_RESULT stopReason DEADLINE), with no probe and no claim
     $stopReason = 'DEADLINE'; $exitCode = 3
-    L "LEGSET_NOT_PLANNED legSet=$LegSet DEADLINE reason=deadline-before-plan detail=$legSetUnplanned"
+    # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 fix 3, adversary 40cfccfe A6: one physical record: no control or line/paragraph separator of -LegSet can split it)
+    L "LEGSET_NOT_PLANNED legSet=$($LegSet -replace '[\p{Cc}\p{Zl}\p{Zp}]+', ' ') DEADLINE reason=deadline-before-plan detail=$legSetUnplanned"
 }
 $legIndex = 0
 foreach ($leg in $plan) {
