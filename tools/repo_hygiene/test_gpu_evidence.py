@@ -1179,6 +1179,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 reason='AGENT_BUSY', exitCode=20, startedUtc='2026-12-15T04:00:00Z', chains=[]))
             self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'stale venue baseline timestamp'))
             gate.publish(vdir / 'result.json', dict(bplan, status='busy', running=False))
+            self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'incomplete venue baseline timestamp'))
+            gate.publish(vdir / 'result.json', dict(bplan, status='busy', running=False))
             gate.publish(vdir / 'venue-baseline.json', dict(
                 schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
                 reason='AGENT_BUSY', exitCode=20.0, measuredRows=0, chains=[]))
@@ -1249,8 +1251,16 @@ Add-Content "$PSScriptRoot/calls" $Id
             big_buf = bytearray(200 + big_cnt)
             big_buf[:200] = buf[:200]
             struct.pack_into('<I', big_buf, 10 + 12 * 5 + 8, big_cnt)
-            sof3 = struct.pack('>BHHBBBBB', 16, 1536, 960, 2, 0, 0x11, 0, 1)
+            sof3 = struct.pack('>BHHBBBBBBB', 16, 1536, 960, 2, 0, 0x11, 0, 1, 0x11, 0)
             sos = b'\x02\x00\x00\x01\x10\x01\x00\x00'
+            trunc_sof3 = b'\xff\xd8\xff\xc3' + struct.pack('>H', 12) + sof3[:10] + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos + b'\xff\xd9'
+            trunc_buf = bytearray(200 + len(trunc_sof3))
+            trunc_buf[:200] = buf[:200]
+            struct.pack_into('<I', trunc_buf, 10 + 12 * 5 + 8, len(trunc_sof3))
+            trunc_buf[200:200 + len(trunc_sof3)] = trunc_sof3
+            bad_lj92.write_bytes(trunc_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             lj92_hdr = b'\xff\xd8\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos
             big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
             big_buf[200 + big_cnt - 2:200 + big_cnt] = b'\xff\xd9'

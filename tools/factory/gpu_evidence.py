@@ -583,14 +583,16 @@ def assess(plan, folder):
                 return 'reconcile', 'venue baseline runDir mismatch'
             if result.get('runDir') and summary['runDir'] != result['runDir']:
                 return 'reconcile', 'venue baseline runDir mismatch'
+        if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
+            if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
+                return 'reconcile', 'venue baseline build mismatch'
+        if bool(summary.get('startedUtc')) != bool(result.get('startedAtUtc')):
+            return 'reconcile', 'incomplete venue baseline timestamp'
         if summary.get('startedUtc') and result.get('startedAtUtc'):
             s_start = _parse_utc(summary['startedUtc'])
             r_start = _parse_utc(result['startedAtUtc'])
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
-        if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
-            if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
-                return 'reconcile', 'venue baseline build mismatch'
         if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
             require(False, 'invalid baseline')
         if 'measuredRows' in summary and not _is_strict_int(summary.get('measuredRows')):
