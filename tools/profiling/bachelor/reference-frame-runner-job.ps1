@@ -184,6 +184,13 @@ $referenceFrameChildMarker = 'MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD'
 $referenceFrameChildPrefix = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')
 $referenceFrameParameters = @('SourceCommit', 'ToolsCommit', 'BuildManifestSha256', 'ClipId', 'OutFile', 'Venue', 'GateProfile', 'Seconds', 'PresentedFrames', 'GpuPlaybackRecon',
                               'AgentRoot', 'RepoRoot', 'OfflineTestMode', 'ConsentPath', 'VenueTablePath')
+# THE FREE-TEXT PARAMETERS REACH THE CHILD ON ITS STANDARD INPUT, NEVER ON ITS COMMAND LINE (adversary pass-21 A3 on 004bde6a, pass-22 A1 on 76f90f51): as
+# `-Name:value` tokens, -AgentRoot (' ' * 32760), which the base read as blank, made the command line too long to start, and -RepoRoot '$false' reached the
+# child's pwsh -File binder as the boolean ('False'). These five carry any text, so the session writes them, by name, as ONE line of name:base64(UTF-8 value)
+# pairs to the child's standard input (and sets the second marker below, so only a child the session started reads it); every other parameter is a
+# switch, an integer, or a string its own ValidatePattern/ValidateSet confines to characters no binder re-reads, and stays on the command line.
+$referenceFrameStdinParameters = @('GpuPlaybackRecon', 'AgentRoot', 'RepoRoot', 'ConsentPath', 'VenueTablePath')
+$referenceFrameChildStdinMarker = 'MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD_STDIN'
 $referenceFrameSelfSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes([string]$MyInvocation.MyCommand.ScriptBlock.Ast.Extent.Text))).ToLowerInvariant()
 $referenceFrameIsChild = $false
 # THE MARKER ALSO CARRIES A NONCE OF THIS INVOCATION (adversary pass-21 A2 on 004bde6a: a child that only repeated an earlier run's genuine success record,
@@ -286,11 +293,16 @@ if (-not $referenceFrameIsChild) {
         $callerLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
         $finalOutFile = [IO.Path]::GetFullPath([string]$OutFile, $callerLocation)
         $childOutFile = if ([OperatingSystem]::IsWindows()) { '\\.\NUL' } else { '/dev/null' }
+        $childInputPairs = [System.Collections.Generic.List[string]]::new()
         foreach ($name in $referenceFrameParameters) {
             if (-not $PSBoundParameters.ContainsKey($name)) { continue }
             $value = $PSBoundParameters[$name]
             if ($value -is [System.Management.Automation.SwitchParameter]) {
                 if ($value.IsPresent) { $childStart.ArgumentList.Add("-$name") }
+                continue
+            }
+            if ($referenceFrameStdinParameters -ccontains $name) {
+                $childInputPairs.Add($name + ':' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$value)))
                 continue
             }
             $valueText = if ($value -is [int]) { $value.ToString([Globalization.CultureInfo]::InvariantCulture) } else { [string]$value }
@@ -299,6 +311,8 @@ if (-not $referenceFrameIsChild) {
         }
         $childNonce = [Guid]::NewGuid().ToString('N')
         $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256 + ':' + $childNonce
+        $childStart.Environment[$referenceFrameChildStdinMarker] = '1'
+        $childStart.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
         $childStart.WorkingDirectory = $callerLocation
         $childStart.UseShellExecute = $false
         $childStart.CreateNoWindow = $true
@@ -310,7 +324,13 @@ if (-not $referenceFrameIsChild) {
         $childProcess = [System.Diagnostics.Process]::Start($childStart)
         $childStarted = $true
         try {
-            $childProcess.StandardInput.Close()
+            # the one parameter line (ASCII), then end of input; the child reads it before it prints anything, and a child that exits without reading it (other
+            # code, a binding error) breaks the pipe, which changes nothing here: its exit and output decide, below
+            try {
+                $childProcess.StandardInput.Write([string]::Join(',', $childInputPairs) + "`n")
+                $childProcess.StandardInput.Flush()
+            } catch { $null = $_ }
+            try { $childProcess.StandardInput.Close() } catch { $null = $_ }
             $childStderrRead = $childProcess.StandardError.ReadToEndAsync()
             $childStdout = $childProcess.StandardOutput.ReadToEnd()
             $childStderr = $childStderrRead.Result
@@ -372,22 +392,35 @@ if (-not $referenceFrameIsChild) {
                 $childLineOut = $childDocument.RootElement.GetProperty('line').GetString()
                 if (-not $childLineOut.EndsWith($childSuffix, [StringComparison]::Ordinal)) { throw 'line' }
                 $childLineOut = $childLineOut.Substring(0, $childLineOut.Length - $childSuffix.Length) + ' JOB=' + [string]$OutFile
+                # THE RESULT OBJECT HAS THE GENERATOR'S OWN SHAPE (adversary pass-22 A3 on 76f90f51, its shape variant: object.files as the string 'wrong-shape'
+                # was returned as a scalar files field with exit 0): exactly the emitter's fields in its order, each a string or an integer, except files, an
+                # array of rows that are each exactly { name, sha256 }, both strings. Anything else is not this generator's record.
+                $childShape = 'jobFile,jobId,jobIdentitySha256,sourceCommit,toolsCommit,clipId,venue,gateProfile,startFrame,gpuPlaybackRecon,bundleDigest,files,agentRoot'
                 $childFields = [ordered]@{}
                 foreach ($childProperty in $childDocument.RootElement.GetProperty('object').EnumerateObject()) {
                     $childValue = $childProperty.Value
-                    if ($childValue.ValueKind -eq $kind::String) { $childFields[$childProperty.Name] = $childValue.GetString() }
-                    elseif ($childValue.ValueKind -eq $kind::Number) { $childFields[$childProperty.Name] = $childValue.GetInt32() }
-                    elseif ($childValue.ValueKind -eq $kind::Array) {
+                    if ($childFields.Contains($childProperty.Name)) { throw 'object' }
+                    if ([string]::Equals($childProperty.Name, 'files', [StringComparison]::Ordinal)) {
+                        if ($childValue.ValueKind -ne $kind::Array) { throw 'files' }
                         $childItems = [System.Collections.Generic.List[object]]::new()
                         foreach ($childItem in $childValue.EnumerateArray()) {
+                            if ($childItem.ValueKind -ne $kind::Object) { throw 'files' }
                             $childItemFields = [ordered]@{}
-                            foreach ($childItemProperty in $childItem.EnumerateObject()) { $childItemFields[$childItemProperty.Name] = $childItemProperty.Value.GetString() }
+                            foreach ($childItemProperty in $childItem.EnumerateObject()) {
+                                if ($childItemProperty.Value.ValueKind -ne $kind::String -or $childItemFields.Contains($childItemProperty.Name)) { throw 'files' }
+                                $childItemFields[$childItemProperty.Name] = $childItemProperty.Value.GetString()
+                            }
+                            if (-not [string]::Equals([string]::Join(',', [string[]]@($childItemFields.Keys)), 'name,sha256', [StringComparison]::Ordinal)) { throw 'files' }
                             # an ordered dictionary, as an in-process run returned each row (adversary pass-21 A4 on 004bde6a: a pscustomobject row has no Contains)
                             $childItems.Add($childItemFields)
                         }
                         $childFields[$childProperty.Name] = $childItems.ToArray()
-                    } else { throw 'object' }
+                    }
+                    elseif ($childValue.ValueKind -eq $kind::String) { $childFields[$childProperty.Name] = $childValue.GetString() }
+                    elseif ($childValue.ValueKind -eq $kind::Number) { $childFields[$childProperty.Name] = $childValue.GetInt32() }
+                    else { throw 'object' }
                 }
+                if (-not [string]::Equals([string]::Join(',', [string[]]@($childFields.Keys)), $childShape, [StringComparison]::Ordinal)) { throw 'object' }
                 if (-not [string]::Equals([string]$childFields['jobFile'], $childOutFile, [StringComparison]::Ordinal)) { throw 'jobFile' }
                 $childFields['jobFile'] = [string]$OutFile
                 $childObjectOut = [pscustomobject]$childFields
@@ -397,18 +430,39 @@ if (-not $referenceFrameIsChild) {
             # THE WRITTEN BYTES ARE THE VERIFIED BYTES (adversary pass-19 A2 on 5c25bcdb; pass-20 A2/A3 on cd967270): they come from the verified record, held in
             # this session's memory, and nothing on disk stands between the record and -OutFile. The write is the base's own: the directory created when missing,
             # then the file created or overwritten in place (a folder that allows overwriting the existing job and not adding a file still takes it, pass-20 A6).
-            # A write that fails is the typed refusal (the base threw untyped there); the session deletes nothing.
+            # A TYPED REFUSAL ONLY WHILE NOTHING IS WRITTEN (adversary pass-21 A1 on 004bde6a, pass-22 A2 on 76f90f51): WriteAllBytes opened the job (which
+            # truncates it) and then wrote, so a write that failed after the open (a full disk, a quota, a byte-range lock) lost the previous job, and a folder
+            # created for the job stayed, under the typed "nothing written" refusal. The open is now its own step: an open that fails while no folder was created
+            # has changed nothing and is the typed refusal REFERENCE_FRAME_JOB_PUBLISH_FAILED; a failure after the open, or after this session created the job's
+            # folder, throws untyped (REFERENCE_FRAME_JOB_WRITE_FAILED), as the base threw on every failed write. The session deletes nothing.
             $childPublished = $false
+            $childWriteFailed = $false
+            $childFolderCreated = $false
+            $childStream = $null
             try {
                 $finalDirectory = [IO.Path]::GetDirectoryName($finalOutFile)
-                if (-not [string]::IsNullOrEmpty($finalDirectory) -and -not [IO.Directory]::Exists($finalDirectory)) { [void][IO.Directory]::CreateDirectory($finalDirectory) }
-                [IO.File]::WriteAllBytes($finalOutFile, $childJobBytes)
-                $childPublished = $true
-            } catch { $childPublished = $false }
+                if (-not [string]::IsNullOrEmpty($finalDirectory) -and -not [IO.Directory]::Exists($finalDirectory)) {
+                    $childFolderCreated = $true
+                    [void][IO.Directory]::CreateDirectory($finalDirectory)
+                }
+                $childStream = [IO.FileStream]::new($finalOutFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            } catch { $childWriteFailed = $childFolderCreated }
+            if ($null -ne $childStream) {
+                try {
+                    $childStream.Write($childJobBytes, 0, $childJobBytes.Length)
+                    $childStream.Dispose()
+                    $childPublished = $true
+                } catch {
+                    $childWriteFailed = $true
+                    try { $childStream.Dispose() } catch { $null = $_ }
+                }
+            }
             if ($childPublished) {
                 $sessionOutput.Add($childLineOut)
                 $sessionOutput.Add($childObjectOut)
                 $sessionExit = 0
+            } elseif ($childWriteFailed) {
+                $sessionThrow = 'REFERENCE_FRAME_JOB_WRITE_FAILED the job could not be written after its destination was opened or its folder created'
             } else {
                 $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED')
             }
@@ -430,6 +484,32 @@ if (-not $referenceFrameIsChild) {
 # the child: the marker is not passed on to anything it starts. -OutFile is the path it writes (the session's null device, or the requested job for a direct
 # run), and its RESULT line and result object name exactly that path (adversary pass-19 A3 on 5c25bcdb)
 [Environment]::SetEnvironmentVariable($referenceFrameChildMarker, [NullString]::Value)
+# A CHILD THE SESSION STARTED (the second marker is '1') reads its free-text parameters from the one line on its standard input (adversary pass-21 A3 on
+# 004bde6a, pass-22 A1 on 76f90f51; header of the parameter list above), each a parameter of that list the command line did not bind, as its exact UTF-8
+# text; anything else on that line is the typed refusal REFERENCE_FRAME_GENERATOR_CHILD_PARAMETERS. Only such a child prints the internal records (the
+# emitted job's bytes, which carry the owner parts' source paths, and the base64 refusal): a direct child-form run prints its public RESULT line alone
+# (adversary pass-21 A5 on 004bde6a).
+$referenceFrameSessionChild = [string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildStdinMarker), '1', [StringComparison]::Ordinal)
+[Environment]::SetEnvironmentVariable($referenceFrameChildStdinMarker, [NullString]::Value)
+if ($referenceFrameSessionChild) {
+    $referenceFrameInputLine = [Console]::In.ReadLine()
+    if ($null -eq $referenceFrameInputLine) { $referenceFrameInputLine = '' }
+    foreach ($referenceFrameInputPair in $referenceFrameInputLine.TrimEnd("`r").Split(',', [StringSplitOptions]::RemoveEmptyEntries)) {
+        $referenceFrameInputColon = $referenceFrameInputPair.IndexOf(':')
+        $referenceFrameInputName = if ($referenceFrameInputColon -gt 0) { $referenceFrameInputPair.Substring(0, $referenceFrameInputColon) } else { '' }
+        $referenceFrameInputValue = $null
+        if ($referenceFrameStdinParameters -ccontains $referenceFrameInputName -and -not $PSBoundParameters.ContainsKey($referenceFrameInputName)) {
+            try { $referenceFrameInputValue = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($referenceFrameInputPair.Substring($referenceFrameInputColon + 1))) } catch { $referenceFrameInputValue = $null }
+        }
+        if ($null -eq $referenceFrameInputValue) {
+            'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHILD_PARAMETERS'
+            exit 21
+        }
+        # language and .NET only, like the rest of this block (test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command)
+        $PSBoundParameters[$referenceFrameInputName] = $referenceFrameInputValue
+        $ExecutionContext.SessionState.PSVariable.Set($referenceFrameInputName, $referenceFrameInputValue)
+    }
+}
 # --- ISOLATION (end) ---
 
 $ErrorActionPreference = 'Stop'
@@ -518,7 +598,8 @@ function Stop-Refused([string]$Code) {
     if ([string]::IsNullOrWhiteSpace($Code)) { $Code = 'REFERENCE_FRAME_REFUSAL_UNTYPED' }
     $refusedLine = "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=$Code"
     Write-Output $refusedLine
-    Write-Output ('REFERENCE_FRAME_CHILD_REFUSED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($refusedLine)))
+    # the internal record only to the session that started this child (ISOLATION end; adversary pass-21 A5 on 004bde6a, its sibling at this function)
+    if ($referenceFrameSessionChild) { Write-Output ('REFERENCE_FRAME_CHILD_REFUSED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($refusedLine))) }
     exit 21
 }
 
@@ -1828,5 +1909,6 @@ $emittedRecord.object = [ordered]@{
 }
 # the public RESULT line first (adversary pass-17 A1: a direct CLI run recognised as the child keeps the public contract; the caller's session ignores it)
 Write-Output $emittedRecord.line
-Write-Output ('REFERENCE_FRAME_CHILD_EMITTED=' +[Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $emittedRecord -Compress -Depth 5))))
+# the internal record only to the session that started this child (ISOLATION end; adversary pass-21 A5 on 004bde6a)
+if ($referenceFrameSessionChild) { Write-Output ('REFERENCE_FRAME_CHILD_EMITTED=' +[Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $emittedRecord -Compress -Depth 5)))) }
 exit 0
