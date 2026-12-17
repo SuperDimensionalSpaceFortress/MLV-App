@@ -852,10 +852,13 @@ class GeneratorTests(_GeneratorCase):
         # the generator itself makes: the [IO.File] read and open methods, Resolve-Path, Get-Content, Import-Module and the module-source reader.
         command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(GENERATOR)) + ", [ref]$null, [ref]$null); "
                    "$reads = @('Resolve-AttrCudaSmokeRunnerClosure', 'Resolve-AttrCudaCommittedBlobId', 'Save-AttrCudaCommittedBlobBytes', "
-                   "'Resolve-Path', 'Get-Content', 'Import-Module', 'Get-AttrCudaEmbeddedFunctionSource'); "
+                   "'Resolve-Path', 'Get-Content', 'Import-Module', 'Get-AttrCudaEmbeddedFunctionSource', 'Resolve-DvAdmissionSources'); "
+                   # adversary pass-14 A8 on 9a632fbb: a static [Diagnostics.Process]::Start is a launch too, and Resolve-DvAdmissionSources reads the consent
+                   # and venue-table files (two [IO.File]::ReadAllText calls under -OfflineTestMode)
                    "$fileReads = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Static -and "
-                   "$n.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and @('IO.File', 'System.IO.File') -contains $n.Expression.TypeName.FullName -and "
-                   "$n.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and ($n.Member.Value -like 'Read*' -or $n.Member.Value -like 'Open*') }, $true)); "
+                   "$n.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and $n.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and "
+                   "((@('IO.File', 'System.IO.File') -contains $n.Expression.TypeName.FullName -and ($n.Member.Value -like 'Read*' -or $n.Member.Value -like 'Open*')) -or "
+                   "(@('Diagnostics.Process', 'System.Diagnostics.Process') -contains $n.Expression.TypeName.FullName -and $n.Member.Value -ceq 'Start')) }, $true)); "
                    "foreach ($c in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) + $fileReads) { "
                    "$native = $c -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or $c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand; "
                    "if (-not $native -and $reads -notcontains $c.GetCommandName()) { continue }; "
@@ -946,6 +949,106 @@ class GeneratorTests(_GeneratorCase):
         self.assertEqual((lines.get("A_REFUSED"), lines.get("B_EMITTED"), lines.get("DONE")), ("True", "True", "True,True"), proc.stdout + proc.stderr)
         self.assertEqual(lines.get("AFTER_TRACE"), str(trace2), "the caller's GIT_TRACE was not put back")
         self.assertFalse(trace2.exists(), "a git started by one of the two runs wrote the caller's GIT_TRACE target")
+
+    def test_no_output_reaches_the_callers_pipeline_while_the_generator_holds_the_git_environment(self) -> None:
+        # adversary pass-14 A1 on 9a632fbb, its own input and its class: the generator wrote its RESULT line (and its result object) to the caller's pipeline while
+        # it still held the per-process lock, so a ForEach-Object that started a second run in another runspace and waited for it deadlocked (B waited for the
+        # lock, A could not reach its release while the callback waited). The caller's environment is now put back and the lock released BEFORE any output: for
+        # every object the caller receives, another thread finds the lock free, and a second run started from the RESULT line finishes while the callback waits.
+        probe = ("{ $m = [System.Threading.Mutex]::new($false, 'Local\\MLVApp.ReferenceFrameGenerator.GitEnvironment.' + $PID); "
+                 "try { $got = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $got = $true }; if ($got) { $m.ReleaseMutex() }; $m.Dispose(); $got }")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        for label, extra in (("adversary-A1-emitted", ""), ("typed-refusal", "-GpuPlaybackRecon OFF")):
+            with self.subTest(label=label):
+                trace = self.tmp / f"pipeline-lock-trace-{label}.txt"
+                out = self.tmp / f"pipeline-lock-{label}.job.ps1"
+                out_b = self.tmp / f"pipeline-lock-second-{label}.job.ps1"
+                command = (f"$env:GIT_TRACE = {_q(str(trace))}; $probeText = {_q(probe[2:-2])}; $held = 0; $objects = 0; $started = $false; $secondDone = 'none'; "
+                           f"& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} "
+                           f"-OutFile {_q(str(out))} {extra} | ForEach-Object {{ $objects++; "
+                           "$r = [powershell]::Create(); [void]$r.AddScript($probeText); if (-not [bool](@($r.Invoke())[0])) { $held++ }; $r.Dispose(); "
+                           "if ([string]$_ -like 'RESULT=*') { "
+                           + self._runspace_generator("b", out_b) +
+                           "$started = $true; $secondDone = $bHandle.AsyncWaitHandle.WaitOne(120000) } }; "
+                           "if ($started) { [void]$bHandle.AsyncWaitHandle.WaitOne(300000) }; "
+                           "Write-Output \"OBJECTS=$objects\"; Write-Output \"HELD=$held\"; Write-Output \"SECOND_DONE=$secondDone\"; Write-Output \"AFTER_TRACE=$env:GIT_TRACE\"")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env, timeout=900)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line and line.split("=", 1)[0].isupper()}
+                self.assertNotEqual(lines.get("OBJECTS"), "0", proc.stdout + proc.stderr)
+                self.assertEqual(lines.get("HELD"), "0", "the caller's pipeline received output while the generator held the git environment")
+                self.assertEqual(lines.get("SECOND_DONE"), "True", "a second run started from the RESULT line could not finish while the caller waited for it")
+                self.assertEqual(lines.get("AFTER_TRACE"), str(trace))
+                self.assertFalse(trace.exists(), "a git started by one of the runs wrote the caller's GIT_TRACE target")
+
+    def test_a_generator_run_re_entered_on_the_same_thread_is_refused_typed_and_never_snapshots_the_scrubbed_environment(self) -> None:
+        # adversary pass-14 A1 on 9a632fbb, its second input: a mutex is recursive, so a call back into the generator ON THE SAME THREAD while a run holds the git
+        # environment (here: a caller's global `git` function, which every `& git` of the generator resolves to) re-acquired it and snapshotted the first run's
+        # SCRUBBED values as "the caller's". The nested run is now refused, typed (REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED); the outer run goes on.
+        trace = self.tmp / "reentry-trace.txt"
+        out = self.tmp / "reentry-outer.job.ps1"
+        nested_out = self.tmp / "reentry-nested.job.ps1"
+        call = (f"& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile ")
+        command = (f"$env:GIT_TRACE = {_q(str(trace))}; $global:depth = 0; $global:nested = @(); "
+                   "function global:git { if ($global:depth -eq 0 -and $args.Count -ge 1 -and [string]$args[0] -ceq '--no-lazy-fetch') { $global:depth = 1; "
+                   f"$global:nested = @({call}{_q(str(nested_out))} | ForEach-Object {{ [string]$_ }}) }}; & git.exe @args }}; "
+                   f"$outer = @({call}{_q(str(out))} | ForEach-Object {{ [string]$_ }}); "
+                   "Write-Output ('NESTED=' + ($global:nested -join '|')); Write-Output ('OUTER_EMITTED=' + (@($outer | Where-Object { $_ -like 'RESULT=REFERENCE_FRAME_JOB_EMITTED*' }).Count -eq 1)); "
+                   "Write-Output \"AFTER_TRACE=$env:GIT_TRACE\"")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env, timeout=600)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line and line.split("=", 1)[0].isupper()}
+        self.assertEqual(lines.get("NESTED"), "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED", proc.stdout + proc.stderr)
+        self.assertFalse(nested_out.exists())
+        self.assertEqual(lines.get("OUTER_EMITTED"), "True", proc.stdout + proc.stderr)
+        self.assertEqual(lines.get("AFTER_TRACE"), str(trace))
+        self.assertFalse(trace.exists(), "a git started by the generator wrote the caller's GIT_TRACE target")
+
+    def test_a_startup_module_in_the_interpreters_own_site_packages_never_runs_in_the_generators_python(self) -> None:
+        # adversary pass-14 A2 on 9a632fbb, its own input: -I does not turn site initialisation off, so a sitecustomize.py in the site-packages of a virtual
+        # environment first on PATH ran in the validator, exited 7, and the valid spec was refused (REFERENCE_FRAME_GATE_SPEC_INVALID). Every Python the generator
+        # starts now also runs with -S (no site module: no sitecustomize, no site-packages; the validator and the resolver use the standard library only).
+        venv = self.tmp / "site-venv"
+        if not (venv / "Scripts" / "python.exe").exists():
+            subprocess.run([*_generator_python(), "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
+        markers = self.tmp / "site-venv-markers"
+        markers.mkdir(exist_ok=True)
+        (venv / "Lib" / "site-packages" / "sitecustomize.py").write_text(
+            f"import os, sys\nopen(os.path.join({str(markers)!r}, 'ran-%d' % os.getpid()), 'w').close()\n"
+            "if len(sys.argv) == 2 and sys.argv[1].endswith('output_budget.py'):\n    raise SystemExit(7)\n", encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env["PATH"] = str(venv / "Scripts") + os.pathsep + os.environ.get("PATH", "")
+        found = shutil.which("python.exe", path=env["PATH"])
+        self.assertIsNotNone(found)
+        self.assertEqual(os.path.normcase(os.path.realpath(found)), os.path.normcase(os.path.realpath(venv / "Scripts" / "python.exe")), "PATH does not pick the venv")
+        # control: under -I -B the venv's startup module runs and aborts a validator-shaped call, so the assertions below are not vacuous
+        control = subprocess.run([str(venv / "Scripts" / "python.exe"), "-I", "-B", "-c", "pass", str(ROOT / "tools" / "gates" / "output_budget.py")], capture_output=True, env=env)
+        # (CPython 3.14 reports a SystemExit raised during site initialisation as exit 1, not its own code)
+        self.assertNotEqual(control.returncode, 0, "control: the venv's startup module did not run, so this case proves nothing")
+        self.assertIn(b"SystemExit", control.stderr, "control: the call failed for another reason, so this case proves nothing")
+        for marker in markers.iterdir():
+            marker.unlink()
+        out = self.tmp / "site-venv.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID,
+                     "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+        self.assertEqual([marker.name for marker in markers.iterdir()], [], "a Python process the generator started ran the interpreter's startup module")
+
+    def test_the_generator_resolves_its_python_once_and_every_python_step_runs_that_interpreter(self) -> None:
+        # adversary pass-14 A3 on 9a632fbb, its class: the clip resolver resolved Python a SECOND time, so a PATH changed between the git probe and the resolver
+        # (from another runspace of the process) launched another interpreter beside an unprobed git. Python is now resolved once; the probe, the validator and
+        # the resolver all run that one interpreter. (A fetch stays impossible for any git: GIT_ALLOW_PROTOCOL, pass-13 A3.)
+        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(GENERATOR)) + ", [ref]$null, [ref]$null); "
+                   "$calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-ReferenceFramePython' }, $true)); "
+                   "Write-Output ('CALLS=' + (@($calls | ForEach-Object { $_.Extent.StartLineNumber }) -join ','))")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls = [line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("CALLS=")]
+        self.assertEqual(len(calls), 1, proc.stdout)
+        self.assertEqual(len(calls[0].split(",")), 1, f"Python is resolved at more than one generator line: {calls[0]}")
 
     def test_a_python_startup_module_on_the_callers_path_never_runs_in_the_generators_python(self) -> None:
         # adversary pass-13 A2 on c13b81b9, its own input and its class: the Python git probe ran isolated (-I), the clip resolver did not, so a sitecustomize.py
