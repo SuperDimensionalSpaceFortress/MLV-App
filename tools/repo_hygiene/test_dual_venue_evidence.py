@@ -366,6 +366,13 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# CPU-SCALE8-X8-LEG-SPEC-1 (for CPU-SCALE8-X8-VENUE-LEG-1; Invoke-VenueLeg.ps1 refuses an uncommitted spec, LEG_SPEC_NOT_COMMITTED): the scale-8 copies of
+# the two s4 cpu-reduced look legs, keyed to the s4 cell each one copies. Both keep playbackProcessing receipt (the Processed8 consumer; the job refuses a
+# receipt run that missed Processed8, exit 33). Each differs from its source only in legId, card and scaleFactor 8; Look Assist stays forced Cinematic
+# (legType look). test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8 pins that. The Debayered16 (playbackProcessing subset) arm is card
+# CPU-SCALE8-X8-SUBSET-ARM-1: its route gates need runner-side log-derived processed8/16MeasuredFrames first (r1 adversary A1/A2 on ffb79ec3).
+CPU_SCALE8_LEGS = {f"legs/m16-1243-cpu-reduced-{mode}-s8.json": f"legs/m16-1243-cpu-reduced-{mode}-s4.json" for mode in ("fullscreen", "windowed")}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *CPU_SCALE8_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -417,6 +424,54 @@ def git(*args: str) -> str:
 
 def lf(text: str) -> str:
     return text.replace("\r\n", "\n")
+
+
+def _refuse_repeated_member(pairs: list) -> dict:
+    seen: set = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate JSON member {key!r}")
+        seen.add(key)
+    return dict(pairs)
+
+
+def loads_leg_spec(text: str):
+    """Parse a committed leg spec text, refusing a repeated member at any depth: json.loads keeps the LAST one, so a spec holding
+    "contactSheetFrames": 5, "contactSheetFrames": 6 reads as a clean 6 here while the venue planner returns unknown and batch preflight refuses the
+    leg (LEG_SPEC_INVALID, Invoke-VenueLeaseBatch.ps1)."""
+    return json.loads(text, object_pairs_hook=_refuse_repeated_member)
+
+
+def assert_role_keys_unambiguous(roles: dict) -> None:
+    """ConvertFrom-DvVenueTableText refuses a roles table with two card keys that differ only in case (DVE_VENUE_TABLE_INVALID)."""
+    folded: dict = {}
+    for card in roles:
+        if card.casefold() in folded:
+            raise AssertionError(f"roles holds {folded[card.casefold()]!r} and {card!r}, which differ only in case")
+        folded[card.casefold()] = card
+
+
+def type_tagged(value):
+    """A copy of a parsed JSON value with every scalar as (type name, value), so == cannot pass 6 against 6.0 or true against 1."""
+    if isinstance(value, dict):
+        return {key: type_tagged(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [type_tagged(item) for item in value]
+    return (type(value).__name__, value)
+
+
+def cpu_scale8_expected_spec(mode: str) -> dict:
+    """The literal scale-8 cpu-reduced look spec of a display mode, written out independently of the s4 source so a joint s4+s8 edit of any field fails."""
+    criteria = [{"metric": "lookAssistForced", "op": "eq", "value": True}, {"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"}]
+    return {"schema": "mlv-app/dual-venue-leg/v1", "legId": f"m16-1243-cpu-reduced-{mode}-s8", "card": "CPU-SCALE8-X8-VENUE-LEG-1", "legType": "look",
+            "clipId": "M16-1243", "playSeconds": 25, "backends": ["cpu"], "scaleFactor": 8, "displayMode": mode,
+            "generatorArgs": {"telemetryArm": "LIGHT", "cpuQuiescenceThresholdPercent": 95, "playbackProcessing": "receipt"},
+            "timeouts": {"queueWaitSec": 900, "extraClaimedWaitSec": 600}, "look": {"contactSheetFrames": 6, "lookFlavor": "cinematic"},
+            "criteria": {"acceptance": {"cpu": criteria}, "supplementary": {"cpu": criteria}}}
+
+
+def load_leg_spec(path: Path):
+    return loads_leg_spec(Path(path).read_text(encoding="utf-8"))
 
 
 def good_block(**over) -> dict:
@@ -9056,6 +9111,143 @@ class LegSpecSchemaTests(unittest.TestCase):
             for key in ("clipId", "playSeconds", "backends", "scaleFactor", "displayMode", "timeouts", "criteria"):
                 self.assertEqual(pace[key], cell[key], f"{rel}: {key}")
 
+    def _assert_cpu_scale8_copy_fields(self, spec: dict, source: dict, rel: str) -> None:
+        """Every field of an s8 spec except legId, card and scaleFactor equals its s4 source's, scalar types included (a type-tagged copy of each side:
+        plain == would pass 6 against 6.0 and true against 1)."""
+        def tagged(value):
+            if isinstance(value, dict):
+                return {key: tagged(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [tagged(item) for item in value]
+            return (type(value).__name__, value)
+
+        for key in set(spec) | set(source):
+            if key not in ("legId", "card", "scaleFactor"):
+                self.assertEqual(tagged(spec.get(key)), tagged(source.get(key)), f"{rel}: {key}")
+
+    def test_cpu_scale8_copy_pin_rejects_a_scalar_type_change(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r5 (sol r4 blocker): Python == treats 6 as 6.0 and true as 1, so a copy pin built on it passes contactSheetFrames 6.0
+        (live preflight refuses it) and a lookAssistForced criterion value 1 (a numeric metric of 1 then satisfies it). The pin must reject each, in both
+        specs and both criteria roles, and must keep accepting the untouched spec."""
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            source = load_leg_spec(DV / source_rel)
+            clean = load_leg_spec(DV / rel)
+            self._assert_cpu_scale8_copy_fields(clean, source, rel)
+
+            def contact_sheet_float(spec: dict) -> None:
+                spec["look"]["contactSheetFrames"] = float(spec["look"]["contactSheetFrames"])
+
+            mutations = [("contactSheetFrames 6.0", contact_sheet_float)]
+            for role in ("acceptance", "supplementary"):
+                mutations.append((f"{role} lookAssistForced value 1", lambda spec, role=role: spec["criteria"][role]["cpu"][0].update(value=1)))
+                mutations.append((f"{role} lookAssistForced value 1.0", lambda spec, role=role: spec["criteria"][role]["cpu"][0].update(value=1.0)))
+            for label, mutate in mutations:
+                bad = json.loads(json.dumps(clean))
+                mutate(bad)
+                self.assertEqual(bad, clean, f"{label}: the mutation is invisible to == (the premise of this test)")
+                with self.assertRaises(AssertionError, msg=f"{rel}: {label}"):
+                    self._assert_cpu_scale8_copy_fields(bad, source, rel)
+
+    def _assert_cpu_scale8_leg(self, spec_text: str, source_text: str, rel: str) -> None:
+        """The per-leg checks of test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8, taking the two spec TEXTS so a test can feed a mutated copy."""
+        spec = loads_leg_spec(spec_text)
+        source = loads_leg_spec(source_text)
+        self.jsonschema.validate(spec, self.schema)
+        self.assertEqual(spec["legId"], Path(rel).stem, rel)
+        self.assertEqual(spec["card"], "CPU-SCALE8-X8-VENUE-LEG-1", rel)
+        self.assertEqual(spec["scaleFactor"], 8, rel)
+        self.assertEqual(spec["displayMode"], source["displayMode"], rel)
+        self.assertEqual(spec["legType"], "look", rel)
+        self.assertEqual(spec["look"]["lookFlavor"], "cinematic", rel)
+        self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
+        self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", rel)
+        self._assert_cpu_scale8_copy_fields(spec, source, rel)
+        # the copy pin sees only a difference BETWEEN the two sides, so the whole s8 spec is also pinned to a literal, scalar types included
+        self.assertEqual(type_tagged(spec), type_tagged(cpu_scale8_expected_spec(spec["displayMode"])), f"{rel}: the s8 spec is the literal expected spec")
+        # the copy pin cannot see both sides drift together, so the two scalars a type change breaks are pinned by literal type AND value here too
+        frames = spec["look"]["contactSheetFrames"]
+        self.assertTrue(type(frames) is int and frames == 6, f"{rel}: contactSheetFrames is the integer 6, independently of the s4 source (got {frames!r})")
+        for role in ("acceptance", "supplementary"):
+            self.assertIs(spec["criteria"][role]["cpu"][0]["value"], True, f"{rel} {role}: lookAssistForced is the boolean true, never 1")
+
+    def test_cpu_scale8_leg_check_rejects_a_duplicate_member_and_a_joint_s4_s8_drift(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 (sol r5 blockers): Python json.loads keeps the LAST of a repeated member, so a spec holding
+        "contactSheetFrames": 5, "contactSheetFrames": 6 read as a clean 6 here while the venue planner returned unknown and batch preflight refused the leg
+        (LEG_SPEC_INVALID); and an integer type pin accepts 5, so a joint s4+s8 change to 5 changed the capture schedule behind a green copy pin. Each
+        mutation is applied to TEXT in memory (the committed specs are never edited), on the s8 spec, on its s4 source, and at nested depth."""
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            spec_text = (DV / rel).read_text(encoding="utf-8")
+            source_text = (DV / source_rel).read_text(encoding="utf-8")
+            self._assert_cpu_scale8_leg(spec_text, source_text, rel)   # the untouched pair passes (the baseline of every row below)
+            repeats = [("contactSheetFrames 5 then 6", '"contactSheetFrames": 6', '"contactSheetFrames": 5, "contactSheetFrames": 6'),
+                       ("top-level scaleFactor repeated", '"scaleFactor": ', '"scaleFactor": 99, "scaleFactor": '),
+                       ("nested criteria value repeated", '"value": true', '"value": false, "value": true')]
+            for label, needle, replacement in repeats:
+                for side, text, other in (("s8 spec", spec_text, source_text), ("s4 source", source_text, spec_text)):
+                    self.assertIn(needle, text, f"{rel} {side} {label}: the needle must exist")
+                    bad = text.replace(needle, replacement, 1)
+                    self.assertEqual(json.loads(bad), json.loads(text), f"{rel} {side} {label}: the repeat is invisible to json.loads (the premise)")
+                    pair = (bad, other) if side == "s8 spec" else (other, bad)
+                    with self.assertRaisesRegex(ValueError, "duplicate JSON member", msg=f"{rel} {side} {label}"):
+                        self._assert_cpu_scale8_leg(*pair, rel)
+
+    def test_cpu_scale8_leg_check_rejects_a_joint_s4_s8_drift_of_the_pinned_scalars(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 (sol r5 blocker 2): the copy pin sees equal sides, so only a literal pin on the s8 spec fails a joint s4+s8 change
+        (contactSheetFrames 5 changes the capture schedule the runner forwards to the generator, Invoke-VenueLeg.ps1 contact-sheet argument)."""
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            spec_text = (DV / rel).read_text(encoding="utf-8")
+            source_text = (DV / source_rel).read_text(encoding="utf-8")
+            self._assert_cpu_scale8_leg(spec_text, source_text, rel)   # the untouched pair passes (the baseline of every row below)
+            for label, needle, replacement in (("frames 5 on both", '"contactSheetFrames": 6', '"contactSheetFrames": 5'),
+                                               ("frames 6.0 on both", '"contactSheetFrames": 6', '"contactSheetFrames": 6.0'),
+                                               ("frames true on both", '"contactSheetFrames": 6', '"contactSheetFrames": true'),
+                                               ("criterion 1 on both", '"op": "eq", "value": true', '"op": "eq", "value": 1'),
+                                               # adversary r6 A1/A2/A4 (one class: a field no pin names drifts on both sides together)
+                                               ("acceptedEffectiveScale cpu 4 on both", '"backends": ["cpu"],', '"backends": ["cpu"], "acceptedEffectiveScale": {"cpu": 4},'),
+                                               ("criterion op ne on both", '"op": "eq", "value": true', '"op": "ne", "value": true'),
+                                               ("criterion op ge on both", '"op": "eq", "value": true', '"op": "ge", "value": true'),
+                                               ("quiescence 0.01 on both", '"cpuQuiescenceThresholdPercent": 95', '"cpuQuiescenceThresholdPercent": 0.01'),
+                                               ("playSeconds 5 on both", '"playSeconds": 25', '"playSeconds": 5')):
+                self.assertIn(needle, spec_text, f"{rel}: {label}: the needle must exist")
+                with self.subTest(rel=rel, label=label), self.assertRaises((AssertionError, self.jsonschema.ValidationError), msg=f"{rel}: {label}"):   # the schema refuses a boolean frame count first
+                    self._assert_cpu_scale8_leg(spec_text.replace(needle, replacement), source_text.replace(needle, replacement), rel)
+
+    def test_the_venue_role_table_refuses_a_case_variant_card_key(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 (adversary A3): ConvertFrom-DvVenueTableText refuses a roles table holding two keys that differ only in case
+        (DVE_VENUE_TABLE_INVALID), which json.loads and a duplicate-member hook both accept, so the committed table is checked for it here."""
+        roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        assert_role_keys_unambiguous(roles)
+        for card in ("CPU-SCALE8-X8-VENUE-LEG-1", "CPU-DUALISO-REDUCED-ISO-NOTCH-1"):
+            bad = dict(roles, **{card.lower(): {"bachelor": "supplementary", "ultra-magnus": "supplementary"}})
+            with self.assertRaisesRegex(AssertionError, "case", msg=card):
+                assert_role_keys_unambiguous(bad)
+
+    def test_no_committed_leg_spec_or_venue_table_repeats_a_json_member(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 sibling sweep: every committed leg spec and venues.json parses with a repeated member refused, at any depth."""
+        paths = [*sorted((DV / "legs").glob("*.json")), DV / "venues.json"]
+        self.assertGreater(len(paths), 2)
+        for path in paths:
+            try:
+                load_leg_spec(path)
+            except ValueError as error:
+                self.fail(f"{path.name}: {error}")
+
+    def test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1: each scale-8 cpu leg is the s4 cpu-reduced look leg of its display mode except legId, card and scaleFactor 8. Its
+        generatorArgs (playbackProcessing receipt, the Processed8 consumer) and criteria are the source's unchanged, and Look Assist stays forced Cinematic,
+        so a later edit cannot quietly switch it off, move a leg to another consumer, or change any other field of the measured shape. The Debayered16
+        (subset) arm is card CPU-SCALE8-X8-SUBSET-ARM-1."""
+        self.assertEqual(len(CPU_SCALE8_LEGS), 2)
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            self._assert_cpu_scale8_leg((DV / rel).read_text(encoding="utf-8"), (DV / source_rel).read_text(encoding="utf-8"), rel)
+        # A card venues.json does not name takes defaultRole supplementary on BOTH venues (adversary A1 on 17a37331), so no s8 leg could supply
+        # acceptance evidence: the card declares the roles of the s4 card it copies, pinned by value too (r2 adversary A2 on c63d5c29: equality alone passes
+        # when both cards drift to supplementary on Bachelor together).
+        roles = loads_leg_spec((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        assert_role_keys_unambiguous(roles)
+        self.assertEqual(roles["CPU-SCALE8-X8-VENUE-LEG-1"], {"bachelor": "acceptance", "ultra-magnus": "supplementary"})
+        self.assertEqual(roles["CPU-SCALE8-X8-VENUE-LEG-1"], roles["CPU-DUALISO-REDUCED-ISO-NOTCH-1"])
+
     def test_the_cpu_receipt_heavy_leg_is_the_cpu_reduced_pace_twin_with_the_frame_log_kept(self) -> None:
         """PROCESSED8-MEASURED-BRANCH-HEAVY-LEG-SPEC-1: the leg that routes a cpu leg's frames to Processed8 (playbackProcessing receipt; the default subset
         routes them to Debayered16) AND logs per-frame rows (telemetryArm HEAVY; LIGHT disables the playback_smoke.frame line). It is the cpu-reduced fullscreen
@@ -9553,6 +9745,11 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertRegex(spec["legId"], r"^m16-1243-cpu-reduced-(fullscreen|windowed)-s[24]$", path.name)
                 self.assertEqual(spec["backends"], ["cpu"], path.name)
                 self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", path.name)
+            elif spec["card"] == "CPU-SCALE8-X8-VENUE-LEG-1":   # the scale-8 copies of the s4 cpu-reduced look legs (CPU-SCALE8-X8-LEG-SPEC-1), named by their cell
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertRegex(spec["legId"], r"^m16-1243-cpu-reduced-(fullscreen|windowed)-s8$", path.name)
+                self.assertEqual(spec["backends"], ["cpu"], path.name)
+                self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", path.name)   # the Processed8 consumer
             elif spec["card"] == "CUDA-HEADROOM-1" and "legs/" + path.name in (*NATIVE_PACED_LEGS, *NATIVE_TRACE_LEGS, *RELEASE_SYNC_LEGS, *WAKE_POST_LEGS):   # the PACED M16-1457 native s2/s4 legs (r2 of the LUT-keep card)
                 # and their per-present trace twins (HFR-NATIVE-M16-1457-PRESENT-TRACE-LEGS-1, NATIVE_TRACE_LEGS; presentTrace only on a -trace- leg), the
                 # deferred-release isolation twin (HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 r7, RELEASE_SYNC_LEGS; the kill switch only on a -release-sync leg)
@@ -9942,6 +10139,10 @@ NO_PACE_TWIN_BY_DESIGN = {
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
+    # CPU-SCALE8-X8-LEG-SPEC-1 r2 (adversary A1 on c63d5c29): the two scale-8 copies of the s4 cpu-reduced look cells (CPU_SCALE8_LEGS). The s4 cells' pace twins
+    # run at scale 4, so they do not twin a scale-8 cell.
+    **{f"m16-1243-cpu-reduced-{mode}-s8": "scale-8 copy of the s4 cpu-reduced look cell (CPU-SCALE8-X8-VENUE-LEG-1): its first round checks the x8 Processed8 route and the forced Cinematic look at scale 8, so a capture-free s8 pace twin waits for the first PR that cites an absolute figure from it"
+       for mode in ("fullscreen", "windowed")},
 }
 
 
