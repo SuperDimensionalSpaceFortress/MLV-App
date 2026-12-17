@@ -112,7 +112,10 @@ public:
      * owed and the census ends; a hold cut short, or one that ends after the wait, ends it with owed as it was before the
      * holds (a pid already decided in that attempt is then checked again by the next census). A2: what its own
      * bookkeeping throws is left to the caller (censusOrLost). r9 (adversary e59820bd A3): spent() is asked before each
-     * pid an attempt unites (a deadline met there ends the census as a late read does) and before owed is published. */
+     * pid an attempt unites (a deadline met there ends the census as a late read does) and before owed is published.
+     * r9 (adversary 58774617 A3): the census gives pids room for capacity before it asks spent() and calls read, so the
+     * read's only setup is its own query buffer and collecting a list never allocates; a reserve that throws counts as a
+     * failed read. */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
@@ -131,7 +134,8 @@ public:
      * PROCESS_QUERY_LIMITED_INFORMATION), nullptr with error set (GetLastError) when it fails. membership:
      * IsProcessInJob, answering whether it read the membership and setting inJob. close: CloseHandle. keep: the handle and
      * pid join the tree's members (it closes the handle itself when it throws). Answers whether the pid was decided
-     * (pidCheck). */
+     * (pidCheck). No step starts once spent(); a step that ends after it decides nothing (r9, adversary 58774617 A2), and
+     * an opened handle that is not kept is closed, also when membership throws (advisory 58774617 A4). */
     static bool holdPid( quint32 pid, const std::function<bool( quint32 pid )> &isHeld,
                          const std::function<void*( quint32 pid, unsigned long &error )> &open,
                          const std::function<bool( void *handle, bool &inJob )> &membership,

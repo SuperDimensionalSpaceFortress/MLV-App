@@ -205,9 +205,19 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         pids.clear();
         quint32 assigned = 0;
         CensusRead answer = CensusRead::Failed;
+        bool room = true;
         try
         {
-            answer = read( capacity, pids, assigned );
+            pids.reserve( static_cast<int>( capacity ) ); /* r9 (adversary 58774617 A3): collecting a list never allocates */
+        }
+        catch( ... )
+        {
+            room = false; /* out of memory once: a failed read, asked again */
+        }
+        if( spent() ) return false; /* r9 (adversary 58774617 A3): no read after a setup that took the wait */
+        try
+        {
+            if( room ) answer = read( capacity, pids, assigned );
         }
         catch( ... )
         {
@@ -276,8 +286,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
     HANDLE job = static_cast<HANDLE>( child.job );
     const auto read = [job, &spent]( quint32 capacity, QVector<quint32> &pids, quint32 &assigned ) {
         std::vector<char> buffer( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
-        pids.reserve( static_cast<int>( capacity ) ); /* r9 (adversary 9ca82620 A2 class): collecting a list never allocates */
-        if( spent() ) return CensusRead::Failed; /* r7 (adversary 2354944c A2): no query after a buffer that took the wait */
+        if( spent() ) return CensusRead::Failed; /* pids has room for capacity (takeCensus), so collecting never allocates */ /* r7 (adversary 2354944c A2): no query after a buffer that took the wait */
         auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
         const bool whole = QueryInformationJobObject( job, JobObjectBasicProcessIdList, list,
                                                       static_cast<DWORD>( buffer.size() ), nullptr ) != FALSE;
@@ -360,7 +369,16 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
         return false;
     }
     bool inJob = false;
-    const bool membershipRead = h && membership( h, inJob );
+    bool membershipRead = false;
+    try
+    {
+        membershipRead = h && membership( h, inJob );
+    }
+    catch( ... )
+    {
+        close( h ); /* r9 (advisory 58774617 A4): an opened handle is never leaked */
+        throw;
+    }
     if( h && spent() ) /* r9 (adversary e59820bd A2): a membership read that ended after the wait keeps nothing */
     {
         close( h );
@@ -373,7 +391,9 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
         return check != PidCheck::Undecided; /* Gone, or residual r2 (Other); Undecided: owed (takeCensus) */
     }
     keep( h, pid );
-    return true;
+    /* r9 (adversary 58774617 A2): a keep that ended after the wait does not count as decided (the pid stays owed); what it
+     * kept is a live member's handle, which never eases a release (treeSettled waits for it) and closeTree closes */
+    return !spent();
 }
 
 bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole )
