@@ -784,10 +784,8 @@ private:
     std::vector<float> m_debayered16ReconScratch;
     Debayered16ReconReuseCounters m_debayered16ReconReuseCounters;
     std::vector<uint16_t> m_gpuPlaybackReconStateRgb16;
-    /* PLAYBACK-CUDA-HONOUR-SCALE-1: the reduced prepared Bayer with each sample
-     * averaged with the same-colour sample two rows away (the opposite ISO), the
-     * source of a reduced slot's shadows/highlights frame state. */
-    std::vector<uint16_t> m_gpuReducedShSourceBayer;
+    // Exposure-matched S/H scratch. The texture presenter owns the original samples.
+    std::vector<uint16_t> m_gpuMatchedShSourceBayer;
     std::array<GpuPlaybackReconTextureState::LutCacheEntry,
                kGpuPlaybackReconTextureLutCacheSlots>
         m_gpuPlaybackReconTextureLutCache;
