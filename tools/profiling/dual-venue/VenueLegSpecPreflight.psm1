@@ -65,14 +65,16 @@ public static class VenueLegSpecNative {
     // read the wall clock stopped (a forward step after it sampled its room) by that end, never by the room it sampled before the read.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, long monoEndTimestamp, out byte[] bytes, out string error, out string identity, out bool byWall) {
         bytes = null; error = null; identity = null; byWall = false;
-        // r11 (adversary 48f3d56a A5): ONE reading of each clock at entry, judged by BoundLeftMs, the wall clock read LAST. The entry judged the wall end first and the
-        // monotonic end second, so a caller descheduled between the two (the wall end passed meanwhile) returned TIMEOUT with byWall=false from the stale wall sample, and
-        // the load reported the cap (chain exit 2) instead of the deadline (exit 3). Read last, the wall sample is never older than the monotonic one it is judged with.
-        // (timeoutMs <= 0 is no bound at all: the cap is spent at elapsed 0, and the label still says whether the wall end had passed.)
-        long entryMono = System.Diagnostics.Stopwatch.GetTimestamp();
+        // r11 (adversary 48f3d56a A5; ed221746 A2): ONE judgement of both clocks at entry by BoundLeftMs, the wall clock read first and the monotonic clock LAST (as
+        // Bound.Judge). The entry judged the wall end alone first, so a caller descheduled before its monotonic check (the wall end passed meanwhile) returned TIMEOUT
+        // with byWall=false from the stale wall sample, and the load reported the cap (chain exit 2) instead of the deadline (exit 3). An entry judged over re-reads the
+        // wall clock for its label, so that pause is labelled the wall end's. (timeoutMs <= 0 is no bound at all: the cap is spent at elapsed 0.)
+        long entryWallTicks = DateTime.UtcNow.Ticks;
         PauseBetweenEntrySamples();
         bool entryWall;
-        if (BoundLeftMs(timeoutMs, 0, notAfterTicks, DateTime.UtcNow.Ticks, monoEndTimestamp, entryMono, System.Diagnostics.Stopwatch.Frequency, out entryWall) <= 0) { byWall = entryWall; return 2; }
+        if (BoundLeftMs(timeoutMs, 0, notAfterTicks, entryWallTicks, monoEndTimestamp, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out entryWall) <= 0) {
+            byWall = entryWall || Past(notAfterTicks); return 2;
+        }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
@@ -182,11 +184,16 @@ public static class VenueLegSpecNative {
                 int pause = System.Threading.Interlocked.Exchange(ref TestJudgePauseMs, 0);
                 if (pause > 0) { System.Threading.Thread.Sleep(pause); }
             }
-            // r11 (adversary 48f3d56a A5 sibling): the monotonic readings first, the wall clock LAST (arguments are evaluated left to right, and the monotonic timestamp
-            // used to be read after the wall clock), so a judge descheduled between its readings never labels a wall-stopped bound from a stale wall sample
-            long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
+            // r11 (adversary ed221746 A2, after 48f3d56a A5): the wall clock is read FIRST and the monotonic readings (the cap's elapsed time and the absolute
+            // monotonic end's timestamp) LAST, so whether the bound is over is judged on monotonic readings no older than anything else this judgement read (a
+            // judge descheduled after an early monotonic reading answered live past the monotonic end). A bound judged over whose wall end had not passed at the
+            // early wall reading re-reads the wall clock for its LABEL only (48f3d56a A5: a pause between the readings that the wall end passed is labelled the
+            // wall end's); a wall end once seen is never unseen (ea5dccb5 A1).
+            long wallNow = DateTime.UtcNow.Ticks;
             PauseBetweenJudgeSamples();
-            return BoundLeftMs(capMs, sw.ElapsedMilliseconds, notAfter, DateTime.UtcNow.Ticks, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
+            int left = BoundLeftMs(capMs, sw.ElapsedMilliseconds, notAfter, wallNow, monoEnd, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out wall);
+            if (left <= 0 && !wall) { wall = Past(notAfter); }
+            return left;
         }
         // r8 (adversary d91632bc A1): the judgement and its latch, never an unbounded lock on the gate (a holder paused inside its judgement would hold the caller past
         // both ends). A judge that cannot take the gate judges on its own reading and, when the bound is spent, gives up without the gate (abandoned). 0 = over;
@@ -459,14 +466,19 @@ public static class VenueLegSpecNative {
     // should be, or a file on the way) answers its path and nothing past it is opened. Otherwise every handle goes into `held`, which the caller keeps until it is done
     // with the name, and `file` reads the file. While they are held no component can be renamed, deleted or swapped for a link, so the name keeps reaching the bytes
     // read through `file`: the judgement is made on the handles, never on a later lookup by name (which a link swapped for a plain folder after the hash passed).
-    // `root` itself and what is above it are not judged; a path not under `root` answers itself. An open or a query that fails throws (fail closed).
+    // A path not under `root` answers itself. An open or a query that fails throws (fail closed).
+    // r11 (adversary ed221746 A3): EVERY component from the volume's root down is judged and held, `root` and the folders above it included: a checkout reached
+    // through a junction (its root, or a folder above it) re-pointed after the hash sent the load by name into another checkout. A checkout reached through any link
+    // is refused (fail closed); the volume's own root cannot be renamed or re-pointed and is not opened.
     public static string OpenNoFollow(string path, string root, List<IDisposable> held, out FileStream file) {
         file = null;
         string full = Path.GetFullPath(path);
         string rootFull = Path.GetFullPath(root).TrimEnd('\\', '/');
         if (!full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) { return full; }
-        string[] parts = full.Substring(rootFull.Length + 1).Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-        string cur = rootFull;
+        string volume = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(volume)) { return full; }
+        string[] parts = full.Substring(volume.Length).Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        string cur = volume.TrimEnd('\\', '/');
         for (int i = 0; i < parts.Length; i++) {
             cur = cur + Path.DirectorySeparatorChar + parts[i];
             bool leaf = i == parts.Length - 1;
@@ -748,7 +760,8 @@ function Lock-VenueGeneratorContract {
     $locks = [Collections.Generic.List[IDisposable]]::new()
     $shas = [Collections.Generic.List[string]]::new()
     $repoRootFull = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
-    # r11 (adversary 48f3d56a A4 / f8a4916f A5): on Windows the path is judged on the HANDLES (VenueLegSpecNative.OpenNoFollow: every component below the root opened
+    # r11 (adversary 48f3d56a A4 / f8a4916f A5; ed221746 A3: from the volume's root, the checkout's root and the folders above it included): on Windows the path is
+    # judged on the HANDLES (VenueLegSpecNative.OpenNoFollow: every component opened
     # without following a link, refused when it is a reparse point, and held), never by a lookup by name after the hash: a link swapped for a plain folder between the
     # hash and that lookup passed it, and the generator loaded the plain folder's bytes by name. Off Windows (no share-mode hold exists) the judgement stays by name.
     $onWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)

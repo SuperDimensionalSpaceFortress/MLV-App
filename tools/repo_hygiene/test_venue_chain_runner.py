@@ -2497,7 +2497,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                     self.assertEqual(res["error"], "", res)
         native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # (r11, 48f3d56a A5: the entry's ONE judgement labels its TIMEOUT by the wall end, read last)
-        self.assertIn("out entryWall) <= 0) { byWall = entryWall; return 2; }", native)
+        self.assertIn("out entryWall) <= 0) {\n            byWall = entryWall || Past(notAfterTicks); return 2;", native)
 
     def test_vpgvp1_r6_ea5dccb5_a3_a_failed_read_the_caller_resumed_from_past_its_room_is_a_timeout(self) -> None:
         """adversary pass ea5dccb5 A3: a generator read that FAILED (a sharing violation) at once, whose caller was suspended after the return and resumed past its room,
