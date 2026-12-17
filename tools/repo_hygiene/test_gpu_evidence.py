@@ -1500,3 +1500,15 @@ Add-Content "$PSScriptRoot/calls" $Id
                 rows=fx_rows))
             with self.assertRaisesRegex(ValueError, 'files'):
                 gate.fixture(fx_dir, fx_binding)
+            for row in fx_rows:
+                inp = fx_dir / row['name'] / 'input'
+                inp.mkdir(parents=True)
+                junk = (b'JUNK_' + row['name'].encode('utf-8'))
+                row['hashes'] = [gate.digest((inp / f'{i:02d}.dng')) if False else hashlib.sha256(junk + bytes([i])).hexdigest() for i in range(16)]
+                for i in range(16):
+                    (inp / f'{i:02d}.dng').write_bytes(junk + bytes([i]))
+            gate.publish(fx_dir / 'matrix.json', dict(
+                identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
+                rows=fx_rows))
+            with self.assertRaisesRegex(ValueError, 'DNG byte order or header'):
+                gate.fixture(fx_dir, fx_binding)
