@@ -7175,6 +7175,14 @@ function Get-DvQuotedPathInMessage([string]$Message) {
     return '(validator)'
 }
 
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r7 (hosted CI on 25ea52c3): the EXPANDED spelling of an absolute path, so an 8.3 short form (C:\Users\RUNNER~1\...) and the long
+# form .NET quotes in its I/O message (C:\Users\runneradmin\...) compare equal. [IO.Path]::GetFullPath expands each short component that exists. A text that is not an
+# absolute path ('(validator)'), or one GetFullPath refuses, is returned unchanged.
+function Get-DvExpandedPath([string]$Path) {
+    if (-not ($Path -match '^(?:[A-Za-z]:[\\/]|\\\\)')) { return $Path }
+    try { return [IO.Path]::GetFullPath($Path) } catch { return $Path }
+}
+
 function Test-DvReceiptValid {
     <#
     .SYNOPSIS
@@ -7231,8 +7239,10 @@ function Test-DvReceiptValid {
             $ioReason = ([string]$_.Exception.Message) -replace '\s+', ' '
             $ioWhere = Get-DvQuotedPathInMessage ([string]$_.Exception.Message)   # r4 fix 1 (A4): from the RAW message, before whitespace is collapsed
             $ioRoot = $(if ($EvidenceDir) { $EvidenceDir } else { [string](Get-DvProp (Get-DvProp $Receipt 'evidence') 'localEvidenceDir') })
-            $ioRoot = $(if ($ioRoot) { $ioRoot.TrimEnd('\', '/') } else { '' })
-            $ioShown = $(if ($ioRoot -and $ioWhere.StartsWith($ioRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $ioWhere.Substring($ioRoot.Length + 1) } else { $ioWhere })
+            # r7: the root and the quoted path are both EXPANDED before the cut. A caller may spell the root by its 8.3 short form, while .NET quotes the long form.
+            $ioRoot = $(if ($ioRoot) { (Get-DvExpandedPath $ioRoot).TrimEnd('\', '/') } else { '' })
+            $ioWhereFull = Get-DvExpandedPath $ioWhere
+            $ioShown = $(if ($ioRoot -and $ioWhereFull.StartsWith($ioRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $ioWhereFull.Substring($ioRoot.Length + 1) } else { $ioWhere })
             return [pscustomobject]@{ valid = $false; status = 'INCOMPLETE'; reasons = @("EVIDENCE_UNREADABLE: $ioShown could not be read ($ioType)"); unbound = @()
                 evidenceUnreadable = [pscustomobject]@{ path = $ioWhere; reason = $ioReason } }
         }
