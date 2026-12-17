@@ -1,6 +1,7 @@
 """Verify the measured export protocol. No clip access or rendering on the hub."""
 import hashlib
 import math
+import os
 import re
 import struct
 from pathlib import Path
@@ -40,9 +41,9 @@ def _read_u32_array(buf, kind, n, offset):
 
 def read_tags(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
     """Read the numeric IFD entries directly from a little-endian CinemaDNG."""
-    file_size = path.stat().st_size
     with path.open('rb') as f:
         buf = f.read(65536)
+        file_size = os.fstat(f.fileno()).st_size
         require(len(buf) >= 8 and buf[:4] == b'II*\x00', 'DNG byte order or header')
         table, = struct.unpack_from('<I', buf, 4)
         require(8 <= table and table + 2 <= len(buf), 'truncated DNG IFD')
@@ -62,12 +63,16 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
         for i in range(count):
             tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
             if tag == 256 and n == 1 and kind in (3, 4):
+                require(img_width is None, 'duplicate DNG image width')
                 img_width = offset & 0xFFFF if kind == 3 else offset
             elif tag == 257 and n == 1 and kind in (3, 4):
+                require(img_height is None, 'duplicate DNG image height')
                 img_height = offset & 0xFFFF if kind == 3 else offset
             elif tag == 258 and n == 1 and kind in (3, 4):
+                require(img_bps is None, 'duplicate DNG bit depth')
                 img_bps = offset & 0xFFFF if kind == 3 else offset
             elif tag == 259 and n == 1 and kind in (3, 4):
+                require(img_comp is None, 'duplicate DNG compression')
                 img_comp = offset & 0xFFFF if kind == 3 else offset
             elif tag == 273:
                 require(strip_offsets is None, 'duplicate DNG strip offsets')
@@ -115,14 +120,48 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     covered += e - max(s, cur_end)
                     cur_end = e
             require(covered >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
+            for off, cnt in zip(strip_offsets, strip_counts):
+                f.seek(off + cnt - 1)
+                require(len(f.read(1)) == 1, 'truncated DNG image strip')
         elif img_comp == 7:
             for off, cnt in zip(strip_offsets, strip_counts):
                 require(cnt >= 4, 'invalid lossless JPEG DNG strip')
                 f.seek(off)
-                soi = f.read(2)
+                hdr = f.read(min(cnt, 4096))
                 f.seek(off + cnt - 2)
                 eoi = f.read(2)
-                require(soi == b'\xff\xd8' and eoi == b'\xff\xd9', 'invalid lossless JPEG DNG strip')
+                require(len(hdr) >= 4 and hdr[:2] == b'\xff\xd8' and eoi == b'\xff\xd9',
+                        'invalid lossless JPEG DNG strip')
+                pos = 2
+                saw_sof3 = False
+                saw_sos = False
+                limit = len(hdr) - (2 if cnt <= 4096 else 0)
+                while pos < limit:
+                    require(hdr[pos] == 0xFF, 'invalid lossless JPEG DNG strip')
+                    while pos < limit and hdr[pos] == 0xFF:
+                        pos += 1
+                    require(pos < limit, 'invalid lossless JPEG DNG strip')
+                    marker = hdr[pos]
+                    pos += 1
+                    if marker in (0xD9, 0x00):
+                        require(False, 'invalid lossless JPEG DNG strip')
+                    if 0xD0 <= marker <= 0xD8 or marker == 0x01:
+                        continue
+                    require(pos + 2 <= limit, 'invalid lossless JPEG DNG strip')
+                    seg_len, = struct.unpack_from('>H', hdr, pos)
+                    require(seg_len >= 2 and pos + seg_len <= limit, 'invalid lossless JPEG DNG strip')
+                    if marker == 0xC3:
+                        require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
+                        sof_h, sof_w = struct.unpack_from('>HH', hdr, pos + 3)
+                        comps = hdr[pos + 7]
+                        require(sof_w > 0 and sof_h > 0 and comps > 0, 'invalid lossless JPEG DNG strip')
+                        saw_sof3 = True
+                    elif marker == 0xDA:
+                        require(seg_len >= 6, 'invalid lossless JPEG DNG strip')
+                        saw_sos = True
+                        break
+                    pos += seg_len
+                require(saw_sof3 and saw_sos, 'invalid lossless JPEG DNG strip')
     return tags
 
 
