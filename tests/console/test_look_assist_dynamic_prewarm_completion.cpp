@@ -261,3 +261,57 @@ TEST(LookAssistDynamic, PrewarmEndedPassListsOwnNoHeapStorage)
     ASSERT_FALSE( other.endedPasses[0].done );
     ASSERT_TRUE( other.endedPasses[1].done );
 }
+
+namespace
+{
+
+// True when the std::function holds its callable inside its own bytes (no heap block), so destroying it frees nothing.
+template <typename Fn, typename F>
+bool callbackStoredInPlace( const Fn &fn, const F & )
+{
+    const F *target = fn.template target<F>();
+    const char *lo = reinterpret_cast<const char *>( &fn );
+    const char *at = reinterpret_cast<const char *>( target );
+    return target != nullptr && at >= lo && at + sizeof( F ) <= lo + sizeof( Fn );
+}
+
+struct PrewarmCallbackOwner
+{
+    int frames = 0;
+};
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmStepCallbacksAreStoredInPlace)
+{
+    // r9 sibling sweep of adversary r8 pass on cb6c68b5, A1 (an object destroyed after the slice's last clock sample frees heap
+    // memory): MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve passes its three lambdas to Slicer::stepFrom, which takes
+    // them as std::function. Those std::function temporaries are destroyed at the end of the call's full expression, after the
+    // last sample. The lambdas capture exactly what MainWindow's capture: one object pointer ([this]) for tupleAt and build,
+    // and one reference ([&prewarmElapsedMs]) for the clock (the wiring test pins those capture lists). Each must be held in
+    // the std::function's own storage, so making and destroying it allocates and frees nothing.
+    PrewarmCallbackOwner owner;
+    PrewarmCallbackOwner *self = &owner;
+    const auto tupleAtLambda = [self]( int f ) { Tuple t = distinctTuple( f ); t.tint = self->frames; return t; };
+    const auto buildLambda = [self]( const Tuple &t ) { return t.exposure >= 0 && self->frames >= 0; };
+    double nowMs = 0.0;
+    const auto elapsed = [&nowMs]() { return nowMs; };
+    const auto clockLambda = [&elapsed]() { return elapsed(); };
+    const Slicer::TupleAt tupleAt = tupleAtLambda;
+    const Slicer::Build build = buildLambda;
+    const Slicer::Clock clock = clockLambda;
+    ASSERT_TRUE( callbackStoredInPlace( tupleAt, tupleAtLambda ) );
+    ASSERT_TRUE( callbackStoredInPlace( build, buildLambda ) );
+    ASSERT_TRUE( callbackStoredInPlace( clock, clockLambda ) );
+    // Control: the probe does see a heap-held callable (a capture larger than the in-place buffer).
+    struct Wide { double v[8]; };
+    const Wide wide{};
+    const auto wideLambda = [wide]() { return wide.v[0]; };
+    const Slicer::Clock wideClock = wideLambda;
+    ASSERT_FALSE( callbackStoredInPlace( wideClock, wideLambda ) );
+    // The callbacks still work through the slicer: one not-playing pass of 3 frames completes.
+    Slicer slicer;
+    const StepResult done = slicer.stepFrom( 0.0, 0xA1B1u, 1u, Site::Draw, false, 3, 248, kCompletionBudgetMs, tupleAt, build,
+                                             clock );
+    ASSERT_TRUE( done.passComplete );
+}

@@ -332,13 +332,46 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     // an enabled one, and only a cache keyed on an older generation defers the start (dynamic_prewarm::staleBaseAction gets
     // baseCfg.enabled; its behaviour is pinned in test_look_assist_dynamic_prewarm_slice.cpp).
     ASSERT_FALSE(prewarm.contains(QRegularExpression(QStringLiteral("if\\(\\s*!baseCfg\\.enabled\\s*\\)"))));
+    ASSERT_FALSE(prewarm.contains(QRegularExpression(QStringLiteral("if\\(\\s*!baseEnabled\\s*\\)"))));
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("baseCfg.enabled"))));
+    // r8 pass on cb6c68b5, A1: gpuPreviewProcessingConfigForCurrentSettings returns the config BY VALUE. Bound to a const
+    // reference, that copy lived to the function's end, after the slice's last clock sample, and it can be the last owner of a
+    // config a build in the slice replaced (m_gpuPreviewProcessingConfigCache), so its free ran outside the bound. The copy is
+    // now a block-scoped value that dies before setupMs is sampled: its free is setup, counted against the budget. No name of it
+    // is left after that block, and no reference binds that call's result anywhere in the prewarm.
+    ASSERT_FALSE(prewarm.contains(QRegularExpression(QStringLiteral(
+        "const\\s+GpuPreviewProcessingConfig\\s*&\\s*\\w+\\s*=\\s*gpuPreviewProcessingConfigForCurrentSettings\\("))));
+    const QRegularExpressionMatch baseBlock = QRegularExpression(QStringLiteral(
+        "uint64_t baseGen = 0;\\s*bool baseEnabled = false;\\s*\\{\\s*"
+        "const GpuPreviewProcessingConfig baseCfg = gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\);\\s*"
+        "baseGen = computeDynamicBaseConfigDigest\\(\\s*baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration \\);\\s*"
+        "baseEnabled = baseCfg\\.enabled;\\s*\\}")).match(prewarm);
+    ASSERT_TRUE(baseBlock.hasMatch());
+    ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("gpuPreviewProcessingConfigForCurrentSettings("))));
+    ASSERT_EQ(-1, prewarm.indexOf(QRegularExpression(QStringLiteral("\\bbaseCfg\\b")), baseBlock.capturedEnd()));
+    ASSERT_TRUE(baseBlock.capturedEnd() < prewarm.indexOf(QStringLiteral("const double setupMs = prewarmElapsedMs();")));
+    // Its sibling sweep: the three lambdas handed to stepFrom become std::function temporaries that die after the last sample.
+    // They capture one pointer or one reference each, the shapes PrewarmStepCallbacksAreStoredInPlace proves are held in place
+    // (no heap block to free).
+    const int stepCallStart = prewarm.indexOf(QStringLiteral("m_dynamicGpuConfigPrewarmSlicer.stepFrom("));
+    const int stepCallEnd = prewarm.indexOf(QStringLiteral("if( step.passComplete )"));
+    ASSERT_TRUE(stepCallStart > 0);
+    ASSERT_TRUE(stepCallEnd > stepCallStart);
+    const QString stepCall = prewarm.mid(stepCallStart, stepCallEnd - stepCallStart);
+    QStringList stepCaptures;
+    QRegularExpressionMatchIterator captureIt =
+        QRegularExpression(QStringLiteral("\\[([^\\]]*)\\]\\s*\\(")).globalMatch(stepCall);
+    while (captureIt.hasNext()) stepCaptures << captureIt.next().captured(1).trimmed();
+    ASSERT_EQ(3, static_cast<int>(stepCaptures.size()));
+    ASSERT_TRUE(stepCaptures.at(0) == QStringLiteral("this"));
+    ASSERT_TRUE(stepCaptures.at(1) == QStringLiteral("this"));
+    ASSERT_TRUE(stepCaptures.at(2) == QStringLiteral("&prewarmElapsedMs"));
     // r7 pass on 675a9352, A4: the generation held when a start was already deferred for this identity (keysDeferredStart),
     // and staleBaseAction then drops and walks without waiting for a render lookup.
     const QRegularExpressionMatch staleAction = QRegularExpression(QStringLiteral(
         "const double setupMs = prewarmElapsedMs\\(\\);\\s*"
         "const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction\\(\\s*"
-        "staleBase, baseCfg\\.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs, keysDeferredStart \\);")).match(prewarm);
+        "staleBase, baseEnabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs, keysDeferredStart \\);")).match(prewarm);
     ASSERT_TRUE(staleAction.hasMatch());
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool staleBase")));
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool playing = ui->actionPlay->isChecked();")));

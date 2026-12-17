@@ -26785,15 +26785,23 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
         abandonDynamicGpuConfigPrewarmPass();
         return;
     }
-    const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+    // gpuPreviewProcessingConfigForCurrentSettings returns the config by value, and that copy can be the last owner of a config
+    // a build in this slice replaces (m_gpuPreviewProcessingConfigCache). So it is a value scoped to this block, destroyed
+    // before setupMs is sampled: its free is setup, counted against the budget, never after the slice's last clock sample
+    // (adversary r8 pass on cb6c68b5, A1). Only its digest and its enabled flag outlive the block.
+    uint64_t baseGen = 0;
+    bool baseEnabled = false;
+    {
+        const GpuPreviewProcessingConfig baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+        baseGen = computeDynamicBaseConfigDigest( baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+        baseEnabled = baseCfg.enabled;
+    }
     // A base config that is not enabled (classic CPU route, or settings the GPU preview does not support) keys every cache entry
     // on the preview-invalidation generation (computeDynamicBaseConfigDigest's fallback). A frame-changed draw moves it (the
     // sampler's own refresh and the Stop redraw included; adversary r2 pass 4, A1), internal playback advances do not (adversary
     // r5 pass on afae30e5, A1). So a disabled base is walked like an enabled one, except that while playing a cache keyed on an
     // older generation defers the start (dynamic_prewarm::staleBaseAction) instead of dropping it and walking for nothing; the
     // next call at the same generation drops it and walks (adversary r7 pass on 675a9352, A4).
-    const uint64_t baseGen = computeDynamicBaseConfigDigest(
-        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
     uint64_t curveAndBaseDigest = baseGen ^ ( static_cast<uint64_t>( m_activeDynamicLookCurve.keyframes.size() ) * 0x9E3779B97F4A7C15ULL );
     for( const lookassist::LookAssistKeyframe &kf : m_activeDynamicLookCurve.keyframes )
     {
@@ -26850,7 +26858,7 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // keysDeferredStart: a start was already deferred for this identity, so a disabled base's generation held since that call
     // and its stale cache is dropped here and walked, render lookup or not (adversary r7 pass on 675a9352, A4).
     const dynamic_prewarm::StaleBaseAction staleAction = dynamic_prewarm::staleBaseAction(
-        staleBase, baseCfg.enabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs, keysDeferredStart );
+        staleBase, baseEnabled, playing, setupMs, dynamic_prewarm::kSliceBudgetMs, keysDeferredStart );
     if( staleAction == dynamic_prewarm::StaleBaseAction::Defer )
     {
         logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.deferStart( curveAndBaseDigest, site, playing ) );
