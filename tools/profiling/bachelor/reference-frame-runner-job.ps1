@@ -486,9 +486,19 @@ if (-not $referenceFrameIsChild) {
                 $childFiles = @($childFields['files'])
                 if ($childBundle.Count -lt 1 -or $childFiles.Count -ne $childBundle.Count) { throw 'files' }
                 for ($childIndex = 0; $childIndex -lt $childFiles.Count; $childIndex++) {
-                    if (-not [string]::Equals([string]$childFiles[$childIndex]['name'], $childBundle[$childIndex].Groups[1].Value.Replace("''", "'"), [StringComparison]::Ordinal) -or
+                    if (-not [string]::Equals([string]$childFiles[$childIndex]['name'], ($childBundle[$childIndex].Groups[1].Value -creplace "''", "'"), [StringComparison]::Ordinal) -or
                         -not [string]::Equals([string]$childFiles[$childIndex]['sha256'], $childBundle[$childIndex].Groups[2].Value, [StringComparison]::Ordinal)) { throw 'files' }
                 }
+                # THE OBJECT'S BUNDLE DIGEST IS THE DIGEST OF THOSE ROWS, AND ITS START FRAME ONE A GATE SPEC ADMITS (r11, adversary r10 pass-2 A2 on d5df4dd2,
+                # its metadata-only siblings: object.bundleDigest 'not-a-digest', or object.startFrame -1, each with the RESULT line rewritten to match and the
+                # job bytes genuine, was accepted). The digest is recomputed here from the verified rows exactly as Get-AttrCudaClosureDigestHex derives it (sha256
+                # of the ordinally sorted '<sha256>  <name>' lines, LF-joined with a trailing LF, lower-case hex), in-process and with no command; the gate spec
+                # refuses a start frame below 0 (REFERENCE_FRAME_GATE_START_FRAME_INVALID), so no genuine record carries one.
+                $childDigestLines = [string[]]@(foreach ($childFile in $childFiles) { [string]$childFile['sha256'] + '  ' + [string]$childFile['name'] })
+                [Array]::Sort($childDigestLines, [StringComparer]::Ordinal)
+                $childDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($childDigestLines -join "`n") + "`n"))).ToLowerInvariant()
+                if (-not [string]::Equals([string]$childFields['bundleDigest'], $childDigest, [StringComparison]::Ordinal)) { throw 'bundleDigest' }
+                if ([int]$childFields['startFrame'] -lt 0) { throw 'startFrame' }
                 $childFields['jobFile'] = [string]$OutFile
                 $childObjectOut = [pscustomobject]$childFields
             } finally { $childDocument.Dispose() }
