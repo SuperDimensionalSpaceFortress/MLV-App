@@ -1552,6 +1552,7 @@ void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
     m_textureDirty = true;
     m_pendingPresentationSerial = presentationSerial;
     m_pendingPresentationSerialValid = presentationSerial != 0;
+    m_pendingPresentationSerialStageTime = 0.0;   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3: stamped where its update is posted
     if ( !m_loggedSetImage )
     {
         qInfo().nospace() << "gpu_window setPresentedImage: first frame received ("
@@ -1560,6 +1561,9 @@ void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
                           << "x" << m_pendingDisplayHeight << ").";
         m_loggedSetImage = true;
     }
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 (adversary A2 on df91bcfe): the hand-off is the update post, after
+    // any synchronous work (the first-frame log) -- the every-frame paint bound starts here
+    m_pendingPresentationSerialStageTime = mlv_stage_timing_now();
     update();
 }
 
@@ -1755,8 +1759,10 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     m_reconPresentationOptions = options;
     m_pendingPresentationSerial = options.presentationSerial;
     m_pendingPresentationSerialValid = options.presentationSerial != 0;
+    m_pendingPresentationSerialStageTime = 0.0;   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3: stamped where its update is posted
 
     if ( madeCurrent ) doneCurrent();
+    m_pendingPresentationSerialStageTime = mlv_stage_timing_now();   // r3 fix iteration 1 (A2 on df91bcfe): the update post
     update();
     return true;
 }
@@ -1927,6 +1933,7 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     m_reconPresentationOptions = options;
     m_pendingPresentationSerial = options.presentationSerial;
     m_pendingPresentationSerialValid = options.presentationSerial != 0;
+    m_pendingPresentationSerialStageTime = 0.0;   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3: stamped where its update is posted
 
     bool paintedSynchronously = false;
     if ( paintPerSubmitEnabled() && isExposed() && isValid() )
@@ -1950,6 +1957,7 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
         paintedSynchronously = true;
     }
     if ( madeCurrent ) doneCurrent();
+    m_pendingPresentationSerialStageTime = mlv_stage_timing_now();   // r3 fix iteration 1 (A2 on df91bcfe): the update post
     if ( !paintedSynchronously ) update();
     return true;
 }
@@ -2594,6 +2602,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     // a presented frame.
     m_pendingPresentationSerial = presentationSerial;
     m_pendingPresentationSerialValid = presentationSerial != 0;
+    m_pendingPresentationSerialStageTime = 0.0;   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3: stamped where its update is posted
     if ( !m_loggedSetGpuTexture )
     {
         qInfo().nospace()
@@ -2655,6 +2664,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     // otherwise Qt would paint the SAME serial a second time (m_presentedSerial is only
     // promoted inside paintGL(), so a second call here would re-promote an already-shown
     // serial and pay a second vsync-blocked swap for content already on screen).
+    m_pendingPresentationSerialStageTime = mlv_stage_timing_now();   // r3 fix iteration 1 (A2 on df91bcfe): the update post
     if ( !paintedSynchronously ) update();
     postMs = elapsedMs() - postStartMs - verifyMs;
     if ( handoffMode ) *handoffMode = handoffModeValue;
@@ -3073,6 +3083,15 @@ bool GpuDisplayWindow::paintPendingForSerialIfActive(quint64 serial)
     // HFR-NATIVE-60FPS-FULLRES-1 r30 (adversary A1 on 71104385): a composed present, never the raw presented serial (the capture's paintGL
     // promotes it before its readback, and a failed readback never swaps)
     return win->m_composedPaint.pendingFor( win->m_pendingPresentationSerial, serial );
+}
+
+double GpuDisplayWindow::pendingSerialSubmitStageTimeIfActive(quint64 serial)
+{
+    if ( serial == 0 ) return 0.0;
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || !win->m_pendingPresentationSerialValid || win->m_pendingPresentationSerial != serial ) return 0.0;
+    return win->m_pendingPresentationSerialStageTime;
 }
 
 bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
