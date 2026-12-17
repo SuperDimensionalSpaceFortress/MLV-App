@@ -6463,7 +6463,10 @@ public sealed class MlvCorePartitionLoad {
     # yet (Path goes through MainModule, which cannot read a process whose loader has not run; StartTime can fail on its own) with its real first sight,
     # and every later poll reads it again. Only a Path read late recovers; a start unread at first sight never does (r3). One still unread when it leaves
     # the enumeration or when the helper stops is recorded unidentified ($un).
-    $live = @{}; $seen = @{}; $own = $null
+    # CORE-PARTITION-EXITED-PINNED-APP-LISTING-1 (Bachelor leg 48d488e0: the measured pid itself recorded unidentified): $gx keeps, by pid, the process
+    # object of a tracked process whose HELD handle reported its exit, so that handle stays open to the helper's end and the pid cannot be reused (ruled);
+    # a later listing on that pid is that process being torn down (its Path may no longer read), never a competitor, and is skipped. No handle held: unchanged.
+    $live = @{}; $seen = @{}; $own = $null; $gx = @{}
     $ns = $dt::UtcNow.AddSeconds(1)
     $t0 = $dt::UtcNow
     # r9 (Dot 1 = adversary r8 aeacec83 A1): each pass polls every tracked process BEFORE it looks for the stop file, so the job's stop (written
@@ -6482,6 +6485,8 @@ public sealed class MlvCorePartitionLoad {
             # A failed query proves neither: the getter's throw reaches here as $null, not through the catch. That is no exit, since the seen key would stop the process
             # being tracked again and the job accepts an observed exit as coverage; and it is no alive stamp, since it can be a successor this user cannot open.
             $gone = $null; try { $q.p.Refresh(); $gone = $q.p.HasExited } catch { }
+            # $gx (above): only the held handle's own exit report pins the pid; an identity re-read below that saw another process proves no such hold
+            if ($gone -and $q.r.pinned) {$gx[$q.r.pid]=$q.p}
             # CORE-PARTITION-HELPER-PID-REUSE-1 (adversary A1 on 74c7d7d3, #696 r14b): for a process tracked with no handle held ($q.r.pinned false: its handle
             # did not open when it was tracked) the query above opens the pid, so once the pid is reused it reads the new process. So every poll that does not see
             # it gone, pinned or not, re-reads the birth identity on the pid AFTER that query, through a fresh process object (StartTime is cached by an object
@@ -6500,7 +6505,7 @@ public sealed class MlvCorePartitionLoad {
             } elseif ($gone) {
                 if ($k -eq $own) { if ($loadOn) { $q.r.loadJoined = $ld.Halt(); $loadOn = $false; & $lc $q.r }; $own = $null }
                 # r5: 2 marks a retired tracked key: its liveness query saw the process exit, or (CORE-PARTITION-HELPER-PID-REUSE-1) the identity re-read
-                # above read another process on its pid. Either way a later listing that carries the key is another process (seen below).
+                # above read another process on its pid. Either way a later listing that carries the key is another process (seen below), unless $gx holds the pid.
                 $q.r.goneUtcTicks = & $clk; $q.r.goneMs = & $ms; $live.Remove($k); $seen[$k] = 2
             }
         }
@@ -6514,6 +6519,7 @@ public sealed class MlvCorePartitionLoad {
             $me = & $ms
             $ps = @(Get-Process -Name $appName -ea 0)
             foreach ($p in $ps) {
+                if ($gx[$p.Id]) {continue}
                 # The handle is opened before the reads and kept with a pending entry ($pe.o). While the process it holds has not exited, that process holds the pid,
                 # so every read on the pid since the handle opened is its own (adversary pass 4 on 203a5bb1: an equal start is no identity). No handle, no recovery.
                 $h = try { $p.Handle } catch { }
@@ -6524,7 +6530,8 @@ public sealed class MlvCorePartitionLoad {
                 # successor can get a gone process's exact start, so the entry refuses, as on the base. A tracked process whose reads fail once refuses too (hub ruling).
                 # r5 (sol r4 blocker = adversary pass 7 A1 on 00e5f732, hub ruling 1 of HUB-TICK 20261106T1439Z): a gone tracked key (2) read with its Path unread is a
                 # successor never identified, so it is recorded unidentified, never skipped; the key then goes back to 1, so it is recorded once. A key whose process
-                # is still tracked (1) is skipped as before. An exited process is never listed, even while its handle is held (measured r5).
+                # is still tracked (1) is skipped as before. An exited process can still be listed while its handle is held (Bachelor leg 48d488e0, which
+                # contradicts the r5 measurement); its pid cannot be reused then, so a pid in $gx is skipped above, before any read or key.
                 # CORE-PARTITION-HELPER-PID-REUSE-1 (adversary A1 on 4fdc1512): so a listing that carries a gone key is always a successor with the gone process's
                 # exact start, and one whose Path reads as the exe is a same-path process alive now: recorded unidentified too (it was skipped, which hid an
                 # overlap once the identity re-read retired an unpinned process). Only a Path read at another exe is skipped (no same-path process).
