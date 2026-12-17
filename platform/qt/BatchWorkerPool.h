@@ -75,6 +75,9 @@ public:
      * stop()'s whole census and the kill) re-lists a tree already held and killed, like a settle() census, whose result
      * never latched either; a member only it could have seen is residual r1 (public for tests). */
     static bool killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole );
+    /* r9 (adversary 9ca82620 A2): runs one census (census, a takeCensus call) and answers whether it ended whole. Nothing
+     * it throws reaches a kill or a shutdown (public for tests). */
+    static bool censusOrLost( const std::function<bool()> &census, bool &censusLost );
     /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
      * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold

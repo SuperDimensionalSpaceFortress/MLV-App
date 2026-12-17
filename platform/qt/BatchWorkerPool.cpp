@@ -293,14 +293,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
         child.memberPids.append( pid );
         return true;
     };
-    try
-    {
-        return takeCensus( read, hold, spent, child.owedPids );
-    }
-    catch( ... )
-    {
-        return false; /* out of memory: a member may be left unheld, so this census is not whole */
-    }
+    return censusOrLost( [&]() { return takeCensus( read, hold, spent, child.owedPids ); }, child.censusLost );
 #else
     Q_UNUSED( child );
     Q_UNUSED( spent );
@@ -321,6 +314,19 @@ bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool 
 {
     /* r8 (adversary f75cc0e5 A2): a kill census after a whole one adds nothing the whole one missed (residual r1) */
     return censusLost || ( !thisWhole && !earlierWhole );
+}
+
+bool BatchWorkerPool::censusOrLost( const std::function<bool()> &census, bool &censusLost )
+{
+    Q_UNUSED( censusLost );
+    try
+    {
+        return census();
+    }
+    catch( ... )
+    {
+        return false; /* out of memory: a member may be left unheld, so this census is not whole */
+    }
 }
 
 bool BatchWorkerPool::treeGone( bool censusLost, bool pidsOwed, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
