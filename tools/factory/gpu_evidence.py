@@ -235,7 +235,10 @@ def check_preview(rows, baseline):
 
 
 def _reject_reparse_point(root, target):
-    """Ensure target and every existing component under root are real directories/files, not junctions or symlinks."""
+    """Ensure root, target, and every existing component under root are real directories/files, not junctions or symlinks."""
+    if root.exists() or root.is_symlink():
+        if root.is_symlink() or (getattr(root.lstat(), 'st_file_attributes', 0) & 0x400):
+            raise ValueError('reparse point under state: ' + str(root))
     resolved_root = root.resolve()
     current = root
     for part in target.relative_to(root).parts:
@@ -329,10 +332,12 @@ def _check_png(raw_png, expected_w, expected_h):
             'preview screenshot file mismatch')
     try:
         decomp = zlib.decompressobj()
-        raw_pixels = decomp.decompress(bytes(idat)) + decomp.flush()
+        raw_pixels = decomp.decompress(bytes(idat), expected_bytes)
+        if not decomp.unconsumed_tail and not decomp.eof:
+            raw_pixels += decomp.flush(max(1, expected_bytes - len(raw_pixels)))
     except zlib.error as exc:
         raise ValueError('preview screenshot file mismatch') from exc
-    require(decomp.eof and not decomp.unused_data and len(raw_pixels) == expected_bytes,
+    require(decomp.eof and not decomp.unconsumed_tail and not decomp.unused_data and len(raw_pixels) == expected_bytes,
             'preview screenshot file mismatch')
     require(all(b <= 4 for b in raw_pixels[::stride]), 'preview screenshot file mismatch')
 
