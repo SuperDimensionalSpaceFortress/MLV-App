@@ -138,7 +138,9 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         'invalid lossless JPEG DNG strip')
                 pos = 2
                 sof_ids = None
+                dht_ids = set()
                 saw_sos = False
+                sos_end = None
                 limit = len(hdr) - (2 if cnt <= 4096 else 0)
                 while pos < limit:
                     require(hdr[pos] == 0xFF, 'invalid lossless JPEG DNG strip')
@@ -154,7 +156,19 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     require(pos + 2 <= limit, 'invalid lossless JPEG DNG strip')
                     seg_len, = struct.unpack_from('>H', hdr, pos)
                     require(seg_len >= 2 and pos + seg_len <= limit, 'invalid lossless JPEG DNG strip')
-                    if marker == 0xC3:
+                    if marker == 0xC4:
+                        t_pos = pos + 2
+                        t_end = pos + seg_len
+                        require(t_pos < t_end, 'invalid lossless JPEG DNG strip')
+                        while t_pos < t_end:
+                            require(t_pos + 17 <= t_end, 'invalid lossless JPEG DNG strip')
+                            tc_th = hdr[t_pos]
+                            require((tc_th >> 4) == 0 and (tc_th & 0x0F) <= 3, 'invalid lossless JPEG DNG strip')
+                            num_syms = sum(hdr[t_pos + 1:t_pos + 17])
+                            t_pos += 17 + num_syms
+                            require(t_pos <= t_end, 'invalid lossless JPEG DNG strip')
+                            dht_ids.add(tc_th & 0x0F)
+                    elif marker == 0xC3:
                         require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
                         precision = hdr[pos + 2]
                         sof_h, sof_w = struct.unpack_from('>HH', hdr, pos + 3)
@@ -170,16 +184,33 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         sof_ids = [hdr[pos + 8 + 3 * j] for j in range(comps)]
                         require(len(set(sof_ids)) == comps, 'invalid lossless JPEG DNG strip')
                     elif marker == 0xDA:
-                        require(sof_ids is not None and seg_len >= 6, 'invalid lossless JPEG DNG strip')
+                        require(sof_ids is not None and dht_ids and seg_len >= 6, 'invalid lossless JPEG DNG strip')
                         ns = hdr[pos + 2]
                         require(1 <= ns <= len(sof_ids) and seg_len == 6 + 2 * ns, 'invalid lossless JPEG DNG strip')
                         sos_ids = [hdr[pos + 3 + 2 * j] for j in range(ns)]
                         require(len(set(sos_ids)) == ns and set(sos_ids).issubset(sof_ids),
                                 'invalid lossless JPEG DNG strip')
+                        for j in range(ns):
+                            require((hdr[pos + 4 + 2 * j] >> 4) in dht_ids, 'invalid lossless JPEG DNG strip')
                         saw_sos = True
+                        sos_end = pos + seg_len
                         break
                     pos += seg_len
-                require(sof_ids is not None and saw_sos, 'invalid lossless JPEG DNG strip')
+                require(sof_ids is not None and saw_sos and sos_end is not None and sos_end < cnt - 2,
+                        'invalid lossless JPEG DNG strip')
+                f.seek(off + sos_end)
+                entropy = f.read((cnt - 2) - sos_end)
+                require(len(entropy) == (cnt - 2) - sos_end and any(entropy),
+                        'invalid lossless JPEG DNG strip')
+                e_idx = 0
+                while True:
+                    ff_pos = entropy.find(b'\xff', e_idx)
+                    if ff_pos < 0:
+                        break
+                    require(ff_pos + 1 < len(entropy), 'invalid lossless JPEG DNG strip')
+                    nxt = entropy[ff_pos + 1]
+                    require(nxt == 0x00 or (0xD0 <= nxt <= 0xD7), 'invalid lossless JPEG DNG strip')
+                    e_idx = ff_pos + 2
     return tags
 
 
