@@ -1489,17 +1489,24 @@ Add-Content "$PSScriptRoot/calls" $Id
                          '50728': list(short_neutral(i, mode))}
                         for i in range(16)
                     ] if mode in ('saved', 'resume', 'fresh') else []
+                    mode_tag = 'resume' if mode in ('resume', 'fresh') else mode
+                    if mode in ('saved', 'resume', 'fresh'):
+                        row_hashes = [hashlib.sha256(f'{method}:{codec}:saved:0'.encode()).hexdigest()] + [
+                            hashlib.sha256(f'{method}:{codec}:{mode_tag}:{i}'.encode()).hexdigest() for i in range(1, 16)]
+                    elif mode in ('sampled', 'invalid'):
+                        row_hashes = [hashlib.sha256(f'{method}:{codec}:sampled:{i}'.encode()).hexdigest() for i in range(16)]
+                    else:
+                        row_hashes = [hashlib.sha256(f'{method}:{codec}:off:{i}'.encode()).hexdigest() for i in range(16)]
                     fx_rows.append(dict(
                         name=tname, seconds=1.0,
                         profile=gate.digest(fx_dir / (tname + '.json')),
                         log=gate.digest(fx_dir / (tname + '.log')),
                         sidecar=gate.digest(fx_dir / (tname + '.marxml')),
-                        levels=f' la={int(mode != "off")} dyn=1', tags=fx_tags, hashes=[HEX] * 16))
+                        levels=f' la={int(mode != "off")} dyn=1', tags=fx_tags, hashes=row_hashes))
             gate.publish(fx_dir / 'matrix.json', dict(
                 identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
                 rows=fx_rows))
-            with self.assertRaisesRegex(ValueError, 'files'):
-                gate.fixture(fx_dir, fx_binding)
+            gate.fixture(fx_dir, fx_binding)
             for row in fx_rows:
                 inp = fx_dir / row['name'] / 'input'
                 inp.mkdir(parents=True)
