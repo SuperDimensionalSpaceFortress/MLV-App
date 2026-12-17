@@ -2063,12 +2063,13 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
                   or _ref_stored(clone, run_git, "refs/remotes/origin/master"))
     ref = "refs/remotes/origin/master" if has_origin else next((r for r in ("refs/heads/master",) if r in present), "")
     assert ref, f"FACTORY_BUS_CLONE={clone!r}: neither origin/master nor master resolves; unread is not empty"
-    # a revision lookup of `refs/remotes/origin/master` tries refs/tags/refs/remotes/origin/master (and other prefixes) when the
-    # exact ref is absent, so the name git resolves must be the ref itself before its commit is read (adversary b8f7e762 A4)
-    full = (run_git(clone, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", ref) or "").strip()
-    assert full == ref, (f"FACTORY_BUS_CLONE={clone!r}: {ref} is present but does not resolve to a commit; git reads that name as "
-                         f"{full or 'nothing'!r}; unread is not empty")
-    tip = (run_git(clone, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
+    # one exact read of the ref: a revision lookup of `refs/remotes/origin/master` tries refs/tags/refs/remotes/origin/master
+    # when the exact ref is absent (adversary b8f7e762 A4), and show-ref --verify takes the full name only, following a symbolic
+    # ref to its target (6a3d07fb A4). The commit is then read from that object id, so the ref is never resolved twice (6a3d07fb A6).
+    oid = (run_git(clone, "show-ref", "--verify", "--hash", ref) or "").strip()
+    assert _HEX40_RE.fullmatch(oid), (f"FACTORY_BUS_CLONE={clone!r}: {ref} is present but does not resolve to a commit; show-ref "
+                                      f"--verify reads {oid or 'nothing'!r}; unread is not empty")
+    tip = (run_git(clone, "rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}") or "").strip()
     assert _HEX40_RE.fullmatch(tip), f"FACTORY_BUS_CLONE={clone!r}: {ref} is present but does not resolve to a commit; unread is not empty"
     # the tip replaces the snapshot only when it is at least as new (A6)
     assert run_git(clone, "merge-base", "--is-ancestor", meta["bus_sha"], tip) is not None, (
@@ -2139,16 +2140,24 @@ def _same_bus_file(path: str, other: str) -> bool:
     """Whether the drain writing `path` in a bus checkout could write the file `other` names. The checkout may sit on a
     case-insensitive volume (NTFS, APFS), so names are compared as such a volume compares them: `\\` read as `/`, empty and `.`
     parts dropped, trailing dots and spaces dropped from each part (Win32 does), NFC, case folded (adversary 258f9418 A2). A
-    name holding `~` (an 8.3 short name) or `:` (an NTFS stream, `cards.md::$DATA`) may be any file, so it is the same file
-    (fail closed). It errs only toward `same`: test_r6_a2_every_spelling_the_filesystem_opens_as_the_cards_file_is_the_cards_file
-    checks it against the filesystem the test runs on."""
+    part shaped as an 8.3 short name (`CARDS~1.MD`: at most 8 characters with a `~` and digits, then at most 3) may name any
+    long file, and a `:` (an NTFS stream, `cards.md::$DATA`) any stream of one, so such a name is the same file (fail closed);
+    a long name merely holding a `~` (`legacy~archive-cards.md`) is its own file (adversary 6a3d07fb A5). It errs only toward
+    `same`: test_r6_a2_every_spelling_the_filesystem_opens_as_the_cards_file_is_the_cards_file checks it against the filesystem
+    the test runs on."""
     import unicodedata
 
-    def alias(name: str) -> str:
-        parts = (p.rstrip(". ") for p in name.replace("\\", "/").split("/"))
-        return "/".join(unicodedata.normalize("NFC", p).casefold() for p in parts if p)
+    def parts(name: str) -> list[str]:
+        return [p for p in (p.rstrip(". ") for p in name.replace("\\", "/").split("/")) if p]
 
-    return path == other or any(c in path + other for c in "~:") or alias(path) == alias(other)
+    def short_name(part: str) -> bool:
+        return re.fullmatch(r"[^.~\s]{0,7}~[0-9]{1,7}(?:\.[^.\s]{0,3})?", part) is not None and len(part.split(".")[0]) <= 8
+
+    def alias(name: str) -> str:
+        return "/".join(unicodedata.normalize("NFC", p).casefold() for p in parts(name))
+
+    unknown = ":" in path + other or any(short_name(p) for p in parts(path) + parts(other))
+    return path == other or unknown or alias(path) == alias(other)
 
 
 def _bus_validator_verdicts(blocks: list[tuple[str, str]], stripped: frozenset[str]) -> list[tuple[bool, bool]]:
@@ -2219,7 +2228,7 @@ def _drain_would_offer(module, it: dict) -> bool:
     return _drain_admits(module, it) and "published_as" not in it["item"]["meta"]
 
 
-def _outbox_versions_since(mod, repo: Path, sha: str, since: int) -> list[str]:
+def _outbox_versions_since(mod, repo: Path, sha: str, since: int, carriers: dict[str, list[str]] | None = None) -> list[str]:
     """The outbox versions the drain could have published after `since`, each named by the newest first-parent commit that
     touched the outbox at or before the commit carrying it: for EVERY first-parent commit of `sha` dated after `since` (one that
     did not touch the outbox still carries its ancestor's version: adversary df8c3bdc A2), plus the version the newest commit
@@ -2248,7 +2257,20 @@ def _outbox_versions_since(mod, repo: Path, sha: str, since: int) -> list[str]:
             version = carried[commit_sha]
             if version is not None and version not in versions:
                 versions.append(version)
+            if version is not None and carriers is not None:
+                # every commit of the window that carries the version: the drain may run at any of them (adversary 6a3d07fb A1)
+                carriers.setdefault(version, []).append(commit_sha)
     return versions
+
+
+def _tool_may_run_at(module, repo: Path, commit_sha: str) -> bool:
+    """False only when the tree of `commit_sha` holds no file at the tool_rel `module` is configured with, so the drain's own
+    preflight (require_tool_at_ref) answers TOOL_ABSENT_AT_REF there and it publishes nothing (adversary b8f7e762 A7). The tree
+    is listed, never a blob read, and a listing that does not read raises GitError: a failed read is never absence (6a3d07fb
+    A7). A tool_pin is judged by a pins-file blob, so a pinned config always may run here (fail closed)."""
+    if module.TOOL_PIN:
+        return True
+    return bool(module.git(repo, "ls-tree", "-z", "--name-only", commit_sha, "--", module.TOOL_REL))
 
 
 def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since: int) -> dict[str, str]:
@@ -2264,7 +2286,8 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
     rekeyed: list[tuple[list[str], str, str, str]] = []   # (ids carried under another key, where, project, the rendered block)
     head_cfg = mod.cat_file_blob(repo, sha, mod.CONFIG_NAME)
     modules: dict[bytes, object] = {head_cfg: mod}
-    for version in _outbox_versions_since(mod, repo, sha, since):
+    carriers: dict[str, list[str]] = {}
+    for version in _outbox_versions_since(mod, repo, sha, since, carriers):
         # the version under the config committed with it (adversary 0ef79dc9 A1): `mod` itself when the bytes are sha's
         raw = mod.cat_file_blob(repo, version, mod.CONFIG_NAME)
         vmod = modules[raw] if raw in modules else modules.setdefault(raw, _configured_module(mod, raw, f"{version[:12]}:{mod.CONFIG_NAME}"))
@@ -2273,11 +2296,10 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
         assert vmod.OUTBOX_DIR == mod.OUTBOX_DIR, (
             f"{mod.CONFIG_NAME} at {version[:12]} sets outbox_dir {vmod.OUTBOX_DIR!r}, not {mod.OUTBOX_DIR!r}: the versions after the "
             f"snapshot are unknown; set FACTORY_BUS_CLONE, or refresh {BUS_CARD_IDS_FIXTURE.name}")
-        # the drain's own preflight, under that version's config: a checkout whose tool (tool_rel, or the pin runner and pins a
-        # tool_pin names) or outbox is absent answers Unknown before any item is read, so it publishes nothing (b8f7e762 A7)
-        try:
-            vmod.require_tool_at_ref(repo, version)
-        except vmod.Unknown:
+        # the drain's own preflight, under that version's config: at a commit whose tree holds no tool it publishes nothing
+        # (b8f7e762 A7), so a version counts when ANY window commit carrying it holds the tool; one that restores only the tool
+        # file carries the version on (adversary 6a3d07fb A1), and a listing that fails raises (6a3d07fb A7)
+        if not any(_tool_may_run_at(vmod, repo, carrier) for carrier in carriers[version]):
             continue
         items = vmod.load_outbox_items(repo, version)
         # every version is read whole or not at all: the loader raises GitError on a blob that does not read, and anything but a
@@ -2346,6 +2368,12 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
     # on either route (adversary 0ef79dc9 A4), and offline an item's history is unknown, not unchanged.
     shallow = mod.git(repo, "rev-parse", "--is-shallow-repository")
     assert shallow == "false", f"{repo} is a shallow clone ({shallow!r}): an item's history is unknown, not unchanged"
+    # the drain's own preflight at the judged commit (a tool_pin with no pin entry, an absent tool or outbox): Unknown there
+    # publishes nothing, so no item can be judged a duplicate; the guard fails instead of naming one (adversary 6a3d07fb A2)
+    try:
+        mod.require_tool_at_ref(repo, sha)
+    except mod.Unknown as e:
+        raise AssertionError(f"the drain answers Unknown at {sha[:12]} ({e}): it would publish nothing, so no card can be judged") from e
     pending: dict[str, tuple[str, str]] = {}
     # (item, (key, block) when the drain would offer it for the cards file, else None), in the drain's own order
     entries = [(it, mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
@@ -2500,6 +2528,10 @@ class _FakeBus:
             ref = args[-1].removesuffix("^{commit}")
             if "--symbolic-full-name" in args:   # the fake's refs are exact: a resolvable name is its own full name
                 return ref + "\n" if self.tip_text is not None and ref not in self.unresolvable else None
+        if args[0] == "show-ref":   # an exact, resolvable ref reads as the tip's object id
+            return self.tip + "\n" if self.tip_text is not None and args[-1] not in self.unresolvable else None
+        if args[0] == "rev-parse":
+            ref = args[-1].removesuffix("^{commit}")
             return self.tip + "\n" if self.tip_text is not None and ref not in self.unresolvable else None
         if args[0] == "log":
             return self.history if self.tip_text is not None and self.tip in args else None
@@ -3094,7 +3126,7 @@ def test_r5_a6_a_dangling_or_absent_origin_master_refuses_the_clone_route(tmp_pa
         bus.config = "core.bare=false\n" + origin_url
 
         def run_git(clone: str, *args: str, bus=bus) -> str | None:
-            return _bus_git(str(real), *args) if args[0] in ("for-each-ref", "symbolic-ref", "rev-parse") else bus(clone, *args)
+            return _bus_git(str(real), *args) if args[0] in ("for-each-ref", "symbolic-ref", "rev-parse", "show-ref") else bus(clone, *args)
 
         with pytest.raises(AssertionError, match="origin/master is present but does not resolve"):
             _bus_cards_on_record(mod, fake_meta, "clone", run_git)
@@ -3364,7 +3396,7 @@ def test_r5b_a8_a_fetch_only_origin_remote_still_requires_origin_master(tmp_path
     bus.tip_text = bus.pinned
 
     def run_git(clone: str, *args: str) -> str | None:
-        return _bus_git(str(real), *args) if args[0] in ("config", "for-each-ref", "symbolic-ref", "rev-parse") else bus(clone, *args)
+        return _bus_git(str(real), *args) if args[0] in ("config", "for-each-ref", "symbolic-ref", "rev-parse", "show-ref") else bus(clone, *args)
 
     with pytest.raises(AssertionError, match="origin/master is present but does not resolve"):
         _bus_cards_on_record(mod, fake_meta, "clone", run_git)
@@ -3556,9 +3588,12 @@ def test_r6_a2_every_spelling_the_filesystem_opens_as_the_cards_file_is_the_card
         ours = _same_bus_file(spelled, mod.CARDS_TARGET)
         seen_alias += fs_same and spelled != mod.CARDS_TARGET
         assert (spelled, fs_same and not ours) == (spelled, False)
-        assert (spelled, fs_other and ours and "~" not in spelled and ":" not in spelled) == (spelled, False)
+        assert (spelled, fs_other and ours and ":" not in spelled) == (spelled, False)
     assert _same_bus_file(mod.CARDS_TARGET, mod.CARDS_TARGET) and not _same_bus_file(
         mod.CARDS_TARGET.replace("cards.md", "legacy-cards.md"), mod.CARDS_TARGET)
+    # adversary 6a3d07fb A5: a long name holding a `~` is its own file; an 8.3-shaped part may be any file (fail closed)
+    assert not _same_bus_file(mod.CARDS_TARGET.replace("cards.md", "legacy~archive-cards.md"), mod.CARDS_TARGET)
+    assert _same_bus_file(mod.CARDS_TARGET.replace("cards.md", "LEGACY~1.MD"), mod.CARDS_TARGET)
     assert seen_alias or sys.platform != "win32", "control: no generated spelling aliased the cards file on a Windows volume"
 
 
@@ -3721,7 +3756,7 @@ def test_r6b_a4_a_tag_named_like_origin_master_is_not_origin_master(tmp_path):
     bus.tip_text = bus.pinned
 
     def run_git(clone: str, *args: str) -> str | None:
-        real_read = args[0] in ("config", "for-each-ref", "symbolic-ref", "rev-parse") or "--git-path" in args
+        real_read = args[0] in ("config", "for-each-ref", "symbolic-ref", "rev-parse", "show-ref") or "--git-path" in args
         return _bus_git(str(real), *args) if real_read else bus(clone, *args)
 
     with pytest.raises(AssertionError, match="origin/master is present but does not resolve"):
@@ -3822,3 +3857,81 @@ def test_r6b_a10_a_malformed_cards_mapping_is_refused_as_a_fixture_error():
     for bad in ([{}], {f"{mod.PROJECT}/probe": None}):
         with pytest.raises(AssertionError, match="fixture cards"):
             _bus_cards_on_record(mod, {**meta, "cards": bad}, "")
+
+
+# ---------- adversary pass 6a3d07fb (A1, A2, A4-A7): the literal inputs, RED on 6a3d07fb; A3 distinguished ----------
+
+def test_r6c_a1_a_version_carried_on_to_a_commit_that_restores_the_tool_counts(tmp_path):
+    """6a3d07fb A1: A (init) has the config and README; B (S+1) removes the tool file and files `Old rule.`; C (S+2) restores
+    only the tool file, so it carries B's outbox and the drain can publish the old key there; D (S+3) changes the rule. The
+    version counts: CARD_FRESHNESS_UNKNOWN."""
+    project, cfg, mod = _r4_project(tmp_path, "r6c1")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    git(project, "rm", "-q", cfg["tool_rel"])
+    commit(project, {path: _r5b_card(mod, "Old rule.")}, "B\n", env=_at(R4_SNAPSHOT + 1))
+    commit(project, {cfg["tool_rel"]: "# the tool\n"}, "C\n", env=_at(R4_SNAPSHOT + 2))
+    commit(project, {path: _r5b_card(mod, "New rule.")}, "D\n", env=_at(R4_SNAPSHOT + 3))
+    assert _r4_codes(mod, project) == ["CARD_FRESHNESS_UNKNOWN"]
+
+
+def test_r6c_a2_a_head_the_drain_answers_unknown_at_names_no_duplicate(tmp_path):
+    """6a3d07fb A2: the committed and live config set tool_pin doctrine-outbox with no factory-pins entry, so the drain's
+    preflight answers Unknown at HEAD and publishes nothing. The guard fails instead of naming CARD_ID_ALREADY_ON_BUS."""
+    project, cfg, _mod = _r4_project(tmp_path, "r6c2")
+    pinned = {**cfg, "tool_pin": "doctrine-outbox"}
+    commit(project, {"doctrine-outbox.config.json": json.dumps(pinned)}, "pin\n")
+    mod = load_tool(project / "doctrine-outbox.config.json")
+    commit(project, {f"{cfg['outbox_dir']}/20261216-sol-probe.md": _r6b_card(mod, "New rule.", "a" * 40)}, "card\n")
+    probe = f"{mod.PROJECT}/sol-freshness-probe"
+    with pytest.raises(AssertionError, match="Unknown"):
+        tracked_card_id_problems(mod, project, "HEAD", {probe: {"keys": ["0" * 16], "first_in": "b" * 40}}, {"0" * 16}, retired={},
+                                 snapshot_ct=None)
+
+
+def test_r6c_a4_a_symbolic_origin_master_that_resolves_answers_the_clone_route(tmp_path):
+    """6a3d07fb A4: refs/remotes/origin/master holds `ref: refs/remotes/mirror/master`, which resolves to the tip; remote.origin.url
+    is set. The reader answers from that tip instead of refusing the symbolic ref."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    real = _real_bus_with(tmp_path, ("remote.origin.url", "file:///read-only/bus"))
+    git(real, "update-ref", "refs/remotes/mirror/master", "HEAD")
+    git(real, "symbolic-ref", "refs/remotes/origin/master", "refs/remotes/mirror/master")
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text, bus.tip = bus.pinned, git(real, "rev-parse", "HEAD")
+
+    def run_git(clone: str, *args: str) -> str | None:
+        real_read = args[0] in ("config", "for-each-ref", "symbolic-ref", "rev-parse", "show-ref") or "--git-path" in args
+        return _bus_git(str(real), *args) if real_read else bus(clone, *args)
+
+    assert _bus_cards_on_record(mod, fake_meta, "clone", run_git)[2] == bus.tip
+
+
+def test_r6c_a6_the_tip_is_read_from_the_one_exact_ref_read():
+    """6a3d07fb A6: show-ref reads origin/master as T1; a later revision lookup of the name would answer T2 (the ref moved, or a
+    tag took its place). The reader resolves the name once and reads the commit from that object id: T1."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text = bus.pinned
+
+    def run_git(clone: str, *args: str) -> str | None:
+        if args[0] == "rev-parse" and args[-1] == "refs/remotes/origin/master^{commit}":
+            return "7" * 40 + "\n"
+        return bus(clone, *args)
+
+    assert _bus_cards_on_record(mod, fake_meta, "clone", run_git)[2] == bus.tip
+
+
+def test_r6c_a7_the_tool_check_lists_the_tree_and_a_failed_listing_is_never_absence(tmp_path):
+    """6a3d07fb A7: the per-commit tool check reads the tree only. A listing that fails raises GitError (never 'absent'); a
+    pinned config always may run (its pins file is a blob read, so it is never judged absent here); a tree without tool_rel
+    is the one 'absent' answer."""
+    project, cfg, mod = _r4_project(tmp_path, "r6c7")
+    head = git(project, "rev-parse", "HEAD")
+    assert _tool_may_run_at(mod, project, head)
+    with pytest.raises(mod.GitError):
+        _tool_may_run_at(mod, project, "e" * 40)
+    git(project, "rm", "-q", cfg["tool_rel"])
+    gone = commit(project, {}, "no tool\n")
+    assert not _tool_may_run_at(mod, project, gone)
+    pinned = load_tool(project / "doctrine-outbox.config.json")
+    pinned.TOOL_PIN = "doctrine-outbox"
+    assert _tool_may_run_at(pinned, project, gone)
