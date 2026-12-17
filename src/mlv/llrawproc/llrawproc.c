@@ -944,6 +944,7 @@ typedef int (*llrawproc_gpu_set_amaze_frame_fn)(igpu_recon_backend*, const igpu_
 typedef int (*llrawproc_gpu_take_cuda_error_fn)(int, igpu_cuda_error_t*);
 typedef int (*llrawproc_gpu_drain_cuda_errors_fn)(int, igpu_cuda_error_t*, int, unsigned long long*);
 typedef const volatile long * (*llrawproc_gpu_cuda_error_pending_word_fn)(int);
+typedef int (*llrawproc_gpu_last_cuda_error_fn)(igpu_cuda_error_t*);
 
 typedef struct
 {
@@ -999,6 +1000,10 @@ typedef struct
      * with one relaxed load at each captured call's entry (NULL: no check). */
     llrawproc_gpu_drain_cuda_errors_fn drain_cuda_errors;
     const volatile long * cuda_error_pending[2];
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r6: optional igpu_recon_last_cuda_error (GPU-FIELD-TELEMETRY-1, older than
+     * take and drain). Read once, at a probe's mark only (llrawproc_gpu_probe_boundary_mark): its count is the DLL's note
+     * sequence number there, and every queued note carries its own. */
+    llrawproc_gpu_last_cuda_error_fn last_cuda_error;
     int clip_configured;
     igpu_recon_clip_t configured_clip;
     int luts_configured;
@@ -2348,6 +2353,15 @@ static const volatile long * llrawproc_fake_gpu_backend_cuda_error_pending_word(
     return &g_llrawproc_fake_gpu_backend_cuda_error_pending[channel];
 }
 
+/* r6: as igpu_cuda_error_slot.h's copy_last(): count is the sequence number of the newest note (0 = none yet). */
+static int llrawproc_fake_gpu_backend_last_cuda_error(igpu_cuda_error_t * out)
+{
+    if(!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->count = g_llrawproc_fake_gpu_backend_cuda_error_count;
+    return 0;
+}
+
 /* Test-only: the fake's next run returns rc (non-zero) and, when cuda_code is
  * non-zero, first notes (cuda_code, name) on the RENDER channel, as a real
  * backend's CK failure branch does. */
@@ -2860,12 +2874,14 @@ int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
 /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 pass 1 test-only (adversary c32d2535:A3): with 1, the create-for-testing route
  * also takes the in-process fake's error exports (take, drain, pending word), so the DLL's own notes, pending before the
  * create included, are drained by the release as a real DLL's are. r5 pass 2 (69460492:A2): with 2, the same without the
- * pending word, as a DLL that predates it. 0 (the default) keeps the route as it was. */
+ * pending word, as a DLL that predates it. 0 (the default) keeps the route as it was. r6 (adversary 11788aac:A1): modes 1
+ * and 2 also take the fake's last-error export (igpu_recon_last_cuda_error, which every DLL with take or drain has); with 3,
+ * take and drain alone, as a DLL with no last-error export, so the mark reads no note count. */
 static volatile LONG g_llrawproc_gpu_create_for_testing_fake_errors = 0;
 int llrpSetGpuReconCreateForTestingFakeErrors(int mode);
 int llrpSetGpuReconCreateForTestingFakeErrors(int mode)
 {
-    InterlockedExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, (mode == 1 || mode == 2) ? mode : 0);
+    InterlockedExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, (mode >= 1 && mode <= 3) ? mode : 0);
     return 1;
 }
 static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); return present; }   /* r19: the default-absence pin is NOT lifted here (a render worker could load between this check and the label) */ void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, pinned ? 1 : 0); } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0, 0) != 0; }   /* r19 (4dd9315f:A1): see llrawproc.h */ void llrpGpuPlaybackReconPinOff(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, pinned ? 1 : 0); } int llrpGpuPlaybackReconPinnedOff(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_pinned_off, 0, 0) != 0; }   /* r19 (6a14e44d:A6): see llrawproc.h */
@@ -2895,16 +2911,25 @@ int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap)
  * probe's own create (the test seam and the DLL route), so the release of a backend this check replaced (its destroy's
  * gl_cache:unregister, kept by keep_released) and of a cached miss lie before the mark, and only what the create and its
  * failure's cleanup noted lies after it. No mark (refused before any create): nothing is the probe's own.
- * r5 pass 1 (adversary c32d2535:A3): a freshly loaded DLL can already hold notes on its channels before the create (its
- * pending word counts them). The release after a failed create drains them ahead of the create's own, so the mark also
- * records each channel's pending count, read from the DLL's pending word (a relaxed load, no DLL call), and that many of
- * the notes drained after the mark are older too. */
+ * r5 pass 1 (adversary c32d2535:A3): a freshly loaded DLL can already hold notes on its channels before the create. The
+ * release after a failed create drains them ahead of the create's own, so they are older too.
+ * r6 (adversary 11788aac:A1): r5 counted them from the pending word, less the ring's evictions bounded by the drops drained
+ * after the mark; a ring that had already dropped notes before the mark over-counted the evictions and labelled an older
+ * note the probe's. Every note the DLL queues carries its sequence number (igpu_cuda_error_t.count, counted on both
+ * channels since the DLL loaded), so the mark reads the newest one (igpu_recon_last_cuda_error, one bounded read under the
+ * DLL's error-slot lock, made only before the probe's deadline). A note drained after the mark is the probe's exactly when
+ * its count is past that: no eviction or drop can move it. older_rule says how the appended notes split. */
+#define LLRAWPROC_GPU_PROBE_OLDER_NONE 0   /* the backend has no note queue (no take, no drain): nothing drained after the mark predates it */
+#define LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ 1 /* a note with count <= seq is older, one past it is the probe's */
+#define LLRAWPROC_GPU_PROBE_OLDER_ALL 2    /* a note queue but no count at the mark (no last-error export, or the deadline
+                                            * passed): no note is proven the probe's, so all are older */
 typedef struct
 {
     int marked;
     int count[2];
     unsigned long long dropped[2];
-    long dll_pending[2];
+    int older_rule;
+    unsigned long long seq;
 } llrawprocGpuProbeBoundary_t;
 static llrawprocGpuProbeBoundary_t * g_llrawproc_gpu_probe_boundary = NULL;   /* guarded by the backend mutex */
 static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t * g);
@@ -2967,6 +2992,8 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         {
             g->take_cuda_error = llrawproc_fake_gpu_backend_take_cuda_error;
             g->drain_cuda_errors = llrawproc_fake_gpu_backend_drain_cuda_errors;
+            if(InterlockedCompareExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, 0, 0) != 3)
+                g->last_cuda_error = llrawproc_fake_gpu_backend_last_cuda_error;
             if(InterlockedCompareExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, 0, 0) == 1)
             {
                 g->cuda_error_pending[0] = llrawproc_fake_gpu_backend_cuda_error_pending_word(0);
@@ -3115,6 +3142,11 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);
         }
     }
+    {
+        union { FARPROC raw; llrawproc_gpu_last_cuda_error_fn typed; } resolved;
+        resolved.raw = GetProcAddress(g->dll, "igpu_recon_last_cuda_error");
+        g->last_cuda_error = resolved.typed;   /* r6 (11788aac:A1): called only by a probe's mark, before its deadline */
+    }
 
 #undef LLRAWPROC_GPU_RESOLVE_TYPED
 
@@ -3124,7 +3156,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);   /* r23 (25cc9c1e:A1 sibling): the deadline passed while the exports were resolved: no unload */
         return 0;
     }
-    llrawproc_gpu_probe_boundary_mark(g); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge; r23 (25cc9c1e:A1 sibling): and no unload either; r5 (faf16828:A1): the probe's own codes start at this create (the mark makes no DLL call) */
+    llrawproc_gpu_probe_boundary_mark(g); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge; r23 (25cc9c1e:A1 sibling): and no unload either; r5 (faf16828:A1): the probe's own codes start at this create; r6 (11788aac:A1): the mark's one last-error read starts only before the deadline, and this read follows it */
     g->backend = g->create(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): a create that returned after the deadline gets no ABI call, no destroy and no unload (each runs DLL code): the backend and its module are left as a stuck driver leaves them, never used; r23 (25cc9c1e:A1): a NULL it returned as well (create_failed drained and unloaded it) */
     if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION || llrpGpuPlaybackReconWedged())   /* r23 (25cc9c1e:A1 sibling): an ABI call that returned after the deadline */
     {
@@ -3540,8 +3572,10 @@ static void llrawproc_gpu_stage_telemetry_take_refused(llrawprocGpuStageTelemetr
     }
 }
 
-/* r5 (adversary faf16828:A1): see g_llrawproc_gpu_probe_boundary. Caller holds the backend mutex; reads only llrawproc's
- * own released notes and the loaded DLL's pending words (relaxed loads; no DLL call). Outside a probe's check it does nothing. */
+/* r5 (adversary faf16828:A1): see g_llrawproc_gpu_probe_boundary. Caller holds the backend mutex; reads llrawproc's own
+ * released notes. Outside a probe's check it does nothing. r6 (adversary 11788aac:A1): a backend with a note queue also has
+ * its newest note sequence number read, with one last-error call that starts only before the probe's deadline (the
+ * loader's wedge check follows the mark before the create, as before). */
 static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t * g)
 {
     llrawprocGpuProbeBoundary_t * const b = g_llrawproc_gpu_probe_boundary;
@@ -3551,11 +3585,19 @@ static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t 
     {
         b->count[channel] = g_llrawproc_gpu_released_notes[channel].count;
         b->dropped[channel] = g_llrawproc_gpu_released_notes[channel].dropped;
-        /* r5 pass 2 (adversary 69460492:A2): -1 = unknown, a DLL that can hold notes (a drain or take export) but has no
-         * pending word to count them */
-        b->dll_pending[channel] = g->cuda_error_pending[channel]
-            ? __atomic_load_n(g->cuda_error_pending[channel], __ATOMIC_RELAXED)
-            : ((g->drain_cuda_errors || g->take_cuda_error) ? -1 : 0);
+    }
+    b->seq = 0;
+    b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_NONE;
+    if(g->drain_cuda_errors || g->take_cuda_error)
+    {
+        igpu_cuda_error_t newest;
+        memset(&newest, 0, sizeof(newest));
+        b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_ALL;
+        if(g->last_cuda_error && !llrpGpuPlaybackReconWedged() && g->last_cuda_error(&newest) == 0)
+        {
+            b->seq = newest.count;
+            b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ;
+        }
     }
     b->marked = 1;
 }
@@ -3569,10 +3611,13 @@ static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t 
  * r5 pass 1/2 (adversary c32d2535, 69460492): one buffer per channel and an index, so the split allocates nothing and loses
  * nothing (c32:A1), labels a known own note as the probe's (69460492:A3), and the channel's drops ride on its first emitted
  * note as the base reported them (c32:A2; the drops a drain reports are the oldest notes the ring evicted). The DLL's notes
- * pending at the mark (c32:A3) are older too: the first dll_pending of the notes appended after the mark, less those the
- * ring evicted to make room for the create's (69460492:A1: only a drain that returned a full ring can have evicted, and the
- * drops appended after the mark bound it). A DLL with no pending word (dll_pending -1: a take-only or pre-word DLL) cannot
- * show which notes its create made, so all its notes are older (69460492:A2): the startup key is booked only on proof. */
+ * pending at the mark (c32:A3) are older too. r6 (adversary 11788aac:A1): which appended notes those are is read from each
+ * note's own sequence number against the one the mark read (LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ), never from the pending count
+ * and the drops: a drain hands a channel's notes out oldest first, so the older ones are a prefix, and the probe's own
+ * start after the last note at or before the mark (a stray older count later in the run moves the start past it: unproven
+ * notes are never the probe's). A note queue with no count at the mark (LLRAWPROC_GPU_PROBE_OLDER_ALL) cannot show which
+ * notes its create made, so all its notes are older (69460492:A2): the startup key is booked only on proof. A backend with
+ * no note queue (LLRAWPROC_GPU_PROBE_OLDER_NONE) drains nothing, so what was appended after the mark is the probe's. */
 static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTelemetryEvent_t ev[4],
                                                              const llrawprocGpuProbeBoundary_t * b)
 {
@@ -3582,23 +3627,19 @@ static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTe
     {
         llrawprocGpuCudaNotes_t * const notes = &ev[channel].orphans;
         int at;
+        int i;
         *notes = g_llrawproc_gpu_released_notes[channel];
         memset(&g_llrawproc_gpu_released_notes[channel], 0, sizeof(g_llrawproc_gpu_released_notes[channel]));
         at = notes->count;
         if(b->marked)
         {
             const int kept = b->count[channel] < 0 ? 0 : (b->count[channel] > notes->count ? notes->count : b->count[channel]);
-            const int appended = notes->count - kept;
-            const unsigned long long drops = notes->dropped > b->dropped[channel] ? notes->dropped - b->dropped[channel] : 0;
-            long dll_older = appended;
-            if(b->dll_pending[channel] >= 0)
-            {
-                unsigned long long evicted = appended >= IGPU_CUDA_ERROR_PENDING_MAX ? drops : 0;
-                if(evicted > (unsigned long long)b->dll_pending[channel]) evicted = (unsigned long long)b->dll_pending[channel];
-                dll_older = b->dll_pending[channel] - (long)evicted;
-                if(dll_older > appended) dll_older = appended;
-            }
-            at = kept + (int)dll_older;
+            at = kept;
+            if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_ALL)
+                at = notes->count;
+            else if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ)
+                for(i = kept; i < notes->count; ++i)
+                    if(notes->notes[i].count <= b->seq) at = i + 1;
         }
         ev[channel].probe_own_from = at;
     }

@@ -4350,14 +4350,15 @@ TEST(PlaybackBackendApply, ARingEvictionDuringTheProbesCreateKeepsTheProbesOwnCo
     ASSERT_EQ(want, stageRecords());
 }
 
-// 69460492:A2: a DLL with the drain and take exports but no pending word (it predates the word) cannot show which of its
-// notes the create made: its 719 kept from before the create and the create's own 100 both go out as older, never the 719
-// on the startup key. The base emitted both as ordinary orphans too.
-TEST(PlaybackBackendApply, ADllWithNoPendingWordBooksNoNoteAsTheProbes)
+// 69460492:A2: a DLL with the drain and take exports but no note count at the mark cannot show which of its notes the create
+// made: its 719 kept from before the create and the create's own 100 both go out as older, never the 719 on the startup key.
+// The base emitted both as ordinary orphans too. r6 (11788aac:A1): the split reads each note's sequence number against the
+// one the mark read from igpu_recon_last_cuda_error, so the DLL this stands for has no last-error export (fake mode 3).
+TEST(PlaybackBackendApply, ADllWithNoNoteCountAtTheMarkBooksNoNoteAsTheProbes)
 {
     Scope scope;
     SplitScope split;
-    llrpSetGpuReconCreateForTestingFakeErrors(2);
+    llrpSetGpuReconCreateForTestingFakeErrors(3);
     llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "gl_cache:unregister");
     g_dllCreateNotesCode = 100;
     double ms = 0.0;
@@ -4420,6 +4421,152 @@ TEST(PlaybackBackendApply, ADllNotePendingBeforeTheProbesCreateIsNotTheProbes)
                                                   : "[" LLRP_GPU_STAGE_PROBE_CREATE " 719 dropped=0]"),
                   records);
     }
+}
+
+// r6 (adversary 11788aac:A1): the split no longer counts the older notes from the pending word less the drops. Every note the
+// DLL queues carries its sequence number, and the mark reads the newest one (igpu_recon_last_cuda_error), so a note is the
+// probe's exactly when its number is past the mark's, whatever the ring evicted or had already dropped.
+namespace
+{
+int g_dllCreateOwnNotes = 0;   // how many code-3 notes the probe's create queues in the DLL's render ring
+
+void *createThatQueuesItsOwnNotesAndFails(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    for (int i = 0; i < g_dllCreateOwnNotes; ++i)
+        llrpFakeGpuBackendNoteCudaErrorForTesting(0, 3, "cudaErrorInitializationError", "create:own");
+    return nullptr;
+}
+
+// Declared after SplitScope, so it is torn down first.
+struct OwnNotesScope
+{
+    OwnNotesScope()
+    {
+        g_dllCreateOwnNotes = 0;
+        llrpSetGpuReconCreateForTesting(createThatQueuesItsOwnNotesAndFails);
+    }
+    ~OwnNotesScope() { g_dllCreateOwnNotes = 0; }
+};
+} // namespace
+
+// The adversary's input on the split: eight code-2 render notes and then a 719 are queued before the mark, so the ring holds
+// seven 2s and the 719 (pending 8) with one drop not yet reported. The create queues its 100 and fails. The drain returns six
+// 2s, the 719 and the 100 with two drops. r5 read 8 - 2 = 6 older notes and sent the 719 out as the probe's; it is older.
+TEST(PlaybackBackendApply, AnOlderNoteInARingThatHadAlreadyDroppedIsNotTheProbes)
+{
+    Scope scope;
+    SplitScope split;
+    llrpSetGpuReconCreateForTestingFakeErrors(1);
+    for (int i = 0; i < 8; ++i) llrpFakeGpuBackendNoteCudaErrorForTesting(0, 2, "cudaErrorMemoryAllocation", "render:old");
+    llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "render:old");
+    unsigned long long droppedBefore = 0;
+    const long pendingBefore = llrpFakeGpuBackendCudaErrorsPendingForTesting(0, &droppedBefore);
+    g_dllCreateNotesCode = 100;
+    double ms = 0.0;
+    const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+    std::string want = "[recon:uncaptured 2 dropped=2]";
+    for (int i = 0; i < 5; ++i) want += "[recon:uncaptured 2 dropped=0]";
+    want += "[recon:uncaptured 719 dropped=0][" LLRP_GPU_STAGE_PROBE_CREATE " 100 dropped=0]";
+    ASSERT_EQ(8, (int)pendingBefore);
+    ASSERT_EQ(1, (int)droppedBefore);
+    ASSERT_EQ(0, available);
+    ASSERT_EQ(want, stageRecords());
+}
+
+// The same input through the breaker, literally: clip 1920x1080x14u is open, the store holds one startup-key loss at
+// 1759999940000 and the handler's clock reads 1760000000000. The 719 is older than the probe: it books the clip, so it never
+// meets the startup-key loss and sets no safe start. r5 booked it on the startup key and set the flag.
+TEST(PlaybackBackendApply, AnOlderLossInARingThatHadAlreadyDroppedBooksTheClipKey)
+{
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);   // an empty fake ring, and no backend loaded
+    llrpSetGpuReconCreateForTestingFakeErrors(1);
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();                                        // 1760000000000
+    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    for (int i = 0; i < 8; ++i) llrpFakeGpuBackendNoteCudaErrorForTesting(0, 2, "cudaErrorMemoryAllocation", "render:old");
+    llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "render:old");
+    g_createNotesCode = 0;
+    llrpSetGpuReconCreateForTesting(createThatNotesInTheDllAndFails);
+    g_dllCreateNotesCode = 100;                                  // the probe's own create queues 100 and fails
+    playback_backend::profilingPresetChanged(true);
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    llrpSetGpuReconCreateForTestingFakeErrors(0);
+    g_dllCreateNotesCode = 0;
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(2, (int)keys.size());
+    ASSERT_EQ(clipLossKey(1920, 1080, 14, false), keys.back());
+    ASSERT_EQ(1, countOf(keys, startupLossKey()));
+    ASSERT_FALSE(storedSafeStart());
+}
+
+// The split against an exact oracle, over every ring state the render channel can be in: `older` code-2 notes queued before
+// the mark (0..12: an empty ring up to one that already dropped four) and `own` code-3 notes the create queues (0..10: none
+// up to more than the ring holds). The drain returns the newest min(8, older + own) and reports max(0, older + own - 8)
+// drops; every surviving 2 goes out as "recon:uncaptured", every surviving 3 as the probe's, and the drops ride on the
+// channel's first emitted note. r5 got the 32 points with older > 8 and own < 8 wrong: the ring had dropped before the mark,
+// and those drops were read as evictions the create made.
+TEST(PlaybackBackendApply, TheProbeSplitMatchesTheSequenceOracleOverEveryRingState)
+{
+    int points = 0;
+    for (int older = 0; older <= 12; ++older)
+    {
+        for (int own = 0; own <= 10; ++own)
+        {
+            const std::string tag = "older=" + std::to_string(older) + " own=" + std::to_string(own) + " ";
+            Scope scope;
+            SplitScope split;
+            OwnNotesScope ownNotes;
+            llrpSetGpuReconCreateForTestingFakeErrors(1);
+            for (int i = 0; i < older; ++i)
+                llrpFakeGpuBackendNoteCudaErrorForTesting(0, 2, "cudaErrorMemoryAllocation", "render:old");
+            g_dllCreateOwnNotes = own;
+            double ms = 0.0;
+            const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+            const int held = older + own < 8 ? older + own : 8;
+            const int ownHeld = own < 8 ? own : 8;
+            const unsigned long long drops = older + own > 8 ? (unsigned long long)(older + own - 8) : 0ULL;
+            std::string want;
+            for (int i = 0; i < held; ++i)
+            {
+                const bool isOwn = i >= held - ownHeld;
+                want += std::string("[") + (isOwn ? LLRP_GPU_STAGE_PROBE_CREATE : "recon:uncaptured") + (isOwn ? " 3" : " 2")
+                      + " dropped=" + std::to_string(i == 0 ? drops : 0ULL) + "]";
+            }
+            ASSERT_EQ(tag + "available=0", tag + "available=" + std::to_string(available));
+            ASSERT_EQ(tag + want, tag + stageRecords());
+            ++points;
+        }
+    }
+    ASSERT_EQ(143, points);
+}
+
+// The mark's note count, not the pending word, makes the split: a DLL with take, drain and the last-error export but no
+// pending word (fake mode 2, as an r4 DLL) splits the same way. Its 719 queued before the create is older and the create's
+// own 100 is the probe's. Before r6 a DLL with no pending word sent both out as older.
+TEST(PlaybackBackendApply, ADllWithNoPendingWordStillSplitsByTheNoteCount)
+{
+    Scope scope;
+    SplitScope split;
+    llrpSetGpuReconCreateForTestingFakeErrors(2);
+    llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "gl_cache:unregister");
+    g_dllCreateNotesCode = 100;
+    double ms = 0.0;
+    const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+    ASSERT_EQ(0, available);
+    ASSERT_EQ(1, llrpGpuCudaSuppressed());
+    ASSERT_EQ(std::string("[recon:uncaptured 719 dropped=0][" LLRP_GPU_STAGE_PROBE_CREATE " 100 dropped=0]"), stageRecords());
 }
 
 // r5 pass 1 (adversary c32d2535:A4): the capture's GL identity and clip are a pair the process held at one instant. Clip A is
