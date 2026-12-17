@@ -26720,8 +26720,10 @@ void MainWindow::logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedP
 }
 
 // The records are written through m_dynamicGpuConfigPrewarmWriter, whose spare list is made once: no flush makes or frees a
-// list (adversary r8 pass on d9bc76b5, A1). The write itself (formatting and the sink's append) is the paused write the base
-// made after its one-shot pass.
+// list (adversary r8 pass on d9bc76b5, A1). The write itself (formatting and the sink's synchronous append) runs only while Play
+// is unchecked, never inside a playing slice. The base wrote no prewarm record; its sampler completion wrote
+// look_assist.dynamic.sample_complete through the same sink, synchronously, in the same call as its one-shot prewarm, playing
+// or not (adversary r8 pass on 54e98c0a, A2). A record's total_ms is the time of the pass's own slices and excludes its write.
 void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
 {
     m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,
