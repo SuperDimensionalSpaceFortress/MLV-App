@@ -3955,7 +3955,9 @@ class ResidueR2SiblingReaderTests(unittest.TestCase):
         # A3: the matrix parent and the chain re-read each spec path for its type (a spec swapped between the plan and that read changed it), and the chain sent
         # its LegSet child no -ExpectSpecSha256. The planner now records plannedLegType from the bytes it hashed; nobody re-reads the path.
         runner = ROOT / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1"
-        proc = _run_ps_command(f"Import-Module '{runner}' -Force -DisableNameChecking; "
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7, adversary 663fdb9b A1: a planner caller loads the planner host beside the runner; the planner only attaches it)
+        proc = _run_ps_command(f"try {{ Import-Module '{runner.parent / 'DvLegSetPlanHost.psm1'}' -DisableNameChecking -ErrorAction Stop }} catch {{ }}; "
+                               f"Import-Module '{runner}' -Force -DisableNameChecking; "
                                f"$p = Get-DvLegSetPlan -LegSetPath '{ROOT / 'tools' / 'profiling' / 'dual-venue' / 'legsets' / 'display-matrix.json'}' -Repeats 1 -Backend ''; "
                                "foreach ($e in $p.plan) { Write-Output ('T=' + $e.plannedLegType + ' H=' + $e.specSha256.Length) }")
         types = [l for l in proc.stdout.splitlines() if l.startswith("T=")]
