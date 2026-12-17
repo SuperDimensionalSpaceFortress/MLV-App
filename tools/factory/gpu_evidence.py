@@ -389,9 +389,19 @@ def check_modules(folder, binding, plan, row):
     ) if isinstance(s, dict)]
     summary_keys = ('cpu_frames', 'gpu_recon_readback_frames',
                     'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')
+    summary_session = gui.get('log', {}).get('summary', {}).get('session')
+    if summary_session is not None:
+        require(_is_strict_int(summary_session), 'invalid preview summary session')
     for candidate in gpu_summary_candidates:
         require(all(k in candidate and _is_strict_int(candidate[k]) and candidate[k] >= 0 for k in summary_keys),
                 'invalid preview gpu_summary count')
+        if 'session' in candidate:
+            require(_is_strict_int(candidate['session']), 'invalid preview gpu_summary session')
+            if summary_session is not None:
+                require(candidate['session'] == summary_session, 'conflicting preview gpu_summary session')
+    summary_sessions = {s['session'] for s in gpu_summary_candidates if 'session' in s}
+    if len(summary_sessions) > 1:
+        require(False, 'conflicting preview gpu_summary session')
     if len(gpu_summary_candidates) > 1:
         require(all({k: s[k] for k in summary_keys} == {k: gpu_summary_candidates[0][k] for k in summary_keys}
                     and s == gpu_summary_candidates[0] for s in gpu_summary_candidates[1:]),

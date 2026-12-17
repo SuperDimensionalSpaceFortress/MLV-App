@@ -1085,11 +1085,29 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=dict(good_gpu, session=7),
+                log=dict(summary=dict(session=8), gpuSummary=dict(good_gpu, session=7)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'conflicting preview gpu_summary session'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=good_gpu,
                 log=dict(gpuSummary=dict(good_gpu, cpu_frames=False)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=dict(good_gpu, session=7),
+                log=dict(summary=dict(session=8), gpuSummary=dict(good_gpu, session=7)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'conflicting preview gpu_summary session'):
                 gate.check_modules(proot, binding, plan, row)
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
@@ -1159,6 +1177,14 @@ Add-Content "$PSScriptRoot/calls" $Id
                 schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
                 reason='AGENT_BUSY', exitCode=20, startedUtc='2026-12-15T04:00:00Z', chains=[]))
             self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'stale venue baseline timestamp'))
+            gate.publish(vdir / 'result.json', dict(bplan, status='measured', running=False))
+            for bad_exit, bad_rows in ((False, 1), (0, True), (0, 1.0)):
+                gate.publish(vdir / 'venue-baseline.json', dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                    reason='OK', exitCode=bad_exit, measuredRows=bad_rows,
+                    chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]))
+                with self.assertRaisesRegex(ValueError, 'invalid baseline'):
+                    gate.assess(bplan, vdir)
             # check_bench_admission & work folder mismatch
             adm = root / SHA / 'bachelor/1'
             adm.mkdir(parents=True)
@@ -1201,6 +1227,8 @@ Add-Content "$PSScriptRoot/calls" $Id
             log, pins = trial_log()
             with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):
                 verify_export(log.replace('DEVICE NVIDIA test ', 'DEVICE NVIDIA-compatible '), pins)
+            with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):
+                verify_export(log.replace('DEVICE NVIDIA test ', 'DEVICE NVIDIA compatible '), pins)
             with self.assertRaisesRegex(ValueError, 'stage timing'):
                 verify_export(log.replace(' 1,2,3,4,5,6\n', ' 3000,2,3,4,5,6\n'), pins)
             with self.assertRaisesRegex(ValueError, 'MLVApp.exe'):

@@ -38565,6 +38565,14 @@ bool MainWindow::grabContactSheetFrameImage(
         }
     }
     if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()
+     && expectedSerial != 0
+     && ( ( m_lastPresentedRequestSerial != 0 && m_lastPresentedRequestSerial != expectedSerial )
+       || ( m_contactSheetRate.confirmedSerial != 0 && m_contactSheetRate.confirmedSerial != expectedSerial ) ) )
+    {
+        gpuWindowGrabFailedClosed = true;
+        contactFrameReadbackReason = QStringLiteral("viewport_grab_serial_mismatch");
+    }
+    if( !gpuWindowGrabFailedClosed && contactFrameImage.isNull()
      && ( GpuDisplayViewport::isTexturePresentationActive( ui->graphicsView )
        || GpuDisplayViewport::hasPresentedGpuReconTexture( ui->graphicsView ) )
      && ui->graphicsView && ui->graphicsView->viewport() )
