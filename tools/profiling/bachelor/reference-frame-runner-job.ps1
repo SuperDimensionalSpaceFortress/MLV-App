@@ -159,6 +159,7 @@ $ErrorActionPreference = 'Stop'
 # $PSNativeCommandUseErrorActionPreference = $true would make a non-zero exit THROW first (with Stop above), so a refusal became an untyped error (adversary A4
 # on cc0944cb). Pinned off for this script's own scope.
 $PSNativeCommandUseErrorActionPreference = $false
+# --- GIT ENVIRONMENT (begin; a test runs this block as it stands, so it stays self-contained) ---
 # THE AMBIENT GIT ENVIRONMENT NEVER STEERS WHAT IS READ (adversary A4 on dfa94523; A8, the same class). Every git this generator starts -- directly, through
 # AttrCudaArtifacts.psm1 and DualVenueRunner.psm1, and through the Python clip resolver -- inherits this process's environment. Replace objects are turned off
 # (a replace ref on the tooling commit made git read another tree, whose spec then passed the blob proof under the recorded commit; a blob replace made
@@ -170,21 +171,34 @@ $PSNativeCommandUseErrorActionPreference = $false
 # read as unresolved. The generator needs none of them; it then sets only its own: replace objects off, the four trace variables at '0', and no prompt.
 # Reading is READ-ONLY by construction too (adversary A1 on fbe63bbc: removing every GIT_* variable also removed a caller's GIT_NO_LAZY_FETCH=1, so a partial
 # clone fetched a missing blob from its promisor remote, writing the object store, before a refusal): the generator sets GIT_NO_LAZY_FETCH=1 (a missing
-# object is an error, never a fetch) and GIT_OPTIONAL_LOCKS=0 (no optional index refresh) itself, whatever the caller had. A caller's GIT_CONFIG_NOSYSTEM is
-# the one inherited value kept: it can only REMOVE a config source (the system config), never add one.
+# object is an error, never a fetch) and GIT_OPTIONAL_LOCKS=0 (no optional index refresh) itself, whatever the caller had. Git older than 2.44 ignores
+# GIT_NO_LAZY_FETCH (adversary pass-10 A1 on 24c6bc6d), so the git this generator runs is PROVEN to know it before any read (Assert-ReferenceFrameGitNoLazyFetch,
+# below): a git that does not is refused, typed.
+# No inherited GIT_* value is kept (adversary pass-10 A4 on 24c6bc6d: a kept GIT_CONFIG_NOSYSTEM that was not a boolean made every git exit 128).
+# NO READ RUNS A PROGRAM THE AMBIENT CONFIGURATION NAMES (adversary pass-10 A2 on 24c6bc6d: removing every GIT_* also removed a caller's GIT_CONFIG_COUNT override
+# of core.attributesFile, so a clean filter the global config named ran in DualVenueRunner's `hash-object` of the consent file and wrote a file). A filter, like
+# git's line-ending normalisation, is selected by ATTRIBUTES; so the generator's git takes attributes only from the committed tree it reads (GIT_ATTR_SOURCE=HEAD:
+# the committed .gitattributes, never a working copy of it), never from the system attributes file (GIT_ATTR_NOSYSTEM) and never from core.attributesFile
+# (set to /dev/null, an empty file to git on every platform, as command-level configuration, which outranks every config file). The committed `text eol=lf` rows still normalise the consent file and the venue
+# table, so an unchanged checkout still hashes to its committed blob. Boundary: $GIT_DIR/info/attributes and the repository's own config are the repository
+# itself, read as they are.
 # This sets the generator's own process environment; it is run as its own pwsh process (Usage), so no caller session is changed.
-$keptNoSystem = [Environment]::GetEnvironmentVariable('GIT_CONFIG_NOSYSTEM')
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
     # [NullString]::Value, never $null: PowerShell hands $null to a .NET string parameter as '', which SETS the variable empty (an empty GIT_DIR is
     # "not a git repository") instead of removing it
     if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value) }
 }
-if (-not [string]::IsNullOrEmpty($keptNoSystem)) { [Environment]::SetEnvironmentVariable('GIT_CONFIG_NOSYSTEM', $keptNoSystem) }
 [Environment]::SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1')
 foreach ($gitVariable in @('GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')) { [Environment]::SetEnvironmentVariable($gitVariable, '0') }
 [Environment]::SetEnvironmentVariable('GIT_TERMINAL_PROMPT', '0')
 [Environment]::SetEnvironmentVariable('GIT_NO_LAZY_FETCH', '1')
 [Environment]::SetEnvironmentVariable('GIT_OPTIONAL_LOCKS', '0')
+[Environment]::SetEnvironmentVariable('GIT_ATTR_SOURCE', 'HEAD')
+[Environment]::SetEnvironmentVariable('GIT_ATTR_NOSYSTEM', '1')
+[Environment]::SetEnvironmentVariable('GIT_CONFIG_COUNT', '1')
+[Environment]::SetEnvironmentVariable('GIT_CONFIG_KEY_0', 'core.attributesFile')
+[Environment]::SetEnvironmentVariable('GIT_CONFIG_VALUE_0', '/dev/null')
+# --- GIT ENVIRONMENT (end) ---
 
 foreach ($seam in 'ConsentPath', 'VenueTablePath') {
     if ($PSBoundParameters.ContainsKey($seam) -and -not $OfflineTestMode) {
@@ -198,6 +212,36 @@ function Stop-Refused([string]$Code) {
     Write-Output "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=$Code"
     exit 21
 }
+
+# THE GIT THIS GENERATOR RUNS NEVER FETCHES (adversary pass-10 A1 on 24c6bc6d). GIT_NO_LAZY_FETCH=1 (above) stops a partial clone fetching a missing object only
+# in git 2.44 or newer; an older git ignores it and fetches, writing the object store. The option --no-lazy-fetch arrived with the variable, and a git that
+# does not know an option refuses it (exit 129) instead of running, so `git --no-lazy-fetch version` (no repository: it reads and fetches nothing) proves the
+# variable is honoured. It is run for both ways a git is found here: PowerShell's command lookup (& git: AttrCudaArtifacts' reads) and CreateProcess
+# (Invoke-DvGit, Start-Process, the Python resolver), which can resolve 'git' to another program. Either failing is a typed refusal before any read.
+# No deadline is added: like every other git this generator starts, the probe is waited for until it exits (git version returns at once).
+function Assert-ReferenceFrameGitNoLazyFetch {
+    $exit = -1
+    try { $null = & git --no-lazy-fetch version 2>&1; $exit = $LASTEXITCODE } catch { $exit = -1 }
+    if ($exit -ne 0) { Stop-Refused 'REFERENCE_FRAME_GIT_NO_LAZY_FETCH_UNSUPPORTED' }
+    $exit = -1
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new('git')
+        foreach ($argument in @('--no-lazy-fetch', 'version')) { $psi.ArgumentList.Add($argument) }
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $process = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $process.StandardInput.Close()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            [void]$process.StandardOutput.ReadToEnd()
+            [void]$stderr.Result
+            $process.WaitForExit()
+            $exit = $process.ExitCode
+        } finally { $process.Dispose() }
+    } catch { $exit = -1 }
+    if ($exit -ne 0) { Stop-Refused 'REFERENCE_FRAME_GIT_NO_LAZY_FETCH_UNSUPPORTED' }
+}
+Assert-ReferenceFrameGitNoLazyFetch
 
 # ORDINAL membership (adversary A1 and A3 on d9f7baaa): PowerShell's -ceq / -cin / -cnotin compare culture-aware, so a value carrying a zero-width or other
 # ignorable character ('off' + U+200B) equals an allowed one there and its raw spelling would reach the job's identity, its text and result.json. Only the exact
@@ -336,9 +380,12 @@ function Get-ReferenceFrameGitBlobId([byte[]]$Bytes) {
 # validator is this checkout's tools/gates/output_budget.py (load_json + validate_spec), handed the proven bytes on STDIN (base64; load_json reads its
 # argument's read_bytes(), so it is given an object whose read_bytes() returns them) and run with -B, so the import writes no bytecode into this checkout
 # (adversary A6 on cc0944cb); any refusal is REFERENCE_FRAME_GATE_SPEC_INVALID. The reader runs first, so each field keeps its own typed code.
-$canonicalGatesDir = Join-Path $PSScriptRoot '..\..\gates'
-if (-not (Test-Path -LiteralPath (Join-Path $canonicalGatesDir 'output_budget.py') -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_GATE_VALIDATOR_MISSING' }
-$canonicalGatesDir = (Resolve-Path -LiteralPath $canonicalGatesDir).Path
+# The validator is loaded FROM THAT EXACT FILE (importlib spec_from_file_location; adversary pass-10 A3 on 24c6bc6d): `import output_budget` after putting the gates
+# directory on sys.path took a sibling tools/gates/output_budget/ package over the file (a package wins the search), and refused the valid spec. With no
+# directory on sys.path (-I adds none), a sibling file can no longer shadow a module the validator imports either (a tools/gates/json.py, say).
+$canonicalValidator = Join-Path $PSScriptRoot '..\..\gates\output_budget.py'
+if (-not (Test-Path -LiteralPath $canonicalValidator -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_GATE_VALIDATOR_MISSING' }
+$canonicalValidator = (Resolve-Path -LiteralPath $canonicalValidator).Path
 $specRelativePath = 'tools/gates/output-budget.json'
 $specBytes = $null
 $specBlob = $null
@@ -363,7 +410,7 @@ $pythonArgs = @($pythonCommand | Select-Object -Skip 1)
 # PowerShell encodes text piped to a native command with $OutputEncoding, which the calling session can set to anything (adversary A3 on dfa94523: UTF-16 made the
 # valid spec unreadable). Base64 is ASCII, so the pipe is pinned to ASCII here, in this script's scope, and Python reads the raw stdin bytes.
 $OutputEncoding = [Text.ASCIIEncoding]::new()
-[void]([Convert]::ToBase64String($specBytes) | & $pythonCommand[0] @pythonArgs '-I' '-B' '-c' "import sys, base64; sys.path.insert(0, sys.argv[1]); import output_budget as o; d = base64.b64decode(sys.stdin.buffer.read().strip(), validate=True); B = type('B', (), {'read_bytes': lambda s: d, '__str__': lambda s: 'committed spec'}); o.validate_spec(o.load_json(B()))" $canonicalGatesDir 2>&1)
+[void]([Convert]::ToBase64String($specBytes) | & $pythonCommand[0] @pythonArgs '-I' '-B' '-c' "import sys, base64, importlib.util; s = importlib.util.spec_from_file_location('output_budget', sys.argv[1]); o = importlib.util.module_from_spec(s); sys.modules[s.name] = o; s.loader.exec_module(o); d = base64.b64decode(sys.stdin.buffer.read().strip(), validate=True); B = type('B', (), {'read_bytes': lambda s: d, '__str__': lambda s: 'committed spec'}); o.validate_spec(o.load_json(B()))" $canonicalValidator 2>&1)
 if ($LASTEXITCODE -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
 
 $gateStartFrame = [int]$gateSpec.startFrame

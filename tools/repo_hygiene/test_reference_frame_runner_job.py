@@ -21,12 +21,14 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import hashlib
+import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -54,6 +56,21 @@ def _git(*args: str, cwd: Path = ROOT) -> bytes:
 
 def _run(command: list[str], timeout: int = 300, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+_canonical_module: dict[str, object] = {}
+
+
+def _canonical_output_budget():
+    """tools/gates/output_budget.py loaded from that exact file (adversary pass-10 A3 sibling): `from tools.gates import output_budget` would take a sibling
+    tools/gates/output_budget/ package over the file, as the generator's validator import did."""
+    if "module" not in _canonical_module:
+        spec = importlib.util.spec_from_file_location("refframe_canonical_output_budget", ROOT / "tools" / "gates" / "output_budget.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _canonical_module["module"] = module
+    return _canonical_module["module"]
 
 
 _fixture_repo: dict[str, object] = {}
@@ -508,16 +525,25 @@ class GeneratorTests(_GeneratorCase):
         # adversary A2 on ecf8ffd5, its own input, and its class: Trace2 falls back to the system and global config ([trace2] eventTarget / normalTarget /
         # perfTarget) when its variable is unset, so REMOVING an explicit GIT_TRACE2_EVENT=0 (the r3 fix) turned the config's target on. The generator now
         # sets every trace variable to '0', which overrides any config target, instead of removing it.
+        # adversary pass-10 A10 on 24c6bc6d: the generator removes GIT_CONFIG_GLOBAL, so a target named there was never loaded and the config-only case passed
+        # vacuously. The target is now in the global config git finds through HOME (which the generator leaves alone), and a control proves git loads it.
         for label, ambient in (("adversary-A2-explicit-zero", {"GIT_TRACE2_EVENT": "0"}),
                                ("explicit-zeros", {"GIT_TRACE": "0", "GIT_TRACE2": "0", "GIT_TRACE2_PERF": "0"}),
                                ("config-only", {})):
             with self.subTest(label=label):
                 trace = self.tmp / f"git-config-trace-{label}.txt"
-                config = self.tmp / f"git-config-trace-{label}.gitconfig"
+                home = self.tmp / f"git-config-trace-home-{label}"
+                home.mkdir(exist_ok=True)
                 target = str(trace).replace("\\", "/")
-                config.write_text(f"[trace2]\n\teventTarget = {target}\n\tnormalTarget = {target}\n\tperfTarget = {target}\n", encoding="utf-8")
-                env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_TRACE")}
-                env.update({"GIT_CONFIG_GLOBAL": str(config), **ambient})
+                (home / ".gitconfig").write_text(f"[trace2]\n\teventTarget = {target}\n\tnormalTarget = {target}\n\tperfTarget = {target}\n", encoding="utf-8")
+                env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                env["HOME"] = str(home)
+                # control: with no trace variable set, git writes the target this config names, so the assertion below is not vacuous
+                control = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], capture_output=True, env=env)
+                self.assertEqual(control.returncode, 0, control.stderr)
+                self.assertTrue(trace.exists(), "control: git never loaded the trace target, so this case proves nothing")
+                trace.unlink()
+                env.update(ambient)
                 out = self.tmp / f"gitconfigtrace-{label}.job.ps1"
                 proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
                              "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
@@ -543,8 +569,13 @@ class GeneratorTests(_GeneratorCase):
         spec_blob = _git("rev-parse", f"HEAD:{spec_rel}", cwd=clone).decode().strip()
         no_fetch = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
 
+        # adversary pass-10 A1 on 24c6bc6d: git older than 2.44 ignores GIT_NO_LAZY_FETCH, so this check itself could fetch the blob and then skip. The probe
+        # runs in no repository (fetch-free), and the check passes --no-lazy-fetch, which such a git refuses instead of fetching.
+        if subprocess.run(["git", "--no-lazy-fetch", "version"], capture_output=True, env=no_fetch).returncode != 0:
+            self.skipTest("this git predates --no-lazy-fetch (2.44); the generator's refusal of such a git is pinned by the shim test below")
+
         def spec_blob_present() -> bool:
-            return subprocess.run(["git", "-C", str(clone), "cat-file", "-e", spec_blob], capture_output=True, env=no_fetch).returncode == 0
+            return subprocess.run(["git", "--no-lazy-fetch", "-C", str(clone), "cat-file", "-e", spec_blob], capture_output=True, env=no_fetch).returncode == 0
         if spec_blob_present():
             self.skipTest("the clone already holds the spec blob: this git did not make a partial clone")
         for label, ambient in (("adversary-A1-caller-no-lazy-fetch", {"GIT_NO_LAZY_FETCH": "1"}), ("no-caller-setting", {})):
@@ -558,6 +589,128 @@ class GeneratorTests(_GeneratorCase):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertFalse(out.exists())
                 self.assertFalse(spec_blob_present(), "a git started by the generator fetched the missing spec blob into the partial clone")
+
+    def test_a_git_that_cannot_honour_the_no_lazy_fetch_switch_is_refused_before_any_read(self) -> None:
+        # adversary pass-10 A1 on 24c6bc6d, its class: git older than 2.44 ignores GIT_NO_LAZY_FETCH, so in a partial clone a read still fetched a missing blob.
+        # The generator proves the git it runs knows the switch (git --no-lazy-fetch version: the option and the variable arrived together, in 2.44) and refuses,
+        # typed, before any repository read, for both ways a git is found: PowerShell's command lookup (& git) and CreateProcess (Invoke-DvGit, Start-Process,
+        # the Python resolver). An older git is simulated by a stand-in that refuses the option the way such a git does.
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        findstr = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "findstr.exe"
+        self.assertTrue(findstr.is_file(), findstr)
+        cases = []
+        # & git finds git.cmd first (PATHEXT); it refuses --no-lazy-fetch with git's own exit 129 and hands every other call to the real git
+        cmd_dir = self.tmp / "old-git-cmd"
+        cmd_dir.mkdir(exist_ok=True)
+        (cmd_dir / "git.cmd").write_text(
+            "@echo off\r\n"
+            "if \"%~1\"==\"--no-lazy-fetch\" (\r\n  echo unknown option: --no-lazy-fetch 1>&2\r\n  exit /b 129\r\n)\r\n"
+            f"\"{real_git}\" %*\r\nexit /b %ERRORLEVEL%\r\n", encoding="ascii")
+        cases.append(("powershell-lookup", str(cmd_dir)))
+        # CreateProcess finds only git.exe: a git.cmd that forwards (so & git passes) ahead of a git.exe that is not git at all
+        fwd_dir = self.tmp / "fwd-git-cmd"
+        fwd_dir.mkdir(exist_ok=True)
+        (fwd_dir / "git.cmd").write_text(f"@echo off\r\n\"{real_git}\" %*\r\nexit /b %ERRORLEVEL%\r\n", encoding="ascii")
+        exe_dir = self.tmp / "not-git-exe"
+        exe_dir.mkdir(exist_ok=True)
+        shutil.copyfile(findstr, exe_dir / "git.exe")
+        cases.append(("createprocess-lookup", str(fwd_dir) + os.pathsep + str(exe_dir)))
+        for label, front in cases:
+            with self.subTest(label=label):
+                env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                env["PATH"] = front + os.pathsep + os.environ.get("PATH", "")
+                out = self.tmp / f"oldgit-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID,
+                             "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+                self.assertEqual(proc.returncode, REFUSED_EXIT, proc.stdout + proc.stderr)
+                self.assertIn("CODE=REFERENCE_FRAME_GIT_NO_LAZY_FETCH_UNSUPPORTED", proc.stdout)
+                self.assertFalse(out.exists())
+
+    def test_no_attributes_file_or_worktree_gitattributes_runs_a_filter_under_the_generators_git_environment(self) -> None:
+        # adversary pass-10 A2 on 24c6bc6d, its own input and its class: removing every GIT_* variable also removed a caller's GIT_CONFIG_COUNT override of
+        # core.attributesFile, so a clean filter the global config names ran in DualVenueRunner's `hash-object` of the consent file and wrote a file. The
+        # generator's own git environment now selects attributes only from the committed tree (GIT_ATTR_SOURCE=HEAD), never from core.attributesFile or the
+        # system attributes file, whatever the caller set. The block is run AS IT STANDS in the generator (between its markers), then the read the finding names,
+        # with a forward-slash path: git 2.56 for Windows selects no filter for the backslash path DualVenueRunner passes, so the generator alone shows nothing.
+        text = GENERATOR.read_text(encoding="utf-8")
+        begin, end = "# --- GIT ENVIRONMENT (begin", "# --- GIT ENVIRONMENT (end) ---"
+        self.assertEqual((text.count(begin), text.count(end)), (1, 1))
+        block = text[text.index(begin):text.index(end)]
+        repo = self.tmp / "attr-filter-repo"
+        self.clone_fixture_repo(repo, self.head)
+        consent_rel = "tools/profiling/dual-venue/venue-clip-consent.json"
+        committed_blob = _git("rev-parse", f"HEAD:{consent_rel}", cwd=repo).decode().strip()
+        consent = str(repo / consent_rel).replace("\\", "/")
+        probe = self.tmp / "attr-filter-probe.txt"
+        attributes = self.tmp / "attr-filter.attributes"
+        attributes.write_text("venue-clip-consent.json filter=proof\n", encoding="ascii")
+        empty_attributes = self.tmp / "attr-filter-empty.attributes"
+        empty_attributes.write_text("", encoding="ascii")
+        script = self.tmp / "attr-filter-read.ps1"
+        script.write_text("$ErrorActionPreference = 'Stop'\n" + block + f"\n& git -C {_q(str(repo))} hash-object -- {_q(consent)}\nexit $LASTEXITCODE\n", encoding="utf-8")
+        worktree_attributes = repo / ".gitattributes"
+        pristine_attributes = worktree_attributes.read_bytes()
+        for label, global_attributes, caller, dirty in (("global-attributes-file", True, {}, False),
+                                                         ("adversary-A2-caller-override", True, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile",
+                                                                                                 "GIT_CONFIG_VALUE_0": str(empty_attributes).replace("\\", "/")}, False),
+                                                         ("dirty-worktree-gitattributes", False, {}, True)):
+            with self.subTest(label=label):
+                home = self.tmp / f"attr-filter-home-{label}"
+                home.mkdir(exist_ok=True)
+                config = "[filter \"proof\"]\n\tclean = tee \\\"$PROOF_PROBE\\\"\n"
+                if global_attributes:
+                    config = f"[core]\n\tattributesFile = {str(attributes).replace(chr(92), '/')}\n" + config
+                (home / ".gitconfig").write_text(config, encoding="utf-8")
+                worktree_attributes.write_bytes(pristine_attributes + (b"tools/profiling/dual-venue/venue-clip-consent.json filter=proof\n" if dirty else b""))
+                try:
+                    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                    env.update({"HOME": str(home), "PROOF_PROBE": str(probe)})
+                    # control: the filter is live for this read without the generator's environment, so the assertion below is not vacuous
+                    probe.unlink(missing_ok=True)
+                    control = subprocess.run(["git", "-C", str(repo), "hash-object", "--", consent], capture_output=True, env=env)
+                    self.assertEqual(control.returncode, 0, control.stderr)
+                    self.assertTrue(probe.exists(), "control: the configured clean filter did not run, so this case proves nothing")
+                    probe.unlink()
+                    proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)], env={**env, **caller})
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(proc.stdout.strip(), committed_blob, "the read no longer hashes the unchanged checkout to its committed blob")
+                    self.assertFalse(probe.exists(), "a clean filter ran under the generator's git environment and wrote a file")
+                finally:
+                    worktree_attributes.write_bytes(pristine_attributes)
+                    probe.unlink(missing_ok=True)
+
+    def test_an_inherited_git_config_nosystem_git_cannot_read_never_breaks_a_read(self) -> None:
+        # adversary pass-10 A4 on 24c6bc6d (advisory), its own input: the one inherited GIT_* value the generator kept, GIT_CONFIG_NOSYSTEM, made every git exit 128
+        # ("bad boolean") when it was not a boolean, so a valid HEAD read as unresolved. No inherited GIT_* value is kept now.
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "not-a-boolean"}
+        out = self.tmp / "nosystem.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(f"$ToolsCommit = '{self.head}'", out.read_text(encoding="utf-8"))
+
+    def test_a_package_beside_the_canonical_validator_never_replaces_it(self) -> None:
+        # adversary pass-10 A3 on 24c6bc6d, its own input: a sibling tools/gates/output_budget/ package shadowed output_budget.py on the validator's
+        # `import output_budget`, so a valid committed spec was refused. The validator is now loaded from the exact file (importlib, spec_from_file_location),
+        # and the gates directory is no longer put on sys.path, so no sibling of it can shadow a module the validator imports either.
+        clone = self.tmp / "shadow-repo"
+        self.clone_fixture_repo(clone, self.head)
+        generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
+        generator.write_bytes(GENERATOR.read_bytes())   # the generator under test, beside the validator it loads
+        package = clone / "tools" / "gates" / "output_budget"
+        package.mkdir()
+        (package / "__init__.py").write_text("# empty package\n", encoding="ascii")
+        out = self.tmp / "shadow.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(generator),
+                     "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+        calls = [line for line in GENERATOR.read_text(encoding="utf-8").splitlines() if "validate_spec(" in line and "o.load_json" in line]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("spec_from_file_location", calls[0])
+        self.assertNotIn("sys.path", calls[0])
 
     def test_an_inherited_git_repository_variable_never_redirects_what_the_generator_reads(self) -> None:
         # adversary pass-7 A5 on ecf8ffd5 (advisory, the same class as A2: the ambient git environment steering the generator's git): an inherited GIT_DIR sent
@@ -2600,7 +2753,7 @@ class GateSpecReaderDifferentialTests(unittest.TestCase):
         return text.encode("utf-8")
 
     def oracle(self, data: bytes, index: int):
-        from tools.gates import output_budget
+        output_budget = _canonical_output_budget()
         path = self.tmp / f"oracle-{index}.json"
         path.write_bytes(data)
         try:
