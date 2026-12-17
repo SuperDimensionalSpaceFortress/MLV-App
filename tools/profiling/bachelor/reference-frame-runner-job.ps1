@@ -154,82 +154,156 @@ param(
     [string]$VenueTablePath = ''
 )
 
+# --- ISOLATION (begin) ---
+# EVERY RUN IS A PROCESS OF ITS OWN (r7: adversary pass-16 A1-A5 on e538cbe1 and pass-15 A2 on 5a263262, one class found one input per pass since pass 13). Run
+# with & in a caller's session, the generator shared that process with the caller's code: its functions, aliases and $PSDefaultParameterValues ran or bound
+# inside the run (a default -Verbose on Import-Module, a Test-Path that re-entered the generator), its other runspaces read the scrubbed git environment or wrote
+# GIT_DIR into it mid-run, a git the run started wrote its diagnostics to its console, and the py launcher re-read its selection (PY_PYTHON3) at every Python
+# step. A per-process lock could only order those runs. So the generator's body never runs in a caller's process: this block starts THIS script again in a
+# child pwsh of its own, -NoProfile -NonInteractive (no profile, so none of the caller's functions, aliases or defaults; one runspace; an environment that is a
+# snapshot taken at its start, which nothing in the caller's process can change afterwards), reads ALL of the child's stdout and stderr (so nothing the child
+# or a process it starts writes reaches the caller or its console), waits for it to exit, and only then emits: the child's typed RESULT line, and for an
+# emitted job its result object, rebuilt from the base64 JSON record the child prints. The child is recognised by BOTH its marker variable and its exact
+# command line (pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <this script>): a process started that way exists only to run this script,
+# so it is isolated by construction whoever set the marker. An untyped failure of the child (no RESULT line, a throw) is rethrown here, path-free, with the
+# first REFERENCE_FRAME_* token of its error text (REFERENCE_FRAME_GENERATOR_FAILED when it has none). This block runs in the caller's session, so it is
+# language and .NET calls ONLY, no command lookup at all (test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command): no function, alias
+# or default of the caller's session can reach it, and it never writes the caller's environment (the child's marker is set in its ProcessStartInfo alone).
+$referenceFrameChildMarker = 'MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD'
+$referenceFrameChildPrefix = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')
+$referenceFrameIsChild = $false
+if ([string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildMarker), '1', [StringComparison]::Ordinal)) {
+    $referenceFrameCommandLine = [Environment]::GetCommandLineArgs()
+    if ($referenceFrameCommandLine.Length -gt $referenceFrameChildPrefix.Length + 1) {
+        $referenceFrameIsChild = $true
+        for ($index = 0; $index -lt $referenceFrameChildPrefix.Length; $index++) {
+            if (-not [string]::Equals($referenceFrameCommandLine[$index + 1], $referenceFrameChildPrefix[$index], [StringComparison]::Ordinal)) { $referenceFrameIsChild = $false }
+        }
+        if ($referenceFrameIsChild) {
+            try {
+                $referenceFrameIsChild = [string]::Equals([IO.Path]::GetFullPath($referenceFrameCommandLine[$referenceFrameChildPrefix.Length + 1]), [IO.Path]::GetFullPath($PSCommandPath), [StringComparison]::OrdinalIgnoreCase)
+            } catch { $referenceFrameIsChild = $false }
+        }
+    }
+}
+if (-not $referenceFrameIsChild) {
+    $childExit = -1
+    $childStdout = ''
+    $childStderr = ''
+    try {
+        $childPwsh = if ([OperatingSystem]::IsWindows()) { 'pwsh.exe' } else { 'pwsh' }
+        $childStart = [System.Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME, $childPwsh))
+        foreach ($argument in $referenceFrameChildPrefix) { $childStart.ArgumentList.Add($argument) }
+        $childStart.ArgumentList.Add($PSCommandPath)
+        # every parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes exactly);
+        # an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on
+        foreach ($name in @('SourceCommit', 'ToolsCommit', 'BuildManifestSha256', 'ClipId', 'OutFile', 'Venue', 'GateProfile', 'Seconds', 'PresentedFrames', 'GpuPlaybackRecon',
+                            'AgentRoot', 'RepoRoot', 'OfflineTestMode', 'ConsentPath', 'VenueTablePath')) {
+            if (-not $PSBoundParameters.ContainsKey($name)) { continue }
+            $value = $PSBoundParameters[$name]
+            if ($value -is [System.Management.Automation.SwitchParameter]) {
+                if ($value.IsPresent) { $childStart.ArgumentList.Add("-$name") }
+                continue
+            }
+            $valueText = if ($value -is [int]) { $value.ToString([Globalization.CultureInfo]::InvariantCulture) } else { [string]$value }
+            if ($valueText.Length -eq 0) { $childStart.ArgumentList.Add("-$name"); $childStart.ArgumentList.Add('') } else { $childStart.ArgumentList.Add("-${name}:$valueText") }
+        }
+        $childStart.Environment[$referenceFrameChildMarker] = '1'
+        $childStart.UseShellExecute = $false
+        $childStart.CreateNoWindow = $true
+        $childStart.RedirectStandardInput = $true
+        $childStart.RedirectStandardOutput = $true
+        $childStart.RedirectStandardError = $true
+        $childStart.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $childStart.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+        $childProcess = [System.Diagnostics.Process]::Start($childStart)
+        try {
+            $childProcess.StandardInput.Close()
+            $childStderrRead = $childProcess.StandardError.ReadToEndAsync()
+            $childStdout = $childProcess.StandardOutput.ReadToEnd()
+            $childStderr = $childStderrRead.Result
+            $childProcess.WaitForExit()
+            $childExit = $childProcess.ExitCode
+        } finally { $childProcess.Dispose() }
+    } catch { $childExit = -1 }
+    $childRefused = $null
+    $childEmitted = $null
+    foreach ($childLine in $childStdout.Split("`n")) {
+        $childLine = $childLine.TrimEnd("`r")
+        # the first refusal line, whatever its code (Stop-Refused prints the admission reason as it is; the codes are tokens)
+        if ($null -eq $childRefused -and $childLine -cmatch '^RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=\S[^\r\n]*\z') { $childRefused = $childLine }
+        if ($childLine.StartsWith('REFERENCE_FRAME_CHILD_EMITTED=', [StringComparison]::Ordinal)) { $childEmitted = $childLine.Substring('REFERENCE_FRAME_CHILD_EMITTED='.Length) }
+    }
+    if ($childExit -eq 21 -and $null -ne $childRefused) {
+        $childRefused
+        exit 21
+    }
+    if ($childExit -eq 0 -and $null -ne $childEmitted) {
+        # the record is { line: <the RESULT line>, object: <the result object> }: strings, integers and one array of { name, sha256 } (files)
+        $childLineOut = $null
+        $childObjectOut = $null
+        try {
+            $childDocument = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($childEmitted)))
+            try {
+                $kind = [System.Text.Json.JsonValueKind]
+                $childLineOut = $childDocument.RootElement.GetProperty('line').GetString()
+                $childFields = [ordered]@{}
+                foreach ($childProperty in $childDocument.RootElement.GetProperty('object').EnumerateObject()) {
+                    $childValue = $childProperty.Value
+                    if ($childValue.ValueKind -eq $kind::String) { $childFields[$childProperty.Name] = $childValue.GetString() }
+                    elseif ($childValue.ValueKind -eq $kind::Number) { $childFields[$childProperty.Name] = $childValue.GetInt32() }
+                    elseif ($childValue.ValueKind -eq $kind::Array) {
+                        $childItems = [System.Collections.Generic.List[object]]::new()
+                        foreach ($childItem in $childValue.EnumerateArray()) {
+                            $childItemFields = [ordered]@{}
+                            foreach ($childItemProperty in $childItem.EnumerateObject()) { $childItemFields[$childItemProperty.Name] = $childItemProperty.Value.GetString() }
+                            $childItems.Add([pscustomobject]$childItemFields)
+                        }
+                        $childFields[$childProperty.Name] = $childItems.ToArray()
+                    } else { $childLineOut = $null; break }
+                }
+                $childObjectOut = [pscustomobject]$childFields
+            } finally { $childDocument.Dispose() }
+        } catch { $childLineOut = $null }
+        if ($childLineOut -is [string] -and $childLineOut.StartsWith('RESULT=REFERENCE_FRAME_JOB_EMITTED ', [StringComparison]::Ordinal)) {
+            $childLineOut
+            $childObjectOut
+            exit 0
+        }
+    }
+    $childToken = [regex]::Match($childStderr, 'REFERENCE_FRAME_[A-Z0-9_]+').Value
+    if ($childToken.Length -eq 0) { $childToken = 'REFERENCE_FRAME_GENERATOR_FAILED' }
+    throw "$childToken the generator's isolated run failed untyped (exit $childExit)"
+}
+# the child: the marker is not passed on to anything it starts
+[Environment]::SetEnvironmentVariable($referenceFrameChildMarker, [NullString]::Value)
+# --- ISOLATION (end) ---
+
 $ErrorActionPreference = 'Stop'
 # Every native call here (git, the Python validator and resolver) reads $LASTEXITCODE itself and turns a failure into a typed refusal. A caller's
 # $PSNativeCommandUseErrorActionPreference = $true would make a non-zero exit THROW first (with Stop above), so a refusal became an untyped error (adversary A4
 # on cc0944cb). Pinned off for this script's own scope.
 $PSNativeCommandUseErrorActionPreference = $false
-# NO RECORD OF ANY STREAM LEAVES WHILE THE LOCK BELOW IS HELD (adversary pass-15 A1 on 5a263262): a caller that passed -Verbose and merged the verbose stream into
-# the output (4>&1, *>&1) received the module imports' verbose records under the lock. The generator writes nothing but its RESULT line and its result object,
-# both after the lock is released, so every other stream is pinned off for this script's own scope.
+# NO RECORD OF ANY OTHER STREAM (adversary pass-15 A1 on 5a263262): the module imports' verbose records reached a caller that merged its streams. The run's
+# only output is its RESULT line (and the emitted record), so every other stream stays off in the child as well, whatever the session it runs in (ISOLATION).
 $VerbosePreference = 'SilentlyContinue'
 $DebugPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
-# GIT IS AN APPLICATION (adversary pass-15 A1 on 5a263262): every `& git` of this generator, and of the modules it imports, resolves a caller's global `git`
-# function or alias before git.exe, so the caller's own code ran INSIDE the held lock (where waiting on another run deadlocks) and chose what every read returned.
-# Refused, typed, before the lock is taken; Resolve-ReferenceFramePython looks up only applications for the same reason.
+# GIT IS AN APPLICATION (adversary pass-15 A1 on 5a263262): every `& git` of this generator, and of the modules it imports, would resolve a `git` function or
+# alias before git.exe. The child has no profile and none of the caller's functions (ISOLATION), so this holds there by construction; it is still checked, typed,
+# before any git runs, and Resolve-ReferenceFramePython looks up only applications for the same reason.
 $gitCommandFound = $null
 try { $gitCommandFound = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $gitCommandFound = $null }
 if ($null -eq $gitCommandFound -or $gitCommandFound.CommandType -ne [System.Management.Automation.CommandTypes]::Application) {
     Write-Output 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_NOT_AN_APPLICATION'
     exit 21
 }
-# THE CALLER'S SESSION KEEPS ITS GIT ENVIRONMENT (adversary pass-12 A4 on 5f2bb0c2). The block below sets this PROCESS's git environment, which every git the
-# generator starts inherits. Run with & in a session (as the tests and a hub script may), that process is the caller's, so its GIT_* variables are recorded
-# here and put back exactly in the finally at the end of this script, which runs on every way out: the emitted result, a typed refusal (exit runs a finally),
-# and an untyped error.
-# ONE GENERATOR RUN AT A TIME PER PROCESS (adversary pass-13 A1 on c13b81b9). Two runs in two runspaces of one process (a hub session) share that process's
-# environment: B snapshotted after A scrubbed, A then put the caller's GIT_TRACE back while B's git still ran, and B finally restored its scrubbed snapshot over the
-# caller's values. So a run holds a per-process lock (a named mutex whose name carries this process's id, so runs in OTHER processes, each with an environment of
-# its own, never wait on it) from before its snapshot until after its restore: a second run's snapshot is always the caller's environment, never another run's.
-# The wait has no deadline, like every git this generator waits for: a run holding the lock ends on every way out (the finally at the end releases it). A mutex
-# left by a thread that ended while holding it (AbandonedMutexException) is owned by this run all the same.
-# NOTHING REACHES THE CALLER WHILE THE LOCK IS HELD (adversary pass-14 A1 on 9a632fbb): the RESULT line went to the caller's pipeline while the run still held it,
-# so a ForEach-Object that started a second run from that line and waited for it deadlocked. Exit-ReferenceFrameGitEnvironment puts the caller's environment back
-# and releases the lock; it runs BEFORE the first output on every way out (Stop-Refused, the emitted result) and once more, as a no-op, in the finally. A run
-# re-entered on the SAME thread while it holds the lock (a mutex is recursive; a caller's global `git` function is reached by every `& git` here) would snapshot
-# the scrubbed values as the caller's, so it is refused, typed, REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED: the thread that owns the lock is recorded process-wide
-# (an AppDomain slot) while it is held.
-$gitEnvironmentState = @{ lock = $null; locked = $false; restore = $false; caller = [ordered]@{} }
-$gitEnvironmentOwnerKey = 'MLVApp.ReferenceFrameGenerator.GitEnvironmentOwnerThread'
-function Exit-ReferenceFrameGitEnvironment {
-    if ($gitEnvironmentState.restore) {
-        # the caller's git environment, exactly as it was: every GIT_* now set is removed, then each recorded one is put back
-        $gitEnvironmentState.restore = $false
-        foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
-            if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value) }
-        }
-        foreach ($gitVariable in @($gitEnvironmentState.caller.Keys)) { [Environment]::SetEnvironmentVariable([string]$gitVariable, [string]$gitEnvironmentState.caller[$gitVariable]) }
-    }
-    if ($gitEnvironmentState.locked) {
-        # after the caller's environment is back, never before
-        $gitEnvironmentState.locked = $false
-        [AppDomain]::CurrentDomain.SetData($gitEnvironmentOwnerKey, $null)
-        $gitEnvironmentState.lock.ReleaseMutex()
-        $gitEnvironmentState.lock.Dispose()
-    }
-}
-try { $gitEnvironmentState.lock = [System.Threading.Mutex]::new($false, "Local\MLVApp.ReferenceFrameGenerator.GitEnvironment.$PID") } catch { $gitEnvironmentState.lock = $null }
-if ($null -eq $gitEnvironmentState.lock) { Write-Output 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_ENVIRONMENT_LOCK_UNAVAILABLE'; exit 21 }
-try { [void]$gitEnvironmentState.lock.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
-$gitEnvironmentThread = [System.Threading.Thread]::CurrentThread.ManagedThreadId
-if ([AppDomain]::CurrentDomain.GetData($gitEnvironmentOwnerKey) -eq $gitEnvironmentThread) {
-    # this thread already holds the lock: give back this acquisition only, and leave the outer run's environment and lock alone
-    $gitEnvironmentState.lock.ReleaseMutex()
-    $gitEnvironmentState.lock.Dispose()
-    Write-Output 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED'
-    exit 21
-}
-[AppDomain]::CurrentDomain.SetData($gitEnvironmentOwnerKey, $gitEnvironmentThread)
-$gitEnvironmentState.locked = $true
-try {
-foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
-    if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { $gitEnvironmentState.caller[$gitVariable] = [Environment]::GetEnvironmentVariable($gitVariable) }
-}
-$gitEnvironmentState.restore = $true
-try {
+# THE CALLER'S SESSION KEEPS ITS GIT ENVIRONMENT (adversary pass-12 A4 on 5f2bb0c2; pass-13 A1, pass-14 A1, pass-16 A2/A3): the block below sets the git
+# environment of the process it runs in, which every git the run starts inherits. That process is the child (ISOLATION above), never a caller's: r4-r6 recorded
+# the caller's GIT_* variables, scrubbed them under a per-process lock and put them back, and every pass found another way for the caller's process to observe
+# or change them while the lock was held. The child's environment is its own and ends with it, so nothing is recorded, locked or put back.
 # --- GIT ENVIRONMENT (begin; a test runs this block as it stands, so it stays self-contained) ---
 # THE AMBIENT GIT ENVIRONMENT NEVER STEERS WHAT IS READ (adversary A4 on dfa94523; A8, the same class). Every git this generator starts -- directly, through
 # AttrCudaArtifacts.psm1 and DualVenueRunner.psm1, and through the Python clip resolver -- inherits this process's environment. Replace objects are turned off
@@ -259,7 +333,7 @@ try {
 # (set to /dev/null, an empty file to git on every platform, as command-level configuration, which outranks every config file). With no attribute, git's
 # line-ending normalisation is core.autocrlf's alone: an LF checkout (what the committed `text eol=lf` rows produce) hashes to its LF blob, and a checkout git
 # cannot match is refused as dirty (fail closed). Boundary: $GIT_DIR/info/attributes and the repository's own config are the repository itself, read as they are.
-# This sets the generator's process environment; a caller's session that runs it with & gets its own GIT_* variables back at the end ($gitEnvironmentState).
+# This sets the environment of the generator's own child process (ISOLATION), never a caller's.
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
     # [NullString]::Value, never $null: PowerShell hands $null to a .NET string parameter as '', which SETS the variable empty (an empty GIT_DIR is
     # "not a git repository") instead of removing it
@@ -287,8 +361,6 @@ foreach ($seam in 'ConsentPath', 'VenueTablePath') {
 # A refusal is typed, path-free, and happens before anything is generated: nothing below this function has written a file.
 function Stop-Refused([string]$Code) {
     if ([string]::IsNullOrWhiteSpace($Code)) { $Code = 'REFERENCE_FRAME_REFUSAL_UNTYPED' }
-    # the caller's environment back and the lock released before the caller sees a line (header of $gitEnvironmentState)
-    Exit-ReferenceFrameGitEnvironment
     Write-Output "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=$Code"
     exit 21
 }
@@ -456,7 +528,16 @@ function Resolve-ReferenceFramePython {
     }
     $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $launcher) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
-    return @($launcher.Source, '-3')
+    # THE LAUNCHER IS ASKED ONCE (adversary pass-16 A5 on e538cbe1): `py -3` re-reads its selection (PY_PYTHON3, PY_PYTHON, py.ini, the registered installs)
+    # every time it starts, so a probe, a validator and a resolver each started through it could run three interpreters. It is started ONCE, isolated like
+    # every other Python here, to print the interpreter it selects (sys.executable); every Python step then runs that file. An answer that is not exactly one
+    # absolute path of an existing file is no Python (fail closed).
+    $selected = @()
+    $selectedExit = -1
+    try { $selected = @(& $launcher.Source -3 -I -B -S -c 'import sys; print(sys.executable)' 2>$null); $selectedExit = $LASTEXITCODE } catch { $selected = @() }
+    if ($selectedExit -ne 0 -or $selected.Count -ne 1 -or [string]::IsNullOrEmpty([string]$selected[0]) -or -not [IO.Path]::IsPathFullyQualified([string]$selected[0]) -or
+        -not [IO.File]::Exists([string]$selected[0])) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
+    return @([string]$selected[0])
 }
 
 # git's own object id of a blob holding exactly these bytes: sha1 over the header 'blob <decimal length>' NUL, then the bytes. Equal to the id the commit's tree
@@ -1552,11 +1633,13 @@ $text = Expand-AttrCudaTemplate -Template $template -Tokens $jobTokens
 [IO.File]::WriteAllText($OutFile, $text, [Text.UTF8Encoding]::new($false))
 
 $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } else { '' }
-# no git runs after the job is written: the caller's environment back and the lock released before the caller sees a line (header of $gitEnvironmentState)
-Exit-ReferenceFrameGitEnvironment
-Write-Output "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
-
-[pscustomobject]@{
+# the child's one emitted record (ISOLATION): its RESULT line and its result object, as base64 of UTF-8 JSON on ONE line, so the console encoding of the child's
+# redirected stdout cannot change a character of either (the job path is in both); the caller's session emits the line and the object rebuilt from it
+$emittedRecord = [ordered]@{
+    line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
+    object = $null
+}
+$emittedRecord.object = [ordered]@{
     jobFile = $OutFile
     jobId = $jobId
     jobIdentitySha256 = $jobIdentitySha256
@@ -1568,14 +1651,8 @@ Write-Output "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$Too
     startFrame = $gateStartFrame
     gpuPlaybackRecon = $GpuPlaybackRecon
     bundleDigest = $bundleDigest
-    files = @($closure | ForEach-Object { [ordered]@{ name = $_.name; sha256 = $_.sha256 } })
+    files = @($closure | ForEach-Object { [ordered]@{ name = [string]$_.name; sha256 = [string]$_.sha256 } })
     agentRoot = $AgentRoot
 }
-} finally {
-    # the caller's git environment back, then the lock released (header of $gitEnvironmentState); a no-op when the output step already did both
-    Exit-ReferenceFrameGitEnvironment
-}
-} finally {
-    # a snapshot that failed part-way restores nothing; the lock is still released
-    Exit-ReferenceFrameGitEnvironment
-}
+Write-Output ('REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $emittedRecord -Compress -Depth 5))))
+exit 0

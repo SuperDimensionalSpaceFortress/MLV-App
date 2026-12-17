@@ -966,8 +966,8 @@ class GeneratorTests(_GeneratorCase):
     def test_no_output_reaches_the_callers_pipeline_while_the_generator_holds_the_git_environment(self) -> None:
         # adversary pass-14 A1 on 9a632fbb, its own input and its class: the generator wrote its RESULT line (and its result object) to the caller's pipeline while
         # it still held the per-process lock, so a ForEach-Object that started a second run in another runspace and waited for it deadlocked (B waited for the
-        # lock, A could not reach its release while the callback waited). The caller's environment is now put back and the lock released BEFORE any output: for
-        # every object the caller receives, another thread finds the lock free, and a second run started from the RESULT line finishes while the callback waits.
+        # lock, A could not reach its release while the callback waited). r7: the run is a child process of its own and the caller's process holds no lock at all
+        # (the probe below still finds that lock name free for every object), and a second run started from the RESULT line finishes while the callback waits.
         probe = ("{ $m = [System.Threading.Mutex]::new($false, 'Local\\MLVApp.ReferenceFrameGenerator.GitEnvironment.' + $PID); "
                  "try { $got = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $got = $true }; if ($got) { $m.ReleaseMutex() }; $m.Dispose(); $got }")
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
@@ -1069,7 +1069,7 @@ class GeneratorTests(_GeneratorCase):
                 self.assertIn(f" JOB={out}", proc.stdout)
                 self.assertEqual(lines.get("OBJ_JOBFILE"), str(out))
                 self.assertEqual((lines.get("OBJ_STARTFRAME_INT"), lines.get("OBJ_FILES"), lines.get("OBJ_FILE0")), ("True", "2", "capture-reference-frame.ps1"), proc.stdout)
-                self.assertIn(f"JOB_ID = '{lines.get('OBJ_JOBID')}'", out.read_text(encoding="utf-8"))
+                self.assertIn(f"$JobId = '{lines.get('OBJ_JOBID')}'", out.read_text(encoding="utf-8"))
 
     def test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command(self) -> None:
         # r7, the class of adversary pass-15 A1 and pass-16 A1/A2: any command the generator looks up in the caller's session can be the caller's function, alias
