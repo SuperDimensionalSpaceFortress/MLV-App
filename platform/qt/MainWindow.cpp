@@ -3196,6 +3196,8 @@ MainWindow::~MainWindow()
     m_playbackDueWake.reset();
     // LOOK-ASSIST-DYNAMIC-1: stop and join the dynamic Look Assist sampler before tearing down MainWindow/receipts.
     m_dynamicLookAssistSampler.stopAndJoin();
+    // CPU-MASTER-BASELINE-FREEZE-1 r2: join the dynamic GPU config prewarm worker; it posts nothing after this.
+    m_dynamicPrewarmWorker.stopAndJoin();
     m_sessionThumbnailLookAssistWorker.shutdown();
     flushPhase3PlaybackTime( true );
 
@@ -5504,6 +5506,9 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     // PLAYBACK-STARTUP-WAIT-S1-WARM-RECON-DETERMINISM-1 r3 (U-02): the barrier above does not count a queued recon warm
     if( m_pRenderThread ) m_pRenderThread->detachClipBeforeFree();
     m_dynamicLookAssistSampler.cancel();
+    // CPU-MASTER-BASELINE-FREEZE-1 r2: no prewarm result of the outgoing clip is inserted after this barrier.
+    m_dynamicPrewarmWorker.cancel();
+    finishDynamicGpuConfigCachePrewarmRun( true );
     clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
 
@@ -8975,7 +8980,8 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
                 &m_lastQueuedPlaybackProcessingReason );
         if( playbackPolicyActive() )
         {
-            prewarmDynamicGpuConfigCacheForActiveCurve();
+            // CPU-MASTER-BASELINE-FREEZE-1: built on a worker while playing; a run in flight for the same digest continues.
+            scheduleDynamicGpuConfigCachePrewarm( "queue" );
         }
     }
     if( playbackProcessingSelected
@@ -9305,6 +9311,19 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     const RenderFrameThread::DynamicLookOverride dynamicLookOverride =
         dynamicLookOverrideForFrame( requestedFrame );
     requestContext.dynamicLookOverride = dynamicLookOverride;
+    if( dynamicLookOverride.deferred )
+    {
+        // CPU-MASTER-BASELINE-FREEZE-1 r3 (Grok G3 a): this frame renders with the base look while its tuple is still
+        // on the prewarm worker; the venue look verdict excludes it from the dynamic-look frames.
+        ++m_dynamicPrewarmRun.deferredFrames;
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.frame"),
+            QStringLiteral("frame=%1 dynamic_deferred=1 exposure=%2 temperature=%3 tint=%4")
+                .arg( requestedFrame )
+                .arg( dynamicLookOverride.exposure )
+                .arg( dynamicLookOverride.temperature )
+                .arg( dynamicLookOverride.tint ) );
+    }
     if( dynamicLookOverride.active
      && ( m_renderThreadUsingGpuPreviewProcessing || m_renderThreadUsingCpuPreviewProcessing ) )
     {
@@ -26433,19 +26452,9 @@ void MainWindow::invalidateGpuPreviewProcessingConfigCache( void )
 
 namespace
 {
-inline int quantizeSignedStep( int val, int step )
-{
-    if( step <= 1 ) return val;
-    const int half = step / 2;
-    return ( val >= 0 ? ( val + half ) / step : ( val - half ) / step ) * step;
-}
-
-inline void quantizePlaybackDynamicOverride( int &exp, int &temp, int &tint )
-{
-    exp = quantizeSignedStep( exp, 5 );
-    temp = quantizeSignedStep( temp, 25 );
-    tint = quantizeSignedStep( tint, 2 );
-}
+// CPU-MASTER-BASELINE-FREEZE-1: the one playback quantizer (steps 5 / 25 / 2) lives in look_assist_dynamic_prewarm.h,
+// where console_tests pins it next to the prewarm order built from it.
+using lookassist_prewarm::quantizePlaybackDynamicOverride;
 
 inline uint64_t computeDynamicBaseConfigDigest(
     const GpuPreviewProcessingConfig &baseCfg,
@@ -26526,7 +26535,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         ov.temperature = effTemp;
         ov.tint = effTint;
         if( const DynamicGpuConfigCacheEntry *entry =
-                dynamicOverrideCacheEntry( effExp, effTemp, effTint ) )
+                dynamicOverrideCacheEntry( effExp, effTemp, effTint, &ov.deferred ) )
         {
             ov.processingClone = entry->processingClone;
         }
@@ -26574,7 +26583,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
 }
 
 const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry(
-    int exposure, int temperature, int tint )
+    int exposure, int temperature, int tint, bool *deferred )
 {
     if( !m_pProcessingObject )
     {
@@ -26600,27 +26609,58 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
         }
     }
 
-    processingObject_t *rawClone = processingCloneForRenderOverride( m_pProcessingObject );
-    if( !rawClone )
+    // CPU-MASTER-BASELINE-FREEZE-1 r2: while playing, a miss for a tuple the prewarm worker will still deliver is not
+    // built here on the GUI thread (70-135 ms on Bachelor). The frame renders with the base look, as every frame did
+    // before the curve landed (gpuPreviewProcessingConfigForDynamicOverride falls back to the current settings).
+    lookassist_prewarm::Tuple missTuple;
+    missTuple.exposure = exposure;
+    missTuple.temperature = temperature;
+    missTuple.tint = tint;
+    const bool workerRunCurrent = m_dynamicPrewarmRun.active
+        && m_dynamicPrewarmRun.ticket.generation == m_dynamicPrewarmWorker.generation();
+    // r3 (Grok G3 b): only until the run is kDynamicPrewarmLivenessCapMs old; after that a pending miss builds lazily
+    // again, so a run whose results never arrive cannot keep the base look up.
+    const int64_t runElapsedMs = m_dynamicPrewarmRun.active ? static_cast<int64_t>( m_dynamicPrewarmRun.clock.elapsed() ) : 0;
+    if( lookassist_prewarm::deferMissToWorker( workerRunCurrent, ui->actionPlay->isChecked(),
+                                               m_dynamicPrewarmRun.pendingKeys, missTuple,
+                                               runElapsedMs, lookassist_prewarm::kDynamicPrewarmLivenessCapMs ) )
+    {
+        ++m_dynamicPrewarmRun.pendingMisses;
+        if( deferred ) *deferred = true;
+        return nullptr;
+    }
+    if( lookassist_prewarm::deferMissToWorker( workerRunCurrent, ui->actionPlay->isChecked(),
+                                               m_dynamicPrewarmRun.pendingKeys, missTuple ) )
+    {
+        ++m_dynamicPrewarmRun.lazyAfterCap;   // pending, but past the cap: build it here
+    }
+
+    GpuPreviewDynamicOverrideBuild build = gpuPreviewBuildDynamicOverride(
+        m_pProcessingObject, receipt_grade::exposureStops( exposure ), temperature, receipt_grade::tint( tint ) );
+    if( !build.clone )
     {
         return nullptr;
     }
-    std::shared_ptr<processingObject_t> clone( rawClone, &processingFreeClone );
-    processingSetExposureStops( clone.get(), receipt_grade::exposureStops( exposure ) );
-    processingSetWhiteBalance( clone.get(), temperature, receipt_grade::tint( tint ) );
-    QString buildReason;
-    GpuPreviewProcessingConfig config = gpuPreviewProcessingBuildConfig( clone.get(), &buildReason );
 
     DynamicGpuConfigCacheEntry newEntry;
     newEntry.baseConfigGen = baseGen;
     newEntry.exposure = exposure;
     newEntry.temperature = temperature;
     newEntry.tint = tint;
-    newEntry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
-    newEntry.config = config;
-    newEntry.reason = buildReason;
-    newEntry.processingClone = std::move( clone );
+    newEntry.config = std::move( build.config );
+    newEntry.reason = std::move( build.reason );
+    newEntry.processingClone = std::move( build.clone );
+    return insertDynamicGpuConfigCacheEntry( std::move( newEntry ) );
+}
 
+const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::insertDynamicGpuConfigCacheEntry(
+    DynamicGpuConfigCacheEntry &&newEntry )
+{
+    newEntry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
+    if( m_dynamicGpuConfigCache.capacity() < kDynamicGpuConfigCacheCapacity )
+    {
+        m_dynamicGpuConfigCache.reserve( kDynamicGpuConfigCacheCapacity );
+    }
     if( m_dynamicGpuConfigCache.size() < kDynamicGpuConfigCacheCapacity )
     {
         m_dynamicGpuConfigCache.push_back( std::move( newEntry ) );
@@ -26652,16 +26692,16 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
 }
 
-void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
+bool MainWindow::dynamicPrewarmDigestForActiveCurve( uint64_t *digest )
 {
     if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
-        return;
+        return false;
     if( m_activeDynamicLookReceipt != ACTIVE_RECEIPT
      || !ACTIVE_RECEIPT->lookAssistEnabled()
      || !ACTIVE_RECEIPT->lookAssistDynamic()
      || !m_activeDynamicLookCurve.isDynamic() )
     {
-        return;
+        return false;
     }
     const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
     const uint64_t baseGen = computeDynamicBaseConfigDigest(
@@ -26675,31 +26715,310 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
                             ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.tint + 512 ) ) << 46 );
         curveAndBaseDigest *= 1099511628211ULL;
     }
+    *digest = curveAndBaseDigest;
+    return true;
+}
+
+std::vector<lookassist_prewarm::Tuple> MainWindow::buildDynamicPrewarmOrderFrom( int startFrame )
+{
+    const int totalF = m_pMlvObject ? static_cast<int>( getMlvFrames( m_pMlvObject ) ) : 0;
+    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
+    return lookassist_prewarm::buildPrewarmOrder(
+        totalF,
+        startFrame,
+        [this]( int f )
+        {
+            const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( f );
+            lookassist_prewarm::Tuple t;
+            t.exposure = kf.exposure;
+            t.temperature = kf.temperature;
+            t.tint = kf.tint;
+            return t;
+        },
+        []( int &exp, int &temp, int &tint ) { quantizePlaybackDynamicOverride( exp, temp, tint ); },
+        maxPrewarm );
+}
+
+int MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
+{
+    uint64_t curveAndBaseDigest = 0;
+    if( !dynamicPrewarmDigestForActiveCurve( &curveAndBaseDigest ) )
+        return -1;
     if( curveAndBaseDigest != 0 && m_dynamicGpuConfigCachePrewarmedDigest == curveAndBaseDigest && !m_dynamicGpuConfigCache.empty() )
     {
-        return;
+        return -1;
     }
 
     const int totalF = static_cast<int>( getMlvFrames( m_pMlvObject ) );
-    if( totalF <= 0 ) return;
-    QSet<quint64> seenTuples;
-    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
-    for( int f = 0; f < totalF && seenTuples.size() < static_cast<int>( maxPrewarm ); ++f )
+    if( totalF <= 0 ) return -1;
+    // From frame 0: the same unique-tuple walk and cap (capacity - 8) as always, now shared with the playback worker run.
+    const std::vector<lookassist_prewarm::Tuple> order = buildDynamicPrewarmOrderFrom( 0 );
+    for( const lookassist_prewarm::Tuple &t : order )
     {
-        const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( f );
-        int qExp = kf.exposure;
-        int qTemp = kf.temperature;
-        int qTint = kf.tint;
-        quantizePlaybackDynamicOverride( qExp, qTemp, qTint );
-        const quint64 tupleKey =
-            ( static_cast<quint64>( static_cast<uint32_t>( qExp + 32768 ) & 0xFFFFu ) << 32 )
-            | ( static_cast<quint64>( static_cast<uint32_t>( qTemp ) & 0xFFFFu ) << 16 )
-            | static_cast<quint64>( static_cast<uint32_t>( qTint + 32768 ) & 0xFFFFu );
-        if( seenTuples.contains( tupleKey ) ) continue;
-        seenTuples.insert( tupleKey );
-        dynamicOverrideCacheEntry( qExp, qTemp, qTint );
+        dynamicOverrideCacheEntry( t.exposure, t.temperature, t.tint );
     }
     m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
+    return static_cast<int>( order.size() );
+}
+
+void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )
+{
+    const char *siteName = site && *site ? site : "unspecified";
+    if( !ui->actionPlay->isChecked() )
+    {
+        // Paused: no frame is waiting on the GUI thread, so the synchronous prewarm runs as it always did. A worker
+        // run still in flight is cancelled and superseded by it.
+        m_dynamicPrewarmWorker.cancel();
+        finishDynamicGpuConfigCachePrewarmRun( true );
+        QElapsedTimer syncClock;
+        syncClock.start();
+        const int entries = prewarmDynamicGpuConfigCacheForActiveCurve();
+        if( entries >= 0 )
+        {
+            const double ms = static_cast<double>( syncClock.nsecsElapsed() ) / 1.0e6;
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.prewarm"),
+                QStringLiteral("site=%1 mode=sync playing=0 entries=%2 slices=1 max_slice_ms=%3 total_ms=%4 aborted=0")
+                    .arg( QString::fromLatin1( siteName ) )
+                    .arg( entries )
+                    .arg( ms, 0, 'f', 1 )
+                    .arg( ms, 0, 'f', 1 ) );
+        }
+        return;
+    }
+
+    uint64_t digest = 0;
+    if( !dynamicPrewarmDigestForActiveCurve( &digest ) )
+        return;   // a worker run in flight sees the same failed guard at its next result and aborts
+    const uint64_t runDigest = digest != 0 ? digest : 1ULL;
+    if( m_dynamicGpuConfigCachePrewarmedDigest == runDigest && !m_dynamicGpuConfigCache.empty() )
+        return;   // a finished run (worker or sync) already warmed this curve + base config
+    if( m_dynamicPrewarmRun.active )
+    {
+        if( m_dynamicPrewarmRun.ticket.digest == runDigest
+         && m_dynamicPrewarmRun.ticket.generation == m_dynamicPrewarmWorker.generation() )
+            return;   // the worker run in flight is for this digest; its results keep landing
+        m_dynamicPrewarmWorker.cancel();
+        finishDynamicGpuConfigCachePrewarmRun( true );
+    }
+
+    QElapsedTimer startClock;
+    startClock.start();
+    // Order from the playhead, so the tuples the next frames need are built first.
+    const std::vector<lookassist_prewarm::Tuple> order = buildDynamicPrewarmOrderFrom( ui->horizontalSliderPosition->value() );
+    if( order.empty() ) return;
+
+    // ONE snapshot per run, on the GUI thread. Its dual_iso points at the job's own copy, so the worker never reads
+    // mlvObject memory (processing->dual_iso points into the clip's llrawproc, video_mlv.c:5909).
+    // r3 (SNAPSHOT_OVER_BUDGET): the owner-thread clone, one copy without the cross-thread fingerprint passes (~27 MB
+    // hashed, 28-64 ms on Bachelor): this thread is the one that writes m_pProcessingObject's parameters.
+    std::shared_ptr<DynamicPrewarmJob> job = std::make_shared<DynamicPrewarmJob>();
+    QElapsedTimer snapshotClock;
+    snapshotClock.start();
+    job->snapshot = std::shared_ptr<processingObject_t>(
+        processingCloneForRenderOverrideOnOwnerThread( m_pProcessingObject ), &processingFreeClone );
+    job->dualIsoValue = m_pProcessingObject->dual_iso ? *m_pProcessingObject->dual_iso : 0;
+    if( job->snapshot ) job->snapshot->dual_iso = &job->dualIsoValue;
+    const double snapshotMs = static_cast<double>( snapshotClock.nsecsElapsed() ) / 1.0e6;
+
+    const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+    const uint64_t baseGen = computeDynamicBaseConfigDigest(
+        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+
+    m_dynamicPrewarmRun = DynamicPrewarmWorkerRun();
+    m_dynamicPrewarmRun.site = siteName;
+    m_dynamicPrewarmRun.order = static_cast<int>( order.size() );
+    m_dynamicPrewarmRun.snapshotMs = snapshotMs;
+    m_dynamicPrewarmRun.baseGen = baseGen;
+    m_dynamicPrewarmRun.clock.start();
+    m_dynamicPrewarmRun.active = true;
+    if( !job->snapshot )
+    {
+        // The clone failed: no run, so later misses build lazily as before.
+        finishDynamicGpuConfigCachePrewarmRun( true );
+        return;
+    }
+    for( const lookassist_prewarm::Tuple &t : order )
+    {
+        DynamicPrewarmJob::Params p;
+        p.stops = receipt_grade::exposureStops( t.exposure );
+        p.kelvin = t.temperature;
+        p.tint = receipt_grade::tint( t.tint );
+        const uint64_t key = lookassist_prewarm::tupleKey( t );
+        job->params[key] = p;
+        m_dynamicPrewarmRun.pendingKeys.insert( key );
+    }
+
+    lookassist_prewarm::SerialPrewarmWorker<DynamicPrewarmWorkerResult>::BuildFn build =
+        [job]( const lookassist_prewarm::Tuple &tuple ) -> DynamicPrewarmWorkerResult
+        {
+            QElapsedTimer buildClock;
+            buildClock.start();
+            DynamicPrewarmWorkerResult result;
+            const auto it = job->params.find( lookassist_prewarm::tupleKey( tuple ) );
+            if( it != job->params.end() )
+            {
+                // The job snapshot is private to the run, so its clone skips the cross-thread fingerprint passes.
+                result.build = gpuPreviewBuildDynamicOverride(
+                    job->snapshot.get(), it->second.stops, it->second.kelvin, it->second.tint,
+                    GpuPreviewDynamicOverrideSource::PrivateSnapshot );
+            }
+            result.buildMs = static_cast<double>( buildClock.nsecsElapsed() ) / 1.0e6;
+            return result;
+        };
+    lookassist_prewarm::SerialPrewarmWorker<DynamicPrewarmWorkerResult>::PostFn post =
+        [this, runDigest, job]( uint64_t gen, const lookassist_prewarm::Tuple &tuple, DynamicPrewarmWorkerResult &&result )
+        {
+            const lookassist_prewarm::RunTicket ticket{ gen, runDigest };
+            std::shared_ptr<DynamicPrewarmWorkerResult> shared =
+                std::make_shared<DynamicPrewarmWorkerResult>( std::move( result ) );
+            // Held while a Look Assist analysis pumps (runOrHold), like the async analysis result: the insert reads the
+            // live processing object and the base config.
+            QMetaObject::invokeMethod(
+                this,
+                [guard = QPointer<MainWindow>( this ), ticket, tuple, shared, job]()
+                {
+                    if( !guard ) return;
+                    guard->m_lookAssistPump.runOrHold( [guard, ticket, tuple, shared, job]()
+                    {
+                        if( !guard ) return;
+                        guard->onDynamicPrewarmWorkerResult( ticket, tuple, *shared );
+                    } );
+                },
+                Qt::QueuedConnection );
+        };
+#ifdef Q_OS_WIN
+    m_dynamicPrewarmWorker.setOnThreadStart( []() { SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL ); } );
+#endif
+    const uint64_t gen = m_dynamicPrewarmWorker.start( order, std::move( build ), std::move( post ) );
+    m_dynamicPrewarmRun.ticket.generation = gen;
+    m_dynamicPrewarmRun.ticket.digest = runDigest;
+    m_dynamicPrewarmRun.slices = 1;
+    m_dynamicPrewarmRun.maxSliceMs = static_cast<double>( startClock.nsecsElapsed() ) / 1.0e6;
+}
+
+void MainWindow::onDynamicPrewarmWorkerResult( const lookassist_prewarm::RunTicket &ticket,
+                                               const lookassist_prewarm::Tuple &tuple,
+                                               DynamicPrewarmWorkerResult &result )
+{
+    QElapsedTimer handlerClock;
+    handlerClock.start();
+    const bool ownRun = m_dynamicPrewarmRun.active && m_dynamicPrewarmRun.ticket.generation == ticket.generation;
+    if( !ownRun )
+    {
+        // A result of a cancelled or superseded run that was already queued: never inserted.
+        if( m_dynamicPrewarmRun.active ) ++m_dynamicPrewarmRun.droppedStale;
+        return;
+    }
+    m_dynamicPrewarmRun.workerBuildMaxMs = std::max( m_dynamicPrewarmRun.workerBuildMaxMs, result.buildMs );
+    const auto noteHandler = [this, &handlerClock]()
+    {
+        const double ms = static_cast<double>( handlerClock.nsecsElapsed() ) / 1.0e6;
+        ++m_dynamicPrewarmRun.slices;
+        m_dynamicPrewarmRun.maxSliceMs = std::max( m_dynamicPrewarmRun.maxSliceMs, ms );
+        m_dynamicPrewarmRun.maxInsertMs = std::max( m_dynamicPrewarmRun.maxInsertMs, ms );
+    };
+
+    // The same guards and digest as the scheduler, then the worker generation and the base config generation: a clip,
+    // receipt, curve or base-config change after the snapshot drops the result and ends the run.
+    uint64_t digest = 0;
+    const bool guardsOk = dynamicPrewarmDigestForActiveCurve( &digest );
+    const uint64_t currentDigest = digest != 0 ? digest : 1ULL;
+    bool fresh = lookassist_prewarm::acceptResult( ticket, m_dynamicPrewarmWorker.generation(), guardsOk, currentDigest );
+    uint64_t baseGen = 0;
+    if( fresh )
+    {
+        const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+        baseGen = computeDynamicBaseConfigDigest( baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+        fresh = baseGen == m_dynamicPrewarmRun.baseGen;
+    }
+    if( !fresh )
+    {
+        ++m_dynamicPrewarmRun.droppedStale;
+        noteHandler();
+        m_dynamicPrewarmWorker.cancel();
+        finishDynamicGpuConfigCachePrewarmRun( true );
+        return;
+    }
+
+    m_dynamicPrewarmRun.pendingKeys.erase( lookassist_prewarm::tupleKey( tuple ) );
+    if( !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen )
+    {
+        m_dynamicGpuConfigCache.clear();
+        m_dynamicGpuConfigCachePrewarmedDigest = 0;
+    }
+    bool cached = false;
+    for( const DynamicGpuConfigCacheEntry &entry : m_dynamicGpuConfigCache )
+    {
+        if( entry.baseConfigGen == baseGen
+         && entry.exposure == tuple.exposure
+         && entry.temperature == tuple.temperature
+         && entry.tint == tuple.tint )
+        {
+            cached = true;   // a lazy build (paused) won the race; keep it
+            break;
+        }
+    }
+    if( cached )
+    {
+        ++m_dynamicPrewarmRun.lazyWon;
+    }
+    else if( !result.build.clone )
+    {
+        ++m_dynamicPrewarmRun.buildFailed;
+    }
+    else
+    {
+        // The clone was built from the snapshot, so its dual_iso still points at the job's copy: rebind it to the live
+        // processing object before it enters the cache (and outlives the job).
+        result.build.clone->dual_iso = m_pProcessingObject->dual_iso;
+        DynamicGpuConfigCacheEntry newEntry;
+        newEntry.baseConfigGen = baseGen;
+        newEntry.exposure = tuple.exposure;
+        newEntry.temperature = tuple.temperature;
+        newEntry.tint = tuple.tint;
+        newEntry.config = std::move( result.build.config );
+        newEntry.reason = std::move( result.build.reason );
+        newEntry.processingClone = std::move( result.build.clone );
+        insertDynamicGpuConfigCacheEntry( std::move( newEntry ) );
+        ++m_dynamicPrewarmRun.inserted;
+    }
+    noteHandler();
+    if( m_dynamicPrewarmRun.pendingKeys.empty() )
+    {
+        // Re-armed only once every tuple has landed, so the queue site does not restart a finished run.
+        m_dynamicGpuConfigCachePrewarmedDigest = m_dynamicPrewarmRun.ticket.digest;
+        finishDynamicGpuConfigCachePrewarmRun( false );
+    }
+}
+
+void MainWindow::finishDynamicGpuConfigCachePrewarmRun( bool aborted )
+{
+    if( !m_dynamicPrewarmRun.active ) return;
+    m_dynamicPrewarmRun.active = false;
+    const double totalMs = static_cast<double>( m_dynamicPrewarmRun.clock.nsecsElapsed() ) / 1.0e6;
+    logInteractionEvent(
+        QStringLiteral("look_assist.dynamic.prewarm"),
+        QStringLiteral("site=%1 mode=worker playing=1 entries=%2 order=%3 slices=%4 max_slice_ms=%5 snapshot_ms=%6 "
+                       "max_insert_ms=%7 worker_build_max_ms=%8 pending_misses=%9 dropped_stale=%10 lazy_won=%11 "
+                       "build_failed=%12 total_ms=%13 aborted=%14 deferred_frames=%15 lazy_after_cap=%16")
+            .arg( QString::fromLatin1( m_dynamicPrewarmRun.site ) )
+            .arg( m_dynamicPrewarmRun.inserted )
+            .arg( m_dynamicPrewarmRun.order )
+            .arg( m_dynamicPrewarmRun.slices )
+            .arg( m_dynamicPrewarmRun.maxSliceMs, 0, 'f', 1 )
+            .arg( m_dynamicPrewarmRun.snapshotMs, 0, 'f', 1 )
+            .arg( m_dynamicPrewarmRun.maxInsertMs, 0, 'f', 1 )
+            .arg( m_dynamicPrewarmRun.workerBuildMaxMs, 0, 'f', 1 )
+            .arg( m_dynamicPrewarmRun.pendingMisses )
+            .arg( m_dynamicPrewarmRun.droppedStale )
+            .arg( m_dynamicPrewarmRun.lazyWon )
+            .arg( m_dynamicPrewarmRun.buildFailed )
+            .arg( totalMs, 0, 'f', 1 )
+            .arg( aborted ? 1 : 0 )
+            .arg( m_dynamicPrewarmRun.deferredFrames )
+            .arg( m_dynamicPrewarmRun.lazyAfterCap ) );
+    m_dynamicPrewarmRun.pendingKeys.clear();
 }
 
 void MainWindow::startDynamicLookAssistSamplingForReceipt(
@@ -26820,7 +27139,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )
             {
-                prewarmDynamicGpuConfigCacheForActiveCurve();
+                // CPU-MASTER-BASELINE-FREEZE-1: built on a worker while playing (r22: a ~1 s GUI block at the landing frame).
+                scheduleDynamicGpuConfigCachePrewarm( "landing" );
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),

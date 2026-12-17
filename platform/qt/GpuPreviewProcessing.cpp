@@ -3776,6 +3776,27 @@ bool gpuPreviewProcessingIsSupported(const processingObject_t * processing,
     return true;
 }
 
+GpuPreviewDynamicOverrideBuild gpuPreviewBuildDynamicOverride(
+    const processingObject_t * source,
+    double exposureStops,
+    double kelvin,
+    double tint,
+    GpuPreviewDynamicOverrideSource sourceKind)
+{
+    GpuPreviewDynamicOverrideBuild build;
+    if ( !source ) return build;
+    processingObject_t * rawClone = sourceKind == GpuPreviewDynamicOverrideSource::PrivateSnapshot
+        ? processingCloneForRenderOverrideOnOwnerThread( source )
+        : processingCloneForRenderOverride( source );
+    if ( !rawClone ) return build;
+    std::shared_ptr<processingObject_t> clone( rawClone, &processingFreeClone );
+    processingSetExposureStops( clone.get(), exposureStops );
+    processingSetWhiteBalance( clone.get(), kelvin, tint );
+    build.config = gpuPreviewProcessingBuildConfig( clone.get(), &build.reason );
+    build.clone = std::move( clone );
+    return build;
+}
+
 GpuPreviewProcessingConfig gpuPreviewProcessingBuildConfig(
     const processingObject_t * processing,
     QString * reason)
