@@ -383,6 +383,12 @@ def check_modules(folder, binding, plan, row):
     observed_scales = [s for s in scale_candidates if s is not None]
     if observed_scales:
         require(all(s == row['actual_scale'] for s in observed_scales), 'preview receipt scale mismatch')
+    requested_scales = [s for s in (
+        gui.get('visualQuality', {}).get('scaleRequestStart'),
+        gui.get('visualQuality', {}).get('scaleRequestLast'),
+    ) if s is not None]
+    if requested_scales:
+        require(all(s == row['scale'] for s in requested_scales), 'preview receipt requested scale mismatch')
     capture = gui.get('screenshot', {}).get('capture', {})
     capture_image = capture.get('image') if isinstance(capture, dict) else None
     if isinstance(capture_image, dict) and 'display_hash' in row:
@@ -652,6 +658,9 @@ def assess(plan, folder):
                 return 'reconcile', 'venue baseline build identity incomplete'
             if summary.get('reason') != 'AGENT_BUSY' and not chains:
                 return 'reconcile', 'missing venue process history'
+            if summary.get('reason') == 'AGENT_BUSY' and not chains and (
+                    not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 20):
+                return 'reconcile', 'unexpected AGENT_BUSY exit code'
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
@@ -739,7 +748,7 @@ def _pin_directory(directory, root=None):
     handles = []
     try:
         for target in targets:
-            handle = k32.CreateFileW(str(target), 0x80, 3, None, 3, 0x02200000, None)
+            handle = k32.CreateFileW(str(target), 0x00100001, 3, None, 3, 0x02200000, None)
             if not handle or handle == invalid:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)

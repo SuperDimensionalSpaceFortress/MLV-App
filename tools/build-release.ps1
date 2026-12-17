@@ -37,6 +37,7 @@ $env:Path = "$QtBin;$MingwBin;$env:Path"
 $head  = (& git -C $SourceRoot rev-parse HEAD).Trim()
 $porcelain = (& git -C $SourceRoot status --porcelain)
 $dirty = [bool]($porcelain -and ($porcelain | Where-Object { $_ }).Count -gt 0)
+$describe = (& git -C $SourceRoot describe --always --abbrev=40 $head).Trim() + $(if ($dirty) { '-dirty' } else { '' })
 if ($dirty -and -not $AllowDirty) {
     Write-Host "ABORT: working tree is dirty (use -AllowDirty to build a -dirty artifact):" -ForegroundColor Red
     $porcelain | ForEach-Object { Write-Host "  $_" }
@@ -123,9 +124,16 @@ function Enter-BuildPackageLock {
         $cur = $parent
     }
     if ($cur -and (Test-Path -LiteralPath $cur)) {
-        $info = [IO.DirectoryInfo]::new($cur)
-        $target = $info.ResolveLinkTarget($true)
-        if ($null -ne $target) { $cur = $target.FullName.TrimEnd('\', '/') }
+        $root = [IO.Path]::GetPathRoot($cur)
+        $rel = $cur.Substring($root.Length)
+        $resolved = $root
+        foreach ($seg in ($rel -split '[\\/]' | Where-Object { $_ })) {
+            $cand = [IO.Path]::Combine($resolved, $seg)
+            $info = [IO.DirectoryInfo]::new($cand)
+            $target = $info.ResolveLinkTarget($true)
+            $resolved = if ($null -ne $target) { $target.FullName.TrimEnd('\', '/') } else { $cand }
+        }
+        $cur = $resolved
     }
     foreach ($part in $suffix) { $cur = [IO.Path]::Combine($cur, $part) }
     $full = [IO.Path]::GetFullPath($cur).TrimEnd('\', '/')
@@ -375,7 +383,7 @@ if ($probeDllFailure) {
 
 $manifest = [ordered]@{
     head = $head; dirty = $dirty; tag = $tag
-    describe = (& git -C $SourceRoot describe --always --dirty --abbrev=40).Trim()
+    describe = $describe
     provenanceStampShaMatchesHead = $shaOk; provenanceStampSha = $stampSha; provenanceStampDirty = $stampDirty
     embeddedShas = @($embedded)
     exe = (Split-Path $destExe -Leaf); sha256 = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash

@@ -1373,6 +1373,35 @@ Add-Content "$PSScriptRoot/calls" $Id
             t0 = time.monotonic()
             self.assertEqual(len(read_tags(nz_dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)), 3)
             self.assertLess(time.monotonic() - t0, 15.0)
+            # TB-01 scaling regression (n, 2n, 4n) for short-code, long-code (>8b), and stuffed-byte strips.
+            def _make_strip_dng(dng_path, h_rows, dht_bytes, payload_bytes):
+                sof = struct.pack('>BHHBBBB', 16, h_rows, 3616, 1, 0, 0x11, 0)
+                hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(dht_bytes)) + dht_bytes + b'\xff\xc3' + struct.pack('>H', 2 + len(sof)) + sof + b'\xff\xda' + struct.pack('>H', 2 + len(lj_sos)) + lj_sos
+                cnt = len(hdr) + len(payload_bytes) + 2
+                buf_s = bytearray(200 + cnt)
+                buf_s[:200] = lj_buf[:200]
+                struct.pack_into('<I', buf_s, 10 + 12 * 1 + 8, h_rows * 2)
+                struct.pack_into('<I', buf_s, 10 + 12 * 5 + 8, cnt)
+                buf_s[200:200 + len(hdr)] = hdr
+                buf_s[200 + len(hdr):200 + len(hdr) + len(payload_bytes)] = payload_bytes
+                buf_s[200 + cnt - 2:200 + cnt] = b'\xff\xd9'
+                dng_path.write_bytes(buf_s)
+            long_dht = b'\x00\x01' + b'\x00' * 7 + b'\x01' + b'\x00' * 7 + b'\x01\x00'
+            stuf_dht = b'\x00\x01\x01' + b'\x00' * 14 + b'\x08\x00'
+            stuf_blk = bytes((0x7F, 0xBF, 0xDF, 0xEF, 0xF7, 0xFB, 0xFD, 0xFE, 0xFF, 0x00))
+            for cls_name, cls_dht, blk in (
+                ('short', nz_dht, b'\x92\x49\x24'),
+                ('long', long_dht, b'\x80\x40\x20\x10\x08\x04\x02\x01\x00'),
+                ('stuffed', stuf_dht, stuf_blk),
+            ):
+                times = []
+                for h_rows in (144, 288, 576):
+                    p_dng = root / f'scale_{cls_name}_{h_rows}.dng'
+                    _make_strip_dng(p_dng, h_rows, cls_dht, blk * (3616 * h_rows // 8))
+                    ts = time.monotonic()
+                    self.assertEqual(len(read_tags(p_dng, expected_compression=7, expected_width=1808, expected_height=h_rows * 2, expected_bps=16)), 3)
+                    times.append(time.monotonic() - ts)
+                self.assertLessEqual(times[2], 8.0 * max(times[0], 0.05), f'{cls_name} non-linear: {times}')
             bad_ss_sos = b'\x02\x00\x00\x01\x10\x00\x00\x00'
             bad_ss_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(dht)) + dht + b'\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(bad_ss_sos)) + bad_ss_sos
             big_buf[200:200 + len(bad_ss_hdr)] = bad_ss_hdr
@@ -1643,3 +1672,51 @@ Add-Content "$PSScriptRoot/calls" $Id
                 rows=fx_rows))
             with self.assertRaisesRegex(ValueError, 'DNG byte order or header'):
                 gate.fixture(fx_dir, fx_binding)
+
+    def test_r28_sol_and_fable_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            for idx, bad_exit in enumerate((0, None)):
+                req_dir = root / f'busy_{idx}'
+                req_dir.mkdir()
+                (req_dir / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+                (req_dir / 'result.json').write_text(json.dumps(dict(plan, status='busy', running=False)), encoding='utf-8')
+                summary = dict(schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus',
+                               reason='AGENT_BUSY', measuredRows=0, chains=[])
+                if bad_exit is not None:
+                    summary['exitCode'] = bad_exit
+                (req_dir / 'venue-baseline.json').write_text(json.dumps(summary), encoding='utf-8')
+                self.assertEqual(gate.assess(plan, req_dir), ('reconcile', 'unexpected AGENT_BUSY exit code'))
+            ok_dir = root / 'busy_ok'
+            ok_dir.mkdir()
+            (ok_dir / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+            (ok_dir / 'result.json').write_text(json.dumps(dict(plan, status='busy', running=False)), encoding='utf-8')
+            (ok_dir / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus',
+                reason='AGENT_BUSY', measuredRows=0, chains=[], exitCode=20)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, ok_dir), ('retry', 'busy'))
+
+            pv_dir = root / 'pv'
+            pv_dir.mkdir()
+            binding = dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)
+            (pv_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            (pv_dir / 'preview-8-pause.modules.json').write_text(json.dumps(dict(
+                observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(pv_dir / 'binding.json'),
+                host='ultra-magnus', attempt=1, scale=8, mode='pause', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
+            (pv_dir / 'preview-8-pause.receipt.json').write_text(json.dumps(dict(
+                process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
+                inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                visualQuality=dict(scaleRequestStart=1, scaleRequestLast=1, scaleActiveLast=1),
+                validation=dict(ok=True, scale=1, presentedFrames=1))), encoding='utf-8')
+            row = dict(scale=8, mode='pause', actual_scale=1, reason='DECLARED_CLAMP', frames=1, cuda_frames=1,
+                       display_width=1920, display_height=1080, readbacks=0, trace=['a'])
+            with self.assertRaisesRegex(ValueError, 'preview receipt requested scale mismatch'):
+                gate.check_modules(pv_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), row)
+
+            if os.name == 'nt':
+                pin_target = root / 'pin' / 'sub'
+                pin_target.mkdir(parents=True)
+                with gate._pin_directory(pin_target, root=root / 'pin'):
+                    with self.assertRaises(OSError):
+                        os.rename(pin_target, root / 'pin' / 'renamed')
