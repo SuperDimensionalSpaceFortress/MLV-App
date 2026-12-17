@@ -3335,9 +3335,9 @@ function Import-DvLegSetPlanHost {
     the read task itself could start (663fdb9b A2) or read on (83e30456 A4) after the end. Every in-memory load route is unprovable in this splice source
     (attr3_publish_write_scan.ps1), so the host is loaded by the PLANNER CALLER beside this module, before any gate exists (Invoke-VenueLeg.ps1, Invoke-VenueChain.ps1 and
     Invoke-VenueLeaseBatch.ps1 load it on the line after their own import of this module, from the same folder; no other importer opens it: 57dd17e4 A1). Under the gate,
-    this only ATTACHES that loaded module: Get-Module -All reads the session's module table and Import-Module -ModuleInfo of a loaded module imports its exports, neither
-    touches the file (probe: attach answers with the file held without sharing, and with it deleted). Only the host loaded from THIS module's own folder is attached, by its
-    path as a string; a caller that did not load it (or loaded another copy) gets the typed DVE_LEGSET_UNREADABLE naming the host, after the gate's own answer.
+    this only CHECKS that loaded host, without touching its file: its commands in the session's function table, and its own path (r7 fix 4: no module-table command
+    here, see below). Only the host loaded from THIS module's own folder is used; a caller that did not load it (or loaded another copy) gets the typed
+    DVE_LEGSET_UNREADABLE naming the host, after the gate's own answer.
     #>
     param([Parameter(Mandatory)][hashtable]$Gate)
     if ($script:LegSetPlanHostLoaded) { return }
@@ -3345,23 +3345,27 @@ function Import-DvLegSetPlanHost {
     $Gate['step'] = 'the attach of the planner host module'
     # (joined by the cmdlet's module-qualified name, so a caller's Join-Path function never moves it: r2 fix 3, adversary 57dd17e4 A7; a string join, no file access)
     $hostWantPath = [string](Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1')
-    $hostLoaded = @(Microsoft.PowerShell.Core\Get-Module -All -Name 'DvLegSetPlanHost' | Where-Object { [string]::Equals([string]$_.Path, $hostWantPath, [StringComparison]::OrdinalIgnoreCase) })
-    if ($hostLoaded.Count -lt 1) {
+    # r7 fix 4 (the splice scan, SplicedBodyScanOnRealSourcesTests on b59197700): this splice source names NO module-table command (Get-Module) and no module object
+    # (Import-Module -ModuleInfo): attr3_publish_write_scan.ps1 reads either as a session carrier, after which every computed member name in the file is unprovable. The
+    # caller's import already put the host's commands in the session (a script's Import-Module imports into the global scope, which this module's commands resolve
+    # through). So the planner only asks the host itself: Get-DvLegSetPlanHostPath answers the host's own file and the commands it exports (the host may name the
+    # session; this file may not, and a Function: drive path is read as a possible shadow too). r7 fix 3 (adversary 40cfccfe A3): every host command the planner calls
+    # must be exported, or the answer is typed here. The host must also be the one from THIS module's folder, compared as a string.
+    $hostSeen = try { Get-DvLegSetPlanHostPath } catch { $null }
+    if ($null -eq $hostSeen) {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
         throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' is not loaded (a planner caller loads it beside DualVenueRunner.psm1, before any gate)")
     }
-    # (r7 fix 3, adversary 40cfccfe A3: every host command the planner calls is EXPORTED by the loaded host, or the answer is typed here; a host whose export list named only
-    # Resolve-DvLegSetPlanHostPath attached, and the call of the missing worker command escaped raw, past the wake's disposal)
     $hostMissing = @(@('Resolve-DvLegSetPlanHostPath', 'New-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostWorkerState', 'Start-DvLegSetPlanHostWorker', 'Stop-DvLegSetPlanHostWorker',
-            'Complete-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostAbandonedCount') | Where-Object { -not $hostLoaded[$hostLoaded.Count - 1].ExportedFunctions.ContainsKey($_) })
+            'Complete-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostAbandonedCount') | Where-Object { @($hostSeen.exports) -notcontains $_ })
     if ($hostMissing.Count -gt 0) {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
         throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' does not export $($hostMissing -join ', ')")
     }
-    try { Microsoft.PowerShell.Core\Import-Module -ModuleInfo $hostLoaded[$hostLoaded.Count - 1] -DisableNameChecking -ErrorAction Stop }
-    catch {
+    $hostSeenPath = [string]$hostSeen.path
+    if (-not [string]::Equals($hostSeenPath, $hostWantPath, [StringComparison]::OrdinalIgnoreCase)) {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
-        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be attached ($($_.Exception.Message -replace '\s+', ' '))")
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the loaded planner host module '$hostSeenPath' is not this runner's '$hostWantPath'")
     }
     $script:LegSetPlanHostLoaded = $true
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }

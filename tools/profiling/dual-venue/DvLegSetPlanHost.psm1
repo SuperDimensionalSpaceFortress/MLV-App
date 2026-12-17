@@ -123,5 +123,12 @@ function Get-DvLegSetPlanHostAbandonedCount {
     $script:LegSetPlanAbandonedWorkers
 }
 
+function Get-DvLegSetPlanHostPath {
+    # r7 fix 4: this host's own file and the commands it exports, so the runner (whose splice source may name neither the module table nor the session) checks that the
+    # host it calls is the one from its own folder and has every command it calls
+    [pscustomobject]@{ path = [string]$PSCommandPath; exports = @($ExecutionContext.SessionState.Module.ExportedFunctions.Keys) }
+}
+
 Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath, New-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostWorkerState, Start-DvLegSetPlanHostWorker, Stop-DvLegSetPlanHostWorker,
     Complete-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostAbandonedCount
+Export-ModuleMember -Function Get-DvLegSetPlanHostPath

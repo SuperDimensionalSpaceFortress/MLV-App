@@ -8586,9 +8586,11 @@ exit 0
         text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Import-DvLegSetPlanHost {"):]
         body = "\n".join(l for l in body[:body.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
-        for banned in ("StartNew", "ReadAllBytes", "CancellationTokenSource", "FileStream", "Import-Module (", "Import-Module -Name", "-ListAvailable"):
+        # (r7 fix 4: and no module-table command either, which the splice scan reads as a session carrier: the host's commands are checked in the Function: drive)
+        for banned in ("StartNew", "ReadAllBytes", "CancellationTokenSource", "FileStream", "Import-Module (", "Import-Module -", "Core\\Import-Module", "Get-Module -", "Core\\Get-Module", "-ListAvailable"):
             self.assertNotIn(banned, body, banned)
-        self.assertIn("Import-Module -ModuleInfo", body)
+        self.assertNotIn("Function:", body)
+        self.assertIn("$hostSeen = try { Get-DvLegSetPlanHostPath } catch { $null }", body)
 
     def test_legset_planner_r5b_a7_only_a_plan_the_core_could_return_crosses_the_worker_boundary(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A7: repeats = [int]0 with empty cells and plan passed the shallow type check, so -PlanOnly printed LEGS=0 and exited 0; a cell
