@@ -428,9 +428,10 @@ if (-not $referenceFrameIsChild) {
                 # value of this request the record states is the requested value, in all three places the record states it: the RESULT line, rebuilt from this
                 # request and the object and compared whole; the result object's source, clip, venue, gate profile and recon (its tools commit and agent root
                 # too when the caller gave them); and the job's own bytes, which assign each of these, its seconds, presented frames, build manifest and admission
-                # mode, and the object's job id, identity, tools commit, agent root and start frame, on exactly one line each (a column-0 assignment). A value
-                # the child derives (the default tools commit and agent root, what it read from the repository) is bound to the bytes the session writes, never
-                # re-derived here: this block runs no command.
+                # mode, and the object's job id, identity, tools commit and agent root, on exactly one line each (a column-0 assignment). A value the child
+                # derives (the default tools commit and agent root, the gate profile's start frame, what it read from the repository) is bound to the bytes the
+                # session writes, never re-derived here: this block runs no command. The start frame is the spec's, not the request's, and the job's code may
+                # pass another (the token-map mutation of test_a_change_to_the_job_s_own_code_changes_its_identity), so the job's line is not compared with it.
                 $childStartFrame = [Convert]::ToString($childFields['startFrame'], [Globalization.CultureInfo]::InvariantCulture)
                 $childAdmission = if ($OfflineTestMode) { 'offline-test' } else { 'production' }
                 $childReconNote = if ([string]::Equals($GpuPlaybackRecon, 'on', [StringComparison]::Ordinal)) { ' GPU_PLAYBACK_RECON=on' } else { '' }
@@ -455,7 +456,6 @@ if (-not $referenceFrameIsChild) {
                     '$Venue = ' = "'" + $Venue + "'"
                     '$AdmissionMode = ' = "'" + $childAdmission + "'"
                     '$GateProfileId = ' = "'" + $GateProfile + "'"
-                    '$StartFrame = ' = $childStartFrame
                     '$Seconds = ' = $Seconds.ToString([Globalization.CultureInfo]::InvariantCulture)
                     '$PresentedFrames = ' = $PresentedFrames.ToString([Globalization.CultureInfo]::InvariantCulture)
                 }
