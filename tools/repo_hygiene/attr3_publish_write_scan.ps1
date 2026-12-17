@@ -363,9 +363,12 @@ function Get-ShadowingDefinitions($Root, [string[]]$Names) {
     # one of $Names), 'computed-alias' (an alias command whose name argument the scan cannot read as a string constant,
     # so it could name any command) or 'provider-path' (an alias: / function: drive path or variable that could define
     # one). Get-ShadowReason words each kind for the caller.
+    # r9: each result also carries Order, the walk position of the node that produced it (a later reader merges per-name answers by it).
     $found = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
+    $order = -1
     foreach ($n in @($Root.FindAll({ param($x) $true }, $true))) {
+        $order++
         $kind = Get-ShadowKind $n $Names
         if (-not $kind) { continue }
         $ast = $n
@@ -377,7 +380,7 @@ function Get-ShadowingDefinitions($Root, [string[]]$Names) {
         $key = "$kind|$($ast.Extent.StartOffset)|$($ast.Extent.EndOffset)"
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
-        $found.Add([pscustomobject]@{ Ast = $ast; Kind = $kind })
+        $found.Add([pscustomobject]@{ Ast = $ast; Kind = $kind; Order = $order })
     }
     return $found.ToArray()
 }
@@ -1373,25 +1376,61 @@ function Test-SessionCarrierCommand($Command) {
         ($_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted) }).Count -gt 0)
 }
 
-function Get-PrefixRenamedNames($Trees, [string[]]$Targets) {
-    # $Targets and every name a chain of Import-Module -Prefix renames in $Trees turns into one of them, or $null when an
+$script:prefixRenameTrees = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:prefixRenameShared = $null
+$script:prefixRenameSharedFor = $null
+$script:moduleReplacementMemo = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+
+function Get-PrefixRenameTreeEntry($Tree) {
+    # One tree's share of Get-PrefixRenamedNames, read once per tree: @{ abort; list } with its Import-Module -Prefix values, and abort
+    # when an Import-Module there splats or names a prefix that is not a string constant.
+    if ($script:prefixRenameTrees.ContainsKey($Tree)) { return $script:prefixRenameTrees[$Tree] }
+    $entry = @{ abort = $false; list = [System.Collections.Generic.List[string]]::new() }
+    $imports = @($Tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and
+                                 @(Get-ResolvedCommandNames $x | Where-Object { @('import-module', 'ipmo') -contains $_ }).Count -gt 0 }, $true))
+    foreach ($import in $imports) {
+        if (@($import.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted }).Count -gt 0) { $entry.abort = $true; break }
+        foreach ($operand in (Get-NamedArguments $import @('Prefix') 'Import-Module')) {
+            $prefix = Get-SingleConstant $operand
+            if ($null -eq $prefix) { $entry.abort = $true; break }
+            if ($prefix.Length -gt 0) { $entry.list.Add($prefix) }
+        }
+        if ($entry.abort) { break }
+    }
+    $script:prefixRenameTrees[$Tree] = $entry
+    return $entry
+}
+
+function New-PrefixRenameSet($Trees) {
+    # The prefixes of $Trees as Get-PrefixRenamedNames matches them: a set compared ignoring case (StartsWith OrdinalIgnoreCase on a
+    # prefix of length L is equality of the name's L characters at that offset with it) and the sorted set of their lengths.
+    $result = @{ abort = $false; set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); lengths = [System.Collections.Generic.SortedSet[int]]::new() }
+    foreach ($tree in @($Trees)) {
+        $entry = Get-PrefixRenameTreeEntry $tree
+        if ($entry.abort) { $result.abort = $true }
+        foreach ($prefix in $entry.list) {
+            $script:scanCost.prefixIndexWork++
+            if ($result.set.Add($prefix)) { [void]$result.lengths.Add($prefix.Length) }
+        }
+    }
+    return $result
+}
+
+function Get-PrefixRenamedNames($Trees, [string[]]$Targets, $SharedTrees = @()) {
+    # $Targets and every name a chain of Import-Module -Prefix renames in $Trees and $SharedTrees turns into one of them, or $null when an
     # Import-Module there splats or names a prefix that is not a string constant. -Prefix P renames Verb-Noun to Verb-PNoun (a name
     # with no noun to PName), and (r12c adversary A2) a module that imports another with a prefix and exports the result composes
     # the two, so the names are unprefixed until nothing is added (each step is shorter, so it ends).
-    $prefixes = [System.Collections.Generic.List[string]]::new()
-    foreach ($tree in $Trees) {
-        $imports = @($tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and
-                                     @(Get-ResolvedCommandNames $x | Where-Object { @('import-module', 'ipmo') -contains $_ }).Count -gt 0 }, $true))
-        foreach ($import in $imports) {
-            if (@($import.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted }).Count -gt 0) { return $null }
-            $operands = Get-NamedArguments $import @('Prefix') 'Import-Module'
-            foreach ($operand in $operands) {
-                $prefix = Get-SingleConstant $operand
-                if ($null -eq $prefix) { return $null }
-                if ($prefix.Length -gt 0 -and -not $prefixes.Contains($prefix)) { $prefixes.Add($prefix) }
-            }
-        }
+    # r9 (sol r7 P9-A6): $SharedTrees (the -ModulePath modules, the same for every splice source) are read ONCE, and a source adds only its
+    # own trees' prefixes. A name is matched by one set lookup per distinct prefix length up to its own length, never by a scan of every
+    # prefix, so n sources next to a module of n -Prefix imports cost n times the source's own work, not n times the module's.
+    if ($null -eq $script:prefixRenameShared -or -not [object]::ReferenceEquals($script:prefixRenameSharedFor, $SharedTrees)) {
+        $script:prefixRenameShared = New-PrefixRenameSet $SharedTrees
+        $script:prefixRenameSharedFor = $SharedTrees
     }
+    $shared = $script:prefixRenameShared
+    $own = New-PrefixRenameSet $Trees
+    if ($shared.abort -or $own.abort) { return $null }
     $names = [System.Collections.Generic.List[string]]::new()
     $queue = [System.Collections.Generic.Queue[string]]::new()
     foreach ($target in $Targets) { $queue.Enqueue($target) }
@@ -1400,9 +1439,20 @@ function Get-PrefixRenamedNames($Trees, [string[]]$Targets) {
         if (@($names | Where-Object { $_ -ieq $name }).Count -gt 0) { continue }
         $names.Add($name)
         $dash = $name.IndexOf('-')
-        foreach ($prefix in $prefixes) {
-            if ($dash -ge 0 -and $name.Substring($dash + 1).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $queue.Enqueue($name.Substring(0, $dash + 1) + $name.Substring($dash + 1 + $prefix.Length)) }
-            if ($name.Length -gt $prefix.Length -and $name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $queue.Enqueue($name.Substring($prefix.Length)) }
+        $lengths = [System.Collections.Generic.SortedSet[int]]::new()
+        foreach ($set in @($shared, $own)) {
+            foreach ($length in $set.lengths) { if ($length -gt $name.Length) { break }; [void]$lengths.Add($length) }
+        }
+        foreach ($length in $lengths) {
+            $script:scanCost.prefixSteps++
+            if ($dash -ge 0 -and $length -le $name.Length - $dash - 1) {
+                $head = $name.Substring($dash + 1, $length)
+                if ($shared.set.Contains($head) -or $own.set.Contains($head)) { $queue.Enqueue($name.Substring(0, $dash + 1) + $name.Substring($dash + 1 + $length)) }
+            }
+            if ($name.Length -gt $length) {
+                $head = $name.Substring(0, $length)
+                if ($shared.set.Contains($head) -or $own.set.Contains($head)) { $queue.Enqueue($name.Substring($length)) }
+            }
         }
     }
     return , $names.ToArray()
@@ -1782,21 +1832,15 @@ function Get-CommandPrefixes($Ast) {
     $count = $base.list.Count + $ownPrefixes.Count
     # r3 (r2 pass 5 A1): every name these trees can hand Get-UnprefixedNames -- each command's literal name and each alias name and
     # target -- is peeled once here, bounded; one that reaches past $script:prefixPeelLimit names makes the prefixes unreadable.
-    # The tree's own names are peeled here; the modules' names once per overlay (identical own prefixes share the answer).
+    # The tree's own names are peeled here under this merged index; the modules' names under the modules' index, once (Get-ModulePrefixBase).
+    # r9 (sol r7 P9-A6): a module's names are never peeled under another tree's index. Every name Get-UnprefixedNames is handed with
+    # THIS index comes from a command in this tree (Resolve-NameThroughContext reads the prefixes of the command's own tree) or from this
+    # tree's alias context (the imported module aliases included), and those are the candidates Get-PrefixPeelProblem reads from $top.
+    # A module's own commands resolve with the module's index, whose peel is $base.peelProblem. So re-peeling every module tree under each
+    # source's own prefixes (once per distinct own-prefix set, n sources x the modules' names) bounded no name the scan resolves.
     if (-not $problem -and $count -gt 0) {
         if (-not $isModule) { $problem = Get-PrefixPeelProblem $top $byLength }
-        if (-not $problem) {
-            if ($ownPrefixes.Count -eq 0) { $problem = $base.peelProblem }
-            else {
-                $overlayKey = (@($ownPrefixes | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique) -join "`0")
-                if (-not $script:overlayPeelProblems.ContainsKey($overlayKey)) {
-                    $found = ''
-                    foreach ($tree in @($script:prefixModuleAsts)) { $found = Get-PrefixPeelProblem $tree $byLength; if ($found) { break } }
-                    $script:overlayPeelProblems[$overlayKey] = $found
-                }
-                $problem = $script:overlayPeelProblems[$overlayKey]
-            }
-        }
+        if (-not $problem) { $problem = $base.peelProblem }
     }
     $merged = @{ count = $count; problem = [string]$problem; byLength = $byLength }
     $script:mergedPrefixes[$top] = $merged
@@ -1805,7 +1849,6 @@ function Get-CommandPrefixes($Ast) {
 
 $script:modulePrefixBase = $null
 $script:modulePrefixBaseFor = $null
-$script:overlayPeelProblems = @{}
 
 function Get-ModulePrefixBase {
     # The -ModulePath modules' -Prefix values read once: set, list (first-seen order), the first problem, the trie of them, and the first
@@ -3620,6 +3663,25 @@ function Test-FlatNameList($Ast, [bool]$Top) {
     return $false
 }
 
+$script:moduleReplacementByName = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+
+function Get-ModuleReplacementForName([string]$ModuleKey, $ModuleAst, [string]$Name) {
+    # The first top-level definition in a -ModulePath module that replaces the one command $Name (Get-ShadowingDefinitions with that
+    # name; the extractor's own `function` definition and anything inside a function do not count), or $null; read once per module and
+    # name. r9 (sol r7 P9-A6): Get-ShadowKind is monotone in its names (each branch ORs a per-name test, or does not read the names), so
+    # a node shadows a SET of names exactly when it shadows one of them, and the first node for the set is the one with the lowest walk
+    # Order among the first nodes of its names. The node a result reports, and so the filter below, does not depend on the name.
+    $cacheKey = "$ModuleKey`0$Name"
+    if ($script:moduleReplacementByName.ContainsKey($cacheKey)) { return $script:moduleReplacementByName[$cacheKey] }
+    $first = @(Get-ShadowingDefinitions $ModuleAst @($Name) | Where-Object {
+        if ($_.Ast -is [System.Management.Automation.Language.FunctionDefinitionAst] -and (Get-BareCommandName $_.Ast.Name) -eq 'get-attrcudaembeddedfunctionsource') { return $false }
+        for ($p = $_.Ast.Parent; $null -ne $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $false } }
+        return $true } | Select-Object -First 1)
+    $answer = if ($first.Count -gt 0) { $first[0] } else { $null }
+    $script:moduleReplacementByName[$cacheKey] = $answer
+    return $answer
+}
+
 function Get-SpliceCallSites([string]$Path) {
     # Every Get-AttrCudaEmbeddedFunctionSource call in the file, with the literal function names it asks for.
     $tokens = $null; $errors = $null
@@ -3652,18 +3714,31 @@ function Get-SpliceCallSites([string]$Path) {
     # r12 adversary A1: and so does one it defines through the function: drive (`Set-Item function:global:Join-Path -Value { ... }`,
     # `$function:Join-Path = { ... }`): the module's top level is judged by the same shadow model as the source's own code.
     # r12c adversary A1: and so does one an Import-Module -Prefix renames into it (`function Join-ath` imported with -Prefix P).
-    $evaluatedNames = Get-PrefixRenamedNames (@($ast) + @($moduleAsts.Values)) @('Join-Path', 'Split-Path', 'New-Object', 'Get-AttrCudaEmbeddedFunctionSource')
+    # r9 (sol r7 P9-A6): the modules' share is read once ($script:prefixModuleAsts holds the same trees as $moduleAsts.Values).
+    $evaluatedNames = Get-PrefixRenamedNames @($ast) @('Join-Path', 'Split-Path', 'New-Object', 'Get-AttrCudaEmbeddedFunctionSource') $script:prefixModuleAsts
     if (-not $importedReplacement -and $null -eq $evaluatedNames) {
         $importedReplacement = "an Import-Module that splats or names a -Prefix that is not a string constant may rename a command into one the scan evaluates"
     }
+    # r9 (sol r7 P9-A6): the module walk below depends only on the module trees (fixed for the run) and on $evaluatedNames, so its answer
+    # is kept per distinct set of evaluated names; n sources that evaluate the same names walk the modules once, not n times.
+    $replacementKey = $null
     if (-not $importedReplacement) {
+        $sortedNames = [string[]]@($evaluatedNames)
+        [Array]::Sort($sortedNames, [StringComparer]::Ordinal)
+        $replacementKey = $sortedNames -join "`0"
+        if ($script:moduleReplacementMemo.ContainsKey($replacementKey)) { $importedReplacement = $script:moduleReplacementMemo[$replacementKey]; $replacementKey = $null }
+    }
+    if (-not $importedReplacement -and $null -ne $replacementKey) {
         foreach ($moduleKey in @($moduleAsts.Keys)) {
             # r12 adversary pass 2 (A2): the extractor too (`Set-Item function:global:Get-AttrCudaEmbeddedFunctionSource -Value { ... }`);
             # only its own `function` definition is the extractor module, judged by the default-module rule.
-            $replaced = @(Get-ShadowingDefinitions $moduleAsts[$moduleKey] $evaluatedNames | Where-Object {
-                if ($_.Ast -is [System.Management.Automation.Language.FunctionDefinitionAst] -and (Get-BareCommandName $_.Ast.Name) -eq 'get-attrcudaembeddedfunctionsource') { return $false }
-                for ($p = $_.Ast.Parent; $null -ne $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $false } }
-                return $true } | Select-Object -First 1)
+            # r9 (sol r7 P9-A6): read per NAME and merged by walk position (Get-ModuleReplacementForName), so a source whose own prefixes
+            # make a new set of evaluated names walks the modules only for a name no earlier source evaluated.
+            $replaced = @()
+            foreach ($evaluatedName in @($evaluatedNames)) {
+                $candidate = Get-ModuleReplacementForName $moduleKey $moduleAsts[$moduleKey] $evaluatedName
+                if ($null -ne $candidate -and ($replaced.Count -eq 0 -or $candidate.Order -lt $replaced[0].Order)) { $replaced = @($candidate) }
+            }
             if ($replaced.Count -gt 0) {
                 $replacedText = ($replaced[0].Ast.Extent.Text -replace '\s+', ' ')
                 if ($replacedText.Length -gt 120) { $replacedText = $replacedText.Substring(0, 120) }
@@ -3671,6 +3746,7 @@ function Get-SpliceCallSites([string]$Path) {
                 break
             }
         }
+        $script:moduleReplacementMemo[$replacementKey] = $importedReplacement
     }
     $rootRebinding = Get-PsScriptRootRebinding $ast
     $defaults = Get-DefaultParameterValuesReference $ast

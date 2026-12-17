@@ -3271,8 +3271,9 @@ class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
             enabled = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(td), "enable"], capture_output=True, text=True, timeout=60, creationflags=_NO_WINDOW)
             if enabled.returncode != 0:
                 self.skipTest("this host cannot enable a case-sensitive directory: " + (enabled.stdout + enabled.stderr).strip()[:120])
-            (td / "A.psm1").write_text("function Probe { 1 }\n", encoding="utf-8")
-            (td / "a.psm1").write_text("function Probe { Invoke-Expression 'x' }\n", encoding="utf-8")
+            # r9: multi-line bodies, the shape the extractor's `^\}` regex cuts (a one-line `function Probe { 1 }` is never extracted).
+            (td / "A.psm1").write_text("function Probe {\n    Get-Date\n}\n", encoding="utf-8")
+            (td / "a.psm1").write_text("function Probe {\n    Invoke-Expression 'x'\n}\n", encoding="utf-8")
             (td / "src.ps1").write_text(f"Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'A.psm1'}'\n", encoding="utf-8")
             result = run_scan(modules=[td / "A.psm1", td / "a.psm1"], splice_sources=[td / "src.ps1"])
         self.assertEqual([(Path(s["module"]).name, s["name"]) for s in result["spliced"]], [("A.psm1", "Probe")], describe(result["splicedViolations"]))
@@ -3322,15 +3323,32 @@ class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
                 (run_dir / f"s{i:03d}.ps1").write_text(f"Import-Module Microsoft.PowerShell.Utility -Prefix Own{i:04d}\nGet-Date\n" + self.CALL, encoding="utf-8")
             return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
 
+        # r9 (sol r7 P9-A6): each source imports its own PAIR of prefixes that rename the extractor's name (-Prefix Attr makes
+        # Get-CudaEmbeddedFunctionSource one), so every source evaluates a different set of names; the modules are walked once per
+        # evaluated NAME (a bounded set), never once per source.
+        noun = "AttrCudaEmbeddedFunctionSource"
+        pairs = [(a, b) for a in range(1, len(noun)) for b in range(a + 1, len(noun))]
+
+        def many_sources_renaming_prefixes(run_dir, size):
+            prefixes = "".join(f"Import-Module Microsoft.PowerShell.Utility -Prefix P{i:04d}\n" for i in range(1, size + 1))
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]) + prefixes, encoding="utf-8")
+            for i in range(max(size, 1)):
+                a, b = pairs[i]
+                (run_dir / f"s{i:03d}.ps1").write_text(f"Import-Module Microsoft.PowerShell.Utility -Prefix {noun[:a]}\n"
+                                                       f"Import-Module Microsoft.PowerShell.Utility -Prefix {noun[:b]}\nGet-Date\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
         shapes = {
             "route-plain": (route(lambda i: f"$null = 'variable:unrelated{i:04d}'\n"), ("routeNodes",)),
             "route-wildcard": (route(lambda i: f"$null = 'variable:wild{i:04d}*'\n"), ("routeNodes",)),
             "prefix-shared": (many_sources, ("prefixIndexWork", "prefixSteps")),
             "prefix-own": (many_sources_own_prefix, ("prefixIndexWork", "prefixSteps")),
+            "prefix-rename": (many_sources_renaming_prefixes, ("prefixIndexWork", "prefixSteps")),
         }
         for label, (build, counters) in shapes.items():
             with self.subTest(shape=label):
                 counts = self.count_for(build, label, counters)
+                print(f"SCALING {label}: counts at n, 2n, 4n = {counts}")
                 self.assertGreater(counts[0], 0, f"{label}: the seam counted nothing at n={ENGINE_COUNT_N}")
                 self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
                 self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
