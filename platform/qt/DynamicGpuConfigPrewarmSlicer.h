@@ -75,10 +75,35 @@ struct PassStats
     bool done = false;         // true: completed; false: abandoned
 };
 
+// The passes one call ends (Slicer::stepFrom, reset, deferStart), in order. A call ends at most an abandoned pass or an ended
+// deferred start (a pass in progress and a deferred start never coexist: deferStart abandons the one, keying ends the other),
+// then the completed pass; kCapacity keeps one slot of slack. The records live in the object itself (adversary r7 pass on
+// fb2ba9ed, A1): making, filling, returning and destroying the list allocates and frees nothing, so no allocator work follows a
+// slice's last clock sample, and the caller destroying the result after it is no work either (trivially destructible).
+struct EndedPasses
+{
+    static constexpr size_t kCapacity = 3;
+
+    void push_back( const PassStats &pass )
+    {
+        if( m_count < kCapacity ) m_items[m_count++] = pass;
+    }
+    size_t size( void ) const { return m_count; }
+    bool empty( void ) const { return m_count == 0; }
+    const PassStats &operator[]( size_t i ) const { return m_items[i]; }
+    const PassStats &back( void ) const { return m_items[m_count - 1]; }
+    const PassStats *begin( void ) const { return m_items; }
+    const PassStats *end( void ) const { return m_items + m_count; }
+
+private:
+    PassStats m_items[kCapacity];
+    size_t m_count = 0;
+};
+
 struct StepResult
 {
-    bool passComplete = false;          // the pass finished in this call: the caller records its prewarmed digest
-    std::vector<PassStats> endedPasses; // passes that ended in this call (an abandoned one, then possibly a completed one)
+    bool passComplete = false; // the pass finished in this call: the caller records its prewarmed digest
+    EndedPasses endedPasses;   // passes that ended in this call (an abandoned one or an ended deferred start, then the completed one)
 };
 
 // Bounded wait list for the prewarm records while Play is checked (adversary r5 pass on 5494a06f, A2 and A3). Every record
@@ -269,10 +294,9 @@ public:
                          const Build &build,
                          const Clock &clock )
     {
+        // The ended-pass list holds its records in place (EndedPasses): nothing is allocated or freed for it, before or after the
+        // call's last clock sample (adversary r7 pass on 675a9352, A2 and on fb2ba9ed, A1).
         StepResult result;
-        // At most an abandoned pass, an ended deferred start and the completed pass: allocated here, before any unit, so no
-        // allocation follows the call's last clock sample (adversary r7 pass on 675a9352, A2).
-        result.endedPasses.reserve( 3 );
         if( m_active && ( m_digest != digest || m_epoch != epoch ) )
         {
             abandonInto( result.endedPasses );
@@ -404,10 +428,11 @@ public:
         return result;
     }
 
-    // Drop any pass in progress, and any deferred start; returns them (done=false) when there were any.
-    std::vector<PassStats> reset( void )
+    // Drop any pass in progress, and any deferred start; returns them (done=false) when there were any. Allocation-free, as
+    // the step result is (EndedPasses).
+    EndedPasses reset( void )
     {
-        std::vector<PassStats> ended;
+        EndedPasses ended;
         if( m_active ) abandonInto( ended );
         if( m_deferred ) endDeferredInto( ended );
         return ended;
@@ -419,9 +444,9 @@ public:
     // call's site and counts every deferring call as a slice, whoever keys the pass later. A deferred start that never keys
     // ends with a done=0 record like an abandoned pass. The call's GUI time is charged by chargeDeferredCall once the call has
     // done everything it does (adversary r6 pass on 56c638c9, A3: ending the cursor, logging and reserving count too).
-    std::vector<PassStats> deferStart( uint64_t digest, Site site, bool playing )
+    EndedPasses deferStart( uint64_t digest, Site site, bool playing )
     {
-        std::vector<PassStats> ended;
+        EndedPasses ended;
         if( m_active ) abandonInto( ended );
         if( m_deferred && m_deferredDigest != digest ) endDeferredInto( ended );
         if( !m_deferred )
@@ -458,7 +483,7 @@ public:
     uint64_t digest( void ) const { return m_digest; }
 
 private:
-    void abandonInto( std::vector<PassStats> &ended )
+    void abandonInto( EndedPasses &ended )
     {
         m_stats.done = false;
         if( m_stats.slices > 0 ) ended.push_back( m_stats );
@@ -468,7 +493,7 @@ private:
         m_hasPending = false;
         m_completionPending = false;
     }
-    void endDeferredInto( std::vector<PassStats> &ended )
+    void endDeferredInto( EndedPasses &ended )
     {
         m_deferredStats.done = false;
         ended.push_back( m_deferredStats );

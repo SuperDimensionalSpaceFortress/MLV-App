@@ -26703,7 +26703,7 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
 // the first call that is not playing: a paused draw (drawFrame) or a not-playing prewarm call or abandonment. The lifecycle ends
 // of the cache (clip free, New Session, receipt reset) wait too while Play is checked (adversary r5 pass on 5494a06f, A2). The
 // list is bounded; passes past its bound are folded into one overflow aggregate, never lost (A3; dynamic_prewarm::DeferredRecords).
-void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes )
+void MainWindow::logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedPasses &passes )
 {
     if( ui->actionPlay->isChecked() )
     {
@@ -26895,7 +26895,9 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
         },
         [&prewarmElapsedMs]() { return prewarmElapsedMs(); } );
     // The completion was a unit the slice admitted and timed (adversary r7 pass on 675a9352, A2); after it only this store and
-    // the record's append (a copy into storage DeferredRecords reserved when it was made, so it never allocates) remain.
+    // the record's append (a copy into storage DeferredRecords reserved when it was made, so it never allocates) remain. The
+    // step result holds its records in place (dynamic_prewarm::EndedPasses), so destroying it at return frees nothing
+    // (adversary r7 pass on fb2ba9ed, A1).
     if( step.passComplete )
     {
         m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;

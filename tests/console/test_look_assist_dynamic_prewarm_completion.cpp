@@ -1,13 +1,15 @@
 // CPU-S1-FS-PLAY-FREEZE-940MS-1 r7 (adversary r7 pass on 675a9352, A2): completing a pass is a unit of the slice. It frees the
 // visited set (up to the tuple cap) and hands the record over; while playing it may start only before the deadline, like a frame
 // evaluation or an entry build. A walk that ended past the deadline is completed by the next call, which counts as a slice.
-// This file uses only the Slicer API the 675a9352 header already had (step, stepFrom, active, StepResult, PassStats), so it
-// compiles against that header too: there it fails (the RED in the r7 run dir).
+// This file uses only the Slicer API the 675a9352 header already had (step, stepFrom, reset, deferStart, active, StepResult,
+// PassStats), so it compiles against that header too: there it fails (the RED in the r7 run dir). r8 (adversary r7 pass on
+// fb2ba9ed, A1): the ended-pass lists own no heap storage; that test compiles against the a1be4705 header and fails there.
 #include "../common/minitest.h"
 
 #include "DynamicGpuConfigPrewarmSlicer.h"
 
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -191,4 +193,71 @@ TEST(LookAssistDynamic, PrewarmDeferredRecordAppendNeverAllocates)
     ASSERT_EQ( static_cast<size_t>( dynamic_prewarm::DeferredRecords::kMaxRecords ), member.records.size() );
     ASSERT_TRUE( member.records.data() == storage );
     ASSERT_EQ( 1, member.overflowCount );
+}
+
+TEST(LookAssistDynamic, PrewarmEndedPassListsOwnNoHeapStorage)
+{
+    // Adversary r7 pass on fb2ba9ed, A1, its literal input: playing, 248 distinct tuples, the final build admitted at 5.999 ms
+    // and lasting 1.000 ms (the walk ends at 6.999 ms, the call's last clock sample), then the caller destroys the call's
+    // result. Also reset() and deferStart() with one active pass that has done work. fb2ba9ed returned heap vectors from all
+    // three: the result's free, and the reset/defer allocation and free, ran after the last sample, outside the slice's bound.
+    // The ended-pass list of every one of them must own no heap storage: trivially copyable and trivially destructible (making,
+    // copying and destroying it allocates and frees nothing), with room for the most records one call can end.
+    using ResetList = decltype( std::declval<Slicer &>().reset() );
+    using DeferList = decltype( std::declval<Slicer &>().deferStart( 0u, Site::Draw, true ) );
+    ASSERT_TRUE( std::is_trivially_destructible<StepResult>::value );
+    ASSERT_TRUE( std::is_trivially_copyable<StepResult>::value );
+    ASSERT_TRUE( std::is_trivially_destructible<ResetList>::value );
+    ASSERT_TRUE( std::is_trivially_copyable<ResetList>::value );
+    ASSERT_TRUE( std::is_trivially_destructible<DeferList>::value );
+    ASSERT_TRUE( std::is_trivially_copyable<DeferList>::value );
+
+    // The literal walk: the final build at 5.999 ms lasting 1.000 ms. The walk ended past the deadline, so the completion waits
+    // (r7 rule); the next call completes it and its result carries the one record.
+    const size_t cap = 248;
+    const int frames = 248;
+    double nowMs = 5.999;
+    int builds = 0;
+    const Slicer::Clock clock = [&nowMs]() { return nowMs; };
+    const Slicer::TupleAt tupleAt = []( int frame ) { return distinctTuple( frame ); };
+    const Slicer::Build build = [&nowMs, &builds]( const Tuple & ) {
+        ++builds;
+        if( builds == 248 ) nowMs += 1.0;
+        return true;
+    };
+    Slicer slicer;
+    ASSERT_TRUE( slicer.stepFrom( 0.0, 0xA1A1u, 1u, Site::Draw, true, frames, cap, kCompletionBudgetMs, tupleAt, build,
+                                  clock ).endedPasses.empty() );
+    const StepResult completing = slicer.stepFrom( nowMs, 0xA1A1u, 1u, Site::Draw, true, frames, cap, kCompletionBudgetMs,
+                                                   tupleAt, build, clock );
+    ASSERT_TRUE( completing.passComplete );
+    ASSERT_EQ( static_cast<size_t>( 1 ), completing.endedPasses.size() );
+    ASSERT_TRUE( completing.endedPasses[0].done );
+
+    // reset() and deferStart() with one active pass that has done work: one done=0 record each.
+    Slicer resetSlicer;
+    nowMs = 0.0;
+    builds = 0;
+    ASSERT_FALSE( resetSlicer.stepFrom( 0.0, 0xA1A2u, 1u, Site::Draw, true, frames, cap, kCompletionBudgetMs, tupleAt,
+                                        [&nowMs]( const Tuple & ) { nowMs += 4.0; return true; }, clock ).passComplete );
+    const ResetList resetEnded = resetSlicer.reset();
+    ASSERT_EQ( static_cast<size_t>( 1 ), resetEnded.size() );
+    ASSERT_FALSE( resetEnded[0].done );
+    ASSERT_EQ( 1, resetEnded[0].slices );
+
+    Slicer deferSlicer;
+    nowMs = 0.0;
+    ASSERT_FALSE( deferSlicer.stepFrom( 0.0, 0xA1A3u, 1u, Site::Draw, true, frames, cap, kCompletionBudgetMs, tupleAt,
+                                        [&nowMs]( const Tuple & ) { nowMs += 4.0; return true; }, clock ).passComplete );
+    const DeferList deferEnded = deferSlicer.deferStart( 0xA1A4u, Site::Draw, true );
+    ASSERT_EQ( static_cast<size_t>( 1 ), deferEnded.size() );
+    ASSERT_FALSE( deferEnded[0].done );
+    // ... and the deferred start, ended by a call of another identity that completes in the same call (not playing): two
+    // records, the deferred start's first, both in the one result.
+    const StepResult other = deferSlicer.stepFrom( 0.0, 0xA1A5u, 1u, Site::Draw, false, 3, cap, kCompletionBudgetMs, tupleAt,
+                                                   []( const Tuple & ) { return true; }, clock );
+    ASSERT_TRUE( other.passComplete );
+    ASSERT_EQ( static_cast<size_t>( 2 ), other.endedPasses.size() );
+    ASSERT_FALSE( other.endedPasses[0].done );
+    ASSERT_TRUE( other.endedPasses[1].done );
 }

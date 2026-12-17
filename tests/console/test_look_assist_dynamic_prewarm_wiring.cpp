@@ -430,8 +430,13 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_FALSE(logBody.isEmpty());
     // r5 pass on 5494a06f, A2: the wait does not depend on who ends the pass. The log entry point has no flag that skips it: it
     // starts with the Play test, and every pass that ends while Play is checked joins the bounded list.
+    // r7 pass on fb2ba9ed, A1: it takes the slicer's allocation-free list by reference, so no call builds or frees a vector of
+    // records for it after a slice's last clock sample (the reset and deferStart results included).
     ASSERT_TRUE(logBody.contains(QStringLiteral(
-        "void MainWindow::logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes )")));
+        "void MainWindow::logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedPasses &passes )")));
+    ASSERT_FALSE(source.contains(QStringLiteral("std::vector<dynamic_prewarm::PassStats>")));
+    ASSERT_FALSE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h")).contains(
+        QStringLiteral("std::vector<dynamic_prewarm::PassStats>")));
     ASSERT_FALSE(source.contains(QStringLiteral("deferWhilePlaying")));
     const QRegularExpressionMatch deferBranch = QRegularExpression(QStringLiteral(
         "\\{\\s*if\\( ui->actionPlay->isChecked\\(\\) \\)\\s*\\{(.*?)return;\\s*\\}"),

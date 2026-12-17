@@ -25,6 +25,8 @@ constexpr double kBuildCostMs = 4.0;
 constexpr double kBudgetMs = 6.0;
 constexpr int kTotalFrames = 600;
 constexpr size_t kMaxTuples = 256 - 8; // kDynamicGpuConfigCacheCapacity - 8
+// runInterleavedPass's staleSetupMs when the head's first call finds no stale cache (a fixture sentinel, not a duration).
+constexpr double kNoStaleSetup = -1.0;
 
 // Two frames per tuple, plus a repeat of earlier tuples late in the clip: 250 distinct tuples over 600 frames (> the cap of 248).
 Tuple tupleForFrame( int frame )
@@ -138,7 +140,7 @@ struct ResidencyModel
 // after that only look up). A call that starts the pass reserves the walk stamps (stampWalk=true, the fix) or, as on 5494a06f,
 // stamps walk builds from the counter (stampWalk=false). Base: the whole walk in one call, then the same draws. preDraws are
 // render lookups made before the sampler completed (both arms). evalMs / missMs: cost of one frame evaluation / one build.
-// staleSetupMs >= 0 (adversary r5 pass on afae30e5, A2): the head's first call finds the cache keyed on another base and its setup
+// staleSetupMs != kNoStaleSetup (adversary r5 pass on afae30e5, A2): the head's first call finds the cache keyed on another base and its setup
 // took staleSetupMs; dynamic_prewarm::staleBaseAction decides. Drop: that call drops and slices with the setup counted against
 // the budget. Defer: it returns before keying the pass, reserving the walk stamps (reserveAtDeferral=true, the fix) or not
 // (false, the afae30e5 rule), and the next call keys it. The stale entries are modeled as already gone (the head's drop or first
@@ -146,7 +148,7 @@ struct ResidencyModel
 // dynamic_prewarm::WalkStampReservation, as in MainWindow.
 void runInterleavedPass( Slicer::TupleAt curve, int frames, const std::vector<int> &preDraws, const std::vector<int> &draws,
                          double evalMs, double missMs, bool stampWalk, ResidencyModel &head, ResidencyModel &base,
-                         double staleSetupMs = -1.0, bool reserveAtDeferral = true )
+                         double staleSetupMs = kNoStaleSetup, bool reserveAtDeferral = true )
 {
     for( const int f : preDraws ) head.lookup( curve( f ) );
     for( const int f : preDraws ) base.lookup( curve( f ) );
@@ -168,7 +170,8 @@ void runInterleavedPass( Slicer::TupleAt curve, int frames, const std::vector<in
                                [&now]() { return now; } ).passComplete;
         };
         bool complete = false;
-        if( staleSetupMs >= 0.0
+        const bool staleFirstCall = staleSetupMs != kNoStaleSetup;
+        if( staleFirstCall
          && dynamic_prewarm::staleBaseAction( true, true, true, staleSetupMs, kBudgetMs, false ) == dynamic_prewarm::StaleBaseAction::Defer )
         {
             now += staleSetupMs;
@@ -178,7 +181,7 @@ void runInterleavedPass( Slicer::TupleAt curve, int frames, const std::vector<in
         }
         else
         {
-            complete = slice( staleSetupMs >= 0.0 ? staleSetupMs : 0.0 );
+            complete = slice( staleFirstCall ? staleSetupMs : 0.0 );
         }
         for( const int f : draws )
         {
@@ -896,9 +899,10 @@ TEST(LookAssistDynamic, PrewarmWalkStampsKeepTheOnePassResidencyWhenRenderLookup
         const auto pooled = [&]( int code ) { return code < 0 ? extra( -code - 1 ) : gen( code ); };
         // Adversary r5 pass on afae30e5, A2: in a third of the cases the first call finds a stale base whose setup took 0..12 ms
         // (so about half of those defer before the first slice); those start from the dropped cache, with no pre-pass lookups.
-        const double staleSetupMs = rnd( 3 ) == 0 ? 0.25 * static_cast<double>( rnd( 49 ) ) : -1.0;
+        const bool staleCase = rnd( 3 ) == 0;
+        const double staleSetupMs = staleCase ? 0.25 * static_cast<double>( rnd( 49 ) ) : kNoStaleSetup;
         std::vector<int> preDraws;
-        const int preCount = staleSetupMs >= 0.0 ? 0 : static_cast<int>( rnd( 40 ) );
+        const int preCount = staleCase ? 0 : static_cast<int>( rnd( 40 ) );
         for( int i = 0; i < preCount; ++i ) preDraws.push_back( rnd( 2 ) == 0 && extraCount > 0 ? -1 - static_cast<int>( rnd( static_cast<uint32_t>( extraCount ) ) ) : static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) ) );
         std::vector<int> draws;
         int at = static_cast<int>( rnd( static_cast<uint32_t>( frames ) ) );
@@ -1399,7 +1403,7 @@ TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
     const Slicer::Build build = [&now]( const Tuple & ) { now += 0.25; return true; };
     // One deferring call as MainWindow makes it: deferStart, then its whole GUI time charged just before it returns.
     const auto deferCall = []( Slicer &s, uint64_t digest, Site site, bool playing, double callMs ) {
-        std::vector<PassStats> ended = s.deferStart( digest, site, playing );
+        dynamic_prewarm::EndedPasses ended = s.deferStart( digest, site, playing );
         s.chargeDeferredCall( callMs );
         return ended;
     };
@@ -1454,7 +1458,7 @@ TEST(LookAssistDynamic, PrewarmDeferredStartIsTheRecordedStartOfItsPass)
     {
         Slicer s;
         ASSERT_TRUE( deferCall( s, 1u, Site::SampleComplete, true, 30.0 ).empty() );
-        std::vector<PassStats> ended = deferCall( s, 2u, Site::Draw, true, 1.0 );
+        dynamic_prewarm::EndedPasses ended = deferCall( s, 2u, Site::Draw, true, 1.0 );
         ASSERT_EQ( static_cast<size_t>( 1 ), ended.size() );
         ASSERT_FALSE( ended[0].done );
         ASSERT_TRUE( ended[0].site == Site::SampleComplete );

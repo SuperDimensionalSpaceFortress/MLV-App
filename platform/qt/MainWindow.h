@@ -2303,7 +2303,8 @@ private:
     void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
     // While Play is checked the records only join m_dynamicGpuConfigPrewarmDeferred, whoever ends the pass (adversary r5 pass
     // on 5494a06f, A2); otherwise they are written now, after any that waited, in order.
-    void logDynamicGpuConfigPrewarmPasses( const std::vector<dynamic_prewarm::PassStats> &passes );
+    // The list is the allocation-free dynamic_prewarm::EndedPasses (adversary r7 pass on fb2ba9ed, A1), taken as it is.
+    void logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedPasses &passes );
     void flushDynamicGpuConfigPrewarmRecords( void );
     dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred; // bounded; past the bound folded, never dropped (A3)
     // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away,
