@@ -245,7 +245,12 @@ $suppSkipCommand = $null
 $vcPath = Join-Path $here 'VenueChain.psm1'
 $vcLoaded = Microsoft.PowerShell.Core\Get-Module -Name VenueChain
 foreach ($vcM in @($vcLoaded)) {
-    if ($null -ne $vcM -and [string]::Equals([string]$vcM.Path, $vcPath, [StringComparison]::OrdinalIgnoreCase)) { $suppSkipCommand = & $vcM { ${function:Get-VenueSupplementarySpecSkip} } }
+    if ($null -ne $vcM -and [string]::Equals([string]$vcM.Path, $vcPath, [StringComparison]::OrdinalIgnoreCase)) {
+        # (pass 20 A2 on 7748bfd4: the module's function drive falls through to the GLOBAL scope when the module has no such function, so a caller's global function of the
+        # name was captured from a sibling without the helper; only a function OF this module object is accepted)
+        $vcFn = & $vcM { ${function:Get-VenueSupplementarySpecSkip} }
+        if ($null -ne $vcFn -and [object]::ReferenceEquals($vcFn.Module, $vcM)) { $suppSkipCommand = $vcFn }
+    }
 }
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueLeaseBatch.ps1 (bounded read, the leg's refusals, the output identity guard)
 Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
@@ -472,22 +477,18 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 # and the run-time offer (Invoke-SupplementaryCore) all read that one decision, so the claim, the output census and the launch can never disagree about one entry. The
 # decision is judged from the PLANNED bytes, so a second judgement could only differ by a helper that answers differently per call. A throw is kept and re-thrown by the
 # offer (a typed SUPPLEMENTARY_ERROR skip there); the census reads it as "may be offered" (fail closed).
+# (pass 20 A1 on 7748bfd4): the decisions are computed HERE, once, inline, for every plan entry, and every consumer reads the table: a script function that served the
+# decision was itself called by name, and a caller's global alias of THAT name split the census again. No function call and no pipeline cmdlet sits between the table and
+# its readers ($suppDecision[<name>].eligible at the claim census and the venue alternation; .why / .err at the offer).
 $suppDecision = @{}
-function Get-ChainSuppDecision([object]$Entry) {
-    $key = [string]$Entry.name
-    if (-not $suppDecision.ContainsKey($key)) {
-        $d = @{ why = ''; err = $null }
-        try {
-            if ($null -eq $suppSkipCommand) { throw "VENUE_HELPER_MISSING $(Join-Path $here 'VenueChain.psm1') exports no Get-VenueSupplementarySpecSkip (a sibling from another revision?); no supplementary leg is offered" }
-            $d.why = [string](& $suppSkipCommand -SpecPath ([string]$Entry.spec) -Backend ([string]$Entry.backend) -SpecText ([string]$Entry.specText))
-        } catch { $d.err = $_ }
-        $suppDecision[$key] = $d
-    }
-    $suppDecision[$key]
-}
-function Test-ChainSuppCensusEligible([object]$Entry) {
-    $d = Get-ChainSuppDecision $Entry
-    return ($null -ne $d.err -or -not $d.why)
+foreach ($sdE in $plan) {
+    $sdD = @{ why = ''; err = $null; eligible = $true }
+    try {
+        if ($null -eq $suppSkipCommand) { throw "VENUE_HELPER_MISSING $vcPath exports no Get-VenueSupplementarySpecSkip of its own (a sibling from another revision?); no supplementary leg is offered" }
+        $sdD.why = [string](& $suppSkipCommand -SpecPath ([string]$sdE.spec) -Backend ([string]$sdE.backend) -SpecText ([string]$sdE.specText))
+    } catch { $sdD.err = $_ }
+    $sdD.eligible = ($null -ne $sdD.err -or -not $sdD.why)
+    $suppDecision[[string]$sdE.name] = $sdD
 }
 $chainLogSafe = $false
 if (-not $planDeadlineHit) {
@@ -500,7 +501,9 @@ if (-not $planDeadlineHit) {
     $ticketDirs = @($(if (-not [bool]$NoTicket) { Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir }))
     # r2 adversary A3: ultra-magnus's claim file is an output only when a planned leg can be offered there (its planned text has the supplementary block for its backend), and its
     # ticket folder never is (the supplementary path only READS ultra-magnus tickets; its claim request takes no ticket)
-    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and @($plan | Where-Object { Test-ChainSuppCensusEligible $_ }).Count -gt 0)
+    $suppAnyEligible = $false
+    foreach ($sdE in $plan) { if ($suppDecision[[string]$sdE.name].eligible) { $suppAnyEligible = $true } }
+    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and $suppAnyEligible)
     if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
     # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png
     # r2 adversary pass 2 A1: each folder has its OWN names (a pattern never applies to another folder), and <RunDir>\chain.log is no output unless it IS -ChainLog (in -OutputFiles)
@@ -538,7 +541,7 @@ if (-not $planDeadlineHit) {
             $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
             $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
             $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
-            $entrySupp = ($suppPossible -and (Test-ChainSuppCensusEligible $_))
+            $entrySupp = ($suppPossible -and [bool]$suppDecision[[string]$_.name].eligible)
             $venueAlt = (@($Venue) + $(if ($entrySupp) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
             if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }); venues = $venueAlt } }
         })
@@ -733,8 +736,9 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # second read whose bytes the child is not bound to; it reads no file, so it keeps its place in the order. After the stop and deadline checks, a bounded re-read (handed the
     # deadline itself) proves the path still holds the planned bytes: bytes swapped after planning are one typed final skip, before ultra-magnus is claimed or probed (the child
     # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one that uses its 30 s is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
-    # r9 (adversary pass 19 A1): the one decision the census read for this entry (Get-ChainSuppDecision), never a second by-name call
-    $suppD = Get-ChainSuppDecision $Leg
+    # r9 (adversary pass 19 A1, pass 20 A1): the one decision the census read for this entry, from the table, never a second call
+    $suppD = $suppDecision[[string]$Leg.name]
+    if ($null -eq $suppD) { throw "SUPPLEMENTARY_DECISION_MISSING leg '$($Leg.name)' was not judged with the plan" }
     if ($null -ne $suppD.err) { throw $suppD.err }
     $why = $suppD.why
     if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }

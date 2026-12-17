@@ -4022,6 +4022,64 @@ $out | ConvertTo-Json -Compress -Depth 3
                 self.assertEqual(self.starts(), [], "no leg starts on a refused plan")
                 self.leg_log.unlink(missing_ok=True)
 
+    def _p20_inproc(self, runner: Path, specs: list[Path], prelude: str, *extra: str, rd: Path) -> subprocess.CompletedProcess:
+        args = self.chain_args(rd, specs, *extra, runner=runner)
+        quoted = " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else "'" + a.replace("'", "''") + "'" for a in args[args.index("-File") + 2:])
+        script = "$global:p20n = 0\n" + prelude + f"& '{runner}' {quoted}\n'EXIT=' + $LASTEXITCODE\n'CALLS=' + $global:p20n\n"
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+
+    def test_r9_p20_a1_the_census_reads_the_stored_decision_never_a_script_function_by_name(self) -> None:
+        """r9 (adversary pass 20 A1 on 7748bfd4): the one decision per entry was read through the script function Test-ChainSuppCensusEligible BY NAME at the claim census and
+        again at the entry's venue alternation, so a caller's global alias of THAT name (true, then false) split the census again. Each entry's decision is now computed once
+        before the census into a table, and the claim census, the alternation and the launch read the table (no function call, no pipeline cmdlet). The adversary's input
+        (the alias flipping on call 2) and a control without the alias: both refuse the plan LEG_SPEC_IS_CHAIN_OUTPUT with the alias never consulted."""
+        spa = self.specs[0]
+        flip = ("function global:Test-P20Census { param($Entry) $global:p20n++; $global:p20n -eq 1 }\n"
+                "Set-Alias -Name Test-ChainSuppCensusEligible -Value Test-P20Census -Scope Global\n")
+        for i, prelude in enumerate((flip, "")):
+            with self.subTest(alias=bool(prelude)):
+                self.leg_log.unlink(missing_ok=True)
+                d = self.case / f"p20a1-{i}"
+                (d / "sheets").mkdir(parents=True)
+                os.link(spa, d / "sheets" / "sheet-sp-a-ultra-magnus-cpu-cinematic.png")
+                r = self._p20_inproc(RUNNER, [spa], prelude, "-Backend", "cpu", "-SheetCopyDir", str(d / "sheets"), rd=d / "lane")
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=2", "CALLS=0"], r.stdout[-3000:] + r.stderr[-3000:])
+                self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+                self.assertEqual(self.starts(), [], "no leg starts on a refused plan")
+
+    def test_r9_p20_a2_a_sibling_without_the_offer_helper_never_resolves_a_callers_function(self) -> None:
+        """r9 (adversary pass 20 A2 on 7748bfd4): read from the module's function drive, the offer helper of a sibling VenueChain.psm1 that has none fell through to the
+        caller's GLOBAL function of the same name, whose empty answer admitted the offer. The helper is accepted only when it is a function OF the module just imported
+        (.Module is that module object); otherwise each decision is VENUE_HELPER_MISSING: the Bachelor leg runs and the offer is one typed SUPPLEMENTARY_ERROR skip, with no
+        ultra-magnus claim or start. The adversary's input (stubbed sibling, a caller global function answering nothing) and the intact sibling with the same caller function
+        (control: the module's own helper answers, the offer runs)."""
+        fn = "function global:Get-VenueSupplementarySpecSkip { param($SpecPath, $Backend, $SpecText) $global:p20n++ }\n"
+        for stub in (True, False):
+            with self.subTest(stub=stub):
+                self.leg_log.unlink(missing_ok=True)
+                self.quiet_log.unlink(missing_ok=True)
+                runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
+                if stub:
+                    vc = runner.parent / "VenueChain.psm1"
+                    text = vc.read_text(encoding="utf-8")
+                    for old, new in (("function Get-VenueSupplementarySpecSkip {", "function Get-VenueSupplementarySpecSkipGone {"),
+                                     ("Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle", "Get-VenueSupplementaryIdle")):
+                        self.assertEqual(text.count(old), 1, old)
+                        text = text.replace(old, new)
+                    vc.write_text(text, encoding="utf-8")
+                rd = self.case / f"lane-P20A2-{int(stub)}"
+                r = self._p20_inproc(runner, [self.specs[0]], fn, rd=rd)
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=0", "CALLS=0"], r.stdout[-3000:] + r.stderr[-3000:])
+                sup = chain_result(r.stdout)["supplementary"]
+                if stub:
+                    self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor")], r.stdout[-3000:])
+                    self.assertEqual([(s["status"], s["reason"]) for s in sup], [("SKIPPED", "SUPPLEMENTARY_ERROR")], sup)
+                    self.assertIn("VENUE_HELPER_MISSING", sup[0]["detail"])
+                    self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [])
+                else:
+                    self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor"), ("sp-a.json", "ultra-magnus")], r.stdout[-3000:])
+
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
         The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""

@@ -937,7 +937,7 @@ function Get-VenueSupplementarySpecSkip {
     # members first, so backends [false], [null], [] or no backends at all skipped the check the receipt binder (which lists nothing for each) applies; a scalar backends
     # ("cpu") lists nothing there either (A3).
     # r8 (adversary pass 16 A1 on cf9a7d16): membership needs the shared helper, and a missing helper throws. For a spec with NO supplementary block that throw made the leg
-    # census-eligible (Invoke-VenueChain.ps1 Test-ChainSuppCensusEligible fails closed), so ultra-magnus's claim was listed as an output of a Bachelor-only chain and a spec
+    # census-eligible (Invoke-VenueChain.ps1's per-entry decision table, $suppDecision, fails closed), so ultra-magnus's claim was listed as an output of a Bachelor-only chain and a spec
     # at that path ended the chain LEG_SPEC_IS_CHAIN_OUTPUT. Such a spec is a skip whatever membership says (membership only names the reason), so with no block a helper
     # failure is the block's skip, NO_SUPPLEMENTARY_CRITERIA, as on base; with a block it still throws (the caller's typed SUPPLEMENTARY_ERROR).
     # r8 (adversary pass 17 A2 on 40b35857): "a block" is a USABLE criteria list. The block's verdict (Get-VenueSupplementaryBlockSkip, no helper needed) is judged first, so a
