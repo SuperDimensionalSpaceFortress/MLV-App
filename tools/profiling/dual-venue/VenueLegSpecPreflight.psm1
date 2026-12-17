@@ -217,7 +217,12 @@ public static class VenueLegSpecNative {
             // at the monotonic reading every end was still ahead (the wall clock read then lay between the two wall readings). A spent bound is labelled by the end
             // that passed FIRST (FirstEndIsWall, every overshoot measured at the monotonic reading), from a bracket no wider than SnapshotTightTicks; a wider one
             // (a pause between the readings) is taken again, at most SnapshotAttempts times (the last one labels from its earlier wall reading).
+            // r12 (adversary 4b0179b1 A1): a LIVE answer needs a tight bracket too (a pause after the monotonic reading answered live from a monotonic reading older
+            // than the pause: the read observed after its cap was OK); a wide bracket is taken again whatever it judged. A2: the wall clock AT the monotonic reading
+            // is estimated by the bracket's midpoint (the first wall reading under-stated the wall end's overshoot by up to the bracket's width, and an earlier wall
+            // end lost to the cap). A3: a wall end seen spent by ANY reading of this judgement stays spent (a retake after a step back no longer discards it).
             long freq = System.Diagnostics.Stopwatch.Frequency;
+            bool wallSeenOnce = false;
             for (int attempt = 1; ; attempt++) {
                 long wall1 = DateTime.UtcNow.Ticks;
                 if (TestSamplePausePoint == 0) { PauseBetweenSamples(entry); }
@@ -225,13 +230,14 @@ public static class VenueLegSpecNative {
                 if (TestSamplePausePoint == 1) { PauseBetweenSamples(entry); }
                 long wall2 = DateTime.UtcNow.Ticks;
                 long wallNow = Math.Max(wall1, wall2);
+                if (notAfter > 0 && wallNow >= notAfter) { wallSeenOnce = true; }
                 long elapsedNow = (long)Math.Floor((monoNow - startTs) * 1000.0 / freq);
                 int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
-                if (left > 0) { return left; }
-                if (Math.Abs(wall2 - wall1) <= SnapshotTightTicks || attempt >= SnapshotAttempts) {
-                    wall = FirstEndIsWall(wall, capMs, startTs, notAfter, wall1, monoEnd, monoNow, freq);
-                    return 0;
-                }
+                if (Math.Abs(wall2 - wall1) > SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }
+                if (left > 0 && !wallSeenOnce) { return left; }
+                if (left > 0) { wall = true; return 0; }   // A3: only the wall end, seen spent by an earlier reading of this judgement, is spent
+                wall = FirstEndIsWall(wall || wallSeenOnce, capMs, startTs, notAfter, wall1 + (wall2 - wall1) / 2, monoEnd, monoNow, freq);
+                return 0;
             }
         }
         const int SnapshotAttempts = 4;
@@ -925,6 +931,7 @@ function ConvertTo-VenueGeneratorContract {
     if ($null -ne $Live -and -not (& $Live)) { return $spent }
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$perr)
     if (@($perr).Count -gt 0) { return @{ params = $null; ast = $null; sha256 = $sha; error = "GENERATOR_UNREADABLE '$Path' does not parse" } }
+    if ($null -ne $Live -and -not (& $Live)) { return $spent }   # r12 (adversary 4b0179b1 A4): a parse that ran past the room starts no attribute extraction
     $params = @{}
     if ($null -ne $ast.ParamBlock) { foreach ($pa in $ast.ParamBlock.Parameters) { $params[$pa.Name.VariablePath.UserPath] = (@($pa.Attributes | ForEach-Object { $_.Extent.Text }) -join ' ') } }
     @{ params = $params; ast = $ast; sha256 = $sha; error = $null }
@@ -1077,10 +1084,12 @@ function Get-VenueGeneratorContractSet {
             $asg =@($files['lengthGate'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
                     [string]$a.Left.VariablePath.UserPath -ceq "script:$cn" }.GetNewClosure(), $false))
             if ($asg.Count -ne 1) { return (& $liftFail "GENERATOR_UNREADABLE gui-smoke-length-gate.ps1 assigns `$script:$cn $($asg.Count) times at its top level (one expected)") }
+            $x = & $outOfRoom; if ($x) { return $x }   # r12 (4b0179b1 A4): and before its evaluation
             $v = try { Get-VenueConstantAstValue -Ast $asg[0].Right } catch { $null }
             if ($null -eq $v) { return (& $liftFail "GENERATOR_UNREADABLE gui-smoke-length-gate.ps1 `$script:$cn is not a numeric constant ($($asg[0].Right.Extent.Text))") }
             Set-Variable -Scope Script -Name $cn -Value $v
         }
+        $x = & $outOfRoom; if ($x) { return $x }   # r12 (4b0179b1 A4): before the scriptblocks are built
         $lifted = @{ timeBudget = $tbAst.Body.GetScriptBlock(); playSafetyMs = $psAst.Body.GetScriptBlock() }
         $loaded = $true
     }
@@ -1101,15 +1110,18 @@ function Get-VenueGeneratorContractSet {
             $asg =@($files['timeBudgetModule'].ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
                     [string]$a.Left.VariablePath.UserPath -ceq "script:$cn" }.GetNewClosure(), $false))
             if ($asg.Count -ne 1) { return (& $liftFail "GENERATOR_UNREADABLE AttrCudaArtifacts.psm1 assigns `$script:$cn $($asg.Count) times at its top level (one expected)") }
+            $x = & $outOfRoom; if ($x) { return $x }   # r12 (4b0179b1 A4): and before its evaluation
             $v = try { Get-VenueConstantAstValue -Ast $asg[0].Right } catch { $null }
             if ($null -eq $v) { return (& $liftFail "GENERATOR_UNREADABLE AttrCudaArtifacts.psm1 `$script:$cn is not a numeric constant ($($asg[0].Right.Extent.Text))") }
             Set-Variable -Scope Script -Name $cn -Value $v
         }
+        $x = & $outOfRoom; if ($x) { return $x }   # r12 (4b0179b1 A4): before the scriptblock is built
         $exportBudget = $ebAst.Body.GetScriptBlock()
     }
     # the generator's own test of the runner (playback-attr-3-cuda-job.ps1: $smokeRunnerCommittedText -match '\[switch\]\$CpuPlayPaceInformational\b'), on the tracked runner
     if ($loaded) { $x = & $outOfRoom; if ($x) { return $x } }   # r12 (0d93e1bc A4): the runner match and the digest start only inside the room
     $cpuPace =($Kind -ceq 'playback') -and ($files['smokeRunner'].ast.Extent.Text -match '\[switch\]\$CpuPlayPaceInformational\b')
+    if ($loaded) { $x = & $outOfRoom; if ($x) { return $x } }   # r12 (4b0179b1 A4): the digest starts only inside the room
     $digest = Get-VenueGeneratorContractDigest -Sha256 @($script:VenueGeneratorContractKeys[$Kind] | ForEach-Object { $files[$_].sha256 })
     # r3 pass 5 A3 / r4 pass 6 A4: a call that read, parsed or lifted anything answers only with room left after ALL of it (the runner match and the digest included); one that
     # found everything kept does no I/O and answers at once. r4 (1ca5946d A8): a lift is kept only when it finished inside the room, so a retry never reuses a late one unjudged.

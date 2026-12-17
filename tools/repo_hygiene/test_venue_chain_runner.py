@@ -2322,15 +2322,22 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 elif pause == 0:
                     must = False
                     self.assertEqual(rc, 0, "an unpaused fast read was not OK")
-                elif pt == 1 and sk == 1:
-                    # the final judgement's monotonic reading came before the pause: only the wall end, read after it, can have passed at that judgement
-                    must = wall_ms <= pause - 50
                 else:
+                    # r12 pass 4b0179b1 A1: also at point 1 with skip 1 (the FINAL judgement paused after its monotonic reading): the wide bracket is taken again
+                    # even when it judged live, so a cap that passed during the pause is TIMEOUT (it answered OK from the monotonic reading before the pause)
                     must = min(cap, wall_ms) <= pause - 50
                 if must:
                     self.assertEqual(rc, 2, "a read judged after an end passed answered OK (A1)")
                 if rc == 2:
                     self.assertEqual(wall, wall_ms < cap, "a TIMEOUT was labelled by an end that passed later (A5)" if wall else "a TIMEOUT the wall end stopped first was labelled the cap's")
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
+        # pass 4b0179b1 A1: the bracket's width is judged BEFORE a live answer; A2: the label measures the wall at the bracket's midpoint; A3: a wall end seen spent
+        # by any reading of the judgement stays spent (the clock steps cannot be scheduled from a test: pinned on the code)
+        self.assertLess(judge.index("> SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }"), judge.index("if (left > 0 && !wallSeenOnce) { return left; }"))
+        self.assertIn("wall1 + (wall2 - wall1) / 2, monoEnd, monoNow, freq)", judge)
+        self.assertIn("if (notAfter > 0 && wallNow >= notAfter) { wallSeenOnce = true; }", judge)
+        self.assertIn("if (left > 0) { wall = true; return 0; }", judge)
 
     def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
         """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that
