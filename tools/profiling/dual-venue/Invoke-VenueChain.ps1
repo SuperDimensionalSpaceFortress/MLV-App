@@ -237,7 +237,9 @@ function Read-PlanSpec([string]$Path) {
     if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; bytes = $null; error = $null; bound = 0.0; identity = '' } }
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
     $capBound = ($bound -ge $specReadCapSec)
-    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
+    # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9 fix 1, adversary a4991426 A7: -StartTimestamp 0 -CapMs 0 bound explicitly, so no $PSDefaultParameterValues entry turns this
+    # -BoundSec read into a cap counted from some other clock)
+    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline -StartTimestamp 0 -CapMs 0
     if ($planRead.state -ceq 'TIMEOUT') {
         $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
         return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
@@ -628,7 +630,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # r2 adversary A5: the bounded re-read and its digest compare are the LAST step before the claim (after the idle, share, remote-job and staged-build reads), so bytes swapped
     # while those ran are still one typed SPEC_CHANGED_AFTER_PLAN skip before ultra-magnus is claimed or probed
     $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
+    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline -StartTimestamp 0 -CapMs 0
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
     if ($sRead.state -ceq 'TIMEOUT') {
         $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)

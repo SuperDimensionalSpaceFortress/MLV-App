@@ -8986,7 +8986,7 @@ exit 0
                   "$rows = foreach ($i in 1..40) { $b = $null; $er = $null; $id = $null\n"
                   f"  $a = try {{ [string][VenueLegSpecNative]::ReadWithinFrom('{missing}', 0, [Diagnostics.Stopwatch]::GetTimestamp(), [long]30000, [long]0, [ref]$b, [ref]$er, [ref]$id) }} catch {{ 'THREW ' + $_.Exception.GetType().Name }}\n"
                   f"  $c = try {{ [string][VenueLegSpecNative]::ReadWithin('{missing}', 0, 30000, [long]0, [ref]$b, [ref]$er, [ref]$id) }} catch {{ 'THREW ' + $_.Exception.GetType().Name }}\n"
-                  "  $a + '/' + $c }\n@($rows | Sort-Object -Unique) | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+                  "  $a + '/' + $c }\nConvertTo-Json -Compress -InputObject @($rows | Sort-Object -Unique)\n[Console]::Out.Flush(); [Environment]::Exit(0)")
         proc = run_pwsh(["-Command", script], timeout=120)
         lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("[")]
         self.assertEqual(json.loads(lines[-1]) if lines else None, ["1/1"], proc.stdout + proc.stderr)

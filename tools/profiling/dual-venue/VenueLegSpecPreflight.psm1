@@ -54,8 +54,10 @@ public static class VenueLegSpecNative {
     public static int ReadWithinFrom(string path, int delayMs, long startTimestamp, long capMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
         Bound b = new Bound(startTimestamp, capMs, notAfterTicks);
-        if (b.Over()) { return 2; }
-        return ReadBounded(path, delayMs, b, out bytes, out error, out identity);
+        // r9 fix 1 (adversary a4991426 A3): a TIMEOUT that the WALL end alone ended (the cap not yet run out when it was first seen) is answered 3, so the caller names the
+        // end this read actually saw even if the wall clock is stepped back before the caller looks
+        int rc = b.Over() ? 2 : ReadBounded(path, delayMs, b, out bytes, out error, out identity);
+        return (rc == 2 && b.WallFirst) ? 3 : rc;
     }
     static int ReadBounded(string path, int delayMs, Bound b, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
@@ -113,9 +115,14 @@ public static class VenueLegSpecNative {
             else { capTimer.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(left, (double)int.MaxValue))); }
         }
         double ElapsedMs() { return (System.Diagnostics.Stopwatch.GetTimestamp() - startTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; }
+        // r9 fix 1 (adversary a4991426 A3): set when the bound was first seen over on the wall end ALONE (the cap still ahead at that look); sticky like expired
+        volatile bool wallFirst;
+        public bool WallFirst { get { return wallFirst; } }
         public bool Over() {
             if (expired) { return true; }
-            if (ElapsedMs() >= capMs || Past(notAfter)) { expired = true; return true; }
+            bool capOver = ElapsedMs() >= capMs;
+            bool wallOver = Past(notAfter);
+            if (capOver || wallOver) { if (wallOver && !capOver) { wallFirst = true; } expired = true; return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
@@ -131,11 +138,14 @@ public static class VenueLegSpecNative {
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left = expired ? 0 : LeftMs();
-                if (left <= 0) { expired = true; return false; }
-                if (t.IsCompleted) { return true; }
+                if (expired || Over()) { return false; }
+                int left = LeftMs();
+                if (left <= 0) { Over(); expired = true; return false; }
+                // r9 fix 1 (adversary a4991426 A1): a task already complete is WAITED on, so a faulted one throws its AggregateException here, inside the caller's catch,
+                // never later from its Result
+                if (t.IsCompleted) { t.Wait(); return true; }
                 try { if (t.Wait(Math.Min(left, WaitSliceMs), capTimer.Token)) { return true; } }
-                catch (OperationCanceledException) { if (t.IsCompleted) { return true; } expired = true; return false; }
+                catch (OperationCanceledException) { if (t.IsCompleted) { t.Wait(); return true; } Over(); expired = true; return false; }
             }
         }
     }
@@ -444,7 +454,9 @@ function Read-VenueLegSpecBytesWithin {
     $rc = $(if ($StartTimestamp -gt 0) { [VenueLegSpecNative]::ReadWithinFrom($full, $DelayMs, $StartTimestamp, $CapMs, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id) }
         else { [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id) })
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+    # (r9 fix 1, adversary a4991426 A3: end names the end the read saw first: DEADLINE when the absolute end alone ended it (rc 3, -StartTimestamp reads only), TIMEOUT
+    # for the cap or both, '' when it was not a timeout; the state of either is TIMEOUT, as before)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT', 'TIMEOUT')[$rc]; end = @('', '', 'TIMEOUT', 'DEADLINE')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
 
 function Import-VenueLegSetPlanHostWithin {
@@ -494,10 +506,14 @@ function Import-VenueLegSetPlanHostWithin {
         $readEnd = $(if ([long]$gate['endTicks'] -gt 0) { [datetime]::new([long]$gate['endTicks'], [DateTimeKind]::Utc) } else { $null })
         $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $boundSec -DelayMs $DelayMs -NotAfterUtc $readEnd -StartTimestamp $readStartTs -CapMs $readCapMs
         $state = [string]$read.state; $err = $read.error
+        # (r9 fix 1, adversary a4991426 A3: an end the read itself saw first is LATCHED before the gate looks again, so a wall clock stepped back since cannot turn it
+        # into the cap's answer; the latch keeps the first reason pushed)
+        if ($state -ceq 'TIMEOUT' -and [string]$read.end -ceq 'DEADLINE') { & $dvr { param($gG) Close-DvLegSetPlanGate -Gate $gG -Reason 'DEADLINE' } $gate }
         $why = & $closedWhy
         # (a read the native bound ended that the gate's look does not see ended -- the wall stepped back since -- is the end the entry projection puts first; latched)
+        # (r9 fix 1, adversary a4991426 A3: the end the native read itself saw first is that answer; the projection only when it saw both at one look)
         if (-not $why -and $state -ceq 'TIMEOUT') {
-            $why = $(if ([double]$gate['endMsAtEntry'] -le $capMs) { 'DEADLINE' } else { 'TIMEOUT' })
+            $why = $(if ([string]$read.end -ceq 'DEADLINE' -or [double]$gate['endMsAtEntry'] -le $capMs) { 'DEADLINE' } else { 'TIMEOUT' })
             & $dvr { param($gG, $gWhy) Close-DvLegSetPlanGate -Gate $gG -Reason $gWhy } $gate $why
             $why = & $closedWhy
         }
@@ -511,6 +527,8 @@ function Import-VenueLegSetPlanHostWithin {
                 # r8 pass 2 (adversary 6bd99af6 A3): asked again after the decode and the construction, right before the GLOBAL publication: a load that became late
                 # here is never published
                 $why = & $closedWhy
+                # (r9 fix 1, adversary a4991426 A5: the host this publication replaces, re-published if this one is taken back)
+                $prevHost = @(Get-Module -Name 'DvLegSetPlanHost') | Select-Object -Last 1
                 if (-not $why) {
                 Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking
                 $state = 'LOADED'
@@ -526,6 +544,8 @@ function Import-VenueLegSetPlanHostWithin {
                     $fnLeft = Get-Item -LiteralPath ('Function:\' + $fnName) -ErrorAction Ignore
                     if ($null -ne $fnLeft -and $null -ne $fnLeft.Module -and $fnLeft.Module -eq $mod) { try { Remove-Item -LiteralPath ('Function:\' + $fnName) -Force -ErrorAction Stop } catch { } }
                 }
+                # (r9 fix 1, adversary a4991426 A5: and the host it replaced is published again, so a refused load leaves the session as it found it)
+                if ($null -ne $prevHost -and -not ($prevHost -eq $mod)) { try { Import-Module -ModuleInfo $prevHost -Global -Force -DisableNameChecking -ErrorAction Stop } catch { } }
             }
         }
     }
