@@ -1292,7 +1292,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             big_dng.write_bytes(short_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
-            big_cnt = 750000
+            big_cnt = len(lj92_hdr) + 368640 + 2
             big_buf = bytearray(200 + big_cnt)
             big_buf[:200] = buf[:200]
             struct.pack_into('<I', big_buf, 10 + 12 * 5 + 8, big_cnt)
@@ -1327,6 +1327,13 @@ Add-Content "$PSScriptRoot/calls" $Id
             big_buf[200 + len(lj92_hdr):200 + big_cnt - 2] = b'\x00' * (big_cnt - 2 - len(lj92_hdr))
             big_dng.write_bytes(big_buf)
             self.assertEqual(len(read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)), 3)
+            extra_buf = bytearray(200 + big_cnt + 1)
+            extra_buf[:200 + big_cnt - 2] = big_buf[:200 + big_cnt - 2]
+            struct.pack_into('<I', extra_buf, 10 + 12 * 5 + 8, big_cnt + 1)
+            extra_buf[200 + big_cnt - 1:200 + big_cnt + 1] = b'\xff\xd9'
+            big_dng.write_bytes(extra_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_buf[200 + len(lj92_hdr) + 1:200 + len(lj92_hdr) + 3] = b'\xff\x01'
             big_dng.write_bytes(big_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):

@@ -287,6 +287,10 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                                 nbits += 8
                             require(nbits >= ssss, 'invalid lossless JPEG DNG strip')
                             nbits -= ssss
+                require(b_pos == b_len and 0 <= nbits < 8, 'invalid lossless JPEG DNG strip')
+                if nbits:
+                    pad = acc & ((1 << nbits) - 1)
+                    require(pad == 0 or pad == (1 << nbits) - 1, 'invalid lossless JPEG DNG strip')
     return tags
 
 
