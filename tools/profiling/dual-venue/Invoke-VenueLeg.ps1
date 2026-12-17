@@ -57,7 +57,8 @@ param(
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][Parameter(ParameterSetName = 'Set')][ValidateSet('bachelor', 'ultra-magnus')][string]$Venue,
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][string]$LegSpec,
     # The leg set to run, by name: tools\profiling\dual-venue\legsets\<name>.json (e.g. display-matrix).
-    [Parameter(ParameterSetName = 'Set', Mandatory = $true)][ValidatePattern('^[a-z0-9][a-z0-9-]{1,62}$')][string]$LegSet,
+    # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7, adversary 663fdb9b A9 sibling: to the END of the text, \z; '$' also matched before a final LF)
+    [Parameter(ParameterSetName = 'Set', Mandatory = $true)][ValidatePattern('\A[a-z0-9][a-z0-9-]{1,62}\z')][string]$LegSet,
     # How many times the set's cells are walked (repeat 1 forward, repeat 2 back, ...: the cells are interleaved across repeats).
     [Parameter(ParameterSetName = 'Set')][ValidateRange(1, 20)][int]$Repeats = 1,
     # Print the planned legs and stop: nothing is generated, probed or submitted, and no venue, commit or build is needed.

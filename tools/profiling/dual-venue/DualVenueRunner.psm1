@@ -3260,7 +3260,13 @@ function Assert-DvLegSetPlanGate {
         if ($pair[0] -ceq 'linkStep') { try { $null = [IO.Path]::GetFullPath([string]$seam['linkTo']) } catch { throw 'DVE_LEGSET_USAGE the offline seam linkTo is not a path' } }
     }
     if ($seam['vanishStep'] -and [string]$seam['vanishStep'] -ceq $StepId -and (Test-Path -LiteralPath ([string]$seam['vanishPath']))) {
-        Move-Item -LiteralPath ([string]$seam['vanishPath']) -Destination ([string]$seam['vanishPath'] + '.vanished') -Force
+        # r7 (adversary 663fdb9b A7): the DESTINATION is checked too: `<spec>.vanished` must not exist at all (a file, a folder, or a link or junction, which may lead out
+        # of the tree: Move-Item moved the file INTO such a folder). The move is a plain file rename that never overwrites and never moves into a folder.
+        $vanishTo = [string]$seam['vanishPath'] + '.vanished'
+        if ([IO.FileInfo]::new($vanishTo).Exists -or [IO.DirectoryInfo]::new($vanishTo).Exists) {
+            throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam vanishPath's destination '$vanishTo' already exists (a file, folder or link); the seam moves a file aside only to a free name")
+        }
+        [IO.File]::Move([string]$seam['vanishPath'], $vanishTo, $false)
     }
     # (linkStep/linkPath/linkTo: once, just before the named step, linkPath becomes a symbolic link to linkTo: a link flipped in between the walk and the read. The planner runs
     # in its own worker runspace, so a test can no longer replace a module function in the caller's copy of the module to make that interleaving exact.)
@@ -3270,7 +3276,9 @@ function Assert-DvLegSetPlanGate {
         # symbolic link fails before linkPath is touched: the fixture is never left deleted
         $linkFresh = [string]$seam['linkPath'] + '.' + [guid]::NewGuid().ToString('N') + '.link'
         $null = [IO.File]::CreateSymbolicLink($linkFresh, [string]$seam['linkTo'])
-        [IO.File]::Move($linkFresh, [string]$seam['linkPath'], $true)
+        # r7 (adversary 663fdb9b A8): a replace that fails (a holder without delete sharing) removes the fresh link it made, so no failed flip leaves a sibling behind
+        try { [IO.File]::Move($linkFresh, [string]$seam['linkPath'], $true) }
+        catch { try { [IO.File]::Delete($linkFresh) } catch { }; throw }
     }
 }
 
@@ -3587,6 +3595,14 @@ function Get-DvLegSetPlan {
     $res.plan
 }
 
+function Test-DvLegSetPlanName {
+    # r7 (adversary 663fdb9b A9): the planner's ONE name rule, for a set's legSet and a spec's legId (the schema's ASCII leg-id grammar): the WHOLE text, ordinal, matched to
+    # its END (\z). '^...$' also matched a name followed by a final LF (the dollar anchor matches before it), so "display-matrix<LF>" was planned and split a summary line.
+    # (The parameter's name is used nowhere else in this file.)
+    param([AllowNull()][AllowEmptyString()][string]$PlanNameText)
+    [string]$PlanNameText -cmatch '\A[a-z0-9][a-z0-9-]{1,62}\z'
+}
+
 function Get-DvLegSetPlanCore {
     # the plan itself, run ONLY in the worker runspace of Get-DvLegSetPlan: every file system step first passes the gate (Assert-DvLegSetPlanGate)
     param([Parameter(Mandatory)][string]$LegSetPath, [int]$Repeats = 1, [string]$Backend = '', [Parameter(Mandatory)][hashtable]$Gate)
@@ -3600,7 +3616,7 @@ function Get-DvLegSetPlanCore {
     $set = ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFileBytes -Path $setFull -Gate $Gate -Step "the read of '$setFull'" -StepId 'set-read') | ConvertFrom-Json
     if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
     $setName = [string](Get-DvProp $set 'legSet')
-    if ($setName -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$') { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }
+    if (-not (Test-DvLegSetPlanName $setName)) { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }   # (r7, adversary 663fdb9b A9: to the END of the text)
     $card = [string](Get-DvProp $set 'card'); $clipId = [string](Get-DvProp $set 'clipId')
     $legRefs = Get-DvProp $set 'legs'   # (assigned, not wrapped in @(): Get-DvProp returns an array as ONE object)
     $legRefs = @($legRefs)
@@ -3642,7 +3658,7 @@ function Get-DvLegSetPlanCore {
         # (r11, adversary r11 A1: the WHOLE leaf is compared with "<legId>.json", never a stem GetFileNameWithoutExtension cut, which dropped a look-alike suffix; and the legId
         # must be the schema's ASCII leg-id grammar (leg-spec.schema.json), so an ordinal case-insensitive match of the two is an ASCII-only match)
         $specLegId = [string]$spec.legId
-        if ($specLegId -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$' -or -not [string]::Equals([IO.Path]::GetFileName($full), "$specLegId.json", [StringComparison]::OrdinalIgnoreCase)) {
+        if (-not (Test-DvLegSetPlanName $specLegId) -or -not [string]::Equals([IO.Path]::GetFileName($full), "$specLegId.json", [StringComparison]::OrdinalIgnoreCase)) {
             throw "DVE_LEGSET_INVALID '$ref' read as legId '$($spec.legId)': a committed leg spec is named <legId>.json, so a spec reached under another name (an alias, a hard link, a link swapped in) is refused"
         }
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3): the PLANNED leg type comes from THESE bytes (the ones the child is pinned to by
