@@ -273,7 +273,8 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         if( answer == CensusRead::Whole ) listed = true;
         else if( answer == CensusRead::Short ) listed = false;
         /* r9 (adversary e59820bd A3): the union (the owed, then what was listed, without repeats) asks spent() before each
-         * pid and once after the last; a deadline it meets ends the census as a late read does */
+         * pid and once after the last; a deadline it meets ends the census as a late read does. r11 (adversary 6a4baf9a
+         * A1 sibling): also between each lookup that finds a new pid and its append */
         const QVector<quint32> &owedBefore = owed;
         const QVector<quint32> &listedNow = pids;
         const int toUnite = owedBefore.size() + listedNow.size();
@@ -288,7 +289,13 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
                 }
                 if( i == toUnite ) break;
                 const quint32 pid = i < owedBefore.size() ? owedBefore.at( i ) : listedNow.at( i - owedBefore.size() );
-                if( !check.contains( pid ) ) check.append( pid );
+                if( check.contains( pid ) ) continue;
+                if( spent() ) /* r11 (adversary 6a4baf9a A1 sibling): no append after a lookup that took the wait */
+                {
+                    owed += pids;
+                    return false;
+                }
+                check.append( pid );
             }
         }
         catch( ... )
