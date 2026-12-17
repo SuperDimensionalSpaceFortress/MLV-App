@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -2189,9 +2190,46 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
 
     @staticmethod
     def import_line(module: Path, sha256: str | None = None) -> str:
-        """The Import-Module line of a scenario; with sha256 the file is hashed first and refused unless it is exactly those bytes (adversary c6d64879 A4)."""
-        check = f"if ((Get-FileHash -LiteralPath '{module}' -Algorithm SHA256).Hash -cne '{sha256.upper()}') {{ throw 'FIFO_RACE_MODULE {module} is not the copy that was checked' }}\n" if sha256 else ""
-        return f"{check}Import-Module '{module}' -Force -DisableNameChecking\n"
+        """The Import-Module line of a scenario. With sha256 (adversary c6d64879 A4, 973451be A5) the child opens the file DENYING every writer, renamer and deleter, hashes the
+        bytes it read through that handle, and imports while it still holds it: the bytes imported are the bytes hashed, and both are the parent's checked bytes."""
+        if not sha256:
+            return f"Import-Module '{module}' -Force -DisableNameChecking\n"
+        return (f"$fifoModHandle = [IO.File]::Open('{module}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)\n"
+                "try {\n"
+                "    $fifoModBytes = [byte[]]::new($fifoModHandle.Length); $fifoModRead = 0\n"
+                "    while ($fifoModRead -lt $fifoModBytes.Length) { $n = $fifoModHandle.Read($fifoModBytes, $fifoModRead, $fifoModBytes.Length - $fifoModRead); if ($n -le 0) { break }; $fifoModRead += $n }\n"
+                f"    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($fifoModBytes)) -cne '{sha256.upper()}') {{ throw 'FIFO_RACE_MODULE {module} is not the copy that was checked' }}\n"
+                f"    Import-Module '{module}' -Force -DisableNameChecking\n"
+                "} finally { $fifoModHandle.Dispose() }\n")
+
+    @staticmethod
+    def last_json(stdout: str, what: str) -> dict:
+        """The JSON object on a child's last non-blank stdout line; a child with no output is a test failure that keeps its output (adversary 973451be A7), never an IndexError."""
+        lines = [l for l in stdout.splitlines() if l.strip()]
+        if not lines:
+            raise AssertionError(f"{what} wrote no result line")
+        return json.loads(lines[-1])
+
+    @staticmethod
+    def bounded(fn, limit: float):
+        """fn, called on a daemon thread each time: a call still running after `limit` s raises TimeoutError, so a look that never returns (a stuck directory read) is reported,
+        never waited on forever (adversary 973451be A2)."""
+        def call():
+            box: dict = {}
+            def run() -> None:
+                try:
+                    box["v"] = fn()
+                except BaseException as exc:   # handed to the caller
+                    box["e"] = exc
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            th.join(limit)
+            if "e" in box:
+                raise box["e"]
+            if "v" not in box:
+                raise TimeoutError(f"one look did not return within {limit} s")
+            return box["v"]
+        return call
 
     def scenario(self, script: str, module: Path | None = None, sha256: str | None = None) -> Path:
         f = self.case / f"scenario-{len(list(self.case.glob('scenario-*.ps1')))}.ps1"
@@ -2206,7 +2244,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
             self.fail(f"scenario {f.name} did not end within {timeout} s:\n{exc.stdout}\n{exc.stderr}")
         if r.returncode != 0:
             raise AssertionError(f"scenario failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
-        return json.loads([l for l in r.stdout.splitlines() if l.strip()][-1])
+        return self.last_json(r.stdout, f"scenario {f.name} ({r.stderr})")
 
     # adversary c6d64879 A3: a child that makes no progress at all (stuck in one synchronous call, where none of its own 60 s bounds is ever reached) is a test FAILURE. The bound is
     # on PROGRESS, never on the run as a whole (a slow host is slow, not wrong: 7fb8af94 A1, 50bcab4e A3), and it is four of the child's own per-step bounds, so a valid step's own
@@ -2214,33 +2252,49 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     STALL_BOUND = 240.0
 
     @classmethod
-    def stall_watch(cls, progress, clock, sleep, alive, bound: float) -> bool:
-        """True when the child STALLED: no change of progress() seen within `bound` of the last change seen (or of the start); False when the child ended first. Each window is a
-        hang_wait, so no look starts at or past the bound and a change first seen at or past it is a stall."""
-        last, t0 = progress(), clock()
+    def stall_watch(cls, progress, clock, sleep, alive, bound: float, t0: float, last) -> bool:
+        """True when the child STALLED: no change of progress() from `last` seen within `bound` of t0 (taken by the caller BEFORE the child was started, with `last` read
+        then: a slow first look counts against the bound; adversary 973451be A2), or of the start of the look that saw the last change; False when the child ended first. Each
+        window is a hang_wait, so no look starts at or past the bound and a change first seen at or past it is a stall."""
+        state = {"last": last, "seen_at": t0}
+        def changed() -> bool:
+            start = clock()
+            cur = progress()
+            if cur == state["last"]:
+                return False
+            state["last"], state["seen_at"] = cur, start
+            return True
         while True:
-            hit, late = cls.hang_wait(lambda: progress() != last, clock, sleep, alive, bound=bound, t0=t0)
+            hit, late = cls.hang_wait(changed, clock, sleep, alive, bound=bound, t0=t0)
             if late:
                 return True
             if not hit:
                 return False
-            last, t0 = progress(), clock()
+            t0 = state["seen_at"]
 
     def ps_watched(self, script: str, module: Path, sha256: str, progress) -> dict:
-        """ps() for a run with no fixed length: the child runs while it makes progress (progress() changes), and STALL_BOUND without progress fails the test and tears it down."""
+        """ps() for a run with no fixed length: the child runs while it makes progress (progress() changes), and STALL_BOUND without progress fails the test and tears it down.
+        Each look runs bounded (a look that never returns is a stall too)."""
         f = self.scenario(script, module, sha256)
         out_path, err_path = f.with_suffix(".out.txt"), f.with_suffix(".err.txt")
-        with open(out_path, "w", encoding="utf-8") as out, open(err_path, "w", encoding="utf-8") as err:
-            p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], stdout=out, stderr=err)
-        self._children.append(p)
-        if self.stall_watch(progress, time.monotonic, time.sleep, lambda: p.poll() is None, self.STALL_BOUND):
+        look = self.bounded(progress, self.STALL_BOUND)
+        t0 = time.monotonic()
+        try:
+            last = look()
+            with open(out_path, "w", encoding="utf-8") as out, open(err_path, "w", encoding="utf-8") as err:
+                p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], stdout=out, stderr=err)
+            self._children.append(p)
+            stalled = self.stall_watch(look, time.monotonic, time.sleep, lambda: p.poll() is None, self.STALL_BOUND, t0, last)
+        except TimeoutError as exc:
+            stalled = exc
+        if stalled:
             self.tearDown()   # every child of this case: the stuck one and the process it races
-            self.fail(f"scenario {f.name} made no progress for {self.STALL_BOUND} s (stuck):\n{self.read_log(out_path)}\n{self.read_log(err_path)}")
+            self.fail(f"scenario {f.name} made no progress for {self.STALL_BOUND} s (stuck{'' if stalled is True else ': ' + str(stalled)}):\n{self.read_log(out_path)}\n{self.read_log(err_path)}")
         p.wait()
         stdout = self.read_log(out_path)
         if p.returncode != 0:
             raise AssertionError(f"scenario failed ({p.returncode}):\n{stdout}\n{self.read_log(err_path)}")
-        return json.loads([l for l in stdout.splitlines() if l.strip()][-1])
+        return self.last_json(stdout, f"scenario {f.name} ({self.read_log(err_path)})")
 
     def start_batch(self, name: str, claim_poll: int, specs: str = "", extra: tuple = (), cooldown: str = "0", runner: Path | None = None, deadline_sec: float = 200.0, deadline_utc: datetime | None = None, **env: str) -> subprocess.Popen:
         run_dir, share = self.case / f"run-{name}", self.case / f"share-{name}"
@@ -2596,11 +2650,31 @@ foreach ($pt in @({rows})) {{
         no spelling or case of a write gets past: no 'write' at all but the one writer call (a write-capable open, an enum given as 'Write', .Write, WriteAllBytes, StreamWriter),
         no open but its one read, and no truncation, rename, copy, item or content cmdlet, or indirection."""
         import re
-        def body(name: str) -> list[str]:   # the function's code lines, comments and comment blocks dropped (no '#' sits inside a string in these two functions)
-            m = re.search(rf"^function {name} \{{\n.*?^\}}\n", src, re.S | re.M)
-            self.assertIsNotNone(m, f"{name} not found in {MODULE}")
-            code = re.sub(r"<#.*?#>", "", m.group(0), flags=re.S)
-            return [ln for ln in (re.sub(r"(^|\s)#.*$", "", ln).rstrip() for ln in code.splitlines()[1:-1]) if ln.strip()]
+        # adversary 973451be A1: comments are dropped by PowerShell's OWN tokenizer (Parser.ParseInput), never by a regex: a '# <#' line comment opened a regex block comment
+        # that erased a live write. Each function must be defined exactly once in the whole module (a later definition would replace it), and the module must parse cleanly.
+        f = self.case / f"pin-{len(list(self.case.glob('pin-*.psm1')))}.psm1"
+        f.write_bytes(src.encode("utf-8"))
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"""
+$text = [IO.File]::ReadAllText('{f}'); $tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
+$res = [ordered]@{{ errors = @($errs).Count }}
+foreach ($name in 'Write-VenueTicketAtomic', 'Update-VenueTicket') {{
+    $fns = @($ast.FindAll({{ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ieq $name }}, $true))
+    if ($fns.Count -ne 1) {{ $res[$name] = $fns.Count; continue }}
+    $s = $fns[0].Extent.StartOffset; $e = $fns[0].Extent.EndOffset; $sb = [Text.StringBuilder]::new(); $pos = $s
+    foreach ($t in $tokens) {{ if ($t.Kind -eq 'Comment' -and $t.Extent.StartOffset -ge $s -and $t.Extent.EndOffset -le $e) {{ [void]$sb.Append($text, $pos, $t.Extent.StartOffset - $pos); $pos = $t.Extent.EndOffset }} }}
+    [void]$sb.Append($text, $pos, $e - $pos)
+    $res[$name] = @($sb.ToString() -split "\\r?\\n" | ForEach-Object {{ $_.Trim() }} | Where-Object {{ $_ }})
+}}
+$res | ConvertTo-Json -Compress -Depth 4
+"""], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, f"the module could not be tokenized:\n{out.stdout}\n{out.stderr}")
+        parsed = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(parsed["errors"], 0, "the module does not parse")
+        def body(name: str) -> list[str]:   # the function's code lines, comments dropped, without its 'function X {' and closing '}' lines
+            lines = parsed[name]
+            self.assertIsInstance(lines, list, f"{name} is defined {lines} times in the module, not once")
+            return lines[1:-1]
         writer = [ln.strip() for ln in body("Write-VenueTicketAtomic")]
         self.assertEqual(tuple(writer), self.WRITER_CODE, "the ticket writer is not the one rename-over of its flushed private temp that this race test was reviewed for")
         u = re.sub(r"\s+", "", "\n".join(body("Update-VenueTicket"))).lower()
@@ -2627,6 +2701,8 @@ foreach ($pt in @({rows})) {{
             "writer: WriteAllBytes by $PSBoundParameters['Path']": (move, "        [IO.File]::WriteAllBytes($PSBoundParameters['Path'], $Bytes)\n"),
             "writer: lower-case spelling of the same rename": None,
             "writer: Flush($false)": None,
+            "writer: a live write hidden from a regex comment stripper by '# <#' ... '# #>'": None,
+            "writer: a second definition later in the module": None,
             "updater: $Ticket.path opened with lower-case [io.fileaccess]::write": (publish, "            $live = [io.filestream]::new($Ticket.path, [io.filemode]::truncate, [io.fileaccess]::write); $live.Dispose()\n"),
             "updater: File.Open with enum names given as strings": (publish, "            [IO.File]::Open($Ticket.path, 'Truncate', 'Write').Dispose()\n"),
             "updater: File.Open with numeric enums": (publish, "            [IO.File]::Open($Ticket.path, 5, 2).Dispose()\n"),
@@ -2635,7 +2711,13 @@ foreach ($pt in @({rows})) {{
         }
         for name, edit in mutants.items():
             with self.subTest(name):
-                if name == "writer: Flush($false)":
+                if name == "writer: a live write hidden from a regex comment stripper by '# <#' ... '# #>'":   # adversary 973451be A1
+                    tail = "try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }\n"
+                    self.assertEqual(src.count(tail), 1, "mutant anchor moved: the writer's flush line")
+                    mut = src.replace(tail, tail[:-1] + "   # <#\n        [IO.File]::WriteAllBytes($Path, $Bytes)\n        # #>\n")
+                elif name == "writer: a second definition later in the module":
+                    mut = src + "\nfunction Write-VenueTicketAtomic { param([string]$Path, [byte[]]$Bytes) [IO.File]::WriteAllBytes($Path, $Bytes) }\n"
+                elif name == "writer: Flush($false)":
                     flush = "try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) }"
                     self.assertEqual(src.count(flush), 1, "mutant anchor moved: the writer's flush")
                     mut = src.replace(flush, flush.replace("Flush($true)", "Flush($false)"))
@@ -2670,18 +2752,30 @@ foreach ($pt in @({rows})) {{
                             return sum(1 for e in events if e <= now[0])
                         def nap_(_sec: float, now=now, nap=nap) -> None:
                             now[0] += nap
-                        stalled = self.stall_watch(progress, lambda now=now: now[0], nap_, lambda now=now, end=end: now[0] < end, bound)
+                        stalled = self.stall_watch(progress, lambda now=now: now[0], nap_, lambda now=now, end=end: now[0] < end, bound, 0.0, 0)
                         n += 1
-                        slack = probe if lead == 0.0 else 2 * probe + nap   # the window opens after the watch's own first read (one look), or at the re-read after the sighting
-                        if gap + probe + nap < bound - 1e-6 and stalled:
+                        # the window opens at t0 = 0 (the start), or at the START of the look that saw the lead progress: at most one look before it, at most one nap after it
+                        if gap + 2 * probe + nap < bound - 1e-6 and stalled:
                             bad.append(("stalled although progress came in time", lead, probe, nap, gap))
-                        if gap >= bound + slack and not stalled:
+                        if gap >= bound + (nap if lead else 0.0) and not stalled:
                             bad.append(("no stall although no progress for the bound", lead, probe, nap, gap))
-                        if stalled and not (lead + bound <= now[0] <= lead + bound + 3 * (probe + nap) + 1e-6):   # the window opens at the last progress SEEN, at most a look and a nap after it
+                        if stalled and not (lead + bound - (probe if lead else 0.0) - 1e-6 <= now[0] <= lead + bound + 3 * (probe + nap) + 1e-6):
                             bad.append(("the stall was called at the wrong time", lead, probe, nap, gap, now[0]))
                         if looks[0] > (end + bound) / (probe + nap) + 4:
                             bad.append(("looked without bound", lead, probe, nap, gap, looks[0]))
         self.assertEqual(n, 2 * len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(gaps))
+        # adversary 973451be A2: launched at t=0, the first look returns unchanged at t=241, the child exits at t=242: a stall (the slow first look counts against the bound)
+        now = [0.0]
+        def slow_first(now=now) -> int:
+            now[0] += 241.0 if now[0] == 0.0 else 0.01
+            return 0
+        self.assertTrue(self.stall_watch(slow_first, lambda: now[0], lambda _s: now.__setitem__(0, now[0] + 0.1), lambda: now[0] < 242.0, bound, 0.0, 0),
+                        "a first look that returned past the bound restarted the stall window")
+        # and a look that never returns is a stall too: bounded() gives up on it
+        gate = threading.Event()
+        with self.assertRaises(TimeoutError):
+            self.bounded(lambda: gate.wait(), 0.2)()
+        gate.set()
         self.assertEqual(len(bad), 0, f"the stall watch is wrong at {len(bad)} of {n} points: {bad}")
 
     def test_an_older_ready_ticket_being_heartbeat_rewritten_is_never_overtaken_by_a_younger_waiter(self) -> None:
@@ -2751,9 +2845,10 @@ foreach ($pt in @({rows})) {{
             i = text.index(anchor)
             j = text.index("\n", i + len(anchor) - 1) + 1
             text = text[:i] + before + text[i:j] + after + text[j:]
-        copy = copy_with_siblings(MODULE, self.case / "held" / "dv", text)
-        self.assertEqual(copy.read_text(encoding="utf-8"), text, "the copy the children import is not the checked source with its seams")
-        copy_sha = hashlib.sha256(copy.read_bytes()).hexdigest()   # both children refuse to import a copy that is not these bytes
+        copy = copy_with_siblings(MODULE, self.case / "held" / "dv", text, source_text=src)   # adversary 973451be A4: the original module is never opened again
+        data = copy.read_bytes()   # adversary 973451be A5: ONE read of the copy: the bytes compared are the bytes hashed, and both children import only these bytes
+        self.assertEqual(data.decode("utf-8").replace("\r\n", "\n"), text, "the copy the children import is not the checked source with its seams")
+        copy_sha = hashlib.sha256(data).hexdigest()
         updater = self.case / "updater.ps1"
         updater.write_text(   # the updater process OWNS the older ticket (a ticket whose owner pid is dead is reaped as stale), so it runs until the waiter's stop file (tearDown kills it otherwise)
             "$ErrorActionPreference = 'Stop'\n"
@@ -2773,7 +2868,10 @@ foreach ($pt in @({rows})) {{
         with open(updater_log, "w", encoding="utf-8") as out:   # adversary 8b242be4 A6: an updater that dies is reported with its own error, never as a bare missing file
             p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT)
         self._children.append(p)
-        seen, late = self.hang_wait(ready.exists, time.monotonic, time.sleep, lambda: p.poll() is None, t0=t0)   # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails
+        try:   # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails; 973451be A2 (sibling): one look that never returns fails too
+            seen, late = self.hang_wait(self.bounded(ready.exists, self.HANG_BOUND), time.monotonic, time.sleep, lambda: p.poll() is None, t0=t0)
+        except TimeoutError:
+            seen, late = False, True
         if not (seen and not late):   # adversary a5b270cc A7: the log is read only on the failure path, and an unreadable log never replaces the failure
             self.fail(f"the updater process did not start within 60 s (seen={seen}):\n{self.read_log(updater_log)}")
         pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
@@ -2801,13 +2899,15 @@ for ($k = 1; $k -le {rounds}; $k++) {{
     if ($held) {{ break }}
   }}
 }}
-[IO.File]::WriteAllText('{stop}', '1')
 [pscustomobject]@{{ rows = @($rows); tries = $tries }} | ConvertTo-Json -Compress -Depth 4
 """, module=copy, sha256=copy_sha, progress=lambda: len(list(sig.iterdir())))
         except AssertionError as e:   # adversary 50bcab4e A8: a waiter that failed because the updater died is reported with the updater's own output
             raise AssertionError(f"{e}\nupdater output:\n{self.read_log(updater_log)}") from None
-        # the updater ends at the stop file once its current heartbeat returns (no hold is armed past the last round): a hang bound of the swept shape, never a bare wait
-        ended, late = self.hang_wait(lambda: p.poll() is not None, time.monotonic, time.sleep)
+        # the updater ends at the stop file once its current heartbeat returns (no hold is armed past the last round): a hang bound of the swept shape, never a bare wait. The PARENT
+        # writes the stop file and starts the clock right before it (adversary 973451be A3: the waiter wrote it and the clock started only when the parent saw the waiter end).
+        t_stop = time.monotonic()
+        stop.write_text("1", encoding="utf-8")
+        ended, late = self.hang_wait(lambda: p.poll() is not None, time.monotonic, time.sleep, t0=t_stop)
         if late or not ended:
             self.tearDown()
             self.fail(f"the updater did not end within {self.HANG_BOUND} s of the waiter's stop file:\n{self.read_log(updater_log)}")
