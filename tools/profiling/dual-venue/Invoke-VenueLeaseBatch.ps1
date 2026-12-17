@@ -1605,7 +1605,13 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the reader is VenueLegSpecPreflight.psm1's (Read-VenueLegSpecBytesWithin, the one Invoke-VenueChain.ps1 reads its plan through). This body
     # calls its process-wide native type directly, because the claim-guard worker receives this function's body by name ($script:GuardWorkerFunctions) and imports no module on the
     # scalar routes; the module compiled the type at import, in this process.
-    if (-not ('VenueLegSpecNative' -as [type])) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r9 (adversary 1da91301 A3): the type is found through the process-wide slot the module sets when it compiles its OWN
+    # source (Initialize-VenueLegSpecNative), never by a type name another build of the module may have taken first in this process
+    $native = [AppDomain]::CurrentDomain.GetData('MLV.VenueLegSpecNative')
+    if ($null -eq $native) {   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
+        Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global
+        $native = [AppDomain]::CurrentDomain.GetData('MLV.VenueLegSpecNative')
+    }
     # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
     if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
@@ -1617,7 +1623,7 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r8 (adversary b1654656 A2): -MonoEndTimestamp is the caller's ABSOLUTE monotonic end (a Stopwatch timestamp; <= 0 none),
     # fixed when it sampled the bound this read and the generator load share: a caller suspended after that sample opens no file after it (the relative bound restarts here)
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id)
+    $rc = $native::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 

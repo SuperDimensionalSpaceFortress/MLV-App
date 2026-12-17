@@ -1218,9 +1218,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         j = base / "Run"
         made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
         self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
-        body = (f"$a = [VenueLegSpecNative]::LinkOnTheWay('{j / 'deep' / 'gate.log'}'); "
-                f"$b = [VenueLegSpecNative]::LinkOnTheWay('{str(j).upper()}\\DEEP\\gate.log'); "
-                f"$c = [VenueLegSpecNative]::LinkOnTheWay('{real / 'deep' / 'gate.log'}'); "
+        body = (f"$T = Get-VenueLegSpecNativeType; $a = $T::LinkOnTheWay('{j / 'deep' / 'gate.log'}'); "
+                f"$b = $T::LinkOnTheWay('{str(j).upper()}\\DEEP\\gate.log'); "
+                f"$c = $T::LinkOnTheWay('{real / 'deep' / 'gate.log'}'); "
                 f"$p = Lock-VenueChainOutputName -Path '{j / 'deep' / 'gate.log'}'; if ($p.pin) {{ $p.pin.Dispose() }}; "
                 "ConvertTo-Json -Compress -InputObject @([string]$a, [string]$b, [string]$c, [string]$p.state, [string]$p.reason)")
         got = self.preflight(body)
@@ -1428,7 +1428,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r8 (adversary b1654656 A4, 7a343f58 A5, d91632bc A1): the slice's bound is judged (both clocks, one reading each) and latched before every slice, the gate
         # taken for at most one slice (JudgeAndLatch)
         self.assertRegex(wait_for, r"while \(true\) \{\s*if \(expired \|\| abandoned\) \{ return false; \}\s*int left = JudgeAndLatch\(\);\s*"
-                                   r"if \(left <= 0\) \{ return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+                                   r"if \(left <= 0 \|\| Latched\(\)\) \{ return false; \}[^\n]*\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        # (r9, adversary 1da91301 A1: a live judgement counts only when no end was latched meanwhile, the same re-read as Over())
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1450,7 +1451,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec read checks it before every buffer read."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
         self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
@@ -1467,13 +1468,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
         our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
         for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
             self.assertNotIn(bare, native)
         walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
         self.assertIn("RecurseSubdirectories = false", walk)
         self.assertRegex(walk, r"while \(dirs\.Count > 0\) \{[\s\S]*Guarded<FileSystemInfo>\(\(\) => new DirectoryInfo\(dir\)\.EnumerateFileSystemInfos\(\"\*\", one\), cutoff, why, skipGone\)")
-        self.assertRegex(native, r"new FileStream\(path, FileMode\.Open, FileAccess\.Read, FileShare\.Read\)\) \{\s*b\.Check\([^)]*\);\s*"
+        # (r9, 1da91301 A1: the offline open counter TestSpecOpens is the one statement allowed between the open and its check)
+        self.assertRegex(native, r"new FileStream\(path, FileMode\.Open, FileAccess\.Read, FileShare\.Read\)\) \{\s*"
+                                 r"(?:System\.Threading\.Interlocked\.Increment\(ref TestSpecOpens\);\s*)?b\.Check\([^)]*\);\s*"
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
@@ -1483,12 +1486,13 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r8 (adversary b1654656 A4, 7a343f58 A5): the reading that expires the bound is taken AND latched under the gate, once (Judge: one reading of each clock), and
         # the wall end is recorded only when ITS remainder is spent (BoundLeftMs, swept by test_vpgvp1_r8_b1654656_a4_7a343f58_a5_...); still sticky
         # r8 (d91632bc A1): the gate is taken for at most one wait slice; a judge that cannot take it gives up without it (abandoned, as sticky as expired)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired \|\| abandoned\) \{ return true; \}\s*return JudgeAndLatch\(\) <= 0;")
+        # r9 (1da91301 A1): a live judgement is answered only when no end was latched meanwhile (the sticky flags read again after it); both ends latch through Latch()
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired \|\| abandoned\) \{ return true; \}\s*if \(JudgeAndLatch\(\) <= 0\) \{ return true; \}\s*return Latched\(\);")
         latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
         # (f8a4916f A1, A2, same round: the gate is only tried, and a give-up is checked before and after the judgement)
         self.assertRegex(latch, r"if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
-                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ byWall = wall; expired = true; \}")
-        self.assertRegex(latch, r"if \(left <= 0\) \{ abandonedWall = wall; abandoned = true; \}")
+                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
+        self.assertRegex(latch, r"if \(left <= 0\) \{ Latch\(wall\); abandoned = true; \}")
         self.assertNotIn("lock (gate)", bound, "an unbounded lock on the gate remains")
         self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 1, "the bound reads the wall clock in one place (Judge)")
 
@@ -2508,10 +2512,10 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         rows = [(rc, rw, rm, f) for f in freqs for rc in caps for rw in walls for rm in monos]
         # the axes go to pwsh and the rows are built there in the same order (an inlined row list passed the Windows command-line limit)
         ps_list = lambda xs: "@(" + ", ".join("$null" if x is None else str(x) for x in xs) + ")"
-        body = ("$o = [Collections.Generic.List[object]]::new(); "
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
                 f"foreach ($f in {ps_list(freqs)}) {{ foreach ($rc in {ps_list(caps)}) {{ foreach ($rw in {ps_list(walls)}) {{ foreach ($rm in {ps_list(monos)}) {{ "
                 f"$na = $(if ($null -eq $rw) {{ [long]0 }} else {{ [long]{now} + [long]$rw }}); $me = $(if ($null -eq $rm) {{ [long]0 }} else {{ [long]{mono0} + [long]$rm }}); "
-                f"$w = $false; $l = [VenueLegSpecNative]::BoundLeftMs([long]{cap}, [long]({cap} - [long]$rc), $na, [long]{now}, $me, [long]{mono0}, [long]$f, [ref]$w); "
+                f"$w = $false; $l = $T::BoundLeftMs([long]{cap}, [long]({cap} - [long]$rc), $na, [long]{now}, $me, [long]{mono0}, [long]$f, [ref]$w); "
                 "$o.Add(@($l, $w)) } } } }; ConvertTo-Json -InputObject @($o) -Compress")
         got = self.preflight(body)
         self.assertEqual(len(got), len(rows))
@@ -2534,7 +2538,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         rc, rw, rm = 1, 6000, 4000
         self.assertEqual(got[rows.index((rc, rw, rm, 10_000_000))], [1, False])
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         # (d91632bc A1, same round: the gate is taken by Monitor.TryEnter for at most one wait slice, in JudgeAndLatch, which Over() and WaitFor both go through)
         over = bound[bound.index("int JudgeAndLatch() {"):bound.index("public void Check(")]
@@ -2553,13 +2557,13 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         once judges on its own reading); inside the gate a give-up is checked before AND after the judgement, so a judgement that ran while its caller gave up is never
         live again and never relabels the give-up."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
         self.assertIn("System.Threading.Monitor.TryEnter(gate)", latch)
         self.assertNotRegex(bound, r"TryEnter\(gate,", "a judge still waits for the gate")
         self.assertRegex(latch, r"TryEnter\(gate\)\) \{\s*try \{\s*if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
-                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ byWall = wall; expired = true; \}")
+                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
 
     def test_vpgvp1_r8_d91632bc_a1_a_worker_paused_inside_the_gate_never_holds_the_caller(self) -> None:
         """adversary pass d91632bc A1 (introduced by r8's lock): WaitFor took the gate with an unbounded lock, so a worker paused INSIDE its judgement (holding the gate)
@@ -2572,10 +2576,10 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         rows = [(pause, bound) for bound in (50, 200) for pause in (0, 300, 1500, 3100)]
         body = ("$o = [Collections.Generic.List[object]]::new(); "
                 "foreach ($row in @(" + ", ".join(f"@({pause}, {bound})" for pause, bound in rows) + ")) { "
-                "$b = $null; $e = $null; $id = $null; $w = $false; [VenueLegSpecNative]::TestJudgePauseMs = [int]$row[0]; "
+                "$b = $null; $e = $null; $id = $null; $w = $false; (Get-VenueLegSpecNativeType)::TestJudgePauseMs = [int]$row[0]; "
                 "$sw = [Diagnostics.Stopwatch]::StartNew(); "
-                f"$rc = [VenueLegSpecNative]::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(3).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
-                "$ms = $sw.Elapsed.TotalMilliseconds; [VenueLegSpecNative]::TestJudgePauseMs = 0; [Threading.Thread]::Sleep(3200); "
+                f"$rc = (Get-VenueLegSpecNativeType)::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(3).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$ms = $sw.Elapsed.TotalMilliseconds; (Get-VenueLegSpecNativeType)::TestJudgePauseMs = 0; [Threading.Thread]::Sleep(3200); "
                 "$o.Add(@($rc, $ms, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
         got = self.preflight(body)
         self.assertEqual(len(got), len(rows))

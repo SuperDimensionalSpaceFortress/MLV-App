@@ -26,8 +26,12 @@
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
 function Initialize-VenueLegSpecNative {
-    if ('VenueLegSpecNative' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    # r9 (adversary 1da91301 A3): the type is keyed on the SOURCE below, never on its name. A process that compiled another build of VenueLegSpecNative (a host that imported
+    # an older copy of this module first) kept that build, and this module's calls (nine-argument ReadWithin, the census) threw or ran its timing. The source is compiled
+    # inside a namespace named by its own sha256, so this module only ever reads through the type compiled from these bytes; $script:VenueLegSpecNativeType holds it
+    # (Get-VenueLegSpecNativeType answers it), and the process-wide AppDomain slot 'MLV.VenueLegSpecNative' carries it to a body lifted alone (the lease batch's reader).
+    if ($null -ne $script:VenueLegSpecNativeType) { return }
+    $venueLegSpecNativeSource = @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -127,13 +131,15 @@ public static class VenueLegSpecNative {
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
-        // r6 (adversary 3c75e363 A4): set with expired, ONCE: the wall-clock end had passed when the bound expired (the end that stopped it), read by the caller after the wait
-        volatile bool byWall;
         // r8 (adversary d91632bc A1): a judge that could not take the gate within one wait slice (its holder paused inside its judgement) gives up WITHOUT it: abandoned
-        // is as sticky as expired (every later Over() and Check() is over), and abandonedWall is the giver-up's own reading, answered until a latch under the gate exists
+        // is as sticky as expired (every later Over() and Check() is over)
         volatile bool abandoned;
-        volatile bool abandonedWall;
-        public bool ByWall { get { return expired ? byWall : abandonedWall; } }
+        // r6 (adversary 3c75e363 A4): the end that stopped the bound, read by the caller after the wait. r9 (adversary 1da91301 A1): ONE latch for both ways a bound
+        // ends (expired under the gate, abandoned without it), set by compare-and-swap BEFORE either flag, so the FIRST judgement that saw an end names it: a worker that
+        // latched under the gate after its caller gave up can no longer relabel the give-up the caller already answered (0 none, 1 an end other than the wall's, 2 the wall)
+        int first;
+        void Latch(bool wall) { System.Threading.Interlocked.CompareExchange(ref first, wall ? 2 : 1, 0); }
+        public bool ByWall { get { return System.Threading.Volatile.Read(ref first) == 2; } }
         readonly object gate = new object();
         // r6 (adversary ea5dccb5 A1): wallSeen is the wall-clock reading that EXPIRED the bound, passed in by the check that made it; never a second reading here, which a
         // wall clock corrected between the two could answer differently (a read the wall end stopped labelled by the cap)
@@ -163,17 +169,23 @@ public static class VenueLegSpecNative {
                     if (expired || abandoned) { return 0; }
                     left = Judge(out wall);
                     if (abandoned) { return 0; }
-                    if (left <= 0) { byWall = wall; expired = true; }
+                    if (left <= 0) { Latch(wall); expired = true; }
                     if (left > 0) { PauseAfterLiveJudgement(); }
                     return left;
                 } finally { System.Threading.Monitor.Exit(gate); }
             }
             if (expired || abandoned) { return 0; }
             left = Judge(out wall);
-            if (left <= 0) { abandonedWall = wall; abandoned = true; }
+            if (left <= 0) { Latch(wall); abandoned = true; }
             if (left > 0) { PauseAfterLiveJudgement(); }
             return left;
         }
+        // r9 (adversary 1da91301 A1): a live answer of JudgeAndLatch is a remainder READ BEFORE its caller acts on it, and a worker can be descheduled between its last
+        // give-up check and that act for as long as the scheduler likes, while its caller gives up (abandoned) and returns TIMEOUT. So a live judgement counts only when
+        // no end was latched meanwhile: Over() and WaitFor read the sticky flags again AFTER the judgement, and that read is the last step before the worker's next I/O
+        // call (an open, a buffer read, a listing step, an identity query: every one goes through Check). What stays is the time between that read and the system call
+        // itself, which no check in this process can close; the caller never takes an answer from a worker it gave up on.
+        bool Latched() { return expired || abandoned; }
         // r9 (adversary 1da91301 A1): offline test seam only, 0 in production: the next LIVE judgement on a pool thread (a read's or a census's worker) pauses this long
         // after its last give-up check and before it answers, once, so test_venue_chain_runner.py can deschedule a worker exactly where the adversary did
         static void PauseAfterLiveJudgement() {
@@ -184,7 +196,8 @@ public static class VenueLegSpecNative {
         }
         public bool Over() {
             if (expired || abandoned) { return true; }
-            return JudgeAndLatch() <= 0;
+            if (JudgeAndLatch() <= 0) { return true; }
+            return Latched();   // r9 (1da91301 A1): a give-up that landed while the live judgement ran (or while its worker was descheduled after it) is over
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -195,7 +208,7 @@ public static class VenueLegSpecNative {
             while (true) {
                 if (expired || abandoned) { return false; }
                 int left = JudgeAndLatch();
-                if (left <= 0) { return false; }
+                if (left <= 0 || Latched()) { return false; }   // r9 (1da91301 A1): the same re-read after a live judgement as Over()
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -460,12 +473,21 @@ public static class VenueLegSpecNative {
     }
 }
 '@
+    $ns = 'VenueLegSpecNativeV' + (Get-VenueLegSpecSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($venueLegSpecNativeSource))).Substring(0, 16)
+    $t = "$ns.VenueLegSpecNative" -as [type]
+    if ($null -eq $t) {
+        Add-Type -TypeDefinition ("namespace $ns {`n" + $venueLegSpecNativeSource + "`n}")
+        $t = [type]"$ns.VenueLegSpecNative"
+    }
+    $script:VenueLegSpecNativeType = $t
+    [AppDomain]::CurrentDomain.SetData('MLV.VenueLegSpecNative', $t)
 }
 
 function Get-VenueLegSpecNativeType {
-    # r9 (adversary 1da91301 A3): the native type THIS module reads through; callers and tests reach its members here, never by a literal type name
+    # r9 (adversary 1da91301 A3): the native type THIS module reads through (compiled from this module's own source); callers and tests reach its members here, never
+    # by a literal type name
     Initialize-VenueLegSpecNative
-    [type]'VenueLegSpecNative'
+    $script:VenueLegSpecNativeType
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -508,7 +530,7 @@ function Read-VenueLegSpecBytesWithin {
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
     $byWall = $false
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id, [ref]$byWall)
+    $rc = $script:VenueLegSpecNativeType::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id, [ref]$byWall)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     # r6 (adversary 3c75e363 A4): byDeadline, on a TIMEOUT: the absolute wall-clock end (-NotAfterUtc) had passed when the read's bound expired (the end that stopped it)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; byDeadline = ($rc -eq 2 -and [bool]$byWall) }
@@ -1156,7 +1178,7 @@ function Get-VenueChainOutputRefusal {
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $sk = $null; $op = $null; $ok = $null; $err = $null
-    $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
+    $rc = $script:VenueLegSpecNativeType::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
     if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
@@ -1207,7 +1229,7 @@ function Write-VenueChainOutput {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Append, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     Initialize-VenueLegSpecNative
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
+    $rc = $script:VenueLegSpecNativeType::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
 }
 
@@ -1220,7 +1242,7 @@ function Open-VenueChainOutput {
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     Initialize-VenueLegSpecNative
     $s = $null; $e = $null
-    $rc = [VenueLegSpecNative]::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
+    $rc = $script:VenueLegSpecNativeType::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'OPEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; stream = $s }
 }
 
@@ -1228,7 +1250,7 @@ function Write-VenueChainOpenOutput {
     <# .SYNOPSIS Writes -Text (UTF-8, no BOM) through a stream Open-VenueChainOutput returned. Returns state WRITTEN | FAILED and reason; the caller disposes the stream. #>
     param([Parameter(Mandatory)][IO.FileStream]$Stream, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteOpen($Stream, $Text, [ref]$e)
+    $rc = $script:VenueLegSpecNativeType::WriteOpen($Stream, $Text, [ref]$e)
     [pscustomobject]@{ state = $(if ($rc -eq 0) { 'WRITTEN' } else { 'FAILED' }); reason = [string]$e }
 }
 
@@ -1245,7 +1267,7 @@ function Lock-VenueChainOutputName {
     if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } }
     Initialize-VenueLegSpecNative
     $h = $null; $e = $null
-    $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
+    $rc = $script:VenueLegSpecNativeType::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
