@@ -1345,7 +1345,8 @@ TEST(GpuFieldTelemetry, CapturesTakeFromTheirOwnChannelOnce)
         "int igpu_recon_take_cuda_error(int channel, igpu_cuda_error_t* out)\n{\n"
         "    return igpu_cuda_error_slot::take(channel, out);\n}")));
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
-    ASSERT_TRUE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_take_cuda_error\")")));
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 (adversary 301908d5:A1): resolved through the loader's deadline-gated lookup
+    ASSERT_TRUE(llrawproc.contains(QStringLiteral("LLRAWPROC_GPU_LOOKUP(\"igpu_recon_take_cuda_error\")")));
     ASSERT_FALSE(llrawproc.contains(QStringLiteral("last_cuda_error_seen_count")));
     ASSERT_FALSE(llrawproc.contains(QStringLiteral("InterlockedExchange64(&g->last_cuda_error")));
     const auto matches = [&](const char * pattern) {
@@ -1382,8 +1383,9 @@ TEST(GpuFieldTelemetry, CapturesDrainEveryNoteAndOrphansAtEntry)
     ASSERT_EQ(3, (int)slot.count(QStringLiteral("s.pending_size[channel].store(")));
 
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
-    ASSERT_TRUE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_drain_cuda_errors\")")));
-    ASSERT_TRUE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_cuda_error_pending_word\")")));
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 (adversary 301908d5:A1): resolved through the loader's deadline-gated lookup
+    ASSERT_TRUE(llrawproc.contains(QStringLiteral("LLRAWPROC_GPU_LOOKUP(\"igpu_recon_drain_cuda_errors\")")));
+    ASSERT_TRUE(llrawproc.contains(QStringLiteral("LLRAWPROC_GPU_LOOKUP(\"igpu_recon_cuda_error_pending_word\")")));
     // DUALISO-GPU-AMAZE-RECON-CUDA-1: + set_amaze_frame, retain and copy_to_gl (see CapturesTakeFromTheirOwnChannelOnce).
     ASSERT_EQ(7, (int)llrawproc.count(QStringLiteral("llrawproc_gpu_stage_telemetry_enter(g, ")));
     // The entry: one relaxed load decides; the drain (its lock) only when something is pending.
@@ -1472,8 +1474,9 @@ TEST(GpuFieldTelemetry, TheSequenceWordIsTheNewestNotesCountWithNoLock)
     const QString recon = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.cu"));
     ASSERT_TRUE(recon.contains(QStringLiteral("    return igpu_cuda_error_slot::sequence_word();\n}")));
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
-    ASSERT_TRUE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\")")));
-    ASSERT_FALSE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_last_cuda_error\")")));
+    // r8 (adversary 301908d5:A1): looked up through the loader's deadline-gated lookup, as every export is
+    ASSERT_TRUE(llrawproc.contains(QStringLiteral("LLRAWPROC_GPU_LOOKUP(\"igpu_recon_cuda_error_sequence_word\")")));
+    ASSERT_FALSE(llrawproc.contains(QStringLiteral("\"igpu_recon_last_cuda_error\"")));
     ASSERT_TRUE(llrawproc.contains(QStringLiteral(
         "            b->seq = __atomic_load_n(g->cuda_error_sequence, __ATOMIC_ACQUIRE);\n")));
 }
@@ -1502,8 +1505,37 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     if (body.isEmpty()) return {QStringLiteral("loader body not found")};
     // r7 pass 2 (adversary 5a9584a4:A2): a lookup is a direct GetProcAddress, the resolver it goes through, or the resolving
     // macro (LLRAWPROC_GPU_RESOLVE_TYPED, which calls llrawproc_gpu_export_resolve).
+    // r8 (adversary 301908d5:A1): and the deadline-gated lookup (llrawproc_gpu_export_lookup, LLRAWPROC_GPU_LOOKUP).
     const QStringList lookups = {QStringLiteral("GetProcAddress(g->dll, "), QStringLiteral("llrawproc_gpu_export_resolve("),
-                                 QStringLiteral("LLRAWPROC_GPU_RESOLVE_TYPED(")};
+                                 QStringLiteral("LLRAWPROC_GPU_RESOLVE_TYPED("), QStringLiteral("llrawproc_gpu_export_lookup("),
+                                 QStringLiteral("LLRAWPROC_GPU_LOOKUP(")};
+    // r8 (adversary 301908d5:A1): no lookup in the loader calls GetProcAddress itself (spaced or not): each goes through the
+    // gated lookup, whose body reads the deadline first, and the resolver goes through it too. A lookup refused there
+    // abandons the module once the lookups end.
+    static const QRegularExpression rawLookup(QStringLiteral("GetProcAddress\\s*\\("));
+    const QRegularExpressionMatch raw = rawLookup.match(body);
+    if (raw.hasMatch())
+        problems << QStringLiteral("a lookup with no deadline read of its own: %1")
+                        .arg(body.mid(body.lastIndexOf(QLatin1Char('\n'), raw.capturedStart()) + 1,
+                                      body.indexOf(QLatin1Char('\n'), raw.capturedStart()) - body.lastIndexOf(QLatin1Char('\n'), raw.capturedStart()) - 1)
+                                 .trimmed());
+    const QString gatedLookup = QStringLiteral(
+        "static FARPROC llrawproc_gpu_export_lookup(HMODULE dll, const char * name, int * refused)\n{\n"
+        "    if(g_llrawproc_gpu_export_lookup_hook_for_testing) g_llrawproc_gpu_export_lookup_hook_for_testing(name);\n"
+        "    if(*refused || llrpGpuPlaybackReconWedged()) { *refused = 1; return NULL; }\n"
+        "    InterlockedIncrement(&g_llrawproc_gpu_export_lookups_made);\n"
+        "    return GetProcAddress(dll, name);\n}\n");
+    if (functionTextOrEmpty(llrawproc, QStringLiteral("static FARPROC llrawproc_gpu_export_lookup(")) != gatedLookup)
+        problems << QStringLiteral("the lookup does not read the deadline before its GetProcAddress");
+    const QString resolver = functionTextOrEmpty(llrawproc, QStringLiteral("static FARPROC llrawproc_gpu_export_resolve("));
+    if (!resolver.contains(QStringLiteral("FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);\n"))
+        || rawLookup.match(resolver).hasMatch())
+        problems << QStringLiteral("the resolver does not go through the gated lookup");
+    const QString refusedGate = QStringLiteral("    if(lookup_refused) { llrawproc_gpu_export_backend_abandon(g); return 0; }");
+    const int refusedAt = body.indexOf(refusedGate);
+    if (refusedAt < 0 || refusedAt < body.lastIndexOf(QStringLiteral("LLRAWPROC_GPU_LOOKUP(\""))
+        || refusedAt > body.indexOf(QStringLiteral("llrawproc_gpu_probe_boundary_mark(g); if(llrpGpuPlaybackReconWedged())")))
+        problems << QStringLiteral("no abandon after a refused lookup, before the mark");
     const QString callback = QStringLiteral(".typed(");
     int lastLookup = -1;
     for (const QString & lookup : lookups) lastLookup = qMax(lastLookup, static_cast<int>(body.lastIndexOf(lookup)));
@@ -1513,13 +1545,30 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     if (lastLookup >= 0 && firstCallback >= 0 && lastLookup > firstCallback)
         problems << QStringLiteral("a lookup after the first callback: %1")
                         .arg(body.mid(lastLookup, body.indexOf(QLatin1Char('\n'), lastLookup) - lastLookup).trimmed());
+    int previousCallback = -1;
     for (int at = body.indexOf(callback); at >= 0; at = body.indexOf(callback, at + 1))
     {
         const int gate = body.lastIndexOf(QStringLiteral("if("), at);
-        const int gateEnd = gate < 0 ? -1 : body.indexOf(QLatin1Char('\n'), gate);
-        if (gate < 0 || !body.mid(gate, gateEnd - gate).contains(QStringLiteral("!llrpGpuPlaybackReconWedged()")))
+        // r8 (adversary 301908d5:A4): the deadline read is the condition's last top-level conjunct, so it always runs when
+        // the callback can: no top-level ||, and no read hidden in a sub-expression such as (1 || !llrpGpuPlaybackReconWedged()).
+        QString condition;
+        bool topLevelOr = false;
+        if (gate >= 0)
+        {
+            int depth = 0;
+            for (int i = gate + 2; i < body.size(); ++i)
+            {
+                const QChar c = body.at(i);
+                if (c == QLatin1Char('(')) ++depth;
+                else if (c == QLatin1Char(')') && --depth == 0) { condition = body.mid(gate + 3, i - gate - 3); break; }
+                else if (depth == 1 && c == QLatin1Char('|') && i + 1 < body.size() && body.at(i + 1) == QLatin1Char('|')) topLevelOr = true;
+            }
+        }
+        // r8 (adversary 301908d5:A3): and the if is the callback's own, never one an earlier callback already used.
+        if (gate < 0 || gate < previousCallback || topLevelOr || !condition.endsWith(QStringLiteral("&& !llrpGpuPlaybackReconWedged()")))
             problems << QStringLiteral("a callback with no deadline read in its if: %1")
                             .arg(body.mid(at, body.indexOf(QLatin1Char('\n'), at) - at).trimmed());
+        previousCallback = at;
     }
     return problems;
 }
@@ -1531,7 +1580,7 @@ TEST(GpuFieldTelemetry, EveryLoaderLookupPrecedesTheFirstDllCallback)
     const QStringList problems = loaderLookupOrderProblems(llrawproc);
     ASSERT_EQ(std::string(), problems.join(QStringLiteral("; ")).toStdString());
     // The mutant: b6832e0f's order, the sequence-word lookup after the pending-word callbacks.
-    const QString lookupLine = QStringLiteral("        sequence.raw = GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\");\n");
+    const QString lookupLine = QStringLiteral("        sequence.raw = LLRAWPROC_GPU_LOOKUP(\"igpu_recon_cuda_error_sequence_word\");\n");
     const QString lastCallback = QStringLiteral("                resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);\n");
     ASSERT_EQ(1, (int)llrawproc.count(lookupLine));
     ASSERT_EQ(1, (int)llrawproc.count(lastCallback));
@@ -1540,7 +1589,7 @@ TEST(GpuFieldTelemetry, EveryLoaderLookupPrecedesTheFirstDllCallback)
     mutant.replace(lastCallback, lastCallback + lookupLine);
     const QStringList caught = loaderLookupOrderProblems(mutant);
     ASSERT_EQ(1, (int)caught.size());
-    ASSERT_EQ(std::string("a lookup after the first callback: GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\");"),
+    ASSERT_EQ(std::string("a lookup after the first callback: LLRAWPROC_GPU_LOOKUP(\"igpu_recon_cuda_error_sequence_word\");"),
               caught.first().toStdString());
     // And a callback whose if lost its deadline read.
     QString ungated = llrawproc;
@@ -1554,6 +1603,78 @@ TEST(GpuFieldTelemetry, EveryLoaderLookupPrecedesTheFirstDllCallback)
                       lastCallback + QStringLiteral("        LLRAWPROC_GPU_RESOLVE_TYPED(describe, llrawproc_gpu_describe_fn, \"igpu_recon_describe\");\n"));
     ASSERT_TRUE(lateMacro != llrawproc);
     ASSERT_TRUE(loaderLookupOrderProblems(lateMacro).join(QStringLiteral("; ")).contains(QStringLiteral("a lookup after the first callback")));
+
+    // r8 (adversary 301908d5:A1): every lookup reads the deadline itself. The mutants: 301908d5's own form (the sequence
+    // lookup a raw GetProcAddress between the pending-word lookup and its callbacks' deadline read), the same spaced, the
+    // gated lookup without its deadline read, and the loader without its abandon after a refused lookup.
+    const QString gatedSequence = QStringLiteral("LLRAWPROC_GPU_LOOKUP(\"igpu_recon_cuda_error_sequence_word\")");
+    QString rawSequence = llrawproc;
+    rawSequence.replace(gatedSequence, QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\")"));
+    ASSERT_TRUE(rawSequence != llrawproc);
+    ASSERT_EQ(std::string("a lookup with no deadline read of its own: sequence.raw = GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\");"),
+              loaderLookupOrderProblems(rawSequence).join(QStringLiteral("; ")).toStdString());
+    QString spacedSequence = llrawproc;
+    spacedSequence.replace(gatedSequence, QStringLiteral("GetProcAddress (g->dll, \"igpu_recon_cuda_error_sequence_word\")"));
+    ASSERT_TRUE(loaderLookupOrderProblems(spacedSequence).join(QStringLiteral("; ")).contains(QStringLiteral("no deadline read of its own")));
+    const QString lookupGate = QStringLiteral("    if(*refused || llrpGpuPlaybackReconWedged()) { *refused = 1; return NULL; }\n");
+    ASSERT_EQ(1, (int)llrawproc.count(lookupGate));
+    QString ungatedLookup = llrawproc;
+    ungatedLookup.remove(lookupGate);
+    ASSERT_EQ(std::string("the lookup does not read the deadline before its GetProcAddress"),
+              loaderLookupOrderProblems(ungatedLookup).join(QStringLiteral("; ")).toStdString());
+    QString rawResolver = llrawproc;
+    rawResolver.replace(QStringLiteral("FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);\n"),
+                        QStringLiteral("FARPROC proc = GetProcAddress(dll, name);\n"));
+    ASSERT_TRUE(rawResolver != llrawproc);
+    ASSERT_EQ(std::string("the resolver does not go through the gated lookup"),
+              loaderLookupOrderProblems(rawResolver).join(QStringLiteral("; ")).toStdString());
+    QString noAbandon = llrawproc;
+    noAbandon.remove(QStringLiteral("    if(lookup_refused) { llrawproc_gpu_export_backend_abandon(g); return 0; }"));
+    ASSERT_TRUE(noAbandon != llrawproc);
+    ASSERT_EQ(std::string("no abandon after a refused lookup, before the mark"),
+              loaderLookupOrderProblems(noAbandon).join(QStringLiteral("; ")).toStdString());
+    // r8 (adversary 301908d5:A3, A4): each pending-word callback has its own if, whose last top-level conjunct is the
+    // deadline read. The mutants: the preupload callback back under the render callback's if (r7's shape), the read made
+    // dead inside (1 || ...), and a top-level || ahead of it.
+    const QString preuploadGate = QStringLiteral(
+        "        if(resolved.typed && g->drain_cuda_errors && g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] && !llrpGpuPlaybackReconWedged())");
+    ASSERT_EQ(1, (int)llrawproc.count(preuploadGate));
+    QString sharedGate = llrawproc;
+    sharedGate.replace(preuploadGate, QStringLiteral("        /* shared */ do"));
+    sharedGate.replace(QStringLiteral("                resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);\n"),
+                       QStringLiteral("                resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD); while(0);\n"));
+    ASSERT_TRUE(loaderLookupOrderProblems(sharedGate).join(QStringLiteral("; ")).contains(QStringLiteral("no deadline read in its if: .typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD)")));
+    QString deadRead = llrawproc;
+    deadRead.replace(preuploadGate, QString(preuploadGate).replace(QStringLiteral("&& !llrpGpuPlaybackReconWedged()"),
+                                                                   QStringLiteral("&& (1 || !llrpGpuPlaybackReconWedged())")));
+    ASSERT_TRUE(deadRead != llrawproc);
+    ASSERT_TRUE(loaderLookupOrderProblems(deadRead).join(QStringLiteral("; ")).contains(QStringLiteral("no deadline read in its if")));
+    QString orAhead = llrawproc;
+    orAhead.replace(preuploadGate, QString(preuploadGate).replace(QStringLiteral("if(resolved.typed && "),
+                                                                  QStringLiteral("if(1 || resolved.typed && ")));
+    ASSERT_TRUE(orAhead != llrawproc);
+    ASSERT_TRUE(loaderLookupOrderProblems(orAhead).join(QStringLiteral("; ")).contains(QStringLiteral("no deadline read in its if")));
+}
+
+// r8 (adversary b6832e0f:A3): GpuFieldTelemetry::glIdentity, which GpuDeviceLossBreaker::onFault reads at capture on the
+// faulting thread, takes no lock: its whole body is the acquire load of the snapshot noteGlIdentity publishes under the state
+// mutex. Runtime proof: pipeline_tests PlaybackBackendApply.TheGlIdentityReadWaitsOnNoTelemetryLock. The mutant is r7's body.
+TEST(GpuFieldTelemetry, TheGlIdentityReadTakesNoLock)
+{
+    const QString telemetry = readRepoFile(QStringLiteral("platform/qt/GpuFieldTelemetry.cpp"));
+    const QString signature = QStringLiteral("GlIdentity glIdentity()");
+    const QString lockFree = signature + QStringLiteral("\n{\n"
+        "    // r8 (adversary b6832e0f:A3): no lock; empty until noteGlIdentity published it\n"
+        "    const GlIdentity * const published = g_glIdentitySnapshot.load(std::memory_order_acquire);\n"
+        "    return published ? *published : GlIdentity();\n}\n");
+    ASSERT_EQ(lockFree.toStdString(), functionTextOrEmpty(telemetry, signature).toStdString());
+    ASSERT_TRUE(functionTextOrEmpty(telemetry, QStringLiteral("void noteGlIdentity("))
+                    .contains(QStringLiteral("        g_glIdentitySnapshot.store(new GlIdentity{")));
+    QString locked = telemetry;
+    locked.replace(lockFree, signature + QStringLiteral("\n{\n    State & s = state();\n    QMutexLocker locker(&s.mutex);\n"
+                                                         "    GlIdentity id;\n    return id;\n}\n"));
+    ASSERT_TRUE(locked != telemetry);
+    ASSERT_TRUE(functionTextOrEmpty(locked, signature) != lockFree);
 }
 
 // r7 pass 1 (adversary b6832e0f:A8): the real getter of the sequence word takes no lock. The runtime test above calls it

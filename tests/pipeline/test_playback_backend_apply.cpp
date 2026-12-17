@@ -29,6 +29,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <limits>
 #include <thread>
 #include <cstring>
@@ -56,6 +57,8 @@ extern "C" long llrpFakeGpuBackendCudaErrorsPendingForTesting(int channel, unsig
 extern "C" int llrpSetGpuReconCreateForTestingFakeErrors(int mode);   // r5 pass 1 (c32d2535:A3), pass 2 (69460492:A2)
 extern "C" int llrpNoteReleasedCudaDropsForTesting(int channel, unsigned long long dropped);    // r5 pass 1 (c32d2535:A2)
 extern "C" long llrpFakeGpuBackendLockedErrorCallsForTesting(int reset);                       // r7 (4b0306a5:A1)
+extern "C" void llrpSetGpuExportLookupHookForTesting(void (*hook)(const char *name));          // r8 (301908d5:A1)
+extern "C" long llrpGpuExportLookupsMadeForTesting(int reset);                                  // r8 (301908d5:A1)
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -4591,7 +4594,7 @@ void *createThatCountsLockedErrorCallsAndFails(const char *backendName)
 
 TEST(PlaybackBackendApply, TheProbesMarkMakesNoLockedDllCallBeforeItsCreate)
 {
-    for (const int mode : {1, 2})
+    for (const int mode : {1, 2, 4})   // r8 (301908d5:A2): 4, the pending words only, as an r5 or r6 DLL
     {
         const std::string tag = "mode=" + std::to_string(mode) + " ";
         Scope scope;
@@ -4613,6 +4616,231 @@ TEST(PlaybackBackendApply, TheProbesMarkMakesNoLockedDllCallBeforeItsCreate)
                   tag + stageRecords());
         ASSERT_TRUE(lockedAfter > 0);
     }
+}
+
+// r8 (adversary 301908d5:A2): a DLL with its pending words but no sequence word (an r5 or r6 DLL, fake mode 4). r7 gave its
+// mark no note count (LLRAWPROC_GPU_PROBE_OLDER_ALL), so the probe's own 719 went out as "recon:uncaptured" and booked the
+// clip key; r6 had split it exactly with a locked call before the create. The mark now reads each channel's pending count
+// with one atomic load: an empty ring at the mark makes the create's 719 the probe's, and a 719 pending at the mark stays
+// older while the create's own 100 is the probe's.
+TEST(PlaybackBackendApply, ADllWithOnlyThePendingWordsSplitsAtThePendingCount)
+{
+    for (const bool pendingBeforeCreate : {false, true})
+    {
+        const std::string tag = pendingBeforeCreate ? "pending=1 " : "pending=0 ";
+        Scope scope;
+        SplitScope split;
+        llrpSetGpuReconCreateForTestingFakeErrors(4);
+        if (pendingBeforeCreate)
+            llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "gl_cache:unregister");
+        g_dllCreateNotesCode = pendingBeforeCreate ? 100 : 719;
+        double ms = 0.0;
+        const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+        ASSERT_EQ(0, available);
+        ASSERT_EQ(1, llrpGpuCudaSuppressed());
+        ASSERT_EQ(tag + (pendingBeforeCreate ? "[recon:uncaptured 719 dropped=0][" LLRP_GPU_STAGE_PROBE_CREATE " 100 dropped=0]"
+                                             : "[" LLRP_GPU_STAGE_PROBE_CREATE " 719 dropped=0]"),
+                  tag + stageRecords());
+    }
+}
+
+// The adversary's input through the breaker, literally: clip 1920x1080x14u is open, the store holds one startup-key loss at
+// 1759999940000, the handler's clock reads 1760000000000, the DLL's ring is empty and the probe's create notes its sole 719 in
+// it (no sequence word). The 719 is the probe's own: it books the startup key, meets the earlier startup-key loss and sets the
+// safe start. r7 booked it on the clip key and set none.
+TEST(PlaybackBackendApply, APendingWordOnlyDllsProbeLossBooksTheStartupKey)
+{
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);   // an empty fake ring, and no backend loaded
+    llrpSetGpuReconCreateForTestingFakeErrors(4);
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();                                        // 1760000000000
+    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    g_createNotesCode = 0;
+    llrpSetGpuReconCreateForTesting(createThatNotesInTheDllAndFails);
+    g_dllCreateNotesCode = 719;                                  // the probe's own create queues 719 in the DLL and fails
+    playback_backend::profilingPresetChanged(true);
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    llrpSetGpuReconCreateForTestingFakeErrors(0);
+    g_dllCreateNotesCode = 0;
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(2, (int)keys.size());
+    ASSERT_EQ(2, countOf(keys, startupLossKey()));
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(std::string("unknown"), storedSafeStartClipProfile());
+}
+
+// The pending-count split against the exact sequence oracle, over every ring state (fake mode 4, as
+// TheProbeSplitMatchesTheSequenceOracleOverEveryRingState runs mode 1): `older` code-2 notes before the mark (0..12) and
+// `own` code-3 notes the create queues (0..10). On each point the split (1) never sends an older note out as the probe's,
+// (2) equals the oracle exactly whenever the ring evicts nothing after the mark (min(older, 8) + own <= 8), and (3) otherwise
+// sends out as older exactly the first min(older, 8) survivors, the notes that were pending at the mark or took their places.
+TEST(PlaybackBackendApply, ThePendingCountSplitNeverBooksAnOlderNoteOverEveryRingState)
+{
+    int points = 0;
+    int exactPoints = 0;
+    for (int older = 0; older <= 12; ++older)
+    {
+        for (int own = 0; own <= 10; ++own)
+        {
+            const std::string tag = "older=" + std::to_string(older) + " own=" + std::to_string(own) + " ";
+            Scope scope;
+            SplitScope split;
+            OwnNotesScope ownNotes;
+            llrpSetGpuReconCreateForTestingFakeErrors(4);
+            for (int i = 0; i < older; ++i)
+                llrpFakeGpuBackendNoteCudaErrorForTesting(0, 2, "cudaErrorMemoryAllocation", "render:old");
+            g_dllCreateOwnNotes = own;
+            double ms = 0.0;
+            const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+            const int pendingAtMark = older < 8 ? older : 8;
+            const int held = older + own < 8 ? older + own : 8;
+            const int ownHeld = own < 8 ? own : 8;
+            const int labelledOlder = pendingAtMark < held ? pendingAtMark : held;
+            const unsigned long long drops = older + own > 8 ? (unsigned long long)(older + own - 8) : 0ULL;
+            const bool evictsAfterTheMark = pendingAtMark + own > 8;
+            std::string want;
+            std::string oracle;
+            for (int i = 0; i < held; ++i)
+            {
+                const bool isOwn = i >= held - ownHeld;
+                const std::string dropped = " dropped=" + std::to_string(i == 0 ? drops : 0ULL) + "]";
+                want += std::string("[") + (i >= labelledOlder ? LLRP_GPU_STAGE_PROBE_CREATE : "recon:uncaptured")
+                      + (isOwn ? " 3" : " 2") + dropped;
+                oracle += std::string("[") + (isOwn ? LLRP_GPU_STAGE_PROBE_CREATE : "recon:uncaptured") + (isOwn ? " 3" : " 2")
+                        + dropped;
+            }
+            const std::string records = stageRecords();
+            ASSERT_EQ(tag + "available=0", tag + "available=" + std::to_string(available));
+            int olderBookedAsTheProbes = 0;
+            for (const StageRecord &r : g_stageRecords)
+                if (r.code == 2 && r.stage != "recon:uncaptured") ++olderBookedAsTheProbes;
+            ASSERT_EQ(tag + "older booked as the probe's=0", tag + "older booked as the probe's=" + std::to_string(olderBookedAsTheProbes));   // (1)
+            if (!evictsAfterTheMark)
+            {
+                ASSERT_EQ(tag + oracle, tag + records);   // (2)
+                ++exactPoints;
+            }
+            ASSERT_EQ(tag + want, tag + records);         // (3)
+            ++points;
+        }
+    }
+    ASSERT_EQ(143, points);
+    ASSERT_EQ(49, exactPoints);   // older 0..8 with own <= 8 - older (45), and older 9..12 with own 0 (4)
+}
+
+// r8 (adversary b6832e0f:A3): GpuDeviceLossBreaker::onFault reads the GL identity on the faulting thread at capture
+// (GpuFieldTelemetry::glIdentity, through currentGlIdentity). It took the telemetry state mutex, so the capture waited behind
+// whatever held it, a flush's snapshot included; a try-lock would have blanked the identity instead (b6832e0f:A9). It now
+// reads a snapshot published once. The input: another thread holds the state mutex (the seam stands for the flush) while a
+// reader thread reads the identity. The read completes while the lock is still held. The wait below is only the RED's bound:
+// the old read could not finish until the holder let go, so it is not a timing claim.
+TEST(PlaybackBackendApply, TheGlIdentityReadWaitsOnNoTelemetryLock)
+{
+    std::promise<void> read;
+    std::future<void> readDone = read.get_future();
+    std::thread reader;
+    bool readWhileHeld = false;
+    GpuFieldTelemetry::withStateLockHeldForTesting([&]() {
+        reader = std::thread([&read]() {
+            const GpuFieldTelemetry::GlIdentity id = GpuFieldTelemetry::glIdentity();
+            (void)id;
+            read.set_value();
+        });
+        readWhileHeld = readDone.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    });
+    reader.join();
+    ASSERT_EQ(std::string("read while the telemetry lock was held=1"),
+              std::string("read while the telemetry lock was held=") + (readWhileHeld ? "1" : "0"));
+}
+
+// r8 (adversary 301908d5:A1) TIMING_SWEEP: the loader's export lookups against the probe deadline, swept over every lookup
+// position with a fake clock. The DLL is a real one on the explicit-path route (kernel32.dll: it loads, and it has none of the
+// recon exports, so every lookup runs and nothing is called). The loader's test hook runs just before each lookup's deadline
+// read; at lookup `at` it sets this thread's probe deadline to now, so the clock is past the deadline from that read on. Each
+// point: exactly `at` GetProcAddress calls were made (none after the deadline: r7's sequence lookup and every other one ran
+// with no read of its own), the hook saw every lookup, the probe is refused, the module is abandoned (marked unavailable, never
+// released) and the deadline is cleared again. The control (no deadline) makes all 24 lookups.
+namespace
+{
+int g_lookupDeadlineAt = -1;
+std::vector<std::string> g_lookupNames;
+
+void passTheProbeDeadlineAtOneLookup(const char *name)
+{
+    if ((int)g_lookupNames.size() == g_lookupDeadlineAt)
+        llrpGpuPlaybackReconSetProbeDeadlineForThisThread(llrpGpuPlaybackReconProbeClockNow(), 0);   // the deadline is now
+    g_lookupNames.push_back(name ? std::string(name) : std::string("<null>"));
+}
+
+struct LookupSweepPoint
+{
+    int available = -1;
+    long made = -1;
+    int unavailable = -1;
+    int releases = -1;
+    std::vector<std::string> names;
+};
+
+LookupSweepPoint probeKernel32WithTheDeadlineAt(int at)
+{
+    Scope scope;
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
+    llrpSetGpuReconCreateForTesting(nullptr);
+    const QByteArray systemRoot = qgetenv("SystemRoot");
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_DLL", (systemRoot.isEmpty() ? QByteArray("C:\\Windows") : systemRoot) + "\\System32\\kernel32.dll");
+    g_lookupDeadlineAt = at;
+    g_lookupNames.clear();
+    llrpGpuExportLookupsMadeForTesting(1);
+    const int releasesBefore = llrpGpuExportBackendReleasesForTesting();
+    llrpSetGpuExportLookupHookForTesting(passTheProbeDeadlineAtOneLookup);
+    double ms = 0.0;
+    LookupSweepPoint p;
+    p.available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+    llrpSetGpuExportLookupHookForTesting(nullptr);
+    llrpGpuPlaybackReconSetProbeDeadlineForThisThread(0, 0);   // this thread's deadline: none again
+    p.made = llrpGpuExportLookupsMadeForTesting(1);
+    p.unavailable = llrpGpuExportBackendUnavailableForTesting();
+    p.releases = llrpGpuExportBackendReleasesForTesting() - releasesBefore;
+    p.names = g_lookupNames;
+    g_lookupDeadlineAt = -1;
+    g_lookupNames.clear();
+    llrpResetGpuExportBackendForTesting();
+    return p;
+}
+} // namespace
+
+TEST(PlaybackBackendApply, EveryLoaderLookupStartsBeforeTheDeadlineAcrossEveryLookupPosition)
+{
+    const LookupSweepPoint control = probeKernel32WithTheDeadlineAt(-1);
+    ASSERT_EQ(0, control.available);
+    ASSERT_EQ(24, (int)control.names.size());
+    ASSERT_EQ(24L, control.made);
+    ASSERT_EQ(std::string("igpu_recon_create"), control.names.front());
+    ASSERT_EQ(std::string("igpu_recon_cuda_error_sequence_word"), control.names.back());
+    int points = 0;
+    for (int at = 0; at < (int)control.names.size(); ++at)
+    {
+        const LookupSweepPoint p = probeKernel32WithTheDeadlineAt(at);
+        const std::string tag = "deadline at lookup " + std::to_string(at) + " (" + control.names[at] + ") ";
+        ASSERT_EQ(tag + "lookups made=" + std::to_string(at), tag + "lookups made=" + std::to_string(p.made));
+        ASSERT_EQ(tag + "lookups seen=24", tag + "lookups seen=" + std::to_string(p.names.size()));
+        ASSERT_EQ(tag + "available=0 unavailable=1 releases=0",
+                  tag + "available=" + std::to_string(p.available) + " unavailable=" + std::to_string(p.unavailable)
+                      + " releases=" + std::to_string(p.releases));
+        ++points;
+    }
+    ASSERT_EQ(24, points);
 }
 
 // r6 (adversary 91a3d27e:A2): a channel whose released notes hold drops and no note (one lost note kept before the probe, and

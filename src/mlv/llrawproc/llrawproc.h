@@ -479,7 +479,10 @@ void llrpSetGpuReconEventLogger(llrpGpuReconEventLogger_t logger);
  * and the cleanup of the backend it failed to make) follow as orphans of stage
  * LLRP_GPU_STAGE_PROBE_CREATE, so a listener can tell the probe's own code from
  * an older one by the record alone. r5: the check makes no drain call of its
- * own; a loaded backend's pending codes stay for the next captured call. */
+ * own; a loaded backend's pending codes stay for the next captured call.
+ * r8: a DLL with no sequence word but with its pending words (r5, r6) splits
+ * each channel at its pending count read at the mark: a code is sent as the
+ * probe's only when it was queued behind every code pending then. */
 #define LLRP_GPU_STAGE_PROBE_CREATE "recon:probe_create"
 typedef void (*llrpGpuStageTelemetrySink_t)(const char * stage, int rc, double ms,
                                             int cuda_code, const char * cuda_name,
