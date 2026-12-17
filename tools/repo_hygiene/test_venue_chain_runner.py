@@ -1783,6 +1783,20 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertNotIn("THREW", r.stdout, r.stdout + r.stderr)
         self.assertIn("STALE=NATIVE_TYPE_STALE", r.stdout, r.stdout + r.stderr)
 
+    @requires_windows_pwsh
+    def test_child_write_identity_r11_h2_a_static_mark_naming_another_revision_is_stale(self) -> None:
+        """opus key3 r10 H2: no row fed the NATIVE_TYPE_STALE gate a PUBLIC STATIC SourceSha256 that names ANOTHER revision (an earlier round of this branch compiled
+        first in the same host), so the mutation `$have -ceq $sha` -> `$have` survived every row (r2_a3 and r5_a3 have no mark, r3_a9 an instance mark). Here the
+        stand-in carries a well-formed mark of another revision: the gate names it stale and the held read is the typed FAILED, never a read."""
+        stub = ("Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public const string SourceSha256 = \"" + "0" * 64 + "\"; "
+                "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { b = null; e = null; return 1; } }'; ")
+        cmd = stub + (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; $s = Get-VenueLegSpecNativeStale; "
+                      f"$h = Read-VenueLegSpecBytesHeld -Path '{self.case / 'spec-cwi-r11h2.json'}' -BoundSec 10; \"STALE=$s\"; \"HELD_READ=$($h.state) $($h.error)\"")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120, env=self.env())
+        self.assertIn("STALE=NATIVE_TYPE_STALE", r.stdout, r.stdout + r.stderr)
+        self.assertIn("source sha256 '" + "0" * 64 + "'", r.stdout, "the refusal does not name the other revision's mark")
+        self.assertIn("HELD_READ=FAILED NATIVE_TYPE_STALE", r.stdout, r.stdout + r.stderr)
+
     def test_child_write_identity_r5_a4_the_release_fixture_never_prints_success_after_a_failed_open(self) -> None:
         """adversary dc1a4e68 A4: the r1 A4 row printed OPENED_AFTER after its FileShare.None open even when the open threw (a .NET exception is not terminating in -Command),
         so a hold still live passed it. The open is in a try now; here the same snippet against a file another handle holds prints STILL_HELD, never the marker."""
