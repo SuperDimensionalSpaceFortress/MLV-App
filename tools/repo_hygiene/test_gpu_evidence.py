@@ -1225,16 +1225,41 @@ Add-Content "$PSScriptRoot/calls" $Id
                 read_tags(dng, expected_compression=7)
             with self.assertRaisesRegex(ValueError, 'unexpected DNG width'):
                 read_tags(dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)
-            # Valid lossless JPEG strip extending past 65536 bytes is accepted
+            # Valid lossless JPEG strip extending past 65536 bytes is accepted; FF D8 00 00 FF D9 and duplicate width rejected
+            bad_lj92 = root / 'bad_lj92.dng'
+            bad_buf = bytearray(206)
+            bad_buf[:200] = buf[:200]
+            struct.pack_into('<I', bad_buf, 10 + 12 * 5 + 8, 6)
+            bad_buf[200:206] = b'\xff\xd8\x00\x00\xff\xd9'
+            bad_lj92.write_bytes(bad_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_dng = root / 'big_lj92.dng'
             big_cnt = 70000
             big_buf = bytearray(200 + big_cnt)
             big_buf[:200] = buf[:200]
             struct.pack_into('<I', big_buf, 10 + 12 * 5 + 8, big_cnt)
-            big_buf[200:202] = b'\xff\xd8'
+            sof3 = struct.pack('>BHHBBBBB', 16, 1536, 960, 2, 0, 0x11, 0, 1)
+            sos = b'\x02\x00\x00\x01\x10\x01\x00\x00'
+            lj92_hdr = b'\xff\xd8\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos
+            big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
             big_buf[200 + big_cnt - 2:200 + big_cnt] = b'\xff\xd9'
             big_dng.write_bytes(big_buf)
             self.assertEqual(len(read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)), 3)
+            dup_dng = root / 'dup_width.dng'
+            dup_entries = [(256, 4, 1, 1), (256, 4, 1, 1920), (257, 4, 1, 1536), (258, 3, 1, 16), (259, 3, 1, 7),
+                           (273, 4, 1, 220), (279, 4, 1, big_cnt), (50718, 5, 2, 132), (50728, 5, 3, 148), (50730, 10, 1, 172)]
+            dup_buf = bytearray(220 + big_cnt)
+            struct.pack_into('<4sIH', dup_buf, 0, b'II*\x00', 8, len(dup_entries))
+            for idx, (tag, kind, cnt, val) in enumerate(dup_entries):
+                struct.pack_into('<HHII', dup_buf, 10 + 12 * idx, tag, kind, cnt, val)
+            for off in (132, 140, 148, 156, 164, 172):
+                struct.pack_into('<ii', dup_buf, off, 1, 2)
+            dup_buf[220:220 + len(lj92_hdr)] = lj92_hdr
+            dup_buf[220 + big_cnt - 2:220 + big_cnt] = b'\xff\xd9'
+            dup_dng.write_bytes(dup_buf)
+            with self.assertRaisesRegex(ValueError, 'duplicate DNG image width'):
+                read_tags(dup_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             # 4. DEVICE NVIDIA-compatible, stage > seq*1000, and MLVApp.exe pin mismatch rejected
             log, pins = trial_log()
             with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):
