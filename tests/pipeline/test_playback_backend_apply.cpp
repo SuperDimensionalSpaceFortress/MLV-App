@@ -53,6 +53,9 @@ extern "C" int llrpGpuExportBackendUnavailableForTesting(void);
 extern "C" int llrpSetGpuReconDestroyForTesting(void (*destroy)(void *backend));   // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5
 extern "C" void llrpFakeGpuBackendNoteCudaErrorForTesting(int channel, int cuda_code, const char *name, const char *site);
 extern "C" long llrpFakeGpuBackendCudaErrorsPendingForTesting(int channel, unsigned long long *dropped_total);
+extern "C" int llrpSetGpuReconCreateForTestingFakeErrors(int on);                              // r5 pass 1 (c32d2535:A3)
+extern "C" int llrpFailProbeSplitAllocForTesting(int on);                                       // r5 pass 1 (c32d2535:A1)
+extern "C" int llrpNoteReleasedCudaDropsForTesting(int channel, unsigned long long dropped);    // r5 pass 1 (c32d2535:A2)
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -4231,6 +4234,185 @@ TEST(PlaybackBackendApply, TheProbesCheckMakesNoDrainCallOfItsOwn)
     ASSERT_EQ(1, preuploadPending);
     ASSERT_TRUE(deliveredByTheProbe.empty());
     ASSERT_EQ(2, teardownEmitted);
+}
+
+// r5 pass 1 (adversary c32d2535:A1, A2, A3): the split at the probe's mark loses nothing, keeps every drop, and counts the
+// DLL's notes pending before the create as older. Each test drives the probe's guarded check directly with a recording sink.
+namespace
+{
+struct StageRecord
+{
+    std::string stage;
+    int code;
+    unsigned long long dropped;
+};
+std::vector<StageRecord> g_stageRecords;
+
+void recordingStageSink(const char *stage, int, double, int cudaCode, const char *, const char *, const char *,
+                        unsigned long long dropped, double)
+{
+    g_stageRecords.push_back(StageRecord{stage ? std::string(stage) : std::string("<null>"), cudaCode, dropped});
+}
+
+std::string stageRecords()
+{
+    std::string out;
+    for (const StageRecord &r : g_stageRecords)
+        out += "[" + r.stage + " " + std::to_string(r.code) + " dropped=" + std::to_string(r.dropped) + "]";
+    return out;
+}
+
+int g_dllCreateNotesCode = 0;
+unsigned long long g_createDrops = 0;
+
+// The probe's create fails. It notes g_dllCreateNotesCode in the DLL's own ring (the fake's, wired by
+// llrpSetGpuReconCreateForTestingFakeErrors), or g_createNotesCode straight into the released notes, or reports
+// g_createDrops lost notes; each only when non-zero.
+void *createThatNotesInTheDllAndFails(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    if (g_dllCreateNotesCode != 0)
+        llrpFakeGpuBackendNoteCudaErrorForTesting(0, g_dllCreateNotesCode, "cudaErrorFromCreate", "create:device_count");
+    if (g_createNotesCode != 0) llrpNoteReleasedCudaErrorForTesting(0, g_createNotesCode);
+    if (g_createDrops != 0) llrpNoteReleasedCudaDropsForTesting(0, g_createDrops);
+    return nullptr;
+}
+
+// Declared after Scope, so it is torn down first.
+struct SplitScope
+{
+    llrpGpuStageTelemetrySink_t previousSink = nullptr;
+    SplitScope()
+    {
+        previousSink = llrpGetGpuStageTelemetrySinkForTesting();
+        llrpInstallFakeGpuPlaybackReconBackendForTesting(0);   // an empty fake ring, and no backend loaded
+        llrpNoteReleasedCudaErrorForTesting(-1, 0);
+        llrpSetGpuDeviceLossClassifier(&GpuDeviceLossBreaker::classifyDeviceLossCodeForBackend);
+        llrpSetGpuStageTelemetrySink(&recordingStageSink);
+        g_stageRecords.clear();
+        g_createdNames.clear();
+        g_createNotesCode = 0;
+        g_dllCreateNotesCode = 0;
+        g_createDrops = 0;
+        llrpSetGpuReconCreateForTesting(createThatNotesInTheDllAndFails);
+    }
+    ~SplitScope()
+    {
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        llrpSetGpuReconCreateForTestingFakeErrors(0);
+        llrpFailProbeSplitAllocForTesting(0);
+        llrpSetGpuStageTelemetrySink(previousSink);
+        llrpSetGpuDeviceLossClassifier(nullptr);
+        llrpNoteReleasedCudaErrorForTesting(-1, 0);
+        llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
+        llrpSetGpuCudaSuppressed(0);
+        g_stageRecords.clear();
+        g_createdNames.clear();
+        g_createNotesCode = 0;
+        g_dllCreateNotesCode = 0;
+        g_createDrops = 0;
+    }
+};
+} // namespace
+
+// A1: the probe's own create notes 719 and the copy of its share cannot be allocated. The loss is still scanned before the
+// unlock (CUDA suppressed) and delivered after it, in the older share; r5's first split freed it and counted it as a drop.
+TEST(PlaybackBackendApply, AProbeSplitThatCannotAllocateStillScansAndDeliversTheLoss)
+{
+    Scope scope;
+    SplitScope split;
+    g_createNotesCode = 719;
+    llrpFailProbeSplitAllocForTesting(1);
+    double ms = 0.0;
+    const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+    const int suppressed = llrpGpuCudaSuppressed();
+    const std::string records = stageRecords();
+    ASSERT_EQ(0, available);
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_EQ(1, suppressed);
+    ASSERT_EQ(std::string("[recon:uncaptured 719 dropped=0]"), records);
+}
+
+// A2: an older render note (code 2, no drops) is kept before the probe; the probe's create keeps no note but reports one lost
+// note. The drop rides on the channel's first emitted note, as the base reported it, never lost with an empty share. The
+// mirror (the older share holds only drops, the probe's own a note) carries them on the probe's note.
+TEST(PlaybackBackendApply, AProbeSplitKeepsEveryDropOnTheChannelsFirstNote)
+{
+    for (const bool olderHasTheNote : {true, false})
+    {
+        Scope scope;
+        SplitScope split;
+        if (olderHasTheNote)
+        {
+            llrpNoteReleasedCudaErrorForTesting(0, 2);   // kept before the probe: cudaErrorMemoryAllocation, not a loss
+            g_createDrops = 1;
+        }
+        else
+        {
+            llrpNoteReleasedCudaDropsForTesting(0, 1);   // kept before the probe: one lost note
+            g_createNotesCode = 2;
+        }
+        double ms = 0.0;
+        const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+        ASSERT_EQ(0, available);
+        ASSERT_EQ(std::string(olderHasTheNote ? "[recon:uncaptured 2 dropped=1]" : "[" LLRP_GPU_STAGE_PROBE_CREATE " 2 dropped=1]"),
+                  stageRecords());
+    }
+}
+
+// A3: a freshly loaded DLL already holds a 719 on its render channel before the probe's create (its pending word reads 1);
+// the create fails and notes nothing. The release drains that 719 after the mark, but it is older than the create: it goes
+// out as "recon:uncaptured", never as the probe's own. The control: the create itself notes the 719 in the DLL's ring, and
+// that one is the probe's.
+TEST(PlaybackBackendApply, ADllNotePendingBeforeTheProbesCreateIsNotTheProbes)
+{
+    for (const bool pendingBeforeCreate : {true, false})
+    {
+        Scope scope;
+        SplitScope split;
+        llrpSetGpuReconCreateForTestingFakeErrors(1);
+        if (pendingBeforeCreate)
+            llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "bootstrap:probe");
+        else
+            g_dllCreateNotesCode = 719;
+        double ms = 0.0;
+        const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+        const std::string records = stageRecords();
+        const long leftInTheRing = llrpFakeGpuBackendCudaErrorsPendingForTesting(0, nullptr);
+        ASSERT_EQ(0, available);
+        ASSERT_EQ(1, llrpGpuCudaSuppressed());
+        ASSERT_EQ(0, leftInTheRing);   // the release drained the DLL's ring
+        ASSERT_EQ(std::string(pendingBeforeCreate ? "[recon:uncaptured 719 dropped=0]"
+                                                  : "[" LLRP_GPU_STAGE_PROBE_CREATE " 719 dropped=0]"),
+                  records);
+    }
+}
+
+// r5 pass 1 (adversary c32d2535:A4): the capture's GL identity and clip are a pair the process held at one instant. Clip A is
+// open with no GL surface; while the render worker's capture reads the (absent) GL identity, the GUI opens clip B. The loss
+// keeps no clip (unknown), never B with a GL identity B was never open under; before r5 it stored ";;3840x2160x12c".
+TEST(PlaybackBackendApply, AClipOpenedDuringTheCapturesGlReadLeavesTheClipUnknown)
+{
+    static std::atomic<bool> openClipBDuringTheRead{false};
+    Scope scope;
+    BreakerScope breaker;
+    breaker.stop();
+    GpuDeviceLossBreaker::installForTesting([]() { return std::vector<Card>(); }, []() {
+        if (openClipBDuringTheRead.exchange(false)) GpuDeviceLossBreaker::noteClipOpened(3840, 2160, 12, true);
+        return GpuFieldTelemetry::GlIdentity();   // no GL surface when the worker reads it
+    });
+    pinTheHandlerClock();
+    seedEarlierLosses({});
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);   // clip A
+    openClipBDuringTheRead.store(true);
+    loseTheDeviceOnARenderWorker();
+    openClipBDuringTheRead.store(false);
+    QCoreApplication::processEvents();
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(1, (int)keys.size());
+    ASSERT_EQ(GpuDeviceLossBreakerCore::profileKey("", "", 0, 0, 0, false), keys.back());
+    ASSERT_EQ(0, countOf(keys, GpuDeviceLossBreakerCore::profileKey("", "", 3840, 2160, 12, true)));
 }
 
 // r4 (adversary 02665260:A5, siblings installForTesting and installWithCardInventoryForTesting): a reset and a reinstall start a

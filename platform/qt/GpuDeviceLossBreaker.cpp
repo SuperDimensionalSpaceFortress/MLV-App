@@ -60,7 +60,7 @@ struct ClipProfile
     bool compressed = false;
 };
 /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: the open clip's profile, packed so onFault can read it on any thread (packClip).
- * Stored by noteClipOpened on the GUI thread. 0 = no clip. */
+ * Stored by noteClipOpened on the GUI thread. Bit 63 clear = no clip (bits 57-62: r5's open count). */
 std::atomic<unsigned long long> g_clipPacked{0};
 
 /* bit 63 valid, bits 56 compressed, 32-55 width, 8-31 height, 0-7 bits per pixel. 0 (no clip) for a profile that does not
@@ -350,8 +350,14 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     LossCapture capture;
     if (!startupKey)
     {
+        // r5 pass 1 (adversary c32d2535:A4): a pair the process held at one instant. The clip word (its change count rides in
+        // bits 57-62, see noteClipOpened) is read before and after the GL read: unchanged, the clip was open throughout and the
+        // GL identity read is its partner; changed (a clip opened during the read), the clip is unknown, never one that opened
+        // after a GL identity it never had.
+        const unsigned long long clipBefore = g_clipPacked.load();
         capture.gl = currentGlIdentity();
-        capture.clip = g_clipPacked.load();
+        const unsigned long long clipAfter = g_clipPacked.load();
+        capture.clip = clipBefore == clipAfter ? clipBefore : 0ULL;
     }
     g_lossCapture = capture;
     // PLAYBACK-BACKEND-SETTING-UI-1 r4: the startup probe runs before main() constructs the application; its loss stays
@@ -368,7 +374,11 @@ void deliverPendingSessionLoss()
 void noteClipOpened(int width, int height, int bitsPerPixel, bool compressed)
 {
     if (!g_installed) return;
-    g_clipPacked.store(packClip(width, height, bitsPerPixel, compressed));
+    // r5 pass 1 (adversary c32d2535:A4): every open also bumps a 6-bit change count in bits 57-62 (unpackClip ignores them), so
+    // onFault sees an open during its GL read even when the same profile opens again. Only this GUI-thread path and
+    // resetForTesting store the word.
+    const unsigned long long opens = (((g_clipPacked.load() >> 57) & 0x3FULL) + 1ULL) & 0x3FULL;
+    g_clipPacked.store(packClip(width, height, bitsPerPixel, compressed) | (opens << 57));
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     if (!settings->value(QString::fromLatin1(core::kKeySafeStartEnabled), false).toBool()) return;
     clearSafeStartIfIdentityChanged(*settings);
