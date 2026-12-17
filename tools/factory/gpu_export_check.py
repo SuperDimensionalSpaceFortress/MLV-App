@@ -18,7 +18,10 @@ def require(ok, reason):
 
 
 def digest(path):
-    with Path(path).open('rb') as f:
+    p = Path(path)
+    if p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400):
+        raise ValueError('reparse point: ' + str(p))
+    with p.open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
@@ -316,7 +319,10 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
 
 def read_tags_and_digest(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
     """Read tags and compute SHA-256 from one atomic in-memory read of a DNG."""
-    raw = Path(path).read_bytes()
+    p = Path(path)
+    if p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400):
+        raise ValueError('reparse point: ' + str(p))
+    raw = p.read_bytes()
     return (
         read_tags(
             raw,

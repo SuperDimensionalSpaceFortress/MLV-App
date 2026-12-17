@@ -116,6 +116,7 @@ def _read_verified(path, expected_sha256):
 
 
 def fixture(folder, binding, attempt=None):
+    _reject_reparse_point(folder, folder / 'matrix.json')
     data = json.loads((folder / 'matrix.json').read_text())
     expected_id = dict(source=binding['source'], exe=binding['exe'],
                        dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper())
@@ -135,6 +136,9 @@ def fixture(folder, binding, attempt=None):
         profile = folder / (name + '.json')
         log = folder / (name + '.log')
         receipt = folder / (name + '.marxml')
+        _reject_reparse_point(folder, profile)
+        _reject_reparse_point(folder, log)
+        _reject_reparse_point(folder, receipt)
         method, codec, mode, arm = name.split('-')
         profile_raw = _read_verified(profile, row['profile'])
         log_raw = _read_verified(log, row['log'])
@@ -153,8 +157,12 @@ def fixture(folder, binding, attempt=None):
         profile_ok(json.loads(profile_raw.decode('utf-8')), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
         dng_dir = folder / name / 'input'
+        if dng_dir.exists() or dng_dir.is_symlink():
+            _reject_reparse_point(folder, dng_dir)
         dngs = sorted(dng_dir.glob('*.dng')) if dng_dir.is_dir() else []
         require(len(dngs) == 16, 'files')
+        for p in dngs:
+            _reject_reparse_point(folder, p)
         expected_comp = 1 if codec == 'uncompressed' else 7
         parsed_dngs = [read_tags_and_digest(p, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for p in dngs]
         require([h for _, h in parsed_dngs] == row['hashes'], 'files')
@@ -363,6 +371,8 @@ def _is_occupied_dir(folder):
 def check_modules(folder, binding, plan, row):
     # Called only after check_preview has limited scale and mode to the known grid.
     prefix = folder / f"preview-{row['scale']}-{row['mode']}"
+    _reject_reparse_point(folder, prefix.with_suffix('.modules.json'))
+    _reject_reparse_point(folder, prefix.with_suffix('.receipt.json'))
     modules = json.loads(prefix.with_suffix('.modules.json').read_text(encoding='utf-8-sig'))
     gui = json.loads(prefix.with_suffix('.receipt.json').read_text(encoding='utf-8-sig'))
     process = gui['process']
@@ -406,6 +416,7 @@ def check_modules(folder, binding, plan, row):
         if isinstance(capture.get('outputPath'), str) and capture['outputPath']:
             out_path = Path(capture['outputPath'])
             require(out_path.is_file(), 'missing preview screenshot file')
+            _reject_reparse_point(folder if folder in out_path.parents else out_path, out_path)
             raw_png = out_path.read_bytes()
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
@@ -486,6 +497,8 @@ def check_modules(folder, binding, plan, row):
 def build_identity(plan, folder, archive):
     """Read the compiler and CUDA builder receipts independently of the run."""
     app, pair = folder / 'build-manifest.json', folder / 'recon-manifest.json'
+    _reject_reparse_point(folder, app)
+    _reject_reparse_point(folder, pair)
     build = json.loads(app.read_text(encoding='utf-8-sig'))
     cuda = json.loads(pair.read_text(encoding='utf-8-sig'))
     source = plan['source']

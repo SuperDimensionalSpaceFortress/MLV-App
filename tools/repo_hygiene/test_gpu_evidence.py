@@ -1626,3 +1626,27 @@ Add-Content "$PSScriptRoot/calls" $Id
                     self.assertEqual(gate.work(state), [])
                 return
             self.assertEqual(gate.work(state), [])
+
+    def test_fixture_and_digest_reject_symlink_leaf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'attempt'
+            folder.mkdir()
+            ext = root / 'ext.json'
+            ext.write_text('{}', encoding='utf-8')
+            mat = folder / 'matrix.json'
+            try:
+                os.symlink(ext, mat)
+            except OSError:
+                mat.write_text('{}', encoding='utf-8')
+                with unittest.mock.patch.object(Path, 'is_symlink', autospec=True,
+                                                side_effect=lambda self: self == mat):
+                    with self.assertRaisesRegex(ValueError, 'reparse point'):
+                        gate.fixture(folder, dict(source=SHA, exe=HEX, dll=HEX, host='bachelor'))
+                    with self.assertRaisesRegex(ValueError, 'reparse point'):
+                        gate.digest(mat)
+                return
+            with self.assertRaisesRegex(ValueError, 'reparse point'):
+                gate.fixture(folder, dict(source=SHA, exe=HEX, dll=HEX, host='bachelor'))
+            with self.assertRaisesRegex(ValueError, 'reparse point'):
+                gate.digest(mat)
