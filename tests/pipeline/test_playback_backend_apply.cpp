@@ -55,6 +55,7 @@ extern "C" void llrpFakeGpuBackendNoteCudaErrorForTesting(int channel, int cuda_
 extern "C" long llrpFakeGpuBackendCudaErrorsPendingForTesting(int channel, unsigned long long *dropped_total);
 extern "C" int llrpSetGpuReconCreateForTestingFakeErrors(int mode);   // r5 pass 1 (c32d2535:A3), pass 2 (69460492:A2)
 extern "C" int llrpNoteReleasedCudaDropsForTesting(int channel, unsigned long long dropped);    // r5 pass 1 (c32d2535:A2)
+extern "C" long llrpFakeGpuBackendLockedErrorCallsForTesting(int reset);                       // r7 (4b0306a5:A1)
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -4353,7 +4354,8 @@ TEST(PlaybackBackendApply, ARingEvictionDuringTheProbesCreateKeepsTheProbesOwnCo
 // 69460492:A2: a DLL with the drain and take exports but no note count at the mark cannot show which of its notes the create
 // made: its 719 kept from before the create and the create's own 100 both go out as older, never the 719 on the startup key.
 // The base emitted both as ordinary orphans too. r6 (11788aac:A1): the split reads each note's sequence number against the
-// one the mark read from igpu_recon_last_cuda_error, so the DLL this stands for has no last-error export (fake mode 3).
+// one the mark read, so the DLL this stands for gives the mark no note count (fake mode 3: r7, no sequence word, as every
+// DLL built before r7).
 TEST(PlaybackBackendApply, ADllWithNoNoteCountAtTheMarkBooksNoNoteAsTheProbes)
 {
     Scope scope;
@@ -4424,7 +4426,7 @@ TEST(PlaybackBackendApply, ADllNotePendingBeforeTheProbesCreateIsNotTheProbes)
 }
 
 // r6 (adversary 11788aac:A1): the split no longer counts the older notes from the pending word less the drops. Every note the
-// DLL queues carries its sequence number, and the mark reads the newest one (igpu_recon_last_cuda_error), so a note is the
+// DLL queues carries its sequence number, and the mark reads the newest one (r7: the DLL's sequence word), so a note is the
 // probe's exactly when its number is past the mark's, whatever the ring evicted or had already dropped.
 namespace
 {
@@ -4552,7 +4554,7 @@ TEST(PlaybackBackendApply, TheProbeSplitMatchesTheSequenceOracleOverEveryRingSta
     ASSERT_EQ(143, points);
 }
 
-// The mark's note count, not the pending word, makes the split: a DLL with take, drain and the last-error export but no
+// The mark's note count, not the pending word, makes the split: a DLL with take, drain and the sequence word but no
 // pending word (fake mode 2, as an r4 DLL) splits the same way. Its 719 queued before the create is older and the create's
 // own 100 is the probe's. Before r6 a DLL with no pending word sent both out as older.
 TEST(PlaybackBackendApply, ADllWithNoPendingWordStillSplitsByTheNoteCount)
@@ -4567,6 +4569,50 @@ TEST(PlaybackBackendApply, ADllWithNoPendingWordStillSplitsByTheNoteCount)
     ASSERT_EQ(0, available);
     ASSERT_EQ(1, llrpGpuCudaSuppressed());
     ASSERT_EQ(std::string("[recon:uncaptured 719 dropped=0][" LLRP_GPU_STAGE_PROBE_CREATE " 100 dropped=0]"), stageRecords());
+}
+
+// r7 (adversary 4b0306a5:A1): the mark reads the DLL's newest note number with one atomic load of its sequence word. r6 read
+// it with igpu_recon_last_cuda_error, a call the DLL serves under its error slot's mutex (untimed), made between the loader's
+// last deadline read and the probe's create: a slot held by a note in progress, or a pause there, ran the probe past its
+// deadline before the create, and the loader then abandoned the create. The fake counts its locked error-export calls (take,
+// drain, and r6's last-error); the create records the count it finds. None is made before the create, with or without the
+// pending word (modes 1 and 2), and the split still sends the older 719 out as older and the create's own 100 as the probe's.
+// The control: the release after the failed create drains the DLL's ring, a locked call the count does see.
+namespace
+{
+long g_lockedErrorCallsAtCreate = -1;
+
+void *createThatCountsLockedErrorCallsAndFails(const char *backendName)
+{
+    g_lockedErrorCallsAtCreate = llrpFakeGpuBackendLockedErrorCallsForTesting(0);
+    return createThatNotesInTheDllAndFails(backendName);
+}
+} // namespace
+
+TEST(PlaybackBackendApply, TheProbesMarkMakesNoLockedDllCallBeforeItsCreate)
+{
+    for (const int mode : {1, 2})
+    {
+        const std::string tag = "mode=" + std::to_string(mode) + " ";
+        Scope scope;
+        SplitScope split;
+        llrpSetGpuReconCreateForTestingFakeErrors(mode);
+        llrpSetGpuReconCreateForTesting(createThatCountsLockedErrorCallsAndFails);
+        llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "gl_cache:unregister");
+        g_dllCreateNotesCode = 100;
+        g_lockedErrorCallsAtCreate = -1;
+        llrpFakeGpuBackendLockedErrorCallsForTesting(1);
+        double ms = 0.0;
+        const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+        const long lockedAfter = llrpFakeGpuBackendLockedErrorCallsForTesting(1);
+        ASSERT_EQ(tag + "locked calls before the create=0",
+                  tag + "locked calls before the create=" + std::to_string(g_lockedErrorCallsAtCreate));
+        ASSERT_EQ(0, available);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_EQ(tag + "[recon:uncaptured 719 dropped=0][" LLRP_GPU_STAGE_PROBE_CREATE " 100 dropped=0]",
+                  tag + stageRecords());
+        ASSERT_TRUE(lockedAfter > 0);
+    }
 }
 
 // r6 (adversary 91a3d27e:A2): a channel whose released notes hold drops and no note (one lost note kept before the probe, and

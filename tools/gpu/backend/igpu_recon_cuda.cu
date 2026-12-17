@@ -2842,6 +2842,13 @@ const volatile long* igpu_recon_cuda_error_pending_word(int channel)
     return igpu_cuda_error_slot::pending_word(channel);
 }
 
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7: no lock, no CUDA call. */
+IGPU_API
+const volatile unsigned long long* igpu_recon_cuda_error_sequence_word(void)
+{
+    return igpu_cuda_error_slot::sequence_word();
+}
+
 IGPU_API
 int igpu_recon_last_device_output(igpu_recon_backend* b,
                                   const uint16_t** device_bayer16,

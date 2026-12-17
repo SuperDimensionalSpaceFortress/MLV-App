@@ -1428,6 +1428,56 @@ TEST(GpuFieldTelemetry, CapturesDrainEveryNoteAndOrphansAtEntry)
     ASSERT_EQ(0, d.value(QStringLiteral("dropped")).toInt());
 }
 
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 (adversary 4b0306a5:A1): the slot's sequence word is the count of the newest
+// note on either channel, read with no lock: after each note it equals that note's own count (what drain hands out) and the
+// last-error copy's; a drain, a take and a ring eviction leave it alone. The recon DLL exports its address, and llrawproc
+// fetches it with the pending words (gated like them) and reads it at the probe's mark with one atomic load, never through
+// igpu_recon_last_cuda_error, which takes the slot's mutex.
+TEST(GpuFieldTelemetry, TheSequenceWordIsTheNewestNotesCountWithNoLock)
+{
+    igpu_cuda_error_t out[IGPU_CUDA_ERROR_PENDING_MAX];
+    unsigned long long dropped = 0;
+    igpu_cuda_error_slot::drain(IGPU_CUDA_ERROR_CHANNEL_RENDER, out, IGPU_CUDA_ERROR_PENDING_MAX, &dropped);
+    igpu_cuda_error_slot::drain(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD, out, IGPU_CUDA_ERROR_PENDING_MAX, &dropped);
+    const volatile unsigned long long * const word = igpu_cuda_error_slot::sequence_word();
+    ASSERT_TRUE(word != nullptr);
+    ASSERT_TRUE(word == igpu_cuda_error_slot::sequence_word());   // stable address
+    const auto seq = [word]() -> unsigned long long { return *word; };
+    igpu_cuda_error_t last;
+    for (int i = 0; i < IGPU_CUDA_ERROR_PENDING_MAX + 6; ++i)    // 10 render notes: the render ring evicts two
+    {
+        const char * site = (i % 3 == 2) ? "preupload:h2d" : "render:run";
+        const unsigned long long before = seq();
+        igpu_cuda_error_slot::note(700 + i, "cudaErrorTest", site);
+        const unsigned long long after = seq();
+        ASSERT_EQ(before + 1, after);
+        ASSERT_EQ(0, igpu_cuda_error_slot::copy_last(&last));
+        ASSERT_EQ(last.count, after);
+    }
+    const unsigned long long newest = seq();
+    const int n = igpu_cuda_error_slot::drain(IGPU_CUDA_ERROR_CHANNEL_RENDER, out, IGPU_CUDA_ERROR_PENDING_MAX, &dropped);
+    ASSERT_EQ(IGPU_CUDA_ERROR_PENDING_MAX, n);
+    ASSERT_EQ(2ull, dropped);
+    ASSERT_EQ(newest, out[n - 1].count);                          // the newest render note carries the word's value
+    ASSERT_EQ(newest, seq());
+    ASSERT_EQ(0, igpu_cuda_error_slot::take(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD, &last));
+    ASSERT_EQ(newest, seq());
+    igpu_cuda_error_slot::drain(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD, out, IGPU_CUDA_ERROR_PENDING_MAX, &dropped);
+    ASSERT_EQ(newest, seq());
+
+    const QString header = readRepoFile(QStringLiteral("tools/gpu/igpu_cuda_error.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("const volatile unsigned long long * igpu_recon_cuda_error_sequence_word(void);")));
+    const QString def = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.def"));
+    ASSERT_TRUE(def.contains(QStringLiteral("    igpu_recon_cuda_error_sequence_word\n")));
+    const QString recon = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.cu"));
+    ASSERT_TRUE(recon.contains(QStringLiteral("    return igpu_cuda_error_slot::sequence_word();\n}")));
+    const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
+    ASSERT_TRUE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\")")));
+    ASSERT_FALSE(llrawproc.contains(QStringLiteral("GetProcAddress(g->dll, \"igpu_recon_last_cuda_error\")")));
+    ASSERT_TRUE(llrawproc.contains(QStringLiteral(
+        "            b->seq = __atomic_load_n(g->cuda_error_sequence, __ATOMIC_ACQUIRE);\n")));
+}
+
 // r6 B1/B2 wiring (sol r5 blockers): the AMaZE DLL exports the r5 drain and pending word over the
 // same slot; GpuDebayer resolves both, enters each of the 4 AMaZE runs (one relaxed load, orphans
 // drained) before its backend call and drains every code of a failed call; both GL resets drain
