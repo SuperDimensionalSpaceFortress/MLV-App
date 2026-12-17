@@ -7569,7 +7569,12 @@ exit 0
         body = text[text.index("function Get-DvLegSetPlan {"):]
         body = body[:body.index("\nfunction ")]
         self.assertNotIn("[Math]::Max(1.0,", body)
-        self.assertIn("Get-DvLegSetPlanWaitSliceMs", body)
+        # (r7, adversary 663fdb9b A5: both waits go through Wait-DvLegSetPlanGateSlice, which takes its slice from Get-DvLegSetPlanWaitSliceMs)
+        self.assertIn("Wait-DvLegSetPlanGateSlice", body)
+        waiter = text[text.index("function Wait-DvLegSetPlanGateSlice {"):]
+        waiter = waiter[:waiter.index("\nfunction ")]
+        self.assertIn("Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate)", waiter)
+        self.assertNotIn("[Math]::Max(1.0,", waiter)
         script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
                   "& (Get-Module DualVenueRunner) { (@(0.0, 0.25, 0.999, 1.0, 1.5, 49.9, 50.0, 70.0) | ForEach-Object { Get-DvLegSetPlanWaitSliceMs -LeftMs $_ }) -join ',' }")
         proc = run_pwsh(["-Command", script], timeout=120)
@@ -8167,8 +8172,9 @@ exit 0
                 body = ("function Invoke-DvLegSetPlanWorker { param($LegSetPath, $Repeats, $Backend, $Gate) $A = " + self.R6_CELL_A + "; $B = " + self.R6_CELL_B + "\n"
                         "  function W($c, $s, $r) { $o = $c | Select-Object *; $o | Add-Member -NotePropertyName seq -NotePropertyValue ([int]$s); $o | Add-Member -NotePropertyName repeat -NotePropertyValue ([int]$r); $o }\n"
                         f"  [pscustomobject]@{{ plan = [pscustomobject]@{{ legSet = 'display-matrix'; card = 'DVE-1'; clipId = 'M16-1243'; repeats = [int]{repeats}; cells = {cells}; plan = {walk} }}; error = $null }} }}")
+                # (r7, adversary 663fdb9b A6: the request names the repeats its reply carries, or the reply is for another request)
                 script = (host_preload(dv) + f"Import-Module '{mod}' -Force\n[IO.File]::WriteAllText('{mod}','{body.replace(chr(39), chr(39) * 2)}')\n"
-                          f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60; 'planned ' + @($p.plan).Count }} catch {{ $_.Exception.Message }}")
+                          f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Repeats {repeats} -Backend cpu -ReadCapSec 60; 'planned ' + @($p.plan).Count }} catch {{ $_.Exception.Message }}")
                 proc = run_pwsh(["-Command", script], timeout=180)
                 out = proc.stdout.strip()
                 if ok:
