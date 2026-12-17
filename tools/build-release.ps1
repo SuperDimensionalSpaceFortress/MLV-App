@@ -174,26 +174,45 @@ public static class MLVBuildReleaseFinalPath {
     $destBytes = [Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant())
     $destHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($destBytes)).Replace('-', '').Substring(0, 16)
     $mutex = $null
-    try {
-        $mutex = New-Object System.Threading.Mutex($false, "Global\MLVAppBuildRelease-$destHash")
-    } catch [System.UnauthorizedAccessException] {
-        $mutex = New-Object System.Threading.Mutex($false, "Local\MLVAppBuildRelease-$destHash")
-    }
+    $lockStream = $null
     $held = $false
     try {
-        $held = $mutex.WaitOne([TimeSpan]::FromMinutes(10))
-    } catch [System.Threading.AbandonedMutexException] {
-        $held = $true
+        $mutex = New-Object System.Threading.Mutex($false, "Global\MLVAppBuildRelease-$destHash")
+        try {
+            $held = $mutex.WaitOne([TimeSpan]::FromMinutes(10))
+        } catch [System.Threading.AbandonedMutexException] {
+            $held = $true
+        }
+    } catch [System.UnauthorizedAccessException] {
+        $lockParent = [IO.Path]::GetDirectoryName($full)
+        if (-not $lockParent) { $lockParent = $full }
+        if (-not (Test-Path -LiteralPath $lockParent)) { New-Item -ItemType Directory -Force -Path $lockParent | Out-Null }
+        $lockPath = [IO.Path]::Combine($lockParent, ".MLVAppBuildRelease-$destHash.lock")
+        $deadline = [DateTime]::UtcNow.AddMinutes(10)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            try {
+                $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                $held = $true
+                break
+            } catch [IO.IOException] {
+                Start-Sleep -Milliseconds 200
+            }
+        }
     }
     return [pscustomobject]@{
-        mutex = $mutex
-        held  = $held
+        mutex  = $mutex
+        stream = $lockStream
+        held   = $held
     }
 }
 
 function Exit-BuildPackageLock {
     param($LockState)
-    if ($null -eq $LockState -or $null -eq $LockState.mutex) { return }
+    if ($null -eq $LockState) { return }
+    if ($null -ne $LockState.stream) {
+        try { $LockState.stream.Dispose() } catch {}
+    }
+    if ($null -eq $LockState.mutex) { return }
     if ($LockState.held) {
         try { $LockState.mutex.ReleaseMutex() } catch {}
         $LockState.held = $false
