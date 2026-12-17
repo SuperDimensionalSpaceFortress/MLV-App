@@ -152,9 +152,13 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     require(seg_len >= 2 and pos + seg_len <= limit, 'invalid lossless JPEG DNG strip')
                     if marker == 0xC3:
                         require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
+                        precision = hdr[pos + 2]
                         sof_h, sof_w = struct.unpack_from('>HH', hdr, pos + 3)
                         comps = hdr[pos + 7]
                         require(seg_len == 8 + 3 * comps, 'invalid lossless JPEG DNG strip')
+                        require(2 <= precision <= 16 and (img_bps is None or precision <= img_bps)
+                                and (img_bps != 8 or precision == 8),
+                                'invalid lossless JPEG DNG strip')
                         require(sof_w > 0 and sof_h > 0 and comps > 0
                                 and ((sof_w == img_width and sof_h * comps == img_height)
                                      or (sof_h == img_height and sof_w * comps == img_width)),

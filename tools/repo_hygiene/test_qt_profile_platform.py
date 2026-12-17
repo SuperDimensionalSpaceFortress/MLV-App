@@ -99,3 +99,11 @@ $manifest = @{ deploy = $deploy }
             build = (ROOT / "tools/build-release.ps1").read_text()
             self.assertLess(build.index("Install-QtProfilePlatform.ps1"),
                             build.index("Start-Process -FilePath $destExe"))
+            self.assertIn("os.path.realpath", build)
+            if os.name == "nt":
+                real_root = Path(tmp) / "real-out"
+                real_root.mkdir()
+                junc_root = Path(tmp) / "junc-out"
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_root), str(real_root)],
+                               capture_output=True, check=True)
+                self.assertEqual(os.path.realpath(junc_root / "pkg"), os.path.realpath(real_root / "pkg"))

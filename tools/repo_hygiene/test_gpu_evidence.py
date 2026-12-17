@@ -1293,3 +1293,55 @@ Add-Content "$PSScriptRoot/calls" $Id
                 verify_export(log.replace(' 1,2,3,4,5,6\n', ' 3000,2,3,4,5,6\n'), pins)
             with self.assertRaisesRegex(ValueError, 'MLVApp.exe'):
                 verify_export(log, dict(pins, **{'MLVApp.exe': '0' * 64}))
+            # 5. SOF3 precision=0 and missing DNG files on disk rejected
+            p0_buf = bytearray(big_buf)
+            p0_buf[206] = 0
+            p0_dng = root / 'p0_lj92.dng'
+            p0_dng.write_bytes(p0_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(p0_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
+            fx_dir = root / 'fx_disk'
+            fx_dir.mkdir()
+            fx_binding = dict(source=SHA, exe=HEX, dll=HEX, host='bachelor')
+            fx_cases = ['amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')]
+            fx_cases.extend(('amaze-uncompressed-saved', 'mean-lossless-saved', 'mean-uncompressed-saved'))
+            fx_rows = []
+            from tools.factory.gpu_export_check import short_neutral
+            for case in fx_cases:
+                method, codec, mode = case.split('-')
+                for arm in ('cpu', 'cuda'):
+                    tname = f'{case}-{arm}'
+                    fx_frames = [dict(
+                        frame_index=i, success=True, gpu_export_rc=0,
+                        raw_output_state='compressed_raw' if codec == 'lossless' else 'uncompressed_raw',
+                        gpu_export_attempted=(arm == 'cuda'), gpu_export_replaced=(arm == 'cuda'),
+                        gpu_export_trusted=(arm == 'cuda')) for i in range(16)]
+                    fx_stages = {k: {'avg_ms': 1} for k in ('frame_total_ms', 'llrawproc_dual_iso_ms',
+                                                            'raw_read_decode_unpack_ms')}
+                    fx_cnt = 16 if arm == 'cuda' else 0
+                    fx_profile = dict(
+                        build_id=SHA, frame_count=16, machineFingerprint={'build_sha': SHA},
+                        frames=fx_frames, gpu_export_attempted_frames=fx_cnt,
+                        gpu_export_replaced_frames=fx_cnt, gpu_export_trusted_frames=fx_cnt,
+                        gpu_export_skipped_frames=(16 if arm == 'cpu' else 0), stages=fx_stages)
+                    (fx_dir / (tname + '.json')).write_text(json.dumps(fx_profile), encoding='utf-8')
+                    src_line = 'source=saved keyframes=2 dynamic=true\n' if mode in ('saved', 'resume', 'fresh') else 'source=sampled\n'
+                    (fx_dir / (tname + '.log')).write_text(f'disoAveraging={int(method == "mean")}\n{src_line}DONE input exported=16 skipped=0\n', encoding='utf-8')
+                    (fx_dir / (tname + '.marxml')).write_text(gate.recipe_for(mode, method == 'mean'), encoding='utf-8')
+                    fx_tags = [
+                        {'50730': [(10 + (2 if mode == 'saved' else 4) * i) / 100],
+                         '50718': [3.0, 1.0],
+                         '50728': list(short_neutral(i, mode))}
+                        for i in range(16)
+                    ] if mode in ('saved', 'resume', 'fresh') else []
+                    fx_rows.append(dict(
+                        name=tname, seconds=1.0,
+                        profile=gate.digest(fx_dir / (tname + '.json')),
+                        log=gate.digest(fx_dir / (tname + '.log')),
+                        sidecar=gate.digest(fx_dir / (tname + '.marxml')),
+                        levels=f' la={int(mode != "off")} dyn=1', tags=fx_tags, hashes=[HEX] * 16))
+            gate.publish(fx_dir / 'matrix.json', dict(
+                identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
+                rows=fx_rows))
+            with self.assertRaisesRegex(ValueError, 'files'):
+                gate.fixture(fx_dir, fx_binding)

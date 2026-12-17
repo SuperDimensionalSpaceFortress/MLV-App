@@ -115,9 +115,13 @@ function Enter-BuildPackageLock {
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)
     $full = [IO.Path]::GetFullPath($full)
     try {
-        $fso = New-Object -ComObject Scripting.FileSystemObject
-        $full = [string]$fso.GetFolder($full).Path
+        $resolved = (& py -3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" $full 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($resolved)) {
+            $full = $resolved.Trim()
+        }
     } catch {}
+    $full = $full.TrimEnd('\', '/')
+    if ($full -match '^[A-Za-z]:$') { $full += '\' }
     $destBytes = [Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant())
     $destHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($destBytes)).Replace('-', '').Substring(0, 16)
     $mutex = $null

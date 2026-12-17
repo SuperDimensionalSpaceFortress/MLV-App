@@ -150,6 +150,9 @@ def fixture(folder, binding, attempt=None):
             require('source=sampled' in text and 'source=saved' not in text, 'wrong curve source')
         profile_ok(json.loads(profile_raw.decode('utf-8')), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
+        dng_dir = folder / name / 'input'
+        dngs = sorted(dng_dir.glob('*.dng')) if dng_dir.is_dir() else []
+        require(len(dngs) == 16 and [digest(p) for p in dngs] == row['hashes'], 'files')
     for case in expected:
         a, b = rows[case + '-cpu'], rows[case + '-cuda']
         require(all(a[k] == b[k] for k in ('sidecar', 'levels', 'hashes', 'tags')), 'route mismatch ' + case)
