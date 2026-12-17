@@ -249,9 +249,8 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         raw.extend(entropy[e_idx:ff_pos])
                         require(ff_pos + 1 < len(entropy), 'invalid lossless JPEG DNG strip')
                         nxt = entropy[ff_pos + 1]
-                        require(nxt == 0x00 or (0xD0 <= nxt <= 0xD7), 'invalid lossless JPEG DNG strip')
-                        if nxt == 0x00:
-                            raw.append(0xFF)
+                        require(nxt == 0x00, 'invalid lossless JPEG DNG strip')
+                        raw.append(0xFF)
                         e_idx = ff_pos + 2
                     bit_bytes = bytes(raw)
                 else:
