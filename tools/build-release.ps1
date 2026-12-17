@@ -124,16 +124,49 @@ function Enter-BuildPackageLock {
         $cur = $parent
     }
     if ($cur -and (Test-Path -LiteralPath $cur)) {
-        $root = [IO.Path]::GetPathRoot($cur)
-        $rel = $cur.Substring($root.Length)
-        $resolved = $root
-        foreach ($seg in ($rel -split '[\\/]' | Where-Object { $_ })) {
-            $cand = [IO.Path]::Combine($resolved, $seg)
-            $info = [IO.DirectoryInfo]::new($cand)
-            $target = $info.ResolveLinkTarget($true)
-            $resolved = if ($null -ne $target) { $target.FullName.TrimEnd('\', '/') } else { $cand }
+        if (-not ('MLVBuildReleaseFinalPath' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MLVBuildReleaseFinalPath {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    public static string Resolve(string path) {
+        IntPtr h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h == IntPtr.Zero || h == new IntPtr(-1)) return null;
+        try {
+            var sb = new StringBuilder(1024);
+            uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            if (n == 0 || n >= sb.Capacity) return null;
+            string s = sb.ToString();
+            if (s.StartsWith("\\\\?\\UNC\\")) return "\\\\" + s.Substring(8);
+            if (s.StartsWith("\\\\?\\")) return s.Substring(4);
+            return s;
+        } finally { CloseHandle(h); }
+    }
+}
+"@
         }
-        $cur = $resolved
+        $final = [MLVBuildReleaseFinalPath]::Resolve($cur)
+        if ($final) {
+            $cur = $final.TrimEnd('\', '/')
+        } else {
+            $root = [IO.Path]::GetPathRoot($cur)
+            $rel = $cur.Substring($root.Length)
+            $resolved = $root
+            foreach ($seg in ($rel -split '[\\/]' | Where-Object { $_ })) {
+                $cand = [IO.Path]::Combine($resolved, $seg)
+                $info = [IO.DirectoryInfo]::new($cand)
+                $target = $info.ResolveLinkTarget($true)
+                $resolved = if ($null -ne $target) { $target.FullName.TrimEnd('\', '/') } else { $cand }
+            }
+            $cur = $resolved
+        }
     }
     foreach ($part in $suffix) { $cur = [IO.Path]::Combine($cur, $part) }
     $full = [IO.Path]::GetFullPath($cur).TrimEnd('\', '/')
