@@ -440,6 +440,34 @@ public static class VenueLegSpecNative {
     }
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
+    // r11 (adversary 48f3d56a A4 / f8a4916f A5): opens `path` for reading with NO link followed below `root`. Every folder from the one under `root` down to the file's
+    // own, then the file, is opened with FILE_FLAG_OPEN_REPARSE_POINT (the name's own object, never a link's target), with data access (an attributes-only handle takes
+    // no part in sharing) and sharing that allows no delete or rename, and its attributes are read through THAT handle. A reparse point (or a folder where the file
+    // should be, or a file on the way) answers its path and nothing past it is opened. Otherwise every handle goes into `held`, which the caller keeps until it is done
+    // with the name, and `file` reads the file. While they are held no component can be renamed, deleted or swapped for a link, so the name keeps reaching the bytes
+    // read through `file`: the judgement is made on the handles, never on a later lookup by name (which a link swapped for a plain folder after the hash passed).
+    // `root` itself and what is above it are not judged; a path not under `root` answers itself. An open or a query that fails throws (fail closed).
+    public static string OpenNoFollow(string path, string root, List<IDisposable> held, out FileStream file) {
+        file = null;
+        string full = Path.GetFullPath(path);
+        string rootFull = Path.GetFullPath(root).TrimEnd('\\', '/');
+        if (!full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) { return full; }
+        string[] parts = full.Substring(rootFull.Length + 1).Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        string cur = rootFull;
+        for (int i = 0; i < parts.Length; i++) {
+            cur = cur + Path.DirectorySeparatorChar + parts[i];
+            bool leaf = i == parts.Length - 1;
+            // GENERIC_READ; a folder shares read and write (its files stay writable), the file shares read only; OPEN_EXISTING; OPEN_REPARSE_POINT (+ BACKUP_SEMANTICS for a folder)
+            SafeFileHandle h = CreateFileW(cur, 0x80000000u, leaf ? 1u : 3u, IntPtr.Zero, 3u, leaf ? 0x00200000u : 0x02200000u, IntPtr.Zero);
+            if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(code, "cannot open '" + cur + "'"); }
+            ByHandleFileInformation info;
+            if (!GetFileInformationByHandle(h, out info)) { int code = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(code, "cannot read the attributes of '" + cur + "'"); }
+            bool isDir = (info.Attributes & 0x10u) != 0;
+            if ((info.Attributes & 0x400u) != 0 || leaf == isDir) { h.Dispose(); return cur; }
+            if (leaf) { file = new FileStream(h, FileAccess.Read); held.Add(file); } else { held.Add(h); }
+        }
+        return "";
+    }
     // volume serial + file index: the file's identity, whatever name, link, junction or spelling reached it (access 0, share all, OPEN_EXISTING, BACKUP_SEMANTICS; links followed)
     // r7 (adversary c329548b A4): the census's bound is checked AFTER the open and BEFORE the query, so an open that answered after the bound starts no metadata query
     // (the same rule ReadWithin keeps between its open and HandleKey). Only the bounded census calls it.
@@ -707,16 +735,32 @@ function Lock-VenueGeneratorContract {
     $locks = [Collections.Generic.List[IDisposable]]::new()
     $shas = [Collections.Generic.List[string]]::new()
     $repoRootFull = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+    # r11 (adversary 48f3d56a A4 / f8a4916f A5): on Windows the path is judged on the HANDLES (VenueLegSpecNative.OpenNoFollow: every component below the root opened
+    # without following a link, refused when it is a reparse point, and held), never by a lookup by name after the hash: a link swapped for a plain folder between the
+    # hash and that lookup passed it, and the generator loaded the plain folder's bytes by name. Off Windows (no share-mode hold exists) the judgement stays by name.
+    $onWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
     try {
-        foreach ($gf in $Paths) {
-            $fs = [IO.FileStream]::new($gf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-            $locks.Add($fs)
-            $shas.Add(([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($fs)) -replace '-', '').ToLowerInvariant())
-        }
-        if ($null -ne $script:VenueContractAfterHashHook) { & $script:VenueContractAfterHashHook }
+        if ($onWindows) { Initialize-VenueLegSpecNative }
         foreach ($gf in $Paths) {
             $underRoot = $gf.StartsWith($repoRootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
-            if (Get-VenueContractPathReparse -Path $gf -Root $(if ($underRoot) { $repoRootFull } else { [IO.Path]::GetDirectoryName($gf) })) { $shas.Clear(); break }
+            $judgeRoot = $(if ($underRoot) { $repoRootFull } else { [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($gf)) })
+            if ($onWindows) {
+                $fs = $null
+                if ($script:VenueLegSpecNativeType::OpenNoFollow($gf, $judgeRoot, $locks, [ref]$fs)) { $shas.Clear(); break }
+            } else {
+                $fs = [IO.FileStream]::new($gf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                $locks.Add($fs)
+            }
+            $shas.Add(([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($fs)) -replace '-', '').ToLowerInvariant())
+        }
+        if ($shas.Count -eq $Paths.Count) {
+            if ($null -ne $script:VenueContractAfterHashHook) { & $script:VenueContractAfterHashHook }
+            if (-not $onWindows) {
+                foreach ($gf in $Paths) {
+                    $underRoot = $gf.StartsWith($repoRootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
+                    if (Get-VenueContractPathReparse -Path $gf -Root $(if ($underRoot) { $repoRootFull } else { [IO.Path]::GetDirectoryName($gf) })) { $shas.Clear(); break }
+                }
+            }
         }
     } catch { $shas.Clear() }
     [pscustomobject]@{ locks = $locks; shas = @($shas) }
