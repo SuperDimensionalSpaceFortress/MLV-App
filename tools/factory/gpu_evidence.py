@@ -1,5 +1,7 @@
 """Plan exact-revision GPU bench cards, check evidence and route retry/repair work."""
 import argparse
+import contextlib
+import ctypes
 from datetime import datetime
 import hashlib
 import json
@@ -233,7 +235,10 @@ def check_preview(rows, baseline):
 
 
 def _reject_reparse_point(root, target):
-    """Ensure target and every existing component under root are real directories/files, not junctions or symlinks."""
+    """Ensure root, target, and every existing component under root are real directories/files, not junctions or symlinks."""
+    if root.exists() or root.is_symlink():
+        if root.is_symlink() or (getattr(root.lstat(), 'st_file_attributes', 0) & 0x400):
+            raise ValueError('reparse point under state: ' + str(root))
     resolved_root = root.resolve()
     current = root
     for part in target.relative_to(root).parts:
@@ -327,10 +332,12 @@ def _check_png(raw_png, expected_w, expected_h):
             'preview screenshot file mismatch')
     try:
         decomp = zlib.decompressobj()
-        raw_pixels = decomp.decompress(bytes(idat)) + decomp.flush()
+        raw_pixels = decomp.decompress(bytes(idat), expected_bytes)
+        if not decomp.unconsumed_tail and not decomp.eof:
+            raw_pixels += decomp.flush(max(1, expected_bytes - len(raw_pixels)))
     except zlib.error as exc:
         raise ValueError('preview screenshot file mismatch') from exc
-    require(decomp.eof and not decomp.unused_data and len(raw_pixels) == expected_bytes,
+    require(decomp.eof and not decomp.unconsumed_tail and not decomp.unused_data and len(raw_pixels) == expected_bytes,
             'preview screenshot file mismatch')
     require(all(b <= 4 for b in raw_pixels[::stride]), 'preview screenshot file mismatch')
 
@@ -508,9 +515,7 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
         require(json.loads(path.read_text()) == binding, 'binding already exists with other evidence')
         return
     require(not (folder / 'result.json').exists(), 'late binding')
-    _reject_reparse_point(folder, path)
-    with path.open('xb') as stream:
-        stream.write((json.dumps(binding, indent=2) + '\n').encode('utf-8'))
+    _write_xb_pinned(path, (json.dumps(binding, indent=2) + '\n').encode('utf-8'), root=folder)
 
 
 def mesh_identity(folder, binding, plan):
@@ -542,17 +547,22 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     require(not any((folder / name).exists() for name in
                     ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
     cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
-    for name, command in [('mesh', [harness, '--factory-mesh', vectors, dll]),
-                          ('oracles', [oracle, '--gtest_filter=' + cases])]:
-        log = folder / (name + '.log')
-        with log.open('xb') as out, (folder / (name + '.stderr.txt')).open('xb') as err:
-            # Both commands have small, fixed outputs. Hash the child bytes directly,
-            # so a replacement log cannot supply its own digest after the process exits.
-            child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
-                                   stderr=err, timeout=600, creationflags=_NO_WINDOW)
-            out.write(child.stdout)
-            child.check_returncode()
-            record[name] = hashlib.sha256(child.stdout).hexdigest()
+    with _pin_directory(folder):
+        _reject_reparse_point(folder, folder)
+        for name, command in [('mesh', [harness, '--factory-mesh', vectors, dll]),
+                              ('oracles', [oracle, '--gtest_filter=' + cases])]:
+            log = folder / (name + '.log')
+            err_path = folder / (name + '.stderr.txt')
+            _reject_reparse_point(folder, log)
+            _reject_reparse_point(folder, err_path)
+            with log.open('xb') as out, err_path.open('xb') as err:
+                # Both commands have small, fixed outputs. Hash the child bytes directly,
+                # so a replacement log cannot supply its own digest after the process exits.
+                child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
+                                       stderr=err, timeout=600, creationflags=_NO_WINDOW)
+                out.write(child.stdout)
+                child.check_returncode()
+                record[name] = hashlib.sha256(child.stdout).hexdigest()
     require(all(digest(p) == record[k] for k, p in files.items()) and
             (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
             record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
@@ -694,19 +704,67 @@ def plan_for(sha, paths, host, attempt=1):
     return dict(source=sha, host=host, attempt=attempt, cases=affected(paths))
 
 
+@contextlib.contextmanager
+def _pin_directory(directory, root=None):
+    """Hold non-share-delete handles for directory (and ancestors under root) on Windows."""
+    if os.name != 'nt':
+        yield
+        return
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    invalid = wintypes.HANDLE(-1).value
+    targets = []
+    if root is not None:
+        cur = root
+        targets.append(cur)
+        for part in directory.relative_to(root).parts:
+            cur = cur / part
+            targets.append(cur)
+    else:
+        targets.append(directory)
+    handles = []
+    try:
+        for target in targets:
+            handle = k32.CreateFileW(str(target), 0x80, 3, None, 3, 0x02200000, None)
+            if not handle or handle == invalid:
+                raise ctypes.WinError(ctypes.get_last_error())
+            handles.append(handle)
+        yield
+    finally:
+        for handle in reversed(handles):
+            k32.CloseHandle(handle)
+
+
+def _write_xb_pinned(path, data, root=None):
+    check_root = root if root is not None else path.parent
+    _reject_reparse_point(check_root, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _pin_directory(path.parent, root=check_root):
+        _reject_reparse_point(check_root, path)
+        with path.open('xb') as stream:
+            stream.write(data)
+
+
 def publish(path, value, root=None):
     check_root = root if root is not None else path.parent
     _reject_reparse_point(check_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _reject_reparse_point(check_root, path)
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    _reject_reparse_point(check_root, tmp)
-    if tmp.exists() or tmp.is_symlink():
-        tmp.unlink()
-    with tmp.open('xb') as stream:
-        stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
-    _reject_reparse_point(check_root, path)
-    os.replace(tmp, path)
+    with _pin_directory(path.parent, root=check_root):
+        _reject_reparse_point(check_root, path)
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        _reject_reparse_point(check_root, tmp)
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        with tmp.open('xb') as stream:
+            stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
+        os.replace(tmp, path)
 
 
 def scan(state, repo, before, head):
@@ -745,9 +803,8 @@ def scan(state, repo, before, head):
                         if copy.read_bytes() != ref_bytes:
                             raise ValueError('existing reference target: ' + str(copy))
                     else:
-                        with copy.open('xb') as stream:
-                            stream.write(ref_bytes)
-                    plan['reference_sha256'] = digest(copy)
+                        _write_xb_pinned(copy, ref_bytes, root=state)
+                    plan['reference_sha256'] = hashlib.sha256(ref_bytes).hexdigest()
                 publish(path, plan, root=state)
     return affected(paths)
 
@@ -803,9 +860,7 @@ def prepare_retry(folder, plan, state=None):
         if queued or target.exists():
             require(target.read_bytes() == data, 'changed queued reference')
         else:
-            successor.mkdir(parents=True, exist_ok=True)
-            with target.open('xb') as stream:
-                stream.write(data)
+            _write_xb_pinned(target, data, root=state)
     if not queued:
         publish(request, following, root=state)
     return successor, following, queued
