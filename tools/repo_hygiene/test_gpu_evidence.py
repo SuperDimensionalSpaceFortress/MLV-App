@@ -1137,6 +1137,15 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1), gpuSummary=[dict(good_gpu, session=8)]),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
                 log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
@@ -1202,7 +1211,18 @@ Add-Content "$PSScriptRoot/calls" $Id
                 schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
                 reason='AGENT_BUSY', exitCode=20, startedUtc='2026-12-15T04:00:00Z', chains=[]))
             self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'stale venue baseline timestamp'))
+            gate.publish(vdir / 'result.json', dict(bplan, status='busy', running=False))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='AGENT_BUSY', exitCode=20.0, measuredRows=0, chains=[]))
+            with self.assertRaisesRegex(ValueError, 'invalid baseline'):
+                gate.assess(bplan, vdir)
             gate.publish(vdir / 'result.json', dict(bplan, status='measured', running=False))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                reason='NO_MEASUREMENT', exitCode=0, measuredRows=1,
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]))
+            self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'baseline disagrees with non-measurement status'))
             for bad_exit, bad_rows in ((False, 1), (0, True), (0, 1.0)):
                 gate.publish(vdir / 'venue-baseline.json', dict(
                     schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,

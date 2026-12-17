@@ -384,11 +384,15 @@ def check_modules(folder, binding, plan, row):
                     'preview screenshot file mismatch')
     log_obj = gui.get('log') if isinstance(gui.get('log'), dict) else {}
     log_summary = log_obj.get('summary') if isinstance(log_obj.get('summary'), dict) else {}
-    gpu_summary_candidates = [s for s in (
+    raw_gpu_summary_candidates = (
         gui.get('gpu_summary'),
         log_obj.get('gpuSummary'),
         log_summary.get('gpu_summary'),
-    ) if isinstance(s, dict)]
+    )
+    for raw_candidate in raw_gpu_summary_candidates:
+        if raw_candidate is not None:
+            require(isinstance(raw_candidate, dict), 'invalid preview gpu_summary')
+    gpu_summary_candidates = [s for s in raw_gpu_summary_candidates if isinstance(s, dict)]
     summary_keys = ('cpu_frames', 'gpu_recon_readback_frames',
                     'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')
     summary_session = log_summary.get('session')
@@ -596,10 +600,14 @@ def assess(plan, folder):
         if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
             if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
                 return 'reconcile', 'venue baseline build mismatch'
-        pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and summary.get('exitCode') == 20
+        if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
+            require(False, 'invalid baseline')
+        if 'measuredRows' in summary and not _is_strict_int(summary.get('measuredRows')):
+            require(False, 'invalid baseline')
+        pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
         if not pre_launch_busy:
-            if not isinstance(chains, list) or ((summary.get('measuredRows', 0) > 0 or summary.get('exitCode', 0) != 0) and not chains):
+            if not isinstance(chains, list) or (((summary.get('measuredRows') or 0) > 0 or (summary.get('exitCode') or 0) != 0) and not chains):
                 return 'reconcile', 'missing venue process history'
         if isinstance(chains, list):
             for chain in chains:
@@ -631,6 +639,8 @@ def assess(plan, folder):
         if summary['reason'] == 'NO_MEASUREMENT':
             if _is_occupied_dir(folder):
                 return 'reconcile', 'occupied request directory'
+            if _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0:
+                return 'reconcile', 'baseline disagrees with non-measurement status'
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(_is_strict_int(summary.get('exitCode')) and summary['exitCode'] == 0
                 and summary['reason'] == 'OK' and

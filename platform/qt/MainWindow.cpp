@@ -16698,6 +16698,10 @@ void MainWindow::startExportPipe(QString fileName)
             {
                 exportAbort();
             }
+            else
+            {
+                m_exportFailed = true;
+            }
         }
 
         //Delete wav file if aborted
@@ -18347,17 +18351,21 @@ void MainWindow::startExportAVFoundation(QString fileName)
                                     << QString( "%1" ).arg( fileName );
 
         QProcess *ffmpegProc = new QProcess( this );
-        int i = 0;
+        bool muxOk = false;
         //Try 3x with delay. AVFoundation lib maybe isn't ready yet.
-        while( ffmpegProc->execute( ffmpegAudioCommand, ffmpegAudioCommandArguments ) != 0 && i < 3 )
+        for( int i = 0; i < 3; ++i )
         {
-            i++;
+            if( ffmpegProc->execute( ffmpegAudioCommand, ffmpegAudioCommandArguments ) == 0 )
+            {
+                muxOk = true;
+                break;
+            }
             QThread::msleep( 500 );
             //Abort pressed? -> End the loop
             if( m_exportAbortPressed ) break;
         }
         delete ffmpegProc;
-        if( i < 3 && !m_exportAbortPressed )
+        if( muxOk && !m_exportAbortPressed )
         {
             QFile( tempFileName ).open( QIODevice::WriteOnly ); //AVFoundation seems to block the file - so we make it a 0Byte file -> free disk memory
             QFile( tempFileName ).close();
@@ -35204,6 +35212,8 @@ void MainWindow::notePlaybackSmokePainted( uint64_t serial )
                             committed.serial = grabbedSerial;
                             committed.grabMs = grabbedMs;
                             committed.grabElapsedMs = grabElapsedMs;
+                            committed.sidecar.insert( QStringLiteral("captured_utc"),
+                                QDateTime::currentDateTimeUtc().toString( Qt::ISODateWithMs ) );
                             committed.sidecar.insert( QStringLiteral("serial"), static_cast<double>( grabbedSerial ) );
                             committed.sidecar.insert( QStringLiteral("elapsed_ms"), static_cast<double>( grabElapsedMs ) );
                             committed.sidecar.insert( QStringLiteral("grab_ms"), grabbedMs );
