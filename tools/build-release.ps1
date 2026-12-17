@@ -142,6 +142,10 @@ public static class MLVBuildReleaseFinalPath {
         try {
             var sb = new StringBuilder(1024);
             uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            if (n > sb.Capacity) {
+                sb = new StringBuilder((int)n);
+                n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            }
             if (n == 0 || n >= sb.Capacity) return null;
             string s = sb.ToString();
             if (s.StartsWith("\\\\?\\UNC\\")) return "\\\\" + s.Substring(8);
