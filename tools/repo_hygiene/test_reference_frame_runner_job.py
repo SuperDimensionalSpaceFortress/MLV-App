@@ -1217,7 +1217,11 @@ class GeneratorTests(_GeneratorCase):
         self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout)
         self.assertFalse(out.exists(), "a job that is not the verified bytes was left at -OutFile")
         self.assertEqual(self._staging_files(folder), [])
-        # A5
+
+    def test_a_publish_the_destination_refuses_leaves_the_destination_and_no_staging_file(self) -> None:
+        # adversary pass-19 A5 on 5c25bcdb (see the test above)
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
         folder = self.tmp / "publish-a5-held"
         folder.mkdir(exist_ok=True)
         out = folder / "reference.job.ps1"

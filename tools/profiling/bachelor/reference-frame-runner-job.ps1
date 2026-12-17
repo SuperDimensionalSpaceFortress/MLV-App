@@ -222,6 +222,36 @@ if (-not $referenceFrameIsChild) {
             }
         }
     }
+    # WHAT THE BINDER BOUND, NOT WHAT THE DICTIONARY HOLDS NOW (adversary pass-19 A1 on 5c25bcdb): a default whose value is a script block runs DURING binding,
+    # before any statement of this script, and can change the dictionary there (set Disabled, remove its own key, replace the variable), so the scan above
+    # reads a dictionary that no longer shows the default it bound ('*:Seconds' = { $PSDefaultParameterValues['Disabled'] = 1; 3600 } bound Seconds=3600 and
+    # was read as disabled). The binder records every parameter it bound from a default (CmdletParameterBinderController.BoundDefaultParameters, which this
+    # run's own command processor holds): a parameter of this script in that record is refused, the same typed code. A binder record this session cannot
+    # read (another PowerShell's internals) proves nothing, so it is refused too, never assumed empty. .NET reflection only, no command (ISOLATION above).
+    $boundDefaultsRead = $false
+    $boundDefaultNames = @()
+    try {
+        $memberFlags = [Reflection.BindingFlags]'NonPublic,Public,Instance'
+        $runtime = $PSCmdlet.CommandRuntime
+        $pipeline = $runtime.GetType().GetProperty('PipelineProcessor', $memberFlags).GetValue($runtime)
+        foreach ($processor in @($pipeline.GetType().GetProperty('Commands', $memberFlags).GetValue($pipeline))) {
+            if (-not [object]::ReferenceEquals($processor.GetType().GetProperty('Command', $memberFlags).GetValue($processor), $PSCmdlet)) { continue }
+            $binder = $processor.GetType().GetProperty('CmdletParameterBinderController', $memberFlags).GetValue($processor)
+            $boundDefaults = $binder.GetType().GetProperty('BoundDefaultParameters', $memberFlags).GetValue($binder)
+            if ($boundDefaults -is [System.Collections.IEnumerable]) {
+                $boundDefaultNames = @(foreach ($boundDefault in $boundDefaults) { [string]$boundDefault })
+                $boundDefaultsRead = $true
+            }
+        }
+    } catch { $boundDefaultsRead = $false }
+    $boundDefaultRefused = -not $boundDefaultsRead
+    foreach ($boundDefaultName in $boundDefaultNames) {
+        foreach ($parameterName in $referenceFrameParameters) { if ([string]::Equals($boundDefaultName, $parameterName, [StringComparison]::OrdinalIgnoreCase)) { $boundDefaultRefused = $true } }
+    }
+    if ($boundDefaultRefused) {
+        'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS'
+        exit 21
+    }
     $childExit = -1
     $childStarted = $false
     $childStdout = ''
@@ -234,13 +264,16 @@ if (-not $referenceFrameIsChild) {
         # every parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes exactly);
         # an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on
         # THE CHILD WRITES A STAGING FILE, NEVER -OutFile (adversary pass-18 A1 on 64279fce): a child running other code (A5 below) wrote the requested job before
-        # the session refused it. The child is handed a fresh staging name beside the job (-OutFile's full path from the caller's location, plus a random
-        # .<guid>.staging), and the job's public path in MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE for its RESULT line and result object; only a VERIFIED
-        # record moves the staging file onto -OutFile (one rename, replacing a file already there as the generator always has). Other code leaves at most that
-        # staging file, never the requested job.
+        # the session refused it. The child is handed a fresh staging name in the job's directory (-OutFile's full path from the caller's location gives the
+        # directory); only a VERIFIED record moves the staging file onto -OutFile (one rename, replacing a file already there as the generator always has), and
+        # every other outcome deletes it. Other code leaves at most that staging file, never the requested job.
+        # The staging LEAF is fixed-length, never -OutFile's leaf plus a suffix (adversary pass-19 A4 on 5c25bcdb: a 217-character leaf the base writes became a
+        # 258-character staging leaf, past the 255 a file system allows one name, so the child failed untyped): '.reference-frame-<32 hex>.staging' is 57.
+        # The child reports the path it WROTE (the staging name), in its RESULT line and result object, and the session puts the caller's -OutFile in its place
+        # (adversary pass-19 A3 on 5c25bcdb: a public path handed over in an environment variable was printed by a direct child-form run that wrote elsewhere).
         $callerLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
         $finalOutFile = [IO.Path]::GetFullPath([string]$OutFile, $callerLocation)
-        $stagingOutFile = $finalOutFile + '.' + [Guid]::NewGuid().ToString('N') + '.staging'
+        $stagingOutFile = [IO.Path]::Combine([IO.Path]::GetDirectoryName($finalOutFile), '.reference-frame-' + [Guid]::NewGuid().ToString('N') + '.staging')
         foreach ($name in $referenceFrameParameters) {
             if (-not $PSBoundParameters.ContainsKey($name)) { continue }
             $value = $PSBoundParameters[$name]
@@ -253,7 +286,6 @@ if (-not $referenceFrameIsChild) {
             if ($valueText.Length -eq 0) { $childStart.ArgumentList.Add("-$name"); $childStart.ArgumentList.Add('') } else { $childStart.ArgumentList.Add("-${name}:$valueText") }
         }
         $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256
-        $childStart.Environment['MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE'] = [string]$OutFile
         $childStart.WorkingDirectory = $callerLocation
         $childStart.UseShellExecute = $false
         $childStart.CreateNoWindow = $true
@@ -280,28 +312,49 @@ if (-not $referenceFrameIsChild) {
         exit 21
     }
     $childRefused = $null
+    $childRefusedRecord = $null
     $childEmitted = $null
     foreach ($childLine in $childStdout.Split("`n")) {
         $childLine = $childLine.TrimEnd("`r")
-        # the first refusal line, whatever its code (Stop-Refused prints the admission reason as it is; the codes are tokens)
-        if ($null -eq $childRefused -and $childLine -cmatch '^RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=\S[^\r\n]*\z') { $childRefused = $childLine }
+        # the first refusal line, whatever follows CODE= (adversary pass-19 A6 on 5c25bcdb: Stop-Refused prints an admission reason as the venue table holds it,
+        # and a reason with a leading space missed a `CODE=\S` pattern, so the refusal was rethrown untyped)
+        if ($null -eq $childRefused -and $childLine.StartsWith('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=', [StringComparison]::Ordinal)) { $childRefused = $childLine }
+        if ($null -eq $childRefusedRecord -and $childLine.StartsWith('REFERENCE_FRAME_CHILD_REFUSED=', [StringComparison]::Ordinal)) { $childRefusedRecord = $childLine.Substring('REFERENCE_FRAME_CHILD_REFUSED='.Length) }
         if ($childLine.StartsWith('REFERENCE_FRAME_CHILD_EMITTED=', [StringComparison]::Ordinal)) { $childEmitted = $childLine.Substring('REFERENCE_FRAME_CHILD_EMITTED='.Length) }
     }
-    if ($childExit -eq 21 -and $null -ne $childRefused) {
-        $childRefused
-        exit 21
+    # Stop-Refused also prints its line as base64 of UTF-8 (A6, the class: a reason holding a line break or a carriage return reached the caller cut at it);
+    # that record, when it decodes to a refusal line, is the refusal exactly as an in-process run printed it
+    if ($null -ne $childRefusedRecord) {
+        try {
+            $childRefusedText = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($childRefusedRecord))
+            if ($childRefusedText.StartsWith('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=', [StringComparison]::Ordinal)) { $childRefused = $childRefusedText }
+        } catch { $null = $_ }
     }
-    if ($childExit -eq 0 -and $null -ne $childEmitted) {
-        # the record is { generator: <sha256 of the child's loaded text>, line: <the RESULT line>, object: <the result object> }: strings, integers and one array of
-        # { name, sha256 } (files); a record whose generator is not this session's loaded text came from other code (A5) and is not accepted
+    # ONE OUTCOME, THEN ONE EXIT (adversary pass-19 A5 on 5c25bcdb: a publish that failed, or any other refusal after the child started, left the staging job
+    # behind, and every retry another): every outcome but a published job deletes the staging file before the session emits or throws
+    $sessionOutput = [System.Collections.Generic.List[object]]::new()
+    $sessionExit = 21
+    $sessionThrow = $null
+    if ($childExit -eq 21 -and $null -ne $childRefused) {
+        $sessionOutput.Add($childRefused)
+    } elseif ($childExit -eq 0 -and $null -ne $childEmitted) {
+        # the record is { generator: <sha256 of the child's loaded text>, jobSha256: <sha256 of the job bytes it wrote>, line: <the RESULT line>, object: <the
+        # result object> }: strings, integers and one array of { name, sha256 } (files); a record whose generator is not this session's loaded text came from
+        # other code (A5) and is not accepted, nor is one whose line and jobFile do not name the staging file this session handed the child (A3 above)
         $childLineOut = $null
         $childObjectOut = $null
+        $childJobSha256 = $null
+        $stagingSuffix = ' JOB=' + $stagingOutFile
         try {
             $childDocument = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($childEmitted)))
             try {
                 $kind = [System.Text.Json.JsonValueKind]
                 if (-not [string]::Equals($childDocument.RootElement.GetProperty('generator').GetString(), $referenceFrameSelfSha256, [StringComparison]::Ordinal)) { throw 'generator' }
+                $childJobSha256 = $childDocument.RootElement.GetProperty('jobSha256').GetString()
+                if ($childJobSha256 -cnotmatch '^[0-9a-f]{64}\z') { throw 'jobSha256' }
                 $childLineOut = $childDocument.RootElement.GetProperty('line').GetString()
+                if (-not $childLineOut.EndsWith($stagingSuffix, [StringComparison]::Ordinal)) { throw 'line' }
+                $childLineOut = $childLineOut.Substring(0, $childLineOut.Length - $stagingSuffix.Length) + ' JOB=' + [string]$OutFile
                 $childFields = [ordered]@{}
                 foreach ($childProperty in $childDocument.RootElement.GetProperty('object').EnumerateObject()) {
                     $childValue = $childProperty.Value
@@ -315,39 +368,57 @@ if (-not $referenceFrameIsChild) {
                             $childItems.Add([pscustomobject]$childItemFields)
                         }
                         $childFields[$childProperty.Name] = $childItems.ToArray()
-                    } else { $childLineOut = $null; break }
+                    } else { throw 'object' }
                 }
+                if (-not [string]::Equals([string]$childFields['jobFile'], $stagingOutFile, [StringComparison]::Ordinal)) { throw 'jobFile' }
+                $childFields['jobFile'] = [string]$OutFile
                 $childObjectOut = [pscustomobject]$childFields
             } finally { $childDocument.Dispose() }
         } catch { $childLineOut = $null }
         if ($childLineOut -is [string] -and $childLineOut.StartsWith('RESULT=REFERENCE_FRAME_JOB_EMITTED ', [StringComparison]::Ordinal)) {
-            # the verified job moves onto -OutFile (header of the staging name above); a move that fails is a typed refusal
+            # THE PUBLISHED BYTES ARE THE VERIFIED BYTES (adversary pass-19 A2 on 5c25bcdb: the staging file was rewritten after the child exited and before the
+            # rename, and the session published those bytes under the child's verified identity). The staging file moves onto -OutFile, then the session opens
+            # the published file denying every writer and every rename or delete, and its bytes must hash to the record's jobSha256; a published file that does
+            # not, or cannot be read, is deleted (the session moved it there) and the run is the typed refusal. A destination the move cannot replace (held open
+            # without delete sharing) is left as it was, and the staging file is deleted below.
+            $childMoved = $false
             $childPublished = $false
-            try { [IO.File]::Move($stagingOutFile, $finalOutFile, $true); $childPublished = $true } catch { $childPublished = $false }
-            if (-not $childPublished) {
-                'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED'
-                exit 21
+            try {
+                [IO.File]::Move($stagingOutFile, $finalOutFile, $true)
+                $childMoved = $true
+                $publishedStream = [IO.FileStream]::new($finalOutFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                try {
+                    $publishedSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($publishedStream)).ToLowerInvariant()
+                    $childPublished = [string]::Equals($publishedSha256, $childJobSha256, [StringComparison]::Ordinal)
+                } finally { $publishedStream.Dispose() }
+            } catch { $childPublished = $false }
+            if ($childPublished) {
+                $sessionOutput.Add($childLineOut)
+                $sessionOutput.Add($childObjectOut)
+                $sessionExit = 0
+            } else {
+                if ($childMoved) { try { [IO.File]::Delete($finalOutFile) } catch { $null = $_ } }
+                $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED')
             }
-            $childLineOut
-            $childObjectOut
-            exit 0
+        } else {
+            $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED')
         }
-    }
-    if ($childExit -eq 0) {
+    } elseif ($childExit -eq 0) {
         # a clean exit with no record of THIS generator: the child ran other code (the file changed after this session loaded it), whatever it wrote
-        'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED'
-        exit 21
+        $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED')
+    } else {
+        $childToken = [regex]::Match($childStderr, 'REFERENCE_FRAME_[A-Z0-9_]+').Value
+        if ($childToken.Length -eq 0) { $childToken = 'REFERENCE_FRAME_GENERATOR_FAILED' }
+        $sessionThrow = "$childToken the generator's isolated run failed untyped (exit $childExit)"
     }
-    $childToken = [regex]::Match($childStderr, 'REFERENCE_FRAME_[A-Z0-9_]+').Value
-    if ($childToken.Length -eq 0) { $childToken = 'REFERENCE_FRAME_GENERATOR_FAILED' }
-    throw "$childToken the generator's isolated run failed untyped (exit $childExit)"
+    if ($sessionExit -ne 0) { try { [IO.File]::Delete($stagingOutFile) } catch { $null = $_ } }
+    if ($null -ne $sessionThrow) { throw $sessionThrow }
+    foreach ($sessionItem in $sessionOutput) { $sessionItem }
+    exit $sessionExit
 }
-# the child: the marker is not passed on to anything it starts. -OutFile is the session's staging name; the job's public path (for the RESULT line and the
-# result object) is the one the session handed over, or -OutFile itself for a direct run
+# the child: the marker is not passed on to anything it starts. -OutFile is the path it writes (the session's staging name, or the requested job for a direct
+# run), and its RESULT line and result object name exactly that path (adversary pass-19 A3 on 5c25bcdb)
 [Environment]::SetEnvironmentVariable($referenceFrameChildMarker, [NullString]::Value)
-$referenceFramePublicOutFile = [Environment]::GetEnvironmentVariable('MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE')
-if ([string]::IsNullOrEmpty($referenceFramePublicOutFile)) { $referenceFramePublicOutFile = $OutFile }
-[Environment]::SetEnvironmentVariable('MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE', [NullString]::Value)
 # --- ISOLATION (end) ---
 
 $ErrorActionPreference = 'Stop'
@@ -430,9 +501,13 @@ foreach ($seam in 'ConsentPath', 'VenueTablePath') {
 }
 
 # A refusal is typed, path-free, and happens before anything is generated: nothing below this function has written a file.
+# The line is printed as it is, then once more as base64 of UTF-8 for the session (ISOLATION; adversary pass-19 A6 on 5c25bcdb): a code is printed as the
+# venue table or consent reader gave it, and the session passes on exactly this text whatever characters it holds.
 function Stop-Refused([string]$Code) {
     if ([string]::IsNullOrWhiteSpace($Code)) { $Code = 'REFERENCE_FRAME_REFUSAL_UNTYPED' }
-    Write-Output "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=$Code"
+    $refusedLine = "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=$Code"
+    Write-Output $refusedLine
+    Write-Output ('REFERENCE_FRAME_CHILD_REFUSED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($refusedLine)))
     exit 21
 }
 
@@ -1707,18 +1782,23 @@ if (-not (Test-Path -LiteralPath $jobDir)) { [void](New-Item -ItemType Directory
 $jobTokens['JOB_ID'] = $jobId
 $jobTokens['JOB_IDENTITY_SHA256'] = $jobIdentitySha256
 $text = Expand-AttrCudaTemplate -Template $template -Tokens $jobTokens
-[IO.File]::WriteAllText($OutFile, $text, [Text.UTF8Encoding]::new($false))
+# the exact bytes written (UTF-8, no BOM, as WriteAllText wrote them) and their sha256, which the record carries so the session publishes only these bytes
+# (adversary pass-19 A2 on 5c25bcdb)
+$jobBytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
+[IO.File]::WriteAllBytes($OutFile, $jobBytes)
+$jobBytesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($jobBytes)).ToLowerInvariant()
 
 $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } else { '' }
 # the child's one emitted record (ISOLATION): its RESULT line and its result object, as base64 of UTF-8 JSON on ONE line, so the console encoding of the child's
 # redirected stdout cannot change a character of either (the job path is in both); the caller's session emits the line and the object rebuilt from it
 $emittedRecord = [ordered]@{
     generator = $referenceFrameSelfSha256
-    line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$referenceFramePublicOutFile"
+    jobSha256 = $jobBytesSha256
+    line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
     object = $null
 }
 $emittedRecord.object = [ordered]@{
-    jobFile = $referenceFramePublicOutFile
+    jobFile = $OutFile
     jobId = $jobId
     jobIdentitySha256 = $jobIdentitySha256
     sourceCommit = $SourceCommit
