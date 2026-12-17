@@ -417,6 +417,36 @@ function Read-VenueLegSpecBytesWithin {
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
 
+function Import-VenueLegSetPlanHostWithin {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A1 = 5034ba9b A2, blocker): loads the leg-set planner's runspace host (DvLegSetPlanHost.psm1) for a planner
+    # caller (the leg, chain and lease-batch wrappers) through ONE bounded read of its bytes, Read-VenueLegSpecBytesWithin's (a pool-thread read given up on after the bound,
+    # never started or taken at or after -NotAfterUtc), and builds the module from those bytes in memory: the file is opened once, by the bounded read, never by Import-Module.
+    # The callers used to open it with a synchronous Import-Module before the planner's gate existed, so a host open/read held for 130 s kept the chain and the batch from
+    # their typed deadline terminal, and spent the standalone set's whole cap before the planner's own cap even started.
+    # The bound is -CapSec, and with -NotAfterUtc the room before it less the 2 s reserve (Get-VenueLegSpecReadBoundSec), so a stalled host is given up on in time for the
+    # planner's gate to answer its typed DEADLINE or TIMEOUT. capLeftSec is the cap LEFT after this load (never under 0.001 s, the planner's -ReadCapSec floor): the caller
+    # hands it to Get-DvLegSetPlan -ReadCapSec, so the host load and the plan share ONE cap. state LOADED | FAILED | TIMEOUT; a host not LOADED is left unloaded and the
+    # planner answers its typed refusal. The module is told the file its bytes came from (-ArgumentList), which the planner compares with its own folder's host.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$CapSec, $NotAfterUtc = $null, [int]$DelayMs = 0)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $bound = $(if ($null -ne $NotAfterUtc) { Get-VenueLegSpecReadBoundSec -DeadlineUtc $NotAfterUtc -CapSec $CapSec } else { $CapSec })
+    $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs $DelayMs -NotAfterUtc $NotAfterUtc
+    $state = [string]$read.state; $err = $read.error
+    if ($state -ceq 'OK') {
+        try {
+            $full = [IO.Path]::GetFullPath($Path)
+            # decoded BOM-detected (UTF-8 default), as a script module file is read
+            $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$read.bytes), [Text.Encoding]::UTF8, $true)
+            $text = try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
+            $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full
+            Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking
+            $state = 'LOADED'
+        } catch { $state = 'FAILED'; $err = $_.Exception.Message -replace '\s+', ' ' }
+    }
+    $spent = $sw.Elapsed.TotalSeconds
+    [pscustomobject]@{ state = $state; error = $err; elapsedSec = $spent; capLeftSec = [Math]::Max(0.001, [Math]::Min(120.0, $CapSec - $spent)) }
+}
+
 function Get-VenueLegSpecSha256 {
     # the RAW bytes' sha256 (no line-ending normalisation): the binding is to the exact bytes judged, and Invoke-VenueLeg -ExpectSpecSha256 hashes its read the same way
     param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
@@ -708,4 +738,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Import-VenueLegSetPlanHostWithin,Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir

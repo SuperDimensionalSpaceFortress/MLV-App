@@ -3333,8 +3333,9 @@ function Import-DvLegSetPlanHost {
     r7 (adversary 663fdb9b A1 = 83e30456 A1 = f4231a8c A1 = cd134686 A1, blocker): NO host file is opened here. r4-r6 read the host on a thread-pool task under the gate
     and then Import-Module opened it AGAIN, synchronously and unbounded, so a share that answered the first read and stalled the next held the caller past its gate; and
     the read task itself could start (663fdb9b A2) or read on (83e30456 A4) after the end. Every in-memory load route is unprovable in this splice source
-    (attr3_publish_write_scan.ps1), so the host is loaded by the PLANNER CALLER beside this module, before any gate exists (Invoke-VenueLeg.ps1, Invoke-VenueChain.ps1 and
-    Invoke-VenueLeaseBatch.ps1 load it on the line after their own import of this module, from the same folder; no other importer opens it: 57dd17e4 A1). Under the gate,
+    (attr3_publish_write_scan.ps1), so the host is loaded by the PLANNER CALLER beside this module, before any gate exists (the leg, chain and lease-batch wrappers load
+    it after their own import of this module, from the same folder; no other importer opens it: 57dd17e4 A1). r8 (adversary 40cfccfe A1): each loads it through ONE
+    bounded read under its deadline and this planner's cap (VenueLegSpecPreflight.psm1's Import-VenueLegSetPlanHostWithin) and hands the cap left on. Under the gate,
     this only CHECKS that loaded host, without touching its file: its commands in the session's function table, and its own path (r7 fix 4: no module-table command
     here, see below). Only the host loaded from THIS module's own folder is used; a caller that did not load it (or loaded another copy) gets the typed
     DVE_LEGSET_UNREADABLE naming the host, after the gate's own answer.

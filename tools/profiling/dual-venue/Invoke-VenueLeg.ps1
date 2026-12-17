@@ -94,6 +94,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
+# core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here.
+if ($Backend) { $Backend = $Backend.ToLowerInvariant() }
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -124,12 +127,13 @@ if ($PSCmdlet.ParameterSetName -eq 'Set') {
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, from the runner's own folder, before any gate exists, and
     # only on the set route; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner
     # answers its typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
-    try {
-        Import-Module (Join-Path $here 'DvLegSetPlanHost.psm1') -DisableNameChecking -ErrorAction Stop
-    } catch { }
+    # r8 (adversary 40cfccfe A1 sibling, blocker): through ONE bounded read under the planner's 120 s cap (VenueLegSpecPreflight.psm1's loader, from this folder), never a
+    # synchronous Import-Module of the file (a host held for 130 s spent the whole cap before the planner's own started); the plan gets the cap this load left.
+    Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $null
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was
     # abandoned at its cap ends this process at once (no VenueChain is loaded here yet, so Complete-VenueProcess cannot): the host would otherwise wait for the stuck read at exit
-    try { $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -NotAfterUtc $null -ReadCapSec 120.0 -ReadDelayMs 0 -TestSeam $null }   # (r2 fix 2, adversary 111b87c7 A9: the bound explicit too)
+    try { $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -NotAfterUtc $null -ReadCapSec $hostLoad.capLeftSec -ReadDelayMs 0 -TestSeam $null }   # (r2 fix 2, adversary 111b87c7 A9: the bound explicit too)
     catch {
         if ((Get-DvLegSetPlanAbandonedCount) -gt 0) { [Console]::Error.WriteLine([string]$_.Exception.Message); [Console]::Out.Flush(); [Console]::Error.Flush(); [Environment]::Exit(1) }
         throw

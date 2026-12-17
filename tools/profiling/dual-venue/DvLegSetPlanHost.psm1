@@ -3,7 +3,12 @@
 # spliced out of a file that names an engine type ([runspacefactory], [powershell]) or a session root ($ExecutionContext) anywhere (r1 fast-suites batch on 139ffb0f8:
 # SplicedBodyScanOnRealSourcesTests). Nothing here reads a leg set or a spec: the worker does, behind the gate.
 # r3 (adversary 57dd17e4 A1): DualVenueRunner.psm1 imports this module only from Get-DvLegSetPlan, behind its gate (Import-DvLegSetPlanHost), never at its own load.
+# r8 (adversary 40cfccfe A1): a planner caller builds this module in memory from ONE bounded read of this file (VenueLegSpecPreflight.psm1's
+# Import-VenueLegSetPlanHostWithin) and names the file the bytes came from as -HostFile. A module imported from the file itself is its own $PSCommandPath, whatever
+# argument reached it (a caller's $PSDefaultParameterValues['Import-Module:ArgumentList'] never renames it: adversary 111b87c7 A9's row); -HostFile counts only in memory.
+param([string]$HostFile = '')
 
+$script:LegSetPlanHostFile = $(if ($PSCommandPath) { [string]$PSCommandPath } else { [string]$HostFile })
 $script:LegSetPlanAbandonedWorkers = 0
 
 # The worker: a FRESH runspace (no profile, no caller function can stand in for a planner command: adversary dde0f984 A6) imports the planner module by its own path and plans
@@ -126,7 +131,8 @@ function Get-DvLegSetPlanHostAbandonedCount {
 function Get-DvLegSetPlanHostPath {
     # r7 fix 4: this host's own file and the commands it exports, so the runner (whose splice source may name neither the module table nor the session) checks that the
     # host it calls is the one from its own folder and has every command it calls
-    [pscustomobject]@{ path = [string]$PSCommandPath; exports = @($ExecutionContext.SessionState.Module.ExportedFunctions.Keys) }
+    # (r8: the file this module's bytes came from: its own path, or the one its bounded in-memory loader read)
+    [pscustomobject]@{ path = [string]$script:LegSetPlanHostFile; exports =@($ExecutionContext.SessionState.Module.ExportedFunctions.Keys) }
 }
 
 Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath, New-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostWorkerState, Start-DvLegSetPlanHostWorker, Stop-DvLegSetPlanHostWorker,

@@ -8219,7 +8219,8 @@ exit 0
         for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
             with self.subTest(caller=name):
                 code = "\n".join(l for l in (DV / name).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
-                imp, call = code.find("Import-Module (Join-Path $here 'DvLegSetPlanHost.psm1')"), code.find("Get-DvLegSetPlan -LegSetPath")
+                # (r8, adversary 40cfccfe A1: the caller's load is the bounded loader's now, never an Import-Module of the file)
+                imp, call = code.find("Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1')"), code.find("Get-DvLegSetPlan -LegSetPath")
                 self.assertTrue(0 <= imp < call, f"{name}: the planner host is not loaded before the plan call")
 
     def test_legset_planner_r7_a3_a4_a_wide_pair_is_retaken_until_tight_and_a_seen_end_stays_seen_sweep(self) -> None:
