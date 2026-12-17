@@ -711,6 +711,99 @@ class GeneratorTests(_GeneratorCase):
                     worktree_attributes.write_bytes(pristine_attributes)
                     probe.unlink(missing_ok=True)
 
+    def test_a_committed_crlf_checkout_of_the_consent_or_the_venue_table_is_admitted_as_unchanged(self) -> None:
+        # adversary pass-21 A6 on 004bde6a, its own input: a committed attributes row 'tools/profiling/dual-venue/venues.json text eol=crlf' (and, in a second
+        # repository, the same row for venue-clip-consent.json), core.autocrlf=false, and the clean checkout git writes from it (LF blob, CRLF working file).
+        # The generator's git reads no attributes (GIT_ATTR_SOURCE = the empty tree), so DualVenueRunner's hash-object hashed the CRLF bytes raw and the
+        # untouched checkout was refused ADMISSION_SOURCE_DIRTY. A working copy whose line-ending normalisation (each CR before LF dropped, as git's own
+        # `text` conversion does) is the committed blob is unchanged; an edit is still dirty, and a committed raw-CRLF blob (-text) is still admitted.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        dv = "tools/profiling/dual-venue"
+        for label, leaf, row in (("adversary-pass21-A6-venue-table", "venues.json", "text eol=crlf"),
+                                 ("adversary-pass21-A6-consent", "venue-clip-consent.json", "text eol=crlf"),
+                                 ("control-raw-crlf-blob", "venues.json", "-text")):
+            with self.subTest(label=label):
+                repo = self.tmp / f"eol-{label}"
+                self.clone_fixture_repo(repo, self.head)
+
+                def git(*args: str) -> bytes:
+                    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                          check=True, capture_output=True, env=env).stdout
+                git("config", "core.autocrlf", "false")
+                target = repo / dv / leaf
+                attributes = repo / ".gitattributes"
+                attributes.write_bytes(attributes.read_bytes() + f"\n{dv}/{leaf} {row}\n".encode("ascii"))
+                if row == "-text":
+                    # the blob itself holds CRLF: the working copy is the blob byte for byte
+                    target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                    git("commit", "-q", "-m", "raw crlf", "--", ".gitattributes", f"{dv}/{leaf}")
+                else:
+                    git("commit", "-q", "-m", "eol=crlf", "--", ".gitattributes")
+                    target.unlink()
+                    git("checkout", "--", f"{dv}/{leaf}")
+                    self.assertNotIn(b"\r\n", git("cat-file", "blob", f"HEAD:{dv}/{leaf}"), "premise: the committed blob is LF")
+                git("update-ref", "refs/remotes/fork/master", git("rev-parse", "HEAD").decode().strip())
+                self.assertIn(b"\r\n", target.read_bytes(), "premise: the working copy is CRLF")
+                self.assertEqual(git("status", "--porcelain", "--", f"{dv}/{leaf}"), b"", "premise: git itself reads the checkout as unchanged")
+                out = self.tmp / f"eol-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(repo), "-OutFile", str(out)], env=env)
+                self.assertNotIn("ADMISSION_SOURCE_DIRTY", proc.stdout, "adversary pass-21 A6: an unchanged CRLF checkout was refused as dirty")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+                # control: an edit (one byte more) is still dirty
+                target.write_bytes(target.read_bytes() + b" ")
+                edited = self.tmp / f"eol-{label}-edited.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(repo), "-OutFile", str(edited)], env=env)
+                self.assertEqual(proc.returncode, REFUSED_EXIT, proc.stdout + proc.stderr)
+                self.assertIn("CODE=ADMISSION_SOURCE_DIRTY", proc.stdout)
+                self.assertFalse(edited.exists())
+
+    def test_the_line_ending_normalised_blob_id_equals_gits_own_for_every_generated_input(self) -> None:
+        # adversary pass-21 A6, the exactness oracle (FIX-ROUND-CLASS-SWEEP-1 item 4): DualVenueRunner's Get-DvLfNormalisedBlobSha against git's blob id of
+        # the bytes with each CR that precedes an LF dropped, computed two ways: in Python (hashlib) and by git itself (hash-object on a `text` path). Every
+        # byte string over {a, CR, LF} up to length 6, plus longer mixed ones.
+        alphabet = (b"a", b"\r", b"\n")
+        samples: list[bytes] = [b""]
+        frontier = [b""]
+        for _ in range(6):
+            frontier = [prefix + char for prefix in frontier for char in alphabet]
+            samples.extend(frontier)
+        samples += [b"{\r\n  \"a\": 1\r\n}\r\n", b"\r\r\n\n\r", b"x" * 300 + b"\r\n" * 50 + b"\r", "é\r\n".encode("utf-8") * 7]
+        holder = self.tmp / "lf-normalised-oracle"
+        holder.mkdir(exist_ok=True)
+        listing = holder / "samples.txt"
+        listing.write_text("\n".join(base64.b64encode(sample).decode("ascii") for sample in samples) + "\n", encoding="ascii")
+        script = holder / "oracle.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module {_q(str(ROOT / 'tools' / 'profiling' / 'dual-venue' / 'DualVenueRunner.psm1'))} -Force -PassThru\n"
+            f"foreach ($line in [IO.File]::ReadAllLines({_q(str(listing))})) {{ & $m {{ param($b) Get-DvLfNormalisedBlobSha -Bytes $b }} ([byte[]][Convert]::FromBase64String($line)) }}\n",
+            encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        actual = proc.stdout.split()
+        self.assertEqual(len(actual), len(samples), proc.stdout + proc.stderr)
+        repo = holder / "repo"
+        repo.mkdir(exist_ok=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=env)
+        (repo / ".gitattributes").write_bytes(b"*.bin text\n")
+        paths = []
+        for index, sample in enumerate(samples):
+            path = repo / f"s{index}.bin"
+            path.write_bytes(sample)
+            paths.append(str(path))
+        hashed = subprocess.run(["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "hash-object", "--stdin-paths"],
+                                input="\n".join(paths) + "\n", capture_output=True, text=True, check=True, env=env).stdout.split()
+        self.assertEqual(len(hashed), len(samples))
+        for index, sample in enumerate(samples):
+            normalised = sample.replace(b"\r\n", b"\n")
+            oracle = hashlib.sha1(b"blob %d\x00" % len(normalised) + normalised).hexdigest()
+            self.assertEqual(hashed[index], oracle, f"the oracle disagrees with git itself on {sample!r}")
+            self.assertEqual(actual[index], oracle, f"Get-DvLfNormalisedBlobSha disagrees with git on {sample!r}")
+
     def test_an_inherited_git_config_nosystem_git_cannot_read_never_breaks_a_read(self) -> None:
         # adversary pass-10 A4 on 24c6bc6d (advisory), its own input: the one inherited GIT_* value the generator kept, GIT_CONFIG_NOSYSTEM, made every git exit 128
         # ("bad boolean") when it was not a boolean, so a valid HEAD read as unresolved. No inherited GIT_* value is kept now.
@@ -1395,6 +1488,69 @@ class GeneratorTests(_GeneratorCase):
         self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-22 A3: a record of another shape was accepted: " + proc.stdout)
         self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
         self.assertFalse(out.exists(), "a record of another shape had its job written")
+
+    def test_a_genuine_record_of_another_request_given_this_runs_nonce_is_refused(self) -> None:
+        # adversary pass-22 A3 on 76f90f51, its own input: a replaced child prints the genuine record of an earlier same-head run with -Seconds 60, changing
+        # ONLY its nonce to the current marker's, and exits 0. The digest and the nonce matched, so a -Seconds 30 request published the 60-second job. The
+        # record must be the record of THIS request: each request value it states (here -Seconds, -PresentedFrames and -BuildManifestSha256, one at a time)
+        # differing is the typed REFERENCE_FRAME_GENERATOR_CHANGED, and nothing is written. Control: the same record replayed under the very request that
+        # made it is accepted, so the refusals come from the request binding and not from the replay itself.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        clone = self.tmp / "renonced-record-clone"
+        if not clone.exists():
+            _GeneratorCase.clone_fixture_repo(clone, self.head)
+        generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
+        generator.write_bytes(GENERATOR.read_bytes())
+        lines = generator.read_text(encoding="utf-8").splitlines()
+        read_line = next(number for number, line in enumerate(lines, 1) if line.strip() == "$childRefused = $null")
+        start_line = next(number for number, line in enumerate(lines, 1) if "[System.Diagnostics.Process]::Start($childStart)" in line)
+        other_manifest = "cd" * 32
+        recorded = self.tmp / "renonced-record-stdout.txt"
+        first = self.tmp / "renonced-record-first.job.ps1"
+        command = (f"$null = Set-PSBreakpoint -Script {_q(str(generator))} -Line {read_line} -Action {{ [IO.File]::WriteAllText({_q(str(recorded))}, $childStdout) }}; "
+                   f"$lines = @(& {_q(str(generator))} -SourceCommit {self.head} -BuildManifestSha256 {other_manifest} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} "
+                   f"-Seconds 60 -PresentedFrames 5 -OutFile {_q(str(first))}); Write-Output \"CODE=$LASTEXITCODE\"")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertIn("CODE=0", proc.stdout, "control: the first run did not emit, so there is no genuine record to replay: " + proc.stdout + proc.stderr)
+        self.assertIn("REFERENCE_FRAME_CHILD_EMITTED=", recorded.read_text(encoding="utf-8"), "control: no genuine record was captured")
+        # the replaced child: the recorded record, its nonce set to the one in this run's marker, everything else as the genuine run printed it
+        renonce = self.tmp / "renonced-record-child.ps1.bytes"
+        renonce.write_text(
+            "$m = [Environment]::GetEnvironmentVariable('MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD').Split(':')\n"
+            "$null = [Console]::In.ReadLine()\n"
+            f"foreach ($line in [IO.File]::ReadAllLines({_q(str(recorded))})) {{\n"
+            "  if ($line.StartsWith('REFERENCE_FRAME_CHILD_EMITTED=')) {\n"
+            "    $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Substring(30)))\n"
+            "    $json = [regex]::Replace($json, '\"nonce\":\"[0-9a-f]{32}\"', '\"nonce\":\"' + $m[1] + '\"')\n"
+            "    'REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($json))\n"
+            "  } else { $line }\n"
+            "}\n"
+            "exit 0\n", encoding="utf-8")
+        for label, request, accepted in (("adversary-pass22-A3-seconds", f"-BuildManifestSha256 {other_manifest} -Seconds 30 -PresentedFrames 5", False),
+                                         ("presented-frames", f"-BuildManifestSha256 {other_manifest} -Seconds 60", False),
+                                         ("build-manifest", f"-BuildManifestSha256 {MANIFEST_SHA} -Seconds 60 -PresentedFrames 5", False),
+                                         ("control-the-same-request", f"-BuildManifestSha256 {other_manifest} -Seconds 60 -PresentedFrames 5", True)):
+            with self.subTest(label=label):
+                original = generator.read_bytes()
+                out = self.tmp / f"renonced-record-{label}.job.ps1"
+                command = (f"$global:target = {_q(str(generator))}; $global:bytes = [IO.File]::ReadAllBytes({_q(str(renonce))}); $global:replaced = $false; "
+                           f"$null = Set-PSBreakpoint -Script $global:target -Line {start_line} -Action {{ if (-not $global:replaced) {{ [IO.File]::WriteAllBytes($global:target, $global:bytes); $global:replaced = $true }} }}; "
+                           f"$lines = @(try {{ & $global:target -SourceCommit {self.head} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} {request} "
+                           f"-OutFile {_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                           "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"REPLACED=$global:replaced\"; $lines")
+                try:
+                    proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                finally:
+                    generator.write_bytes(original)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("REPLACED=True", proc.stdout, "control: the generator was not replaced before its child started: " + proc.stdout + proc.stderr)
+                if accepted:
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "control: the record of this very request was not accepted: " + proc.stdout + proc.stderr)
+                    self.assertEqual(out.read_bytes(), first.read_bytes())
+                else:
+                    self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-22 A3: the record of another request was accepted: " + proc.stdout)
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
+                    self.assertFalse(out.exists(), "the record of another request had its job written")
 
     def test_a_write_that_fails_after_the_destination_was_opened_or_a_folder_created_is_never_a_typed_refusal(self) -> None:
         # adversary pass-21 A1 on 004bde6a and pass-22 A2 on 76f90f51, their own inputs: an existing job 'previous job\n' whose volume lets the session open
