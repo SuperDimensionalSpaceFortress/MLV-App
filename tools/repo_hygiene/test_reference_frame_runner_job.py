@@ -1168,6 +1168,131 @@ class GeneratorTests(_GeneratorCase):
                     self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, proc.stdout + proc.stderr)
                     self.assertIn("$Seconds = 30", out.read_text(encoding="utf-8"), "a disabled default reached the job")
 
+    def test_a_default_that_changes_the_dictionary_while_it_binds_is_still_refused(self) -> None:
+        # adversary pass-19 A1 on 5c25bcdb, its own input and its class: a default whose value is a script block runs while the binder binds it, and can change
+        # the dictionary there, so a scan of the dictionary afterwards no longer sees the default that was bound (Seconds=3600 reached the job). The session reads
+        # what the binder bound; each case below binds Seconds from such a default and leaves a dictionary that shows nothing to refuse.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
+        for label, pre in (("adversary-pass19-A1-disables-the-dictionary", "$PSDefaultParameterValues['*:Seconds'] = { $PSDefaultParameterValues['Disabled'] = 1; 3600 }; "),
+                           ("removes-its-own-key", "$PSDefaultParameterValues['*:Seconds'] = { $PSDefaultParameterValues.Remove('*:Seconds'); 3600 }; "),
+                           ("replaces-the-dictionary", "$PSDefaultParameterValues['*:Seconds'] = { $global:PSDefaultParameterValues = @{}; 3600 }; ")):
+            with self.subTest(label=label):
+                out = self.tmp / f"binder-{label}.job.ps1"
+                command = (f"{pre}$lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                           "Write-Output \"CODE=$LASTEXITCODE\"; $lines")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("THREW", proc.stdout, proc.stdout + proc.stderr)
+                self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS", proc.stdout,
+                              "a default the binder bound was forwarded as if the caller had typed it: " + proc.stdout + proc.stderr)
+                self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout)
+                self.assertFalse(out.exists())
+
+    def _staging_files(self, folder: Path) -> list[str]:
+        return sorted(path.name for path in folder.iterdir() if path.name.endswith(".staging"))
+
+    def test_only_the_verified_job_bytes_are_published_and_a_refused_publish_leaves_no_staging_file(self) -> None:
+        # adversary pass-19 A2 on 5c25bcdb, its own input: the staging file truncated after the child exited and before the session's rename was published under
+        # the child's verified identity (an empty job, exit 0). A line breakpoint (a test-harness hook, action only) on the rename line truncates it there.
+        # adversary pass-19 A5 on 5c25bcdb, its own input: a destination held open without delete sharing makes the rename fail; the refusal left the complete
+        # staging job beside it. Both are the typed REFERENCE_FRAME_JOB_PUBLISH_FAILED, and neither leaves a job or a staging file.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
+        move_line = next(number for number, line in enumerate(GENERATOR.read_text(encoding="utf-8").splitlines(), 1)
+                         if "[IO.File]::Move($stagingOutFile, $finalOutFile, $true)" in line)
+        # A2
+        folder = self.tmp / "publish-a2-truncated"
+        folder.mkdir(exist_ok=True)
+        out = folder / "reference.job.ps1"
+        command = (f"$global:hit = 0; $null = Set-PSBreakpoint -Script {_q(str(GENERATOR))} -Line {move_line} -Action {{ "
+                   f"foreach ($f in [IO.Directory]::GetFiles({_q(str(folder))}, '*.staging')) {{ [IO.File]::WriteAllBytes($f, [byte[]]@()); $global:hit++ }} }}; "
+                   f"$lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                   "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"HIT=$global:hit\"; $lines")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("HIT=1", proc.stdout, "control: the staging file was not truncated before the rename, so this case proves nothing: " + proc.stdout + proc.stderr)
+        self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-19 A2: bytes other than the child's were published as its job")
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout)
+        self.assertFalse(out.exists(), "a job that is not the verified bytes was left at -OutFile")
+        self.assertEqual(self._staging_files(folder), [])
+        # A5
+        folder = self.tmp / "publish-a5-held"
+        folder.mkdir(exist_ok=True)
+        out = folder / "reference.job.ps1"
+        out.write_bytes(b"previous job\n")
+        command = (f"$held = [IO.File]::Open({_q(str(out))}, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); "
+                   f"try {{ $lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                   "$code = $LASTEXITCODE } finally { $held.Dispose() }; Write-Output \"CODE=$code\"; $lines")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout)
+        self.assertEqual(out.read_bytes(), b"previous job\n", "the held destination changed")
+        self.assertEqual(self._staging_files(folder), [], "adversary pass-19 A5: a refused publish left the staging job behind")
+
+    def test_a_direct_child_form_run_names_the_job_it_wrote(self) -> None:
+        # adversary pass-19 A3 on 5c25bcdb, its own input: the exact child command line, the marker set to the sha256 of the generator's loaded text, -OutFile
+        # actual.job.ps1 and MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE naming another path; the run wrote actual.job.ps1 and its RESULT line named the other.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        probe = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                      "[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes("
+                      f"[System.Management.Automation.Language.Parser]::ParseFile({_q(str(GENERATOR))}, [ref]$null, [ref]$null).Extent.Text))).ToLowerInvariant()"])
+        marker = probe.stdout.strip()
+        self.assertRegex(marker, r"^[0-9a-f]{64}$", probe.stdout + probe.stderr)
+        actual = self.tmp / "child-form-actual.job.ps1"
+        other = self.tmp / "child-form-other.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(actual)],
+                    env={**env, "MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD": marker, "MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE": str(other)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("REFERENCE_FRAME_CHILD_EMITTED=", proc.stdout, "control: the run was not recognised as the child, so this case proves nothing")
+        self.assertTrue(actual.exists())
+        self.assertFalse(other.exists())
+        result = next(line for line in proc.stdout.splitlines() if line.startswith("RESULT=REFERENCE_FRAME_JOB_EMITTED "))
+        self.assertTrue(result.endswith(f" JOB={actual}"), "adversary pass-19 A3: the RESULT line names a path the run did not write: " + result)
+        self.assertNotIn(str(other), proc.stdout)
+
+    def test_an_output_path_the_base_accepts_is_still_written_through_the_isolation(self) -> None:
+        # adversary pass-19 A4 on 5c25bcdb, its own input (a leaf of 'a' * 209 + '.job.ps1', here 230): the staging name was -OutFile's leaf plus
+        # '.<guid>.staging', past the 255 characters one name may hold, so the child failed untyped where the base wrote the job.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        folder = self.tmp / "long-leaf"
+        folder.mkdir(exist_ok=True)
+        out = folder / ("a" * 230 + ".job.ps1")
+        try:
+            out.write_bytes(b"probe")
+            out.unlink()
+        except OSError as error:
+            self.skipTest(f"this host cannot write the {len(str(out))}-character path at all (long paths off): {error}")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+        self.assertEqual(proc.returncode, 0, "adversary pass-19 A4: an output path the base writes failed through the isolation: " + proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+        self.assertTrue(out.exists())
+        self.assertEqual(self._staging_files(folder), [])
+
+    def test_an_admission_refusal_reaches_the_caller_exactly_as_it_was_printed(self) -> None:
+        # adversary pass-19 A6 on 5c25bcdb, its own input: ownerFootage.refusal with a leading space. The child printed its refusal and exited 21, and the session's
+        # `CODE=\S` pattern dropped the line and threw untyped. The class: a refusal reason holding a line break reached the caller cut at the break.
+        owner = {"venue": "bachelor", "clipId": CLIP_ID, "ownerLine": f"CLIP bachelor: {CLIP_ID}",
+                 "ownerLineSha256": hashlib.sha256(f"CLIP bachelor: {CLIP_ID}".encode()).hexdigest(),
+                 "recordedUtc": "2026-10-01T22:20:00Z", "recordedBy": "owner"}
+        consent = self.tmp / "refusal-text-consent.json"
+        consent.write_text(json.dumps({"schema": CONSENT_SCHEMA, "records": [owner]}), encoding="utf-8")
+        for label, refusal in (("adversary-pass19-A6-leading-space", " OWNER_CLIP_REFUSED_PENDING_CROSS_VOLUME_2"),
+                               ("line-break", "OWNER_CLIP_REFUSED_FIRST\nSECOND_LINE")):
+            with self.subTest(label=label):
+                table_doc = json.loads((self.repo / "tools" / "profiling" / "dual-venue" / "venues.json").read_text(encoding="utf-8"))
+                table_doc["ownerFootage"] = {"cleanupClassGone": False, "refusal": refusal}
+                table = self.tmp / f"refusal-text-{label}-venues.json"
+                table.write_text(json.dumps(table_doc), encoding="utf-8")
+                proc, out = self.generate(f"refusal-text-{label}", "-OfflineTestMode", "-ConsentPath", str(consent), "-VenueTablePath", str(table))
+                self.assertNotIn("GENERATOR_FAILED", proc.stdout + proc.stderr, "adversary pass-19 A6: an admission refusal was rethrown untyped")
+                self.refused(proc, refusal)
+                self.assertFalse(out.exists())
+
     def test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command(self) -> None:
         # r7, the class of adversary pass-15 A1 and pass-16 A1/A2: any command the generator looks up in the caller's session can be the caller's function, alias
         # or default. Everything before the ISOLATION (end) marker (the part a caller's session runs) is language and .NET calls only: no CommandAst at all.
