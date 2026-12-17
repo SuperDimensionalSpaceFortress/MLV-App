@@ -9,9 +9,9 @@ import time
 from pathlib import Path
 
 if __package__:
-    from .gpu_export_check import CLIP_HASH as CLIP, check_tags, digest, read_tags, require, saved_curve_check
+    from .gpu_export_check import CLIP_HASH as CLIP, check_tags, digest, read_tags_and_digest, require, saved_curve_check
 else:
-    from gpu_export_check import CLIP_HASH as CLIP, check_tags, digest, read_tags, require, saved_curve_check
+    from gpu_export_check import CLIP_HASH as CLIP, check_tags, digest, read_tags_and_digest, require, saved_curve_check
 HERE = Path(__file__).resolve().parent
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 
@@ -32,7 +32,9 @@ def recipe_for(mode, mean):
 def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha=None, expected_exe_sha=None):
     arm = 'cuda' if gpu else 'cpu'
     name = f'{case}-{mode}-{arm}'
-    output = root / (case + ('-saved' if mode == 'resume' else '-' + mode) + '-' + arm)
+    output = root / name
+    if mode == 'resume':
+        shutil.copytree(root / f'{case}-saved-{arm}', output)
     profile = root / (name + '.json')
     log = root / (name + '.log')
     sidecar = root / (name + '.marxml')
@@ -79,13 +81,15 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha
                 f'{name} backend frame {i}')
     files = sorted((output / 'input').glob('*.dng'))
     require(len(files) == 16, 'missing DNG')
+    expected_comp = 1 if codec == 'uncompressed' else 7
+    parsed = [read_tags_and_digest(f, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for f in files]
+    hashes = [h for _, h in parsed]
     tags = []
     if mode in ('saved', 'resume', 'fresh'):
-        expected_comp = 1 if codec == 'uncompressed' else 7
-        tags = [read_tags(f, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for f in files]
+        tags = [t for t, _ in parsed]
         check_tags(tags, mode)
     return dict(name=name, seconds=elapsed, profile=digest(profile), sidecar=digest(sidecar),
-                hashes=[digest(f) for f in files], levels=levels, tags=tags, log=digest(log))
+                hashes=hashes, levels=levels, tags=tags, log=digest(log))
 
 
 def main():

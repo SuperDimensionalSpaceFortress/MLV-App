@@ -15,10 +15,10 @@ import zlib
 from pathlib import Path
 
 if __package__:
-    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_tags, require, saved_curve_check, verify_export
+    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, require, saved_curve_check, verify_export
     from .gpu_fixture import recipe_for
 else:
-    from gpu_export_check import CLIP_HASH, check_tags, digest, read_tags, require, saved_curve_check, verify_export
+    from gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, require, saved_curve_check, verify_export
     from gpu_fixture import recipe_for
 
 HOSTS = ('ultra-magnus', 'bachelor')
@@ -151,15 +151,15 @@ def fixture(folder, binding, attempt=None):
         profile_ok(json.loads(profile_raw.decode('utf-8')), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
         dng_dir = folder / name / 'input'
-        has_resume = f'{method}-{codec}-resume-{arm}' in rows
-        if dng_dir.is_dir() and not (mode == 'saved' and has_resume):
-            dngs = sorted(dng_dir.glob('*.dng'))
-            require(len(dngs) == 16 and [digest(p) for p in dngs] == row['hashes'], 'files')
-            expected_comp = 1 if codec == 'uncompressed' else 7
-            disk_tags = [read_tags(p, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for p in dngs]
-            if mode in ('saved', 'resume', 'fresh'):
-                require(len(row['tags']) == 16 and disk_tags == [{int(k): tuple(v) for k, v in t.items()} for t in row['tags']],
-                        'dng tags mismatch')
+        dngs = sorted(dng_dir.glob('*.dng')) if dng_dir.is_dir() else []
+        require(len(dngs) == 16, 'files')
+        expected_comp = 1 if codec == 'uncompressed' else 7
+        parsed_dngs = [read_tags_and_digest(p, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for p in dngs]
+        require([h for _, h in parsed_dngs] == row['hashes'], 'files')
+        disk_tags = [t for t, _ in parsed_dngs]
+        if mode in ('saved', 'resume', 'fresh'):
+            require(len(row['tags']) == 16 and disk_tags == [{int(k): tuple(v) for k, v in t.items()} for t in row['tags']],
+                    'dng tags mismatch')
     for case in expected:
         a, b = rows[case + '-cpu'], rows[case + '-cuda']
         require(all(a[k] == b[k] for k in ('sidecar', 'levels', 'hashes', 'tags')), 'route mismatch ' + case)

@@ -1522,14 +1522,52 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(fx_dir / 'matrix.json', dict(
                 identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
                 rows=fx_rows))
-            gate.fixture(fx_dir, fx_binding)
+            with self.assertRaisesRegex(ValueError, 'files'):
+                gate.fixture(fx_dir, fx_binding)
+            def make_fx_dng(comp, kelvin_val, wb_triplet):
+                fx_entries = [(256, 4, 1, 1808), (257, 4, 1, 2268), (258, 3, 1, 16), (259, 3, 1, comp),
+                              (273, 4, 1, 220), (279, 4, 1, lj_cnt if comp == 7 else 1808 * 2268 * 2),
+                              (50718, 5, 2, 132), (50728, 5, 3, 148), (50730, 10, 1, 172)]
+                out = bytearray(220 + (lj_cnt if comp == 7 else 1808 * 2268 * 2))
+                struct.pack_into('<4sIH', out, 0, b'II*\x00', 8, len(fx_entries))
+                for idx_e, (tg, kd, ct, vl) in enumerate(fx_entries):
+                    struct.pack_into('<HHII', out, 10 + 12 * idx_e, tg, kd, ct, vl)
+                struct.pack_into('<II', out, 132, 3, 1)
+                struct.pack_into('<II', out, 140, 1, 1)
+                for idx_w, wv in enumerate(wb_triplet):
+                    struct.pack_into('<II', out, 148 + 8 * idx_w, 1000000, round(1000000 / wv))
+                struct.pack_into('<ii', out, 172, round(kelvin_val * 100), 100)
+                if comp == 7:
+                    out[220:220 + len(lj_hdr)] = lj_hdr
+                    out[220 + lj_cnt - 2:220 + lj_cnt] = b'\xff\xd9'
+                return bytes(out)
+            dng_cache = {}
             for row in fx_rows:
+                method_r, codec_r, mode_r, _ = row['name'].split('-')
+                comp_r = 7 if codec_r == 'lossless' else 1
+                mode_key = 'resume' if mode_r in ('resume', 'fresh') else mode_r
                 inp = fx_dir / row['name'] / 'input'
                 inp.mkdir(parents=True)
-                junk = (b'JUNK_' + row['name'].encode('utf-8'))
-                row['hashes'] = [gate.digest((inp / f'{i:02d}.dng')) if False else hashlib.sha256(junk + bytes([i])).hexdigest() for i in range(16)]
+                row_hashes_real = []
                 for i in range(16):
-                    (inp / f'{i:02d}.dng').write_bytes(junk + bytes([i]))
+                    m_eff = 'saved' if (i == 0 and mode_key in ('saved', 'resume')) else mode_key
+                    ck = (comp_r, m_eff, i)
+                    if ck not in dng_cache:
+                        kv = (10 + (2 if m_eff == 'saved' else 4) * i) / 100 if m_eff in ('saved', 'resume') else 0.1
+                        wb = short_neutral(i, m_eff if m_eff in ('saved', 'resume') else 'saved')
+                        raw_dng = make_fx_dng(comp_r, kv, wb)
+                        dng_cache[ck] = (raw_dng, hashlib.sha256(raw_dng).hexdigest())
+                    raw_dng, dg = dng_cache[ck]
+                    (inp / f'{i:02d}.dng').write_bytes(raw_dng)
+                    row_hashes_real.append(dg)
+                row['hashes'] = row_hashes_real
+            gate.publish(fx_dir / 'matrix.json', dict(
+                identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
+                rows=fx_rows))
+            gate.fixture(fx_dir, fx_binding)
+            bad_p = fx_dir / fx_rows[0]['name'] / 'input' / '00.dng'
+            bad_p.write_bytes(b'JUNK')
+            fx_rows[0]['hashes'][0] = gate.digest(bad_p)
             gate.publish(fx_dir / 'matrix.json', dict(
                 identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
                 rows=fx_rows))
