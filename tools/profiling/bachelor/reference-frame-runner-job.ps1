@@ -163,6 +163,17 @@ $PSNativeCommandUseErrorActionPreference = $false
 # generator starts inherits. Run with & in a session (as the tests and a hub script may), that process is the caller's, so its GIT_* variables are recorded
 # here and put back exactly in the finally at the end of this script, which runs on every way out: the emitted result, a typed refusal (exit runs a finally),
 # and an untyped error.
+# ONE GENERATOR RUN AT A TIME PER PROCESS (adversary pass-13 A1 on c13b81b9). Two runs in two runspaces of one process (a hub session) share that process's
+# environment: B snapshotted after A scrubbed, A then put the caller's GIT_TRACE back while B's git still ran, and B finally restored its scrubbed snapshot over the
+# caller's values. So a run holds a per-process lock (a named mutex whose name carries this process's id, so runs in OTHER processes, each with an environment of
+# its own, never wait on it) from before its snapshot until after its restore: a second run's snapshot is always the caller's environment, never another run's.
+# The wait has no deadline, like every git this generator waits for: a run holding the lock ends on every way out (the finally below releases it). A mutex left
+# by a thread that ended while holding it (AbandonedMutexException) is owned by this run all the same.
+$gitEnvironmentLock = $null
+try { $gitEnvironmentLock = [System.Threading.Mutex]::new($false, "Local\MLVApp.ReferenceFrameGenerator.GitEnvironment.$PID") } catch { $gitEnvironmentLock = $null }
+if ($null -eq $gitEnvironmentLock) { Write-Output 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_ENVIRONMENT_LOCK_UNAVAILABLE'; exit 21 }
+try { [void]$gitEnvironmentLock.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+try {
 $callerGitEnvironment = [ordered]@{}
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
     if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { $callerGitEnvironment[$gitVariable] = [Environment]::GetEnvironmentVariable($gitVariable) }
@@ -183,6 +194,11 @@ try {
 # object is an error, never a fetch) and GIT_OPTIONAL_LOCKS=0 (no optional index refresh) itself, whatever the caller had. Git older than 2.44 ignores
 # GIT_NO_LAZY_FETCH (adversary pass-10 A1 on 24c6bc6d), so the git this generator runs is PROVEN to know it before any read (Assert-ReferenceFrameGitNoLazyFetch,
 # below): a git that does not is refused, typed.
+# A FETCH IS IMPOSSIBLE WHATEVER GIT RUNS THE READ (adversary pass-13 A3 on c13b81b9: the probe proves the git found AT PROBE TIME; the git at that path can be
+# replaced by an older one before a later read, and that read fetched). GIT_ALLOW_PROTOCOL names the only transports git may use, overriding every protocol.*
+# configuration, and it is honoured since git 2.6.1, older than partial clone itself (2.19): set to 'none', a name no transport git ships has, every lazy fetch
+# ("could not fetch ... from promisor remote") fails without writing the object store, so no read depends on which git is found. The generator fetches nothing
+# and starts no transport. Boundary: a promisor remote the repository's own config sends through a helper named 'none' is the repository itself, as above.
 # No inherited GIT_* value is kept (adversary pass-10 A4 on 24c6bc6d: a kept GIT_CONFIG_NOSYSTEM that was not a boolean made every git exit 128).
 # NO READ RUNS A PROGRAM THE AMBIENT CONFIGURATION NAMES (adversary pass-10 A2 on 24c6bc6d: removing every GIT_* also removed a caller's GIT_CONFIG_COUNT override
 # of core.attributesFile, so a clean filter the global config named ran in DualVenueRunner's `hash-object` of the consent file and wrote a file). A filter is
@@ -203,6 +219,7 @@ foreach ($gitVariable in @('GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_T
 [Environment]::SetEnvironmentVariable('GIT_TERMINAL_PROMPT', '0')
 [Environment]::SetEnvironmentVariable('GIT_NO_LAZY_FETCH', '1')
 [Environment]::SetEnvironmentVariable('GIT_OPTIONAL_LOCKS', '0')
+[Environment]::SetEnvironmentVariable('GIT_ALLOW_PROTOCOL', 'none')
 [Environment]::SetEnvironmentVariable('GIT_ATTR_SOURCE', '4b825dc642cb6eb9a060e54bf8d69288fbee4904')
 [Environment]::SetEnvironmentVariable('GIT_ATTR_NOSYSTEM', '1')
 [Environment]::SetEnvironmentVariable('GIT_CONFIG_COUNT', '1')
@@ -265,8 +282,13 @@ function Test-ReferenceFrameOrdinalMember([string]$Value, [string[]]$Allowed) {
 if (-not (Test-ReferenceFrameOrdinalMember $GpuPlaybackRecon @('off', 'on'))) { Stop-Refused 'REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID' }
 
 $dvDir = Join-Path $PSScriptRoot '..\dual-venue'
-Import-Module (Join-Path $dvDir 'DualVenueRunner.psm1') -Force
-Import-Module (Join-Path $PSScriptRoot 'AttrCudaArtifacts.psm1') -Force
+# EVERY FILE THE GENERATOR READS FAILS TYPED (adversary pass-13 A4 on c13b81b9: [IO.File]::ReadAllBytes of a bundle temp file another process held open threw
+# outside a catch, so the caller got an exception, not exit 21 and a RESULT code). Each read of the generator's own files and of git's output -- these module
+# imports, every Resolve-Path, the module-source reads and every [IO.File] read -- is inside a try whose catch refuses, typed; the census test counts them.
+try {
+    Import-Module (Join-Path $dvDir 'DualVenueRunner.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot 'AttrCudaArtifacts.psm1') -Force
+} catch { Stop-Refused 'REFERENCE_FRAME_TOOLING_MODULE_UNREADABLE' }
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Join-Path $PSScriptRoot '..\..\..' }
 try { $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path } catch { throw 'REFERENCE_FRAME_REPOROOT_INVALID -RepoRoot does not resolve to an existing path' }
@@ -366,8 +388,11 @@ function Resolve-ReferenceFramePython {
     $python = Get-Command python.exe -ErrorAction SilentlyContinue
     if ($null -ne $python) {
         # a python.exe that cannot start is not Python 3 (header: EVERY PROCESS THIS GENERATOR STARTS FAILS TYPED)
+        # EVERY PYTHON THIS GENERATOR STARTS RUNS ISOLATED (adversary pass-13 A2 on c13b81b9): -I ignores every PYTHON* variable and the user site, so a
+        # sitecustomize.py on the caller's PYTHONPATH (which set GIT_TRACE for the resolver's git) never runs; -B writes no bytecode. The version check, the git
+        # probe, the validator and the resolver all start this way.
         $majorExit = -1
-        try { $major = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null); $majorExit = $LASTEXITCODE } catch { $major = @() }
+        try { $major = @(& $python.Source -I -B -c 'import sys; print(sys.version_info[0])' 2>$null); $majorExit = $LASTEXITCODE } catch { $major = @() }
         if ($majorExit -eq 0 -and $major.Count -eq 1 -and $major[0] -eq '3') { return @($python.Source) }
     }
     $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
@@ -403,7 +428,7 @@ function Get-ReferenceFrameGitBlobId([byte[]]$Bytes) {
 # so a stale .pyc of other code judged the spec; -B only stops writing one).
 $canonicalValidator = Join-Path $PSScriptRoot '..\..\gates\output_budget.py'
 if (-not (Test-Path -LiteralPath $canonicalValidator -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_GATE_VALIDATOR_MISSING' }
-$canonicalValidator = (Resolve-Path -LiteralPath $canonicalValidator).Path
+try { $canonicalValidator = (Resolve-Path -LiteralPath $canonicalValidator).Path } catch { Stop-Refused 'REFERENCE_FRAME_GATE_VALIDATOR_MISSING' }
 $specRelativePath = 'tools/gates/output-budget.json'
 $specBytes = $null
 $specBlob = $null
@@ -458,7 +483,7 @@ $disableLookAssistLiteral = if ($gateSpec.disableLookAssist) { '$true' } else { 
 function Resolve-ReferenceFrameClipParts([string]$Id) {
     $resolverPath = Join-Path $PSScriptRoot '..\..\gates\resolve_consented_clip.py'
     if (-not (Test-Path -LiteralPath $resolverPath -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVER_MISSING' }
-    $resolverPath = (Resolve-Path -LiteralPath $resolverPath).Path
+    try { $resolverPath = (Resolve-Path -LiteralPath $resolverPath).Path } catch { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVER_MISSING' }
     $pythonCommand = @(Resolve-ReferenceFramePython)
     $pyExe = $pythonCommand[0]
     $pyArgs = @($pythonCommand | Select-Object -Skip 1)
@@ -468,7 +493,9 @@ function Resolve-ReferenceFrameClipParts([string]$Id) {
         # a resolver that cannot start, or an emit file that cannot be read or parsed, is the same typed refusal as a non-zero exit (header: EVERY PROCESS
         # THIS GENERATOR STARTS FAILS TYPED); exit (Stop-Refused) is never caught by a catch, so the typed refusals inside keep their code
         $resolverExit = -1
-        try { [void](& $pyExe @pyArgs $resolverPath '--clip-id' $Id '--repo-root' $RepoRoot '--emit-json' $emitPath 2>&1); $resolverExit = $LASTEXITCODE } catch { $resolverExit = -1 }
+        # isolated like the probe that proved its git (Resolve-ReferenceFramePython: EVERY PYTHON THIS GENERATOR STARTS RUNS ISOLATED); the resolver puts its own
+        # directory on sys.path itself, so -I changes nothing it imports
+        try { [void](& $pyExe @pyArgs '-I' '-B' $resolverPath '--clip-id' $Id '--repo-root' $RepoRoot '--emit-json' $emitPath 2>&1); $resolverExit = $LASTEXITCODE } catch { $resolverExit = -1 }
         if ($resolverExit -ne 0 -or -not (Test-Path -LiteralPath $emitPath -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVE_REFUSED' }
         try { $resolved = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($emitPath)) | ConvertFrom-Json } catch { $resolved = $null }
         if ($null -eq $resolved) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVE_REFUSED' }
@@ -708,8 +735,10 @@ try {
         if (-not [string]::Equals([string]$saved, [string]$entry.sha256, [StringComparison]::Ordinal)) { Stop-Refused 'REFERENCE_FRAME_BUNDLE_BLOB_MISMATCH' }
         # ONE READ, PROVEN, THEN MEMORY ONLY (above; adversary A3 on cc0944cb, sibling): the text check and the base64 the job carries are the same in-memory
         # bytes, proven to be the committed blob and to hash to the sha256 the job bakes beside them.
-        $entryBytes = [IO.File]::ReadAllBytes($local)
-        if (-not [string]::Equals((Get-ReferenceFrameGitBlobId -Bytes $entryBytes), [string]$entry.blobId, [StringComparison]::Ordinal) -or
+        # a temp file another process holds, or that is gone, is the same typed refusal (header: EVERY FILE THE GENERATOR READS FAILS TYPED)
+        $entryBytes = $null
+        try { $entryBytes = [IO.File]::ReadAllBytes($local) } catch { $entryBytes = $null }
+        if ($null -eq $entryBytes -or -not [string]::Equals((Get-ReferenceFrameGitBlobId -Bytes $entryBytes), [string]$entry.blobId, [StringComparison]::Ordinal) -or
             -not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($entryBytes)).ToLowerInvariant(), [string]$entry.sha256, [StringComparison]::Ordinal)) {
             Stop-Refused 'REFERENCE_FRAME_BUNDLE_BLOB_MISMATCH'
         }
@@ -764,6 +793,9 @@ $identityLines += "gpuPlaybackRecon=$GpuPlaybackRecon"
 # captured differently). The digest (jobCode=, added below, once the template and every fragment are built) covers the template, every token fragment and the
 # embedded functions, so a change to what the job does is a new identity, work tree and outbox.
 
+# the module sources read here fail typed too (header: EVERY FILE THE GENERATOR READS FAILS TYPED)
+$embeddedFunctions = $null
+try {
 $embeddedFunctions = Get-AttrCudaEmbeddedFunctionSource -Name @(
     'Assert-AttrCudaSafeArtifactName',
     'Assert-AttrCudaDirectChild',
@@ -807,6 +839,7 @@ $embeddedFunctions = $embeddedFunctions + "`r`n`r`n" + (Get-AttrCudaEmbeddedFunc
     'Assert-AttrCudaOwnerFootageViewsIntact',
     'Close-AttrCudaOwnerFootageWorkspace'
 ))
+} catch { Stop-Refused 'REFERENCE_FRAME_TOOLING_MODULE_UNREADABLE' }
 
 # --- GPU playback recon fragments (header: GPU PLAYBACK RECON IS A GENERATOR PARAMETER) ---------------------------------------------------
 # Template tokens (GPU_RECON_*, and the ExtraEnv block). The declaration, the result.json parameter and the ExtraEnv block are emitted for both values (an
@@ -1480,4 +1513,9 @@ Write-Output "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$Too
         if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value) }
     }
     foreach ($gitVariable in @($callerGitEnvironment.Keys)) { [Environment]::SetEnvironmentVariable([string]$gitVariable, [string]$callerGitEnvironment[$gitVariable]) }
+}
+} finally {
+    # after the caller's environment is back (header of $gitEnvironmentLock), never before
+    $gitEnvironmentLock.ReleaseMutex()
+    $gitEnvironmentLock.Dispose()
 }
