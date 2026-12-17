@@ -664,8 +664,22 @@ function Get-DvCommittedFile {
     # pass-21 A6 on 004bde6a): a caller whose git reads no attributes (the reference-frame generator sets GIT_ATTR_SOURCE to the empty tree, so no filter a
     # committed row names can run) hashes the CRLF checkout of a committed `text eol=crlf` file raw under core.autocrlf=false, and the untouched checkout read
     # as dirty. The working copy is also accepted when its bytes with each CR before an LF dropped (git's `text` conversion on commit) hash to the committed
-    # blob; computed here, in-process, so no program runs. An edit still differs, and the text returned below is the blob's either way.
+    # blob; computed here, in-process, so no filter runs. An edit still differs, and the text returned below is the blob's either way.
+    # ONLY WHERE GIT ITSELF CONVERTS (adversary r10 pass A1 on d3253915): under a committed `-text` row the same CRLF bytes are an edit to git, and the
+    # fallback admitted them. The committed attributes are read with check-attr from HEAD (--attr-source; it reads attributes and runs no filter), and the
+    # fallback applies only when they make git convert the path on commit: text set, or text unspecified with eol set. text=auto and an attribute that
+    # cannot be read stay with the raw comparison above (fail closed).
+    $convertsOnCommit = $false
     if ($work.exitCode -eq 0 -and ([Text.Encoding]::ASCII.GetString($work.bytes)).Trim() -cne $blobSha) {
+        $attr = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('--attr-source=HEAD', 'check-attr', 'text', 'eol', '--', $RelativePath)
+        if ($attr.exitCode -eq 0) {
+            $attrText = [Text.Encoding]::UTF8.GetString($attr.bytes)
+            $textValue = [regex]::Match($attrText, '(?m): text: (\S+)\r?$').Groups[1].Value
+            $eolValue = [regex]::Match($attrText, '(?m): eol: (\S+)\r?$').Groups[1].Value
+            $convertsOnCommit = ($textValue -ceq 'set') -or ($textValue -ceq 'unspecified' -and ($eolValue -ceq 'crlf' -or $eolValue -ceq 'lf'))
+        }
+    }
+    if ($convertsOnCommit) {
         $workBytes = $null
         try { $workBytes = [IO.File]::ReadAllBytes($workFile) } catch { $workBytes = $null }
         if ($null -ne $workBytes -and [string]::Equals((Get-DvLfNormalisedBlobSha -Bytes $workBytes), $blobSha, [StringComparison]::Ordinal)) {

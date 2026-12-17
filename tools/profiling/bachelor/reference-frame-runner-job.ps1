@@ -325,6 +325,10 @@ if (-not $referenceFrameIsChild) {
         $childProcess = [System.Diagnostics.Process]::Start($childStart)
         $childStarted = $true
         try {
+            # both output streams are drained BEFORE the input is written (adversary r10 pass A5 on d3253915: a line longer than a pipe holds, -AgentRoot of
+            # 32760 spaces, written first, and a child that wrote more than a pipe holds before reading it, blocked both sides)
+            $childStderrRead = $childProcess.StandardError.ReadToEndAsync()
+            $childStdoutRead = $childProcess.StandardOutput.ReadToEndAsync()
             # the one parameter line (ASCII), then end of input; the child reads it before it prints anything, and a child that exits without reading it (other
             # code, a binding error) breaks the pipe, which changes nothing here: its exit and output decide, below
             try {
@@ -332,8 +336,7 @@ if (-not $referenceFrameIsChild) {
                 $childProcess.StandardInput.Flush()
             } catch { $null = $_ }
             try { $childProcess.StandardInput.Close() } catch { $null = $_ }
-            $childStderrRead = $childProcess.StandardError.ReadToEndAsync()
-            $childStdout = $childProcess.StandardOutput.ReadToEnd()
+            $childStdout = $childStdoutRead.Result
             $childStderr = $childStderrRead.Result
             $childProcess.WaitForExit()
             $childExit = $childProcess.ExitCode
@@ -417,8 +420,12 @@ if (-not $referenceFrameIsChild) {
                         }
                         $childFields[$childProperty.Name] = $childItems.ToArray()
                     }
+                    # startFrame is the one integer, every other field a string (adversary r10 pass A3 on d3253915: startFrame "120" was accepted)
+                    elseif ([string]::Equals($childProperty.Name, 'startFrame', [StringComparison]::Ordinal)) {
+                        if ($childValue.ValueKind -ne $kind::Number) { throw 'object' }
+                        $childFields[$childProperty.Name] = $childValue.GetInt32()
+                    }
                     elseif ($childValue.ValueKind -eq $kind::String) { $childFields[$childProperty.Name] = $childValue.GetString() }
-                    elseif ($childValue.ValueKind -eq $kind::Number) { $childFields[$childProperty.Name] = $childValue.GetInt32() }
                     else { throw 'object' }
                 }
                 if (-not [string]::Equals([string]::Join(',', [string[]]@($childFields.Keys)), $childShape, [StringComparison]::Ordinal)) { throw 'object' }
@@ -471,6 +478,17 @@ if (-not $referenceFrameIsChild) {
                 foreach ($childPrefix in $childAssignments.Keys) {
                     if (-not $childSeen.ContainsKey($childPrefix) -or $childSeen[$childPrefix] -ne 1) { throw 'request' }
                 }
+                # THE OBJECT'S FILES ARE THE JOB'S BUNDLE (adversary r10 pass A3 on d3253915: files [], a repeated row and a row whose sha256 was any string were
+                # accepted, so the returned object could contradict the job it names): each bundle entry line of the job bytes, in order, is one files row with
+                # the same name and sha256 (64 lower-case hex), and there is at least one.
+                $childBundle = [regex]::Matches([Text.UTF8Encoding]::new($false, $true).GetString($childJobBytes),
+                    "(?m)^    \[pscustomobject\]@\{ name = '((?:[^']|'')*)'; sha256 = '([0-9a-f]{64})'; base64 = '")
+                $childFiles = @($childFields['files'])
+                if ($childBundle.Count -lt 1 -or $childFiles.Count -ne $childBundle.Count) { throw 'files' }
+                for ($childIndex = 0; $childIndex -lt $childFiles.Count; $childIndex++) {
+                    if (-not [string]::Equals([string]$childFiles[$childIndex]['name'], $childBundle[$childIndex].Groups[1].Value.Replace("''", "'"), [StringComparison]::Ordinal) -or
+                        -not [string]::Equals([string]$childFiles[$childIndex]['sha256'], $childBundle[$childIndex].Groups[2].Value, [StringComparison]::Ordinal)) { throw 'files' }
+                }
                 $childFields['jobFile'] = [string]$OutFile
                 $childObjectOut = [pscustomobject]$childFields
             } finally { $childDocument.Dispose() }
@@ -488,14 +506,23 @@ if (-not $referenceFrameIsChild) {
             $childWriteFailed = $false
             $childFolderCreated = $false
             $childStream = $null
+            # A FOLDER COUNTS AS CREATED ONLY IF ONE NOW EXISTS THAT DID NOT (adversary r10 pass A4 on d3253915: the flag was set before CreateDirectory ran, so a
+            # creation that failed having created nothing, under a parent that is a file or denies adding a folder, threw untyped): the first missing folder of
+            # the path is noted before the attempt, and a failure leaves the refusal typed unless that folder exists afterwards.
+            $childFirstMissing = $null
             try {
                 $finalDirectory = [IO.Path]::GetDirectoryName($finalOutFile)
                 if (-not [string]::IsNullOrEmpty($finalDirectory) -and -not [IO.Directory]::Exists($finalDirectory)) {
-                    $childFolderCreated = $true
-                    [void][IO.Directory]::CreateDirectory($finalDirectory)
+                    $childFirstMissing = $finalDirectory
+                    $childParent = [IO.Path]::GetDirectoryName($childFirstMissing)
+                    while (-not [string]::IsNullOrEmpty($childParent) -and -not [IO.Directory]::Exists($childParent)) {
+                        $childFirstMissing = $childParent
+                        $childParent = [IO.Path]::GetDirectoryName($childFirstMissing)
+                    }
+                    try { [void][IO.Directory]::CreateDirectory($finalDirectory) } finally { $childFolderCreated = [IO.Directory]::Exists($childFirstMissing) }
                 }
                 $childStream = [IO.FileStream]::new($finalOutFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-            } catch { $childWriteFailed = $childFolderCreated }
+            } catch { $childWriteFailed = $childFolderCreated -or ($null -ne $childFirstMissing -and [IO.Directory]::Exists($childFirstMissing)) }
             if ($null -ne $childStream) {
                 try {
                     $childStream.Write($childJobBytes, 0, $childJobBytes.Length)
