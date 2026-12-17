@@ -125,9 +125,13 @@ param(
 )
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 16 A2 on cf9a7d16): dot-sourced, this script's scope IS its caller's, so the $PSDefaultParameterValues reset below
 # cleared the caller's own table, and under a caller's ReadOnly table it was a terminating variable-write error before the mode's typed result (as were the preference
-# assignments next). A dot-sourced run is refused here, before any variable is assigned, as Invoke-VenueStageChain.ps1 refuses one (no cmdlet, so no caller default reaches
-# it). Run in process with `&`, the script's scope is its own: an AllScope (or AllScope and ReadOnly) caller table is shadowed there and the caller's table is untouched
+# assignments next). A dot-sourced run is refused here, before the script BODY assigns any variable, as Invoke-VenueStageChain.ps1 refuses one (no cmdlet, so no caller default
+# reaches it). Run in process with `&`, the script's scope is its own: an AllScope (or AllScope and ReadOnly) caller table is shadowed there and the caller's table is untouched
 # (PowerShell 7.6.11, test_venue_chain_runner.py r8 p16 A2 controls).
+# r9 (adversary pass 19 A2, the boundary this check cannot move): PowerShell's parameter binder runs BEFORE the first statement of the body, and dot-sourced it writes the
+# bound parameters and their defaults (-Venue, -Repeats 1, ...) into the caller's scope; a ReadOnly caller variable of a parameter's name fails inside that binding, so no
+# typed refusal can print for it. No in-script check can come earlier than the binder. The supported calls are `&` and `pwsh -File` (Invoke-VenueStageChain.ps1 documents
+# the same limit); the guard only keeps the body (the defaults-table reset, the preferences) off the caller's scope.
 if ([string]::Equals([string]$MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) {
     [Console]::Error.WriteLine("CHAIN_USAGE DOT_SOURCED Invoke-VenueChain.ps1 was dot-sourced, so its variables would be its caller's (the caller's `$PSDefaultParameterValues would be cleared); run it with & or pwsh -File; no probe or claim is taken")
     exit 2
@@ -232,6 +236,17 @@ if ($null -ne $dTable) {
 $PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r9 (adversary pass 19 A1 on 487a4515): the offer helper is the function object of THIS import (the loaded VenueChain module whose file is
+# the one just imported), read from that module's own function drive (functions only, never an alias), and every offer decision calls that object: a caller's global alias
+# of the name outranks every function in command lookup, so by name it answered the census and the launch separately (eligible, ineligible, eligible). $null when no such
+# function was brought (a sibling from another revision): each decision then throws VENUE_HELPER_MISSING, which the census reads as "may be offered" and the run-time offer
+# as one typed SUPPLEMENTARY_ERROR skip. (The import line above keeps its shape: the fixtures derive a runner's sibling modules from it, venue_fixture_modules.py.)
+$suppSkipCommand = $null
+$vcPath = Join-Path $here 'VenueChain.psm1'
+$vcLoaded = Microsoft.PowerShell.Core\Get-Module -Name VenueChain
+foreach ($vcM in @($vcLoaded)) {
+    if ($null -ne $vcM -and [string]::Equals([string]$vcM.Path, $vcPath, [StringComparison]::OrdinalIgnoreCase)) { $suppSkipCommand = & $vcM { ${function:Get-VenueSupplementarySpecSkip} } }
+}
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueLeaseBatch.ps1 (bounded read, the leg's refusals, the output identity guard)
 Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2: the bounded supplementary child's warm-up (Invoke-VenueBoundedProcess, below), as the lease batch runner does: the job type's background
@@ -453,8 +468,26 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 # throws (VENUE_HELPER_MISSING: a sibling module from another revision) ended the chain before CHAIN_START, losing the Bachelor legs and the typed skip. For the census an
 # entry whose eligibility throws MAY be offered (its ultra-magnus outputs are listed: fail closed); the run-time offer judges it again inside the catch, where the same
 # throw is one typed SUPPLEMENTARY_ERROR skip and the Bachelor legs run.
+# r9 (adversary pass 19 A1 on 487a4515): each plan entry is judged ONCE, by the proved $suppSkipCommand, and the census ($suppPossible, the entry's venue alternation)
+# and the run-time offer (Invoke-SupplementaryCore) all read that one decision, so the claim, the output census and the launch can never disagree about one entry. The
+# decision is judged from the PLANNED bytes, so a second judgement could only differ by a helper that answers differently per call. A throw is kept and re-thrown by the
+# offer (a typed SUPPLEMENTARY_ERROR skip there); the census reads it as "may be offered" (fail closed).
+$suppDecision = @{}
+function Get-ChainSuppDecision([object]$Entry) {
+    $key = [string]$Entry.name
+    if (-not $suppDecision.ContainsKey($key)) {
+        $d = @{ why = ''; err = $null }
+        try {
+            if ($null -eq $suppSkipCommand) { throw "VENUE_HELPER_MISSING $(Join-Path $here 'VenueChain.psm1') exports no Get-VenueSupplementarySpecSkip (a sibling from another revision?); no supplementary leg is offered" }
+            $d.why = [string](& $suppSkipCommand -SpecPath ([string]$Entry.spec) -Backend ([string]$Entry.backend) -SpecText ([string]$Entry.specText))
+        } catch { $d.err = $_ }
+        $suppDecision[$key] = $d
+    }
+    $suppDecision[$key]
+}
 function Test-ChainSuppCensusEligible([object]$Entry) {
-    try { return (-not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$Entry.spec) -Backend ([string]$Entry.backend) -SpecText ([string]$Entry.specText))) } catch { return $true }
+    $d = Get-ChainSuppDecision $Entry
+    return ($null -ne $d.err -or -not $d.why)
 }
 $chainLogSafe = $false
 if (-not $planDeadlineHit) {
@@ -700,7 +733,10 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # second read whose bytes the child is not bound to; it reads no file, so it keeps its place in the order. After the stop and deadline checks, a bounded re-read (handed the
     # deadline itself) proves the path still holds the planned bytes: bytes swapped after planning are one typed final skip, before ultra-magnus is claimed or probed (the child
     # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one that uses its 30 s is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
-    $why = Get-VenueSupplementarySpecSkip -SpecPath $Leg.spec -Backend $Leg.backend -SpecText ([string]$Leg.specText)
+    # r9 (adversary pass 19 A1): the one decision the census read for this entry (Get-ChainSuppDecision), never a second by-name call
+    $suppD = Get-ChainSuppDecision $Leg
+    if ($null -ne $suppD.err) { throw $suppD.err }
+    $why = $suppD.why
     if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
     if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
     $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)

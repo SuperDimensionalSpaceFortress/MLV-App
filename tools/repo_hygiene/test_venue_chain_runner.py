@@ -3821,7 +3821,9 @@ $out | ConvertTo-Json -Compress -Depth 3
                     f.unlink(missing_ok=True)
 
     def test_r8_p16_a2_a_dot_sourced_chain_is_refused_before_it_assigns_anything_and_an_ampersand_call_keeps_the_callers_table(self) -> None:
-        """r8 (adversary pass 16 A2 on cf9a7d16): dot-sourced, the chain's scope is its caller's, so `$PSDefaultParameterValues = @{}` cleared the caller's table, and under a
+        """(r9, adversary pass 19 A2: "anything" is what the script BODY assigns; PowerShell's binder writes the bound parameters into a dot-sourcing caller's scope before the
+        body's first statement, a boundary no in-script check can move, documented at the guard in Invoke-VenueChain.ps1.)
+        r8 (adversary pass 16 A2 on cf9a7d16): dot-sourced, the chain's scope is its caller's, so `$PSDefaultParameterValues = @{}` cleared the caller's table, and under a
         caller's AllScope,ReadOnly table it was a terminating variable-write error before -ClaimStatus printed anything. A dot-sourced run is refused CHAIN_USAGE DOT_SOURCED
         (exit 2) before any assignment. Controls: run with `&`, an AllScope and an AllScope,ReadOnly caller table holding an unrelated default ('Select-Object:Skip' = 1)
         is shadowed in the script's own scope: -ClaimStatus exits 0 and the caller's table still holds its entry (measured on PowerShell 7.6.11; the pass's claim that
@@ -3987,6 +3989,38 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertNotIn("$ExecutionContext", code)
         self.assertIn("$script:DvLegSpecBackendCommand = ${function:Test-DvLegSpecBackend}", code)
         self.assertIn("$dvCmd = ${function:Get-VenuePlannedLegType}", code)
+
+    def test_r9_p19_a1_one_offer_decision_per_entry_serves_the_census_and_the_launch(self) -> None:
+        """r9 (adversary pass 19 A1 on 487a4515): the chain asked Get-VenueSupplementarySpecSkip BY NAME three times for one entry (the census's $suppPossible, the census's
+        per-entry venue alternation, the run-time offer), so a caller's global alias of the name could answer eligible, ineligible, eligible: ultra-magnus was claimed, the
+        entry's ultra-magnus sheet names were left out of the output census, and the offer then ran a leg that force-copies its sheet onto a spec hard-linked at such a name.
+        The chain now resolves the helper once as the function object of the VenueChain.psm1 it imported, and judges each entry ONCE; the census and the launch read that one
+        decision. The adversary's input (an in-process & call, the alias flipping on call 2), an alias that always answers ineligible, and no alias (control): each refuses the
+        plan LEG_SPEC_IS_CHAIN_OUTPUT (exit 2) before any leg starts, and the alias is never consulted."""
+        spa = self.specs[0]
+        flip = ("function global:Get-P19Skip { param($SpecPath, $Backend, $SpecText) $global:p19n++; if ($global:p19n -eq 2) { 'NO_SUPPLEMENTARY_CRITERIA' } "
+                "else { VenueChain\\Get-VenueSupplementarySpecSkip -SpecPath $SpecPath -Backend $Backend -SpecText $SpecText } }\n")
+        never = "function global:Get-P19Skip { param($SpecPath, $Backend, $SpecText) $global:p19n++; 'NO_SUPPLEMENTARY_CRITERIA' }\n"
+        for i, (mode, fn) in enumerate((("flip", flip), ("never", never), ("none", ""))):
+            with self.subTest(alias=mode):
+                self.leg_log.unlink(missing_ok=True)   # each subtest reads its own starts, whatever an earlier one left
+                d = self.case / f"p19a1-{i}"
+                d.mkdir()
+                sheets = d / "sheets"
+                sheets.mkdir()
+                os.link(spa, sheets / "sheet-sp-a-ultra-magnus-cpu-cinematic.png")
+                args = self.chain_args(d / "lane", [spa], "-Backend", "cpu", "-SheetCopyDir", str(sheets))
+                # parameter names bare (a quoted '-Venue' is a positional string), every value single-quoted
+                quoted = " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else "'" + a.replace("'", "''") + "'" for a in args[args.index("-File") + 2:])
+                script = ("$global:p19n = 0\n" + (fn + "Set-Alias -Name Get-VenueSupplementarySpecSkip -Value Get-P19Skip -Scope Global\n" if fn else "")
+                          + f"& '{RUNNER}' {quoted}\n'EXIT=' + $LASTEXITCODE\n'CALLS=' + $global:p19n\n")
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                lines = [l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))]
+                self.assertEqual(lines, ["EXIT=2", "CALLS=0"], r.stdout[-3000:] + r.stderr[-3000:])
+                self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+                self.assertEqual(self.starts(), [], "no leg starts on a refused plan")
+                self.leg_log.unlink(missing_ok=True)
 
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
