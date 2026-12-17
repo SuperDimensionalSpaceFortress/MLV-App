@@ -159,6 +159,23 @@ $ErrorActionPreference = 'Stop'
 # $PSNativeCommandUseErrorActionPreference = $true would make a non-zero exit THROW first (with Stop above), so a refusal became an untyped error (adversary A4
 # on cc0944cb). Pinned off for this script's own scope.
 $PSNativeCommandUseErrorActionPreference = $false
+# NO RECORD OF ANY STREAM LEAVES WHILE THE LOCK BELOW IS HELD (adversary pass-15 A1 on 5a263262): a caller that passed -Verbose and merged the verbose stream into
+# the output (4>&1, *>&1) received the module imports' verbose records under the lock. The generator writes nothing but its RESULT line and its result object,
+# both after the lock is released, so every other stream is pinned off for this script's own scope.
+$VerbosePreference = 'SilentlyContinue'
+$DebugPreference = 'SilentlyContinue'
+$WarningPreference = 'SilentlyContinue'
+$InformationPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+# GIT IS AN APPLICATION (adversary pass-15 A1 on 5a263262): every `& git` of this generator, and of the modules it imports, resolves a caller's global `git`
+# function or alias before git.exe, so the caller's own code ran INSIDE the held lock (where waiting on another run deadlocks) and chose what every read returned.
+# Refused, typed, before the lock is taken; Resolve-ReferenceFramePython looks up only applications for the same reason.
+$gitCommandFound = $null
+try { $gitCommandFound = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $gitCommandFound = $null }
+if ($null -eq $gitCommandFound -or $gitCommandFound.CommandType -ne [System.Management.Automation.CommandTypes]::Application) {
+    Write-Output 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_NOT_AN_APPLICATION'
+    exit 21
+}
 # THE CALLER'S SESSION KEEPS ITS GIT ENVIRONMENT (adversary pass-12 A4 on 5f2bb0c2). The block below sets this PROCESS's git environment, which every git the
 # generator starts inherits. Run with & in a session (as the tests and a hub script may), that process is the caller's, so its GIT_* variables are recorded
 # here and put back exactly in the finally at the end of this script, which runs on every way out: the emitted result, a typed refusal (exit runs a finally),
@@ -423,7 +440,8 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
 }
 # A Python 3 interpreter: python.exe when it is Python 3, else the py launcher with -3. Returns @(exe, args...).
 function Resolve-ReferenceFramePython {
-    $python = Get-Command python.exe -ErrorAction SilentlyContinue
+    # applications only (header: GIT IS AN APPLICATION): a caller's function or alias named python.exe is never run
+    $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $python) {
         # a python.exe that cannot start is not Python 3 (header: EVERY PROCESS THIS GENERATOR STARTS FAILS TYPED)
         # EVERY PYTHON THIS GENERATOR STARTS RUNS ISOLATED (adversary pass-13 A2 on c13b81b9): -I ignores every PYTHON* variable and the user site, so a
@@ -436,7 +454,7 @@ function Resolve-ReferenceFramePython {
         try { $major = @(& $python.Source -I -B -S -c 'import sys; print(sys.version_info[0])' 2>$null); $majorExit = $LASTEXITCODE } catch { $major = @() }
         if ($majorExit -eq 0 -and $major.Count -eq 1 -and $major[0] -eq '3') { return @($python.Source) }
     }
-    $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
+    $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $launcher) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
     return @($launcher.Source, '-3')
 }
