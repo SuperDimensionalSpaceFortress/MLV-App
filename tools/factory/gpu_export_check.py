@@ -137,8 +137,10 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                 require(len(hdr) >= 4 and hdr[:2] == b'\xff\xd8' and eoi == b'\xff\xd9',
                         'invalid lossless JPEG DNG strip')
                 pos = 2
+                sof_dims = None
                 sof_ids = None
-                dht_ids = set()
+                dht_min_bits = {}
+                sos_min_bits = 0
                 saw_sos = False
                 sos_end = None
                 limit = len(hdr) - (2 if cnt <= 4096 else 0)
@@ -164,10 +166,14 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                             require(t_pos + 17 <= t_end, 'invalid lossless JPEG DNG strip')
                             tc_th = hdr[t_pos]
                             require((tc_th >> 4) == 0 and (tc_th & 0x0F) <= 3, 'invalid lossless JPEG DNG strip')
-                            num_syms = sum(hdr[t_pos + 1:t_pos + 17])
+                            counts = hdr[t_pos + 1:t_pos + 17]
+                            num_syms = sum(counts)
+                            require(num_syms > 0, 'invalid lossless JPEG DNG strip')
+                            kraft = sum(c << (15 - idx) for idx, c in enumerate(counts))
+                            require(kraft <= 65536, 'invalid lossless JPEG DNG strip')
                             t_pos += 17 + num_syms
                             require(t_pos <= t_end, 'invalid lossless JPEG DNG strip')
-                            dht_ids.add(tc_th & 0x0F)
+                            dht_min_bits[tc_th & 0x0F] = next(idx + 1 for idx, c in enumerate(counts) if c > 0)
                     elif marker == 0xC3:
                         require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
                         precision = hdr[pos + 2]
@@ -181,26 +187,32 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                                 and ((sof_w == img_width and sof_h * comps == img_height)
                                      or (sof_h == img_height and sof_w * comps == img_width)),
                                 'invalid lossless JPEG DNG strip')
+                        sof_dims = (sof_w, sof_h)
                         sof_ids = [hdr[pos + 8 + 3 * j] for j in range(comps)]
                         require(len(set(sof_ids)) == comps, 'invalid lossless JPEG DNG strip')
                     elif marker == 0xDA:
-                        require(sof_ids is not None and dht_ids and seg_len >= 6, 'invalid lossless JPEG DNG strip')
+                        require(sof_ids is not None and dht_min_bits and seg_len >= 6,
+                                'invalid lossless JPEG DNG strip')
                         ns = hdr[pos + 2]
                         require(1 <= ns <= len(sof_ids) and seg_len == 6 + 2 * ns, 'invalid lossless JPEG DNG strip')
                         sos_ids = [hdr[pos + 3 + 2 * j] for j in range(ns)]
                         require(len(set(sos_ids)) == ns and set(sos_ids).issubset(sof_ids),
                                 'invalid lossless JPEG DNG strip')
+                        sos_min_bits = 0
                         for j in range(ns):
-                            require((hdr[pos + 4 + 2 * j] >> 4) in dht_ids, 'invalid lossless JPEG DNG strip')
+                            th = hdr[pos + 4 + 2 * j] >> 4
+                            require(th in dht_min_bits, 'invalid lossless JPEG DNG strip')
+                            sos_min_bits += dht_min_bits[th]
                         saw_sos = True
                         sos_end = pos + seg_len
                         break
                     pos += seg_len
-                require(sof_ids is not None and saw_sos and sos_end is not None and sos_end < cnt - 2,
+                require(sof_ids is not None and sof_dims is not None and saw_sos and sos_end is not None and sos_end < cnt - 2,
                         'invalid lossless JPEG DNG strip')
                 f.seek(off + sos_end)
                 entropy = f.read((cnt - 2) - sos_end)
-                require(len(entropy) == (cnt - 2) - sos_end and any(entropy),
+                min_entropy_bytes = (sof_dims[0] * sof_dims[1] * sos_min_bits + 7) // 8
+                require(len(entropy) == (cnt - 2) - sos_end and len(entropy) >= min_entropy_bytes and any(entropy),
                         'invalid lossless JPEG DNG strip')
                 e_idx = 0
                 while True:
