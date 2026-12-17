@@ -1572,8 +1572,10 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # single-line guards, + 2 BASE_PASS_KEEP rows (A3, A4), - the retired every-start incident fixture, + 1 re-pinned sentence-end fixture
 # = 39211 (derived). r5 fix 2 (adversary 58849aaa A1-A3): + 10 single-line guards (the 3 mutation fixtures among them) = 39221 (derived).
 # r6 (adversary 70ec2093 A1-A3): + 11 single-line guards (the 3 mutation fixtures among them) and + 2 RED_PASS rows = 39234 (derived); A2's
-# two line-break rows are MULTILINE_REFUSE and its paragraph-break twin MULTILINE_PASS.
-DIFFERENTIAL_CORPUS_ROWS = 39234
+# two line-break rows are MULTILINE_REFUSE and its paragraph-break twin MULTILINE_PASS. r6 fix 1 (adversary 3e26f145 A2-A4): - the 2 r6
+# RED_PASS twins (a closed code span, a hyphenated name: refused now, as on master) + 7 single-line guards = 39239 (derived); the O'Neil row
+# and the two retired mutation texts were seeds already.
+DIFFERENTIAL_CORPUS_ROWS = 39239
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -4429,12 +4431,10 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("h1-two-pre-modifiers", "The MLVApp playback card is open here."),
         ("h1-a5-closing-bracket", "Status [the gui-smoke card is open here]."),
         ("h1-a5-closing-quote", "Status: \"the gui-smoke card is open here\"."),
-        ("h1-a5-curly-apostrophe-in-the-relative", "This card closes the gui-smoke sibling that O’Neil left open here."),
+        # FP-2 r6 fix 1 (adversary 3e26f145 A4): the relative's subject is a closed list now, so the O’Neil row moved to GUARD_REFUSE
+        # (h1-a5-curly-apostrophe-in-the-relative) -- refused as on master
         # r1 fix 2 (adversary 7d8a4f99): A5's closing curly quote
         ("h1-7d-a5-curly-closing-quote", "Status: ‘the gui-smoke card is open here’."),
-        # FP-2 r6 (adversary 70ec2093 A1, A3): a code span closed by a run of the same length, and a hyphenated name, still discount
-        ("h1-fp2r6-a1-closed-code-span", "Read ``Release Notes``. The MLVApp playback item that r19 left open here."),
-        ("h1-fp2r6-a3-hyphenated-name", "This card closes the gui-smoke sibling that Jean-Luc left open here."),
         # FP-2 r5: H2 is WITHDRAWN (adversary a7d94031 A1-A5, the fifth pass in a row to reopen its restoration grammar), so its RED rows
         # -- BACHELOR_REAL and the h2-* rows -- left this tuple. Each is refused again, as on master: H2_WITHDRAWN_REFUSE below.
     )
@@ -4654,6 +4654,23 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         ("adv12-a3-modifier-letter-apostrophe", "The MLVApp playback item that Shouldʼve remained open here."),
         ("h1-fp2r6-a3-turned-comma-apostrophe", "The MLVApp playback items that Shouldʻve remained open here."),
         ("h1-fp2r6-a3-connector-in-a-name", "The MLVApp playback items that Should_ve remained open here."),
+        # FP-2 r6 fix 1: adversary pass 3e26f145 findings[].input verbatim (A2-A4; A1 is the parity pin; A2's and A3's line-break twins
+        # are MULTILINE_REFUSE rows), then siblings. Each PASSED on 3e26f145 (probe6f1-red-3e26f145.txt); master refuses them.
+        ("adv13-a2-escaped-backtick-flips-the-count",
+         "Reference \\`. Double-click `Release Notes. The MLVApp playback item that r19 left open here.`"),
+        ("h1-fp2r6f1-a2-possessive-spends-the-curly-quote",
+         "Double-click ‘The Editors’ Release Notes. The MLVApp playback item that r19 left open here.’"),
+        # (an unclosed guillemet: a closing » is no closer of the status shape, which would refuse the row for another reason)
+        ("h1-fp2r6f1-a2-guillemets", "Double-click «Release Notes. The MLVApp playback item that r19 left open here."),
+        ("adv13-a3-two-spaces-in-a-launch-verb", "The MLVApp playback item is open here; kick  off the clip."),
+        ("h1-fp2r6f1-a3-tab-in-a-launch-verb", "The MLVApp playback item is open here; kick\toff the clip."),
+        ("adv13-a4-colloquial-contraction", "The MLVApp playback item that Shoulda kept open here."),
+        ("adv13-a4-apostrophe-contraction", "The MLVApp playback item that Y'all kept open here."),
+        ("h1-a5-curly-apostrophe-in-the-relative", "This card closes the gui-smoke sibling that O’Neil left open here."),
+        # the texts of two retired mutation pins: with the relative's subject closed, no playback word and no second `here` can sit after
+        # the head of an admitted shape, so the pre-modifier and own-here guards stay in the lint as defense in depth with no fixture
+        ("mut-h1-pre-modifiers-only", "This card closes the sibling that MLVApp left open here."),
+        ("mut-h1-the-shapes-own-here", "This card closes the gui-smoke sibling that Here left open here."),
     ) + H2_WITHDRAWN_REFUSE
     # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A4): guard rows that hold a line break. They are kept OUT of the single-line
     # differential corpus (a line-break text costs one extra pwsh per lint there: LintDifferentialPinTests.MAX_PWSH_SPAWNS) and run through
@@ -4674,6 +4691,11 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # FP-2 r6 (adversary 70ec2093 A2): a line that opens no real sentence continues the status sentence, so its launch verb counts
         ("adv12-a2-continuation-line-lf", "The MLVApp playback item is open here\nplay the clip."),
         ("h1-fp2r6-a2-ellipsis-ends-the-line-crlf", "The MLVApp playback item is open here...\r\nPlay the clip."),
+        # FP-2 r6 fix 1 (adversary 3e26f145 A3): a launch verb broken over a line break
+        ("h1-fp2r6f1-a3-launch-verb-over-a-line-break", "The MLVApp playback item is open here; kick\noff the clip."),
+        # FP-2 r6 fix 1 (adversary 3e26f145 A2): a quotation still open at a paragraph break carries its marks into the next paragraph
+        ("h1-fp2r6f1-a2-quotation-across-a-paragraph", "Double-click \"Release\n\nNotes. The MLVApp playback item that r19 left open here.\""),
+        ("h1-fp2r6f1-a2-code-span-across-a-paragraph", "Double-click ``Release\n\nNotes. The MLVApp playback item that r19 left open here.``"),
     )
     # ... and multi-line rows a REAL sentence start keeps passing (the previous line ends a sentence, or is a heading)
     MULTILINE_PASS = (
@@ -4682,6 +4704,9 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # FP-2 r6 (adversary 70ec2093 A2): a paragraph break ends the status sentence, so a launch in the next paragraph is not counted in it
         # (a line right after "here." does not: "here" is a short word, which the abbreviation test reads fail closed as no sentence end)
         ("h1-fp2r6-a2-next-paragraph-is-a-new-sentence", "The MLVApp playback item is open here.\n\nPlay the clip."),
+        # FP-2 r6 fix 1 (adversary 3e26f145 A2): a CLOSED code span of an earlier paragraph leaves no mark behind (in its own paragraph
+        # any mark voids the bare lead, fail closed)
+        ("h1-fp2r6f1-a2-closed-span-in-an-earlier-paragraph", "Read `notes` first.\n\nThe MLVApp playback item that r19 left open here."),
     )
     # r2 (adversary f040fb63 A4): rows the pre-change master PASSES and the head passes too -- f040fb63 refused them, because blocking the
     # restored inheritance also dropped the clause's OWN "do not". A clause's own strong negation travels as on master (OwnStrong).
@@ -4713,12 +4738,11 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
     MUTATION_REFUSE = (
         # r2: the closed lead (A1) also refuses the r1 row "Double-click MLVApp for the ticket ...", so this guard is pinned by a row whose
         # lead is closed and whose playback word sits in the relative.
-        ("mut-h1-pre-modifiers-only", "This card closes the sibling that MLVApp left open here."),
+        # FP-2 r6 fix 1: mut-h1-pre-modifiers-only and mut-h1-the-shapes-own-here retired (their texts are GUARD_REFUSE rows): the closed
+        # relative subject leaves no admitted shape either guard can be the only refusal of
         ("mut-h1-clause-end-anchor", "This card closes the gui-smoke sibling that r19 left open here for now."),
         # FP-2 r5: every H2 mutation row (mut-h2-*, mut-fp2-a2, mut-fp2f1-a2, mut-fp2r3-a1..a3) retired with H2 itself; each text stays a
         # GUARD_REFUSE row, so the withdrawn grammar stays pinned refused.
-        # r2: likewise, a closed lead with another `here` (in the relative) pins the shape's-own-here guard.
-        ("mut-h1-the-shapes-own-here", "This card closes the gui-smoke sibling that Here left open here."),
         # r2 (adversary f040fb63 A1-A3)
         ("mut-h1-r2-closed-lead", "Double-click the MLVApp playback item that r19 left open here."),
         ("mut-h1-r2-bare-lead-at-sentence-start", "Play MLVApp on Bachelor, then the playback card that r19 left open here."),
@@ -4731,30 +4755,34 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         # "mut-fp2-a3-every-incident-start" retired with the every-start scan of rule 1 (master's first-match reading again; its old text
         # stays a GUARD_REFUSE row, refused by the first match now that H2 is withdrawn).
         ("mut-fp2-a4-real-sentence-start", "Double-click e.g. the MLVApp playback item that r19 left open here."),
-        # FP-2 r3: `need` is a closed predicate word now (A5), so an all-capitals word outside that list pins the lower-case test
-        ("mut-fp2-a5-name-has-a-lower-case-letter", "The MLVApp playback items that SOMEONE kept open here."),
+        # FP-2 r6 fix 1 (adversary 3e26f145 A4): the open name shape is retired (a closed RelativeSubjectNames list instead), and with it the
+        # four name-exclusion pins (mut-fp2-a5-name-has-a-lower-case-letter, mut-fp2r3-a5-closed-word-is-no-name,
+        # mut-fp2r5f2-a3-contraction-is-no-name, mut-fp2r6-a3-cased-letters-only); each text stays a GUARD_REFUSE row.
         # FP-2 r3 (adversary 804419f4 A4, A5): each a GUARD_REFUSE row too
         # FP-2 r5 fix 1: the closed abbreviation test (bfc30366 A1) now also refuses a bare "..." token, so the sentence-end guard is
         # pinned by an ellipsis glued to a long word (the old text stays a GUARD_REFUSE row: adv8-a4-ellipsis-is-no-sentence-end)
         ("mut-fp2r3-a4-sentence-end-token", "Double-click Notes... The MLVApp playback item that r19 left open here."),
-        ("mut-fp2r3-a5-closed-word-is-no-name", "The MLVApp playback items that Need kept open here."),
         # FP-2 r5 (adversary a7d94031 A4): no base-form status verb; a GUARD_REFUSE row too
         ("mut-fp2r5-a4-no-base-form-status-verb", "The MLVApp playback item keep open here."),
         # FP-2 r5 fix 2 (adversary 58849aaa A1-A3, inputs verbatim): each a GUARD_REFUSE row too
         ("mut-fp2r5f2-a1-open-quotation", 'Double-click "Release Notes. The MLVApp playback item that r19 left open here."'),
         ("mut-fp2r5f2-a2-only-launch-verb", "The MLVApp playback item is open here, play the clip."),
-        ("mut-fp2r5f2-a3-contraction-is-no-name", "The MLVApp playback items that Should've remained open here."),
-        # FP-2 r6 (adversary 70ec2093 A1-A3, inputs verbatim): each a GUARD_REFUSE row too
-        ("mut-fp2r6-a1-delimiter-run", "Double-click ``Release Notes. The MLVApp playback item that r19 left open here.``"),
+        # FP-2 r6 (adversary 70ec2093 A2, input verbatim) and r6 fix 1 (adversary 3e26f145 A2-A4, inputs verbatim): each a GUARD_REFUSE row
+        # too. 70ec2093 A1's run model pins on a paragraph break now (MULTILINE_MUTATION_REFUSE): inside one paragraph any mark voids the lead.
         ("mut-fp2r6-a2-real-sentence-continues", "The MLVApp playback item is open here... play the clip."),
-        ("mut-fp2r6-a3-cased-letters-only", "The MLVApp playback item that Shouldʼve remained open here."),
+        ("mut-fp2r6f1-a2-quote-category", "Double-click «Release Notes. The MLVApp playback item that r19 left open here."),
+        ("mut-fp2r6f1-a3-white-space-run", "The MLVApp playback item is open here; kick  off the clip."),
+        ("mut-fp2r6f1-a4-closed-name-list", "The MLVApp playback item that Shoulda kept open here."),
+    )
+    # FP-2 r6 fix 1: mutation fixtures that hold a line break (the paragraph carry of an open quotation). Kept out of MUTATION_REFUSE, whose
+    # texts join the module-level HERE_FP_GUARDS corpus (no line-break text there); each is a MULTILINE_REFUSE row too.
+    MULTILINE_MUTATION_REFUSE = (
+        ("mut-fp2r6-a1-delimiter-run", "Double-click ``Release\n\nNotes. The MLVApp playback item that r19 left open here.``"),
+        ("mut-fp2r6f1-a2-paragraph-carry", "Double-click \"Release\n\nNotes. The MLVApp playback item that r19 left open here.\""),
     )
     # (guard label, exact text in the lint, its mutation, the MUTATION_REFUSE label the mutation must admit). Each text occurs exactly once.
     GUARD_MUTATIONS = (
-        ("H1 every playback word is a pre-modifier of the head", "if ($after -gt $at) { return $null }", "if ($after -gt $at) { break }",
-         "mut-h1-pre-modifiers-only"),
         ("H1 anchored at the clause end", "$rsq + $rdq + ']*\\z'", "$rsq + $rdq + ']*'", "mut-h1-clause-end-anchor"),
-        ("H1 the discount belongs to the shape's own here", "$Discount.Here -eq $MarkerIndex", "$true", "mut-h1-the-shapes-own-here"),
         # r2 (adversary f040fb63 A1)
         ("H1 a closed lead before the status NP", "if ($lm.Success -and $SentenceStart)", "if ($true)", "mut-h1-r2-closed-lead"),
         # FP-2 r5 (adversary bfc30366 A2): every closed lead, the subject form too, needs a real sentence start
@@ -4768,25 +4796,25 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "mut-h1-r2f1-relative-no-predicate-word"),
         # LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A3-A5)
         ("H1 a bare lead needs a real sentence start", " -and $items[$itemIndex].RealStart -and", " -and", "mut-fp2-a4-real-sentence-start"),
-        # FP-2 r5 fix 2 (adversary 58849aaa A1-A3)
-        ("H1 no real start inside an open quotation", " -and -not (Test-LintQuoteOpen -State $quote)", "", "mut-fp2r5f2-a1-open-quotation"),
+        # FP-2 r5 fix 2 (adversary 58849aaa A1-A2). r6 fix 1 (adversary 3e26f145 A2): any mark of the paragraph voids the real start
+        ("H1 no real start after a quotation mark of the paragraph", " -and $quote.Marks -eq 0", "", "mut-fp2r5f2-a1-open-quotation"),
         ("H1 the status word is the sentence's only launch verb", " -and $sentLaunchVerbs -eq 1)", ")", "mut-fp2r5f2-a2-only-launch-verb"),
-        ("H1 a contraction is no name", "(?![\\w'${rsq}\\-]*['${rsq}](?i:ve|t|ll|re|d|s|m)\\z)", "", "mut-fp2r5f2-a3-contraction-is-no-name"),
-        # FP-2 r6: the name is cased letters now (70ec2093 A3); the lower-case lookahead is pinned on its own
-        ("H1 a relative-subject name holds a lower-case letter", "\\p{Lu}(?=[\\p{Lu}\\p{Ll}'${rsq}\\-]*\\p{Ll})", "\\p{Lu}",
-         "mut-fp2-a5-name-has-a-lower-case-letter"),
-        # FP-2 r6 (adversary 70ec2093 A1-A3)
+        # FP-2 r6 (adversary 70ec2093 A1, A2) and r6 fix 1 (adversary 3e26f145 A2-A4)
         ("H1 a quotation delimiter is a run of one mark", " -or $State.DqRun -gt 0 -or $State.BtRun -gt 0 -or $State.SqRun -gt 0", "",
          "mut-fp2r6-a1-delimiter-run"),
-        ("H1 the only launch verb of the whole real sentence", "if ($items[$j].RealStart) { $acc = 0 }", "$acc = 0",
+        ("H1 a paragraph break keeps an open quotation's marks", " -and -not (Test-LintQuoteOpen -State $quote)) { $quote = New-LintQuoteState }",
+         ") { $quote = New-LintQuoteState }", "mut-fp2r6f1-a2-paragraph-carry"),
+        ("H1 every Unicode quotation mark counts", "$cat -eq 'InitialQuotePunctuation' -or", "", "mut-fp2r6f1-a2-quote-category"),
+        ("H1 the only launch verb of the whole real sentence", "($j -gt $first -and $items[$j].RealStart)", "($j -gt $first)",
          "mut-fp2r6-a2-real-sentence-continues"),
-        ("H1 a name is cased letters only", "[\\p{Lu}\\p{Ll}]*(?:['${rsq}\\-][\\p{Lu}\\p{Ll}]+)*", "[\\w'${rsq}\\-]*",
-         "mut-fp2r6-a3-cased-letters-only"),
+        ("H1 the sentence's launch verbs are read over one-space white space", "($sentenceText.ToString() -replace '\\s+', ' ')",
+         "($sentenceText.ToString())", "mut-fp2r6f1-a3-white-space-run"),
+        ("H1 a relative's subject name is a closed list", "$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectNames))",
+         "\\p{Lu}[\\w'${rsq}\\-]*", "mut-fp2r6f1-a4-closed-name-list"),
         # FP-2 r3: the one-launch test now counts app tokens (a launcher token or an MLVApp token) and mode tokens; the same r2 row pins it
         # FP-2 r3 (adversary 804419f4 A1-A5). A3's row has one .exe token, so it survives the r2 count and needs the app / mode count.
         ("H1 a sentence ends in a letter and one mark", "return (Get-LintRegex ('\\p{L}' + $closers + '[.!?]' + $closers + '\\z')).IsMatch($tok)",
          "return $true", "mut-fp2r3-a4-sentence-end-token"),
-        ("H1 a closed predicate word is no name", "(?!(?i:${notName})\\z)", "", "mut-fp2r3-a5-closed-word-is-no-name"),
         # FP-2 r5 (adversary a7d94031 A4)
         ("H1 no base-form status verb", "@('left', 'leaves', 'kept', 'keeps', 'stays',",
          "@('left', 'leaves', 'kept', 'keeps', 'keep', 'stays',", "mut-fp2r5-a4-no-base-form-status-verb"),
@@ -4827,11 +4855,11 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         for pron in lists.get("RelativeSubjectPronouns", []):
             rows.append((f"RelativeSubjectPronouns:{pron}:allow", True, f"This card closes the gui-smoke sibling that {pron} left open here."))
             rows.append((f"RelativeSubjectPronouns:{pron}:defeater", False, f"This card closes the gui-smoke sibling that {pron} need kept open here."))
-        # FP-2 r5 (H2 withdrawn): ComplementPredicateWords only DEFEAT an H1 relative subject ($notName): the member, capitalised, is no
-        # name ("that Must kept open here"); the allow row is the twin with a round tag.
-        for word in lists.get("ComplementPredicateWords", []):
-            rows.append((f"ComplementPredicateWords:{word}:allow", True, "The MLVApp playback items that r19 kept open here."))
-            rows.append((f"ComplementPredicateWords:{word}:defeater", False, f"The MLVApp playback items that {word[:1].upper() + word[1:]} kept open here."))
+        # FP-2 r6 fix 1 (adversary 3e26f145 A4): the closed names (ComplementPredicateWords is retired with the open name shape it fed).
+        # A defeater lower-cases the member: the list is matched case-sensitively, so a lower-case word is no name.
+        for name in lists.get("RelativeSubjectNames", []):
+            rows.append((f"RelativeSubjectNames:{name}:allow", True, f"This card closes the gui-smoke sibling that {name} left open here."))
+            rows.append((f"RelativeSubjectNames:{name}:defeater", False, f"This card closes the gui-smoke sibling that {name} need kept open here."))
         return rows
 
     @classmethod
@@ -4843,7 +4871,7 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
             cls.texts = list(dict.fromkeys(
                 [t for _, t in cls.RED_PASS] + [cls.SENTENCE_START_TWIN] + [t for _, t in cls.GUARD_REFUSE] + [t for _, t in cls.KNOWN_GAP_PASS]
                 + [t for _, t in cls.BASE_PASS_KEEP] + [t for _, t in cls.MUTATION_REFUSE] + [t for _, _, t in cls.member_rows]
-                + [t for _, t in cls.MULTILINE_REFUSE] + [t for _, t in cls.MULTILINE_PASS]))
+                + [t for _, t in cls.MULTILINE_REFUSE] + [t for _, t in cls.MULTILINE_PASS] + [t for _, t in cls.MULTILINE_MUTATION_REFUSE]))
             cls.verdicts = dict(zip(cls.texts, _batch_counts(LINT_PS1, cls.texts, cls.tmp, "here-fp")))
         except BaseException:
             # r2 fix 2 (adversary d90333f9 A7): tearDownClass does not run after a failed setUpClass, so the temp dir is removed here
@@ -5036,7 +5064,7 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
     def test_the_lint_exposes_and_reads_the_h1_lists(self):
         body = _lint_reading_body()
         self.assertTrue(set(self.lists.get("RelativeStatusVerbs", [])) <= set(self.lists["StatusVerbs"]), "a RelativeStatusVerbs member that is no StatusVerbs member")
-        for key in ("StatusLaunchWords", "StatusVerbs", "StatusCardNouns", "StatusLabels", "StatusSubjects", "MentionVerbs", "ComplementPredicateWords",
+        for key in ("StatusLaunchWords", "StatusVerbs", "StatusCardNouns", "StatusLabels", "StatusSubjects", "MentionVerbs", "RelativeSubjectNames",
                     "RelativeStatusVerbs", "RelativeSubjectPronouns"):
             self.assertTrue(self.lists.get(key), f"list {key} is missing or empty")
             self.assertIn(f"$lists.{key}", body, f"the lint does not read list {key}")
@@ -5054,10 +5082,12 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
         self.assertEqual([], wrong)
 
     def test_each_guard_mutation_turns_its_fixture_red(self):
-        wrong = [label for label, text in self.MUTATION_REFUSE if self.verdicts[text] == 0]
+        fixtures = self.MUTATION_REFUSE + self.MULTILINE_MUTATION_REFUSE
+        wrong = [label for label, text in fixtures if self.verdicts[text] == 0]
         self.assertEqual([], wrong, "a mutation fixture is not refused by the unmodified lint")
         source = LINT_PS1.read_text(encoding="utf-8")
-        rows = dict(self.MUTATION_REFUSE)
+        rows = dict(fixtures)
+        self.assertEqual(len(fixtures), len(rows), "a mutation fixture label is used twice")
         self.assertEqual(sorted(rows), sorted(label for _, _, _, label in self.GUARD_MUTATIONS), "every mutation row is used by one guard")
         survivors, broken = [], []
         for n, (guard, old, new, label) in enumerate(self.GUARD_MUTATIONS):

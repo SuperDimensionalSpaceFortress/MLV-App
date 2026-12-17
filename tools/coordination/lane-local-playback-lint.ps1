@@ -369,8 +369,13 @@ function Test-AbbreviationEnd {
 # curly single quote) also keeps the length of the run that opened it (DqRun, BtRun, SqRun; 0 = none open): a run of the SAME length closes
 # it, a run of another length is content of the open quotation (the Markdown code-span rule). Fail closed: the mark is open while its run is
 # open OR its character count is odd (the r5 test), so the run model only ever adds an open reading.
+# FP-2 r6 fix 1 (adversary 3e26f145 A2): no count can tell an escaped backtick ("\`") or a possessive ("Editors' ") from a delimiter, and
+# each one flips the reading of every mark after it. So the count no longer decides whether a piece opens a real sentence: Marks counts
+# EVERY quotation, code or bracket mark (an apostrophe between two letters aside) seen in the paragraph so far, and a piece after any of
+# them opens none (Get-LocalPlaybackPromptFindings). The balance (Test-LintQuoteOpen) only decides whether a paragraph break resets that
+# count: a quotation or code span still open at the break carries into the next paragraph.
 function New-LintQuoteState {
-    return [pscustomobject]@{ Dq = 0; Bt = 0; Sq = 0; DqRun = 0; BtRun = 0; SqRun = 0; Paren = 0; Square = 0; Brace = 0; Ldq = 0; Lsq = 0 }
+    return [pscustomobject]@{ Dq = 0; Bt = 0; Sq = 0; DqRun = 0; BtRun = 0; SqRun = 0; Paren = 0; Square = 0; Brace = 0; Ldq = 0; Lsq = 0; Marks = 0 }
 }
 
 # The opening run length after a run of $Run marks: none open -> it opens; the same length -> it closes; another length -> unchanged.
@@ -390,6 +395,11 @@ function Update-LintQuoteState {
         $j = $i + 1
         while ($j -lt $Text.Length -and $Text[$j] -eq $ch) { $j++ }
         $run = $j - $i
+        # Marks: the ASCII quotes and backtick and EVERY Unicode opening / closing / initial-quote / final-quote punctuation (brackets,
+        # curly and low-9 quotes, guillemets, CJK corner brackets), a closed set by category; an apostrophe between two letters is taken back
+        $cat = [char]::GetUnicodeCategory($ch)
+        if ('"`'''.IndexOf($ch) -ge 0 -or $cat -eq 'OpenPunctuation' -or $cat -eq 'ClosePunctuation' -or $cat -eq 'InitialQuotePunctuation' -or
+            $cat -eq 'FinalQuotePunctuation') { $State.Marks += $run }
         switch ([int]$ch) {
             0x22 { $State.Dq += $run; $State.DqRun = Step-LintQuoteRun -Open $State.DqRun -Run $run }
             0x60 { $State.Bt += $run; $State.BtRun = Step-LintQuoteRun -Open $State.BtRun -Run $run }
@@ -405,7 +415,8 @@ function Update-LintQuoteState {
             { $_ -eq 0x27 -or $_ -eq 0x2019 } {
                 # one mark between two letters is an apostrophe ("don't", "O'Neil"); a run of two or more never is
                 $between = ($run -eq 1 -and $i -gt 0 -and [char]::IsLetter($Text[$i - 1]) -and $j -lt $Text.Length -and [char]::IsLetter($Text[$j]))
-                if (-not $between) {
+                if ($between) { $State.Marks-- }
+                else {
                     if ($run -eq 1 -and [int]$ch -eq 0x2019 -and $State.Lsq -gt 0) { $State.Lsq-- }
                     else { $State.Sq += $run; $State.SqRun = Step-LintQuoteRun -Open $State.SqRun -Run $run }
                 }
@@ -760,9 +771,11 @@ function Get-LocalPlaybackLintWordLists {
         # r2 fix 2 (adversary d90333f9 A3): the lower-case words that may be the ONE subject of a status relative ("that you left open here");
         # a round tag (r19) or a capitalised name (Dot) may be it too.
         RelativeSubjectPronouns    = @('I', 'we', 'you', 'they', 'he', 'she')
-        # A copula / auxiliary / modal: never the one subject word of a status relative (H1, $notName: "that Must kept open here").
-        # (FP-2 r5: H2, which also read this list, is withdrawn.)
-        ComplementPredicateWords   = @('is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', "isn't", "aren't", "wasn't", "weren't", 'must', 'should', 'shall', 'will', 'would', 'can', 'could', 'may', 'might', 'does', 'did', 'has', 'have', 'had', 'remains', 'stays', 'matters', 'counts')
+        # FP-2 r6 fix 1 (adversary 3e26f145 A4): the CLOSED names that may be the one subject of a status relative ("that Dot left open
+        # here"), matched case-sensitively. An open "capitalised name" shape was reopened by five passes in a row (an all-capitals modal, a
+        # title-case predicate, a contraction, an apostrophe look-alike, "Shoulda" / "Y'all"); a list has no shape to attack. The
+        # ComplementPredicateWords list that only fed the open shape's exclusions is gone with it.
+        RelativeSubjectNames       = @('Dot', 'Sol', 'Luna', 'Opus', 'Fable', 'Sonnet', 'Haiku', 'Codex')
     }
 }
 
@@ -940,19 +953,12 @@ function Get-LintPatternSet {
     $statusLead = "(?i)\A${leadOpen}(?:(?:$(ConvertTo-LintAlternation -Words @($lists.StatusLabels)))${e}(?>\s*:?)${leadOpen}|(?<subj>(?:(?:this|the|that|our|its)\s+)?(?:$(ConvertTo-LintAlternation -Words @($lists.StatusSubjects)))\s+(?:$(ConvertTo-LintAlternation -Words @($lists.MentionVerbs)))${e}(?>\s*)))?(?:(?:the|this|that|these|those|its|our|their|a|an)${e})?(?>\s*)\z"
     # r2 fix 1 (adversary b233531b A1): after a relative, only a RelativeStatusVerbs (past form) status verb.
     $relativeStatus = "(?i)\A(?:$(ConvertTo-LintAlternation -Words @($lists.RelativeStatusVerbs)))\z"
-    # r2 fix 2 (adversary d90333f9 A3): the relative holds exactly ONE word after that|which, of a closed shape: a round tag (r19), a
-    # capitalised name (Dot, O'Neil) or a RelativeSubjectPronouns member. CASE-SENSITIVE: "that need kept open here" is no subject.
-    # FP-2 (adversary 010bd2f8 A5): a name holds at least one lower-case letter, so an all-capitals word ("NEED", "SHOULD") is no subject.
-    # FP-2 r3 (adversary 804419f4 A5): a name is no word of a CLOSED predicate list in any case -- a ComplementPredicateWords member, an
-    # auxiliary / modal, a want-or-need verb, a status verb or a launch verb ("that Need kept open here" is "that [we] need kept open").
-    $notName = ConvertTo-LintAlternation -Words (@($lists.ComplementPredicateWords) + @($auxiliary -split '\|') + @($lists.StatusVerbs) + @($lists.RelativeStatusVerbs) + @($lists.LaunchVerbs) +
-        @('need', 'needs', 'want', 'wants', 'wish', 'wishes', 'require', 'requires', 'expect', 'expects', 'prefer', 'prefers', 'like', 'likes', 'ask', 'asks', 'demand', 'demands', 'ought', 'got', 'please', 'let', 'lets', 'make', 'makes', 'still', 'also', 'just', 'now', 'then', 'all', 'both'))
-    # FP-2 r5 fix 2 (adversary 58849aaa A3): a CONTRACTION is no name either ("that Should've remained open here", "Wouldn't", "Won't"):
-    # a word that ends in an apostrophe and ve / t / ll / re / d / s / m (an "n't" included) fails closed; "O'Neil" keeps a capital after it
-    # FP-2 r6 (adversary 70ec2093 A3): a name is CASED LETTERS only (\p{Lu} / \p{Ll}), joined by one ASCII apostrophe, U+2019 or hyphen
-    # between letters ("O'Neil", "Jean-Luc"). \w admitted every apostrophe look-alike the contraction test does not name -- U+02BC
-    # ("Should<U+02BC>ve"), U+02BB, a connector "_" -- and any other mark, digit or modifier letter: each fails closed now.
-    $relativeSubject = "\A(?:r\d+|(?!(?i:${notName})\z)(?![\w'${rsq}\-]*['${rsq}](?i:ve|t|ll|re|d|s|m)\z)\p{Lu}(?=[\p{Lu}\p{Ll}'${rsq}\-]*\p{Ll})[\p{Lu}\p{Ll}]*(?:['${rsq}\-][\p{Lu}\p{Ll}]+)*|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
+    # r2 fix 2 (adversary d90333f9 A3): the relative holds exactly ONE word after that|which, of a closed shape. CASE-SENSITIVE: "that need
+    # kept open here" is no subject.
+    # FP-2 r6 fix 1 (adversary 3e26f145 A4): CLOSED -- a round tag (r19), a RelativeSubjectNames member (Dot) or a RelativeSubjectPronouns
+    # member, and nothing else. The open name shape and its exclusions (an all-capitals word, a closed predicate word, a contraction, a
+    # non-letter) are retired: every word outside the two lists ("Shoulda", "Y'all", "O'Neil", "Should<U+02BC>ve") keeps `open` a launch.
+    $relativeSubject = "\A(?:r\d+|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectNames))|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
     $tailGrammar = $null; $headGrammar = $null; $itemGrammar = $null
     if ($WithGrammars) {
     # r10: the closed allow-grammar of the strictly terminal E1 (Test-VenueTerminalTail), a whitelist tokenizer as ONE anchored regex.
@@ -1125,14 +1131,18 @@ function Get-LocalPlaybackPromptFindings {
     # FP-2 r5 fix 2 (adversary 58849aaa A1): no piece opens a real sentence while a quotation or bracket opened earlier in the text is still
     # open ('Double-click "Release Notes. The MLVApp playback item ... open here."' -- the second piece is inside the command's object).
     # One running count over the whole text, so the test stays linear.
+    # FP-2 r6 fix 1 (adversary 3e26f145 A2): a piece after ANY quotation, code or bracket mark of its paragraph opens no real sentence
+    # ($quote.Marks); a blank line or a heading starts a new paragraph, and resets the marks only when every quotation, code span and
+    # bracket opened before it is closed (Test-LintQuoteOpen) -- one still open carries its marks into the next paragraph.
     $quote = New-LintQuoteState
     foreach ($line in ($scan -split "\r?\n")) {
         $lineNo++
         if ($line -match '^\s*#{1,6}\s') { $blockId++ }
+        if ((-not $line.Trim() -or $line -match '^\s*#{1,6}\s') -and -not (Test-LintQuoteOpen -State $quote)) { $quote = New-LintQuoteState }
         $prevPiece = $null
         foreach ($piece in ($line -split '(?<=[.!?])\s+')) {
             if ($piece.Trim()) {
-                $real = (Test-RealSentenceStart -Piece $piece.Trim() -PrevPiece $prevPiece -PrevLine $prevLine) -and -not (Test-LintQuoteOpen -State $quote)
+                $real = (Test-RealSentenceStart -Piece $piece.Trim() -PrevPiece $prevPiece -PrevLine $prevLine) -and $quote.Marks -eq 0
                 $items.Add([pscustomobject]@{ Text = $piece.Trim(); Block = $blockId; Line = $lineNo; LineText = $line; RealStart = $real })
                 $prevPiece = $piece.Trim()
                 Update-LintQuoteState -State $quote -Text $piece
@@ -1143,15 +1153,22 @@ function Get-LocalPlaybackPromptFindings {
     # FP-2 r6 (adversary 70ec2093 A2): a piece is no sentence of its own -- the splitter cuts after every [.!?] (an ellipsis, an abbreviation,
     # "r19.") and at every line break, so "The MLVApp playback item is open here... play the clip." is two pieces of ONE sentence. A REAL
     # sentence runs from an item that opens one (RealStart) through every later item that does not. $sentenceVerbs[j] is the number of
-    # launch-verb tokens from item j to the end of its real sentence, filled in one backward pass (linear); for a RealStart item it is the
-    # count of its whole sentence, which the status discount of rule 3b requires to be exactly one.
+    # launch-verb tokens of item j's whole real sentence, which the status discount of rule 3b requires to be exactly one.
+    # FP-2 r6 fix 1 (adversary 3e26f145 A3): the count reads the sentence's pieces JOINED, with every white-space run made one space, so a
+    # multi-word launch verb is found across two spaces, a tab or a line break ("... open here; kick  off the clip.", "kick<LF>off").
+    # One forward pass; each item's text is appended once, so it stays linear.
     $sentenceVerbs = New-Object 'int[]' $items.Count
     $sentenceVerbRx = Get-LintRegex $launchVerb
-    $acc = 0
-    for ($j = $items.Count - 1; $j -ge 0; $j--) {
-        $acc += $sentenceVerbRx.Matches($items[$j].Text).Count
-        $sentenceVerbs[$j] = $acc
-        if ($items[$j].RealStart) { $acc = 0 }
+    $sentenceText = New-Object System.Text.StringBuilder
+    $first = 0
+    for ($j = 0; $j -le $items.Count; $j++) {
+        if ($j -eq $items.Count -or ($j -gt $first -and $items[$j].RealStart)) {
+            $count = $sentenceVerbRx.Matches(($sentenceText.ToString() -replace '\s+', ' ')).Count
+            for ($k = $first; $k -lt $j; $k++) { $sentenceVerbs[$k] = $count }
+            [void]$sentenceText.Clear()
+            $first = $j
+        }
+        if ($j -lt $items.Count) { [void]$sentenceText.Append(' ').Append($items[$j].Text) }
     }
     # NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1: an item holds an ORPHAN mode flag when one of its mode flags sits in no app launch match of
     # that item (`Add <mode>.`). Such a flag reaches the adjacent items of the same block (rule 4 below and the trigger test).
