@@ -3703,6 +3703,29 @@ function Test-DvLegSetPlanName {
     [string]$PlanNameText -cmatch '\A[a-z0-9][a-z0-9-]{1,62}\z'
 }
 
+function Test-DvLegSetPlanTextDuplicateMember {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r10 (adversary a4991426 A8): $true when the set TEXT names one member twice in any of its objects (case-insensitive, as a
+    # PSCustomObject reads it; ConvertFrom-Json keeps only the last, so a second "schema" passed the strict schema check), or is not strict JSON this check can read
+    # (fail closed). In memory only: no file system step.
+    param([AllowNull()][AllowEmptyString()][string]$SetText)
+    $doc = $null
+    try { $doc = [System.Text.Json.JsonDocument]::Parse([string]$SetText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { return $true }
+    try {
+        $todo = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $todo.Push($doc.RootElement)
+        while ($todo.Count -gt 0) {
+            $el = $todo.Pop()
+            if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($member in $el.EnumerateObject()) { if (-not $names.Add($member.Name)) { return $true }; $todo.Push($member.Value) }
+            } elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+                foreach ($item in $el.EnumerateArray()) { $todo.Push($item) }
+            }
+        }
+        return $false
+    } finally { $doc.Dispose() }
+}
+
 function Get-DvLegSetPlanCore {
     # the plan itself, run ONLY in the worker runspace of Get-DvLegSetPlan: every file system step first passes the gate (Assert-DvLegSetPlanGate)
     param([Parameter(Mandatory)][string]$LegSetPath, [int]$Repeats = 1, [string]$Backend = '', [Parameter(Mandatory)][hashtable]$Gate)
@@ -3715,7 +3738,10 @@ function Get-DvLegSetPlanCore {
     # (r2, adversary dc761279 A4: the gated read asks the gate before the open, after it, and before every content read)
     # (r7 fix 3, adversary 40cfccfe A4, the base's own: the set is ONE JSON object (-NoEnumerate: a one-element array root was unwrapped into its member), its schema ONE
     # string equal to the v1 token, ordinal (schema = [] compared to an empty, false result), and its legs a LIST (a single string was wrapped as one reference))
-    $set = ConvertFrom-Json -InputObject (ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFileBytes -Path $setFull -Gate $Gate -Step "the read of '$setFull'" -StepId 'set-read')) -NoEnumerate
+    $setText = ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFileBytes -Path $setFull -Gate $Gate -Step "the read of '$setFull'" -StepId 'set-read')
+    # (r10, adversary a4991426 A8: a member named twice in any object of the set (ConvertFrom-Json keeps the last, so a second schema passed) is refused on the TEXT)
+    if (Test-DvLegSetPlanTextDuplicateMember $setText) { throw 'DVE_LEGSET_INVALID the set is not strict JSON with each member named once' }
+    $set = ConvertFrom-Json -InputObject $setText -NoEnumerate
     if ($set -isnot [System.Management.Automation.PSCustomObject]) { throw 'DVE_LEGSET_INVALID the set is not one JSON object' }
     $setSchemaRaw = Get-DvProp $set 'schema'
     if ($setSchemaRaw -isnot [string] -or -not [string]::Equals($setSchemaRaw, [string]$script:LegSetSchema, [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
@@ -3732,6 +3758,8 @@ function Get-DvLegSetPlanCore {
     $legsDir = [IO.Path]::GetFullPath((Join-Path $dvDir 'legs')).TrimEnd('\') + '\'
     $specs = [System.Collections.Generic.List[object]]::new()
     foreach ($ref in $legRefs) {
+        # (r10, adversary a4991426 A8: each reference is ONE string; a nested array was cast to the string of its member and planned)
+        if ($ref -isnot [string]) { throw 'DVE_LEGSET_INVALID each leg reference is one string' }
         $full = [IO.Path]::GetFullPath((Join-Path $dvDir ([string]$ref)))
         # a leg named by a set is always one of the committed specs under legs/ (production finds the spec a receipt names ONLY there)
         # (r11, adversary r11 A1: the suffix test is ORDINAL; the culture-aware EndsWith ignored a soft hyphen, so `x.jso<U+00AD>n` passed it as `.json`)

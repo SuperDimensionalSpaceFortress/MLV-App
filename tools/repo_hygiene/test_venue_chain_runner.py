@@ -1398,8 +1398,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         end was taken after Wait(0). Structural row: the cap is a Stopwatch, and both native passes re-test the bound after the wait before taking the result."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
-        self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
-        self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9/r10 restated this pin: the cap is still monotonic, counted from a fixed Stopwatch TIMESTAMP -- the caller's clock start,
+        # or the bound's own construction -- never from a stopwatch a caller could stop)
+        self.assertIn("System.Diagnostics.Stopwatch.GetTimestamp", bound)
+        self.assertIn("ElapsedMs(mono()) >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
         collect = text[text.index("public static int CollectWithin("):]
@@ -1417,7 +1419,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ expired = true; return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9/r10 restated this pin: each slice is still at most WaitSliceMs after a fresh LeftMs, and also ends on the cap timer)
+        self.assertRegex(wait_for, r"while \(true\) \{\s*if \(expired \|\| Over\(\)\) \{ return false; \}\s*int left = LeftMs\(\);\s*if \(left <= 0\) \{ Over\(\); expired = true; return false; \}"
+                                   r"[\s\S]{0,600}?if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\), capTimer\.Token\)\) \{ return true; \}")
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1466,8 +1470,10 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
-        self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9/r10 restated this pin: still sticky; r10 reads the wall end BEFORE the cap, so WallFirst is set only when it really came first)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*bool wallOver = notAfter > 0 && wall\(\) >= notAfter;\s*"
+                                r"bool capOver = ElapsedMs\(mono\(\)\) >= capMs;\s*if \(capOver \|\| wallOver\) \{[^\n]*expired = true; return true; \}")
+        self.assertRegex(bound, r"if \(left <= 0\) \{ Over\(\); expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
         """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
