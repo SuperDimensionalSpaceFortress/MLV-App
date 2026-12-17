@@ -242,6 +242,8 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         saw_sos = True
                         sos_end = pos + seg_len
                         break
+                    else:
+                        require(False, 'invalid lossless JPEG DNG strip')
                     pos += seg_len
                 require(sof_ids is not None and sof_dims is not None and saw_sos and sos_end is not None and sos_end < cnt - 2,
                         'invalid lossless JPEG DNG strip')

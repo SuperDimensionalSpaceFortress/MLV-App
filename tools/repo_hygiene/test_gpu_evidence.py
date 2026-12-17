@@ -1414,11 +1414,31 @@ Add-Content "$PSScriptRoot/calls" $Id
             pad_dng.write_bytes(pad_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
+            sof0_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(pad_dht)) + pad_dht + b'\xff\xc0\x00\x02' + b'\xff\xc3' + struct.pack('>H', 2 + len(pad_sof3)) + pad_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
+            sof0_cnt = len(sof0_hdr) + 3
+            sof0_buf = bytearray(200 + sof0_cnt)
+            sof0_buf[:200] = pad_buf[:200]
+            struct.pack_into('<I', sof0_buf, 10 + 12 * 5 + 8, sof0_cnt)
+            sof0_buf[200:200 + len(sof0_hdr)] = sof0_hdr
+            sof0_buf[200 + len(sof0_hdr):200 + sof0_cnt] = b'\x00\xff\xd9'
+            pad_dng.write_bytes(sof0_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
             rst_buf = bytearray(200 + pad_cnt + 2)
             rst_buf[:200 + len(pad_hdr)] = pad_buf[:200 + len(pad_hdr)]
             struct.pack_into('<I', rst_buf, 10 + 12 * 5 + 8, pad_cnt + 2)
             rst_buf[200 + len(pad_hdr):200 + pad_cnt + 2] = b'\x00\xff\xd0\xff\xd9'
             pad_dng.write_bytes(rst_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
+            sof0_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(pad_dht)) + pad_dht + b'\xff\xc0\x00\x02' + b'\xff\xc3' + struct.pack('>H', 2 + len(pad_sof3)) + pad_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
+            sof0_cnt = len(sof0_hdr) + 3
+            sof0_buf = bytearray(200 + sof0_cnt)
+            sof0_buf[:200] = pad_buf[:200]
+            struct.pack_into('<I', sof0_buf, 10 + 12 * 5 + 8, sof0_cnt)
+            sof0_buf[200:200 + len(sof0_hdr)] = sof0_hdr
+            sof0_buf[200 + len(sof0_hdr):200 + sof0_cnt] = b'\x00\xff\xd9'
+            pad_dng.write_bytes(sof0_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
             cat9_dht = b'\x00\x01' + b'\x00' * 15 + b'\x09'
@@ -1450,6 +1470,16 @@ Add-Content "$PSScriptRoot/calls" $Id
             pad_dng.write_bytes(pad_buf[:200 + len(all_ones_hdr) + 3])
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
+            sof0_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(pad_dht)) + pad_dht + b'\xff\xc0\x00\x02' + b'\xff\xc3' + struct.pack('>H', 2 + len(pad_sof3)) + pad_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
+            sof0_cnt = len(sof0_hdr) + 3
+            sof0_buf = bytearray(200 + sof0_cnt)
+            sof0_buf[:200] = pad_buf[:200]
+            struct.pack_into('<I', sof0_buf, 10 + 12 * 5 + 8, sof0_cnt)
+            sof0_buf[200:200 + len(sof0_hdr)] = sof0_hdr
+            sof0_buf[200 + len(sof0_hdr):200 + sof0_cnt] = b'\x00\xff\xd9'
+            pad_dng.write_bytes(sof0_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
             dup_soi_hdr = b'\xff\xd8' + pad_hdr
             dup_soi_cnt = len(dup_soi_hdr) + 3
             dup_soi_buf = bytearray(200 + dup_soi_cnt)
@@ -1458,6 +1488,16 @@ Add-Content "$PSScriptRoot/calls" $Id
             dup_soi_buf[200:200 + len(dup_soi_hdr)] = dup_soi_hdr
             dup_soi_buf[200 + len(dup_soi_hdr):200 + dup_soi_cnt] = b'\x00\xff\xd9'
             pad_dng.write_bytes(dup_soi_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
+            sof0_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(pad_dht)) + pad_dht + b'\xff\xc0\x00\x02' + b'\xff\xc3' + struct.pack('>H', 2 + len(pad_sof3)) + pad_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
+            sof0_cnt = len(sof0_hdr) + 3
+            sof0_buf = bytearray(200 + sof0_cnt)
+            sof0_buf[:200] = pad_buf[:200]
+            struct.pack_into('<I', sof0_buf, 10 + 12 * 5 + 8, sof0_cnt)
+            sof0_buf[200:200 + len(sof0_hdr)] = sof0_hdr
+            sof0_buf[200 + len(sof0_hdr):200 + sof0_cnt] = b'\x00\xff\xd9'
+            pad_dng.write_bytes(sof0_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
             extra_buf = bytearray(200 + big_cnt + 1)
