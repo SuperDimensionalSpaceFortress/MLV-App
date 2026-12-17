@@ -423,6 +423,54 @@ if (-not $referenceFrameIsChild) {
                 }
                 if (-not [string]::Equals([string]::Join(',', [string[]]@($childFields.Keys)), $childShape, [StringComparison]::Ordinal)) { throw 'object' }
                 if (-not [string]::Equals([string]$childFields['jobFile'], $childOutFile, [StringComparison]::Ordinal)) { throw 'jobFile' }
+                # THE RECORD IS THE RECORD OF THIS REQUEST (adversary pass-22 A3 on 76f90f51, its replay variant: a replaced child printed the genuine record of
+                # an earlier same-head -Seconds 60 run with only its nonce changed to this run's, and a -Seconds 30 request published the 60-second job). Every
+                # value of this request the record states is the requested value, in all three places the record states it: the RESULT line, rebuilt from this
+                # request and the object and compared whole; the result object's source, clip, venue, gate profile and recon (its tools commit and agent root
+                # too when the caller gave them); and the job's own bytes, which assign each of these, its seconds, presented frames, build manifest and admission
+                # mode, and the object's job id, identity, tools commit, agent root and start frame, on exactly one line each (a column-0 assignment). A value
+                # the child derives (the default tools commit and agent root, what it read from the repository) is bound to the bytes the session writes, never
+                # re-derived here: this block runs no command.
+                $childStartFrame = [Convert]::ToString($childFields['startFrame'], [Globalization.CultureInfo]::InvariantCulture)
+                $childAdmission = if ($OfflineTestMode) { 'offline-test' } else { 'production' }
+                $childReconNote = if ([string]::Equals($GpuPlaybackRecon, 'on', [StringComparison]::Ordinal)) { ' GPU_PLAYBACK_RECON=on' } else { '' }
+                $childRequested = [ordered]@{ sourceCommit = $SourceCommit; clipId = $ClipId; venue = $Venue; gateProfile = $GateProfile; gpuPlaybackRecon = $GpuPlaybackRecon }
+                if (-not [string]::IsNullOrEmpty($ToolsCommit)) { $childRequested['toolsCommit'] = $ToolsCommit }
+                if (-not [string]::IsNullOrWhiteSpace($AgentRoot)) { $childRequested['agentRoot'] = $AgentRoot }
+                foreach ($childName in $childRequested.Keys) {
+                    if (-not ($childFields[$childName] -is [string]) -or -not [string]::Equals($childFields[$childName], [string]$childRequested[$childName], [StringComparison]::Ordinal)) { throw 'request' }
+                }
+                $childExpectedLine = 'RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=' + $SourceCommit + ' TOOLS=' + [string]$childFields['toolsCommit'] + ' CLIP=' + $ClipId +
+                    ' VENUE=' + $Venue + ' GATE_PROFILE=' + $GateProfile + ' START_FRAME=' + $childStartFrame + ' ADMISSION=' + $childAdmission +
+                    ' BUNDLE_DIGEST=' + [string]$childFields['bundleDigest'] + $childReconNote + ' JOB=' + [string]$OutFile
+                if (-not [string]::Equals($childLineOut, $childExpectedLine, [StringComparison]::Ordinal)) { throw 'request' }
+                $childAssignments = [ordered]@{
+                    '$JobId = ' = "'" + [string]$childFields['jobId'] + "'"
+                    '$JobIdentitySha256 = ' = "'" + [string]$childFields['jobIdentitySha256'] + "'"
+                    '$AgentRoot = ' = "'" + [string]$childFields['agentRoot'] + "'"
+                    '$SourceCommit = ' = "'" + $SourceCommit + "'"
+                    '$ToolsCommit = ' = "'" + [string]$childFields['toolsCommit'] + "'"
+                    '$BuildManifestSha256 = ' = "'" + $BuildManifestSha256 + "'"
+                    '$ClipId = ' = "'" + $ClipId + "'"
+                    '$Venue = ' = "'" + $Venue + "'"
+                    '$AdmissionMode = ' = "'" + $childAdmission + "'"
+                    '$GateProfileId = ' = "'" + $GateProfile + "'"
+                    '$StartFrame = ' = $childStartFrame
+                    '$Seconds = ' = $Seconds.ToString([Globalization.CultureInfo]::InvariantCulture)
+                    '$PresentedFrames = ' = $PresentedFrames.ToString([Globalization.CultureInfo]::InvariantCulture)
+                }
+                $childSeen = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
+                foreach ($childJobLine in [Text.UTF8Encoding]::new($false, $true).GetString($childJobBytes).Split("`n")) {
+                    $childJobLine = $childJobLine.TrimEnd("`r")
+                    foreach ($childPrefix in $childAssignments.Keys) {
+                        if (-not $childJobLine.StartsWith($childPrefix, [StringComparison]::Ordinal)) { continue }
+                        if (-not [string]::Equals($childJobLine, $childPrefix + $childAssignments[$childPrefix], [StringComparison]::Ordinal)) { throw 'request' }
+                        $childSeen[$childPrefix] = 1 + $(if ($childSeen.ContainsKey($childPrefix)) { $childSeen[$childPrefix] } else { 0 })
+                    }
+                }
+                foreach ($childPrefix in $childAssignments.Keys) {
+                    if (-not $childSeen.ContainsKey($childPrefix) -or $childSeen[$childPrefix] -ne 1) { throw 'request' }
+                }
                 $childFields['jobFile'] = [string]$OutFile
                 $childObjectOut = [pscustomobject]$childFields
             } finally { $childDocument.Dispose() }

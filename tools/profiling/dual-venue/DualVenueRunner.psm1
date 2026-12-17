@@ -613,6 +613,32 @@ function Invoke-DvGit {
     }
 }
 
+function Get-DvLfNormalisedBlobSha {
+    <#
+    .SYNOPSIS
+    Git's blob id (SHA-1 of 'blob <length>' NUL <bytes>, lower-case hex) of $Bytes after git's own line-ending conversion of a `text` path on commit
+    (convert.c crlf_to_git: each CR immediately followed by an LF is dropped; a lone CR stays). Get-DvCommittedFile's second comparison.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    $normalised = [IO.MemoryStream]::new($Bytes.Length)
+    try {
+        $start = 0
+        for ($index = 0; $index -lt $Bytes.Length; $index++) {
+            if ($Bytes[$index] -eq 13 -and $index + 1 -lt $Bytes.Length -and $Bytes[$index + 1] -eq 10) {
+                $normalised.Write($Bytes, $start, $index - $start)
+                $start = $index + 1
+            }
+        }
+        $normalised.Write($Bytes, $start, $Bytes.Length - $start)
+        $header = [Text.Encoding]::ASCII.GetBytes("blob $($normalised.Length)`0")
+        $body = $normalised.ToArray()
+        $all = [byte[]]::new($header.Length + $body.Length)
+        [Array]::Copy($header, 0, $all, 0, $header.Length)
+        [Array]::Copy($body, 0, $all, $header.Length, $body.Length)
+        return [Convert]::ToHexString([Security.Cryptography.SHA1]::HashData($all)).ToLowerInvariant()
+    } finally { $normalised.Dispose() }
+}
+
 function Get-DvCommittedFile {
     <#
     .SYNOPSIS
@@ -634,6 +660,18 @@ function Get-DvCommittedFile {
     if (-not (Test-Path -LiteralPath $workFile -PathType Leaf)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     # hash-object applies the same clean filters git applies on commit, so an unchanged checkout hashes to the committed blob.
     $work = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('hash-object', '--', $workFile)
+    # A CHECKOUT THAT DIFFERS FROM ITS BLOB ONLY BY GIT'S OWN LINE-ENDING CONVERSION IS UNCHANGED (REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1 r10, adversary
+    # pass-21 A6 on 004bde6a): a caller whose git reads no attributes (the reference-frame generator sets GIT_ATTR_SOURCE to the empty tree, so no filter a
+    # committed row names can run) hashes the CRLF checkout of a committed `text eol=crlf` file raw under core.autocrlf=false, and the untouched checkout read
+    # as dirty. The working copy is also accepted when its bytes with each CR before an LF dropped (git's `text` conversion on commit) hash to the committed
+    # blob; computed here, in-process, so no program runs. An edit still differs, and the text returned below is the blob's either way.
+    if ($work.exitCode -eq 0 -and ([Text.Encoding]::ASCII.GetString($work.bytes)).Trim() -cne $blobSha) {
+        $workBytes = $null
+        try { $workBytes = [IO.File]::ReadAllBytes($workFile) } catch { $workBytes = $null }
+        if ($null -ne $workBytes -and [string]::Equals((Get-DvLfNormalisedBlobSha -Bytes $workBytes), $blobSha, [StringComparison]::Ordinal)) {
+            $work = [pscustomobject]@{ exitCode = 0; bytes = [Text.Encoding]::ASCII.GetBytes($blobSha); stderr = '' }
+        }
+    }
     if ($work.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($work.bytes)).Trim() -cne $blobSha) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     $content = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', 'blob', $blobSha)
     if ($content.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
