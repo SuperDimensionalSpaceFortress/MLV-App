@@ -1943,6 +1943,13 @@ def _partial_clone_rows(records: list[tuple[str, str, str]]) -> list[str]:
         k.endswith(".partialclonefilter") or (k.endswith(".promisor") and _git_bool_true_or_unknown(v if s else None))))]
 
 
+def _config_names_origin(records: list[tuple[str, str, str]]) -> bool:
+    """Whether a config record configures the remote named exactly `origin`. A key is section.subsection.name as git splits it:
+    the section runs to the first dot and the name from the last, so `remote.origin.archive.url` is the remote `origin.archive`
+    (adversary 258f9418 A4), and the subsection keeps its case (`remote.Origin.url` is not origin's: dace482c A5)."""
+    return any(k.startswith("remote.") and k[len("remote."):k.rfind(".")] == "origin" for k, _s, _v in records)
+
+
 def _bus_git(clone: str, *args: str) -> str | None:
     """stdout of one read-only git command in the bus clone (LF), or None when git fails: unread is never empty. A byte that is not
     UTF-8 reads as U+FFFD, as the bus validator (Node) and the drain's text reader read it (adversary dace482c A9)."""
@@ -2014,8 +2021,9 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     refs = run_git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/master", "refs/heads/master")
     assert refs is not None, f"FACTORY_BUS_CLONE={clone!r}: its refs do not read; unread is not empty"
     present = refs.split()
-    # any remote.origin.* key is an origin remote, a fetch-only one included (adversary 0ef79dc9 A8)
-    has_origin = (any(k.startswith("remote.origin.") for k, _s, _v in config_rows) or "refs/remotes/origin/master" in present
+    # any remote.origin.<name> key is an origin remote, a fetch-only one included (adversary 0ef79dc9 A8); remote.origin.archive.url
+    # is the remote origin.archive's (258f9418 A4)
+    has_origin = (_config_names_origin(config_rows) or "refs/remotes/origin/master" in present
                   or run_git(clone, "symbolic-ref", "--quiet", "refs/remotes/origin/master") is not None
                   or _ref_stored(clone, run_git, "refs/remotes/origin/master"))
     ref = "refs/remotes/origin/master" if has_origin else next((r for r in ("refs/heads/master",) if r in present), "")
@@ -2087,11 +2095,57 @@ def _configured_state(module) -> dict[str, object]:
             if re.fullmatch(r"[A-Z][A-Z0-9_]*", name) and name not in ("CONFIG_PATH", "CONFIG_ROOT", "CONFIG_ERROR")}
 
 
-def _drain_would_offer(module, it: dict) -> bool:
-    """Whether doctrine_outbox.drain, configured as `module`, would make this loaded item a candidate to append (the refusals it
-    makes before render_block): a loader error, a PENDING source commit, an unratified ruling, a body, name or commit message the
-    Law-4 screen refuses (adversary 0ef79dc9 A3), or a `published_as` claim (verified, never appended). Deny terms are
-    machine-local and only refuse more, so none are passed: an item they would refuse still counts (fail closed)."""
+def _same_bus_file(path: str, other: str) -> bool:
+    """Whether the drain writing `path` in a bus checkout could write the file `other` names. The checkout may sit on a
+    case-insensitive volume (NTFS, APFS), so names are compared as such a volume compares them: `\\` read as `/`, empty and `.`
+    parts dropped, trailing dots and spaces dropped from each part (Win32 does), NFC, case folded (adversary 258f9418 A2). A
+    name holding `~` (an 8.3 short name) or `:` (an NTFS stream, `cards.md::$DATA`) may be any file, so it is the same file
+    (fail closed). It errs only toward `same`: test_r6_a2_every_spelling_the_filesystem_opens_as_the_cards_file_is_the_cards_file
+    checks it against the filesystem the test runs on."""
+    import unicodedata
+
+    def alias(name: str) -> str:
+        parts = (p.rstrip(". ") for p in name.replace("\\", "/").split("/"))
+        return "/".join(unicodedata.normalize("NFC", p).casefold() for p in parts if p)
+
+    return path == other or any(c in path + other for c in "~:") or alias(path) == alias(other)
+
+
+def _bus_validator_refuses(blocks: list[tuple[str, str]]) -> list[bool]:
+    """For each (project, cards block the drain rendered), whether the bus validator refuses one of the block's OWN cards
+    whatever the file it is appended to holds, so the drain can never publish that block (adversary 258f9418 A3). The drain
+    appends a block last, after a blank row, starting at its `## ` row, so each card the block opens runs to the block's end or
+    its next `## ` or `no-card:` row: its extent, and every verdict the validator gives on it, are the block's own, except a
+    duplicate id (a clash with the file) and an `applies` entry the bus roster lacks (the roster is the bus's, unknown here):
+    those two never refuse here. The validator is the vendored validate-cards.mjs (parseCardsFile), the copy the card-extent
+    differential runs; with no node every answer is False, so the version counts (fail closed). Pinned against the whole file by
+    test_r6_a3_the_validator_verdict_on_a_block_holds_whatever_the_file_before_it_holds."""
+    node = shutil.which("node")
+    if not blocks or node is None:
+        return [False] * len(blocks)
+    script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
+              "const cases = JSON.parse(readFileSync(0, 'utf8'));\n"
+              "process.stdout.write(JSON.stringify(cases.map(([project, block]) => {\n"
+              "  const parsed = parseCardsFile(block, project, [project]);\n"
+              "  const own = new Set(parsed.cards.map((c) => c.id));\n"
+              "  return parsed.errors.some((e) => e.card !== null && own.has(e.card)\n"
+              "    && !e.reason.startsWith('duplicate card id') && !e.reason.startsWith('applies names '));\n"
+              "})));\n")
+    result = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps(blocks), capture_output=True, text=True,
+                            encoding="utf-8", timeout=180)
+    # a validator that did not answer is no verdict: the guard fails rather than read it as "accepted" or "refused"
+    assert result.returncode == 0, f"the vendored bus validator did not run: {result.stderr[:400]}"
+    verdicts = json.loads(result.stdout)
+    assert isinstance(verdicts, list) and len(verdicts) == len(blocks) and all(type(v) is bool for v in verdicts), result.stdout[:400]
+    return verdicts
+
+
+def _drain_admits(module, it: dict) -> bool:
+    """Whether doctrine_outbox.drain, configured as `module`, gets past its refusals for this loaded item (the ones it makes
+    before a `published_as` claim is set aside or a key rendered): a loader error, a PENDING source commit, an unratified ruling,
+    or a body, name or commit message the Law-4 screen refuses (adversary 0ef79dc9 A3). Deny terms are machine-local and only
+    refuse more, so none are passed: an item they would refuse still counts (fail closed). An item refused here never reaches
+    the bus, so it is nobody's duplicate either (adversary 258f9418 A1)."""
     if "error" in it or it["source_commit"] == "PENDING":
         return False
     item, meta = it["item"], it["item"]["meta"]
@@ -2104,7 +2158,13 @@ def _drain_would_offer(module, it: dict) -> bool:
             module.screen_law4(text, [])
     except module.Refusal:
         return False
-    return "published_as" not in meta
+    return True
+
+
+def _drain_would_offer(module, it: dict) -> bool:
+    """Whether the drain, configured as `module`, would make this loaded item a candidate to append: it gets past the refusals
+    (_drain_admits) and carries no `published_as` claim (verified, never appended)."""
+    return _drain_admits(module, it) and "published_as" not in it["item"]["meta"]
 
 
 def _outbox_versions_since(mod, repo: Path, sha: str, since: int) -> list[str]:
@@ -2149,6 +2209,7 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
     appends them) carry no card. Read by id, not by path, so a card re-filed at a new path is seen; card_ids reads each heading
     as the bus validator does, so `##  id` is the same card (82669b17 A1)."""
     stale: dict[str, str] = {}
+    rekeyed: list[tuple[list[str], str, str, str]] = []   # (ids carried under another key, where, project, the rendered block)
     head_cfg = mod.cat_file_blob(repo, sha, mod.CONFIG_NAME)
     modules: dict[bytes, object] = {head_cfg: mod}
     for version in _outbox_versions_since(mod, repo, sha, since):
@@ -2165,13 +2226,21 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
         # list back is a read that did not happen (the old unread-blob assert's job; hub ruling HUB-TICK 20261216T1900Z)
         assert isinstance(items, list), f"the outbox at {version[:12]} did not read ({items!r}): an unread version is not an unchanged key"
         for it in items:
-            # bound for the cards file this guard judges, under that version's config too (adversary dace482c A4)
-            if not _drain_would_offer(vmod, it) or it["item"]["meta"]["target"] not in {vmod.CARDS_TARGET} & {mod.CARDS_TARGET}:
+            # bound for the cards file this guard judges, under that version's config too (adversary dace482c A4), as the bus
+            # checkout's filesystem names that file: specs/mlv-app/CARDS.md is cards.md on a case-insensitive volume (258f9418 A2)
+            if not _drain_would_offer(vmod, it) or not _same_bus_file(it["item"]["meta"]["target"], mod.CARDS_TARGET):
                 continue
-            key, _block = vmod.render_block(it["item"], it["source_commit"], vmod.PROJECT)
-            for card_id in card_ids(it["item"]["body"], vmod._JS_WS_CHARS):
-                if card_id in pending and key != pending[card_id] and card_id not in stale:
-                    stale[card_id] = f"{it['path']} at {version[:12]} carried it under key {key}, not {pending[card_id]}"
+            key, block = vmod.render_block(it["item"], it["source_commit"], vmod.PROJECT)
+            ids = [card_id for card_id in card_ids(it["item"]["body"], vmod._JS_WS_CHARS) if card_id in pending and key != pending[card_id]]
+            if ids:
+                rekeyed.append((ids, f"{it['path']} at {version[:12]} carried it under key {key}", vmod.PROJECT, block))
+    # a version one of whose own cards the bus validator refuses was never published by the drain, so it is no evidence that the
+    # bus holds the id (adversary 258f9418 A3); without node it counts (fail closed)
+    refused = _bus_validator_refuses([(project, block) for _ids, _why, project, block in rekeyed])
+    for (ids, why, _project, _block), never_published in zip(rekeyed, refused):
+        for card_id in ids:
+            if not never_published and card_id not in stale:
+                stale[card_id] = f"{why}, not {pending[card_id]}"
     return stale
 
 
@@ -2225,14 +2294,19 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
             continue
         item = it["item"]
         claim = item["meta"].get("published_as")
-        if claim and item["meta"]["target"] != mod.CARDS_TARGET:
+        # the cards file as the bus checkout's filesystem names it (adversary 258f9418 A2, applied here as in the version walk)
+        to_cards = _same_bus_file(item["meta"]["target"], mod.CARDS_TARGET)
+        if claim and not to_cards:
             # a claim on any target is a retirement too; RETIRED_CARDS lists cards only (A4)
             problems.append(f"PUBLISHED_AS_NOT_A_LISTED_RETIREMENT {it['path']} claims {claim} on {item['meta']['target']}: published_as "
                             f"is admitted only on an item RETIRED_CARDS lists")
-        if item["meta"]["target"] != mod.CARDS_TARGET:
+        if not to_cards:
             continue
         ids = card_ids(item["body"], mod._JS_WS_CHARS)
-        for card_id in ids:
+        # an item the drain refuses (Law-4, PENDING, unratified) never reaches the bus, so it shares an id with nobody; only an
+        # admitted item, a retirement included, holds its id (adversary 258f9418 A1)
+        admitted = _drain_admits(mod, it)
+        for card_id in ids if admitted else ():
             if card_id in seen:
                 problems.append(f"DUPLICATE_CARD_ID_IN_OUTBOX [{card_id}] {seen[card_id]} and {it['path']}")
             seen.setdefault(card_id, it["path"])
@@ -2253,7 +2327,7 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
                 if why is not None:
                     problems.append(f"PUBLISHED_AS_UNVERIFIED {it['path']}: {why}")
             continue
-        if not _drain_would_offer(mod, it):
+        if not admitted:
             continue   # the drain refuses it before it renders a key, so it never reaches the append (adversary dace482c A2)
         key, _block = mod.render_block(item, it["source_commit"], mod.PROJECT)
         if key in bus_keys:
@@ -2545,7 +2619,9 @@ def test_offline_a_card_whose_key_changed_after_the_snapshot_is_freshness_unknow
                      f"{cfg['outbox_dir']}/README.md": "# outbox\n"}, "init\n")
     mod = load_tool(project / "doctrine-outbox.config.json")
     path = f"{cfg['outbox_dir']}/20261216-new-first.md"
-    head = f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n---\n## {mod.PROJECT}/new-first\n"
+    # every version is a card the bus validator accepts, so each one could have been published (258f9418 A3)
+    head = (f"---\ntarget: {mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n---\n## {mod.PROJECT}/new-first\n"
+            + R6_CARD_FIELDS)
     commit(project, {path: head + "rule: a rule.\n"}, "file it\n")
     added = int(git(project, "show", "-s", "--format=%ct", "HEAD"))
     on_bus = {f"{mod.PROJECT}/other": {"keys": ["0" * 16], "first_in": "c" * 40}}
@@ -2657,8 +2733,16 @@ def _r4_project(tmp_path: Path, name: str):
 
 
 def _r4_card(mod, heading: str, rule: str, target: str = "") -> str:
+    """A tracked item; on the cards target, a card the bus validator accepts (`rule` as its rule field, then the other four
+    required fields), since a version the validator refuses was never published and is no freshness evidence (258f9418 A3)."""
+    if (target or mod.CARDS_TARGET) == mod.CARDS_TARGET:
+        rule = (rule if rule.startswith("rule:") else f"rule: {rule}") + "\n" + R6_CARD_FIELDS.rstrip("\n")
     return (f"---\ntarget: {target or mod.CARDS_TARGET}\nkind: trap\nsource_commit: PENDING\nlaw4: attested\n---\n"
             f"{heading}\n{rule}\n")
+
+
+# the four required card fields besides `rule` (validate-cards.mjs REQUIRED), each valid
+R6_CARD_FIELDS = "mechanism: The fixture keeps an older version.\ncheck: Compare the published keys.\nsupersedes: none\nevidence: reported\n"
 
 
 def _r4_codes(mod, project: Path) -> list[str]:
@@ -3322,3 +3406,175 @@ def test_r5c_a9_a_non_utf8_byte_on_the_bus_reads_as_the_validator_reads_it(tmp_p
     git(real, "add", "cards.md")
     git(real, "commit", "-q", "-m", "latin1\n")
     assert "rule: R�sum�" in (_bus_git(str(real), "show", "HEAD:cards.md") or "")
+
+
+# ---------- adversary pass 258f9418 (A1-A4): the literal inputs, RED on 258f9418 ----------
+
+def test_r6_a1_an_item_the_drain_refuses_is_no_outbox_duplicate(tmp_path):
+    """258f9418 A1: empty bus and ledger; 20261215-refused.md (its rule names an email address, which the drain's Law-4 screen
+    refuses) and 20261216-good.md share mlv-app/sol-freshness-probe. The drain offers one card, so there is no
+    DUPLICATE_CARD_ID_IN_OUTBOX. Control: once the first item is clean too, the two offered items are the duplicate."""
+    project, cfg, mod = _r4_project(tmp_path, "r6a1")
+    refused, good = f"{cfg['outbox_dir']}/20261215-refused.md", f"{cfg['outbox_dir']}/20261216-good.md"
+    commit(project, {refused: _r5b_card(mod, "Contact nobody@example.invalid."), good: _r5b_card(mod, "New rule.")}, "both\n")
+    assert tracked_card_id_problems(mod, project, "HEAD", {}, set(), retired={}, snapshot_ct=None) == []
+    commit(project, {refused: _r5b_card(mod, "Another rule.")}, "control\n")
+    codes = [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", {}, set(), retired={}, snapshot_ct=None)]
+    assert codes == ["DUPLICATE_CARD_ID_IN_OUTBOX"]
+
+
+def test_r6_a2_a_version_whose_cards_target_differs_only_in_case_is_a_version_of_the_card(tmp_path):
+    """258f9418 A2: at S+1 cards_target and the item's target are specs/mlv-app/CARDS.md (`Old rule.`); at S+2 the target is
+    specs/mlv-app/cards.md again (`New rule.`). On a case-insensitive checkout both name one file, so the old version could
+    publish into the judged cards file: CARD_FRESHNESS_UNKNOWN. legacy-cards.md (r5c A4) stays another file."""
+    project, cfg, mod = _r4_project(tmp_path, "r6a2")
+    path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+    upper = mod.CARDS_TARGET.replace("cards.md", "CARDS.md")
+    assert upper != mod.CARDS_TARGET
+    commit(project, {"doctrine-outbox.config.json": json.dumps({**cfg, "cards_target": upper}),
+                     path: _r5b_card(mod, "Old rule.").replace(mod.CARDS_TARGET, upper)}, "S+1\n", env=_at(R4_SNAPSHOT + 1))
+    commit(project, {"doctrine-outbox.config.json": json.dumps(cfg), path: _r5b_card(mod, "New rule.")}, "S+2\n", env=_at(R4_SNAPSHOT + 2))
+    assert _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project) == ["CARD_FRESHNESS_UNKNOWN"]
+
+
+def test_r6_a2_every_spelling_the_filesystem_opens_as_the_cards_file_is_the_cards_file(tmp_path):
+    """258f9418 A2, differential against the filesystem this runs on: 600 generated spellings of the cards target (case flips,
+    `\\` separators, `.` and empty parts, trailing dots and spaces, a `::$DATA` stream, an 8.3-style `~1` name, a precomposed or
+    decomposed accent, other names). Wherever the filesystem opens the spelling as the cards file, _same_bus_file says it is the
+    same file (it may say so more often: fail closed); a name the filesystem holds as another file is never the cards file."""
+    import random
+    import unicodedata
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    root = tmp_path / "fs"
+    target = root / mod.CARDS_TARGET
+    target.parent.mkdir(parents=True)
+    target.write_text("## x\n", encoding="utf-8")
+    other = root / mod.CARDS_TARGET.replace("cards.md", "legacy-cards.md")
+    other.write_text("## y\n", encoding="utf-8")
+    rng = random.Random(20261217)
+    seen_alias = 0
+    for _ in range(600):
+        parts = rng.choice([mod.CARDS_TARGET, mod.CARDS_TARGET.replace("cards.md", "legacy-cards.md"),
+                            mod.CARDS_TARGET.replace("cards.md", "cardś.md")]).split("/")
+        parts = ["".join(c.upper() if rng.random() < 0.3 else c for c in p) for p in parts]
+        if rng.random() < 0.2:
+            parts.insert(rng.randint(0, len(parts) - 1), rng.choice([".", ""]))
+        if rng.random() < 0.2:
+            parts[-1] += rng.choice([".", " ", ". ", "..", "::$DATA", ":x"])
+        if rng.random() < 0.1:
+            parts[-1] = rng.choice(["CARDS~1.MD", "cards~1.md", "cards.md~"])
+        spelled = rng.choice(["/", "\\"]).join(parts)
+        spelled = unicodedata.normalize(rng.choice(["NFC", "NFD"]), spelled)
+        try:
+            fs_same = os.path.samefile(os.path.join(str(root), spelled), str(target))
+        except (OSError, ValueError):
+            fs_same = False
+        try:
+            fs_other = os.path.samefile(os.path.join(str(root), spelled), str(other))
+        except (OSError, ValueError):
+            fs_other = False
+        ours = _same_bus_file(spelled, mod.CARDS_TARGET)
+        seen_alias += fs_same and spelled != mod.CARDS_TARGET
+        assert (spelled, fs_same and not ours) == (spelled, False)
+        assert (spelled, fs_other and ours and "~" not in spelled and ":" not in spelled) == (spelled, False)
+    assert _same_bus_file(mod.CARDS_TARGET, mod.CARDS_TARGET) and not _same_bus_file(
+        mod.CARDS_TARGET.replace("cards.md", "legacy-cards.md"), mod.CARDS_TARGET)
+    assert seen_alias or sys.platform != "win32", "control: no generated spelling aliased the cards file on a Windows volume"
+
+
+def test_r6_a3_a_version_only_the_bus_validator_refuses_was_never_published(tmp_path):
+    """258f9418 A3: S+1 files mlv-app/sol-freshness-probe with every field and `evidence: anecdotal`; S+2 changes the rule and
+    uses `evidence: reported`. The bus validator refuses the old block on its own, so the drain never published it: clean. With
+    no node the validator cannot run and the version counts (fail closed). Control: `evidence: reported` at S+1 is
+    CARD_FRESHNESS_UNKNOWN either way."""
+    for name, evidence in (("bad", "anecdotal"), ("good", "reported")):
+        project, cfg, mod = _r4_project(tmp_path, f"r6a3-{name}")
+        path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+        commit(project, {path: _r5b_card(mod, "Old rule.").replace("evidence: reported", f"evidence: {evidence}")}, "S+1\n",
+               env=_at(R4_SNAPSHOT + 1))
+        commit(project, {path: _r5b_card(mod, "New rule.")}, "S+2\n", env=_at(R4_SNAPSHOT + 2))
+        refused = name == "bad" and shutil.which("node") is not None
+        assert (name, _r4_codes(mod, project)) == (name, [] if refused else ["CARD_FRESHNESS_UNKNOWN"])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
+def test_r6_a3_the_validator_verdict_on_a_block_holds_whatever_the_file_before_it_holds():
+    """258f9418 A3, differential: 200 generated card blocks (fields missing, repeated, misspelled or empty; bad evidence; bad,
+    foreign or over-long headings; extra bold notes; a second card; an `applies` the roster lacks; a `no-card:` row), each
+    rendered by the drain and appended as the drain appends it to a generated valid cards file. _bus_validator_refuses names a
+    block exactly when the vendored validator, over that whole file, refuses one of the block's own cards for a reason other
+    than a duplicate id or the roster."""
+    import random
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    rng = random.Random(20261217)
+    fields = ["rule: r.", "mechanism: m.", "check: c.", "supersedes: none", "evidence: reported"]
+    blocks, files = [], []
+    for n in range(200):
+        rows = [f"## {rng.choice([mod.PROJECT, mod.PROJECT, 'other-app'])}/{rng.choice(['c', 'b-' + 'x' * 70, '-bad', 'c'])}{n}"]
+        body = [f for f in fields if rng.random() < 0.93]
+        body += rng.sample(["evidence: anecdotal", "rule: twice.", "- **Where:** here", "- **Aplies to:** x", "unknown: x",
+                            "applies: nobody-app", "check:", f"no-card: T{n + 1} why", "  continued", f"## {mod.PROJECT}/d{n}",
+                            "mechanism: more."], k=rng.randint(0, 2))
+        rng.shuffle(body)
+        item = {"meta": {"target": mod.CARDS_TARGET}, "body": "\n".join(rows + body) + "\n"}
+        _key, block = mod.render_block(item, "a" * 40, mod.PROJECT)
+        prefix = "# Cards\n" + "".join(f"\n## {mod.PROJECT}/p{n}-{i}\n" + "\n".join(fields) + "\n" for i in range(rng.randint(0, 3)))
+        blocks.append((mod.PROJECT, block))
+        # appended as append_block_to_file appends it: after one blank row
+        files.append(prefix + ("\n" if prefix.endswith("\n") and not prefix.endswith("\n\n") else "") + block)
+        assert block.startswith("## "), "the drain's card block starts at its heading row (render_block, _from_heading_row)"
+    script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
+              "const cases = JSON.parse(readFileSync(0, 'utf8'));\n"
+              "process.stdout.write(JSON.stringify(cases.map(([text, block, project]) => {\n"
+              "  const own = new Set(parseCardsFile(block, project, [project]).cards.map((c) => c.id));\n"
+              "  return parseCardsFile(text, project, [project]).errors.some((e) => e.card !== null && own.has(e.card)\n"
+              "    && !e.reason.startsWith('duplicate card id') && !e.reason.startsWith('applies names '));\n"
+              "})));\n")
+    oracle = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
+                            input=json.dumps([[f, b, p] for f, (p, b) in zip(files, blocks)]),
+                            capture_output=True, text=True, encoding="utf-8", timeout=180)
+    assert oracle.returncode == 0, oracle.stderr
+    want = json.loads(oracle.stdout)
+    got = _bus_validator_refuses(blocks)
+    assert got == want
+    assert any(want) and not all(want), "control: the generated blocks hold both verdicts"
+
+
+def test_r6_a4_a_remote_named_origin_dot_something_is_not_origin(tmp_path):
+    """258f9418 A4: a full clone with readable local master, no origin/master and a sole remote `origin.archive` whose URL is
+    file:///read-only/bus. remote.origin.archive.url configures the remote `origin.archive`, so local master answers.
+    Control: remote.origin.url does name origin, and its absent origin/master is refused."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    for name, key, ok in (("a4", "remote.origin.archive.url", True), ("control", "remote.origin.url", False)):
+        real = _real_bus_with(tmp_path / name, (key, "file:///read-only/bus"))
+        fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+        bus.tip_text, bus.refs, bus.unresolvable = bus.pinned, ["refs/heads/master"], {"refs/remotes/origin/master"}
+
+        def run_git(clone: str, *args: str, bus=bus, real=real) -> str | None:
+            return _bus_git(str(real), *args) if args[0] in ("config", "symbolic-ref") else bus(clone, *args)
+
+        if ok:
+            assert _bus_cards_on_record(mod, fake_meta, "clone", run_git)[2] == bus.tip
+        else:
+            with pytest.raises(AssertionError, match="origin/master is present but does not resolve"):
+                _bus_cards_on_record(mod, fake_meta, "clone", run_git)
+
+
+def test_r6_a4_the_origin_remote_is_read_as_git_reads_remote_names_on_generated_configs(tmp_path):
+    """258f9418 A4, differential against git itself: 120 generated configs, each a few remotes with names such as origin,
+    origin.archive, Origin, origin2, o.rigin and a.origin, each with a url (so `git remote` lists every configured remote: it
+    leaves out one with no url, which the reader counts as origin on purpose, 0ef79dc9 A8) and maybe a fetch, pushurl or tagopt
+    row. _config_names_origin(the NUL-framed listing) is True exactly when `git remote` lists a remote named origin."""
+    import random
+    rng = random.Random(20261217)
+    names = ["origin", "origin.archive", "Origin", "origin2", "o.rigin", "a.origin", "origin.x.y", "xorigin", "ORIGIN.archive"]
+    extra = [("fetch", "+refs/heads/*:refs/x/*"), ("pushurl", "file:///y"), ("tagopt", "--no-tags")]
+    for n in range(120):
+        repo = tmp_path / f"cfg{n}"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True, text=True)
+        for remote in rng.sample(names, k=rng.randint(1, 3)):
+            for key, value in [("url", "file:///x")] + rng.sample(extra, k=rng.randint(0, 2)):
+                git(repo, "config", "--", f"remote.{remote}.{key}", value)
+        listing = _bus_git(str(repo), "config", "--list", "-z")
+        remotes = (_bus_git(str(repo), "remote") or "").split()
+        assert (n, _config_names_origin(_config_records(listing or ""))) == (n, "origin" in remotes)
