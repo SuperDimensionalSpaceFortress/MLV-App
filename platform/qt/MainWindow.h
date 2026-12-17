@@ -2307,6 +2307,8 @@ private:
     void logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedPasses &passes );
     void flushDynamicGpuConfigPrewarmRecords( void );
     dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred; // bounded; past the bound folded, never dropped (A3)
+    // Its spare list, made once, so no flush makes or frees a list (adversary r8 pass on d9bc76b5, A1).
+    dynamic_prewarm::DeferredRecordWriter m_dynamicGpuConfigPrewarmWriter;
     // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away,
     // the lifecycle ends of the cache (clip free, New Session, receipt reset) included. A start reserved ahead by a deferring call
     // goes too: the next pass starts afresh.

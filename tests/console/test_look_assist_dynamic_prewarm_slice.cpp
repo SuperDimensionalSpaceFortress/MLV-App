@@ -1584,6 +1584,86 @@ TEST(LookAssistDynamic, PrewarmRecordsPastTheBoundAreFoldedNotLost)
     }
 }
 
+TEST(LookAssistDynamic, PrewarmRecordFlushMakesAndFreesNoList)
+{
+    // Adversary r8 pass on d9bc76b5, A1, its literal input reduced to the lists: Play unchecked, the pending list empty, a pass
+    // completes and MainWindow logs it (flush, add, flush). d9bc76b5 made a fresh DeferredRecords in each flush (reserving its
+    // bound) and freed the outgoing one. Through DeferredRecordWriter the two buffers made at construction are the only ones,
+    // over any sequence of paused logs, playing waits with overflow, and flushes; every record is written once, in order.
+    dynamic_prewarm::DeferredRecords pending;
+    dynamic_prewarm::DeferredRecordWriter writer;
+    const PassStats *bufferA = pending.records.data();
+    const PassStats *bufferB = writer.spare.records.data();
+    ASSERT_TRUE( bufferA != nullptr && bufferB != nullptr && bufferA != bufferB );
+    const auto buffersKept = [&]() {
+        const PassStats *p = pending.records.data();
+        const PassStats *s = writer.spare.records.data();
+        return ( ( p == bufferA && s == bufferB ) || ( p == bufferB && s == bufferA ) )
+            && pending.records.capacity() >= dynamic_prewarm::DeferredRecords::kMaxRecords
+            && writer.spare.records.capacity() >= dynamic_prewarm::DeferredRecords::kMaxRecords;
+    };
+    std::vector<int> written;      // the tuples field carries a sequence number
+    std::vector<int> overflowCounts;
+    const auto writeRecord = [&written]( const PassStats &p ) { written.push_back( p.tuples ); };
+    const auto writeOverflow = [&overflowCounts]( const dynamic_prewarm::DeferredRecords &w ) {
+        overflowCounts.push_back( w.overflowCount );
+    };
+    const auto record = []( int seq ) {
+        PassStats p;
+        p.tuples = seq;
+        p.done = true;
+        return p;
+    };
+    // The literal case: paused completion.
+    writer.flush( pending, writeRecord, writeOverflow );
+    pending.add( record( 0 ) );
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_TRUE( written == std::vector<int>{ 0 } );
+    ASSERT_TRUE( pending.empty() );
+    ASSERT_TRUE( writer.spare.empty() );
+    ASSERT_TRUE( buffersKept() );
+    // A sequence of playing waits (0..80 records, past the bound folds) each followed by a paused flush.
+    int seq = 1;
+    for( int round = 0; round < 40; ++round )
+    {
+        const int n = ( round * 37 ) % 81;
+        written.clear();
+        overflowCounts.clear();
+        const int first = seq;
+        for( int i = 0; i < n; ++i ) pending.add( record( seq++ ) );
+        writer.flush( pending, writeRecord, writeOverflow );
+        const int kept = std::min( n, static_cast<int>( dynamic_prewarm::DeferredRecords::kMaxRecords ) );
+        ASSERT_EQ( static_cast<size_t>( kept ), written.size() );
+        for( int i = 0; i < kept; ++i ) ASSERT_EQ( first + i, written[static_cast<size_t>( i )] );
+        ASSERT_EQ( n > kept ? static_cast<size_t>( 1 ) : static_cast<size_t>( 0 ), overflowCounts.size() );
+        if( n > kept ) ASSERT_EQ( n - kept, overflowCounts[0] );
+        ASSERT_TRUE( pending.empty() );
+        ASSERT_TRUE( writer.spare.empty() );
+        ASSERT_TRUE( buffersKept() );
+    }
+    // A record that ends while the records are written waits for the next flush; a flush started meanwhile does nothing.
+    written.clear();
+    pending.add( record( 1000 ) );
+    bool reentered = false;
+    writer.flush( pending,
+                  [&]( const PassStats &p ) {
+                      written.push_back( p.tuples );
+                      if( !reentered )
+                      {
+                          reentered = true;
+                          pending.add( record( 1001 ) );
+                          writer.flush( pending, writeRecord, writeOverflow );
+                      }
+                  },
+                  writeOverflow );
+    ASSERT_TRUE( written == std::vector<int>{ 1000 } );
+    ASSERT_FALSE( pending.empty() );
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_TRUE( ( written == std::vector<int>{ 1000, 1001 } ) );
+    ASSERT_TRUE( pending.empty() );
+    ASSERT_TRUE( buffersKept() );
+}
+
 TEST(LookAssistDynamic, PrewarmCacheHitFramesAndASlowFirstEvaluationStayInsideTheBudget)
 {
     // Adversary A1 (r2 pass on 6049b8fe), its two literal inputs.

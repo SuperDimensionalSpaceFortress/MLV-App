@@ -26719,39 +26719,39 @@ void MainWindow::logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedP
     flushDynamicGpuConfigPrewarmRecords();
 }
 
+// The records are written through m_dynamicGpuConfigPrewarmWriter, whose spare list is made once: no flush makes or frees a
+// list (adversary r8 pass on d9bc76b5, A1). The write itself (formatting and the sink's append) is the paused write the base
+// made after its one-shot pass.
 void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
 {
-    dynamic_prewarm::DeferredRecords waiting;
-    std::swap( waiting, m_dynamicGpuConfigPrewarmDeferred );
-    for( const dynamic_prewarm::PassStats &pass : waiting.records )
-    {
-        logInteractionEvent(
-            QStringLiteral("look_assist.dynamic.prewarm"),
-            QStringLiteral("site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8")
-                .arg( QString::fromLatin1( dynamic_prewarm::siteName( pass.site ) ) )
-                .arg( bool01( pass.playing ) )
-                .arg( pass.tuples )
-                .arg( pass.built )
-                .arg( pass.slices )
-                .arg( pass.totalMs, 0, 'f', 3 )
-                .arg( pass.maxSliceMs, 0, 'f', 3 )
-                .arg( bool01( pass.done ) ) );
-    }
-    if( waiting.overflowCount > 0 )
-    {
-        const dynamic_prewarm::PassStats &folded = waiting.overflow;
-        logInteractionEvent(
-            QStringLiteral("look_assist.dynamic.prewarm_overflow"),
-            QStringLiteral("count=%1 done=%2 playing=%3 tuples=%4 built=%5 slices=%6 total_ms=%7 max_slice_ms=%8")
-                .arg( waiting.overflowCount )
-                .arg( waiting.overflowDone )
-                .arg( bool01( folded.playing ) )
-                .arg( folded.tuples )
-                .arg( folded.built )
-                .arg( folded.slices )
-                .arg( folded.totalMs, 0, 'f', 3 )
-                .arg( folded.maxSliceMs, 0, 'f', 3 ) );
-    }
+    m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,
+        [this]( const dynamic_prewarm::PassStats &pass ) {
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.prewarm"),
+                QStringLiteral("site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8")
+                    .arg( QString::fromLatin1( dynamic_prewarm::siteName( pass.site ) ) )
+                    .arg( bool01( pass.playing ) )
+                    .arg( pass.tuples )
+                    .arg( pass.built )
+                    .arg( pass.slices )
+                    .arg( pass.totalMs, 0, 'f', 3 )
+                    .arg( pass.maxSliceMs, 0, 'f', 3 )
+                    .arg( bool01( pass.done ) ) );
+        },
+        [this]( const dynamic_prewarm::DeferredRecords &waiting ) {
+            const dynamic_prewarm::PassStats &folded = waiting.overflow;
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.prewarm_overflow"),
+                QStringLiteral("count=%1 done=%2 playing=%3 tuples=%4 built=%5 slices=%6 total_ms=%7 max_slice_ms=%8")
+                    .arg( waiting.overflowCount )
+                    .arg( waiting.overflowDone )
+                    .arg( bool01( folded.playing ) )
+                    .arg( folded.tuples )
+                    .arg( folded.built )
+                    .arg( folded.slices )
+                    .arg( folded.totalMs, 0, 'f', 3 )
+                    .arg( folded.maxSliceMs, 0, 'f', 3 ) );
+        } );
 }
 
 // CPU-S1-FS-PLAY-FREEZE-940MS-1: while playing (Play checked) each call evaluates frames and builds entries for at most

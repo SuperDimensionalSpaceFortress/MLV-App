@@ -454,6 +454,16 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("),
         kPrewarmSignature);
     ASSERT_TRUE(flushBody.contains(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm\")")));
+    // r8 pass on d9bc76b5, A1: the flush goes through the writer whose spare list is made once; it makes no list of its own.
+    const QString flushCode = prewarmWiringBody(source,
+        QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("),
+        kPrewarmSignature);
+    ASSERT_TRUE(flushCode.contains(QStringLiteral(
+        "m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,")));
+    ASSERT_FALSE(flushCode.contains(QStringLiteral("dynamic_prewarm::DeferredRecords waiting")));
+    ASSERT_FALSE(flushCode.contains(QStringLiteral("std::swap(")));
+    ASSERT_TRUE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h")).contains(QStringLiteral(
+        "dynamic_prewarm::DeferredRecordWriter m_dynamicGpuConfigPrewarmWriter;")));
     ASSERT_FALSE(source.contains(QStringLiteral("m_dynamicGpuConfigPrewarmLogPool")));
     ASSERT_TRUE(logBody.indexOf(QStringLiteral("flushDynamicGpuConfigPrewarmRecords();")) > deferBranch.capturedEnd());
     // The paused draw writes whatever waited (Stop on a route whose draws no longer call the prewarm).

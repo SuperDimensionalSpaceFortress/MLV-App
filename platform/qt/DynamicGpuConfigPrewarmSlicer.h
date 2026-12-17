@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <vector>
 
 namespace dynamic_prewarm
@@ -121,8 +122,8 @@ struct DeferredRecords
     PassStats overflow; // sums and maxima of the folded passes; meaningful only when overflowCount > 0
 
     // The whole bound is reserved when the list is made, so add() never allocates: an add after a completing slice's last
-    // clock sample is a copy (adversary r7 pass on 675a9352, A2, and pass on 4e735d78, A2: the flush swaps a NEW list into the
-    // member, and that list is reserved here too, on the paused flush path).
+    // clock sample is a copy (adversary r7 pass on 675a9352, A2, and pass on 4e735d78, A2). The flush swaps the member with a
+    // spare list made once (DeferredRecordWriter), so no list is made or freed after construction (r8 pass on d9bc76b5, A1).
     DeferredRecords( void ) { records.reserve( kMaxRecords ); }
 
     void add( const PassStats &pass )
@@ -143,6 +144,38 @@ struct DeferredRecords
         overflow.maxSliceMs = std::max( overflow.maxSliceMs, pass.maxSliceMs );
     }
     bool empty( void ) const { return records.empty() && overflowCount == 0; }
+    // Empty the list and keep its storage (nothing is freed).
+    void clear( void )
+    {
+        records.clear();
+        overflowCount = 0;
+        overflowDone = 0;
+        overflow = PassStats();
+    }
+};
+
+// Writes the waiting records without making or freeing a list (adversary r8 pass on d9bc76b5, A1: the flush made a fresh
+// DeferredRecords, which reserves its bound, and freed the outgoing one, twice for each paused completion). The waiting records
+// are swapped into spare (a list kept for this and reserved when it was made, as every DeferredRecords is; a swap moves the two
+// buffers and allocates nothing), written from there in order (each record, then the overflow aggregate when passes were
+// folded) and spare is cleared, keeping its storage. A record that ends while they are written joins pending and waits for the
+// next flush; a flush started while one is writing does nothing, so spare is never swapped under the writer.
+struct DeferredRecordWriter
+{
+    DeferredRecords spare;
+    bool writing = false;
+
+    template <typename WriteRecord, typename WriteOverflow>
+    void flush( DeferredRecords &pending, const WriteRecord &writeRecord, const WriteOverflow &writeOverflow )
+    {
+        if( writing ) return;
+        writing = true;
+        std::swap( pending, spare );
+        for( const PassStats &pass : spare.records ) writeRecord( pass );
+        if( spare.overflowCount > 0 ) writeOverflow( spare );
+        spare.clear();
+        writing = false;
+    }
 };
 
 // LRU residency of the GPU-config cache under a sliced prewarm (adversary r5 pass on 5494a06f, A1). The cache stamps lastUse
