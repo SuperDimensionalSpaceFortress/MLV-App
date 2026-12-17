@@ -1850,12 +1850,22 @@ function Write-ValidatorRow([string]$Rel) {
 if ($env:DVE_INJECT_FIRST) { $env:DVE_INJECT = '1' }
 Write-ValidatorRow ''
 $env:DVE_INJECT = ''
+# r7: FullName is the EXPANDED long form even when $dir is an 8.3 short form (hosted CI's C:\Users\RUNNER~1\...), so the cut is taken from the expanded root
+$root = [IO.Path]::GetFullPath($dir).TrimEnd('\')
 foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName)) {
-    $rel = $f.FullName.Substring($dir.TrimEnd('\').Length + 1)
+    $rel = $f.FullName.Substring($root.Length + 1)
     $h = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
     try { Write-ValidatorRow $rel } finally { $h.Dispose() }
 }
 """
+
+
+def windows_short_path(path: str) -> str:
+    """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r7: the 8.3 short spelling of an existing path (GetShortPathNameW), or the path itself when the volume gives it none."""
+    import ctypes  # Windows-only caller (requires_windows_pwsh); imported here so the module still imports elsewhere
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+    return buf.value if 0 < n < len(buf) else str(path)
 
 
 @requires_windows_pwsh
@@ -1875,13 +1885,15 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
         self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
         return receipt
 
-    def hold_rows(self, receipt: dict, module: Path = DV / "DualVenueRunner.psm1", inject_first: bool = False) -> dict[str, tuple[str, str]]:
+    def hold_rows(self, receipt: dict, module: Path = DV / "DualVenueRunner.psm1", inject_first: bool = False,
+                  evidence_dir: str | None = None) -> dict[str, tuple[str, str]]:
         """One row per held file (the leg spec the runner ran is the paired-still contract in offline test mode, as the writer passes it).
-        inject_first: DVE_INJECT=1 for the unheld first call only (a mutated module throws on it), then the held calls run in the SAME process."""
+        inject_first: DVE_INJECT=1 for the unheld first call only (a mutated module throws on it), then the held calls run in the SAME process.
+        evidence_dir: the -EvidenceDir spelling to pass (r7: an 8.3 short form); default, the receipt's own localEvidenceDir."""
         receipt_path = self.tmp / "hold-probe-receipt.json"
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
         proc = run_pwsh(["-Command", VALIDATOR_HOLD_PROBE], env_extra={"DVE_MODULE": str(module), "DVE_RECEIPT_PATH": str(receipt_path),
-                                                                      "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(self.spec),
+                                                                      "DVE_EVIDENCE_DIR": evidence_dir or receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(self.spec),
                                                                       "DVE_INJECT_FIRST": "1" if inject_first else ""})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         rows = {}
@@ -1919,6 +1931,21 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
         self.assertIn("INJECTED_NON_IO_FAILURE", text)
         # r4 fix 1 (adversary A1 on 29866a79): the guard's re-entry state is released after an escaping throw, so the NEXT call in the same session is guarded
         self.assertEqual(rows["summary.json"], ("INCOMPLETE", "EVIDENCE_UNREADABLE: summary.json could not be read (IOException)"))
+
+    def test_r7_an_evidence_dir_spelled_by_its_8dot3_short_form_still_names_each_unreadable_file_relative_to_it(self) -> None:
+        # Hosted CI on 25ea52c3 (windows shard 2/8): tempfile spelled the dir C:\Users\RUNNER~1\..., and .NET quotes the EXPANDED C:\Users\runneradmin\... in its
+        # IOException message, so the text prefix cut missed and the reason showed the full path. The reader now compares the expanded forms of both.
+        receipt = self.passing_receipt("unreadable-short-name")
+        long_dir = receipt["evidence"]["localEvidenceDir"]
+        short_dir = windows_short_path(long_dir)
+        if short_dir.casefold() == long_dir.casefold():
+            self.skipTest("this volume gives the evidence dir no 8.3 short name")
+        rows = self.hold_rows(receipt, evidence_dir=short_dir)
+        control, control_text = rows.pop("")
+        self.assertEqual(control, "VERIFIED_OFFLINE_TEST", "the unheld control re-derives under the short spelling: " + control_text)
+        for required in ("summary.json", "um-run.json", "contact-frames.json", "paired-seek\\contact-sheet\\raw\\frame-00.png"):
+            with self.subTest(held=required):
+                self.assertEqual(rows[required], ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {required} could not be read (IOException)"))
 
     def test_r4_fix1_a1_no_caller_can_switch_the_guard_off(self) -> None:
         # adversary A1 on 29866a79: the exported validator took -EvidenceIoUnguarded, a caller-supplied knob that skipped the guard. Its parameters are now exactly
