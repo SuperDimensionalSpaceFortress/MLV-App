@@ -805,6 +805,14 @@ jobs:
       # Six of its 12 tests run headless Look Assist over the tiny dual-ISO fixture (9 renders together); each of those six runs
       # alone via $soloPattern, by exact name (a prefix would send a later light test that shares it to its own shard), so the
       # window's budget no longer depends on how many of them sort into it. The six that only set levels stay shared.
+      #
+      # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2 (sol B2): every wait on a pipeline_tests child is bounded
+      # (Start-/Wait-BoundedPipelineChild). The child's stdout and stderr stream into <OutputPath>.stdout and .stderr as they
+      # arrive, so the output is readable even when Kill throws and the child lives on. A Kill failure is recorded in the output;
+      # the post-kill wait and the output drain each take at most $GraceMilliseconds (never a wait with no bound); a timeout
+      # always returns exit 124 with the output read so far; an exited child whose output does not close in time is a failure.
+      # The Display parity step repeats the two functions (steps share no functions, and a new file would be missing on a PR
+      # head older than it); tools/repo_hygiene/test_ci_bounded_child_wait.py keeps the copies identical and bounded.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -903,46 +911,43 @@ jobs:
           Write-Output ("PIPELINE-PART-PLAN part={0}/{1} shards={2}/{3} tests={4}/{5} estimatedSeconds={6}" -f $part, $partCount, $myShards.Count, $shards.Count, $myTestNames.Count, $testNames.Count, ($partLoad[$part - 1] / 1000))
           Write-Output ("PIPELINE-PART-SHARDS part={0} {1}" -f $part, (($myShards | ForEach-Object { $_.Name }) -join ','))
           Write-Output ("PIPELINE-PART-TESTS part={0} {1}" -f $part, ($myTestNames -join ','))
-          function Invoke-BoundedPipelineShard {
-            param(
-              [string]$Name,
-              [string[]]$Arguments,
-              [string]$OutputPath,
-              [int]$WaitMilliseconds = 240000
-            )
+          function Start-BoundedPipelineChild {
+            param([string]$Name, [string[]]$Arguments, [string]$OutputPath)
             $psi = [System.Diagnostics.ProcessStartInfo]::new()
             $psi.FileName = (Resolve-Path "tests\build-ci-pipeline\release\pipeline_tests.exe").Path
             $psi.WorkingDirectory = $env:GITHUB_WORKSPACE
             $psi.UseShellExecute = $false
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
-            foreach ($argument in $Arguments) {
-              [void]$psi.ArgumentList.Add($argument)
-            }
+            foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
+            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream", 'Create', 'Write', 'ReadWrite', 1) })
             $process = [System.Diagnostics.Process]::new()
             $process.StartInfo = $psi
-            if (-not $process.Start()) { throw "failed to start pipeline shard $Name" }
-            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-            $stderrTask = $process.StandardError.ReadToEndAsync()
+            if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
+            return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
+          }
+          function Wait-BoundedPipelineChild {
+            param($Child, [int]$WaitMilliseconds = 240000, [int]$GraceMilliseconds = 15000)
+            $process = $Child.Process
             $timedOut = -not $process.WaitForExit($WaitMilliseconds)
+            $note = ''
             if ($timedOut) {
-              try { $process.Kill($true) } catch { }
+              $kill = 'kill=ok'
+              try { $process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }
+              $note += "BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))"
             }
-            $process.WaitForExit()
-            $stdout = $stdoutTask.GetAwaiter().GetResult()
-            $stderr = $stderrTask.GetAwaiter().GetResult()
-            $combined = $stdout + $stderr
-            Set-Content -Path $OutputPath -Value $combined -Encoding utf8
-            return [pscustomobject]@{
-              ExitCode = if ($timedOut) { 124 } else { $process.ExitCode }
-              Output = $combined
-              TimedOut = $timedOut
-            }
+            try { [void][System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
+            $drained = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0
+            if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
+            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $reader = [System.IO.StreamReader]::new([System.IO.File]::Open("$($Child.OutputPath).$stream", 'Open', 'Read', 'ReadWrite'), $Child.Encoding); $reader.ReadToEnd(); $reader.Dispose() })
+            if ($note) { $combined += "`n$($note.Trim())`n" }
+            Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8
+            return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }
           }
           foreach ($shard in $myShards) {
             $shardOutput = Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $shard.Name)
             Add-Content -Path $suiteOutput -Value ("===== SHARD {0} FILTER {1} =====" -f $shard.Name, $shard.Filter)
-            $shardResult = Invoke-BoundedPipelineShard -Name $shard.Name -Arguments @("--gtest_filter=$($shard.Filter)") -OutputPath $shardOutput
+            $shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @("--gtest_filter=$($shard.Filter)") -OutputPath $shardOutput)
             Add-Content -Path $suiteOutput -Value ("===== SHARD {0} FILTER {1} EXIT {2} =====" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)
             Add-Content -Path $suiteOutput -Value $shardResult.Output
             Write-Output ("===== SHARD {0} FILTER {1} EXIT {2} =====" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)
@@ -951,6 +956,9 @@ jobs:
 
             if ($shardResult.TimedOut) {
               throw "pipeline_tests shard $($shard.Name) exceeded 240 seconds (exit 124; output retained)"
+            }
+            if (-not $shardResult.Drained) {
+              throw "pipeline_tests shard $($shard.Name) exited but its output did not close within the grace bound (output retained)"
             }
             # Exit 1 means named test failures, which the reviewed manifest
             # adjudicates after all shards. Crashes and usage errors remain
@@ -1001,17 +1009,20 @@ jobs:
             $goldenProducerFilter = $goldenProducerTests -join ':'
             $goldenOutput = Join-Path $env:RUNNER_TEMP 'pipeline-tests-golden-producers.txt'
             $goldenActualOutput = Join-Path $env:RUNNER_TEMP 'pipeline-golden-actual.json'
-            $goldenResult = Invoke-BoundedPipelineShard -Name 'golden-producers' -Arguments @(
+            $goldenResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name 'golden-producers' -Arguments @(
               '--check-golden',
               '--hash-output', $goldenActualOutput,
               "--gtest_filter=$goldenProducerFilter"
-            ) -OutputPath $goldenOutput
+            ) -OutputPath $goldenOutput)
             Add-Content -Path $suiteOutput -Value ("===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====" -f $goldenProducerFilter, $goldenResult.ExitCode)
             Add-Content -Path $suiteOutput -Value $goldenResult.Output
             Write-Output ("===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====" -f $goldenProducerFilter, $goldenResult.ExitCode)
             Write-Output $goldenResult.Output
             if ($goldenResult.TimedOut) {
               throw 'pipeline golden producer job exceeded 240 seconds (exit 124; output retained)'
+            }
+            if (-not $goldenResult.Drained) {
+              throw 'pipeline golden producer job exited but its output did not close within the grace bound (output retained)'
             }
             switch ($goldenResult.ExitCode) {
               0 { }
@@ -1044,35 +1055,14 @@ jobs:
               for ($run = 1; $run -le $stressBatchSize; $run++) {
                 $attempt = (($batch - 1) * $stressBatchSize) + $run
                 $name = "stress-b{0:D2}-r{1:D2}-a{2:D3}" -f $batch, $run, $attempt
-                $psi = [System.Diagnostics.ProcessStartInfo]::new()
-                $psi.FileName = (Resolve-Path "tests\build-ci-pipeline\release\pipeline_tests.exe").Path
-                $psi.WorkingDirectory = $env:GITHUB_WORKSPACE
-                $psi.UseShellExecute = $false
-                $psi.RedirectStandardOutput = $true
-                $psi.RedirectStandardError = $true
-                [void]$psi.ArgumentList.Add("--gtest_filter=$stressFilter")
-                $process = [System.Diagnostics.Process]::new()
-                $process.StartInfo = $psi
-                if (-not $process.Start()) { throw "failed to start stress repetition $name" }
-                $stressProcesses += [pscustomobject]@{
-                  Name = $name
-                  Process = $process
-                  Stdout = $process.StandardOutput.ReadToEndAsync()
-                  Stderr = $process.StandardError.ReadToEndAsync()
-                }
+                $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @("--gtest_filter=$stressFilter") -OutputPath (Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $name))
               }
 
               $batchFailures = @()
               foreach ($stress in $stressProcesses) {
-                $timedOut = -not $stress.Process.WaitForExit(240000)
-                if ($timedOut) {
-                  try { $stress.Process.Kill($true) } catch { }
-                }
-                $stress.Process.WaitForExit()
-                $stressOutput = $stress.Stdout.GetAwaiter().GetResult() + $stress.Stderr.GetAwaiter().GetResult()
-                $stressExit = if ($timedOut) { 124 } else { $stress.Process.ExitCode }
-                $stressOutputPath = Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $stress.Name)
-                Set-Content -Path $stressOutputPath -Value $stressOutput -Encoding utf8
+                $stressResult = Wait-BoundedPipelineChild -Child $stress
+                $stressOutput = $stressResult.Output
+                $stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { "$($stressResult.ExitCode)-undrained" })
                 Add-Content -Path $suiteOutput -Value ("===== STRESS {0} FILTER {1} EXIT {2} =====" -f $stress.Name, $stressFilter, $stressExit)
                 Add-Content -Path $suiteOutput -Value $stressOutput
                 Write-Output ("===== STRESS {0} FILTER {1} EXIT {2} =====" -f $stress.Name, $stressFilter, $stressExit)
@@ -1119,26 +1109,46 @@ jobs:
           Copy-Item -LiteralPath $glDll -Destination (Split-Path $exe) -Force
           $filter = 'GpuPreviewProcessing.EngineAnchored*:GpuPreviewProcessing.DisplayShaderContrastPivotMatchesProductionEngine:GpuPreviewProcessing.DisplayShaderVibranceMatchesProductionEngine:GpuPreviewProcessing.DisplayShaderShadowsHighlightsMatchesProductionEngine:GpuPreviewProcessing.DisplayShaderCombinedLookAssistPresetMatchesProductionEngine:GpuPreviewProcessing.Direct8Anchored*:GpuPreviewProcessing.HostRoute*:GpuPreviewProcessing.ShadowsHighlightsKillSwitchBypassRestoresPreFixLook:ShFrameStateProxy.DisplayShaderWithQuarterFrameStateMatchesFullResFrameState'
           $outputPath = Join-Path $env:RUNNER_TEMP "pipeline-tests-display-parity.txt"
-          $psi = [System.Diagnostics.ProcessStartInfo]::new()
-          $psi.FileName = $exe
-          $psi.WorkingDirectory = $env:GITHUB_WORKSPACE
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          [void]$psi.ArgumentList.Add("--gtest_filter=$filter")
-          $process = [System.Diagnostics.Process]::new()
-          $process.StartInfo = $psi
-          if (-not $process.Start()) { throw "failed to start the display parity run" }
-          $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-          $stderrTask = $process.StandardError.ReadToEndAsync()
-          $timedOut = -not $process.WaitForExit(900000)
-          if ($timedOut) { try { $process.Kill($true) } catch { } }
-          $process.WaitForExit()
-          $combined = $stdoutTask.GetAwaiter().GetResult() + $stderrTask.GetAwaiter().GetResult()
-          Set-Content -Path $outputPath -Value $combined -Encoding utf8
+          # The bounded child runner of the pipeline step, repeated verbatim (see the notes above that step).
+          function Start-BoundedPipelineChild {
+            param([string]$Name, [string[]]$Arguments, [string]$OutputPath)
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = (Resolve-Path "tests\build-ci-pipeline\release\pipeline_tests.exe").Path
+            $psi.WorkingDirectory = $env:GITHUB_WORKSPACE
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
+            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream", 'Create', 'Write', 'ReadWrite', 1) })
+            $process = [System.Diagnostics.Process]::new()
+            $process.StartInfo = $psi
+            if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
+            return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
+          }
+          function Wait-BoundedPipelineChild {
+            param($Child, [int]$WaitMilliseconds = 240000, [int]$GraceMilliseconds = 15000)
+            $process = $Child.Process
+            $timedOut = -not $process.WaitForExit($WaitMilliseconds)
+            $note = ''
+            if ($timedOut) {
+              $kill = 'kill=ok'
+              try { $process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }
+              $note += "BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))"
+            }
+            try { [void][System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
+            $drained = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0
+            if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
+            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $reader = [System.IO.StreamReader]::new([System.IO.File]::Open("$($Child.OutputPath).$stream", 'Open', 'Read', 'ReadWrite'), $Child.Encoding); $reader.ReadToEnd(); $reader.Dispose() })
+            if ($note) { $combined += "`n$($note.Trim())`n" }
+            Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8
+            return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }
+          }
+          $parityResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name 'display-parity' -Arguments @("--gtest_filter=$filter") -OutputPath $outputPath) -WaitMilliseconds 900000
+          $combined = $parityResult.Output
           Write-Output $combined
-          if ($timedOut) { throw "display parity run exceeded 900 seconds (output retained)" }
-          if ($process.ExitCode -ne 0) { throw "display parity run failed (exit $($process.ExitCode))" }
+          if ($parityResult.TimedOut) { throw "display parity run exceeded 900 seconds (exit 124; output retained)" }
+          if (-not $parityResult.Drained) { throw "display parity run exited but its output did not close within the grace bound (output retained)" }
+          if ($parityResult.ExitCode -ne 0) { throw "display parity run failed (exit $($parityResult.ExitCode))" }
           if ($combined -match '\[SKIP\]') { throw "display parity: a test SKIPPED; the parity claim is not proven" }
           $summary = [regex]::Match($combined, '\[SUMMARY\] tests=(\d+) assertions=\d+ skipped=(\d+) failed=(\d+)')
           if (-not $summary.Success) { throw "display parity: no [SUMMARY] line in the output" }

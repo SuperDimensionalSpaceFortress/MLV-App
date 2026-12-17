@@ -181,46 +181,44 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output (\"PIPELINE-PART-PLAN part={0}/{1} shards={2}/{3} tests={4}/{5} estimatedSeconds={6}\" -f $part, $partCount, $myShards.Count, $shards.Count, $myTestNames.Count, $testNames.Count, ($partLoad[$part - 1] / 1000))",
     "Write-Output (\"PIPELINE-PART-SHARDS part={0} {1}\" -f $part, (($myShards | ForEach-Object { $_.Name }) -join ','))",
     "Write-Output (\"PIPELINE-PART-TESTS part={0} {1}\" -f $part, ($myTestNames -join ','))",
-    "function Invoke-BoundedPipelineShard {",
-    "param(",
-    "[string]$Name,",
-    "[string[]]$Arguments,",
-    "[string]$OutputPath,",
-    "[int]$WaitMilliseconds = 240000",
-    ")",
+    # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2 (sol B2): the bounded child runner; test_ci_bounded_child_wait.py drives it.
+    "function Start-BoundedPipelineChild {",
+    "param([string]$Name, [string[]]$Arguments, [string]$OutputPath)",
     "$psi = [System.Diagnostics.ProcessStartInfo]::new()",
     "$psi.FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path",
     "$psi.WorkingDirectory = $env:GITHUB_WORKSPACE",
     "$psi.UseShellExecute = $false",
     "$psi.RedirectStandardOutput = $true",
     "$psi.RedirectStandardError = $true",
-    "foreach ($argument in $Arguments) {",
-    "[void]$psi.ArgumentList.Add($argument)",
-    "}",
+    "foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }",
+    "$sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new(\"$OutputPath.$stream\", 'Create', 'Write', 'ReadWrite', 1) })",
     "$process = [System.Diagnostics.Process]::new()",
     "$process.StartInfo = $psi",
-    "if (-not $process.Start()) { throw \"failed to start pipeline shard $Name\" }",
-    "$stdoutTask = $process.StandardOutput.ReadToEndAsync()",
-    "$stderrTask = $process.StandardError.ReadToEndAsync()",
+    "if (-not $process.Start()) { throw \"failed to start pipeline child $Name\" }",
+    "return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }",
+    "}",
+    "function Wait-BoundedPipelineChild {",
+    "param($Child, [int]$WaitMilliseconds = 240000, [int]$GraceMilliseconds = 15000)",
+    "$process = $Child.Process",
     "$timedOut = -not $process.WaitForExit($WaitMilliseconds)",
+    "$note = ''",
     "if ($timedOut) {",
-    "try { $process.Kill($true) } catch { }",
+    "$kill = 'kill=ok'",
+    "try { $process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }",
+    "$note += \"BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))\"",
     "}",
-    "$process.WaitForExit()",
-    "$stdout = $stdoutTask.GetAwaiter().GetResult()",
-    "$stderr = $stderrTask.GetAwaiter().GetResult()",
-    "$combined = $stdout + $stderr",
-    "Set-Content -Path $OutputPath -Value $combined -Encoding utf8",
-    "return [pscustomobject]@{",
-    "ExitCode = if ($timedOut) { 124 } else { $process.ExitCode }",
-    "Output = $combined",
-    "TimedOut = $timedOut",
-    "}",
+    "try { [void][System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
+    "$drained = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0",
+    "if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += \" BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds\" }",
+    "$combined = -join @(foreach ($stream in 'stdout', 'stderr') { $reader = [System.IO.StreamReader]::new([System.IO.File]::Open(\"$($Child.OutputPath).$stream\", 'Open', 'Read', 'ReadWrite'), $Child.Encoding); $reader.ReadToEnd(); $reader.Dispose() })",
+    "if ($note) { $combined += \"`n$($note.Trim())`n\" }",
+    "Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8",
+    "return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }",
     "}",
     "foreach ($shard in $myShards) {",
     "$shardOutput = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $shard.Name)",
     "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} =====\" -f $shard.Name, $shard.Filter)",
-    "$shardResult = Invoke-BoundedPipelineShard -Name $shard.Name -Arguments @(\"--gtest_filter=$($shard.Filter)\") -OutputPath $shardOutput",
+    "$shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @(\"--gtest_filter=$($shard.Filter)\") -OutputPath $shardOutput)",
     "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
     "Add-Content -Path $suiteOutput -Value $shardResult.Output",
     "Write-Output (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
@@ -228,6 +226,9 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$shardExit = $shardResult.ExitCode",
     "if ($shardResult.TimedOut) {",
     "throw \"pipeline_tests shard $($shard.Name) exceeded 240 seconds (exit 124; output retained)\"",
+    "}",
+    "if (-not $shardResult.Drained) {",
+    "throw \"pipeline_tests shard $($shard.Name) exited but its output did not close within the grace bound (output retained)\"",
     "}",
     "if ($shardExit -notin @(0, 1)) {",
     "throw \"pipeline_tests shard $($shard.Name) failed outside the expected-failure contract (exit $shardExit)\"",
@@ -252,17 +253,20 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$goldenProducerFilter = $goldenProducerTests -join ':'",
     "$goldenOutput = Join-Path $env:RUNNER_TEMP 'pipeline-tests-golden-producers.txt'",
     "$goldenActualOutput = Join-Path $env:RUNNER_TEMP 'pipeline-golden-actual.json'",
-    "$goldenResult = Invoke-BoundedPipelineShard -Name 'golden-producers' -Arguments @(",
+    "$goldenResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name 'golden-producers' -Arguments @(",
     "'--check-golden',",
     "'--hash-output', $goldenActualOutput,",
     "\"--gtest_filter=$goldenProducerFilter\"",
-    ") -OutputPath $goldenOutput",
+    ") -OutputPath $goldenOutput)",
     "Add-Content -Path $suiteOutput -Value (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
     "Add-Content -Path $suiteOutput -Value $goldenResult.Output",
     "Write-Output (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
     "Write-Output $goldenResult.Output",
     "if ($goldenResult.TimedOut) {",
     "throw 'pipeline golden producer job exceeded 240 seconds (exit 124; output retained)'",
+    "}",
+    "if (-not $goldenResult.Drained) {",
+    "throw 'pipeline golden producer job exited but its output did not close within the grace bound (output retained)'",
     "}",
     "switch ($goldenResult.ExitCode) {",
     "0 { }",
@@ -284,34 +288,13 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "for ($run = 1; $run -le $stressBatchSize; $run++) {",
     "$attempt = (($batch - 1) * $stressBatchSize) + $run",
     "$name = \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $run, $attempt",
-    "$psi = [System.Diagnostics.ProcessStartInfo]::new()",
-    "$psi.FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path",
-    "$psi.WorkingDirectory = $env:GITHUB_WORKSPACE",
-    "$psi.UseShellExecute = $false",
-    "$psi.RedirectStandardOutput = $true",
-    "$psi.RedirectStandardError = $true",
-    "[void]$psi.ArgumentList.Add(\"--gtest_filter=$stressFilter\")",
-    "$process = [System.Diagnostics.Process]::new()",
-    "$process.StartInfo = $psi",
-    "if (-not $process.Start()) { throw \"failed to start stress repetition $name\" }",
-    "$stressProcesses += [pscustomobject]@{",
-    "Name = $name",
-    "Process = $process",
-    "Stdout = $process.StandardOutput.ReadToEndAsync()",
-    "Stderr = $process.StandardError.ReadToEndAsync()",
-    "}",
+    "$stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath (Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $name))",
     "}",
     "$batchFailures = @()",
     "foreach ($stress in $stressProcesses) {",
-    "$timedOut = -not $stress.Process.WaitForExit(240000)",
-    "if ($timedOut) {",
-    "try { $stress.Process.Kill($true) } catch { }",
-    "}",
-    "$stress.Process.WaitForExit()",
-    "$stressOutput = $stress.Stdout.GetAwaiter().GetResult() + $stress.Stderr.GetAwaiter().GetResult()",
-    "$stressExit = if ($timedOut) { 124 } else { $stress.Process.ExitCode }",
-    "$stressOutputPath = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $stress.Name)",
-    "Set-Content -Path $stressOutputPath -Value $stressOutput -Encoding utf8",
+    "$stressResult = Wait-BoundedPipelineChild -Child $stress",
+    "$stressOutput = $stressResult.Output",
+    "$stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { \"$($stressResult.ExitCode)-undrained\" })",
     "Add-Content -Path $suiteOutput -Value (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
     "Add-Content -Path $suiteOutput -Value $stressOutput",
     "Write-Output (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
@@ -754,14 +737,7 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
         # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
         # Assist over the tiny dual-ISO fixture (9 renders together), so each runs alone and the six that only set levels stay shared.
-        look_assist = (
-            "RawLevelsPipeline.P5_HandSetLevelsSurviveReopenAndLookAssist",
-            "RawLevelsPipeline.P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBaseline",
-            "RawLevelsPipeline.R3A9_RawFixOffLookAssistLeavesTheHeaderLevels",
-            "RawLevelsPipeline.R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBlack",
-            "RawLevelsPipeline.R13B1_APartialVerdictOwnsOnlyTheDecidedLevel",
-            "RawLevelsPipeline.R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist",
-        )
+        look_assist = RAW_LEVELS_LOOK_ASSIST_SOLOS
         for name in look_assist:
             with self.subTest(test=name):
                 self.assertIn(name, self.test_names)
@@ -788,22 +764,58 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # prefix match (P5_, R13B1_ ...) would send a light test added later under the same prefix to a shard of its own.
         # Adversary pass 2: the same holds for a longer name that starts with a solo one (the end anchor), and for a spelling that
         # differs only by case (the executable selects by exact case, so it is another test).
-        extra = (
-            "RawLevelsPipeline.P5_HeaderOnly",
-            "RawLevelsPipeline.P6_HeaderOnly",
-            "RawLevelsPipeline.R3A9_HeaderOnly",
-            "RawLevelsPipeline.R13B1_HeaderOnly",
-            "RawLevelsPipeline.P5_HandSetLevelsSurviveReopenAndLookAssist_HeaderOnly",
-            "RawLevelsPipeline.R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist_HeaderOnly",
-            "rawlevelspipeline.P5_HandSetLevelsSurviveReopenAndLookAssist",
-        )
-        names = sorted(set(self.test_names) | set(extra))
-        shards = plan.build_shards(names, _tests_per_shard(self.part_job), _solo_pattern(self.part_job))
-        for name in extra:
-            with self.subTest(test=name):
-                owners = [shard for shard in shards if name in shard.tests]
-                self.assertEqual(len(owners), 1)
-                self.assertNotIn("-solo", owners[0].name)
+        # r2 (EXACT94-SOLO-GUARD-END-ANCHOR-ALL-SIX-1, three r1 seats): the longer name is fed for EACH of the six, not two.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), solo_pattern), [])
+        self.assertEqual(len(RAW_LEVELS_NEIGHBOURS), 4 + 2 * len(RAW_LEVELS_LOOK_ASSIST_SOLOS))
+
+    def test_dropping_the_end_anchor_of_any_one_solo_name_is_caught(self) -> None:
+        # The mutation the hardening exists for: the end anchor dropped on ONE of the six names (that name moved to its own
+        # alternative with no `$`) must turn the guard red, for each of the six in turn.
+        solo_pattern = _solo_pattern(self.part_job)
+        group = "^RawLevelsPipeline\\.(" + "|".join(name.split(".", 1)[1] for name in RAW_LEVELS_LOOK_ASSIST_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            with self.subTest(unanchored=name):
+                kept = [other.split(".", 1)[1] for other in RAW_LEVELS_LOOK_ASSIST_SOLOS if other != name]
+                mutated = solo_pattern.replace(group, "^RawLevelsPipeline\\.(" + "|".join(kept) + ")$|^" + name.replace(".", "\\."), 1)
+                self.assertNotEqual(mutated, solo_pattern)
+                made_solo = _raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), mutated)
+                self.assertIn(name + "_HeaderOnly", made_solo)
+
+
+# The six Look Assist RawLevelsPipeline tests that run alone (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1).
+RAW_LEVELS_LOOK_ASSIST_SOLOS = (
+    "RawLevelsPipeline.P5_HandSetLevelsSurviveReopenAndLookAssist",
+    "RawLevelsPipeline.P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBaseline",
+    "RawLevelsPipeline.R3A9_RawFixOffLookAssistLeavesTheHeaderLevels",
+    "RawLevelsPipeline.R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBlack",
+    "RawLevelsPipeline.R13B1_APartialVerdictOwnsOnlyTheDecidedLevel",
+    "RawLevelsPipeline.R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist",
+)
+# Names a later card could add that must stay shared: a shared prefix (adversary pass 1 A1), a longer name that starts with a
+# solo one, for every one of the six (the end anchor; pass 2, widened to all six in r2), and a case variant (pass 2).
+RAW_LEVELS_NEIGHBOURS = (
+    "RawLevelsPipeline.P5_HeaderOnly",
+    "RawLevelsPipeline.P6_HeaderOnly",
+    "RawLevelsPipeline.R3A9_HeaderOnly",
+    "RawLevelsPipeline.R13B1_HeaderOnly",
+    *(name + "_HeaderOnly" for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+    *(name.lower() for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+)
+
+
+def _raw_levels_neighbours_made_solo(test_names: list[str], tests_per_shard: int, solo_pattern: str) -> list[str]:
+    """The RAW_LEVELS_NEIGHBOURS that the plan, with these names added, would put in a shard of their own."""
+    names = sorted(set(test_names) | set(RAW_LEVELS_NEIGHBOURS))
+    shards = plan.build_shards(names, tests_per_shard, solo_pattern)
+    made_solo = []
+    for name in RAW_LEVELS_NEIGHBOURS:
+        owners = [shard for shard in shards if name in shard.tests]
+        assert len(owners) == 1, f"{name} is in {len(owners)} shards"
+        if "-solo" in owners[0].name:
+            made_solo.append(name)
+    return made_solo
 
 
 def _insert_before(part_job: str, anchor: str, new_line: str) -> str:
@@ -1035,7 +1047,9 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "bdb9dc3368bb021e166225a9f1017868f84ef662f9231f0f0ef55016c4f96682"
+# CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2: re-pinned for the Display parity step's bounded runner (same filter, same
+# 900 s bound, no added work; sol B2), so the seeds are not re-measured.
+PART_JOB_SHA256 = "fdba8f55d453b8e12b7012e2e5917f82de5fe4049e3ec1c501f1a06097bd068e"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
