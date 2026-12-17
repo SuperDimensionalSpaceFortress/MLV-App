@@ -799,6 +799,51 @@ class GeneratorTests(_GeneratorCase):
                     self.assertIn("CODE=ADMISSION_SOURCE_DIRTY", proc.stdout)
                     self.assertFalse(out.exists())
 
+    def test_a_crlf_edit_of_a_minus_text_file_is_dirty_under_core_autocrlf_true_too(self) -> None:
+        # adversary r10 pass-2 A1 on d5df4dd2, its own input: the r10 A1 repository (a committed `-text` row for venues.json, and in a second repository for
+        # the consent file, the blob left LF, the working copy rewritten with CRLF) with core.autocrlf=true and core.safecrlf=false. The generator's git reads
+        # no attributes, so its filtered hash-object applied autocrlf and converted the edit to the committed blob: the -text check, which ran only after a
+        # mismatch, never ran, and the edit was admitted. git's own verdict is "modified". Controls: the same CRLF bytes under a committed `text` row, which
+        # git converts (unchanged to git, admitted), and the untouched LF checkout of the `-text` file (admitted).
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        dv = "tools/profiling/dual-venue"
+        for label, leaf, row, crlf, admitted in (("adversary-r10p2-A1-venue-table", "venues.json", "-text", True, False),
+                                                 ("adversary-r10p2-A1-consent", "venue-clip-consent.json", "-text", True, False),
+                                                 ("control-text-row-crlf", "venues.json", "text", True, True),
+                                                 ("control-minus-text-untouched", "venues.json", "-text", False, True)):
+            with self.subTest(label=label):
+                repo = self.tmp / f"autocrlf-edit-{label}"
+                self.clone_fixture_repo(repo, self.head)
+
+                def git(*args: str) -> bytes:
+                    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                          check=True, capture_output=True, env=env).stdout
+                git("config", "core.autocrlf", "false")
+                target = repo / dv / leaf
+                attributes = repo / ".gitattributes"
+                attributes.write_bytes(attributes.read_bytes() + f"\n{dv}/{leaf} {row}\n".encode("ascii"))
+                git("commit", "-q", "-m", row, "--", ".gitattributes")
+                git("update-ref", "refs/remotes/fork/master", git("rev-parse", "HEAD").decode().strip())
+                git("config", "core.autocrlf", "true")
+                git("config", "core.safecrlf", "false")
+                self.assertNotIn(b"\r\n", git("cat-file", "blob", f"HEAD:{dv}/{leaf}"), "premise: the committed blob is LF")
+                if crlf:
+                    target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                else:
+                    self.assertNotIn(b"\r\n", target.read_bytes(), "premise: the untouched -text checkout is LF")
+                differs = subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "--", f"{dv}/{leaf}"], capture_output=True, env=env).returncode
+                self.assertEqual(differs == 0, admitted, f"premise: git's own verdict on the working copy (git diff --quiet exit {differs})")
+                out = self.tmp / f"autocrlf-edit-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(repo), "-OutFile", str(out)], env=env)
+                if admitted:
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+                else:
+                    self.assertEqual(proc.returncode, REFUSED_EXIT, "adversary r10 pass-2 A1: a CRLF edit of a -text file was admitted under autocrlf=true: " + proc.stdout + proc.stderr)
+                    self.assertIn("CODE=ADMISSION_SOURCE_DIRTY", proc.stdout)
+                    self.assertFalse(out.exists())
+
     def test_an_output_folder_that_cannot_be_created_is_the_typed_refusal(self) -> None:
         # adversary r10 pass A4 on d3253915, its second (deterministic) input: -OutFile '<tmp>\occupied\reference.job.ps1' where 'occupied' is an existing
         # FILE. CreateDirectory fails having created nothing, but the session marked the folder as created before the attempt and threw the untyped
@@ -1621,12 +1666,18 @@ class GeneratorTests(_GeneratorCase):
             "      'start-frame-string' { $r['object']['startFrame'] = [string]$r['object']['startFrame'] }\n"
             "      'files-row-repeated' { $r['object']['files'] = @($r['object']['files'][0], $r['object']['files'][0]) + @($r['object']['files'] | Select-Object -Skip 1) }\n"
             "      'files-sha-other' { $r['object']['files'][0]['sha256'] = 'not-a-digest' }\n"
+            # adversary r10 pass-2 A2 on d5df4dd2, its metadata-only siblings: the object's start frame or bundle digest changed and the RESULT line
+            # rewritten to match, the job bytes left genuine. A start frame below 0 is one no gate spec admits; the bundle digest is a function of the
+            # files rows (sha256 of their sorted '<sha256>  <name>' lines), so any other value, hex or not, contradicts the job's own bundle.
+            "      'start-frame-negative' { $old = [string]$r['object']['startFrame']; $r['object']['startFrame'] = -1; $r['line'] = $r['line'].Replace(' START_FRAME=' + $old + ' ', ' START_FRAME=-1 ') }\n"
+            "      'bundle-digest-text' { $old = [string]$r['object']['bundleDigest']; $r['object']['bundleDigest'] = 'not-a-digest'; $r['line'] = $r['line'].Replace(' BUNDLE_DIGEST=' + $old, ' BUNDLE_DIGEST=not-a-digest') }\n"
+            "      'bundle-digest-hex' { $old = [string]$r['object']['bundleDigest']; $new = ('a' * 64); $r['object']['bundleDigest'] = $new; $r['line'] = $r['line'].Replace(' BUNDLE_DIGEST=' + $old, ' BUNDLE_DIGEST=' + $new) }\n"
             "    }\n"
             "    'REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $r -Compress -Depth 6)))\n"
             "  } else { $line }\n"
             "}\n"
             "exit 0\n", encoding="utf-8")
-        for mutation in ("none", "files-empty", "start-frame-string", "files-row-repeated", "files-sha-other"):
+        for mutation in ("none", "files-empty", "start-frame-string", "files-row-repeated", "files-sha-other", "start-frame-negative", "bundle-digest-text", "bundle-digest-hex"):
             with self.subTest(label=f"adversary-r10-A3-{mutation}"):
                 original = generator.read_bytes()
                 out = self.tmp / f"mutated-record-{mutation}.job.ps1"
