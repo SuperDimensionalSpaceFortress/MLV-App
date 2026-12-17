@@ -219,9 +219,16 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                                 'invalid lossless JPEG DNG strip')
                         sos_tables = []
                         for j in range(ns):
-                            th = hdr[pos + 4 + 2 * j] >> 4
+                            td_ta = hdr[pos + 4 + 2 * j]
+                            require((td_ta & 0x0F) == 0, 'invalid lossless JPEG DNG strip')
+                            th = td_ta >> 4
                             require(th in dht_tables, 'invalid lossless JPEG DNG strip')
                             sos_tables.append(dht_tables[th])
+                        ss = hdr[pos + 3 + 2 * ns]
+                        se = hdr[pos + 4 + 2 * ns]
+                        ah_al = hdr[pos + 5 + 2 * ns]
+                        require(1 <= ss <= 7 and se == 0 and (ah_al >> 4) == 0 and (ah_al & 0x0F) < precision,
+                                'invalid lossless JPEG DNG strip')
                         saw_sos = True
                         sos_end = pos + seg_len
                         break

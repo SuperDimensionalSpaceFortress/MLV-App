@@ -1327,6 +1327,13 @@ Add-Content "$PSScriptRoot/calls" $Id
             big_buf[200 + len(lj92_hdr):200 + big_cnt - 2] = b'\x00' * (big_cnt - 2 - len(lj92_hdr))
             big_dng.write_bytes(big_buf)
             self.assertEqual(len(read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)), 3)
+            bad_ss_sos = b'\x02\x00\x00\x01\x10\x00\x00\x00'
+            bad_ss_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(dht)) + dht + b'\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(bad_ss_sos)) + bad_ss_sos
+            big_buf[200:200 + len(bad_ss_hdr)] = bad_ss_hdr
+            big_dng.write_bytes(big_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
+            big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
             extra_buf = bytearray(200 + big_cnt + 1)
             extra_buf[:200 + big_cnt - 2] = big_buf[:200 + big_cnt - 2]
             struct.pack_into('<I', extra_buf, 10 + 12 * 5 + 8, big_cnt + 1)
