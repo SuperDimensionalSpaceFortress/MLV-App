@@ -170,11 +170,12 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                             num_syms = sum(counts)
                             require(num_syms > 0, 'invalid lossless JPEG DNG strip')
                             kraft = sum(c << (15 - idx) for idx, c in enumerate(counts))
-                            require(kraft <= 65536, 'invalid lossless JPEG DNG strip')
+                            require(kraft < 65536, 'invalid lossless JPEG DNG strip')
                             t_pos += 17
                             require(t_pos + num_syms <= t_end, 'invalid lossless JPEG DNG strip')
                             syms = hdr[t_pos:t_pos + num_syms]
-                            require(all(s <= 16 for s in syms), 'invalid lossless JPEG DNG strip')
+                            require(all(s <= 16 for s in syms) and len(set(syms)) == num_syms,
+                                    'invalid lossless JPEG DNG strip')
                             t_pos += num_syms
                             codes_by_len = [{} for _ in range(17)]
                             fast_lut = [None] * 256
