@@ -258,7 +258,9 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                aliasWork = 0L; moduleNameWork = 0L; sessionChainWork = 0L; routeChars = 0L
                                # r11 (sol r10 pass 11 A11, pass 12 A5, A6): aliasWork also counts each name an alias resolution dequeues;
                                # literalWork: AST nodes a literal-only test or a literal text summary visits.
-                               literalWork = 0L }
+                               literalWork = 0L
+                               # r11 pass 13 A4: assignments a [scriptblock]-typed store check reads.
+                               typedStoreWork = 0L }
 # r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
 $script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r5 (pass 7 A1): Get-LiteralTextSummary's per-node memo.
@@ -266,6 +268,8 @@ $script:literalTextMemo = [System.Collections.Generic.Dictionary[object, object]
 # r11 (sol r10 pass 12 A5): each node's children (one walk per tree) and each node's literal fragment summary, memoized.
 $script:astChildIndex = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:fragmentSummaryMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+# r11 pass 13 A4: the [scriptblock]-typed store verdict per tree and variable name.
+$script:typedStoreMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r9: Get-VariableParameterSpellings reads a command's own parameter set with module auto-loading off; the modules that hold the
 # cmdlets with variable parameters of their own (Tee-Object, Invoke-WebRequest, ...) are loaded here so those resolve.
 Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management -ErrorAction SilentlyContinue
@@ -549,13 +553,13 @@ function Get-ConstantTypedUncached($Ast) {
     if ($Ast -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $typed = @{ value = [string]$Ast.Value; kind = 'string' } }
     # r2 (r1 pass 3 A1): a number keeps its typed value (raw) too, so a -f format specifier ('{0:x}' -f 15 is 'f') formats it as PowerShell does.
     elseif ($Ast -is [System.Management.Automation.Language.ConstantExpressionAst]) { $typed = @{ value = [string]$Ast.Value; kind = 'number'; raw = $Ast.Value } }
-    # r11 (sol r10 pass 12 A3): `[char]102L` (and 102u, 102s, 102ul, 0x66) is the character that number makes. Its kind is 'char', not
-    # 'string': a '+' with a char on the left is not folded (only a string on the left concatenates), so only a [string] cast or a
-    # string on the left reads it as text.
+    # r11 (sol r10 pass 12 A3): `[char]102L` (and 102u, 102s, 102ul, 0x66) is the character that number makes. r11 pass 13 A2: a '+'
+    # with a char on its left concatenates like a string (`[char]65L + '-function.txt'` is 'A-function.txt', `[char]65 + 1` is 'A1'), so
+    # its kind is 'string' and it folds like one (a char formats under -f as its one-character text).
     elseif ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Ast.Type.TypeName.FullName -match '(?i)^(System\.)?char$') {
         $number = Get-GroupedOperand $Ast.Child
         if ($number -is [System.Management.Automation.Language.ConstantExpressionAst] -and $number -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and $null -ne $number.Value) {
-            try { $asChar = [char]$number.Value; $typed = @{ value = [string]$asChar; kind = 'char'; raw = $asChar } } catch { $typed = $null }
+            try { $typed = @{ value = [string][char]$number.Value; kind = 'string' } } catch { $typed = $null }
         }
     }
     elseif ($Ast -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $Ast.Splatted) {
@@ -995,6 +999,9 @@ $script:aliasContexts = [System.Collections.Generic.Dictionary[object, object]]:
 # r11 (sol r10 pass 11 A11, pass 12 A6): the most names one alias resolution (Resolve-CommandNames) may reach; past it they are unreadable.
 $script:aliasClosureLimit = 32
 $script:aliasClosureOverflow = $false
+# r11 pass 13 A5: the most infix wildcard patterns (Get-RouteBucketNodes) one name's route proof may read; past it the route is unreadable.
+$script:routeInfixLimit = 64
+$script:routeInfixOverflow = $false
 $script:importedAliases = @{ map = @{}; wildcard = [System.Collections.Generic.List[string]]::new(); problem = '' }
 $script:sessionCommands = @{}
 
@@ -1043,13 +1050,24 @@ function Get-AliasMapOwnSize($Map) {
     return $size
 }
 
+function Get-AliasTargetSetSize($Targets) {
+    # The number of targets one alias-map entry holds, read from the collection itself (never enumerated): a set, a list, or one string.
+    if ($null -eq $Targets) { return 0 }
+    if ($Targets -is [string]) { return 1 }
+    if ($Targets -is [System.Collections.ICollection]) { return $Targets.Count }
+    $countProperty = $Targets.PSObject.Properties['Count']
+    if ($null -ne $countProperty) { return [int]$countProperty.Value }
+    return 1
+}
+
 function Get-AliasMapTargetCount($Map, [string]$Key) {
-    # How many targets an alias map gives $Key, read without enumerating them.
-    if ($Map -is [hashtable]) { if ($Map.ContainsKey($Key)) { return @($Map[$Key]).Count }; return 0 }
-    $count = 0
-    if ($Map.base.ContainsKey($Key)) { $count += $Map.base[$Key].Count }
-    if ($Map.own.ContainsKey($Key)) { $count += $Map.own[$Key].Count }
-    return $count
+    # r11 (pass 13 A6, A7): the size of the LARGEST target set an alias map gives $Key (the tree's own entry or the imported one; each is
+    # a set of distinct names), read without enumerating it. A set past the alias closure limit alone puts the closure past it.
+    if ($Map -is [hashtable]) { if ($Map.ContainsKey($Key)) { return (Get-AliasTargetSetSize $Map[$Key]) }; return 0 }
+    $size = 0
+    if ($Map.base.ContainsKey($Key)) { $size = [Math]::Max($size, (Get-AliasTargetSetSize $Map.base[$Key])) }
+    if ($Map.own.ContainsKey($Key)) { $size = [Math]::Max($size, (Get-AliasTargetSetSize $Map.own[$Key])) }
+    return $size
 }
 
 function Resolve-CommandNames([string]$Name, $Map, $Wildcard) {
@@ -1059,28 +1077,37 @@ function Resolve-CommandNames([string]$Name, $Map, $Wildcard) {
     # unreadable: $script:aliasClosureOverflow is set, the walk stops, and each caller that reads a tree's aliases makes that a problem of
     # the tree (fails closed). An n-link chain called n times used to cost every call the whole chain (n x n, and n x n x n through the
     # -Prefix census); now every call costs at most the limit, and a key with more targets than the limit is not even enumerated.
-    $seen = [System.Collections.Generic.HashSet[string]]::new()
+    # r11 pass 13 A6: the limit counts DISTINCT names (a name is queued once, when it is first found), so a closure of 31 names reached
+    # through many repeated edges stays readable. Pass 13 A7: a target set is sized before it is enumerated, and each target read is
+    # charged to aliasWork, so n calls of a name with n targets cost n checks, not n x n target reads.
+    $found = [System.Collections.Generic.HashSet[string]]::new()
     $queue = [System.Collections.Generic.Queue[string]]::new()
-    if (@($Wildcard).Count -ge $script:aliasClosureLimit) {
-        # The name and the first wildcard targets (a caller reading "runs as something else" still sees that it does).
-        $script:aliasClosureOverflow = $true
-        return @(@((Get-BareCommandName $Name)) + @(@($Wildcard)[0..($script:aliasClosureLimit - 1)] | ForEach-Object { Get-BareCommandName $_ }))
+    $add = { param($Candidate)
+        $bare = Get-BareCommandName $Candidate
+        if ([string]::IsNullOrEmpty($bare) -or -not $found.Add($bare)) { return }
+        if ($found.Count -gt $script:aliasClosureLimit) { $script:aliasClosureOverflow = $true; return }
+        $queue.Enqueue($bare) }
+    . $add $Name
+    foreach ($target in @($Wildcard)) {
+        $script:scanCost.aliasWork++
+        . $add $target
+        if ($script:aliasClosureOverflow) { return @($found) }
     }
-    $queue.Enqueue((Get-BareCommandName $Name))
-    foreach ($target in @($Wildcard)) { $queue.Enqueue((Get-BareCommandName $target)) }
     while ($queue.Count -gt 0) {
         $next = $queue.Dequeue()
         $script:scanCost.aliasWork++
-        if ([string]::IsNullOrEmpty($next) -or -not $seen.Add($next)) { continue }
-        if ($seen.Count -gt $script:aliasClosureLimit -or $seen.Count + $queue.Count + (Get-AliasMapTargetCount $Map $next) -gt 4 * $script:aliasClosureLimit) {
-            $script:aliasClosureOverflow = $true
-            break
+        if ((Get-AliasMapTargetCount $Map $next) -gt $script:aliasClosureLimit) { $script:aliasClosureOverflow = $true; break }
+        foreach ($target in @(Get-AliasMapTargets $Map $next)) {
+            $script:scanCost.aliasWork++
+            . $add $target
+            if ($script:aliasClosureOverflow) { break }
         }
-        foreach ($target in @(Get-AliasMapTargets $Map $next)) { $queue.Enqueue((Get-BareCommandName $target)) }
+        if ($script:aliasClosureOverflow) { break }
         $session = Get-SessionCommand $next
-        if ($null -ne $session -and [string]$session.CommandType -eq 'Alias' -and $session.ResolvedCommandName) { $queue.Enqueue((Get-BareCommandName $session.ResolvedCommandName)) }
+        if ($null -ne $session -and [string]$session.CommandType -eq 'Alias' -and $session.ResolvedCommandName) { . $add $session.ResolvedCommandName }
+        if ($script:aliasClosureOverflow) { break }
     }
-    return @($seen)
+    return @($found)
 }
 
 function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
@@ -2514,7 +2541,7 @@ function Test-FragmentsCanSpell($Operand, [string[]]$Words) {
     # character the scan cannot read: it may be any letter, so the operand can spell the word (fails closed).
     foreach ($c in @($Operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.ConvertExpressionAst] -and $x.Type.TypeName.FullName -match '(?i)^(System\.)?char(\[\])?$' }, $true))) {
         $typed = Get-ConstantTyped $c
-        if ($null -ne $typed -and $typed.kind -eq 'char') { [void]$letters.Append($typed.value); continue }
+        if ($null -ne $typed) { [void]$letters.Append($typed.value); continue }
         $child = Get-GroupedOperand $c.Child
         if ($child -is [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
         if ($c.Type.TypeName.FullName -notmatch '\[\]$') { return $true }
@@ -2605,6 +2632,8 @@ function Get-RouteCandidates($Root) {
     $script:routeCensus[$Root] = $census
     if ((Get-AliasContext $Root).problem -or (Get-CommandPrefixes $Root).problem) { $census.global = $true; return $census }
     $renameCommands = @('rename-item', 'rni', 'ren', 'move-item', 'mi', 'move', 'mv', 'copy-item', 'cpi', 'copy', 'cp')
+    $infixPending = [System.Collections.Generic.List[object]]::new()
+    $infixShare = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($n in @($Root.FindAll({ param($x) $true }, $true))) {
         $candidate = $false
         $bucketKeys = $null
@@ -2652,11 +2681,12 @@ function Get-RouteCandidates($Root) {
                 # when the name ends with it. Only a pattern with neither a literal head nor a literal tail ('*z*', '*') stays general.
                 elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
                 # r11 (sol r10 pass 11 A7, pass 12 A4): a tail with wildcards at both ends ('variable:*z0001*') still holds literal runs, and
-                # it matches only names that CONTAIN each of them, so it is filed under its longest run (byInfix) and a name reads it only
-                # when the name contains that run (one Aho-Corasick walk of the name, Get-RouteBucketNodes). Only a pattern with no literal
-                # character at all ('*', '*?*') stays general.
+                # it matches only names that CONTAIN each of them, so it is filed under one run (byInfix) and a name reads it only when the
+                # name contains that run (one Aho-Corasick walk of the name, Get-RouteBucketNodes). pass 13 A5: the run is the one the
+                # FEWEST patterns share (filed after the walk, below), so n patterns '*commonpart*bad<i>*' are filed under their own
+                # 'bad<i>', not all under 'commonpart'. Only a pattern with no literal character at all ('*', '*?*') stays general.
                 elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '[^*?]') {
-                    $infixKey = @($tail -split '[*?]' | Where-Object { $_ } | Sort-Object -Property Length -Descending)[0]
+                    $infixKey = @($tail -split '[*?]' | Where-Object { $_ } | Sort-Object -Unique)
                 }
             }
         }
@@ -2691,9 +2721,8 @@ function Get-RouteCandidates($Root) {
             continue
         }
         if ($null -ne $infixKey) {
-            if (-not $census.byInfix.ContainsKey($infixKey)) { $census.byInfix[$infixKey] = [System.Collections.Generic.List[object]]::new() }
-            $census.byInfix[$infixKey].Add($n)
-            Add-RouteTrieBucket $census.infixTrie $infixKey $census.byInfix[$infixKey] $false
+            $infixPending.Add(@($n, $infixKey))
+            foreach ($segment in $infixKey) { $script:scanCost.routeChars++; $infixShare[$segment] = 1 + $(if ($infixShare.ContainsKey($segment)) { $infixShare[$segment] } else { 0 }) }
             continue
         }
         if ($null -eq $bucketKeys) { $census.general.Add($n); continue }
@@ -2702,6 +2731,19 @@ function Get-RouteCandidates($Root) {
             $bucket = $census.byName[$key]
             if ($bucket.Count -eq 0 -or -not [object]::ReferenceEquals($bucket[$bucket.Count - 1], $n)) { $bucket.Add($n) }
         }
+    }
+    # r11 pass 13 A5: each infix pattern is filed, in tree order, under the literal run the fewest patterns share (ties: the longest run).
+    foreach ($pending in $infixPending) {
+        $best = $null
+        foreach ($segment in $pending[1]) {
+            $script:scanCost.routeChars++
+            if ($null -eq $best -or $infixShare[$segment] -lt $infixShare[$best] -or ($infixShare[$segment] -eq $infixShare[$best] -and $segment.Length -gt $best.Length)) { $best = $segment }
+        }
+        if (-not $census.byInfix.ContainsKey($best)) {
+            $census.byInfix[$best] = [System.Collections.Generic.List[object]]::new()
+            Add-RouteTrieBucket $census.infixTrie $best $census.byInfix[$best] $false
+        }
+        $census.byInfix[$best].Add($pending[0])
     }
     Complete-RouteInfixAutomaton $census.infixTrie
     return $census
@@ -2783,7 +2825,13 @@ function Get-EngineVariableRoute($Root, [string]$Name) {
     if (-not $script:engineRouteMemo.ContainsKey($Root)) { $script:engineRouteMemo[$Root] = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase) }
     $memo = $script:engineRouteMemo[$Root]
     if (-not $memo.ContainsKey($Name) -and $plainName -and -not $census.global) {
+        $script:routeInfixOverflow = $false
         $own = Get-RouteBucketNodes $census $Name
+        if ($script:routeInfixOverflow) {
+            $script:routeInfixOverflow = $false
+            $memo[$Name] = "more than $($script:routeInfixLimit) variable: wildcard patterns that may reach $Name"
+            return $memo[$Name]
+        }
         if ($null -eq $own -and $census.general.Count -eq 0) { return '' }
     }
     if (-not $memo.ContainsKey($Name)) {
@@ -2821,6 +2869,7 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
     # amortized over the walk). An out chain stops at the first key already reported, whose own chain was reported with it.
     $infix = $Census.infixTrie
     if ($infix.next.Count -gt 0) {
+        $infixRead = 0
         $state = $infix
         $reported = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
         for ($at = 0; $at -lt $Name.Length; $at++) {
@@ -2831,7 +2880,15 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
             while (-not $state.next.TryGetValue($edge, [ref]$child) -and -not [object]::ReferenceEquals($state, $infix)) { $script:scanCost.routeNodes++; $state = $state.fail }
             if ($state.next.TryGetValue($edge, [ref]$child)) { $state = $child }
             $hit = if ($null -ne $state.bucket) { $state } else { $state.out }
-            while ($null -ne $hit -and $reported.Add($hit)) { $script:scanCost.routeNodes++; $lists.Add($hit.bucket); $hit = $hit.out }
+            while ($null -ne $hit -and $reported.Add($hit)) {
+                $script:scanCost.routeNodes++
+                $lists.Add($hit.bucket)
+                # r11 pass 13 A5: at most $script:routeInfixLimit infix patterns are read for one name; past it the name's route is
+                # unreadable (Get-EngineVariableRoute reports it), so patterns that all share their runs cannot cost every name all of them.
+                $infixRead += $hit.bucket.Count
+                if ($infixRead -gt $script:routeInfixLimit) { $script:routeInfixOverflow = $true; return $null }
+                $hit = $hit.out
+            }
         }
     }
     if ($lists.Count -eq 0) { return $null }
@@ -2992,7 +3049,10 @@ function Get-FormatLengthBound([string]$Format, $Arguments) {
                     if ($digits.Value.Length -gt 6 -or -not [long]::TryParse($digits.Value, [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$precision)) { return [long]::MaxValue }
                     $width += $precision
                 }
-                $width += 64 + 2 * $m.Groups[3].Value.Length
+                # r11 pass 13 A1: each specifier character may add more than itself. A '%' scales the number by 100 and a per mille sign
+                # (U+2030) by 1000, so each adds up to three digits and a group separator besides its own character: 820 of them made
+                # 4101 characters from '1'. Eight characters per specifier character bound every one of them.
+                $width += 64 + 8 * $m.Groups[3].Value.Length
                 # r5 (pass 7 A2): a number under a specifier is printed from its value, not its source text: `{0:F0}` on 1e300 is 301
                 # digits, N adds a separator per three digits and % two more digits. A double has at most 309 integer digits, so a number
                 # adds room for 309 digits, 103 separators, a sign and a percent shift on top of its own text.
@@ -3126,6 +3186,28 @@ function Test-VariableParameterElement($Command, $Element, $OwnSpellings) {
         $spelling -ieq $_.Alias -or ($spelling.Length -ge $_.Min -and $_.Full.StartsWith($spelling, [StringComparison]::OrdinalIgnoreCase)) }).Count -gt 0)
 }
 
+function Get-TypedScriptBlockStoreProblem($Top, [string]$Name, [string]$TypeName, [string]$Text) {
+    # '' when every store into the [scriptblock]-typed variable $Name of tree $Top is a script block literal by a plain '=', otherwise the
+    # runtime-code reason. r5 (pass 7 A5): a typed target converts EVERY value later stored in it (`[scriptblock]$b = 'Write-Output 7'`, or
+    # a second plain `$b = '...'`). r11 (sol r10 pass 12 A2): an assignment is not the only store: Set-Variable, Set-Item on variable:, an
+    # alias of either, -OutVariable, a parameter, a loop variable or [ref] store a value the variable converts (a string becomes a script
+    # block), so any other binding or route of the variable is runtime code too.
+    foreach ($assignment in @(Get-AssignmentsTo $Top $Name)) {
+        $script:scanCost.typedStoreWork++
+        $castOnTheWay = $false
+        $stored = Get-UnwrappedOperand $assignment.Right ([ref]$castOnTheWay)
+        if ($assignment.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or $castOnTheWay -or
+            $stored -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+            return "runtime code (a value stored in the [$TypeName] variable $Text that is not a script block literal)"
+        }
+    }
+    $otherBinding = $null
+    if ((Get-OtherBindingIndex $Top).TryGetValue($Name, [ref]$otherBinding)) { return "runtime code (the [$TypeName] variable $Text is also bound by $(@($otherBinding) -join ', '))" }
+    $route = Get-EngineVariableRoute $Top $Name
+    if ($route) { return "runtime code (the [$TypeName] variable $Text is also bound by $route)" }
+    return ''
+}
+
 function Get-EngineRuntimeSite($Node, $Root) {
     # E4: runtime code, and reflection the scan cannot fold, fail closed without an origin. '' when $Node is none of them.
     if ($Node -is [System.Management.Automation.Language.CommandAst]) {
@@ -3206,25 +3288,18 @@ function Get-EngineRuntimeSite($Node, $Root) {
         # r5 (pass 7 A5): a typed target converts EVERY value later stored in it (`[scriptblock]$b = 'Write-Output 7'`, or a second plain
         # `$b = '...'`), so each assignment to that variable must store a script block literal with a plain '='.
         if ($inner -is [System.Management.Automation.Language.VariableExpressionAst]) {
-            foreach ($assignment in @(Get-AssignmentsTo (Get-TreeTop $Node) (Get-VariableName $inner).name)) {
-                $castOnTheWay = $false
-                $stored = Get-UnwrappedOperand $assignment.Right ([ref]$castOnTheWay)
-                if ($assignment.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or $castOnTheWay -or
-                    $stored -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
-                    return "runtime code (a value stored in the [$($Node.Type.TypeName.FullName)] variable $($inner.Extent.Text) that is not a script block literal)"
-                }
-            }
-            # r11 (sol r10 pass 12 A2): an assignment is not the only store. Set-Variable, Set-Item on variable:, an alias of either,
-            # -OutVariable, a parameter, a loop variable or [ref] stores a value the typed variable converts (a string becomes a script
-            # block), so any other binding or route of the variable is runtime code too.
+            # r11 pass 13 A4: the verdict is the same for every typed target of one variable in one tree, so it is read once per tree and
+            # name (n `[scriptblock]$b = { 7 }` statements no longer each re-read all n assignments to $b).
             $typedTop = Get-TreeTop $Node
             $typedName = (Get-VariableName $inner).name
-            $otherBinding = $null
-            if ((Get-OtherBindingIndex $typedTop).TryGetValue($typedName, [ref]$otherBinding)) {
-                return "runtime code (the [$($Node.Type.TypeName.FullName)] variable $($inner.Extent.Text) is also bound by $(@($otherBinding) -join ', '))"
+            if (-not $script:typedStoreMemo.ContainsKey($typedTop)) { $script:typedStoreMemo[$typedTop] = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase) }
+            $typedMemo = $script:typedStoreMemo[$typedTop]
+            $typedVerdict = $null
+            if (-not $typedMemo.TryGetValue($typedName, [ref]$typedVerdict)) {
+                $typedVerdict = Get-TypedScriptBlockStoreProblem $typedTop $typedName ([string]$Node.Type.TypeName.FullName) ([string]$inner.Extent.Text)
+                $typedMemo[$typedName] = $typedVerdict
             }
-            $typedRoute = Get-EngineVariableRoute $typedTop $typedName
-            if ($typedRoute) { return "runtime code (the [$($Node.Type.TypeName.FullName)] variable $($inner.Extent.Text) is also bound by $typedRoute)" }
+            if ($typedVerdict) { return $typedVerdict }
         }
         else { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
     }

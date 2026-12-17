@@ -3779,6 +3779,50 @@ class SplicedBodyScanR11SoundnessTests(unittest.TestCase):
         self.assertGreater(got["checked"], len(cases) // 2, got)
         self.assertEqual(got["bad"], [], "formats whose bound is below the length .NET makes:\n" + "\n".join(map(str, got["bad"][:20])))
 
+    def test_r11b_p13_a1_the_format_bound_covers_percent_and_per_mille_scaling(self) -> None:
+        """pass 13 A1 verbatim (TB-01 exactness, same oracle as P11-A3): '{0:#,0' + k per mille signs + '}' -f 1n is 4101 characters at
+        k=820 (each sign scales by 1000: three digits and a separator besides itself); '%' scales by 100. Bound >= .NET's length for all."""
+        cases = [("1n", "{0:#,0" + "‰" * k + "}") for k in (1, 7, 100, 819, 820)]
+        cases += [(lit, "{0:#,0" + "%" * k + "}") for lit in ("1n", "9" * 40 + "n") for k in (1, 50, 600)]
+        cases += [("12345", "{0:0" + "‰%" * k + "}") for k in (3, 300)]
+        with tempfile.TemporaryDirectory(prefix="attr3-r11b-a1-") as tmp:
+            case_file = _long_path(Path(tmp)) / "cases.json"
+            case_file.write_text(json.dumps([{"literal": l, "format": f} for l, f in cases]), encoding="utf-8")
+            script = self.scanner_function_script(["Get-FormatLengthBound"]) + (
+                f"$cases = Get-Content -LiteralPath '{case_file}' -Raw -Encoding utf8 | ConvertFrom-Json\n"
+                "$bad = [System.Collections.Generic.List[object]]::new(); $checked = 0\n"
+                "foreach ($c in $cases) {\n"
+                "  $raw = [scriptblock]::Create($c.literal).InvokeReturnAsIs()\n"
+                "  try { $actual = [string]::Format([cultureinfo]::InvariantCulture, $c.format, [object[]]@($raw)) } catch { continue }\n"
+                "  $checked++\n"
+                "  $bound = Get-FormatLengthBound $c.format @(@{ value = [string]$raw; kind = 'number'; raw = $raw })\n"
+                "  if ($bound -lt $actual.Length) { $bad.Add(@{ format = $c.format.Length; bound = $bound; actual = $actual.Length }) }\n"
+                "}\n"
+                "@{ checked = $checked; bad = @($bad) } | ConvertTo-Json -Depth 4 -Compress\n")
+            out = SplicedBodyScanR10SoundnessTests.run_probe(self, script, "attr3-r11b-a1p-")
+        got = json.loads(out)
+        self.assertEqual(got["checked"], len(cases), got)
+        self.assertEqual(got["bad"], [], got["bad"])
+
+    def test_r11b_p13_a2_a_char_on_the_left_of_plus_concatenates(self) -> None:
+        """pass 13 A2 verbatim: `[char]65L + '-function.txt'` is 'A-function.txt' (a char on the left concatenates), an ordinary file path,
+        so the call stays bound, as with the [string] cast control. Sibling: `[char]102L + 'unction:X'` is function:X, a provider origin."""
+        rows = {
+            "char-left": ("Get-Item -LiteralPath ([char]65L + '-function.txt') -ErrorAction SilentlyContinue\n", []),
+            "string-cast": ("Get-Item -LiteralPath ([string][char]65L + '-function.txt') -ErrorAction SilentlyContinue\n", []),
+            "char-left-drive": ("function X { 7 }\nGet-Item -LiteralPath ([char]102L + 'unction:X')\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r11b-a2-")
+
+    def test_r11b_p13_a6_a_closure_of_31_names_through_repeated_edges_binds(self) -> None:
+        """pass 13 A6 verbatim: a root aliased to 15 middle names, each aliased to the same 15 leaf functions, reaches 31 distinct names
+        (under the limit of 32), so the call binds; the old check counted queued repeats and refused it."""
+        body = ("".join(f"function AttrR11Leaf{i:02d} {{ 7 }}\n" for i in range(15))
+                + "".join(f"Set-Alias AttrR11Root AttrR11Mid{i:02d}\n" for i in range(15))
+                + "".join(f"Set-Alias AttrR11Mid{i:02d} AttrR11Leaf{j:02d}\n" for i in range(15) for j in range(15))
+                + "AttrR11Root\n")
+        self.assert_rows({"wide": (body, [])}, "attr3-r11b-a6-")
+
     def test_r11_alias_closure_limit_binds_at_the_limit_and_refuses_past_it(self) -> None:
         """pass 12 A6 / pass 11 A11 boundary: a chain of k aliases to Get-Date reaches k + 1 names. At the limit (k + 1 = 32) the call binds;
         past it (33, 34) the alias context cannot be read and the call is an unproven binding."""
@@ -3847,6 +3891,14 @@ class SplicedBodyScanR11SoundnessTests(unittest.TestCase):
 
         self.assert_linear({
             "p12-a6-alias-chain": (a6_chain, ("aliasWork", "prefixIndexWork", "prefixSteps")),
+            "p13-a4-typed-stores": (one_source(lambda size: "[scriptblock]$b = { 7 }\n" * size), ("typedStoreWork",)),
+            "p13-a5-shared-infix-run": (one_source(lambda size: "".join(f"$null = 'variable:*commonpart*bad{i:04d}*'\n" for i in range(size))
+                                                  + "".join(f"$commonpart{i:04d} = Get-Command Get-Date\nif ($null -ne $commonpart{i:04d}) {{}}\n" for i in range(size))),
+                                        ("routeNodes", "routeChars")),
+            "p13-a7-wide-alias-set": (one_source(lambda size: ("function Invoke-ReadFixture { 0 }\n"
+                                                               + "".join(f"function AttrR11Read{i:04d} {{ [Alias('Invoke-ReadFixture')] param() 7 }}\n" for i in range(size))
+                                                               + "Invoke-ReadFixture\n" * size) if size else ""),
+                                      ("aliasWork",)),
             "p11-a11-module-alias-chain": (a11_module_chain, ("aliasWork", "prefixIndexWork", "prefixSteps")),
             "p12-a5-nested-format": (one_source(a5_nested_format), ("literalWork", "constantVisits")),
             "p11-a7-infix-wildcard": (one_source(a7_infix), ("routeNodes", "routeChars")),
