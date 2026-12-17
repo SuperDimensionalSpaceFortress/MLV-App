@@ -348,6 +348,7 @@ void captureRawUint16DecodeTelemetry( RawUint16DecodeTelemetry &raw, double rawU
     raw.source = getMlvLastRawUint16Source();
     raw.frameLj92Ms = getMlvLastRawUint16FrameLj92Milliseconds();
     raw.inflightWaitMs = getMlvLastRawUint16InflightWaitMilliseconds();
+    raw.producerMs = getMlvLastRawUint16ProducerMilliseconds();   /* r4 (adversary r4 A3) */
     raw.diskReadMs = getMlvLastRawUint16DiskReadMilliseconds();
     raw.decompressMs = getMlvLastRawUint16DecompressMilliseconds();
     raw.decompressPrepareMs = getMlvLastRawUint16DecompressPrepareMilliseconds();
@@ -2294,6 +2295,11 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
             telemetryMode,
             0 );
     }
+    /* r2b (adversary r2 A5): the active decode timer starts after the stage-timing CSV sink (its mutex / flush). */
+    const double decodeActiveStartStageTime = mlv_stage_timing_now();
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A4): this thread's cumulative wait total at the span start;
+     * every wait inside the span (each recovery read's in-flight and PROBING waits) is subtracted below. */
+    const double decodeActiveStartThreadWaitMs = getMlvThreadWaitTotalMilliseconds();
 
     transitionSlotState( entry.slotIndex,
                          SlotState::Requested,
@@ -2358,6 +2364,15 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
                                          ( mlv_stage_timing_now() - rawStart ) * 1000.0 );
     }
     const double decodeEndStageTime = mlv_stage_timing_now();
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): active decode time, at every telemetry level. */
+    /* r3 (adversary r3 A3): minus the raw-prefetch in-flight wait, so a queue wait is never booked as decode work.
+     * r4 (adversary r3 pass 3 A4): minus EVERY wait this thread took inside the span -- the cumulative total's
+     * difference, not the last read's snapshot, which a held-frame recovery read overwrites. */
+    slot.phase3DecodeActiveMs =
+        decodeEndStageTime >= decodeActiveStartStageTime
+            ? playbackCpuAutoActiveSpanMs( ( decodeEndStageTime - decodeActiveStartStageTime ) * 1000.0,
+                                           getMlvThreadWaitTotalMilliseconds() - decodeActiveStartThreadWaitMs )
+            : 0.0;
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
         slot.stageTimingTelemetry.insert(
@@ -2582,6 +2597,11 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             telemetryMode,
             0 );
     }
+    /* r2b (adversary r2 A5): the active recon timer starts after the stage-timing CSV sink (its mutex / flush). */
+    const double reconActiveStartStageTime = mlv_stage_timing_now();
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A4 sibling): a GPU-refusal re-read in the recon span waits
+     * like any reader; every wait this thread takes inside the span is subtracted below. */
+    const double reconActiveStartThreadWaitMs = getMlvThreadWaitTotalMilliseconds();
 
     FrameSlot &slot = m_frameSlots[entry.slotIndex];
     const bool detailedTimelineTelemetry = playbackSmokeTimelineTelemetryEnabled();
@@ -3241,6 +3261,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         stampReconStage( "phase3_recon_after_metadata_insert_stage_time" );
     }
 
+    /* r2b (adversary r2 A5): the active recon timer ends before the CSV leave write. */
+    const double reconActiveEndStageTime = mlv_stage_timing_now();
     if( stageCsvEnabled )
     {
         stage_timing_csv_sink_write_event(
@@ -3255,6 +3277,13 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
     }
 
     stampReconStage( "phase3_recon_before_process_ready_transition_stage_time" );
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): active recon time, at every telemetry level, published before
+     * the ProcessReady transition hands the slot to the render thread. */
+    slot.phase3ReconActiveMs =
+        reconActiveEndStageTime >= reconActiveStartStageTime
+            ? playbackCpuAutoActiveSpanMs( ( reconActiveEndStageTime - reconActiveStartStageTime ) * 1000.0,
+                                           getMlvThreadWaitTotalMilliseconds() - reconActiveStartThreadWaitMs )
+            : 0.0;
     transitionSlotState( entry.slotIndex,
                          SlotState::Recon,
                          SlotState::ProcessReady,
@@ -4296,6 +4325,14 @@ void RenderFrameThread::drawFrame( int slotIndex,
                                    const uint16_t *decodedRawFrame,
                                    bool decodedRawFrameAlreadyReconned )
 {
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 pass 2 A2): the CPU auto-scale render span opens at entry, so the
+     * slot prologue (reset, telemetry restore) before render_start is counted. */
+    const double cpuAutoRenderEntryStageTime = mlv_stage_timing_now();
+    /* r4 (adversary r3 pass 3 A2/A3/A4/A5): this thread's cumulative wait total and own-raw-read count at entry. The
+     * render span subtracts every wait taken inside it (an inline recon's decode wait, a recovery read's waits, the
+     * AMaZE cache poll), and a moved read count means the render obtained its own raw. */
+    const double cpuAutoRenderEntryThreadWaitMs = getMlvThreadWaitTotalMilliseconds();
+    const uint64_t cpuAutoRenderEntryRawReads = getMlvThreadRawReadCount();
     FrameSlot &slot = m_frameSlots[slotIndex];
     /* CPU-S1-DUALISO-MIX-CHROMA-LEVER-2 r3: the llrawproc run count at entry, so the AVX2 proof
      * published below describes this frame's run only (ReconWorkerSplit.h). */
@@ -4415,6 +4452,12 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * CPU-DUALISO-PREVIEW-SCALE-VERIFY-1: an inline reduced recon snapshots its own decode here too. */
     FrameSlot::RawUint16DecodeTelemetry workerRawTelemetry =
         decodedRawFrame ? slot.rawDecodeTelemetry : FrameSlot::RawUint16DecodeTelemetry();
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): the Phase3 workers' active time for the raw this frame consumes;
+     * published below, after the reset, so the CPU auto-scale work sample counts it. */
+    const bool workerDecodedRaw = decodedRawFrame != nullptr;
+    const bool workerReconnedRaw = workerDecodedRaw && decodedRawFrameAlreadyReconned;
+    const double workerDecodeActiveMs = slot.phase3DecodeActiveMs;
+    const double workerReconActiveMs = slot.phase3ReconActiveMs;
     slot.resetMetadata();
     const double prologueAfterResetMetadataStageTime =
         detailedTimelineTelemetry ? mlv_stage_timing_now() : 0.0;
@@ -4483,6 +4526,14 @@ void RenderFrameThread::drawFrame( int slotIndex,
          ++it )
     {
         slot.stageTimingTelemetry.insert( it.key(), it.value() );
+    }
+    if( workerDecodedRaw )
+    {
+        slot.stageTimingTelemetry.insert( QStringLiteral("phase3_decode_active_ms"), workerDecodeActiveMs );
+    }
+    if( workerReconnedRaw )
+    {
+        slot.stageTimingTelemetry.insert( QStringLiteral("phase3_recon_active_ms"), workerReconActiveMs );
     }
     const double prologueAfterPreservedTelemetryStageTime =
         detailedTimelineTelemetry ? mlv_stage_timing_now() : 0.0;
@@ -5513,6 +5564,10 @@ bad_frame_redraw:
     /* CPU-S1-RECON-UNDER-LOOK-PACE-LEVER-1 (Part A, r1 adversary pass 2 A1): set only where this
      * render actually consumed the worker's reconstruction; a refused reuse leaves it false. */
     bool renderConsumedWorkerRecon = false;
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r4 A1): set where this render held the worker's raw but made its
+     * frame another way (a refused reconned entry that fell back to a processed8 cache hit, a refused reuse), with
+     * or without a raw read of its own; the worker's decode is then not this frame's work. */
+    bool cpuAutoRenderRefusedWorkerRaw = false;
     if( skipCpuDebayerForGpuTextureNoReadback )
     {
         renderConsumedWorkerRecon = decodedRawFrameAlreadyReconned;
@@ -5552,6 +5607,9 @@ bad_frame_redraw:
                                       slot.rawImage16.data(),
                                       workerThreads,
                                       playbackScaleFactor );
+        /* CPU-AUTO-RESOLUTION-CADENCE-1 r4: this entry takes rawImage16 only as its destination -- it never consumes
+         * the worker's Bayer, and a processed16 cache hit reads no raw -- so the worker's decode is not this frame's. */
+        if( decodedRawFrame ) cpuAutoRenderRefusedWorkerRaw = true;   /* r4 (adversary r4 pass 2 A3) */
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
@@ -5911,6 +5969,9 @@ bad_frame_redraw:
             phase3ReconReuseOutcome == Debayered16ReconRefusal::None;
         renderConsumedWorkerRecon =
             consumedPhase3Recon && decodedRawFrame != nullptr && decodedRawFrameAlreadyReconned;
+        /* r4 (adversary r4 A1 sibling): a refused reconned slot did not make this frame (the render made its own). */
+        if( decodedRawFrame != nullptr && decodedRawFrameAlreadyReconned && !consumedPhase3Recon )
+            cpuAutoRenderRefusedWorkerRaw = true;
         /* CPU-DEBAYERED16-HONOUR-SCALE-1: only a reduced debayer that actually ran
          * changes the frame's dims (the gpuReducedReconSlot precedent above); the
          * prep worker sees them through slot.renderedImageWidth/Height. */
@@ -6128,6 +6189,8 @@ bad_frame_redraw:
                                          slot.rawImage8.data(),
                                          workerThreads,
                                          playbackScaleFactor );
+            /* r4 (adversary r4 A1): the worker's raw did not make this frame. */
+            if( decodedRawFrame ) cpuAutoRenderRefusedWorkerRaw = true;
         }
         slot.stageTimingTelemetry.insert(
             QStringLiteral("phase3_decoded_raw_consumed"),
@@ -7758,6 +7821,12 @@ bad_frame_redraw:
         recon_worker_split::copyWorkerSplit( preservedGpuPlaybackReconTextureTelemetry,
                                              slot.stageTimingTelemetry );
     }
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 A7): a worker recon the render refused (it rendered its own,
+     * which render work already counts) is not this frame's work for the CPU auto-scale sample. */
+    if( !renderConsumedWorkerRecon )
+    {
+        slot.stageTimingTelemetry.remove( QStringLiteral("phase3_recon_active_ms") );
+    }
 
     slot.processedFrame8Active =
         m_pMlvObject && m_pMlvObject->current_processed_frame_8bit_active;
@@ -7793,6 +7862,54 @@ bad_frame_redraw:
                                       renderThreadQueueWaitMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("render_thread_work_ms"),
                                       renderThreadWorkMs );
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 pass 2 A1/A2): the controller's render span runs from drawFrame
+     * entry to the end. r4 (adversary r3 pass 3 A2/A4/A5): it subtracts EVERY wait this thread took inside it, from
+     * the thread's cumulative wait total -- not one classified snapshot (an inline recon's decode fills the worker
+     * telemetry; a recovery read overwrites the last wait; the AMaZE cache poll is no raw read at all). A worker's
+     * waits are on the worker's thread, outside this difference. render_thread_work_ms is unchanged. */
+    const double cpuAutoRenderThreadWaitMs =
+        getMlvThreadWaitTotalMilliseconds() - cpuAutoRenderEntryThreadWaitMs;
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("cpu_auto_render_active_ms"),
+        playbackCpuAutoActiveSpanMs( ( renderThreadEndStageTime - cpuAutoRenderEntryStageTime ) * 1000.0,
+                                     cpuAutoRenderThreadWaitMs ) );
+    /* r4 (adversary r3 pass 3 A3): the Phase3 worker's decode counts only when its raw made this frame. A render that
+     * obtained its own raw (a refused reuse's fallback, a bad-frame redraw, a provenance mismatch) did that decode
+     * itself, inside the render span. */
+    const bool cpuAutoRenderReadOwnRaw = getMlvThreadRawReadCount() != cpuAutoRenderEntryRawReads;
+    /* r4 (adversary r4 A1): "still holds" means held AND not refused -- a render that held the worker's raw but made
+     * its frame from a processed8 cache entry read no raw of its own, so the read count alone cannot tell. */
+    const bool cpuAutoWorkerRawContributed =
+        playbackCpuAutoWorkerRawContributed( workerDecodedRaw,
+                                             decodedRawFrame != nullptr && !cpuAutoRenderRefusedWorkerRaw,
+                                             cpuAutoRenderReadOwnRaw );
+    if( !cpuAutoWorkerRawContributed )
+    {
+        slot.stageTimingTelemetry.remove( QStringLiteral("phase3_decode_active_ms") );
+    }
+    /* r4 (adversary r3 pass 3 A6): the prefetch WORKER's decode of the raw that made this frame. r4 (adversary r4 A3):
+     * only the uncharged worker decode (producerMs: 0 for a slot a foreground reader stored, whose decode its own span
+     * already holds, and 0 for a second copy). r4 (adversary r4 A4): an inline recon's saved read counts only when the
+     * inline recon was consumed. Otherwise the render thread's own last read. */
+    {
+        const bool inlineReconReadTelemetry = rawFromWorker && !workerDecodedRaw && inlineReconConsumed;
+        bool producerHit = false;
+        double producerMs = 0.0;
+        if( cpuAutoWorkerRawContributed || inlineReconReadTelemetry )
+        {
+            producerHit = workerRawTelemetry.source == MLV_RAW_UINT16_SOURCE_HIT
+                       || workerRawTelemetry.source == MLV_RAW_UINT16_SOURCE_INFLIGHT_WAIT_HIT;
+            producerMs = workerRawTelemetry.producerMs;
+        }
+        else if( cpuAutoRenderReadOwnRaw )
+        {
+            producerHit = getMlvLastRawUint16Source() == MLV_RAW_UINT16_SOURCE_HIT
+                       || getMlvLastRawUint16Source() == MLV_RAW_UINT16_SOURCE_INFLIGHT_WAIT_HIT;
+            producerMs = getMlvLastRawUint16ProducerMilliseconds();
+        }
+        slot.stageTimingTelemetry.insert( QStringLiteral("cpu_auto_raw_producer_ms"),
+                                          playbackCpuAutoRawProducerMs( producerHit, producerMs ) );
+    }
     slot.stageTimingTelemetry.insert( QStringLiteral("render_thread_total_ms"),
                                       renderThreadTotalMs );
     if( gpuTexNrOverlapTraceEnabled() )

@@ -533,6 +533,14 @@ int getMlvLastRawUint16Source(void);
 const char * mlvRawUint16SourceName(int source);
 double getMlvLastRawUint16FrameLj92Milliseconds(void);
 double getMlvLastRawUint16InflightWaitMilliseconds(void);
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A2-A5): the calling thread's cumulative wait ms (raw-prefetch
+ * in-flight waits, first-decode PROBING waits, the AMaZE cache poll) and its cumulative count of own raw reads (a
+ * prefetch hit or a direct decode). Never reset: a span takes the difference of two reads. */
+double getMlvThreadWaitTotalMilliseconds(void);
+uint64_t getMlvThreadRawReadCount(void);
+/* r4 (adversary r4 A3): the prefetch-worker decode ms the caller's last getMlvRawFrameUint16 took over from a slot and
+ * no consumer was charged for before (0 after a direct decode, a foreground-stored slot, or a second copy). */
+double getMlvLastRawUint16ProducerMilliseconds(void);
 uint32_t mlvRawUint16PrefetchLookaheadForTesting(const mlvObject_t * video);
 int mlvRawUint16PrefetchAllowedForTesting(const mlvObject_t * video);
 /* Parks the prefetch worker after it claims a slot, before it decodes into it (process-wide). */
