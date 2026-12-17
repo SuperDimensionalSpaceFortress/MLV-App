@@ -958,7 +958,10 @@ class GeneratorTests(_GeneratorCase):
         probe = ("{ $m = [System.Threading.Mutex]::new($false, 'Local\\MLVApp.ReferenceFrameGenerator.GitEnvironment.' + $PID); "
                  "try { $got = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $got = $true }; if ($got) { $m.ReleaseMutex() }; $m.Dispose(); $got }")
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        for label, extra in (("adversary-A1-emitted", ""), ("typed-refusal", "-GpuPlaybackRecon OFF")):
+        # adversary pass-15 A1 on 5a263262, its related input: with -Verbose and the verbose stream merged into the output (4>&1), the module imports' verbose
+        # records reached the caller's pipeline under the lock. The generator pins every preference of the other streams off in its own scope.
+        for label, extra in (("adversary-A1-emitted", ""), ("typed-refusal", "-GpuPlaybackRecon OFF"), ("adversary-pass15-A1-verbose-merged", "-Verbose 4>&1"),
+                             ("every-stream-merged", "-Verbose -Debug *>&1")):
             with self.subTest(label=label):
                 trace = self.tmp / f"pipeline-lock-trace-{label}.txt"
                 out = self.tmp / f"pipeline-lock-{label}.job.ps1"
@@ -983,15 +986,19 @@ class GeneratorTests(_GeneratorCase):
 
     def test_a_generator_run_re_entered_on_the_same_thread_is_refused_typed_and_never_snapshots_the_scrubbed_environment(self) -> None:
         # adversary pass-14 A1 on 9a632fbb, its second input: a mutex is recursive, so a call back into the generator ON THE SAME THREAD while a run holds the git
-        # environment (here: a caller's global `git` function, which every `& git` of the generator resolves to) re-acquired it and snapshotted the first run's
-        # SCRUBBED values as "the caller's". The nested run is now refused, typed (REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED); the outer run goes on.
+        # environment (here: a caller's global function that shadows a command the generator runs) re-acquired it and snapshotted the first run's SCRUBBED values as
+        # "the caller's". The nested run is now refused, typed (REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED); the outer run goes on.
+        # The shadowed command was `git` until pass 15 (a caller's `git` function or alias is now refused before the lock is taken, test below); it is Test-Path,
+        # reached under the lock when the canonical validator is looked up.
         trace = self.tmp / "reentry-trace.txt"
         out = self.tmp / "reentry-outer.job.ps1"
         nested_out = self.tmp / "reentry-nested.job.ps1"
         call = (f"& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile ")
         command = (f"$env:GIT_TRACE = {_q(str(trace))}; $global:depth = 0; $global:nested = @(); "
-                   "function global:git { if ($global:depth -eq 0 -and $args.Count -ge 1 -and [string]$args[0] -ceq '--no-lazy-fetch') { $global:depth = 1; "
-                   f"$global:nested = @({call}{_q(str(nested_out))} | ForEach-Object {{ [string]$_ }}) }}; & git.exe @args }}; "
+                   "function global:Test-Path { param([string]$LiteralPath, [string]$PathType) "
+                   "if ($global:depth -eq 0 -and $LiteralPath -like '*output_budget.py') { $global:depth = 1; "
+                   f"$global:nested = @({call}{_q(str(nested_out))} | ForEach-Object {{ [string]$_ }}) }}; "
+                   "if ($PathType) { Microsoft.PowerShell.Management\\Test-Path -LiteralPath $LiteralPath -PathType $PathType } else { Microsoft.PowerShell.Management\\Test-Path -LiteralPath $LiteralPath } }; "
                    f"$outer = @({call}{_q(str(out))} | ForEach-Object {{ [string]$_ }}); "
                    "Write-Output ('NESTED=' + ($global:nested -join '|')); Write-Output ('OUTER_EMITTED=' + (@($outer | Where-Object { $_ -like 'RESULT=REFERENCE_FRAME_JOB_EMITTED*' }).Count -eq 1)); "
                    "Write-Output \"AFTER_TRACE=$env:GIT_TRACE\"")
@@ -1004,6 +1011,25 @@ class GeneratorTests(_GeneratorCase):
         self.assertEqual(lines.get("OUTER_EMITTED"), "True", proc.stdout + proc.stderr)
         self.assertEqual(lines.get("AFTER_TRACE"), str(trace))
         self.assertFalse(trace.exists(), "a git started by the generator wrote the caller's GIT_TRACE target")
+
+    def test_a_git_or_python_the_callers_session_defines_as_a_function_or_alias_is_refused_before_anything_runs(self) -> None:
+        # adversary pass-15 A1 on 5a263262, its class: every `& git` of the generator (and of the modules it imports) resolves a caller's global `git` function or
+        # alias before git.exe, so the caller's code ran INSIDE the held lock (a nested run there, or a wait on a third run, deadlocked) and chose what every read
+        # returned. `git`, `python.exe` and `py.exe` must each resolve to an application, or the run is refused, typed, before the lock is taken.
+        for label, definition, code in (
+                ("adversary-pass15-A1-git-function", "function global:git { & git.exe @args }", "REFERENCE_FRAME_GIT_NOT_AN_APPLICATION"),
+                ("git-alias", "Set-Alias -Name git -Value git.exe -Scope Global", "REFERENCE_FRAME_GIT_NOT_AN_APPLICATION")):
+            with self.subTest(label=label):
+                out = self.tmp / f"git-shadow-{label}.job.ps1"
+                command = (f"{definition}; $lines = @(& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} "
+                           f"-RepoRoot {_q(str(self.repo))} -OutFile {_q(str(out))} | ForEach-Object {{ [string]$_ }}); "
+                           "Write-Output (\"CODE=$LASTEXITCODE\"); $lines")
+                env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout, proc.stdout + proc.stderr)
+                self.assertIn(f"RESULT=REFERENCE_FRAME_JOB_REFUSED CODE={code}", proc.stdout)
+                self.assertFalse(out.exists())
 
     def test_a_startup_module_in_the_interpreters_own_site_packages_never_runs_in_the_generators_python(self) -> None:
         # adversary pass-14 A2 on 9a632fbb, its own input: -I does not turn site initialisation off, so a sitecustomize.py in the site-packages of a virtual
