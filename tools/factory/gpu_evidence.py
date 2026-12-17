@@ -190,7 +190,7 @@ def check_mesh(log):
 
 def check_oracles(log):
     lines = log.splitlines()
-    require(not any(line.startswith('[FAIL]') for line in lines), 'failed oracle')
+    require(not any('[FAIL]' in line for line in lines), 'failed oracle')
     for case in ORACLES:
         require(lines.count('[PASS] DualIsoPipeline.' + case) == 1, 'oracle ' + case)
     summaries = [line for line in lines if line.startswith('[SUMMARY] ')]

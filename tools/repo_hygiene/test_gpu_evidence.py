@@ -1588,3 +1588,13 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with self.assertRaisesRegex(ValueError, 'reparse point under state'):
                     gate.check_bench_admission(junc_parent / '1' / 'request.json',
                                                gate.digest(real_dir / 'request.json'), card, state=junc_state)
+
+    def test_check_oracles_rejects_indented_fail(self):
+        log = '\n'.join([
+            ' [FAIL] DualIsoPipeline.Extra',
+            '[PASS] DualIsoPipeline.' + gate.ORACLES[0],
+            '[PASS] DualIsoPipeline.' + gate.ORACLES[1],
+            '[SUMMARY] tests=2 assertions=1 skipped=0 failed=0',
+        ])
+        with self.assertRaisesRegex(ValueError, 'failed oracle'):
+            gate.check_oracles(log)
