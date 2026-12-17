@@ -2256,6 +2256,47 @@ TEST(BatchWorkerPool, APidCheckWhoseFailedOpenEndsAfterTheWaitIsNotDecided)
     ASSERT_EQ(41 * 4 * 2, points);
 }
 
+/* r11, adversary 6a4baf9a A1 sibling (the union, BatchWorkerPool.cpp:291): a Short read of 64 then a Whole read of 4096
+ * distinct pids; the last lookup for a repeat ends at 3025 ms. Its append must not start: spent() is asked between each
+ * lookup that finds a new pid and its append, as well as before each pid. Lookups are not seams, so this is pinned by the
+ * queries: from the end of a read to its first hold, the census asks spent() 3 + u + f times, u the pids it unites (the
+ * owed, then the listed) and f the new ones among them (one more query per new pid than per repeat). Scaling pin over
+ * listed n = 1, 2, 4, 64, 256, each listed once or twice, nothing or [7000] owed before. */
+TEST(BatchWorkerPool, TheUnionAsksTheDeadlineBetweenEachLookupAndItsAppend)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    int points = 0;
+    for (int n : { 1, 2, 4, 64, 256 })
+        for (bool twice : { false, true })
+            for (bool owedBefore : { false, true })
+            {
+                QVector<quint32> owed;
+                if (owedBefore) owed << 7000u;
+                int queries = 0;
+                int queriesAtRead = -1;
+                int queriesAtFirstHold = -1;
+                BatchWorkerPool::takeCensus(
+                    [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                        for (int i = 0; i < n; ++i) pids << quint32(9000 + 4 * i);
+                        if (twice)
+                            for (int i = 0; i < n; ++i) pids << quint32(9000 + 4 * i);
+                        assigned = quint32(n);
+                        if (queriesAtRead < 0) queriesAtRead = queries;
+                        return R::Whole;
+                    },
+                    [&](quint32) {
+                        if (queriesAtFirstHold < 0) queriesAtFirstHold = queries;
+                        return true;
+                    },
+                    [&]() { ++queries; return false; }, owed);
+                const int united = (owedBefore ? 1 : 0) + n * (twice ? 2 : 1);
+                const int fresh = (owedBefore ? 1 : 0) + n;
+                ASSERT_EQ(3 + united + fresh, queriesAtFirstHold - queriesAtRead);
+                ++points;
+            }
+    ASSERT_EQ(5 * 2 * 2, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles
