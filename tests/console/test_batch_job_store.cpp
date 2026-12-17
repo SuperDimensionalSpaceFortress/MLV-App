@@ -1696,6 +1696,72 @@ TEST(BatchWorkerPool, TheCensusAsksTheDeadlineBeforeEachUnionStepAndBeforeItPubl
     ASSERT_TRUE(queriesBeforePublish >= 2);
 }
 
+/* r9, adversary 58774617 A3 (the json's input): the first read is Short (64 of 4096 assigned), the second asks with
+ * capacity 8192, and the read's own setup (its native buffer) takes the wait. The census, not the read, gives the list
+ * room for capacity pids, before it asks spent() and calls the read, so no setup of the list starts inside the read
+ * after the deadline and collecting a list never allocates: every read is handed a list with room for its capacity. */
+TEST(BatchWorkerPool, TheCensusGivesEachReadRoomForEveryPidItMayList)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    QVector<quint32> owed;
+    int reads = 0;
+    int roomy = 0;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            if (pids.capacity() >= static_cast<qsizetype>(capacity)) ++roomy;
+            assigned = 4096;
+            const quint32 n = qMin<quint32>(capacity, 4096u);
+            for (quint32 i = 0; i < n; ++i) pids << 10000u + 4u * i;
+            return n < 4096u ? R::Short : R::Whole;
+        },
+        [](quint32) { return true; }, never, owed));
+    ASSERT_EQ(2, reads);
+    ASSERT_EQ(2, roomy);
+}
+
+/* r9, adversary 58774617 A2 (the json's input): pid 9000 opens at 2997 ms, its membership read answers "in the job" at
+ * 2999 ms, and keeping its handle returns at 3025 ms. The check ended after the wait, so it does not count as decided (the
+ * pid stays owed; what keep recorded is a live member's handle, held until closeTree). Advisory 58774617 A4: a membership
+ * read that throws closes the opened handle before the exception leaves holdPid. */
+TEST(BatchWorkerPool, APidCheckWhoseKeepEndsAfterTheWaitIsNotDecided)
+{
+    qint64 now = 2997;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    void *const handle = reinterpret_cast<void *>(quintptr(0x9000));
+    int kept = 0;
+    int closed = 0;
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(
+        9000u, [](quint32) { return false; },
+        [&](quint32, unsigned long &error) -> void * { error = 0; return handle; },
+        [&](void *, bool &in) { now = 2999; in = true; return true; },
+        [&](void *) { ++closed; },
+        [&](void *, quint32) { ++kept; now = 3025; },
+        spent));
+    ASSERT_EQ(1, kept);
+
+    now = 2990;
+    closed = 0;
+    bool threw = false;
+    try
+    {
+        BatchWorkerPool::holdPid(
+            9000u, [](quint32) { return false; },
+            [&](quint32, unsigned long &error) -> void * { error = 0; return handle; },
+            [](void *, bool &) -> bool { throw std::bad_alloc(); },
+            [&](void *) { ++closed; },
+            [&](void *, quint32) { ++kept; },
+            spent);
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+    ASSERT_EQ(1, closed);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles
