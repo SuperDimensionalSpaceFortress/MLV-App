@@ -403,6 +403,14 @@ TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
     ASSERT_EQ(21144, dst[1]);
     ASSERT_EQ(21144, dst[4]);
     ASSERT_EQ(21143, dst[5]);
+
+    // When black20 == 0, a zero-valued present neighbor is a valid dark sample.
+    const std::array<int, 4> brightZero{{0, 0, 1, 0}};
+    const uint16_t zeroBlack[] = {0, 0, 100, 0, 80};
+    uint16_t zeroDst[5]{};
+    dual_iso_preview::matchMaskRows(zeroBlack, zeroDst, 1, 5, brightZero, 0, 6400,
+                                    0, 2.0, false, 1);
+    ASSERT_EQ(160, zeroDst[2]);
 }
 
 TEST(ShFrameStateProxy, PreparedMaskHonoursDeltaZeroSamplesAndPartialPairs)
