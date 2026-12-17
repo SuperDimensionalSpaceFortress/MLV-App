@@ -760,6 +760,59 @@ class GeneratorTests(_GeneratorCase):
                 self.assertIn("CODE=ADMISSION_SOURCE_DIRTY", proc.stdout)
                 self.assertFalse(edited.exists())
 
+    def test_a_crlf_edit_of_a_file_whose_committed_attributes_turn_conversion_off_is_still_dirty(self) -> None:
+        # adversary r10 pass A1 on d3253915, its own input: a committed `-text` row for venues.json (and, in a second repository, for the consent file), the
+        # blob left LF, core.autocrlf=false, and the working copy rewritten with CRLF. Under git's own rules that is an edit (git status: modified), and the
+        # r10 line-ending fallback accepted it. The fallback applies only when the committed attributes make git convert the path (text set, or eol set with
+        # text unspecified); control: the same CRLF bytes under a committed `text` row are unchanged to git and admitted.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        dv = "tools/profiling/dual-venue"
+        for label, leaf, row, admitted in (("adversary-r10-A1-venue-table", "venues.json", "-text", False),
+                                           ("adversary-r10-A1-consent", "venue-clip-consent.json", "-text", False),
+                                           ("control-text-row", "venues.json", "text", True)):
+            with self.subTest(label=label):
+                repo = self.tmp / f"eol-edit-{label}"
+                self.clone_fixture_repo(repo, self.head)
+
+                def git(*args: str) -> bytes:
+                    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                          check=True, capture_output=True, env=env).stdout
+                git("config", "core.autocrlf", "false")
+                target = repo / dv / leaf
+                attributes = repo / ".gitattributes"
+                attributes.write_bytes(attributes.read_bytes() + f"\n{dv}/{leaf} {row}\n".encode("ascii"))
+                git("commit", "-q", "-m", row, "--", ".gitattributes")
+                git("update-ref", "refs/remotes/fork/master", git("rev-parse", "HEAD").decode().strip())
+                self.assertNotIn(b"\r\n", git("cat-file", "blob", f"HEAD:{dv}/{leaf}"), "premise: the committed blob is LF")
+                target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                # git diff compares content after git's conversion (git status reports any size change as modified without re-hashing)
+                differs = subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "--", f"{dv}/{leaf}"], capture_output=True, env=env).returncode
+                self.assertEqual(differs == 0, admitted, f"premise: git's own verdict on the CRLF working copy (git diff --quiet exit {differs})")
+                out = self.tmp / f"eol-edit-{label}.job.ps1"
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                             "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(repo), "-OutFile", str(out)], env=env)
+                if admitted:
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+                else:
+                    self.assertEqual(proc.returncode, REFUSED_EXIT, "adversary r10 A1: a CRLF edit of a -text file was admitted: " + proc.stdout + proc.stderr)
+                    self.assertIn("CODE=ADMISSION_SOURCE_DIRTY", proc.stdout)
+                    self.assertFalse(out.exists())
+
+    def test_an_output_folder_that_cannot_be_created_is_the_typed_refusal(self) -> None:
+        # adversary r10 pass A4 on d3253915, its second (deterministic) input: -OutFile '<tmp>\occupied\reference.job.ps1' where 'occupied' is an existing
+        # FILE. CreateDirectory fails having created nothing, but the session marked the folder as created before the attempt and threw the untyped
+        # REFERENCE_FRAME_JOB_WRITE_FAILED. Nothing was written, so it is the typed REFERENCE_FRAME_JOB_PUBLISH_FAILED (exit 21).
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        occupied = self.tmp / "occupied-by-a-file"
+        occupied.write_bytes(b"not a folder\n")
+        out = occupied / "reference.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+        self.assertEqual(proc.returncode, REFUSED_EXIT, "adversary r10 A4: a folder that was never created threw untyped: " + proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED", proc.stdout)
+        self.assertEqual(occupied.read_bytes(), b"not a folder\n")
+
     def test_the_line_ending_normalised_blob_id_equals_gits_own_for_every_generated_input(self) -> None:
         # adversary pass-21 A6, the exactness oracle (FIX-ROUND-CLASS-SWEEP-1 item 4): DualVenueRunner's Get-DvLfNormalisedBlobSha against git's blob id of
         # the bytes with each CR that precedes an LF dropped, computed two ways: in Python (hashlib) and by git itself (hash-object on a `text` path). Every
@@ -1551,6 +1604,82 @@ class GeneratorTests(_GeneratorCase):
                     self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-22 A3: the record of another request was accepted: " + proc.stdout)
                     self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
                     self.assertFalse(out.exists(), "the record of another request had its job written")
+        # adversary r10 pass A3 on d3253915, its own inputs: the genuine record of THIS request (the control above) with only its object changed: files
+        # [] (an empty bundle the job contradicts), startFrame the string "120", a files row repeated, a row's sha256 another string. Each is not the
+        # generator's own object and is refused; nothing is written.
+        mutated = self.tmp / "mutated-record-child.ps1.bytes"
+        mutated.write_text(
+            "$m = [Environment]::GetEnvironmentVariable('MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD').Split(':')\n"
+            "$mutation = [Environment]::GetEnvironmentVariable('REFFRAME_TEST_RECORD_MUTATION')\n"
+            "$null = [Console]::In.ReadLine()\n"
+            f"foreach ($line in [IO.File]::ReadAllLines({_q(str(recorded))})) {{\n"
+            "  if ($line.StartsWith('REFERENCE_FRAME_CHILD_EMITTED=')) {\n"
+            "    $r = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Substring(30))) | ConvertFrom-Json -AsHashtable\n"
+            "    $r['nonce'] = $m[1]\n"
+            "    switch ($mutation) {\n"
+            "      'files-empty' { $r['object']['files'] = @() }\n"
+            "      'start-frame-string' { $r['object']['startFrame'] = [string]$r['object']['startFrame'] }\n"
+            "      'files-row-repeated' { $r['object']['files'] = @($r['object']['files'][0], $r['object']['files'][0]) + @($r['object']['files'] | Select-Object -Skip 1) }\n"
+            "      'files-sha-other' { $r['object']['files'][0]['sha256'] = 'not-a-digest' }\n"
+            "    }\n"
+            "    'REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $r -Compress -Depth 6)))\n"
+            "  } else { $line }\n"
+            "}\n"
+            "exit 0\n", encoding="utf-8")
+        for mutation in ("none", "files-empty", "start-frame-string", "files-row-repeated", "files-sha-other"):
+            with self.subTest(label=f"adversary-r10-A3-{mutation}"):
+                original = generator.read_bytes()
+                out = self.tmp / f"mutated-record-{mutation}.job.ps1"
+                command = (f"$global:target = {_q(str(generator))}; $global:bytes = [IO.File]::ReadAllBytes({_q(str(mutated))}); $global:replaced = $false; "
+                           f"$null = Set-PSBreakpoint -Script $global:target -Line {start_line} -Action {{ if (-not $global:replaced) {{ [IO.File]::WriteAllBytes($global:target, $global:bytes); $global:replaced = $true }} }}; "
+                           f"$lines = @(try {{ & $global:target -SourceCommit {self.head} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} -BuildManifestSha256 {other_manifest} "
+                           f"-Seconds 60 -PresentedFrames 5 -OutFile {_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                           "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"REPLACED=$global:replaced\"; $lines")
+                try:
+                    proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                                env={**env, "REFFRAME_TEST_RECORD_MUTATION": mutation})
+                finally:
+                    generator.write_bytes(original)
+                self.assertIn("REPLACED=True", proc.stdout, "control: the generator was not replaced before its child started: " + proc.stdout + proc.stderr)
+                if mutation == "none":
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "control: the unmutated record was not accepted: " + proc.stdout + proc.stderr)
+                else:
+                    self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, f"adversary r10 A3: a record with {mutation} was accepted: " + proc.stdout)
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
+                    self.assertFalse(out.exists())
+
+    def test_a_replaced_child_that_writes_much_before_it_reads_its_input_never_deadlocks_the_session(self) -> None:
+        # adversary r10 pass A5 on d3253915, its own input: -AgentRoot (' ' * 32760) makes the session's one stdin line about 43 KiB, more than a pipe holds,
+        # and a replaced child writes 1 MiB to stderr (then, in the second case, stdout) before it reads that line, then exits 0 with no record. The session
+        # started draining the child's output only after its stdin write returned, so both sides blocked. It must end in the typed changed-generator refusal.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        clone = self.tmp / "chatty-child-clone"
+        if not clone.exists():
+            _GeneratorCase.clone_fixture_repo(clone, self.head)
+        generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
+        generator.write_bytes(GENERATOR.read_bytes())
+        lines = generator.read_text(encoding="utf-8").splitlines()
+        start_line = next(number for number, line in enumerate(lines, 1) if "[System.Diagnostics.Process]::Start($childStart)" in line)
+        for stream in ("Error", "Out"):
+            with self.subTest(label=f"adversary-r10-A5-std{stream.lower()}"):
+                chatty = self.tmp / f"chatty-child-{stream}.ps1.bytes"
+                chatty.write_text(f"[Console]::{stream}.Write('x' * 1048576)\n[Console]::{stream}.Flush()\n$null = [Console]::In.ReadLine()\nexit 0\n", encoding="utf-8")
+                original = generator.read_bytes()
+                out = self.tmp / f"chatty-child-{stream}.job.ps1"
+                command = (f"$global:target = {_q(str(generator))}; $global:bytes = [IO.File]::ReadAllBytes({_q(str(chatty))}); $global:replaced = $false; "
+                           f"$null = Set-PSBreakpoint -Script $global:target -Line {start_line} -Action {{ if (-not $global:replaced) {{ [IO.File]::WriteAllBytes($global:target, $global:bytes); $global:replaced = $true }} }}; "
+                           f"$lines = @(try {{ & $global:target -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} "
+                           f"-AgentRoot (' ' * 32760) -OutFile {_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                           "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"REPLACED=$global:replaced\"; $lines")
+                try:
+                    proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], timeout=120, env=env)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"adversary r10 A5: the session and a child writing 1 MiB to std{stream.lower()} before reading its input deadlocked")
+                finally:
+                    generator.write_bytes(original)
+                self.assertIn("REPLACED=True", proc.stdout, "control: the generator was not replaced before its child started: " + proc.stdout[:2000] + proc.stderr[:2000])
+                self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout[:2000] + proc.stderr[:2000])
+                self.assertFalse(out.exists())
 
     def test_a_write_that_fails_after_the_destination_was_opened_or_a_folder_created_is_never_a_typed_refusal(self) -> None:
         # adversary pass-21 A1 on 004bde6a and pass-22 A2 on 76f90f51, their own inputs: an existing job 'previous job\n' whose volume lets the session open
