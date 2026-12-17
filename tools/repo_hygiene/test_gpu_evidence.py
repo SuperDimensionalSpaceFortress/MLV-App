@@ -1320,11 +1320,11 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
-            big_buf[200 + len(lj92_hdr):200 + big_cnt - 2] = b'\x00' * (big_cnt - 2 - len(lj92_hdr))
+            big_buf[200 + len(lj92_hdr):200 + big_cnt - 2] = b'\x55' * (big_cnt - 2 - len(lj92_hdr))
             big_dng.write_bytes(big_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
-            big_buf[200 + len(lj92_hdr)] = 0x55
+            big_buf[200 + len(lj92_hdr):200 + big_cnt - 2] = b'\x00' * (big_cnt - 2 - len(lj92_hdr))
             big_dng.write_bytes(big_buf)
             self.assertEqual(len(read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)), 3)
             big_buf[200 + len(lj92_hdr) + 1:200 + len(lj92_hdr) + 3] = b'\xff\x01'
@@ -1341,7 +1341,6 @@ Add-Content "$PSScriptRoot/calls" $Id
             for off in (132, 140, 148, 156, 164, 172):
                 struct.pack_into('<ii', dup_buf, off, 1, 2)
             dup_buf[220:220 + len(lj92_hdr)] = lj92_hdr
-            dup_buf[220 + len(lj92_hdr)] = 0x55
             dup_buf[220 + big_cnt - 2:220 + big_cnt] = b'\xff\xd9'
             dup_dng.write_bytes(dup_buf)
             with self.assertRaisesRegex(ValueError, 'duplicate DNG image width'):

@@ -139,8 +139,8 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                 pos = 2
                 sof_dims = None
                 sof_ids = None
-                dht_min_bits = {}
-                sos_min_bits = 0
+                dht_tables = {}
+                sos_tables = []
                 saw_sos = False
                 sos_end = None
                 limit = len(hdr) - (2 if cnt <= 4096 else 0)
@@ -171,9 +171,28 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                             require(num_syms > 0, 'invalid lossless JPEG DNG strip')
                             kraft = sum(c << (15 - idx) for idx, c in enumerate(counts))
                             require(kraft <= 65536, 'invalid lossless JPEG DNG strip')
-                            t_pos += 17 + num_syms
-                            require(t_pos <= t_end, 'invalid lossless JPEG DNG strip')
-                            dht_min_bits[tc_th & 0x0F] = next(idx + 1 for idx, c in enumerate(counts) if c > 0)
+                            t_pos += 17
+                            require(t_pos + num_syms <= t_end, 'invalid lossless JPEG DNG strip')
+                            syms = hdr[t_pos:t_pos + num_syms]
+                            require(all(s <= 16 for s in syms), 'invalid lossless JPEG DNG strip')
+                            t_pos += num_syms
+                            codes_by_len = [{} for _ in range(17)]
+                            fast_lut = [None] * 256
+                            code = 0
+                            sym_idx = 0
+                            for bit_len in range(1, 17):
+                                for _ in range(counts[bit_len - 1]):
+                                    sym = syms[sym_idx]
+                                    sym_idx += 1
+                                    codes_by_len[bit_len][code] = sym
+                                    if bit_len <= 8:
+                                        shift = 8 - bit_len
+                                        base_b = code << shift
+                                        for suffix in range(1 << shift):
+                                            fast_lut[base_b | suffix] = (bit_len, sym)
+                                    code += 1
+                                code <<= 1
+                            dht_tables[tc_th & 0x0F] = (fast_lut, codes_by_len)
                     elif marker == 0xC3:
                         require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
                         precision = hdr[pos + 2]
@@ -191,18 +210,18 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         sof_ids = [hdr[pos + 8 + 3 * j] for j in range(comps)]
                         require(len(set(sof_ids)) == comps, 'invalid lossless JPEG DNG strip')
                     elif marker == 0xDA:
-                        require(sof_ids is not None and dht_min_bits and seg_len >= 6,
+                        require(sof_ids is not None and dht_tables and seg_len >= 6,
                                 'invalid lossless JPEG DNG strip')
                         ns = hdr[pos + 2]
                         require(1 <= ns <= len(sof_ids) and seg_len == 6 + 2 * ns, 'invalid lossless JPEG DNG strip')
                         sos_ids = [hdr[pos + 3 + 2 * j] for j in range(ns)]
                         require(len(set(sos_ids)) == ns and set(sos_ids).issubset(sof_ids),
                                 'invalid lossless JPEG DNG strip')
-                        sos_min_bits = 0
+                        sos_tables = []
                         for j in range(ns):
                             th = hdr[pos + 4 + 2 * j] >> 4
-                            require(th in dht_min_bits, 'invalid lossless JPEG DNG strip')
-                            sos_min_bits += dht_min_bits[th]
+                            require(th in dht_tables, 'invalid lossless JPEG DNG strip')
+                            sos_tables.append(dht_tables[th])
                         saw_sos = True
                         sos_end = pos + seg_len
                         break
@@ -211,18 +230,63 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         'invalid lossless JPEG DNG strip')
                 f.seek(off + sos_end)
                 entropy = f.read((cnt - 2) - sos_end)
-                min_entropy_bytes = (sof_dims[0] * sof_dims[1] * sos_min_bits + 7) // 8
-                require(len(entropy) == (cnt - 2) - sos_end and len(entropy) >= min_entropy_bytes and any(entropy),
-                        'invalid lossless JPEG DNG strip')
-                e_idx = 0
-                while True:
-                    ff_pos = entropy.find(b'\xff', e_idx)
-                    if ff_pos < 0:
-                        break
-                    require(ff_pos + 1 < len(entropy), 'invalid lossless JPEG DNG strip')
-                    nxt = entropy[ff_pos + 1]
-                    require(nxt == 0x00 or (0xD0 <= nxt <= 0xD7), 'invalid lossless JPEG DNG strip')
-                    e_idx = ff_pos + 2
+                require(len(entropy) == (cnt - 2) - sos_end, 'invalid lossless JPEG DNG strip')
+                if b'\xff' in entropy:
+                    raw = bytearray()
+                    e_idx = 0
+                    while True:
+                        ff_pos = entropy.find(b'\xff', e_idx)
+                        if ff_pos < 0:
+                            raw.extend(entropy[e_idx:])
+                            break
+                        raw.extend(entropy[e_idx:ff_pos])
+                        require(ff_pos + 1 < len(entropy), 'invalid lossless JPEG DNG strip')
+                        nxt = entropy[ff_pos + 1]
+                        require(nxt == 0x00 or (0xD0 <= nxt <= 0xD7), 'invalid lossless JPEG DNG strip')
+                        if nxt == 0x00:
+                            raw.append(0xFF)
+                        e_idx = ff_pos + 2
+                    bit_bytes = bytes(raw)
+                else:
+                    bit_bytes = entropy
+                b_len = len(bit_bytes)
+                b_pos = 0
+                acc = 0
+                nbits = 0
+                total_pixels = sof_dims[0] * sof_dims[1]
+                for _ in range(total_pixels):
+                    for fast_lut, codes_by_len in sos_tables:
+                        while nbits < 16 and b_pos < b_len:
+                            acc = (acc << 8) | bit_bytes[b_pos]
+                            b_pos += 1
+                            nbits += 8
+                        require(nbits >= 1, 'invalid lossless JPEG DNG strip')
+                        if nbits >= 8:
+                            hit = fast_lut[(acc >> (nbits - 8)) & 0xFF]
+                        else:
+                            hit = None
+                        if hit is not None:
+                            code_bits, ssss = hit
+                            nbits -= code_bits
+                        else:
+                            code_val = 0
+                            ssss = -1
+                            max_try = min(16, nbits)
+                            for blen in range(1, max_try + 1):
+                                code_val = (code_val << 1) | ((acc >> (nbits - blen)) & 1)
+                                sym = codes_by_len[blen].get(code_val)
+                                if sym is not None:
+                                    ssss = sym
+                                    nbits -= blen
+                                    break
+                            require(ssss >= 0, 'invalid lossless JPEG DNG strip')
+                        if ssss and ssss != 16:
+                            while nbits < ssss and b_pos < b_len:
+                                acc = (acc << 8) | bit_bytes[b_pos]
+                                b_pos += 1
+                                nbits += 8
+                            require(nbits >= ssss, 'invalid lossless JPEG DNG strip')
+                            nbits -= ssss
     return tags
 
 
