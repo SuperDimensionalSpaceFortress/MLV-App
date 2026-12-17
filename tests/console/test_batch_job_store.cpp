@@ -2212,6 +2212,50 @@ TEST(BatchWorkerPool, ACensusSetupWhoseDetachEndsAfterTheWaitStartsNoReserve)
     ASSERT_EQ(3 * 2 * 2, points);
 }
 
+/* r11, advisory f6ae05a8 A3 (the json's input): holdPid(9000) at 2999 ms, not held; OpenProcess advances to 3025 ms and
+ * fails with ERROR_INVALID_PARAMETER (87). That open ended after the wait, so it decides nothing (the pid stays owed), as
+ * an open that returns a handle late already did. TB-01 sweep: an open starting at every ms from 2900 to 3100 in 5 ms
+ * steps, opens of 0, 1, 10 and 25 ms, failing with 87 (Gone) or 5 (access denied, undecided): the pid is decided exactly
+ * when the open returned before the 3000 ms deadline and said Gone; no handle is ever closed (none was opened). */
+TEST(BatchWorkerPool, APidCheckWhoseFailedOpenEndsAfterTheWaitIsNotDecided)
+{
+    qint64 now = 2999;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    int closed = 0;
+    int kept = 0;
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(
+        9000u, [](quint32) { return false; },
+        [&](quint32, unsigned long &error) -> void * { now = 3025; error = 87; return nullptr; },
+        [](void *, bool &in) { in = true; return true; }, [&](void *) { ++closed; }, [&](void *, quint32) { ++kept; },
+        spent));
+    ASSERT_EQ(0, closed);
+    ASSERT_EQ(0, kept);
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int openMs : { 0, 1, 10, 25 })
+            for (unsigned long openError : { 87ul, 5ul })
+            {
+                now = start;
+                int opens = 0;
+                const bool decided = BatchWorkerPool::holdPid(
+                    9000u, [](quint32) { return false; },
+                    [&](quint32, unsigned long &error) -> void * {
+                        ++opens;
+                        now += openMs;
+                        error = openError;
+                        return nullptr;
+                    },
+                    [](void *, bool &in) { in = true; return true; }, [&](void *) { ++closed; },
+                    [&](void *, quint32) { ++kept; }, spent);
+                ASSERT_EQ(start < 3000 ? 1 : 0, opens);
+                ASSERT_EQ(start + openMs < 3000 && openError == 87ul, decided);
+                ++points;
+            }
+    ASSERT_EQ(0, closed);
+    ASSERT_EQ(0, kept);
+    ASSERT_EQ(41 * 4 * 2, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles
