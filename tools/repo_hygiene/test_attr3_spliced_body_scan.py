@@ -3905,6 +3905,193 @@ class SplicedBodyScanR11SoundnessTests(unittest.TestCase):
         })
 
 
+class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
+    """r12, sol r11 pass 14 (on 2cdad509) A1-A4 and pass 13 (on ab1d958d) A3, A8, A9: alias targets are counted as the canonical names
+    they run as, and repeated ones cost nothing (P14-A1, A2); wildcard head and tail routes are filed under the less shared literal and
+    capped per name (P14-A3); a .psm1 link to a .ps1 keeps the .ps1 S2 reading in the body phase (P14-A4); the position of a node among
+    its siblings is read from an index built once (P13-A3); a module is read through the physical path its identity names (P13-A8); and
+    each link of a path is one hop, so a path crossing more than 32 links binds nothing (P13-A9)."""
+
+    CALL = SplicedBodyScanR8SoundnessTests.CALL
+    call_tokens = staticmethod(SplicedBodyScanR8SoundnessTests.call_tokens)
+    scanner_function_script = staticmethod(SplicedBodyScanR8SoundnessTests.scanner_function_script)
+
+    def scan_rows(self, rows: dict, prefix: str) -> dict:
+        return SplicedBodyScanR8SoundnessTests.scan_rows(self, rows, prefix)
+
+    def count_for(self, build, label: str, counters: tuple[str, ...], sizes=(1, 2, 4)) -> list[int]:
+        return SplicedBodyScanR8SoundnessTests.count_for(self, build, label, counters, sizes)
+
+    def assert_linear(self, shapes: dict) -> None:
+        SplicedBodyScanR11SoundnessTests.assert_linear(self, shapes)
+
+    def assert_rows(self, rows: dict, prefix: str) -> None:
+        SplicedBodyScanR11SoundnessTests.assert_rows(self, rows, prefix)
+
+    @staticmethod
+    def case_masks(word: str, count: int) -> list[str]:
+        """The first `count` case spellings of `word` (bit i of the mask upper-cases letter i), all distinct, all one command name."""
+        letters = [i for i, ch in enumerate(word) if ch.isalpha()]
+        spellings = []
+        for mask in range(1 << len(letters)):
+            chars = list(word)
+            for bit, at in enumerate(letters):
+                if mask >> bit & 1:
+                    chars[at] = chars[at].upper()
+            spellings.append("".join(chars))
+            if len(spellings) == count:
+                break
+        assert len(set(spellings)) == count
+        return spellings
+
+    def test_r12_p14_a1_case_spellings_of_one_target_are_one_name(self) -> None:
+        """pass 14 A1 verbatim: CaseProbe aliased to the first 33 case spellings of get-date reaches two names (caseprobe, get-date), far
+        under the limit of 32, so the call binds; the old precheck counted 33 raw spellings and refused it. Sibling: the same spellings
+        module-qualified (the wildcard-list sibling, an alias whose name the scan cannot read, is pinned by the P14-A2 scaling shapes).
+        Control: 33 DISTINCT targets (a real closure past the limit) is still refused."""
+        masks = self.case_masks("get-date", ENGINE_ALIAS_CLOSURE_LIMIT + 1)
+        distinct = "".join(f"function AttrR12Leaf{i:02d} {{ 7 }}\n" for i in range(ENGINE_ALIAS_CLOSURE_LIMIT + 1))
+        rows = {
+            "verbatim": ("".join(f"Set-Alias CaseProbe {m}\n" for m in masks) + "CaseProbe\n", []),
+            "qualified": ("".join(f"Set-Alias CaseProbe Microsoft.PowerShell.Utility\\{m}\n" for m in masks) + "CaseProbe\n", []),
+            "control-distinct": (distinct + "".join(f"Set-Alias CaseProbe AttrR12Leaf{i:02d}\n" for i in range(ENGINE_ALIAS_CLOSURE_LIMIT + 1)) + "CaseProbe\n",
+                                 ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r12-p14a1-")
+
+    def test_r12_p14_a3_a_head_and_tail_wildcard_route_reaches_only_the_names_it_matches(self) -> None:
+        """pass 14 A3 correctness rows: 'variable:q*1' (head q, tail 1) can bind $q0001; 'variable:q*Z' cannot (no name here ends with Z),
+        and neither can 'variable:z*1'. Past the per-name cap (65 distinct head patterns that all may reach $q0001) the route is unreadable
+        and the carrier is refused (fail closed)."""
+        carrier = "$q0001 = Get-Command Get-Date\nif ($null -ne $q0001) {}\n"
+        rows = {
+            "hit": ("$null = 'variable:q*1'\n" + carrier, ["unproven-binding"]),
+            "miss-tail": ("$null = 'variable:q*Z'\n" * 3 + carrier, []),
+            "miss-head": ("$null = 'variable:z*1'\n" + carrier, []),
+            "past-cap": ("".join(f"$null = 'variable:q*{'0' * (i % 3 + 1)}{i:03d}?'\n" for i in range(65)) + carrier, ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r12-p14a3-")
+
+    def test_r12_p14_a4_a_psm1_link_to_a_ps1_keeps_its_s2_reading_in_the_body_phase(self) -> None:
+        """pass 14 A4 verbatim, when this host can make a symbolic link: Alias.psm1 links to Bodies.ps1, whose Probe passes
+        ${function:LocalSource} only to LocalSink, a function the same body defines (S2). Supplied as Alias.psm1 and called through
+        Bodies.ps1, the body is the same .ps1 body and stays clean; supplied as Bodies.ps1 (control) it is clean too."""
+        body = ("function Probe {\n    function LocalSource { 7 }\n    function LocalSink { param($b) }\n"
+                "    LocalSink ${function:LocalSource}\n}\n")
+        verdicts = {}
+        with tempfile.TemporaryDirectory(prefix="attr3-r12-p14a4-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Bodies.ps1").write_text(body, encoding="utf-8")
+            try:
+                os.symlink(td / "Bodies.ps1", td / "Alias.psm1")
+            except OSError as error:
+                self.skipTest(f"this host cannot make a symbolic link: {error}")
+            (td / "src.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'Bodies.ps1'}'\n", encoding="utf-8")
+            for label, module in (("link", td / "Alias.psm1"), ("control", td / "Bodies.ps1")):
+                result = run_scan(modules=[module], splice_sources=[td / "src.ps1"])
+                verdicts[label] = ([s["name"] for s in result["spliced"]], [(v["function"], v["rule"]) for v in result["splicedViolations"]])
+        self.assertEqual(verdicts, {"link": (["Probe"], []), "control": (["Probe"], [])})
+
+    def make_junction(self, link: Path, target: Path) -> None:
+        made = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True, timeout=60, creationflags=_NO_WINDOW)
+        if made.returncode != 0:
+            self.skipTest("this host cannot make a junction: " + (made.stdout + made.stderr).strip()[:120])
+
+    def test_r12_p13_a9_a_path_crossing_more_than_32_links_binds_nothing(self) -> None:
+        """pass 13 A9 verbatim: a junction chain J00 -> J01 -> ... -> J32 -> Real (33 links). Only Real\\Extractor.psm1 is supplied. A call
+        whose -ModulePath goes through J00 crosses 33 links and binds nothing (unproven-binding); one through J01 crosses 32 and binds
+        (control). The old resolver asked for the FINAL target at the first link and charged the whole chain one hop."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r12-p13a9-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Real").mkdir()
+            (td / "Real" / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            links = [td / f"J{i:02d}" for i in range(33)]
+            made = []
+            try:
+                for i in reversed(range(33)):
+                    self.make_junction(links[i], links[i + 1] if i + 1 < 33 else td / "Real")
+                    made.append(links[i])
+                (td / "far.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{links[0] / 'Extractor.psm1'}'\n", encoding="utf-8")
+                (td / "near.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{links[1] / 'Extractor.psm1'}'\n", encoding="utf-8")
+                far = run_scan(modules=[td / "Real" / "Extractor.psm1"], splice_sources=[td / "far.ps1"])
+                near = run_scan(modules=[td / "Real" / "Extractor.psm1"], splice_sources=[td / "near.ps1"])
+            finally:
+                for link in made:
+                    os.rmdir(link)
+        self.assertEqual((far["spliced"], self.call_tokens(far, "far.ps1")), ([], ["unproven-binding"]), describe(far["splicedViolations"]))
+        self.assertEqual(([s["name"] for s in near["spliced"]], self.call_tokens(near, "near.ps1")), (["Probe"], []), describe(near["splicedViolations"]))
+
+    def test_r12_p13_a8_a_module_is_read_through_the_physical_path_its_identity_names(self) -> None:
+        """pass 13 A8 (a retarget between resolving and reading): Read-ModuleFile resolves the path, then reads. The probe makes the race
+        deterministic: Link is a junction to B, and Get-PhysicalPath is replaced by one that answers A (the target Link had when it was
+        resolved). The text read must be A's, the file the module's identity names, never the bytes Link reaches at read time."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r12-p13a8-") as tmp:
+            td = _long_path(Path(tmp))
+            for name, value in (("A", 1), ("B", 2)):
+                (td / name).mkdir()
+                (td / name / "Fixture.psm1").write_text(f"function Probe {{\n    Write-Output {value}\n}}\n", encoding="utf-8")
+            self.make_junction(td / "Link", td / "B")
+            try:
+                script = self.scanner_function_script(["Read-ModuleFile"]) + (
+                    f"function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {{ return '{td / 'A' / 'Fixture.psm1'}' }}\n"
+                    f"$read = Read-ModuleFile '{td / 'Link' / 'Fixture.psm1'}'\n"
+                    "@{ physical = $read.physical; text = $read.text } | ConvertTo-Json -Compress\n")
+                out = SplicedBodyScanR10SoundnessTests.run_probe(self, script, "attr3-r12-p13a8p-")
+            finally:
+                os.rmdir(td / "Link")
+        got = json.loads(out)
+        self.assertEqual(got["physical"], str(td / "A" / "Fixture.psm1"))
+        self.assertIn("Write-Output 1", got["text"])
+
+    def test_r12_work_grows_linearly_in_each_input_class(self) -> None:
+        """TB-01 scaling pins (counts at n, 2n, 4n through -CostCounters). P14-A2: one module whose top-level code aliases an unread name
+        ($n) to Get-Date n times (each alias command walked every earlier wildcard target), and the same with n case spellings. P14-A3: n
+        copies of 'variable:q*Z' next to n distinct $q<i> carriers (every carrier read the whole q bucket). P13-A3: if plus n-1 elseif
+        clauses whose conditions are carriers (each restarted the clause search), n carriers in one pipeline's first elements, and n
+        ${function:X} arguments of one command (each searched the element list)."""
+        def module_body(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]) + body(size), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def one_source(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(body(size) + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def a2_unread_name(size):
+            return ("$n = 'CaseProbe'\n" + "Set-Alias -Name $n -Value Get-Date\n" * size) if size else ""
+
+        def a2_unread_name_cases(size):
+            return ("$n = Get-Random\n" + "".join(f"Set-Alias -Name $n -Value {m}\n" for m in self.case_masks("get-date-utc", size))) if size else ""
+
+        def a3_shared_head(size):
+            return ("$null = 'variable:q*Z'\n" * size
+                    + "".join(f"$q{i:04d} = Get-Command Get-Date\nif ($null -ne $q{i:04d}) {{}}\n" for i in range(1, size + 1)))
+
+        def p13_a3_elseif(size):
+            return ("if (Get-Command Get-Date) {}\n" + "elseif (Get-Command Get-Date) {}\n" * (size - 1)) if size else ""
+
+        def p13_a3_pipeline(size):
+            return ("$null = " + " | ".join(["Get-Command Get-Date"] * size) + " | Out-Null\n") if size else ""
+
+        def p13_a3_arguments(size):
+            return ("function X { 7 }\nfunction Sink { param() }\nSink " + " ".join(["${function:X}"] * size) + "\n") if size else ""
+
+        self.assert_linear({
+            "p14-a2-unread-alias-name": (module_body(a2_unread_name), ("aliasWork",)),
+            "p14-a2-unread-alias-name-cases": (module_body(a2_unread_name_cases), ("aliasWork",)),
+            "p14-a3-shared-head": (one_source(a3_shared_head), ("routeNodes", "routeChars")),
+            "p13-a3-elseif-clauses": (one_source(p13_a3_elseif), ("positionWork",)),
+            "p13-a3-pipeline-elements": (one_source(p13_a3_pipeline), ("positionWork",)),
+            "p13-a3-command-arguments": (one_source(p13_a3_arguments), ("positionWork",)),
+        })
+
+
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
 

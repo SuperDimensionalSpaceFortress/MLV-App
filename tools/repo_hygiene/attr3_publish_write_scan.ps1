@@ -260,7 +260,22 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # literalWork: AST nodes a literal-only test or a literal text summary visits.
                                literalWork = 0L
                                # r11 pass 13 A4: assignments a [scriptblock]-typed store check reads.
-                               typedStoreWork = 0L }
+                               typedStoreWork = 0L
+                               # r12 (sol r11 pass 13 A3): sibling entries read to find a node's position among its siblings.
+                               positionWork = 0L }
+$script:childPositions = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-ChildPosition($List, $Node) {
+    # The index of $Node in the AST collection $List (PipelineElements, CommandElements), -1 when it is not there.
+    $script:scanCost.positionWork += $List.Count
+    return $List.IndexOf($Node)
+}
+
+function Test-IfClauseCondition($If, $Node) {
+    # True when $Node is the condition of one of $If's if / elseif clauses.
+    foreach ($clause in $If.Clauses) { $script:scanCost.positionWork++; if ([object]::ReferenceEquals($clause.Item1, $Node)) { return $true } }
+    return $false
+}
 # r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
 $script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r5 (pass 7 A1): Get-LiteralTextSummary's per-node memo.
@@ -640,7 +655,7 @@ function Get-ShadowKind($Node, [string[]]$Names) {
             $routed = $false; $named = $false; $unreadable = $false; $fixedButUnread = $false
             # r9 adversary A2: pipeline input (`Get-Item function:Redirect | Rename-Item -NewName Join-Path`) is a source the scan
             # cannot read, so a constant new name next to it fails closed like one next to an unreadable operand.
-            if ($Node.Parent -is [System.Management.Automation.Language.PipelineAst] -and $Node.Parent.PipelineElements.IndexOf($Node) -gt 0) { $unreadable = $true }
+            if ($Node.Parent -is [System.Management.Automation.Language.PipelineAst] -and (Get-ChildPosition $Node.Parent.PipelineElements $Node) -gt 0) { $unreadable = $true }
             foreach ($element in @($Node.CommandElements | Select-Object -Skip 1)) {
                 $operandRoot = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
                 if ($null -eq $operandRoot) { continue }
@@ -1681,7 +1696,7 @@ $script:sessionTreeTypePattern = '(?i)(^|\.)(runspace|runspacefactory|powershell
 function Test-CarrierValueFlowsOn($Command) {
     $pipe = $Command.Parent
     if ($pipe -isnot [System.Management.Automation.Language.PipelineAst]) { return $true }
-    if ($pipe.PipelineElements.IndexOf($Command) -lt $pipe.PipelineElements.Count - 1) { return $true }
+    if ((Get-ChildPosition $pipe.PipelineElements $Command) -lt $pipe.PipelineElements.Count - 1) { return $true }
     if ($pipe.Parent -is [System.Management.Automation.Language.StatementBlockAst] -or $pipe.Parent -is [System.Management.Automation.Language.NamedBlockAst]) { return $true }
     for ($p = $pipe.Parent; $null -ne $p; $p = $p.Parent) {
         if ($p -is [System.Management.Automation.Language.ForEachStatementAst] -and $Command.Extent.StartOffset -ge $p.Condition.Extent.StartOffset -and $Command.Extent.EndOffset -le $p.Condition.Extent.EndOffset) { return $true }
@@ -1882,7 +1897,7 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             # operand built only from literals the scan cannot reduce, binds it (the same reading Get-ShadowKind gives function:).
             if ($null -ne $renameName) {
                 $routed = $false; $named = $false; $unreadable = $false; $fixedButUnread = $false
-                if ($n.Parent -is [System.Management.Automation.Language.PipelineAst] -and $n.Parent.PipelineElements.IndexOf($n) -gt 0) { $unreadable = $true }
+                if ($n.Parent -is [System.Management.Automation.Language.PipelineAst] -and (Get-ChildPosition $n.Parent.PipelineElements $n) -gt 0) { $unreadable = $true }
                 foreach ($element in @($n.CommandElements | Select-Object -Skip 1)) {
                     $operandRoot = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
                     if ($null -eq $operandRoot) { continue }
@@ -2453,7 +2468,7 @@ function Get-ItemPathOperands($Command, [string[]]$ItemNames) {
     # element before this command is an operand on every return below. A command before it is a run-time-built value (the declared limit).
     $piped = @()
     if ($Command.Parent -is [System.Management.Automation.Language.PipelineAst]) {
-        $position = $Command.Parent.PipelineElements.IndexOf($Command)
+        $position = Get-ChildPosition $Command.Parent.PipelineElements $Command
         if ($position -gt 0 -and $Command.Parent.PipelineElements[$position - 1] -is [System.Management.Automation.Language.CommandExpressionAst]) { $piped = @($Command.Parent.PipelineElements[$position - 1].Expression) }
     }
     $all = @(@(foreach ($element in @($Command.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } }) + $piped)
@@ -3391,7 +3406,7 @@ function Get-ModuleInertShape($Command, $Root) {
                                 # r5 (pass 7 A3 sibling): a value piped into the write is an operand too.
                                 $pipedIn = @()
                                 if ($x.Parent -is [System.Management.Automation.Language.PipelineAst]) {
-                                    $at = $x.Parent.PipelineElements.IndexOf($x)
+                                    $at = Get-ChildPosition $x.Parent.PipelineElements $x
                                     if ($at -gt 0 -and $x.Parent.PipelineElements[$at - 1] -is [System.Management.Automation.Language.CommandExpressionAst]) { $pipedIn = @($x.Parent.PipelineElements[$at - 1].Expression) }
                                 }
                                 @(@(foreach ($element in @($x.CommandElements | Select-Object -Skip 1)) { if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element } }) + $pipedIn)
@@ -3449,7 +3464,7 @@ function Test-EngineS2($Node, $Root) {
         if ($parent -is [System.Management.Automation.Language.CommandParameterAst] -and [object]::ReferenceEquals($parent.Argument, $node) -and
             $parent.Parent -is [System.Management.Automation.Language.CommandAst]) { $node = $parent; continue }
         if ($parent -is [System.Management.Automation.Language.CommandAst] -and $parent.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown -and
-            $parent.CommandElements.IndexOf($node) -gt 0) {
+            (Get-ChildPosition $parent.CommandElements $node) -gt 0) {
             $name = Get-LiteralCommandName $parent
             if ([string]::IsNullOrEmpty($name)) { return $false }
             # r2 (r1 pass 3 A3): a module-qualified name (`Microsoft.PowerShell.Utility\Write-Output`) never runs a function a .ps1 defines.
@@ -3508,7 +3523,7 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
         }
         if ($parent -is [System.Management.Automation.Language.PipelineAst]) {
             $elements = $parent.PipelineElements
-            $i = $elements.IndexOf($node)
+            $i = Get-ChildPosition $elements $node
             if ($i -ge 0 -and $i -lt $elements.Count - 1) {
                 $next = $elements[$i + 1]
                 # r1 pass 2 A1: only the stock Out-Null discards -- not a function, module function or alias the scan sees named Out-Null.
@@ -3555,7 +3570,7 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
             return "an operand of -$($parent.Operator)"
         }
         if ($parent -is [System.Management.Automation.Language.IfStatementAst]) {
-            foreach ($clause in $parent.Clauses) { if ([object]::ReferenceEquals($clause.Item1, $node)) { return '' } }
+            if (Test-IfClauseCondition $parent $node) { return '' }
             return 'the output of an if statement'
         }
         if (($parent -is [System.Management.Automation.Language.WhileStatementAst] -or $parent -is [System.Management.Automation.Language.DoWhileStatementAst] -or
@@ -3574,7 +3589,7 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
             return "an assignment to $($parent.Left.Extent.Text)"
         }
         if ($parent -is [System.Management.Automation.Language.CommandAst]) {
-            $index = $parent.CommandElements.IndexOf($node)
+            $index = Get-ChildPosition $parent.CommandElements $node
             if ($index -eq 0 -and $parent.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown) {
                 if ($Read -and $parent.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand) { return (Get-ModuleInertShape $parent $Root) }
                 return "the $($parent.InvocationOperator) operator on it"
@@ -4138,6 +4153,14 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {
     return $current
 }
 
+function Read-ModuleFile([string]$Path) {
+    # A -ModulePath module: @{ physical = the file its identity names (Get-PhysicalPath); text = its bytes }.
+    $full = (Resolve-Path -LiteralPath $Path).Path
+    $physical = Get-PhysicalPath $full
+    if ($null -eq $physical) { $physical = [IO.Path]::GetFullPath($full) }
+    return [pscustomobject]@{ physical = $physical; text = [IO.File]::ReadAllText($full) }
+}
+
 $moduleTexts = New-ModuleMap
 $moduleFullPaths = New-ModuleMap
 $moduleAsts = New-ModuleMap
@@ -4145,17 +4168,16 @@ $moduleParseErrors = [System.Collections.Generic.List[object]]::new()
 $modulePhysicalPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($modulePath in $ModulePath) {
     $key = Get-RepoRelativePath $modulePath
-    $full = (Resolve-Path -LiteralPath $modulePath).Path
     # r10 (sol r9 pass 10 A1): a module is the FILE: a second spelling of one already read (A.psm1 and a.psm1 on a case-insensitive
     # directory) is that module again, not a second one that makes every default call and every name it defines ambiguous.
-    $physical = Get-PhysicalPath $full
-    if ($null -eq $physical) { $physical = [IO.Path]::GetFullPath($full) }
+    $moduleFile = Read-ModuleFile $modulePath
+    $physical = $moduleFile.physical
     if (-not $modulePhysicalPaths.Add($physical)) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
     # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full
     # on-disk path instead of overwriting the first module's text, path and tree.
     if ($moduleTexts.Contains($key)) { $key = $physical -replace '\\', '/' }
-    $moduleTexts[$key] = [IO.File]::ReadAllText($full)
+    $moduleTexts[$key] = $moduleFile.text
     $moduleFullPaths[$key] = $physical
     # r9 rule 1: a generator imports these modules, and their top-level code runs in its session, so a reference to
     # $PSDefaultParameterValues in one rebinds an extractor call as one in the generator does.
