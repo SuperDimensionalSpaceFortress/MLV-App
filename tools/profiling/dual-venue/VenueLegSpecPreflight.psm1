@@ -66,6 +66,7 @@ public static class VenueLegSpecNative {
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, long monoEndTimestamp, out byte[] bytes, out string error, out string identity, out bool byWall) {
         bytes = null; error = null; identity = null; byWall = false;
         if (Past(notAfterTicks)) { byWall = true; return 2; }
+        PauseBetweenEntrySamples();
         if (timeoutMs <= 0 || MonoPast(monoEndTimestamp)) { return 2; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
@@ -118,6 +119,15 @@ public static class VenueLegSpecNative {
     public static int TestSpecOpens;
     // r10 (adversary 48f3d56a A1): offline test seam only, 0 in production (Bound.PauseAfterGiveUpLatch)
     public static int TestAfterLatchPauseMs;
+    // r11 (adversary 48f3d56a A5): offline test seam only, 0 in production: the next ReadWithin entry pauses this long between its two clock samples, once, so
+    // test_venue_chain_runner.py can deschedule the caller where the adversary did (after one clock was read and before the other)
+    public static int TestEntrySamplePauseMs;
+    static void PauseBetweenEntrySamples() {
+        if (TestEntrySamplePauseMs > 0) {
+            int pause = System.Threading.Interlocked.Exchange(ref TestEntrySamplePauseMs, 0);
+            if (pause > 0) { System.Threading.Thread.Sleep(pause); }
+        }
+    }
     public static int BoundLeftMs(long capMs, long elapsedMs, long notAfterTicks, long nowTicks, long monoEnd, long monoNow, long monoFrequency, out bool wallSeen) {
         wallSeen = notAfterTicks > 0 && nowTicks >= notAfterTicks;
         if (wallSeen || elapsedMs >= capMs || (monoEnd > 0 && monoNow >= monoEnd)) { return 0; }

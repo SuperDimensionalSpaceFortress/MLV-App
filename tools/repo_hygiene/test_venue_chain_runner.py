@@ -2651,6 +2651,100 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 else:
                     self.assertEqual((rc, opens), (0, 1), "an unpaused read did not read the file once")
 
+    def test_vpgvp1_r11_48f3d56a_a5_an_entry_timeout_the_wall_end_stopped_is_labelled_the_wall_ends(self) -> None:
+        """adversary pass 48f3d56a A5 (introduced): ReadWithin's entry judged the wall end first and the monotonic end second, so a caller descheduled between the two
+        (the wall end passed meanwhile) returned the early TIMEOUT with byWall=false from the stale wall sample, and the generator load reported the cap (chain exit 2)
+        instead of the deadline (exit 3). The entry now takes ONE reading of each clock, the wall clock LAST, judged by BoundLeftMs. The pause is the native offline seam
+        TestEntrySamplePauseMs (one pause on the caller's thread between the entry's two clock samples; 0 in production). Swept: the pause 0, 300, 600 ms x (wall end
+        100 ms, monotonic end 150 ms) and (wall end 200 ms, monotonic end 250 ms), cap 30 s: a pause past both ends is TIMEOUT labelled the wall end's. Controls, pause
+        300 ms: the wall end 10 s away (only the monotonic end passed: labelled NOT the wall's), and the monotonic end 10 s away (the wall's)."""
+        p = self.case / "r11-48f3d56a-a5.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, wall_ms, wall_ms + 50) for wall_ms in (100, 200) for pause in (0, 300, 600)] + [(300, 10000, 150), (300, 100, 10000)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); $f = [Diagnostics.Stopwatch]::Frequency; "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {wall}, {mono})" for pause, wall, mono in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestEntrySamplePauseMs = [int]$row[0]; "
+                "$na = [DateTime]::UtcNow.AddMilliseconds([int]$row[1]).Ticks; $me = [Diagnostics.Stopwatch]::GetTimestamp() + [long]($f * [int]$row[2] / 1000.0); "
+                f"$rc = $T::ReadWithin('{p}', 0, 30000, $na, $me, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestEntrySamplePauseMs = 0; $o.Add(@($rc, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, wall_ms, mono_ms), (rc, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, wall_end_ms=wall_ms, mono_end_ms=mono_ms):
+                if pause >= min(wall_ms, mono_ms) + 100:
+                    self.assertEqual(rc, 2, "a read whose caller was paused past an end was not a timeout")
+                    if wall_ms <= pause - 100:
+                        self.assertTrue(wall, "a TIMEOUT the wall end stopped was labelled by the stale wall sample (the cap's)")
+                    else:
+                        self.assertFalse(wall, "a TIMEOUT only the monotonic end stopped was labelled the wall end's")
+
+    def test_vpgvp1_r11_48f3d56a_a6_no_parse_or_hash_starts_after_the_room_is_spent(self) -> None:
+        """adversary pass 48f3d56a A6 (introduced; lineage e18544ba A5): a cold load whose caller was suspended after a read answered OK parsed and hashed that file
+        with its room already spent, and caught it only after the work (the late room check). The room is now judged BEFORE the parse or hash of every file read. Swept
+        on the load's fake clock (the first read advances it by the suspension): 0, 20, 30.5, 60 s under a 30 s cap with no deadline, and 0, 5, 10.5, 11 s with the
+        caller's end 12 s away (10 s of room after its 2 s reserve): at or past the room the timeout (deadline when that end was nearer) with NO parse or hash; under it
+        the load answers."""
+        rows = [(s, None) for s in (0.0, 20.0, 30.5, 60.0)] + [(s, 12.0) for s in (0.0, 5.0, 10.5, 11.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({s!r}, {'$null' if na is None else repr(na)})" for s, na in rows) + ")) { "
+                "$s = & $m { param($susp, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp; reads = 0; work = 0 }; $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
+                "$global:FCo = @{ read = ${function:Read-VenueLegSpecBytesWithin}; parse = ${function:ConvertTo-VenueGeneratorContract}; sha = ${function:Get-VenueLegSpecSha256} }; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "$res = & $global:FCo.read -Path $Path -BoundSec 30 -MonoEndTimestamp 0; "
+                "if ($global:FC.reads -eq 0) { $global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp) }; $global:FC.reads++; $res }; "
+                "Set-Item function:script:ConvertTo-VenueGeneratorContract { param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes) $global:FC.work++; & $global:FCo.parse -Path $Path -Bytes $Bytes }; "
+                "Set-Item function:script:Get-VenueLegSpecSha256 { param([AllowEmptyCollection()][byte[]]$Bytes) $global:FC.work++; & $global:FCo.sha -Bytes $Bytes }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $global:FCo.read; Set-Item function:script:ConvertTo-VenueGeneratorContract $global:FCo.parse; "
+                "Set-Item function:script:Get-VenueLegSpecSha256 $global:FCo.sha; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline; work = [int]$global:FC.work } } $row[0] $row[1]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (susp, na), res in zip(rows, got):
+            room = 30.0 if na is None else min(30.0, na - 2.0)
+            with self.subTest(suspended=susp, end=na):
+                if susp >= room:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertEqual(res["work"], 0, f"a file was parsed or hashed after the room was spent: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreater(res["work"], 0, res)
+
+    def test_vpgvp1_r11_48f3d56a_a6_no_lift_starts_after_the_room_is_spent(self) -> None:
+        """adversary pass 48f3d56a A6, its lift variant (introduced): with every file kept and a lift NOT kept (the shared lift for playback; the export budget's lift
+        for export), a caller suspended before the lift, or a call with -ReadBoundSec 0, lifted the length gate's or the module's constants with its room already spent.
+        The room is now judged before each lift. Swept on the load's fake clock (every reading after the entry's is the suspension later): 0, 29.9, 30.5, 60 s under a
+        30 s cap, plus -ReadBoundSec 0 unsuspended, for both kinds: at or past the room the timeout with NO constant lifted; under it the load answers."""
+        rows = [(kind, s, 30) for kind in ("playback", "export") for s in (0.0, 29.9, 30.5, 60.0)] + [("playback", 0.0, 0), ("export", 0.0, 0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@('{k}', {s!r}, {c})" for k, s, c in rows) + ")) { "
+                "$s = & $m { param($kind, $susp, $cap) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$p = Get-VenueGeneratorContractSet -Kind $kind -ReadBoundSec 30; if ($p.error) { throw ('prime failed: ' + $p.error) }; "
+                "if ($kind -ceq 'export') { $script:VenueGeneratorExportLifted = $null } else { $script:VenueGeneratorLifted = $null }; "
+                "$global:FC = @{ n = 0; susp = [double]$susp; consts = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { $global:FC.n++; if ($global:FC.n -gt 1) { [double]$global:FC.susp } else { 0.0 } }; utcNow = { [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) } }; "
+                "$global:FCo = @{ const = ${function:Get-VenueConstantAstValue} }; "
+                "Set-Item function:script:Get-VenueConstantAstValue { param([System.Management.Automation.Language.Ast]$Ast) $global:FC.consts++; & $global:FCo.const -Ast $Ast }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind $kind -ReadBoundSec ([double]$cap) } "
+                "finally { Set-Item function:script:Get-VenueConstantAstValue $global:FCo.const;$script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; consts = [int]$global:FC.consts } } $row[0] $row[1] $row[2]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (kind, susp, cap), res in zip(rows, got):
+            with self.subTest(kind=kind, suspended=susp, cap=cap):
+                if susp >= cap:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertEqual(res["consts"], 0, f"a lift ran after the room was spent: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreater(res["consts"], 0, res)
+
     R10_A2_TWO_RUNSPACES_PS = r"""
 param([string]$Src, [string]$Mod, [string]$ModB, [string]$Spec, [string]$Out)
 $ErrorActionPreference = 'Stop'
