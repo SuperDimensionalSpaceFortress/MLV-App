@@ -17,10 +17,10 @@ import zlib
 from pathlib import Path
 
 if __package__:
-    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
+    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_no_reparse, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
     from .gpu_fixture import recipe_for
 else:
-    from gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
+    from gpu_export_check import CLIP_HASH, check_tags, digest, read_no_reparse, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
     from gpu_fixture import recipe_for
 
 HOSTS = ('ultra-magnus', 'bachelor')
@@ -109,15 +109,25 @@ def profile_ok(p, gpu, sha, compressed, max_ms=None):
             'stage exceeds frame total')
 
 
+def _read_safe_bytes(root, target):
+    _reject_reparse_point(root, target)
+    raw = read_no_reparse(target, label='state')
+    _reject_reparse_point(root, target)
+    return raw
+
+
+def _read_safe_text(root, target, encoding='utf-8'):
+    return _read_safe_bytes(root, target).decode(encoding)
+
+
 def _read_verified(path, expected_sha256):
-    raw = path.read_bytes()
+    raw = read_no_reparse(path, label='evidence')
     require(hashlib.sha256(raw).hexdigest() == expected_sha256, f'changed evidence: {path.name}')
     return raw
 
 
 def fixture(folder, binding, attempt=None):
-    _reject_reparse_point(folder, folder / 'matrix.json')
-    data = json.loads((folder / 'matrix.json').read_text())
+    data = json.loads(_read_safe_text(folder, folder / 'matrix.json'))
     expected_id = dict(source=binding['source'], exe=binding['exe'],
                        dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper())
     actual_id = dict(data['identity'])
@@ -273,7 +283,7 @@ def vectors_digest(vectors):
     require(bool(files), 'empty vectors directory')
     for p in files:
         rel = p.relative_to(root).as_posix().encode('utf-8')
-        h.update(rel + b'\0' + p.read_bytes() + b'\0')
+        h.update(rel + b'\0' + _read_safe_bytes(root, p) + b'\0')
     return h.hexdigest()
 
 
@@ -369,10 +379,8 @@ def _is_occupied_dir(folder):
 def check_modules(folder, binding, plan, row):
     # Called only after check_preview has limited scale and mode to the known grid.
     prefix = folder / f"preview-{row['scale']}-{row['mode']}"
-    _reject_reparse_point(folder, prefix.with_suffix('.modules.json'))
-    _reject_reparse_point(folder, prefix.with_suffix('.receipt.json'))
-    modules = json.loads(prefix.with_suffix('.modules.json').read_text(encoding='utf-8-sig'))
-    gui = json.loads(prefix.with_suffix('.receipt.json').read_text(encoding='utf-8-sig'))
+    modules = json.loads(_read_safe_text(folder, prefix.with_suffix('.modules.json'), encoding='utf-8-sig'))
+    gui = json.loads(_read_safe_text(folder, prefix.with_suffix('.receipt.json'), encoding='utf-8-sig'))
     process = gui['process']
     app = gui['inputBindings']['executable']
     start, seen, end = (_parse_utc(s)
@@ -415,8 +423,7 @@ def check_modules(folder, binding, plan, row):
         if isinstance(capture.get('outputPath'), str) and capture['outputPath']:
             out_path = Path(capture['outputPath'])
             require(out_path.is_file(), 'missing preview screenshot file')
-            _reject_reparse_point(folder if folder in out_path.parents else out_path, out_path)
-            raw_png = out_path.read_bytes()
+            raw_png = _read_safe_bytes(folder if folder in out_path.parents else out_path, out_path)
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
@@ -496,10 +503,8 @@ def check_modules(folder, binding, plan, row):
 def build_identity(plan, folder, archive):
     """Read the compiler and CUDA builder receipts independently of the run."""
     app, pair = folder / 'build-manifest.json', folder / 'recon-manifest.json'
-    _reject_reparse_point(folder, app)
-    _reject_reparse_point(folder, pair)
-    build = json.loads(app.read_text(encoding='utf-8-sig'))
-    cuda = json.loads(pair.read_text(encoding='utf-8-sig'))
+    build = json.loads(_read_safe_text(folder, app, encoding='utf-8-sig'))
+    cuda = json.loads(_read_safe_text(folder, pair, encoding='utf-8-sig'))
     source = plan['source']
     describe = build.get('describe')
     require(re.fullmatch('[a-f0-9]{40}', source) and plan['host'] in HOSTS and
@@ -526,8 +531,7 @@ def build_identity(plan, folder, archive):
 
 
 def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
-    _reject_reparse_point(folder, folder / 'request.json')
-    plan = json.loads((folder / 'request.json').read_text())
+    plan = json.loads(_read_safe_text(folder, folder / 'request.json'))
     binding = build_identity(plan, folder, archive.lower())
     require(digest(exe) == binding['exe'] and digest(dll) == binding['dll'], 'staged binary mismatch')
     require(digest(dll.with_name('igpu_amaze_debayer_cuda.dll')) == binding['debayer'], 'staged debayer mismatch')
@@ -538,10 +542,10 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
         binding.update(harness=digest(harness), oracle=digest(oracle))
         if vectors is not None:
             binding['vectors'] = vectors_digest(vectors)
-    require(stamp in exe.read_bytes(), 'missing clean stamp')
+    require(stamp in read_no_reparse(exe, label='exe'), 'missing clean stamp')
     path = folder / 'binding.json'
     if path.exists():
-        require(json.loads(path.read_text()) == binding, 'binding already exists with other evidence')
+        require(json.loads(_read_safe_text(folder, path)) == binding, 'binding already exists with other evidence')
         return
     require(not (folder / 'result.json').exists(), 'late binding')
     _write_xb_pinned(path, (json.dumps(binding, indent=2) + '\n').encode('utf-8'), root=folder)
@@ -565,9 +569,9 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     _reject_reparse_point(vectors, vectors)
     folder, dll, harness, oracle, vectors = (p.resolve(strict=True)
                                              for p in (folder, dll, harness, oracle, vectors))
-    plan = json.loads((folder / 'request.json').read_text())
+    plan = json.loads(_read_safe_text(folder, folder / 'request.json'))
     require(platform.node().lower() == plan['host'] in HOSTS, 'wrong mesh host')
-    binding = json.loads((folder / 'binding.json').read_text())
+    binding = json.loads(_read_safe_text(folder, folder / 'binding.json'))
     identity = build_identity(plan, folder, binding['archive'])
     require('mesh' in plan['cases'] and all(binding[k] == v for k, v in identity.items()), 'mesh binding')
     vec_sha = vectors_digest(vectors)
@@ -620,7 +624,7 @@ def assess(plan, folder, read_only=False):
         if any(time.time() - marker.stat().st_mtime > 86400 for marker in folder.glob('GPU-BENCH-*.sent')):
             return 'reconcile', 'no terminal receipt after 24 hours'
         return 'pending', 'no terminal receipt'
-    result = json.loads(terminal.read_text())
+    result = json.loads(_read_safe_text(folder, terminal))
     require(_is_strict_int(result.get('attempt'))
             and all(result[k] == plan[k] for k in ('source', 'host', 'attempt', 'cases')), 'wrong request')
     status = result['status']
@@ -630,7 +634,7 @@ def assess(plan, folder, read_only=False):
     # Check the venue's termination record before choosing any retry or repair.
     baseline = folder / 'venue-baseline.json'
     if baseline.exists():
-        summary = json.loads(baseline.read_text(encoding='utf-8-sig'))
+        summary = json.loads(_read_safe_text(folder, baseline, encoding='utf-8-sig'))
         require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
                 summary['venue'].lower() == plan['host'], 'wrong venue baseline')
         if summary.get('sourceCommit') is not None:
@@ -712,8 +716,7 @@ def assess(plan, folder, read_only=False):
                 _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0, 'invalid baseline')
         if not summary['measuredRows']:
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
-    _reject_reparse_point(folder, folder / 'binding.json')
-    binding = json.loads((folder / 'binding.json').read_text())
+    binding = json.loads(_read_safe_text(folder, folder / 'binding.json'))
     identity = build_identity(plan, folder, binding['archive'])
     require(all(binding[k] == v for k, v in identity.items()) and
             all(binding[k] == result[k] for k in ('exe', 'dll')),
@@ -722,20 +725,17 @@ def assess(plan, folder, read_only=False):
         expected = mesh_identity(folder, binding, plan)
         for name, check in (('mesh', check_mesh), ('oracles', check_oracles)):
             log_path = folder / (name + '.log')
-            _reject_reparse_point(folder, log_path)
-            data = log_path.read_bytes()
+            data = _read_safe_bytes(folder, log_path)
             expected[name] = hashlib.sha256(data).hexdigest()
             check(data.decode('utf-8-sig').replace('\r\n', '\n'))
-        _reject_reparse_point(folder, folder / 'mesh-run.json')
-        record = json.loads((folder / 'mesh-run.json').read_text())
+        record = json.loads(_read_safe_text(folder, folder / 'mesh-run.json'))
         require(_is_strict_int(record.get('attempt')) and record == expected, 'mesh provenance mismatch')
     if 'export' in plan['cases']:
         fixture(folder, binding, attempt=plan['attempt'])
         if 'long' in binding:
             pins = dict(binding['long'], source=plan['source'], host=plan['host'])
             pins.update({'MLVApp.exe': binding['exe'], 'igpu_recon_cuda.dll': binding['dll']})
-            _reject_reparse_point(folder, folder / 'long.log')
-            timings = verify_export((folder / 'long.log').read_text(), pins)
+            timings = verify_export(_read_safe_text(folder, folder / 'long.log'), pins)
             if not read_only:
                 publish(folder / 'timings.json', timings)
     if 'preview' in plan['cases']:
@@ -853,12 +853,11 @@ def scan(state, repo, before, head):
         if plan['cases']:
             _reject_reparse_point(state, path)
             if path.exists():
-                previous = json.loads(path.read_text())
+                previous = json.loads(_read_safe_text(state, path))
                 require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
                 ref = state / 'approved' / host / 'preview-reference.json'
                 if 'preview' in previous.get('cases', []) and (ref.is_file() or ref.is_symlink()):
-                    _reject_reparse_point(state, ref)
-                    ref_bytes = ref.read_bytes()
+                    ref_bytes = _read_safe_bytes(state, ref)
                     ref_sha = hashlib.sha256(ref_bytes).hexdigest()
                     require(previous.get('reference_sha256') == ref_sha, 'changed approved preview reference pin')
                     copy = path.parent / ref.name
@@ -870,13 +869,12 @@ def scan(state, repo, before, head):
                 # approved reference at planning time, before any worker is dispatched.
                 ref = state / 'approved' / host / 'preview-reference.json'
                 if 'preview' in plan['cases'] and (ref.is_file() or ref.is_symlink()):
-                    _reject_reparse_point(state, ref)
+                    ref_bytes = _read_safe_bytes(state, ref)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     copy = path.parent / ref.name
                     _reject_reparse_point(state, copy)
-                    ref_bytes = ref.read_bytes()
                     if copy.exists():
-                        if copy.read_bytes() != ref_bytes:
+                        if _read_safe_bytes(state, copy) != ref_bytes:
                             raise ValueError('existing reference target: ' + str(copy))
                     else:
                         _write_xb_pinned(copy, ref_bytes, root=state)
@@ -898,7 +896,7 @@ def check_bench_admission(request, expected_hash, card, state=None):
     state_root = Path(state) if state is not None else (request.parents[3] if len(request.parents) >= 4 else None)
     require(state_root is not None, 'wrong bench request')
     _reject_reparse_point(state_root, request)
-    data = request.read_bytes()
+    data = _read_safe_bytes(state_root, request)
     require(hashlib.sha256(data).hexdigest() == expected_hash, 'bench request changed')
     plan = json.loads(data)
     sha, host, attempt = plan['source'], plan['host'], plan['attempt']
@@ -917,15 +915,14 @@ def check_bench_admission(request, expected_hash, card, state=None):
         _reject_reparse_point(state_root, current / 'result.json')
         _reject_reparse_point(state_root, current / 'venue-baseline.json')
         prior = dict(plan, attempt=ordinal)
-        require(json.loads(req_path.read_text()) == prior, 'bench plan changed')
+        require(json.loads(_read_safe_text(state_root, req_path)) == prior, 'bench plan changed')
         if plan.get('reference_sha256'):
             _reject_reparse_point(state_root, ref_path)
             require(digest(ref_path) == plan['reference_sha256'],
                     'bench reference changed')
         expected = 'retry' if ordinal < attempt else 'pending'
         if assessment.exists() or assessment.is_symlink():
-            _reject_reparse_point(state_root, assessment)
-            require(json.loads(assessment.read_text())['status'] == expected, 'bench assessment changed')
+            require(json.loads(_read_safe_text(state_root, assessment))['status'] == expected, 'bench assessment changed')
         require(decision(prior, current, read_only=True)[0] == expected, 'bench history requires reconciliation')
 
 
@@ -937,18 +934,16 @@ def prepare_retry(folder, plan, state=None):
     following = dict(plan, attempt=plan['attempt'] + 1)
     queued = request.exists()
     if queued:
-        _reject_reparse_point(state, request)
-        require(json.loads(request.read_text()) == following, 'different queued retry')
+        require(json.loads(_read_safe_text(state, request)) == following, 'different queued retry')
     if plan.get('reference_sha256'):
         ref = folder / 'preview-reference.json'
-        _reject_reparse_point(state, ref)
         # Hash the exact bytes transferred. Do not reopen a mutable source.
-        data = ref.read_bytes()
+        data = _read_safe_bytes(state, ref)
         require(hashlib.sha256(data).hexdigest() == plan['reference_sha256'], 'changed retry reference')
         target = successor / ref.name
         _reject_reparse_point(state, target)
         if queued or target.exists():
-            require(target.read_bytes() == data, 'changed queued reference')
+            require(_read_safe_bytes(state, target) == data, 'changed queued reference')
         else:
             _write_xb_pinned(target, data, root=state)
     if not queued:
@@ -966,7 +961,7 @@ def work(state):
         except (OSError, ValueError):
             continue
         try:
-            plan = json.loads(path.read_text())
+            plan = json.loads(_read_safe_text(state, path))
             sha, host, attempt = plan['source'], plan['host'], plan['attempt']
             require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and _is_strict_int(attempt) and attempt in (1, 2, 3)
                     and folder == state / sha / host / str(attempt) and _valid_cases(plan.get('cases')), 'bad queue record')

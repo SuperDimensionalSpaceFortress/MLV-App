@@ -29,11 +29,28 @@ def reject_reparse_ancestors(path, label='path'):
     return abs_path
 
 
-def digest(path):
+def read_no_reparse(path, label='path'):
+    """Read file bytes without following symlinks or junctions, verifying handle identity after open."""
     p = Path(path)
-    reject_reparse_ancestors(p, label='digest')
-    with p.open('rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+    abs_p = reject_reparse_ancestors(p, label=label)
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(abs_p, flags)
+    try:
+        st_fd = os.fstat(fd)
+        st_lstat = os.lstat(abs_p)
+        if getattr(st_lstat, 'st_file_attributes', 0) & 0x400:
+            raise ValueError(f'reparse point under {label}: {abs_p}')
+        if (st_fd.st_dev, st_fd.st_ino) != (st_lstat.st_dev, st_lstat.st_ino):
+            raise ValueError(f'reparse point race under {label}: {abs_p}')
+        reject_reparse_ancestors(abs_p, label=label)
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def digest(path):
+    return hashlib.sha256(read_no_reparse(path, label='digest')).hexdigest()
 
 
 def saved_curve_check(data, candidate, reference):
@@ -328,10 +345,8 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
 
 
 def read_tags_and_digest(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
-    """Read tags and compute SHA-256 from one atomic in-memory read of a DNG."""
-    p = Path(path)
-    reject_reparse_ancestors(p, label='dng')
-    raw = p.read_bytes()
+    """Read tags and compute SHA-256 from one atomic no-reparse read of a DNG."""
+    raw = read_no_reparse(path, label='dng')
     return (
         read_tags(
             raw,
