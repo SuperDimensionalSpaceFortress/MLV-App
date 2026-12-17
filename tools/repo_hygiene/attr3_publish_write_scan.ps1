@@ -267,14 +267,32 @@ $script:childPositions = [System.Collections.Generic.Dictionary[object, object]]
 
 function Get-ChildPosition($List, $Node) {
     # The index of $Node in the AST collection $List (PipelineElements, CommandElements), -1 when it is not there.
-    $script:scanCost.positionWork += $List.Count
-    return $List.IndexOf($Node)
+    # r12 (sol r11 pass 13 A3 class): read from an index of $List built once (by reference), so n nodes of one list that each ask for their
+    # position cost n, not the n(n+1)/2 entries n IndexOf scans read.
+    $script:scanCost.positionWork++
+    $index = $null
+    if (-not $script:childPositions.TryGetValue($List, [ref]$index)) {
+        $index = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        for ($i = 0; $i -lt $List.Count; $i++) { $script:scanCost.positionWork++; if (-not $index.ContainsKey($List[$i])) { $index[$List[$i]] = $i } }
+        $script:childPositions[$List] = $index
+    }
+    $at = -1
+    if ($index.TryGetValue($Node, [ref]$at)) { return $at }
+    return -1
 }
 
 function Test-IfClauseCondition($If, $Node) {
     # True when $Node is the condition of one of $If's if / elseif clauses.
-    foreach ($clause in $If.Clauses) { $script:scanCost.positionWork++; if ([object]::ReferenceEquals($clause.Item1, $Node)) { return $true } }
-    return $false
+    # r12 (sol r11 pass 13 A3): the conditions are one set per if statement, built once, so n carriers in n clauses of one statement cost
+    # n, not the n(n+1)/2 comparisons a clause search per carrier made.
+    $script:scanCost.positionWork++
+    $conditions = $null
+    if (-not $script:childPositions.TryGetValue($If, [ref]$conditions)) {
+        $conditions = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        foreach ($clause in $If.Clauses) { $script:scanCost.positionWork++; [void]$conditions.Add($clause.Item1) }
+        $script:childPositions[$If] = $conditions
+    }
+    return $conditions.Contains($Node)
 }
 # r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
 $script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -1015,6 +1033,7 @@ $script:aliasContexts = [System.Collections.Generic.Dictionary[object, object]]:
 $script:aliasClosureLimit = 32
 $script:aliasClosureOverflow = $false
 # r11 pass 13 A5: the most infix wildcard patterns (Get-RouteBucketNodes) one name's route proof may read; past it the route is unreadable.
+# r12 pass 14 A3: the head and tail wildcard patterns count toward it too.
 $script:routeInfixLimit = 64
 $script:routeInfixOverflow = $false
 $script:importedAliases = @{ map = @{}; wildcard = [System.Collections.Generic.List[string]]::new(); problem = '' }
@@ -1103,6 +1122,9 @@ function Resolve-CommandNames([string]$Name, $Map, $Wildcard) {
         if ($found.Count -gt $script:aliasClosureLimit) { $script:aliasClosureOverflow = $true; return }
         $queue.Enqueue($bare) }
     . $add $Name
+    # r12 (sol r11 pass 14 A1, A2): the wildcard list holds distinct canonical names (Get-AliasDefinitions), so one longer than the limit
+    # is a closure past it, refused before a single target is read.
+    if ((Get-AliasTargetSetSize $Wildcard) -gt $script:aliasClosureLimit) { $script:scanCost.aliasWork++; $script:aliasClosureOverflow = $true; return @($found) }
     foreach ($target in @($Wildcard)) {
         $script:scanCost.aliasWork++
         . $add $target
@@ -1236,7 +1258,17 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
         $map = @{}
         foreach ($key in @($InitialMap.Keys)) { $script:scanCost.aliasWork++; $map[$key] = New-AliasTargetSet $InitialMap[$key] }
     }
-    $wildcard = [System.Collections.Generic.List[string]]::new([string[]]@($InitialWildcard | Where-Object { $_ }))
+    # r12 (sol r11 pass 14 A1, A2): every alias target is stored as the canonical command name it runs as (Get-BareCommandName, the name
+    # Resolve-CommandNames compares), so 33 case spellings of get-date are one target, and the wildcard list holds each name once: n
+    # `Set-Alias -Name $n -Value Get-Date` lines add one target, not n that every later resolution walks again.
+    $wildcard = [System.Collections.Generic.List[string]]::new()
+    $wildcardSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($initialTarget in @($InitialWildcard)) {
+        $script:scanCost.aliasWork++
+        if (-not $initialTarget) { continue }
+        $canonical = Get-BareCommandName ([string]$initialTarget)
+        if ($wildcardSeen.Add($canonical)) { $wildcard.Add($canonical) }
+    }
     $problems = [System.Collections.Generic.List[string]]::new()
     # r2 (r1 pass 3 A8): an alias command is recognised through the -Prefix values too (`Import-Module ... -Prefix Review; Set-ReviewAlias`),
     # the tree's own (read with the map so far) and, once the modules' aliases are read, every -ModulePath module's.
@@ -1254,7 +1286,12 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
     }
     $addAlias = {
         param([string]$AliasName, [string]$Target)
-        if ([string]::IsNullOrEmpty($AliasName) -or $AliasName -match '[*?\[\]]') { $wildcard.Add($Target); return }
+        $Target = Get-BareCommandName $Target
+        if ([string]::IsNullOrEmpty($AliasName) -or $AliasName -match '[*?\[\]]') {
+            $script:scanCost.aliasWork++
+            if ($wildcardSeen.Add($Target)) { $wildcard.Add($Target) }
+            return
+        }
         $key = Get-BareCommandName $AliasName
         $entries = if ($map -is [hashtable]) { $map } else { $map.own }
         # r10 (sol r10 pass 11 A6): an overlay's own entry holds only the targets THIS tree adds (Get-AliasMapTargets reads the imported
@@ -2649,6 +2686,12 @@ function Get-RouteCandidates($Root) {
     $renameCommands = @('rename-item', 'rni', 'ren', 'move-item', 'mi', 'move', 'mv', 'copy-item', 'cpi', 'copy', 'cp')
     $infixPending = [System.Collections.Generic.List[object]]::new()
     $infixShare = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
+    # r12 (sol r11 pass 14 A3): head and tail patterns are filed after the walk too, like the infix ones: a pattern with both a literal
+    # head and a literal tail ('variable:q*Z') matches only names that start with the head AND end with the tail, so it is filed under the
+    # one the fewer patterns share. n copies of 'q*Z' next to n names q<i> no longer cost every name the whole q bucket.
+    $affixPending = [System.Collections.Generic.List[object]]::new()
+    $headShare = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
+    $tailShare = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($n in @($Root.FindAll({ param($x) $true }, $true))) {
         $candidate = $false
         $bucketKeys = $null
@@ -2690,7 +2733,11 @@ function Get-RouteCandidates($Root) {
                 # r8 (sol r7 P9-A5): a tail of printable ASCII whose only wildcards are '*' and '?' (no class, escape or computed part) after a
                 # literal head matches exactly the names that start with that head, so it is filed under the head (byPrefix) and a name reads
                 # it only when the name starts with the head. A tail that starts with a wildcard has no head and stays general.
-                elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '^([^*?]+)[*?]') { $prefixKey = $Matches[1] }
+                elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '^([^*?]+)[*?]') {
+                    $prefixKey = $Matches[1]
+                    # r12 pass 14 A3: its literal tail, when it ends with one, is the other key it may be filed under.
+                    if ($tail -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
+                }
                 # r10 (sol r9 pass 10 A3): a tail that STARTS with a wildcard but ends with a literal run ('variable:*z0001') matches exactly
                 # names that end with that run (a '?' only narrows it), so it is filed under the run (bySuffix) and a name reads it only
                 # when the name ends with it. Only a pattern with neither a literal head nor a literal tail ('*z*', '*') stays general.
@@ -2722,17 +2769,11 @@ function Get-RouteCandidates($Root) {
         if (-not $candidate) { continue }
         $census.order[$n] = $census.nodes.Count
         $census.nodes.Add($n)
-        if ($null -ne $prefixKey) {
-            if (-not $census.byPrefix.ContainsKey($prefixKey)) { $census.byPrefix[$prefixKey] = [System.Collections.Generic.List[object]]::new() }
-            $census.byPrefix[$prefixKey].Add($n)
-            if ($prefixKey.Length -gt $census.maxPrefix) { $census.maxPrefix = $prefixKey.Length }
-            Add-RouteTrieBucket $census.headTrie $prefixKey $census.byPrefix[$prefixKey] $false
-            continue
-        }
-        if ($null -ne $suffixKey) {
-            if (-not $census.bySuffix.ContainsKey($suffixKey)) { $census.bySuffix[$suffixKey] = [System.Collections.Generic.List[object]]::new() }
-            $census.bySuffix[$suffixKey].Add($n)
-            Add-RouteTrieBucket $census.tailTrie $suffixKey $census.bySuffix[$suffixKey] $true
+        if ($null -ne $prefixKey -or $null -ne $suffixKey) {
+            $affixPending.Add(@($n, $prefixKey, $suffixKey))
+            $script:scanCost.routeChars++
+            if ($null -ne $prefixKey) { $headShare[$prefixKey] = 1 + $(if ($headShare.ContainsKey($prefixKey)) { $headShare[$prefixKey] } else { 0 }) }
+            if ($null -ne $suffixKey) { $tailShare[$suffixKey] = 1 + $(if ($tailShare.ContainsKey($suffixKey)) { $tailShare[$suffixKey] } else { 0 }) }
             continue
         }
         if ($null -ne $infixKey) {
@@ -2746,6 +2787,28 @@ function Get-RouteCandidates($Root) {
             $bucket = $census.byName[$key]
             if ($bucket.Count -eq 0 -or -not [object]::ReferenceEquals($bucket[$bucket.Count - 1], $n)) { $bucket.Add($n) }
         }
+    }
+    # r12 pass 14 A3: each head or tail pattern is filed, in tree order, under its head (byPrefix) or its tail (bySuffix); one with both goes
+    # under the key the fewer patterns share (ties: the longer key, then the tail).
+    foreach ($pending in $affixPending) {
+        $script:scanCost.routeChars++
+        $node = $pending[0]; $head = $pending[1]; $tailRun = $pending[2]
+        $useTail = $null -eq $head -or ($null -ne $tailRun -and ($tailShare[$tailRun] -lt $headShare[$head] -or
+                   ($tailShare[$tailRun] -eq $headShare[$head] -and $tailRun.Length -ge $head.Length)))
+        if ($useTail) {
+            if (-not $census.bySuffix.ContainsKey($tailRun)) {
+                $census.bySuffix[$tailRun] = [System.Collections.Generic.List[object]]::new()
+                Add-RouteTrieBucket $census.tailTrie $tailRun $census.bySuffix[$tailRun] $true
+            }
+            $census.bySuffix[$tailRun].Add($node)
+            continue
+        }
+        if (-not $census.byPrefix.ContainsKey($head)) {
+            $census.byPrefix[$head] = [System.Collections.Generic.List[object]]::new()
+            Add-RouteTrieBucket $census.headTrie $head $census.byPrefix[$head] $false
+        }
+        $census.byPrefix[$head].Add($node)
+        if ($head.Length -gt $census.maxPrefix) { $census.maxPrefix = $head.Length }
     }
     # r11 pass 13 A5: each infix pattern is filed, in tree order, under the literal run the fewest patterns share (ties: the longest run).
     foreach ($pending in $infixPending) {
@@ -2868,6 +2931,10 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
     # character trie along the name, from its start for a head and from its end for a tail, that stops at the first character no key
     # continues with. Each step reads one character: a name of n characters next to a head of n characters costs n steps, not the
     # n(n+1)/2 characters the old probe by Substring(0, length) copied and hashed.
+    # r12 (sol r11 pass 14 A3): the head and tail buckets count toward the per-name limit the infix ones already had
+    # ($script:routeInfixLimit wildcard patterns in all); past it the name's route is unreadable (fails closed), so n patterns that share
+    # a head and miss every name cannot cost each of n names all n of them.
+    $patternRead = 0
     foreach ($walk in @(@{ trie = $Census.headTrie; reverse = $false }, @{ trie = $Census.tailTrie; reverse = $true })) {
         $node = $walk.trie
         for ($step = 0; $step -lt $Name.Length; $step++) {
@@ -2877,14 +2944,18 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
             $child = $null
             if (-not $node.next.TryGetValue([string][char]::ToUpperInvariant($Name[$at]), [ref]$child)) { break }
             $node = $child
-            if ($null -ne $node.bucket) { $lists.Add($node.bucket) }
+            if ($null -ne $node.bucket) {
+                $lists.Add($node.bucket)
+                $patternRead += $node.bucket.Count
+                if ($patternRead -gt $script:routeInfixLimit) { $script:routeInfixOverflow = $true; return $null }
+            }
         }
     }
     # r11 (sol r10 pass 11 A7, pass 12 A4): every infix key the name contains, by one Aho-Corasick walk along the name (fail links are
     # amortized over the walk). An out chain stops at the first key already reported, whose own chain was reported with it.
     $infix = $Census.infixTrie
     if ($infix.next.Count -gt 0) {
-        $infixRead = 0
+        $infixRead = $patternRead
         $state = $infix
         $reported = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
         for ($at = 0; $at -lt $Name.Length; $at++) {
@@ -3357,7 +3428,7 @@ function Get-S4Void {
     if ($asts.Count -eq 0) {
         $asts = @($ModulePath | ForEach-Object {
             $t = $null; $e = $null
-            [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText((Resolve-Path -LiteralPath $_).Path), [ref]$t, [ref]$e)
+            [System.Management.Automation.Language.Parser]::ParseInput((Read-ModuleFile $_).text, [ref]$t, [ref]$e)
         })
     }
     foreach ($moduleAst in $asts) {
@@ -4085,8 +4156,9 @@ function Invoke-Scan([string]$Source, [string]$Text, [string[]]$ModuleFunctions,
     }
 }
 
-# r10: a [string[]], so Invoke-Scan's [string[]] parameter receives this same object and Get-KnownCommandSet builds its set once per run.
-$moduleFunctions = [string[]]@($ModulePath | ForEach-Object { Get-ModuleFunctionNames $_ })
+# r12 (sol r11 pass 13 A8 sibling): built below, once the modules are read, from their PHYSICAL paths, so the function names come from the
+# same file the module's text and identity do, not from a second read through a link on the spelled path.
+$moduleFunctions = [string[]]@()
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path.TrimEnd('\') + '\'
 
@@ -4143,8 +4215,10 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {
         try { $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop } catch { return $null }
         if ($null -ne $item.LinkTarget) {
             if ($Hops -ge 32) { return $null }
+            # r12 (sol r11 pass 13 A9): ONE link per hop (its immediate target), so a chain of 33 links is 33 hops and binds nothing; the
+            # final target of the whole chain, charged as one hop, let any chain the file system can open through.
             $target = $null
-            try { $target = $item.ResolveLinkTarget($true) } catch { $target = $null }
+            try { $target = $item.ResolveLinkTarget($false) } catch { $target = $null }
             if ($null -eq $target) { return $null }
             $rest = @($components | Select-Object -Skip ($index + 1))
             return (Get-PhysicalPath ([IO.Path]::Combine([string[]](@($target.FullName) + $rest))) ($Hops + 1))
@@ -4155,10 +4229,12 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {
 
 function Read-ModuleFile([string]$Path) {
     # A -ModulePath module: @{ physical = the file its identity names (Get-PhysicalPath); text = its bytes }.
+    # r12 (sol r11 pass 13 A8): the bytes are read through the PHYSICAL path (every link already resolved), never through the spelling
+    # again: a junction on the spelled path retargeted between the two reads would hand one file's identity another file's body.
     $full = (Resolve-Path -LiteralPath $Path).Path
     $physical = Get-PhysicalPath $full
     if ($null -eq $physical) { $physical = [IO.Path]::GetFullPath($full) }
-    return [pscustomobject]@{ physical = $physical; text = [IO.File]::ReadAllText($full) }
+    return [pscustomobject]@{ physical = $physical; text = [IO.File]::ReadAllText($physical) }
 }
 
 $moduleTexts = New-ModuleMap
@@ -4193,6 +4269,8 @@ foreach ($modulePath in $ModulePath) {
 }
 # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1: the modules' -Prefix values (E5) and their AttrCudaModulePath bindings (S4) are read from these trees.
 $script:prefixModuleAsts = @($moduleAsts.Values)
+# r10: a [string[]], so Invoke-Scan's [string[]] parameter receives this same object and Get-KnownCommandSet builds its set once per run.
+$moduleFunctions = [string[]]@($moduleFullPaths.Values | ForEach-Object { Get-ModuleFunctionNames $_ })
 # r10: the aliases the modules' top-level code defines, read together until nothing is added (adversary A1: an alias of Set-Alias
 # one module defines can define the alias another module uses), so a chain across modules is followed like one inside a file.
 for ($pass = 0; $pass -lt 8; $pass++) {
@@ -4622,7 +4700,9 @@ if ($SpliceSource.Count -gt 0) {
         $before = $violations.Count
         $script:bodyMode = $true
         # r2 pass 4 A8: a body extracted from a .ps1 helper is parsed under that .ps1 name, as its module pass is (S2 holds in both).
-        $bodyFile = [string]$entry.module
+        # r12 (sol r11 pass 14 A4): by the module's PHYSICAL path, the name its module pass parsed it under, not the -ModulePath label: a
+        # .psm1 link to a .ps1 is that .ps1 in both phases, so one body never gets two S2 verdicts.
+        $bodyFile = [string]$moduleFullPaths[$entry.module]
         if ([IO.Path]::GetExtension($bodyFile) -ine '.ps1') { $bodyFile = '' }
         try { Invoke-Scan "$($entry.module)::$($entry.name)" ([string]$entry.body) $moduleFunctions -FunctionBody -FileName $bodyFile } finally { $script:bodyMode = $false }
         foreach ($finding in @($violations.GetRange($before, $violations.Count - $before))) {

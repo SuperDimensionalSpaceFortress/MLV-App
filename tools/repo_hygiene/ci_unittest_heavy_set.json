@@ -9,6 +9,7 @@
         "tools.repo_hygiene.test_attr3_spliced_body_scan.SplicedBodyScanOnRealSourcesTests",
         "tools.repo_hygiene.test_attr3_spliced_body_scan.SplicedBodyScanR10SoundnessTests",
         "tools.repo_hygiene.test_attr3_spliced_body_scan.SplicedBodyScanR11SoundnessTests",
+        "tools.repo_hygiene.test_attr3_spliced_body_scan.SplicedBodyScanR12SoundnessTests",
         "tools.repo_hygiene.test_attr3_spliced_body_scan.SplicedBodyScanR8SoundnessTests",
         "tools.repo_hygiene.test_bachelor_agent_deploy.DeployBachelorAgent",
         "tools.repo_hygiene.test_bachelor_agent_heavy_slot_gate.BachelorAgentHeavySlotGateUnit",
