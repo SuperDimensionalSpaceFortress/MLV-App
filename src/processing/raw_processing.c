@@ -735,27 +735,69 @@ int processingGetGamutCount(void)
 /* Easy way to deal with storing blurred images/stuff that takes ages to calculate */
 processing_buffer_t * new_image_buffer()
 {
-    processing_buffer_t * buffer = (processing_buffer_t *)calloc(sizeof(processing_buffer_t),1);
-    buffer->image = NULL;
-    return buffer;
+    return (processing_buffer_t *)calloc(1, sizeof(processing_buffer_t));
 }
-void buffer_set_size(processing_buffer_t * buffer, int width, int height)
+#ifdef MLV_TEST_MASK_ALLOCATION
+static MLV_PROCESSING_THREAD_LOCAL int mask_resize_failure_ordinal;
+void processingFailMaskResizeForTesting(int ordinal);
+void processingFailMaskResizeForTesting(int ordinal)
 {
-    /* Only if it is needed */
-    if (buffer->width != width || buffer->height != height)
-    {
-        buffer->width = width;
-        buffer->height = height;
-        if (buffer->image != NULL) free(buffer->image);
-        buffer->image = malloc(sizeof(uint16_t) * 3 * width * height);
-    }
+    mask_resize_failure_ordinal = ordinal;
 }
+#endif
+
+static int buffer_set_size(processing_buffer_t * buffer, int width, int height)
+{
+    if (!buffer || width <= 0 || height <= 0 || width > UINT16_MAX || height > UINT16_MAX
+        || (size_t)width > SIZE_MAX / (3u * sizeof(uint16_t)) / (size_t)height)
+        return 0;
+    if (buffer->image && buffer->width == width && buffer->height == height)
+        return 1;
+
+    uint16_t *image = NULL;
+#ifdef MLV_TEST_MASK_ALLOCATION
+    if (mask_resize_failure_ordinal <= 0 || --mask_resize_failure_ordinal != 0)
+#endif
+        image = malloc(sizeof(uint16_t) * 3u * width * height);
+    if (!image) return 0;
+    free(buffer->image);
+    buffer->image = image;
+    buffer->width = width;
+    buffer->height = height;
+    return 1;
+}
+
+// A failure in any intermediate buffer invalidates both published surfaces.
+// A subsequent attempt at the same size must allocate again, even when the
+// failing stage was reached after the full-size output was allocated.
+static int invalidate_mask_buffers(processingObject_t * processing)
+{
+    processing_buffer_t *full = processing->shadows_highlights.blur_image;
+    if (full)
+    {
+        free(full->image);
+        full->image = NULL;
+        full->width = full->height = 0;
+    }
+    processing->shadows_highlights.quarter_blur_ready = 0;
+    processing->shadows_highlights.blur_generation = 0;
+    return 0;
+}
+
+static int resize_mask_buffer(processingObject_t * processing, processing_buffer_t * buffer,
+                              int width, int height)
+{
+    if (buffer_set_size(buffer, width, height)) return 1;
+    return invalidate_mask_buffers(processing);
+}
+
 uint16_t * get_buffer(processing_buffer_t * buffer)
 {
     return buffer->image;
 }
 void free_image_buffer(processing_buffer_t * buffer)
 {
+    if (!buffer) return;
     if (buffer->image != NULL) free(buffer->image);
     free(buffer);
 }
@@ -1274,6 +1316,42 @@ int processingGetTonemappingFunction(processingObject_t * processing)
     return processing->tonemap_function;
 }
 
+static char * compile_ternary(char * function);
+
+int processingMatchesProfileColor(const processingObject_t *processing, int imageProfile)
+{
+    if (!processing || !processing->transfer_function_string ||
+        imageProfile < 0 || imageProfile >= processingGetImageProfileCount()) return 0;
+    const image_profile_t *profile = &default_image_profiles[imageProfile];
+    if (processing->colour_gamut != profile->colour_gamut) return 0;
+    if (!strcmp(processing->transfer_function_string, profile->transfer_function)) return 1;
+
+    // Smoke-only. Compare the transfer actually rendered, including clipping and
+    // 16-bit quantization. A private x prevents modifying a live processing object.
+    double x = 0.0;
+    te_variable variable = processing->x_variable;
+    variable.address = &x;
+    char *text = compile_ternary(profile->transfer_function);
+    if (!text) return 0;
+    te_expr *expected = te_compile(text, &variable, 1, NULL);
+    free(text);
+    if (!expected) return 0;
+    const double factor = processing->exposure_stops < 0 ? 1 : pow(2.0, processing->exposure_stops);
+    int equal = 1;
+    for (int i = 0; i < 65536; ++i)
+    {
+        x = ((double)i / 65535.0) * factor;
+        const double value = te_eval(expected) * 65535.0;
+        if (!isfinite(value) || (uint16_t)LIMIT16(value) != processing->pre_calc_gamma[i])
+        {
+            equal = 0;
+            break;
+        }
+    }
+    te_free(expected);
+    return equal;
+}
+
 void processingSetImageProfile(processingObject_t * processing, int imageProfile)
 {
     /* Yes, we still have compatibility with old profile system */
@@ -1509,21 +1587,22 @@ static int processing_shadows_highlights_quarterres_lane(int imageX, int imageY,
                      && processing_aggressive_x8_shadows_highlights_quarterres_enabled())
                 ))
         )
-     && imageX >= 4
-     && imageY >= 4;
+     && imageX >= 8
+     && imageY >= 8;
 }
 
 /* The quarter-res RBF itself: blur_image_half_out holds the quarter_w x
  * quarter_h input, blur_image_half_in receives the output. Shared by the
  * legacy quarterres lane and the quarter-only frame-state refresh. */
-static void processing_shadows_highlights_quarterres_rbf(processingObject_t * processing,
+static int processing_shadows_highlights_quarterres_rbf(processingObject_t * processing,
                                                          int quarter_w,
                                                          int quarter_h)
 {
     const float quarter_sigma_spatial = 0.0025f;
-    buffer_set_size(processing->shadows_highlights.blur_image_half_in, quarter_w, quarter_h);
+    if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image_half_in, quarter_w, quarter_h)) return 0;
     if( processing_shadows_highlights_curve_index_mask_enabled() )
-        recursive_bf_wrap_with_curve_index_lut(
+    {
+        if (!recursive_bf_wrap_with_curve_index_lut(
                 get_buffer(processing->shadows_highlights.blur_image_half_out),
                 get_buffer(processing->shadows_highlights.blur_image_half_in),
                 quarter_sigma_spatial,
@@ -1534,9 +1613,12 @@ static void processing_shadows_highlights_quarterres_rbf(processingObject_t * pr
                 processing->pre_calc_levels,
                 processing->pre_calc_matrix[0],
                 processing->pre_calc_matrix[4],
-                processing->pre_calc_matrix[8]);
+                processing->pre_calc_matrix[8]))
+            return invalidate_mask_buffers(processing);
+    }
     else
-        recursive_bf_wrap_with_output_lut(
+    {
+        if (!recursive_bf_wrap_with_output_lut(
                 get_buffer(processing->shadows_highlights.blur_image_half_out),
                 get_buffer(processing->shadows_highlights.blur_image_half_in),
                 quarter_sigma_spatial,
@@ -1544,7 +1626,10 @@ static void processing_shadows_highlights_quarterres_rbf(processingObject_t * pr
                 quarter_w,
                 quarter_h,
                 3,
-                processing->pre_calc_levels);
+                processing->pre_calc_levels))
+            return invalidate_mask_buffers(processing);
+    }
+    return 1;
 }
 
 static uint64_t processing_next_shadows_highlights_blur_generation(void)
@@ -1561,7 +1646,7 @@ static uint64_t processing_next_shadows_highlights_blur_generation(void)
 #endif
 }
 
-static void processing_compute_shadows_highlights_blur( processingObject_t * processing,
+static int processing_compute_shadows_highlights_blur( processingObject_t * processing,
                                                         uint16_t * __restrict inputImage,
                                                         int imageX, int imageY, int threads,
                                                         int force_export_policy )
@@ -1587,7 +1672,7 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
         processing_shadows_highlights_quarterres_lane(imageX, imageY, force_export_policy);
     g_processing_last_shadows_highlights_quarterres_path_taken = use_quarterres_rbf;
     const int use_halfres_rbf =
-        halfres_even_dimensions || halfres_aggressive_preview_odd_height;
+        imageX >= 4 && imageY >= 4 && (halfres_even_dimensions || halfres_aggressive_preview_odd_height);
 
     const double shadows_highlights_filter_start = omp_get_wtime();
     if( use_quarterres_rbf )
@@ -1598,9 +1683,9 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
         const int half_h = imageY >> 1;
         const int quarter_w = half_w >> 1;
         const int quarter_h = half_h >> 1;
-        buffer_set_size(processing->shadows_highlights.blur_image, imageX, imageY);
-        buffer_set_size(processing->shadows_highlights.blur_image_half_in, half_w, half_h);
-        buffer_set_size(processing->shadows_highlights.blur_image_half_out, quarter_w, quarter_h);
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image, imageX, imageY)) return 0;
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image_half_in, half_w, half_h)) return 0;
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image_half_out, quarter_w, quarter_h)) return 0;
 
         rgb_u16_downsample_2x_box(inputImage,
                                   get_buffer(processing->shadows_highlights.blur_image_half_in),
@@ -1621,7 +1706,7 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
 
         const double quarterres_rbf_start =
             shadows_highlights_probe_enabled ? omp_get_wtime() : 0.0;
-        processing_shadows_highlights_quarterres_rbf(processing, quarter_w, quarter_h);
+        if (!processing_shadows_highlights_quarterres_rbf(processing, quarter_w, quarter_h)) return 0;
         if( shadows_highlights_probe_enabled )
         {
             g_processing_last_shadows_highlights_filter_quarterres_rbf_ms +=
@@ -1631,7 +1716,7 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
 
         const double quarterres_upsample_start =
             shadows_highlights_probe_enabled ? omp_get_wtime() : 0.0;
-        buffer_set_size(processing->shadows_highlights.blur_image_half_out, half_w, half_h);
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image_half_out, half_w, half_h)) return 0;
         rgb_u16_upsample_2x_bilinear_to_size(
             get_buffer(processing->shadows_highlights.blur_image_half_in),
             get_buffer(processing->shadows_highlights.blur_image_half_out),
@@ -1663,9 +1748,9 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
         const int half_h = imageY >> 1;
         const int halfres_output_h = half_h << 1;
         const float half_sigma_spatial = 0.0025f * 0.5f;
-        buffer_set_size(processing->shadows_highlights.blur_image, imageX, imageY);
-        buffer_set_size(processing->shadows_highlights.blur_image_half_in, half_w, half_h);
-        buffer_set_size(processing->shadows_highlights.blur_image_half_out, half_w, half_h);
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image, imageX, imageY)) return 0;
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image_half_in, half_w, half_h)) return 0;
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image_half_out, half_w, half_h)) return 0;
 
         rgb_u16_downsample_2x_box(inputImage,
                                   get_buffer(processing->shadows_highlights.blur_image_half_in),
@@ -1681,7 +1766,8 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
         const double halfres_rbf_start =
             shadows_highlights_probe_enabled ? omp_get_wtime() : 0.0;
         if( processing_shadows_highlights_curve_index_mask_enabled() )
-            recursive_bf_wrap_with_curve_index_lut(
+        {
+            if (!recursive_bf_wrap_with_curve_index_lut(
                     get_buffer(processing->shadows_highlights.blur_image_half_in),
                     get_buffer(processing->shadows_highlights.blur_image_half_out),
                     half_sigma_spatial,
@@ -1692,9 +1778,12 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
                     processing->pre_calc_levels,
                     processing->pre_calc_matrix[0],
                     processing->pre_calc_matrix[4],
-                    processing->pre_calc_matrix[8]);
+                    processing->pre_calc_matrix[8]))
+                return invalidate_mask_buffers(processing);
+        }
         else
-            recursive_bf_wrap_with_output_lut(
+        {
+            if (!recursive_bf_wrap_with_output_lut(
                     get_buffer(processing->shadows_highlights.blur_image_half_in),
                     get_buffer(processing->shadows_highlights.blur_image_half_out),
                     half_sigma_spatial,
@@ -1702,7 +1791,9 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
                     half_w,
                     half_h,
                     3,
-                    processing->pre_calc_levels);
+                    processing->pre_calc_levels))
+                return invalidate_mask_buffers(processing);
+        }
         if( shadows_highlights_probe_enabled )
         {
             g_processing_last_shadows_highlights_filter_halfres_rbf_ms +=
@@ -1740,7 +1831,7 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
     {
         const double fullres_rbf_start =
             shadows_highlights_probe_enabled ? omp_get_wtime() : 0.0;
-        recursive_bf_wrap_with_curve_index_lut(
+        if (!recursive_bf_wrap_with_curve_index_lut(
                 inputImage,
                 get_buffer(processing->shadows_highlights.blur_image),
                 0.0005f, 0.075f+(((float)100.0-40.0f)/666.6f),
@@ -1748,7 +1839,8 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
                 processing->pre_calc_levels,
                 processing->pre_calc_matrix[0],
                 processing->pre_calc_matrix[4],
-                processing->pre_calc_matrix[8]);
+                processing->pre_calc_matrix[8]))
+            return invalidate_mask_buffers(processing);
         if( shadows_highlights_probe_enabled )
         {
             g_processing_last_shadows_highlights_filter_fullres_ms +=
@@ -1760,12 +1852,13 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
     {
         const double fullres_rbf_start =
             shadows_highlights_probe_enabled ? omp_get_wtime() : 0.0;
-        recursive_bf_wrap_with_output_lut(
+        if (!recursive_bf_wrap_with_output_lut(
                 inputImage,
                 get_buffer(processing->shadows_highlights.blur_image),
                 0.0005f, 0.075f+(((float)100.0-40.0f)/666.6f),
                 imageX, imageY, 3,
-                processing->pre_calc_levels);
+                processing->pre_calc_levels))
+            return invalidate_mask_buffers(processing);
         if( shadows_highlights_probe_enabled )
         {
             g_processing_last_shadows_highlights_filter_fullres_ms +=
@@ -1779,6 +1872,7 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
     g_processing_last_shadows_highlights_filter_run_count++;
     processing->shadows_highlights.blur_generation =
         processing_next_shadows_highlights_blur_generation();
+    return 1;
 }
 
 static void processing_reset_last_shadows_highlights_timing(void)
@@ -1847,11 +1941,11 @@ int processingRefreshShadowsHighlightsBlurFromRgb16(processingObject_t * process
 
     const double start = omp_get_wtime();
     const double resize_start = omp_get_wtime();
-    buffer_set_size(processing->shadows_highlights.blur_image, width, height);
+    if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image, width, height)) return 0;
     g_processing_last_shadows_highlights_resize_ms =
         (omp_get_wtime() - resize_start) * 1000.0;
-    processing_compute_shadows_highlights_blur(
-        processing, inputImage, width, height, threads, forceExportPolicy);
+    if (!processing_compute_shadows_highlights_blur(
+            processing, inputImage, width, height, threads, forceExportPolicy)) return 0;
     g_processing_last_shadows_highlights_prep_ms =
         (omp_get_wtime() - start) * 1000.0;
     return 1;
@@ -2027,7 +2121,7 @@ int processingRefreshShadowsHighlightsQuarterBlurFromBayer16(processingObject_t 
 
     const int quarter_w = width >> 2;
     const int quarter_h = height >> 2;
-    buffer_set_size(processing->shadows_highlights.blur_image_half_out, quarter_w, quarter_h);
+    if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image_half_out, quarter_w, quarter_h)) return 0;
     if( !sh_proxy_quarter_from_bayer(bayer, width, height,
                                      get_buffer(processing->shadows_highlights.blur_image_half_out),
                                      threads) )
@@ -2039,7 +2133,7 @@ int processingRefreshShadowsHighlightsQuarterBlurFromBayer16(processingObject_t 
     g_processing_last_shadows_highlights_quarterres_downsample_completed = 1;
 
     const double rbf_start = omp_get_wtime();
-    processing_shadows_highlights_quarterres_rbf(processing, quarter_w, quarter_h);
+    if (!processing_shadows_highlights_quarterres_rbf(processing, quarter_w, quarter_h)) return 0;
     g_processing_last_shadows_highlights_filter_quarterres_rbf_ms =
         (omp_get_wtime() - rbf_start) * 1000.0;
     g_processing_last_shadows_highlights_quarterres_rbf_completed = 1;
@@ -2187,7 +2281,7 @@ int processingRgbU16Upsample2xBilinear(const uint16_t * src,
 }
 
 /* Apply it with multiple threads */
-void applyProcessingObject( processingObject_t * processing,
+int applyProcessingObject( processingObject_t * processing,
                             int imageX, int imageY,
                             uint16_t * __restrict inputImage,
                             uint16_t * __restrict outputImage,
@@ -2208,10 +2302,12 @@ void applyProcessingObject( processingObject_t * processing,
     g_processing_last_setup_ms = (omp_get_wtime() - setup_start) * 1000.0;
 
     /* Resize image buffer to make sure its right size */
+    if (!processing->shadows_highlights.blur_image || !processing->shadows_highlights.blur_image->image)
+        imageChanged = 1;
     if (imageChanged)
     {
         const double shadows_highlights_resize_start = omp_get_wtime();
-        buffer_set_size(processing->shadows_highlights.blur_image, imageX, imageY);
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image, imageX, imageY)) return 0;
         g_processing_last_shadows_highlights_resize_ms =
             (omp_get_wtime() - shadows_highlights_resize_start) * 1000.0;
     }
@@ -2232,7 +2328,7 @@ void applyProcessingObject( processingObject_t * processing,
      * computes byte-identical blur bytes (the PhaseE9 parity fix). */
     if( shadows_highlights_active && imageChanged )
     {
-        processing_compute_shadows_highlights_blur( processing, inputImage, imageX, imageY, threads, 0 );
+        if (!processing_compute_shadows_highlights_blur( processing, inputImage, imageX, imageY, threads, 0 )) return 0;
     }
     g_processing_last_shadows_highlights_prep_ms = (omp_get_wtime() - shadows_highlights_start) * 1000.0;
 
@@ -2472,11 +2568,11 @@ void applyProcessingObject( processingObject_t * processing,
         const double rbf_start = omp_get_wtime();
         int img_s = imageX * imageY * 3;
         memcpy( inputImage, outputImage, img_s * sizeof(uint16_t) );
-        recursive_bf_wrap(
+        if (!recursive_bf_wrap(
                 inputImage,
                 outputImage,
                 0.0025f, 0.075f+(((float)processing->rbfDenoiserRange-40.0f)/666.6f),
-                imageX, imageY, 3);
+                imageX, imageY, 3)) return 0;
 
         float outL = processing->rbfDenoiserLuma/100.0;
         float inL = 1.0 - outL;
@@ -2514,7 +2610,7 @@ void applyProcessingObject( processingObject_t * processing,
     const int doGrain = processing->grainStrength > 0;
     if( !doChromaSeperation && !doSharpening && !doGrain )
     {
-        return;
+        return 1;
     }
 
     uint32_t sharp_skip = 1; /* Skip how many pixels when applying sharpening */
@@ -2716,6 +2812,7 @@ void applyProcessingObject( processingObject_t * processing,
         meta.path_label = "applyProcessingObject";
         mlv_pipeline_capture(frameIndex, outputImage, &meta);
     }
+    return 1;
 }
 
 /* Colour tonemap function for smooth gamut mapping */
@@ -4555,7 +4652,7 @@ void apply_processing_object( processingObject_t * processing,
     }
 }
 
-void applyProcessingObject8( processingObject_t * processing,
+int applyProcessingObject8( processingObject_t * processing,
                              int imageX, int imageY,
                              uint16_t * __restrict inputImage,
                              uint8_t * __restrict outputImage,
@@ -4567,17 +4664,19 @@ void applyProcessingObject8( processingObject_t * processing,
 
     if( !processing_can_use_direct_8bit_output(processing) )
     {
-        return;
+        return 0;
     }
 
     const double setup_start = omp_get_wtime();
     get_frame_transformed(processing, inputImage, imageX, imageY);
     g_processing_last_setup_ms = (omp_get_wtime() - setup_start) * 1000.0;
 
+    if (!processing->shadows_highlights.blur_image || !processing->shadows_highlights.blur_image->image)
+        imageChanged = 1;
     if (imageChanged)
     {
         const double shadows_highlights_resize_start = omp_get_wtime();
-        buffer_set_size(processing->shadows_highlights.blur_image, imageX, imageY);
+        if (!resize_mask_buffer(processing, processing->shadows_highlights.blur_image, imageX, imageY)) return 0;
         g_processing_last_shadows_highlights_resize_ms =
             (omp_get_wtime() - shadows_highlights_resize_start) * 1000.0;
     }
@@ -4599,7 +4698,7 @@ void applyProcessingObject8( processingObject_t * processing,
         const int sh_export_policy =
             !( processingPlaybackPreviewModeEnabled()
                && processing_direct8_preview_quarterres_sh_enabled() );
-        processing_compute_shadows_highlights_blur( processing, inputImage, imageX, imageY, threads, sh_export_policy );
+        if (!processing_compute_shadows_highlights_blur( processing, inputImage, imageX, imageY, threads, sh_export_policy )) return 0;
     }
     g_processing_last_shadows_highlights_prep_ms = (omp_get_wtime() - shadows_highlights_start) * 1000.0;
 
@@ -4660,6 +4759,7 @@ void applyProcessingObject8( processingObject_t * processing,
     }
     g_processing_last_core_color_ms = (omp_get_wtime() - color_start) * 1000.0;
     g_processing_last_core_ms = (omp_get_wtime() - core_start) * 1000.0;
+    return 1;
 }
 
 double processingGetLastSetupMilliseconds(void)
@@ -5921,7 +6021,6 @@ void freeProcessingObject(processingObject_t * processing)
     free(processing);
 }
 
-static char * compile_ternary(char * function);
 
 static int copy_lut_for_analysis(lut_t * dst, const lut_t * src)
 {
@@ -6936,7 +7035,6 @@ static char * compile_ternary(char * function)
     int comparison_operator_loc = -1, num_comparisons = 0;
 
     char * function_string = NULL;
-    char * invalid_output = ((char*)(intptr_t)(1));
 
     for (int i = 0; i < string_length; ++i)
     {
@@ -6960,13 +7058,14 @@ static char * compile_ternary(char * function)
     }
 
     /* Must be equal for a valid ternary operation */
-    if (num_question_marks != num_colons || num_comparisons != num_colons) return invalid_output;
+    if (num_question_marks != num_colons || num_comparisons != num_colons ||
+        num_question_marks > 1 || (num_question_marks == 1 &&
+        (comparison_operator_loc >= question_mark_pos || question_mark_pos >= colon_pos))) return NULL;
 
     if (num_question_marks == 1)
     {
         int found_splitval = 0;
         double split_val = NAN;
-        function_string = malloc(100 + string_length);
 
         char * splitval_str = function + comparison_operator_loc;
 
@@ -6981,26 +7080,24 @@ static char * compile_ternary(char * function)
             ++splitval_str;
         }
 
-        if (!found_splitval) return invalid_output;
-
-        char * ternary_left = malloc(string_length + 10);
-        strcpy(ternary_left, function + question_mark_pos + 1);
-        for (int i = 0; ternary_left[i]; ++i) if (ternary_left[i] == ':') ternary_left[i] = 0;
-
-        if (comparison_operator == '<')
-            sprintf(function_string, "split(x, %lf, %s, %s)", split_val, ternary_left, function + colon_pos + 1);
-        else if (comparison_operator == '>')
-            sprintf(function_string, "split(x, %lf, %s, %s)", split_val, function + colon_pos + 1, ternary_left);
-        else {
-            free(ternary_left);
-            return invalid_output;
-        }
+        if (!found_splitval || !isfinite(split_val)) return NULL;
+        const size_t length = (size_t)(colon_pos - question_mark_pos - 1);
+        char *ternary_left = malloc(length + 1);
+        if (!ternary_left) return NULL;
+        memcpy(ternary_left, function + question_mark_pos + 1, length);
+        ternary_left[length] = 0;
+        const char *first = comparison_operator == '<' ? ternary_left : function + colon_pos + 1;
+        const char *second = comparison_operator == '<' ? function + colon_pos + 1 : ternary_left;
+        const char *format = "split(x, %lf, %s, %s)";
+        const int needed = snprintf(NULL, 0, format, split_val, first, second);
+        if (needed > 0) function_string = malloc((size_t)needed + 1);
+        if (function_string) snprintf(function_string, (size_t)needed + 1, format, split_val, first, second);
         free(ternary_left);
     }
     else if (num_question_marks == 0)
     {
-        function_string = malloc(string_length+1);
-        strcpy(function_string, function);
+        function_string = malloc((size_t)string_length + 1);
+        if (function_string) strcpy(function_string, function);
     }
 
     return function_string;
@@ -7015,7 +7112,9 @@ void processingSetGammaAndTonemapping(processingObject_t * processing, double ga
     else
     {
         char * compiled = compile_ternary(get_tonemap_func_string(tonemapping));
+        if (!compiled) return;
         char * string = malloc(strlen(compiled)+100);
+        if (!string) { free(compiled); return; }
         sprintf(string, "pow(%s, %lf)", compiled, gamma);
         processingSetTransferFunction(processing, string);
         free(string);
@@ -7036,12 +7135,14 @@ int processingSetTransferFunction(processingObject_t * processing, char * functi
     te_expr * expression = te_compile(function_string, var, 1, NULL);
     if (expression == NULL) {free(function_string); return 1;}
 
+    char *copy = malloc(strlen(function)+1);
+    if (!copy) { te_free(expression); free(function_string); return 1; }
+    strcpy(copy, function);
     if (processing->transfer_function_string != NULL) free(processing->transfer_function_string);
     if (processing->transfer_function_string_formatted != NULL) free(processing->transfer_function_string_formatted);
     te_free(processing->transfer_function);
 
-    processing->transfer_function_string = malloc(strlen(function)+1);
-    strcpy(processing->transfer_function_string, function);
+    processing->transfer_function_string = copy;
     processing->transfer_function_string_formatted = function_string;
     processing->transfer_function = expression;
 

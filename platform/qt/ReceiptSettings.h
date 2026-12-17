@@ -16,6 +16,10 @@ public:
     enum DebayerAlgorithm{ None = 0, Simple, Bilinear, LMMSE, IGV, AMaZE, AHD, RCD, DCB };
 
     ReceiptSettings();
+    bool hasFixedColorGrade( bool mcraw = false, bool lutLoaded = false,
+                             bool appliedProfileColorIsDefault = false,
+                             int asShotTemperature = -1, int asShotTint = 0,
+                             bool appliedHueIsNeutral = false ) const;
     void setLoaded( void )          {m_neverLoaded = false;}
 
     void setExposure( int value )   {m_exposure = value;}
@@ -105,7 +109,7 @@ public:
     // The gradation curve the Film grade replaced; empty = the Film grade did not replace it (written only when non-empty).
     void setLookAssistBaselineGradationCurve( const QString &value ) {m_lookAssistBaselineGradationCurve = value;}
     void setTone( uint8_t value )             {m_tone = value;}
-    void setToningStrength( uint8_t value )   {m_toningStrength = value;}
+    void setToningStrength( int value )   {m_toningStrength = static_cast<uint8_t>( qBound( 0, value, 100 ) );}
     void setFileName( QString fileName )      {m_fileName = fileName;}
     void setExportFileName( QString fileName ){m_exportFileName = fileName;}
     void setRawFixesEnabled( bool on )        {m_rawFixesEnabled = on;}
@@ -143,7 +147,7 @@ public:
     void setVidstabTripod( bool on )          {m_vidstabTripod = on;}
     void setLutEnabled( bool on )             {m_lutEnabled = on;}
     void setLutName( QString name )           {m_lutName = name;}
-    void setLutStrength( uint8_t value )      {m_lutStrength = value;}
+    void setLutStrength( int value )      {m_lutStrength = static_cast<uint8_t>( qBound( 0, value, 100 ) );}
     void setFilterEnabled( bool on )          {m_filterEnabled = on;}
     void setFilterIndex( uint8_t idx )        {m_filterIndex = idx;}
     void setFilterStrength( int value )       {m_filterStrength = value;}

@@ -1484,7 +1484,7 @@ static int runGuiPlaybackSmoke(QApplication &app)
 
     const QCommandLineOption contactSheetFramesOpt(
         QStringLiteral("contact-sheet-frames"),
-        QStringLiteral("Number of evenly spaced frames to grab for --contact-sheet-dir. Requires --contact-sheet-dir."),
+        QStringLiteral("Number of evenly spaced frames to grab for --contact-sheet-dir (1-60). Requires --contact-sheet-dir."),
         QStringLiteral("count"),
         QStringLiteral("0"));
     parser.addOption(contactSheetFramesOpt);
@@ -1721,9 +1721,11 @@ static int runGuiPlaybackSmoke(QApplication &app)
     }
 
     const int contactSheetFrames = parser.value(contactSheetFramesOpt).toInt(&ok);
-    if (!ok || contactSheetFrames < 0)
+    // Bound both target arrays and the images held until playback stops.
+    // Use the same maximum as an explicit seek-frame list.
+    if (!ok || contactSheetFrames < 0 || contactSheetFrames > 60)
     {
-        err << "[GUI-SMOKE] ERROR: --contact-sheet-frames must be 0 or greater.\n";
+        err << "[GUI-SMOKE] ERROR: --contact-sheet-frames must be between 0 and 60.\n";
         return 2;
     }
     const bool contactSheetDirSet =

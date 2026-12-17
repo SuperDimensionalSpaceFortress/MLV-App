@@ -17,6 +17,85 @@
 
 namespace playback_frame_range {
 
+// A contact sheet can outlive the smoke telemetry session. Count frame
+// changes on its own clock, including stalls but excluding startup time.
+struct ContactSheetRate
+{
+    uint64_t lastFrame = 0;
+    int64_t firstMs = 0;
+    bool started = false;
+    int advances = 0;
+    uint64_t earlySerial = 0;
+    int64_t earlyMs = 0;
+    uint64_t pendingSerial = 0;
+    uint64_t pendingFrame = 0;
+    uint64_t confirmedSerial = 0;
+    int64_t confirmedMs = 0;
+    double confirmedFps = 0.0;
+
+    // A surface may coalesce unpainted submissions. Only the latest one
+    // can earn a credit and each serial can consume that credit once.
+    void submit( uint64_t serial, uint64_t frame, int64_t nowMs, bool alreadyPainted )
+    {
+        pendingSerial = serial;
+        pendingFrame = frame;
+        confirmedSerial = 0;
+        if( alreadyPainted )
+        {
+            // The handoff may trail the paint by hundreds of milliseconds.
+            // A surface match without a callback has no trustworthy time.
+            if( earlySerial == serial && earlyMs <= nowMs ) confirm( serial, earlyMs );
+            else pendingSerial = 0;
+        }
+        earlySerial = 0;
+    }
+
+    // Deferred grabs wait for a later paint. An already painted frame must
+    // meet its target at paint time, even if the handoff was delayed.
+    int64_t targetTimeMs( uint64_t serial, int64_t handoffMs ) const
+    {
+        return serial && confirmedSerial == serial ? confirmedMs : handoffMs;
+    }
+
+    bool confirm( uint64_t serial, int64_t nowMs )
+    {
+        if( !serial || serial == confirmedSerial ) return false;
+        if( serial != pendingSerial )
+        {
+            if( serial != earlySerial )
+            {
+                earlySerial = serial;
+                earlyMs = nowMs;
+            }
+            return false;
+        }
+        pendingSerial = 0;
+        confirmedFps = note( pendingFrame, nowMs );
+        confirmedSerial = serial;
+        confirmedMs = nowMs;
+        return true;
+    }
+
+    double note( uint64_t frame, int64_t nowMs, bool paintMatched = true )
+    {
+        if( !paintMatched )
+        {
+            *this = {};
+            return 0.0;
+        }
+        if( started && (frame < lastFrame || nowMs < firstMs) ) *this = {};
+        if( !started )
+        {
+            firstMs = nowMs;
+            started = true;
+        }
+        else if( frame != lastFrame ) ++advances;
+        lastFrame = frame;
+        // A redraw consumes elapsed time, even when the picture stays still.
+        return nowMs > firstMs ? 1000.0 * advances / (nowMs - firstMs) : 0.0;
+    }
+};
+
 struct CutRange
 {
     int cutIn = 0;

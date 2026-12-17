@@ -1087,6 +1087,7 @@ private:
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
+    bool m_exportFailed = false;
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;
@@ -1111,6 +1112,8 @@ private:
     // r16 (adversary r15 1834b72e A1): setSliders applications so far, and the grade the label text was last derived for. An
     // inactive owner's text is kept only while the grade is unchanged (look_label::sameGrade).
     quint64 m_lookLabelSlidersApplied = 0;
+    quint64 m_smokeReceiptGeneration = 0;
+    QString m_smokeReceiptGradeSuffix;
     look_label::LabelGrade m_lookLabelDerivedGrade;
     unsigned long long m_receiptWriteSkipLoggedGeneration = ~0ull;
     bool m_exportInProgress = false;
@@ -1699,6 +1702,7 @@ private:
     // purpose: this must keep working (and keep counting) even though the measured-interval
     // telemetry session it runs after is already closed. See noteContactSheetPresentedFrame().
     bool m_contactSheetCaptureActive = false;
+    playback_frame_range::ContactSheetRate m_contactSheetRate;
     // CUDA-PLAYBACK-CONTACT-SHEET-2 (HARDENING, default-off): true only while a
     // --contact-sheet-dir/--contact-sheet-frames capture pass is actually running for this
     // process. finishPresentedFrame() gates its noteContactSheetPresentedFrame() call on this
@@ -1711,8 +1715,13 @@ private:
     // Play started (m_contactSheetCaptureClock, started with the measured playbackClock). The hook
     // only reads the presented framebuffer back (timed) and parks the image + sidecar here; the
     // PNG encode and every file write happen after the measured Play has stopped.
+    void bindContactSheetPaint( QJsonObject &sidecar );
+    bool grabContactSheetFrameImage(
+        QImage *imageOut, QString *sourceOut, QString *reasonOut,
+        quint64 *presentedSerialOut, double *grabMsOut, qint64 grabElapsedMs );
     struct ContactSheetPendingGrab
     {
+        quint64 serial = 0;
         QImage image;
         QJsonObject sidecar;
         double grabMs = 0.0;
@@ -1725,6 +1734,13 @@ private:
     QVector<qint64> m_contactSheetCaptureTargetSourceFrames;
     bool m_contactSheetCaptureUnpaced = false;
     QVector<ContactSheetPendingGrab> m_contactSheetPendingGrabs;
+    struct ContactSheetGrabRecord
+    {
+        qint64 elapsedMs = 0;
+        double grabMs = 0.0;
+    };
+    QVector<ContactSheetGrabRecord> m_contactSheetAllGrabs;
+    ContactSheetPendingGrab m_contactSheetDeferredCandidate;
     int m_contactSheetCaptureNextTargetIndex = 0;
     int m_contactSheetCaptureStartFrame = 0;
     double m_contactSheetCaptureFps = 0.0;
@@ -2434,7 +2450,7 @@ private:
     QString m_playbackGpuClockKickEndedAt;         // the first site that asked for the end (ended_at)
     int m_playbackGpuClockKickPendingRetries = 0;  // collects that found the feeder still draining
     int m_playbackGpuClockKickDeadlineRearms = 0;  // bounded re-arms while Play is still waiting on first present
-    void writeFirstPresentIdentity( const QString &dir, int startPosition );
+    bool writeFirstPresentIdentity( const QString &dir, int startPosition );
     // --gui-smoke-playback only (CUDA-PERF-PLAYBACK-FOREGROUND-1): forces the main window
     // and the GPU display window to the OS foreground and verifies with
     // GetForegroundWindow(); never called from normal (non-smoke) startup or from the

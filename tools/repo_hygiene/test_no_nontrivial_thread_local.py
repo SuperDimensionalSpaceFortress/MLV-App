@@ -75,6 +75,10 @@ ALLOW_LIST = {
         "static thread_local bool comInitialized = false;",
     ): "trivially destructible bool; registers no destructor",
     (
+        "src/processing/rbfilter/RBFilterPlain.cpp",
+        "static thread_local bool failRbfWorkspace;",
+    ): "trivially destructible bool; registers no destructor",
+    (
         "src/processing/ThreadExitCache.h",
         "T & mlvThreadExitCache() { static thread_local T t; return t; }",
     ): "the helper's non-MinGW branch; the failing ordering is specific to MinGW",

@@ -53,6 +53,116 @@ def run_ps(body: str, **extra_env: str) -> dict:
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
+class WindowsSmokeExit(unittest.TestCase):
+    def test_windows_event_filter_includes_anchor_and_newer_errors_without_time_bounds(self) -> None:
+        out = run_ps(r"""
+& (Get-Module gui-smoke-process-boundary) {
+    function Get-WinEvent($LogName, $MaxEvents, $FilterXPath, $ErrorAction) {
+        if ($LogName -ne 'Application' -or $ErrorAction -ne 'Stop') { throw 'wrong log or error policy' }
+        if ($MaxEvents -ne 1) { $script:query = $FilterXPath }
+        $row = [pscustomobject]@{RecordId=4294967311L}
+        $row | Add-Member ScriptMethod ToXml { '<record/>' }
+        $row
+    }
+    $start = Get-GuiSmokeApplicationCursor
+    Assert-GuiSmokeWindowsExit (Join-Path $env:GS_TMP 'MLVApp.exe') 12440 $start -CreationFileTime 45678
+    [pscustomobject]@{query=$script:query} | ConvertTo-Json -Compress
+}
+""")
+        self.assertEqual("*[System[(EventRecordID = 4294967311) or (EventID = 1000 and EventRecordID > 4294967311)]]",
+                         out["query"])
+
+    def test_delayed_application_error_invalidates_prepared_receipt(self) -> None:
+        runner = RUNNER.read_text(encoding="utf-8")
+        final = runner[runner.index("$receiptJson = $result | ConvertTo-Json -Depth 20"):
+                       runner.index("$result | ConvertTo-Json -Depth 8")]
+        # Exercise the actual publication block on non-Windows test hosts too.
+        final = final.replace("[Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT", "$true")
+        out = run_ps(r"""
+$process = [pscustomobject]@{Id=12440}
+$exe = Join-Path $env:GS_TMP 'MLVApp.exe'
+$creationFileTime = 45678
+$applicationCursor = [pscustomobject]@{Id=5000}
+$validationFailures = @()
+$result = [pscustomobject]@{validation=[pscustomobject]@{ok=$true; failures=@()}}
+$outputPath = Join-Path $env:GS_TMP 'receipt.json'
+$endTimestamp = [Diagnostics.Stopwatch]::GetTimestamp() - 3 * [Diagnostics.Stopwatch]::Frequency
+function Assert-GuiSmokeWindowsExit($ExePath,$ProcessId,$Cursor,$CreationFileTime) {
+    if ($CreationFileTime -ne 45678 -or $Cursor.Id -ne 5000) { throw 'wrong identity' }
+    throw 'late event 5001'
+}
+""" + final + r"""
+Get-Content -Raw -LiteralPath $outputPath | ConvertFrom-Json | ConvertTo-Json -Depth 4 -Compress
+""")
+        self.assertFalse(out["validation"]["ok"])
+        self.assertIn("late event 5001", out["validation"]["failures"][0])
+
+    def test_zero_exit_cannot_clear_a_matching_windows_crash(self) -> None:
+        out = run_ps(r"""
+$from = [datetime]::UtcNow.AddMinutes(-1)
+$until = [datetime]::UtcNow
+$cursor = [pscustomobject]@{Id=698537; Xml='<anchor/>'}
+$exe = Join-Path $env:GS_TMP 'MLVApp.exe'
+function Check($faultId, $when, $name = 'MLVApp.exe', $provider = 'Application Error', $created = 45678) {
+    $read = {
+        if ($faultId -eq 'denied') { throw 'access denied' }
+        if ($faultId -eq 'lost') { return }
+        $row = [pscustomobject]@{RecordId=698537; Changed=($faultId -eq 'changed')}
+        $row | Add-Member ScriptMethod ToXml { if ($this.Changed) { '<new/>' } else { '<anchor/>' } }
+        $row
+        if ($faultId -eq 'empty') { return }
+        $props = @($name,'1','a','Qt6Core.dll','1','b','c0000005','25635c',$faultId,$created,$exe)
+        [pscustomobject]@{ProviderName=$provider; RecordId=698538; TimeCreated=$when
+            Properties=@($props | ForEach-Object { [pscustomobject]@{Value=$_} })}
+    }.GetNewClosure()
+    try {
+        Assert-GuiSmokeWindowsExit -ExePath $exe -ProcessId 12440 -Cursor $cursor -CreationFileTime 45678 -ReadFaults $read
+        return 'ok'
+    } catch { return $_.Exception.Message }
+}
+[pscustomobject]@{
+    exact=Check '3098' $from
+    prefixed=Check '0x3098' $until 'mlvapp.EXE'
+    typed=Check 12440 $from
+    sameHex=Check '3098' $from -created '0xb26e'
+    reused=Check '3098' $from -created 45677
+    noIdentity=Check '3098' $from -created ''
+    earlier=Check '3098' ($from.AddSeconds(-39))
+    later=Check '3098' ($until.AddSeconds(1))
+    other=Check '3099' $from
+    different=Check '3098' $from 'other.exe'
+    provider=Check '3098' $from 'MLVApp.exe' 'other'
+    missing=Check '' $from
+    denied=Check 'denied' $from
+    empty=Check 'empty' $from
+    lost=Check 'lost' $from
+    changed=Check 'changed' $from
+} | ConvertTo-Json -Compress
+""")
+        for key in ("exact", "prefixed", "typed", "earlier", "later"):
+            self.assertIn("698538", out[key])
+            self.assertIn("Qt6Core.dll", out[key])
+        for key in ("other", "different", "provider", "empty"):
+            self.assertEqual("ok", out[key])
+        self.assertEqual("ok", out["reused"])
+        self.assertIn("creation", out["noIdentity"])
+        self.assertIn("698538", out["sameHex"])
+        self.assertIn("access denied", out["denied"])
+        self.assertIn("Missing process ID", out["missing"])
+        runner = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("cursor lost", out["lost"])
+        self.assertIn("cursor changed", out["changed"])
+        self.assertLess(runner.index("$applicationCursor = Get-GuiSmokeApplicationCursor"),
+                        runner.index("$process = [System.Diagnostics.Process]::Start($startInfo)"))
+        self.assertIn("$process.StartTime.ToFileTimeUtc()", runner)
+        check = "Assert-GuiSmokeWindowsExit -ExePath $exe -ProcessId $process.Id -Cursor $applicationCursor"
+        self.assertEqual(2, runner.count(check))
+        self.assertLess(runner.index("$receiptJson = $result | ConvertTo-Json -Depth 20"), runner.rindex(check))
+        self.assertLess(runner.rindex(check), runner.index("$receiptJson | Set-Content -LiteralPath $outputPath"))
+        self.assertIn('$validationFailures += "Windows GUI exit verification failed.', runner)
+
+
+@unittest.skipUnless(PWSH, "pwsh not on PATH")
 class ReportedTimeoutIsTheWholeBudget(unittest.TestCase):
     def test_timeout_receipt_names_the_whole_budget_not_the_final_remainder(self) -> None:
         out = run_ps(r"""

@@ -20,6 +20,134 @@
 #include <string>
 #include <vector>
 
+TEST( PlaybackFrameRange, DelayedHandoffCannotMoveAnEarlierPaintAcrossTheTarget )
+{
+    playback_frame_range::ContactSheetRate rate;
+    rate.confirm( 37, 1600 );
+    rate.submit( 37, 37, 1701, true );
+    ASSERT_FALSE( playback_frame_range::contactSheetInPassTargetDue(
+        false, rate.targetTimeMs( 37, 1701 ), 1667, 37, 0 ) );
+    rate.confirm( 38, 1740 );
+    rate.submit( 38, 38, 1750, true );
+    ASSERT_TRUE( playback_frame_range::contactSheetInPassTargetDue(
+        false, rate.targetTimeMs( 38, 1750 ), 1667, 38, 0 ) );
+    rate.submit( 39, 39, 1800, false );
+    ASSERT_EQ( 1800, rate.targetTimeMs( 39, 1800 ) );
+}
+
+TEST( PlaybackFrameRange, ContactSheetRateExcludesStartupAndRepeatedRedraws )
+{
+    playback_frame_range::ContactSheetRate rate;
+    ASSERT_NEAR( 0.0, rate.note( 153, 700 ), 1e-9 );
+    ASSERT_NEAR( 0.0, rate.note( 153, 800 ), 1e-9 );
+    ASSERT_NEAR( 4.0, rate.note( 155, 950 ), 1e-9 );
+    ASSERT_NEAR( 1000.0 / 300.0, rate.note( 155, 1000 ), 1e-9 );
+    ASSERT_NEAR( 2.0, rate.note( 156, 1700 ), 1e-9 );
+    ASSERT_EQ( 2, rate.advances );
+    rate = {};
+    ASSERT_NEAR( 0.0, rate.note( 0, 1 ), 1e-9 );
+    ASSERT_NEAR( 0.0, rate.note( 1, 1 ), 1e-9 );
+}
+
+TEST( PlaybackFrameRange, ImmediatePaintUsesFirstCallbackBeforeSlowHandoff )
+{
+    playback_frame_range::ContactSheetRate rate;
+    ASSERT_FALSE( rate.confirm( 100, 1000 ) );
+    ASSERT_FALSE( rate.confirm( 100, 1100 ) ); // duplicate redraw
+    rate.submit( 100, 10, 1600, true );
+    ASSERT_EQ( int64_t(1000), rate.firstMs );
+    ASSERT_FALSE( rate.confirm( 101, 1700 ) );
+    rate.submit( 101, 11, 1701, true );
+    ASSERT_EQ( int64_t(1700), rate.confirmedMs );
+    ASSERT_NEAR( 1000.0 / 700.0, rate.confirmedFps, 1e-9 );
+    rate.submit( 102, 12, 1710, false );
+    ASSERT_FALSE( rate.confirm( 103, 1800 ) ); // coalesced deferred then immediate
+    rate.submit( 103, 13, 1810, true );
+    ASSERT_EQ( int64_t(1800), rate.confirmedMs );
+    ASSERT_NEAR( 2.5, rate.confirmedFps, 1e-9 );
+}
+
+TEST( PlaybackFrameRange, SurfaceStateAloneCannotTimestampAPaint )
+{
+    playback_frame_range::ContactSheetRate rate;
+    ASSERT_FALSE( rate.confirm( 200, 900 ) );
+    rate.submit( 201, 10, 1000, true );
+    ASSERT_EQ( uint64_t(0), rate.confirmedSerial );
+    ASSERT_FALSE( rate.confirm( 201, 1001 ) ); // later redraw cannot supply missing first paint
+    ASSERT_FALSE( rate.started );
+    ASSERT_FALSE( rate.confirm( 202, 1200 ) );
+    rate = {}; // seek
+    rate.submit( 202, 10, 1300, true );
+    ASSERT_FALSE( rate.started );
+}
+
+TEST( PlaybackFrameRange, DeferredPaintCreditsTheMatchingSerialOnce )
+{
+    playback_frame_range::ContactSheetRate rate;
+    for( uint64_t i = 0; i < 3; ++i )
+    {
+        const int64_t now = 1000 + 50 * i;
+        rate.submit( 100 + i, 20 + i, now, false );
+        ASSERT_EQ( uint64_t(0), rate.confirmedSerial );
+        ASSERT_FALSE( rate.confirm( 99 + i, now + 1 ) );
+        ASSERT_TRUE( rate.confirm( 100 + i, now + 5 ) );
+        ASSERT_FALSE( rate.confirm( 100 + i, now + 15 ) );
+    }
+    ASSERT_EQ( 2, rate.advances );
+    ASSERT_EQ( uint64_t(102), rate.confirmedSerial );
+    ASSERT_EQ( int64_t(1105), rate.confirmedMs );
+    ASSERT_NEAR( 20.0, rate.confirmedFps, 1e-9 );
+}
+
+TEST( PlaybackFrameRange, CoalescedAndPostSeekCallbacksCannotClaimAnotherFrame )
+{
+    playback_frame_range::ContactSheetRate rate;
+    ASSERT_FALSE( rate.confirm( 41, 100 ) );
+    rate.submit( 41, 10, 100, true );
+    ASSERT_FALSE( rate.confirm( 41, 110 ) ); // callback inside a grab after an immediate paint
+    rate.submit( 42, 11, 120, false );
+    rate.submit( 43, 12, 130, false );
+    ASSERT_FALSE( rate.confirm( 42, 140 ) );
+    ASSERT_TRUE( rate.confirm( 43, 150 ) );
+    ASSERT_NEAR( 20.0, rate.confirmedFps, 1e-9 );
+    rate.submit( 44, 13, 160, false );
+    rate = {}; // seek to the current frame
+    ASSERT_FALSE( rate.confirm( 44, 170 ) );
+    rate.submit( 0, 13, 180, true );
+    ASSERT_FALSE( rate.started );
+    ASSERT_FALSE( rate.confirm( 45, 200 ) );
+    rate.submit( 45, 13, 200, true );
+    ASSERT_EQ( 0, rate.advances );
+    rate.submit( 46, 2, 220, false );
+    ASSERT_TRUE( rate.confirm( 46, 230 ) );
+    ASSERT_EQ( 0, rate.advances );
+    ASSERT_EQ( uint64_t(46), rate.confirmedSerial );
+}
+
+TEST( PlaybackFrameRange, ContactSheetRateIncludesStalledRedraws )
+{
+    playback_frame_range::ContactSheetRate rate;
+    ASSERT_NEAR( 0.0, rate.note( 10, 100 ), 1e-9 );
+    ASSERT_EQ( 0, rate.advances );
+    ASSERT_NEAR( 10.0, rate.note( 11, 200 ), 1e-9 );
+    ASSERT_NEAR( 10.0 / 3.0, rate.note( 11, 400 ), 1e-9 );
+    ASSERT_NEAR( 1.0, rate.note( 11, 1100 ), 1e-9 );
+    ASSERT_EQ( 1, rate.advances );
+}
+
+TEST( PlaybackFrameRange, ContactSheetRateResetsOnUnconfirmedPaintOrSeek )
+{
+    playback_frame_range::ContactSheetRate rate;
+    rate.note( 100, 9900 );
+    rate.note( 101, 9950, false );
+    ASSERT_FALSE( rate.started );
+    ASSERT_NEAR( 0.0, rate.note( 102, 10000 ), 1e-9 );
+    ASSERT_NEAR( 10.0, rate.note( 103, 10100 ), 1e-9 );
+    ASSERT_NEAR( 0.0, rate.note( 40, 10200 ), 1e-9 );
+    ASSERT_EQ( 0, rate.advances );
+    ASSERT_NEAR( 10.0, rate.note( 41, 10300 ), 1e-9 );
+}
+
 TEST( PlaybackFrameRange, ZeroCutRangeRepairsToWholeClip )
 {
     const playback_frame_range::CutRange range =

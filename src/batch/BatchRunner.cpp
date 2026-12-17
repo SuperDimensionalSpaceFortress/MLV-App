@@ -1410,10 +1410,16 @@ int BatchRunner::exportRenderedVideoFile(
                 renderedDynamicCurve, processingObject, static_cast<int>( frameIndex ), &renderedDynamicState );
         }
 
+        bool renderOk = false;
         {
             ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                 renderedDynamicActive, processingObject );
-            getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
+            renderOk = getMlvProcessedFrame16WithStatus( mlvObject, frameIndex, frameBuffer, workerThreads ) != 0;
+        }
+        if( !renderOk )
+        {
+            writeFailed = true;
+            break;
         }
 
         if( scaled )

@@ -26,6 +26,14 @@ Added dual threading by masc4ii (c) 2021
 */
 
 #include "RBFilterPlain.h"
+#include <new>
+#ifdef MLV_TEST_MASK_ALLOCATION
+static thread_local bool failRbfWorkspace;
+extern "C" void failNextRbfWorkspaceForTesting()
+{
+    failRbfWorkspace = true;
+}
+#endif
 #include <algorithm>
 #include <cstring>
 #include <math.h>
@@ -70,13 +78,12 @@ CRBFilterPlain::~CRBFilterPlain()
 	releaseMemory();
 }
 
-// assumes 3/4 channel images, 1 byte per channel
-void CRBFilterPlain::reserveMemory(int max_width, int max_height, int channels)
+bool CRBFilterPlain::reserveMemory(int max_width, int max_height, int channels) try
 {
-	// basic sanity check
-    if(!(max_width >= 10 && max_width < 10000))return;
-    if(!(max_height >= 10 && max_height < 10000))return;
-    if(!(channels >= 1 && channels <= 4))return;
+	// A quarter mask can be smaller than 10 pixels. Keep both scans nonempty.
+    if(!(max_width >= 2 && max_width < 10000)) return false;
+    if(!(max_height >= 2 && max_height < 10000)) return false;
+    if(!(channels >= 1 && channels <= 4)) return false;
 
 	if (m_left_pass_color
         && m_left_pass_factor
@@ -90,7 +97,7 @@ void CRBFilterPlain::reserveMemory(int max_width, int max_height, int channels)
         && m_reserve_width >= max_width
         && m_reserve_height >= max_height)
     {
-        return;
+        return true;
     }
 
 	releaseMemory();
@@ -103,6 +110,13 @@ void CRBFilterPlain::reserveMemory(int max_width, int max_height, int channels)
 	int width_height_channel = width_height * m_reserve_channels;
 
 	m_left_pass_color = new float[width_height_channel]();
+#ifdef MLV_TEST_MASK_ALLOCATION
+    if (failRbfWorkspace)
+    {
+        failRbfWorkspace = false;
+        throw std::bad_alloc();
+    }
+#endif
 	m_left_pass_factor = new float[width_height]();
 
 	m_right_pass_color = new float[width_height_channel]();
@@ -113,6 +127,13 @@ void CRBFilterPlain::reserveMemory(int max_width, int max_height, int channels)
 
 	m_up_pass_color = new float[width_height_channel]();
 	m_up_pass_factor = new float[width_height]();
+    return true;
+}
+catch (const std::bad_alloc &)
+{
+    // No later call may see a partially allocated workspace as reusable.
+    releaseMemory();
+    return false;
 }
 
 void CRBFilterPlain::releaseMemory()

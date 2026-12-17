@@ -987,7 +987,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
-                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3),
+                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3, session=1),
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=1920, height=1536)))))
             with self.assertRaisesRegex(ValueError, 'preview screenshot file mismatch'):
@@ -1014,13 +1015,14 @@ Add-Content "$PSScriptRoot/calls" $Id
                             binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z',
                             processCreationTimeUtc='2026-11-19T07:00:00Z')
             good_gpu = dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
-                            gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3)
+                            gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3, session=1)
             gate.publish(proot / 'preview-2-no-readback.modules.json', good_mod)
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=good_proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3, scale=2),
                 gpu_summary=dict(cpu_frames=3, gpu_preview_frames=0, gpu_recon_readback_frames=0,
-                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=0),
+                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=0, session=1),
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'preview used cpu fallback'):
@@ -1029,7 +1031,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=good_proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3, scale=2),
                 gpu_summary=dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
-                                 gpu_texture_readback_frames=3, gpu_texture_no_readback_frames=0),
+                                 gpu_texture_readback_frames=3, gpu_texture_no_readback_frames=0, session=1),
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'preview no-readback used readback'):
@@ -1038,8 +1041,9 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=good_proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3, scale=2),
                 gpu_summary=good_gpu,
-                log=dict(gpuSummary=dict(cpu_frames=3, gpu_preview_frames=0, gpu_recon_readback_frames=0,
-                                         gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=0)),
+                log=dict(summary=dict(session=1),
+                         gpuSummary=dict(cpu_frames=3, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+                                         gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=0, session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'conflicting preview gpu_summary'):
@@ -1048,6 +1052,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=dict(proc, creationTimeUtc='2026-11-19T06:00:00Z'), inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3, scale=2),
                 gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'process creation identity mismatch'):
@@ -1060,6 +1065,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=dict(proc, id=True), inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
@@ -1078,6 +1084,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=dict(gpu_texture_no_readback_frames=3),
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
@@ -1085,8 +1092,34 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
+                gpu_summary={k: v for k, v in good_gpu.items() if k != 'session'},
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'missing preview summary session'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary={k: v for k, v in good_gpu.items() if k != 'session'},
+                log=dict(summary=dict(session=1)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary session'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=dict(good_gpu, session=7),
+                log=dict(summary=dict(session=8), gpuSummary=dict(good_gpu, session=7)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'conflicting preview gpu_summary session'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=good_gpu,
-                log=dict(gpuSummary=dict(good_gpu, cpu_frames=False)),
+                log=dict(summary=dict(session=1), gpuSummary=dict(good_gpu, cpu_frames=False)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
@@ -1094,7 +1127,17 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=dict(good_gpu, session=7),
+                log=dict(summary=dict(session=8), gpuSummary=dict(good_gpu, session=7)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'conflicting preview gpu_summary session'):
+                gate.check_modules(proot, binding, plan, row)
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
@@ -1209,6 +1252,8 @@ Add-Content "$PSScriptRoot/calls" $Id
             log, pins = trial_log()
             with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):
                 verify_export(log.replace('DEVICE NVIDIA test ', 'DEVICE NVIDIA-compatible '), pins)
+            with self.assertRaisesRegex(ValueError, 'NVIDIA driver record'):
+                verify_export(log.replace('DEVICE NVIDIA test ', 'DEVICE NVIDIA compatible '), pins)
             with self.assertRaisesRegex(ValueError, 'stage timing'):
                 verify_export(log.replace(' 1,2,3,4,5,6\n', ' 3000,2,3,4,5,6\n'), pins)
             with self.assertRaisesRegex(ValueError, 'MLVApp.exe'):

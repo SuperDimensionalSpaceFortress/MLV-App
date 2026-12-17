@@ -552,6 +552,7 @@ HEADERS += MainWindow.h \
     GraphicsPickerScene.h \
     NoScrollSlider.h \
     ColorToolButton.h \
+    AmazePreviewMask.h \
     DualIsoPreviewMask.h \
     RenderFrameThread.h \
     GraphicsPolygonMoveItem.h \

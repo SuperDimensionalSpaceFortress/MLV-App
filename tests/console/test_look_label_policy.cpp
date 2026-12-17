@@ -8,6 +8,7 @@
 #include "../../platform/qt/ClipOpenAbortPolicy.h"
 #include "../../platform/qt/FullscreenControlBarPolicy.h"
 #include "../../platform/qt/LookLabelPolicy.h"
+#include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 
 #include <QFile>
@@ -51,6 +52,245 @@ QString functionBody(const QString &source, const QString &signature)
 }
 
 } // namespace
+
+TEST(LookLabelPolicy, SmokeOffDistinguishesFixedColorFromRawSetup)
+{
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled(false);
+    receipt.setChromaSmooth(2);
+    receipt.setRawBlack(20470);
+    receipt.setRawWhite(5530);
+    receipt.setCutIn(12);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setExposure(380);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    receipt.setExposure(0);
+    receipt.setTemperature(6330);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    receipt.setTemperature(-1);
+    receipt.setLutEnabled(true);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setLutName(QStringLiteral("missing.cube"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    ASSERT_TRUE(receipt.hasFixedColorGrade(false, true));
+    receipt.setLutStrength(0);
+    ASSERT_FALSE(receipt.hasFixedColorGrade(false, true));
+    receipt.setGradientExposure(25);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setGradientEnabled(true);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, AsShotWhiteBalanceOverridesTintWithoutTemperature)
+{
+    ReceiptSettings receipt;
+    receipt.setTint(25);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setTemperature(5400);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, NegativeLightStrengthClampsToZeroAndDisablesRange)
+{
+    ReceiptSettings receipt;
+    receipt.setLs(-1);
+    receipt.setLr(25);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setLs(1);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, NegativeFilterStrengthClampsToZero)
+{
+    ReceiptSettings receipt;
+    receipt.setFilterEnabled(true);
+    receipt.setFilterStrength(-1);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setFilterStrength(1);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, ExrModeChangesColorProcessing)
+{
+    ReceiptSettings receipt;
+    receipt.setExrMode(true);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    receipt.setExrMode(false);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, FixedContrastRangesAndCameraMatrixUseClipDefaults)
+{
+    ReceiptSettings receipt;
+    receipt.setDr(25);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    receipt.setDr(70);
+    receipt.setLr(25);
+    ASSERT_FALSE(receipt.hasFixedColorGrade()); // Light strength is zero.
+    receipt.setLs(20);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    receipt.setLs(0);
+    ASSERT_FALSE(receipt.hasFixedColorGrade(true));
+    receipt.setCamMatrixUsed(0);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    ASSERT_FALSE(receipt.hasFixedColorGrade(true));
+    receipt.setCamMatrixUsed(1);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    ASSERT_TRUE(receipt.hasFixedColorGrade(true));
+}
+
+TEST(LookLabelPolicy, IncompleteFinalChannelDoesNotApplyAnyGradation)
+{
+    ReceiptSettings receipt;
+    const QString partial = QStringLiteral("0;1;1;0;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?");
+    receipt.setGradationCurve(partial);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setGradationCurve(partial + QStringLiteral("1e-5;1e-5;1;1;"));
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, SmallSliderMovementsRespectRenderThresholds)
+{
+    ReceiptSettings receipt;
+    for (int direction : {-1, 1})
+    {
+        receipt.setContrast(direction);
+        ASSERT_FALSE(receipt.hasFixedColorGrade());
+        receipt.setContrast(2 * direction);
+        ASSERT_TRUE(receipt.hasFixedColorGrade());
+        receipt.setContrast(0);
+        receipt.setGradientEnabled(true);
+        receipt.setGradientExposure(direction);
+        receipt.setGradientContrast(direction);
+        ASSERT_FALSE(receipt.hasFixedColorGrade());
+        receipt.setGradientContrast(2 * direction);
+        ASSERT_TRUE(receipt.hasFixedColorGrade());
+        receipt.setGradientContrast(0);
+        receipt.setGradientExposure(2 * direction);
+        ASSERT_TRUE(receipt.hasFixedColorGrade());
+        receipt.setGradientExposure(0);
+    }
+    receipt.setClarity(-1);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setClarity(-2);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    receipt.setClarity(1);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, ExplicitAsShotIsNeutralButAnEffectiveTintIsNot)
+{
+    ReceiptSettings receipt;
+    receipt.setTemperature(5200);
+    receipt.setTint(0);
+    ASSERT_FALSE(receipt.hasFixedColorGrade(false, false, true, 5200, 0));
+    ASSERT_TRUE(receipt.hasFixedColorGrade(false, false, true, 6000, 0));
+    receipt.setTint(-3);
+    ASSERT_TRUE(receipt.hasFixedColorGrade(false, false, true, 5200, 0));
+    ASSERT_FALSE(receipt.hasFixedColorGrade(false, false, true, 5200, -3));
+    receipt.setTemperature(-1);
+    ASSERT_FALSE(receipt.hasFixedColorGrade(false, false, true, 5200, 0));
+}
+
+TEST(LookLabelPolicy, LegacyGammaAndDefaultTonemapDoNotOverrideTheTransfer)
+{
+    ReceiptSettings receipt;
+    receipt.setTonemap(1); // the engine starts with Reinhard
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setTonemap(0);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setTonemap(2);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setTonemap(-1);
+    receipt.setGamma(316);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setTransferFunction(QStringLiteral("x"));
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, GradationEditorIgnoresEmptyInputAndStopsAfterBlue)
+{
+    ReceiptSettings receipt;
+    const QString neutral = receipt.gradationCurve();
+    receipt.setGradationCurve(QString());
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setGradationCurve(neutral + QStringLiteral("?"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setGradationCurve(neutral + QStringLiteral("?0;1;1;0;"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setGradationCurve(neutral.left(neutral.lastIndexOf('?')) + QStringLiteral("?0;1;1;0;?"));
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, InteriorBlankInGradationIsAZeroCoordinate)
+{
+    ReceiptSettings receipt;
+    QString curve = receipt.gradationCurve();
+    curve.replace(0, QStringLiteral("1e-5;1e-5;").size(), QStringLiteral("1e-5;;1e-5;"));
+    receipt.setGradationCurve(curve);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, CurveComparisonUsesWidgetPrecisionAndOptionalFinalSeparator)
+{
+    ReceiptSettings receipt;
+    QString curve = receipt.gradationCurve();
+    curve.replace(QStringLiteral("1;1;"), QStringLiteral("1.0000000001;1;"));
+    curve.chop(1);
+    receipt.setGradationCurve(curve);
+    receipt.setHueVsHue(QStringLiteral("0;0;1.0000000001;0;"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, ExtraZeroHeightHuePointsLeaveAllFourCurvesNeutral)
+{
+    ReceiptSettings receipt;
+    const QString flat = QStringLiteral("0;0;0.5;0;1;0;");
+    receipt.setHueVsHue(flat);
+    receipt.setHueVsSaturation(flat);
+    receipt.setHueVsLuminance(flat);
+    receipt.setLumaVsSaturation(flat);
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setHueVsSaturation(QStringLiteral("0;0;0.5;0.00001;1;0;"));
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, CompareNumericCurvesAndCreativeSwitch)
+{
+    ReceiptSettings receipt;
+    receipt.setHueVsHue(QStringLiteral("0.0;0.0;1.0;0.0;"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setAllowCreativeAdjustments(false);
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+    receipt.setAllowCreativeAdjustments(true);
+    receipt.setHueVsHue(QStringLiteral("0.0;0.1;1.0;0.0;"));
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+}
+
+TEST(LookLabelPolicy, EquivalentIdentityGradationAndNegativeLighteningStayUngraded)
+{
+    ReceiptSettings receipt;
+    receipt.setGradationCurve(QStringLiteral("0;0;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setGradationCurve(QStringLiteral("1e-5;1e-5;1;1;?0;0;1;1;?0;0;1;1;?0;0;1;1;"));
+    ASSERT_FALSE(receipt.hasFixedColorGrade());
+    receipt.setGradationCurve(QStringLiteral("0;0;0.5;0.7;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;"));
+    ASSERT_TRUE(receipt.hasFixedColorGrade());
+
+    ReceiptSettings negativeLighten;
+    negativeLighten.setLightening(-1);
+    ASSERT_FALSE(negativeLighten.hasFixedColorGrade());
+    negativeLighten.setLightening(std::numeric_limits<int>::min());
+    ASSERT_FALSE(negativeLighten.hasFixedColorGrade());
+    negativeLighten.setLightening(1);
+    ASSERT_TRUE(negativeLighten.hasFixedColorGrade());
+
+    ReceiptSettings clampedVignette;
+    clampedVignette.setVignetteStrength(50);
+    clampedVignette.setVignetteRadius(80);
+    clampedVignette.setVignetteShape(200);
+    ASSERT_TRUE(clampedVignette.hasFixedColorGrade());
+}
 
 TEST(LookLabelPolicy, TextPerFlavor)
 {
@@ -1766,7 +2006,16 @@ TEST(LookLabelWiring, A1UpdateLookLabelDerivesFromTheOwnerNeverTheActiveReceipt)
     ASSERT_TRUE(bump > sliders.indexOf(QStringLiteral("if( m_slidersDetachedFromReceipt )"))
                 && bump < sliders.indexOf(QStringLiteral("ui->horizontalSliderExposure->setValue( receipt->exposure() );")));
     // The setSliders bump, the grade read in updateLookLabel, and r18's three regrade writers (A1r18TheSwitchAndTheSelectorWrite...).
-    ASSERT_EQ(5, mw.count(QStringLiteral("m_lookLabelSlidersApplied")));
+    // The smoke receipt takes two additional reads to expire the suffix on regrade or switch.
+    ASSERT_EQ(4, mw.count(QStringLiteral("++m_lookLabelSlidersApplied;")));
+    ASSERT_EQ(1, mw.count(QStringLiteral("m_smokeReceiptGeneration = m_lookLabelSlidersApplied;")));
+    const int forcedOff = mw.indexOf(QStringLiteral("auto forceLookAssistOffForSmoke ="));
+    const int suffix = mw.indexOf(QStringLiteral("m_smokeReceiptGradeSuffix = receiptGradeSuffix;"), forcedOff);
+    ASSERT_TRUE(forcedOff >= 0 && suffix > forcedOff);
+    ASSERT_TRUE(suffix < mw.indexOf(QStringLiteral("updateLookLabel();"), forcedOff));
+    ASSERT_TRUE(mw.contains(QStringLiteral("forceLookAssistOffForSmoke( suppliedGrade ?")));
+    ASSERT_TRUE(update.contains(QStringLiteral("!lookOn && m_smokeReceiptGeneration == m_lookLabelSlidersApplied")));
+    ASSERT_EQ(7, mw.count(QStringLiteral("m_lookLabelSlidersApplied")));
     // Called from settings loading before the session model exists: the model is read only once a clip is loaded.
     ASSERT_TRUE(update.contains(QStringLiteral("const int ownerRow = !m_fileLoaded ? -1 : look_label::loadedClipOwnerRow(")));
     // The pump A1 used still sits between the activation and the loader.

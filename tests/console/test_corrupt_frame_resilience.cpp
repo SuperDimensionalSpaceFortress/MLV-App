@@ -692,6 +692,11 @@ QStringList redrawSitePinFailures( const QString &rawSrc )
     if( src.count( QStringLiteral( "int64_t redrawSource" ) ) != 1 )
         failures << QStringLiteral( "draw path: not exactly one redrawSource declaration (the window anchor)" );
     const int jump = src.indexOf( QStringLiteral( "goto bad_frame_redraw;" ) );
+    const int label = src.indexOf( QStringLiteral( "bad_frame_redraw:" ) );
+    const int labelEnd = label < 0 ? -1 : src.indexOf( QStringLiteral( "const uint32_t frameNumber" ), label );
+    if( label < 0 || labelEnd < 0
+        || !src.mid( label, labelEnd - label ).contains( QStringLiteral( "slot.renderFailed = false;" ) ) )
+        failures << QStringLiteral( "draw path: bad_frame_redraw does not reset slot.renderFailed = false" );
     const int windowStart = jump < 0 ? -1 : src.lastIndexOf( QStringLiteral( "int64_t redrawSource" ), jump );
     const QString window = windowStart < 0 ? QString() : src.mid( windowStart, jump - windowStart );
     if( !window.contains( QStringLiteral( "BadFramePlaybackPolicy::nextBadFrameRedraw(" ) )

@@ -36,20 +36,21 @@ typedef struct recursive_bf_timing_t
         double output_ms;
 } recursive_bf_timing_t;
 
-extern void recursive_bf_wrap(
+/* Return 1 only when a complete filtered image was written. */
+extern int recursive_bf_wrap(
         uint16_t * img_in,
         uint16_t * img_out,
         float sigma_spatial, float sigma_range,
         int width, int height, int channel);
 
-extern void recursive_bf_wrap_with_output_lut(
+extern int recursive_bf_wrap_with_output_lut(
         uint16_t * img_in,
         uint16_t * img_out,
         float sigma_spatial, float sigma_range,
         int width, int height, int channel,
         const uint16_t * output_lut);
 
-extern void recursive_bf_wrap_with_curve_index_lut(
+extern int recursive_bf_wrap_with_curve_index_lut(
         uint16_t * img_in,
         uint16_t * img_out,
         float sigma_spatial, float sigma_range,

@@ -425,10 +425,22 @@ TEST(GlComputeAmazeR1, A10CpuSubmitTimeIsNotPublishedAsKernelTime)
 
 TEST(GlComputeAmazeR1, A11WorkspaceBuffersAreCoherentAcrossInvocations)
 {
-    const QString src = QString::fromUtf8(shaderSource("k_clear_tile"));
-    ASSERT_TRUE(src.contains(QStringLiteral("coherent buffer WsFloat0")));
-    ASSERT_TRUE(src.contains(QStringLiteral("coherent buffer WsFloat1")));
-    ASSERT_TRUE(src.contains(QStringLiteral("coherent buffer WsUint")));
+    // Check every shader with an in-dispatch dependency, including the
+    // barriers that publish each completed row to the next one.
+    const std::set<std::string> rowKernels = {
+        "k_nyquist_refine_row_prefix", "k_green_plane_hvwt_refinement_row_parallel",
+        "k_pmwt_refinement_row_parallel"
+    };
+    for (const auto &spec : GpuGlComputeAmaze::shaderSpecs())
+    {
+        const QString src = QString::fromUtf8(spec.source);
+        const bool sharedRows = rowKernels.count(spec.name) != 0;
+        ASSERT_EQ(sharedRows, src.contains(QStringLiteral("memoryBarrierBuffer()")));
+        ASSERT_EQ(sharedRows, src.contains(QStringLiteral("#define ROW_SHARED coherent")));
+        ASSERT_TRUE(src.contains(QStringLiteral("ROW_SHARED buffer WsFloat0")));
+        ASSERT_TRUE(src.contains(QStringLiteral("ROW_SHARED buffer WsFloat1")));
+        ASSERT_TRUE(src.contains(QStringLiteral("ROW_SHARED buffer WsUint")));
+    }
 }
 
 TEST(GlComputeAmazeR1, A12CompileFailureKeepsItsDiagnosticAcrossCleanup)
@@ -440,7 +452,8 @@ TEST(GlComputeAmazeR1, A12CompileFailureKeepsItsDiagnosticAcrossCleanup)
     ASSERT_TRUE(cleanupAt >= 0);
     const int returnAt = body.indexOf(QStringLiteral("return false;"), cleanupAt);
     ASSERT_TRUE(returnAt > cleanupAt);
-    ASSERT_TRUE(body.mid(cleanupAt, returnAt - cleanupAt).contains(QStringLiteral("m_lastError = failure;")));
+    ASSERT_TRUE(body.left(cleanupAt).contains(QStringLiteral("const QString preservedError = log.isEmpty()")));
+    ASSERT_TRUE(body.mid(cleanupAt, returnAt - cleanupAt).contains(QStringLiteral("m_lastError = preservedError;")));
 }
 
 TEST(GlComputeAmazeR1, A13CacheHashSeparatesFieldsUnambiguously)

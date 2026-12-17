@@ -382,16 +382,26 @@ def check_modules(folder, binding, plan, row):
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
+    log_obj = gui.get('log') if isinstance(gui.get('log'), dict) else {}
+    log_summary = log_obj.get('summary') if isinstance(log_obj.get('summary'), dict) else {}
     gpu_summary_candidates = [s for s in (
         gui.get('gpu_summary'),
-        gui.get('log', {}).get('gpuSummary'),
-        gui.get('log', {}).get('summary', {}).get('gpu_summary'),
+        log_obj.get('gpuSummary'),
+        log_summary.get('gpu_summary'),
     ) if isinstance(s, dict)]
     summary_keys = ('cpu_frames', 'gpu_recon_readback_frames',
                     'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')
+    summary_session = log_summary.get('session')
+    if summary_session is not None:
+        require(_is_strict_int(summary_session), 'invalid preview summary session')
+    if gpu_summary_candidates:
+        require(summary_session is not None, 'missing preview summary session')
     for candidate in gpu_summary_candidates:
         require(all(k in candidate and _is_strict_int(candidate[k]) and candidate[k] >= 0 for k in summary_keys),
                 'invalid preview gpu_summary count')
+        require('session' in candidate and _is_strict_int(candidate['session']),
+                'invalid preview gpu_summary session')
+        require(candidate['session'] == summary_session, 'conflicting preview gpu_summary session')
     if len(gpu_summary_candidates) > 1:
         require(all({k: s[k] for k in summary_keys} == {k: gpu_summary_candidates[0][k] for k in summary_keys}
                     and s == gpu_summary_candidates[0] for s in gpu_summary_candidates[1:]),

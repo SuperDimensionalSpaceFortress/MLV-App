@@ -408,7 +408,7 @@ TEST(Debayered16HonourScaleWiring, ExportNeverNamesTheReducedReconEntries)
     }
     exportBodies.append(readRepoFile(QStringLiteral("platform/qt/SingleFrameExportDialog.cpp")));
     // The two frame-reading export bodies call the export entry, not a playback one.
-    ASSERT_TRUE(exportBodies.at(0).contains(QStringLiteral("getMlvProcessedFrame16(")));
+    ASSERT_TRUE(exportBodies.at(0).contains(QStringLiteral("getMlvProcessedFrame16WithStatus(")));
     for (const QString & body : exportBodies)
     {
         ASSERT_TRUE(body.size() > 0);
@@ -475,7 +475,7 @@ TEST(Debayered16HonourScaleWiring, DrawFrameReportsADebayeredFrameOnlyFromThisDr
     const int resetAt = body.indexOf(QStringLiteral("resetMlvLastDebayerStageMilliseconds();"), branchAt);
     const int gpuAt = body.indexOf(QStringLiteral("if ( useGpuAmazeDebayer && m_pMlvObject )"), branchAt);
     const int bilinearStartAt = body.indexOf(QStringLiteral("const double gpuBilinearFrameStart = mlv_stage_timing_now();"), gpuAt);
-    const int bilinearReadAt = body.indexOf(QStringLiteral("m_gpuBilinearDebayerRawFrame.data() );"), gpuAt);
+    const int bilinearReadAt = body.indexOf(QStringLiteral("m_gpuBilinearDebayerRawFrame.data() )"), gpuAt);
     // Adversary 3b8a688e A1: the fallback's total is its own decode + llrawproc (the raw-float read) plus its own CPU
     // debayer, never the failed GPU attempt between them.
     const int rawFloatMsAt = body.indexOf(QStringLiteral(
