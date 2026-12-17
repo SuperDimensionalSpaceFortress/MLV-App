@@ -1563,3 +1563,28 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with gate._pin_directory(pin_target, root=root / 'pin'):
                     with self.assertRaises(OSError):
                         os.rename(pin_target, root / 'pin' / 'renamed')
+
+    def test_bench_admission_rejects_reparse_and_state_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            folder = state / SHA / 'bachelor' / '1'
+            plan = gate.plan_for(SHA, ['src/mlv/llrawproc/dualiso.c'], 'bachelor', attempt=1)
+            gate.publish(folder / 'request.json', plan)
+            req_hash = gate.digest(folder / 'request.json')
+            card = f'GPU-BENCH-{SHA[:12].upper()}-BACHELOR-1'
+            gate.check_bench_admission(folder / 'request.json', req_hash, card, state=state)
+            with self.assertRaises(ValueError):
+                gate.check_bench_admission(folder / 'request.json', req_hash, card, state=root / 'other-state')
+            if os.name == 'nt':
+                junc_state = root / 'junc-state'
+                junc_parent = junc_state / SHA / 'bachelor'
+                junc_parent.mkdir(parents=True)
+                real_dir = root / 'real-attempt'
+                gate.publish(real_dir / 'request.json', plan)
+                r = subprocess.run(['cmd', '/c', 'mklink', '/J', str(junc_parent / '1'), str(real_dir)],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with self.assertRaisesRegex(ValueError, 'reparse point under state'):
+                    gate.check_bench_admission(junc_parent / '1' / 'request.json',
+                                               gate.digest(real_dir / 'request.json'), card, state=junc_state)

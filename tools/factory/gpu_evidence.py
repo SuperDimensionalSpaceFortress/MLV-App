@@ -849,8 +849,12 @@ def _valid_cases(cases):
             and len(set(cases)) == len(cases))
 
 
-def check_bench_admission(request, expected_hash, card):
+def check_bench_admission(request, expected_hash, card, state=None):
     """A slot may open long after a retry was queued. Re-read raw history at launch."""
+    request = Path(request)
+    state_root = Path(state) if state is not None else (request.parents[3] if len(request.parents) >= 4 else None)
+    require(state_root is not None, 'wrong bench request')
+    _reject_reparse_point(state_root, request)
     data = request.read_bytes()
     require(hashlib.sha256(data).hexdigest() == expected_hash, 'bench request changed')
     plan = json.loads(data)
@@ -859,18 +863,25 @@ def check_bench_admission(request, expected_hash, card):
     require(request.name == 'request.json' and re.fullmatch('[0-9a-f]{40}', sha)
             and host in HOSTS and type(attempt) is int and attempt in (1, 2, 3)
             and _valid_cases(plan.get('cases'))
-            and folder.parts[-3:] == (sha, host, str(attempt))
+            and folder == state_root / sha / host / str(attempt)
             and card == f'GPU-BENCH-{sha[:12].upper()}-{host.upper()}-{attempt}', 'wrong bench request')
     for ordinal in range(1, attempt + 1):
         current = folder.parent / str(ordinal)
+        req_path = current / 'request.json'
+        ref_path = current / 'preview-reference.json'
+        assessment = current / 'assessment.json'
+        _reject_reparse_point(state_root, req_path)
+        _reject_reparse_point(state_root, current / 'result.json')
+        _reject_reparse_point(state_root, current / 'venue-baseline.json')
         prior = dict(plan, attempt=ordinal)
-        require(json.loads((current / 'request.json').read_text()) == prior, 'bench plan changed')
+        require(json.loads(req_path.read_text()) == prior, 'bench plan changed')
         if plan.get('reference_sha256'):
-            require(digest(current / 'preview-reference.json') == plan['reference_sha256'],
+            _reject_reparse_point(state_root, ref_path)
+            require(digest(ref_path) == plan['reference_sha256'],
                     'bench reference changed')
         expected = 'retry' if ordinal < attempt else 'pending'
-        assessment = current / 'assessment.json'
-        if assessment.exists():
+        if assessment.exists() or assessment.is_symlink():
+            _reject_reparse_point(state_root, assessment)
             require(json.loads(assessment.read_text())['status'] == expected, 'bench assessment changed')
         require(decision(prior, current)[0] == expected, 'bench history requires reconciliation')
 
@@ -962,12 +973,13 @@ def main():
     p.add_argument('--dll', type=Path)
     p.add_argument('--archive-sha256')
     p.add_argument('--repo', type=Path, default=Path.cwd())
+    p.add_argument('--admit-state', type=Path)
     p.add_argument('--base')
     p.add_argument('--head')
     args = p.parse_args()
     if args.admit_bench:
         request, expected_hash, card = args.admit_bench
-        check_bench_admission(Path(request), expected_hash, card)
+        check_bench_admission(Path(request), expected_hash, card, state=args.admit_state)
         return
     if args.bind:
         if not (args.exe and args.dll and args.archive_sha256) or args.base or args.head:
