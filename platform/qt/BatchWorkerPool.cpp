@@ -228,10 +228,17 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         {
             pids.reserve( static_cast<int>( capacity ) ); /* r9 (adversary 58774617 A3): collecting a list never allocates */
             /* r10 (adversary cb701453 A1): nor does anything recorded after the read: a late read's hand-over to owed, the
-             * union and the undecided each have room for every pid the attempt may hold (the owed and what it lists) */
+             * union and the undecided each have room for every pid the attempt may hold (the owed and what it lists).
+             * r10 (adversary 8077d1a0 A1): spent() is asked before each of these steps, so none starts once the wait is
+             * spent. Advisory 8077d1a0 A4: owed is made the census's own list first (a shared list whose room is reserved
+             * would stay shared through reserve, and its hand-over would allocate). */
             const auto most = owed.size() + static_cast<int>( capacity );
+            if( spent() ) return false;
+            owed.detach();
             owed.reserve( most );
+            if( spent() ) return false;
             check.reserve( most );
+            if( spent() ) return false;
             undecided.reserve( most );
         }
         catch( ... )
@@ -254,7 +261,10 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
             owed += pids; /* r9 (adversary 9ca82620 A3): a read that ended after the wait: its pids are owed, nothing more */
             return false;
         }
+        /* r10 (adversary 8077d1a0 A2): the census is whole only when its last read that listed the job did so whole; a
+         * Short read after a Whole one proves that list is no longer whole (a Failed read lists nothing, so says nothing) */
         if( answer == CensusRead::Whole ) listed = true;
+        else if( answer == CensusRead::Short ) listed = false;
         /* r9 (adversary e59820bd A3): the union (the owed, then what was listed, without repeats) asks spent() before each
          * pid and once after the last; a deadline it meets ends the census as a late read does */
         const QVector<quint32> &owedBefore = owed;

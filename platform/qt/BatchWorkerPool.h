@@ -129,7 +129,10 @@ public:
      * owed (a late read's hand-over), the union and the undecided room for every pid the attempt may hold. Should the
      * union still throw (no room was set up), the read's pids are handed to owed and the job is asked again; should
      * recording the undecided throw, every pid of the attempt is already owed and the job is asked again. Only a hand-over
-     * that throws can drop a listed pid, and that alone is left to censusOrLost. */
+     * that throws can drop a listed pid, and that alone is left to censusOrLost. r10 (adversary 8077d1a0 A1): spent() is
+     * asked before each step of that setup too, and owed is made the census's own list first (advisory A4). A2: "a read
+     * ended Whole" means the last read that listed the job (Whole or Short; a Failed read lists nothing) was Whole: a
+     * Short read after a Whole one proves the earlier list no longer whole, so the census is then not whole. */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
