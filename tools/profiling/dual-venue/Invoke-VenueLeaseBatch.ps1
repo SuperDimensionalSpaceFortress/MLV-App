@@ -2282,7 +2282,11 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     } elseif ([string]::Equals($r, 'lease-ended', [StringComparison]::Ordinal)) {
         # r7 (A3 sibling): each state's why as Update-QuietLeaseRequest writes it ("lease request exited rc=<int>[ after it was active]: <stderr line>", the owner check's
         # own text, "pending <int>s")
-        $endedTail = '(?:exited: lease request exited rc=(?<int_rc>-?[0-9]+)(?: after it was active)?: [\s\S]*|owner-mismatch: [\s\S]*|pending: pending (?<int_wait>-?[0-9]+)s)'
+        # r8 (adversary-35b95289.json A3): only the states a BATCH lease can reach. A batch opens on an active lease (Open-LeaseBatch), and Update-QuietLeaseRequest sets
+        # $Lease.active once and never clears it, so on a batch lease it answers active or exited, never pending; the owner check ran when the active line was read, before
+        # admission, and a lease whose check failed is never admitted, so owner-mismatch cannot follow either. The exited why always carries " after it was active", and its
+        # tail is the last non-blank stderr line ("`r?`n" split: no line feed in it; empty when stderr had none)
+        $endedTail = 'exited: lease request exited rc=(?<int_rc>-?[0-9]+) after it was active: [^\n]*'
         $ok = (Test-AgentWhyText $why "$endedTail|the batch job left without a normal end, or the wrapper exited") -or
             (Test-AgentWhyOwnGatedJob $why ' found ' "it $endedTail" $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'demoted', [StringComparison]::Ordinal)) {
@@ -2292,16 +2296,28 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     } elseif ([string]::Equals($r, 'job-stopped-lease-lost', [StringComparison]::Ordinal)) {
         $ok = Test-AgentWhyOwnGatedJob $why ' ' 'no active batch lease|lease wrapper pid=(?<int_pid>-?[0-9]+) exited rc=(?<int_rc>-?[0-9]+)' $Token $Rec $Line
     } elseif ([string]::Equals($r, 'job-stopped-lease-end', [StringComparison]::Ordinal)) {
-        $ok = Test-AgentWhyOwnGatedJob $why ' ' '(?<int_rem>-?[0-9]+)s left before until=(?<long_until>-?[0-9]+) \(guard (?<int_guard>10)s\)' $Token $Rec $Line
+        # r8 (adversary-35b95289.json A4): the until= in the stop why is the lease's own until, the one this receipt line publishes as untilEpoch (Get-LeaseBatchJobStop and
+        # Write-LeaseBatchReceipt both read $Lease.active.until of the batch's lease): the agent's [long] text of it (Get-AgentReceiptUntilText), else no evidence
+        $ut = Get-AgentReceiptUntilText $Rec $Line
+        $ok = ($null -ne $ut) -and (Test-AgentWhyOwnGatedJob $why ' ' ('(?<int_rem>-?[0-9]+)s left before until=(?<long_until>' + [regex]::Escape($ut) + ') \(guard (?<int_guard>10)s\)') $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'job-stopped-demoted', [StringComparison]::Ordinal)) {
         $ok = Test-AgentWhyOwnGatedJob $why ' ' $gapTail $Token $Rec $Line
     } elseif ([string]::Equals($r, 'superseded', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why ' took a fresh lease' $ex
         $ok = ($null -ne $jid -and $jid -cmatch '-lb[0-9a-f]{12}$' -and (Test-AgentGatedJobId $jid $Rec $Line))
     } elseif ([string]::Equals($r, 'job-not-completed', [StringComparison]::Ordinal)) {
-        $ok = $Token -cmatch '\A[0-9a-f]{12}\z' -and $why -cmatch ('\A(?:cancel file present after admission, before launch|the close job of lease batch ' + $Token +
+        # r8 (adversary-35b95289.json A3): the pre-launch why is one a BATCH lease's refusal writes. A batch lease is a quiet lease, so Confirm-HeavySlotHeldForLaunch hands
+        # off to Confirm-QuietLeaseHeldForLaunch, whose only reason is holder-lost (busy is the unleased holder's), and the receipt is written only while $script:QuietLease
+        # is the batch's lease, so "no admitted quiet lease" cannot reach it. Its whys: the wrapper's Update-QuietLeaseRequest state (exited only, as for lease-ended above),
+        # "lease held=..." (unreachable: the admission's heavySlotHeld IS the lease's active.held, read from the same object), the renew call that did not complete
+        # (Complete-HeavySlotCli: a timeout, or Start-HeavySlotCli's python / script / start failure) and the renew that did not return this lease's flag
+        $preTail = 'pre-launch holder-lost: (?:quiet lease wrapper pid=(?<int_pid>-?[0-9]+) exited: lease request exited rc=(?<int_rc>-?[0-9]+) after it was active: [^\n]*' +
+            '|pre-launch lease renew: (?:did not return within (?<int_timeout>-?[0-9]+) s|python not found \([\s\S]*\)|heavy-slot\.py not found \([\s\S]*\)' +
+            '|heavy-slot\.py lease renew --label [\s\S]* failed to start: [\s\S]*)' +
+            "|pre-launch lease renew rc=(?<int_rc>-?[0-9]+) did not return this lease's active flag \(slot (?<int_slot>-?[0-9]+), pid (?<int_pid>-?[0-9]+)\): out=\[[\s\S]*\] err=\[[\s\S]*\])"
+        $ok = $Token -cmatch '\A[0-9a-f]{12}\z' -and (Test-AgentWhyText $why ('cancel file present after admission, before launch|the close job of lease batch ' + $Token +
             ' is queued after admission, before launch|not-after passed (?:after admission, before launch|at the last check before launch)' +
-            '|queue expired after admission, before launch|pre-launch (?:holder-lost|busy): [\s\S]*|the batch job left without a normal end, or the wrapper exited)\z')
+            '|queue expired after admission, before launch|' + $preTail + '|the batch job left without a normal end, or the wrapper exited'))
     } elseif ([string]::Equals($r, 'agent-exit', [StringComparison]::Ordinal)) {
         $ok = [string]::Equals($why, 'the agent is stopping', [StringComparison]::Ordinal)
     }
@@ -2386,9 +2402,61 @@ function Test-AgentWhyText($Text, [string]$Pattern) {
     $true
 }
 
+function Get-AgentReceiptUntilText($Rec, [string]$Line) {
+    # r8 (adversary-35b95289.json A4): the receipt line's untilEpoch as the agent's job stop prints the same value. Write-LeaseBatchReceipt publishes $l.active.until, the
+    # [double] ConvertFrom-QuietLeaseActiveLine parsed from heavy-slot.py's until=, and Get-LeaseBatchJobStop prints $([long]$Lease.active.until): PowerShell's [long] of that
+    # double (to nearest, ties to even; an overflow throws, so the agent writes no such why). $null when the line's untilEpoch is not one JSON number (read from the line's
+    # text, never ConvertFrom-Json's coercion), is not finite and above 0, or its [long] overflows (9.2233720368547758E18 is 2^63: Int64.MaxValue has no double of its own)
+    $raw = Get-JsonRawNumberMember $Line 'untilEpoch'
+    if ($null -eq $raw) { return $null }
+    $d = [double]0
+    if (-not [double]::TryParse($raw, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -or [double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -le 0) { return $null }
+    try { $l = [long]$d } catch { return $null }
+    [string]$l
+}
+
+function Get-JsonRawNumberMember([string]$Line, [string]$Name) {
+    # r8 (adversary-35b95289.json A4): one top-level member of a JSON object line as its text holds it, when it is a JSON number (Get-JsonRawStringMember's rules otherwise)
+    $doc = $null
+    try {
+        $opt = [System.Text.Json.JsonDocumentOptions]::new()
+        $opt.MaxDepth = 1024; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip
+        $doc = [System.Text.Json.JsonDocument]::Parse($Line, $opt)
+        if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
+        foreach ($p in $doc.RootElement.EnumerateObject()) {
+            if ([string]::Equals($p.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) { if ($p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number) { return $p.Value.GetRawText() }; return $null }
+        }
+        $null
+    } catch { $null } finally { if ($null -ne $doc) { $doc.Dispose() } }
+}
+
+function Get-AgentReceiptCulture($Rec, [string]$Line) {
+    # r8 (adversary-35b95289.json A1): the culture the writing agent matched its job patterns under (Write-LeaseBatchReceipt's cultureName: its CurrentCulture name). The
+    # agent's -match ignores case, and .NET builds an ignore-case regex for the CURRENT culture (tr-TR and az: 'i' and 'I' are not one letter there), so '\Amix-' is light
+    # for MIX-render under en-US and gated under tr-TR. $null when the line has no cultureName, it is not one JSON string, or it names no culture .NET knows ("" is the
+    # invariant culture)
+    if ($null -eq $Rec -or $null -eq $Rec.PSObject -or $null -eq $Rec.PSObject.Properties['cultureName']) { return $null }
+    $n = Get-JsonRawStringMember $Line 'cultureName'
+    if ($null -eq $n -or $n -cnotmatch '\A[A-Za-z0-9-]{0,85}\z') { return $null }
+    try { [Globalization.CultureInfo]::GetCultureInfo($n, $true) } catch { $null }
+}
+
+function Test-AgentRegexMatch([string]$Pattern, [string]$Text, [Text.RegularExpressions.RegexOptions]$Options, [Globalization.CultureInfo]$Culture) {
+    # r8 (adversary-35b95289.json A1): <Pattern> matched as the writing agent matched it: built under ITS culture (a .NET regex takes the current culture when it is
+    # constructed), with a 250 ms match bound. Never through PowerShell's -match, whose regex cache keeps the culture of the first use. Throws for a pattern that does not
+    # compile or a match past the bound (the caller reads that as an unknown class)
+    $old = [Globalization.CultureInfo]::CurrentCulture
+    try {
+        [Globalization.CultureInfo]::CurrentCulture = $Culture
+        return [regex]::new($Pattern, $Options, [TimeSpan]::FromMilliseconds(250)).IsMatch($Text)
+    } finally { [Globalization.CultureInfo]::CurrentCulture = $old }
+}
+
 function ConvertFrom-AgentB64Text($Text) {
     # r6 pass 13: the agent's lossless text field (base64 of UTF-16LE code units, [Text.Encoding]::Unicode), decoded; $null when it is not one string of whole code units
-    if ($Text -isnot [string]) { return $null }
+    # r8 (adversary-35b95289.json A5): and only the text [Convert]::ToBase64String writes (the base64 alphabet in groups of four, '=' padding): FromBase64String skips white
+    # space, so "agBvAGIA<TAB>PQ..." decoded while the copy the event prints (only the alphabet kept) could not be read back
+    if ($Text -isnot [string] -or $Text -cnotmatch '\A(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\z') { return $null }
     try { $b = [Convert]::FromBase64String($Text) } catch { return $null }
     if ($b.Length % 2 -ne 0) { return $null }
     [Text.Encoding]::Unicode.GetString($b)
@@ -2420,18 +2488,19 @@ function Test-AgentGatedJobId([string]$JobId, $Rec, [string]$Line) {
     ($null -ne $light) -and -not $light
 }
 
-function Get-AgentPublishedPattern($Rec, [string]$Line, [string]$Name, [Text.RegularExpressions.RegexOptions]$Options) {
+function Get-AgentPublishedPattern($Rec, [string]$Line, [string]$Name) {
     # r6 (adversary-18da6038.json A2): one job pattern the writing agent published in its receipt line (Write-LeaseBatchReceipt: gateExemptJobPattern, gateStageJobPattern).
-    # ABSENT (no such member: an agent that predates them), PUBLISHED (regex: compiled with the agent's own matching, -match ignoring case and -cmatch not, and a 250 ms match
-    # bound), or INVALID (the member is there but is not one JSON string, or does not compile). The text is read from the line (Get-JsonRawStringMember), never through
-    # ConvertFrom-Json's coercion. A line names a member once (Test-VenueJsonMemberNamedTwice), so the record's member is the line's.
+    # ABSENT (no such member: an agent that predates them), PUBLISHED (text: the pattern), or INVALID (the member is there but is not one JSON string that decodes). The text
+    # is read from the line (Get-JsonRawStringMember), never through ConvertFrom-Json's coercion. A line names a member once (Test-VenueJsonMemberNamedTwice), so the
+    # record's member is the line's.
+    # r8 (adversary-35b95289.json A1): the text only; Test-AgentLightJobId builds the regex under the writer's culture (Test-AgentRegexMatch), and one that does not compile
+    # is an unknown class there
     $present = ($null -ne $Rec -and $null -ne $Rec.PSObject -and $null -ne $Rec.PSObject.Properties[$Name])
-    if (-not $present) { return [pscustomobject]@{ state = 'ABSENT'; regex = $null } }
+    if (-not $present) { return [pscustomobject]@{ state = 'ABSENT'; text = $null } }
     # r6 pass 13 (adversary-bd83d992.json A1): published as base64 of the pattern's UTF-16 code units (<name>B64), so the writer's '?' for a non-ASCII byte never changes it
     $p = ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line $Name)
-    if ($null -eq $p) { return [pscustomobject]@{ state = 'INVALID'; regex = $null } }
-    try { return [pscustomobject]@{ state = 'PUBLISHED'; regex = [regex]::new($p, $Options, [TimeSpan]::FromMilliseconds(250)) } }
-    catch { return [pscustomobject]@{ state = 'INVALID'; regex = $null } }
+    if ($null -eq $p) { return [pscustomobject]@{ state = 'INVALID'; text = $null } }
+    [pscustomobject]@{ state = 'PUBLISHED'; text = $p }
 }
 
 function Get-AgentReceiptJobId($Why, [string]$Tail, [bool]$Exact = $false) {
@@ -2462,15 +2531,21 @@ function Test-AgentLightJobId([string]$JobId, $Rec = $null, [string]$Line = '') 
     # override only narrows). r6 (adversary-18da6038.json A2): with the patterns the WRITING agent published in its receipt line (Get-AgentPublishedPattern), each one it
     # published; the agent's DEFAULTS (below, verbatim) for one it did not (an agent that predates the fields). $null (the class is unknown: the line is no evidence) when a
     # published pattern is unusable or a match runs past its bound. A published pattern is the agent's text after its writer's '?' for a byte outside printable ASCII.
-    $ex = Get-AgentPublishedPattern $Rec $Line 'gateExemptJobPatternB64' ([Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    $st = Get-AgentPublishedPattern $Rec $Line 'gateStageJobPatternB64' ([Text.RegularExpressions.RegexOptions]::None)
-    if ($ex.state -ceq 'INVALID' -or $st.state -ceq 'INVALID') { return $null }
+    # r8 (adversary-35b95289.json A2): a line with NEITHER pattern is an agent that predates them, and it may run any override (-GateExemptJobPattern, -GateStageJobPattern),
+    # so its defaults say nothing of how it classified a job: an empty light pattern and a stage pattern that matches nothing make every id gated. The agent writes a
+    # job-naming reason only for a job it classified gated, so for such a line any id is one it can have written: not light ($false; Test-AgentGatedJobId still refuses a close
+    # job). One pattern without the other, or patterns without the culture they were matched under, is no line any agent writes: unknown ($null).
+    # r8 (adversary-35b95289.json A1): each pattern is matched under the writer's culture (Get-AgentReceiptCulture, Test-AgentRegexMatch)
+    $ex = Get-AgentPublishedPattern $Rec $Line 'gateExemptJobPatternB64'
+    $st = Get-AgentPublishedPattern $Rec $Line 'gateStageJobPatternB64'
+    if ($ex.state -ceq 'ABSENT' -and $st.state -ceq 'ABSENT') { return $false }
+    if ($ex.state -cne 'PUBLISHED' -or $st.state -cne 'PUBLISHED') { return $null }
+    $cul = Get-AgentReceiptCulture $Rec $Line
+    if ($null -eq $cul) { return $null }
     try {
-        $light = $(if ($ex.state -ceq 'PUBLISHED') { $ex.regex.IsMatch($JobId) } else { $JobId -match '^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$' })
-        if ($light) { return $true }
+        if (Test-AgentRegexMatch $ex.text $JobId ([Text.RegularExpressions.RegexOptions]::IgnoreCase) $cul) { return $true }
         if (-not ($JobId -cmatch '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\z')) { return $false }
-        if ($st.state -ceq 'PUBLISHED') { return $st.regex.IsMatch($JobId) }
-        return $true
+        return (Test-AgentRegexMatch $st.text $JobId ([Text.RegularExpressions.RegexOptions]::None) $cul)
     } catch { return $null }
 }
 

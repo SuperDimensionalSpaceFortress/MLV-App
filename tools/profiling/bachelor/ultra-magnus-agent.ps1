@@ -4300,6 +4300,9 @@ function Write-LeaseBatchReceipt {
         # printable ASCII as '?': a pattern or a job id with such a character would read back as another pattern or id
         gateExemptJobPatternB64 = (ConvertTo-LeaseBatchReceiptB64 $GateExemptJobPattern); gateStageJobPatternB64 = (ConvertTo-LeaseBatchReceiptB64 $GateStageJobPattern)
         whyB64 = (ConvertTo-LeaseBatchReceiptB64 $Why)
+        # r8 (adversary-35b95289.json A1): and the culture Get-GateExemptClass matched them under: its -match ignores case, and .NET builds an ignore-case regex for the
+        # current culture ('\Amix-' matches MIX-render under en-US, not under tr-TR), so a reader matches the published patterns under this name ("" is the invariant culture)
+        cultureName = [Globalization.CultureInfo]::CurrentCulture.Name
     }
     try {
         $line = (([pscustomobject]$rec) | ConvertTo-Json -Compress -Depth 6) -replace '[^\x20-\x7E]', '?'
