@@ -524,6 +524,74 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 40.0)
         self.assert_refused_before_any_venue_work(r, rd, "SPEC_READ_TIMEOUT", self.specs[0])
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1 (PR #1000 pass-6 A2, scalar part)
+    SCALAR_PATH_SITES = ("split", "scripts", "rundir", "legspec")
+
+    def test_scalar_path_a_stalled_lookup_before_the_spec_read_ends_at_the_deadline_with_exit_3(self) -> None:
+        """PR #1000 pass-6 A2 (scalar part): Expand-PathList's Test-Path (the -LegSpec a,b split), the -QuietScript/-LegScript check, -RunDir's New-Item and Resolve-Path and each
+        -LegSpec's Test-Path and Resolve-Path ran synchronously BEFORE the bounded spec read, so a share that stopped answering consumed -DeadlineUtc before the spec read, the guard
+        or any typed line (on 8c6e586b a 30 s stall at each site ended 27 s past a 6 s deadline; a lookup that never answers held the chain for good). Each now runs on the bounded
+        worker under the spec read's bound: a lookup that stalls past the deadline ends the plan through the deadline guard (exit 3, CHAIN_RESULT every leg NOT_RUN DEADLINE), well
+        inside the 60 s stall, with no probe, no claim and nothing written to -ChainLog. RED on 8c6e586b: the -TestPathLookupDelaySec seam is unknown (no CHAIN_RESULT)."""
+        for site in (*self.SCALAR_PATH_SITES, ""):
+            with self.subTest(site or "every-site"):
+                rd = self.case / f"lane-SP-stall-{site or 'all'}"
+                t0 = time.monotonic()
+                r = self.run_chain(rd, [self.specs[0], self.specs[1]], "-TestPathLookupDelaySec", "60", *(("-TestPathLookupSite", site) if site else ()), deadline_sec=12)
+                took = time.monotonic() - t0
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertLess(took, 40.0, f"the stalled {site or 'every-site'} lookup held the chain {took:.1f} s")
+                res = chain_result(r.stdout)
+                self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE"), ("NOT_RUN", "DEADLINE")], r.stdout)
+                self.assertEqual(res["stopReason"], "DEADLINE")
+                self.assertEqual(self.quiet_calls(), [])
+                self.assertEqual(self.leg_calls(), [])
+                self.assertFalse(self.claim_path.exists())
+                self.assertFalse((rd / "chain.log").exists(), "a plan the deadline ended before the output guard writes no chain log")
+
+    def test_scalar_path_a_lookup_that_uses_its_whole_cap_is_typed_path_lookup_timeout(self) -> None:
+        """The lookup's own cap (the spec read's, 120 s, cut to 2 s in a copy of the runner): a lookup that does not answer within it while the deadline is still far is the typed
+        `CHAIN_USAGE PATH_LOOKUP_TIMEOUT` (exit 2) before any probe or claim, and the abandoned worker never holds the process (Stop-Usage exits past it: a usage exit that
+        waited for the 60 s stall would take > 40 s). RED on 8c6e586b: the seam is unknown and no lookup is bounded."""
+        mut = self.mutated_runner("$specReadCapSec = 120.0\n", "$specReadCapSec = 2.0\n", count=1)
+        for site in self.SCALAR_PATH_SITES:
+            with self.subTest(site):
+                rd = self.case / f"lane-SP-cap-{site}"
+                t0 = time.monotonic()
+                r = self.run_chain(rd, [self.specs[0], self.specs[1]], "-TestPathLookupDelaySec", "60", "-TestPathLookupSite", site, runner=mut, deadline_sec=300)
+                took = time.monotonic() - t0
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertLess(took, 40.0, f"the abandoned {site} lookup held the process {took:.1f} s")
+                self.assertIn("CHAIN_USAGE PATH_LOOKUP_TIMEOUT ", r.stderr)
+                self.assertNotIn("CHAIN_RESULT=", r.stdout)
+                self.assertEqual(self.quiet_calls(), [])
+                self.assertEqual(self.leg_calls(), [])
+                self.assertFalse(self.claim_path.exists())
+
+    def test_scalar_path_lookups_keep_their_answers(self) -> None:
+        """Parity (green on 8c6e586b and on the bounded head): a spec whose own name holds a comma is kept whole, a bare name resolves under legs\\, a relative -RunDir
+        resolves against the working directory, and a missing spec or script is the same usage refusal."""
+        comma = self.case / "fx,comma.json"
+        comma.write_text(json.dumps({**VALID_SPEC, "legId": "fx-comma"}), encoding="utf-8")
+        r = self.run_chain(self.case / "lane-SP-comma", [comma])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([(l["status"], Path(l["spec"]).name) for l in chain_result(r.stdout)["legs"]], [("RAN", "fx,comma.json")])
+        leaf = sorted((DV / "legs").glob("*.json"))[0]
+        args = self.chain_args(Path("lane-SP-rel"), [], "-NoSupplementary")
+        args[args.index("-LegSpec") + 1] = leaf.name
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(), cwd=self.case)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual(Path(res["legs"][0]["spec"]).resolve(), leaf.resolve())
+        self.assertEqual(Path(res["runDir"]), (self.case / "lane-SP-rel").resolve())
+        self.assertTrue((self.case / "lane-SP-rel" / "chain.log").exists())
+        r = self.run_chain(self.case / "lane-SP-missing", [self.case / "absent.json"])
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("CHAIN_USAGE no leg spec at ", r.stderr)
+        r = self.run_chain(self.case / "lane-SP-noscript", [self.specs[0]], quiet=self.case / "absent-quiet.ps1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("CHAIN_USAGE no script at ", r.stderr)
+
     def test_efvls_r3_a6_a_chain_output_that_is_the_spec_is_refused_before_chain_start(self) -> None:
         """EFVLS r3 A6: the chain appended CHAIN_START to a -ChainLog that is the spec (or a hard link of it), and redirected a probe's output over a spec placed at a probe
         output name in -RunDir, so the judged bytes changed under the leg. The shared file-identity guard refuses each before CHAIN_START; the spec bytes are untouched."""

@@ -69,7 +69,7 @@
 # or the first one carried an owner-only detail token; the rest are NOT_RUN VENUE_UNHEALTHY_STREAK. 8 replaces 0 or 7 (it stops the chain, 7 does not); codes 2-6 above are kept.
 # -UnhealthyStreakStop 0 switches off the COUNT rule only: the owner-only first-occurrence stop applies whatever N is.
 # -QuietScript / -LegScript / -ClaimDir / -NowUtc / -SupplementaryAgentShare / -TestSupplementaryCapSec (a bound under 60 s for the supplementary child) / -TestSpecReadDelaySec (a spec read that
-# stalls) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
+# stalls) / -TestPathLookupDelaySec (a path lookup before the spec read that stalls) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
 # PLAN PREFLIGHT (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1; EVERY-FRAME-VISUAL-LEG-SPEC-1 r3 adversary A1/A5/A6/A8 and r1 A2). Before CHAIN_START, a probe or a claim, every planned spec
 # is judged by VenueLegSpecPreflight.psm1, the ONE preflight the lease batch calls too: its bytes are read with the bounded read (what is left before -DeadlineUtc less 2 s, under a
 # 120 s cap); the leg's own refusals (Get-VenueLegSpecRefusal: schema, backend, shape, visual-capture pair, scale, display, card, legId) are a usage refusal (exit 2, `CHAIN_USAGE
@@ -109,6 +109,8 @@ param(
     [Parameter(ParameterSetName = 'Chain')][string]$SupplementaryAgentShare = '',
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 600)][int]$TestSupplementaryCapSec = 0,
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 3600.0)][double]$TestSpecReadDelaySec = 0,
+    [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 3600.0)][double]$TestPathLookupDelaySec = 0,
+    [Parameter(ParameterSetName = 'Chain')][ValidateSet('', 'split', 'scripts', 'rundir', 'legspec')][string]$TestPathLookupSite = '',
     [Parameter(ParameterSetName = 'Chain')][string]$ChainLog = '',
     [Parameter(ParameterSetName = 'Chain')][switch]$PreferQuietWindows,
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 50)][int]$UnhealthyStreakStop = 3,
@@ -136,14 +138,56 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 # compile starts here and DualVenueRunner.psm1 is held, so the child starts suspended in its job and its lease-end kill is proved by the job, long before the first leg
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 
-function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
+# (VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: a usage refusal after a path lookup was abandoned exits past its worker, as the chain's last line does)
+function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); Complete-VenueProcess -ExitCode 2; exit 2 }
+
+$t0 = [DateTime]::UtcNow
+$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (header, PLAN PREFLIGHT): the bounded read's cap, and $planDeadlineHit, set when -DeadlineUtc itself left no room for a read (or cut one short): the
+# plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
+$specReadCapSec = 120.0
+$planDeadlineHit = $false
+# VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1 (PR #1000 pass-6 A2, scalar part): every lookup of a caller-supplied path that runs BEFORE the bounded spec read (the comma split's
+# Test-Path, the -QuietScript/-LegScript check, -RunDir's New-Item and Resolve-Path, each -LegSpec's Test-Path and Resolve-Path) ran synchronously, so a share that stopped
+# answering consumed -DeadlineUtc before the spec read, the guard or any typed line. Each now runs on VenueChain.psm1's bounded worker (Invoke-VenueBoundedRead: given up on and
+# abandoned, never joined, at its bound; Complete-VenueProcess exits past it) under the spec read's own bound (what is left before -DeadlineUtc less 2 s, under the 120 s cap) and
+# the deadline itself as its absolute end. state OK (value) | FAILED (the lookup threw: error) | TIMEOUT (it used its whole cap while the deadline is further off: the typed
+# `CHAIN_USAGE PATH_LOOKUP_TIMEOUT`, exit 2) | DEADLINE (the deadline was the bound and it ran out: $planDeadlineHit, the fall-through to exit 3 and CHAIN_RESULT, as a cut spec
+# read). STICKY like Read-PlanSpec: once the deadline cut one, no later lookup starts. -TestPathLookupDelaySec is the offline seam (a lookup that stalls; -TestPathLookupSite
+# names the one site that stalls, blank = every site); production passes neither.
+$chainPathLookupText = 'param($a) $ErrorActionPreference = ''Stop''; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Set-Location -LiteralPath $a.cwd; $v = @(& ([scriptblock]::Create($a.body)) $a); [pscustomobject]@{ ok = $true; value = $v; error = $null } } catch { [pscustomobject]@{ ok = $false; value = @(); error = ($_.Exception.Message -replace ''\s+'', '' '') } }'
+function Invoke-ChainPathLookup([string]$Site, [string]$Body, [hashtable]$Argument) {
+    if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $null; bound = 0.0 } }
+    $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
+    # (no room is no lookup, as Read-PlanSpec starts no read; a room under the worker's 1 s floor is waited for at most 1 s, and never past -DeadlineUtc itself: -EndUtc)
+    if (-not ($bound -gt 0.0)) { $script:planDeadlineHit = $true; return [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $null; bound = $bound } }
+    $delayMs = $(if (-not $TestPathLookupSite -or $TestPathLookupSite -ceq $Site) { [int][Math]::Round($TestPathLookupDelaySec * 1000.0) } else { 0 })
+    $a = @{ body = $Body; delayMs = $delayMs; cwd = (Get-Location -PSProvider FileSystem).ProviderPath } + $Argument
+    $q = & (Get-Module VenueChain) { param($t, $a, $s, $e) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -EndUtc $e } $chainPathLookupText $a ([Math]::Max(1.0, $bound)) $deadline
+    $r = @($q.value)
+    if ($q.answered -and $r.Count -eq 1 -and $null -ne $r[0].PSObject.Properties['ok']) {
+        if ($r[0].ok) { return [pscustomobject]@{ state = 'OK'; value = @($r[0].value); error = $null; bound = $bound } }
+        return [pscustomobject]@{ state = 'FAILED'; value = @(); error = [string]$r[0].error; bound = $bound }
+    }
+    if ($bound -ge $specReadCapSec -and ($deadline - [DateTime]::UtcNow).TotalSeconds -gt 2.0) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = [string]$q.error; bound = $bound } }
+    $script:planDeadlineHit = $true
+    [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = [string]$q.error; bound = $bound }
+}
+function Stop-PathLookupTimeout([string]$What, [object]$Lookup) {
+    Stop-Usage "PATH_LOOKUP_TIMEOUT $What could not be looked up within $([Math]::Round($Lookup.bound, 1)) s ($($Lookup.error)); no probe or claim is taken"
+}
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
+# VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: only an entry with a comma is looked up (the lookup decided nothing for any other), through the bounded lookup; one the deadline
+# cut short is split, as the pwsh -File array it most likely is (that plan runs nothing: it falls through to exit 3)
 function Expand-PathList([string[]]$Items) {
     foreach ($i in $Items) {
         if ([string]::IsNullOrWhiteSpace($i)) { continue }
-        if ((Test-Path -LiteralPath $i) -or $i -notlike '*,*') { $i; continue }
+        if ($i -notlike '*,*') { $i; continue }
+        $q = Invoke-ChainPathLookup 'split' 'param($a) Test-Path -LiteralPath $a.p' @{ p = $i }
+        if ($q.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "'$i'" $q }
+        if ($q.state -ceq 'OK' -and [bool]@($q.value)[0]) { $i; continue }
         $i -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
     }
 }
@@ -180,13 +224,18 @@ if ($PSCmdlet.ParameterSetName -eq 'Status') {
 # ---------------------------------------------------------------- chain mode ----------------------------------------------------------------
 if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
-foreach ($s in $QuietScript, $LegScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
+# (VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: the script check and -RunDir's creation and resolution run on the bounded lookup; a lookup the deadline cut short leaves -RunDir as
+# given, and the plan falls through to exit 3 with nothing written there)
+$sq = Invoke-ChainPathLookup 'scripts' 'param($a) foreach ($s in $a.p) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { $s; break } }' @{ p = @($QuietScript, $LegScript) }
+if ($sq.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "the scripts '$QuietScript', '$LegScript'" $sq }
+if ($sq.state -ceq 'FAILED') { throw $sq.error }
+if ($sq.state -ceq 'OK' -and @($sq.value).Count -gt 0) { Stop-Usage "no script at '$(@($sq.value)[0])'" }
 if (($LegSpec.Count -gt 0) -eq [bool]$LegSet) { Stop-Usage 'name the legs with exactly one of -LegSpec <path>... or -LegSet <name>' }
-New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
-$RunDir = (Resolve-Path -LiteralPath $RunDir).Path
+$rq = Invoke-ChainPathLookup 'rundir' 'param($a) New-Item -ItemType Directory -Force -Path $a.p | Out-Null; (Resolve-Path -LiteralPath $a.p).Path' @{ p = $RunDir }
+if ($rq.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "-RunDir '$RunDir'" $rq }
+if ($rq.state -ceq 'FAILED') { throw $rq.error }
+if ($rq.state -ceq 'OK') { $RunDir = [string]@($rq.value)[0] }
 if (-not $ChainLog) { $ChainLog = Join-Path $RunDir 'chain.log' }
-$t0 = [DateTime]::UtcNow
-$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath
 if (-not $Purpose) { $Purpose = "Invoke-VenueChain $(Split-Path -Leaf $RunDir)" }
 
@@ -215,10 +264,7 @@ $chainLogFs = $ChainLog
 # caller) never replaces the observed result, CHAIN_RESULT or the next leg.
 function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text) } catch { } }
 
-# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (header, PLAN PREFLIGHT): the bounded read's cap, and $planDeadlineHit, set when -DeadlineUtc itself left no room for a read (or cut one short): the
-# plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
-$specReadCapSec = 120.0
-$planDeadlineHit = $false
+# ($specReadCapSec and $planDeadlineHit are set at the top, before the first path lookup: VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1)
 function Read-PlanSpec([string]$Path) {
     # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
     # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
@@ -284,8 +330,13 @@ if ($LegSet) {
     $seq = 0
     foreach ($ref in $LegSpec) {
         $seq++
-        $path = $(if (Test-Path -LiteralPath $ref -PathType Leaf) { $ref } elseif (Test-Path -LiteralPath (Join-Path $here "legs\$ref") -PathType Leaf) { Join-Path $here "legs\$ref" } else { Stop-Usage "no leg spec at '$ref'" })
-        $path = (Resolve-Path -LiteralPath $path).Path
+        # VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: the leaf tests and the resolution run on the bounded lookup (header of Invoke-ChainPathLookup); one the deadline cut short
+        # leaves the entry as given, and Read-PlanSpec below (sticky) then starts no read: the plan falls through to exit 3 with CHAIN_RESULT
+        $lq = Invoke-ChainPathLookup 'legspec' 'param($a) foreach ($p in $a.c) { if (Test-Path -LiteralPath $p -PathType Leaf) { (Resolve-Path -LiteralPath $p).Path; break } }' @{ c = @($ref, (Join-Path $here "legs\$ref")) }
+        if ($lq.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "the leg spec '$ref'" $lq }
+        if ($lq.state -ceq 'FAILED') { throw $lq.error }
+        if ($lq.state -ceq 'OK' -and @($lq.value).Count -eq 0) { Stop-Usage "no leg spec at '$ref'" }
+        $path = $(if ($lq.state -ceq 'OK') { [string]@($lq.value)[0] } else { $ref })
         # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1: ONE read of the spec's bytes names the leg AND gives the sha256 its child is bound to (RAW bytes, no line-ending normalisation:
         # the hash Invoke-VenueLeg's -ExpectSpecSha256 takes), decoded BOM-detected as File.ReadAllText does. Bytes that cannot be read here are a usage refusal before any claim:
         # an unread spec has no planned hash to bind the child to.
