@@ -8554,6 +8554,101 @@ exit 0
                 _, msg, _ = self.planner_outcome(dv, "")
                 self.assertTrue(msg.startswith("DVE_LEGSET_INVALID "), msg)
 
+    # r8 (adversary 40cfccfe A1 = 5034ba9b A2, A5): each row below is RED on 8d96eac59.
+    R8_HOST_LOADER = "Import-VenueLegSetPlanHostWithin"
+
+    def test_legset_planner_r8_a1_every_planner_caller_loads_the_host_bounded_and_hands_on_the_cap_left(self) -> None:
+        """RED on 8d96eac59 (adversary 40cfccfe A1 = 5034ba9b A2, blocker: each planner caller loaded DvLegSetPlanHost.psm1 with a synchronous, unbounded Import-Module
+        before the planner's gate existed, so a host open/read held for 130 s kept the chain and the batch from their typed deadline terminal and spent the standalone set's
+        whole 120 s cap before the planner's cap even started). Each caller now loads the host through ONE bounded read (Import-VenueLegSetPlanHostWithin, under the
+        caller's deadline and the planner's cap), before its plan call, and hands the cap LEFT to Get-DvLegSetPlan -ReadCapSec, so the host load and the plan share one cap.
+        No caller opens the host with Import-Module any more."""
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
+            with self.subTest(caller=name):
+                code = "\n".join(l for l in (DV / name).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+                self.assertNotIn("Import-Module (Join-Path $here 'DvLegSetPlanHost.psm1')", code, f"{name}: the host is still opened by an unbounded Import-Module")
+                load = code.find(f"$hostLoad = {self.R8_HOST_LOADER} -Path (Join-Path $here 'DvLegSetPlanHost.psm1')")
+                call = code.find("Get-DvLegSetPlan -LegSetPath")
+                self.assertTrue(0 <= load < call, f"{name}: the planner host is not loaded through the bounded loader before the plan call")
+                self.assertIn("-ReadCapSec $hostLoad.capLeftSec", code[call:call + 400], f"{name}: the plan call does not get the cap the host load left")
+        for name in ("Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
+            with self.subTest(deadline=name):
+                code = "\n".join(l for l in (DV / name).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+                load = code[code.find(f"$hostLoad = {self.R8_HOST_LOADER}"):]
+                self.assertIn("-NotAfterUtc $deadline", load[:load.find("\n")], f"{name}: the host load is not bounded by the caller's deadline")
+
+    def test_legset_planner_r8_a1_the_bounded_host_load_ends_within_its_bound_and_shares_the_cap_sweep(self) -> None:
+        """TIMING_SWEEP. RED on 8d96eac59 (adversary 40cfccfe A1: no bounded host loader existed). The loader's inputs swept across their bounds: the host read held for
+        D ms (the native reader's delay seam) in {0, 100, 300, 500, 700, 900, 1200} against caps C in {0.4, 0.8} s with no deadline, and against a deadline 2.5 s away
+        (a 0.5 s bound: the room less the 2 s reserve) and one long past. Each point: LOADED when D is clearly inside the bound, TIMEOUT when clearly past it (within
+        150 ms of the bound either answer stands), and in every case it returns within the bound plus 350 ms; capLeftSec is the cap less the time spent (floor 0.001 s);
+        a past deadline starts no read. Then the planner run on the cap left: a host that loaded plans the set (the path the loader reports is the host's own), and a
+        host that timed out leaves the planner its typed DVE_LEGSET_READ_TIMEOUT (no deadline) or DVE_LEGSET_READ_DEADLINE (past deadline), promptly."""
+        dv = self.mutated_runner([])
+        host = str(dv / "DvLegSetPlanHost.psm1").replace("'", "''")
+        rows = []
+        for cap in (0.4, 0.8):
+            for d in (0, 100, 300, 500, 700, 900, 1200):
+                rows.append((cap, d, "none"))
+        for d in (0, 200, 900):
+            rows.append((0.8, d, "near"))
+            rows.append((0.8, d, "past"))
+        cases = ", ".join(f"@({cap}, {d}, '{dl}')" for cap, d, dl in rows)
+        script = (f"Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  f"$out = foreach ($c in @({cases})) {{\n"
+                  "  $na = $(switch ($c[2]) { 'none' { $null } 'near' { [DateTime]::UtcNow.AddSeconds(2.5) } 'past' { [DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) } })\n"
+                  "  $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  f"  $r = {self.R8_HOST_LOADER} -Path '{host}' -CapSec $c[0] -NotAfterUtc $na -DelayMs $c[1]\n"
+                  "  [ordered]@{ cap = $c[0]; d = $c[1]; dl = $c[2]; state = [string]$r.state; ms = $sw.Elapsed.TotalMilliseconds; elapsed = [double]$r.elapsedSec; left = [double]$r.capLeftSec }\n"
+                  "}\n"
+                  "ConvertTo-Json -Compress -InputObject @($out)")
+        proc = run_pwsh(["-Command", script], timeout=240)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("[")]
+        self.assertTrue(lines, proc.stdout + proc.stderr)
+        got = json.loads(lines[-1])
+        self.assertEqual(len(got), len(rows), got)
+        for g in got:
+            with self.subTest(cap=g["cap"], d=g["d"], dl=g["dl"]):
+                bound_ms = {"none": g["cap"] * 1000.0, "near": 500.0, "past": 0.0}[g["dl"]]
+                self.assertLessEqual(g["ms"], bound_ms + 350.0, g)
+                if g["dl"] == "past":
+                    self.assertEqual(g["state"], "TIMEOUT", g)
+                elif g["d"] + 150.0 < bound_ms:
+                    self.assertEqual(g["state"], "LOADED", g)
+                elif g["d"] > bound_ms + 150.0:
+                    self.assertEqual(g["state"], "TIMEOUT", g)
+                else:
+                    self.assertIn(g["state"], ("LOADED", "TIMEOUT"), g)
+                self.assertAlmostEqual(g["left"], max(0.001, g["cap"] - g["elapsed"]), delta=0.002, msg=str(g))
+        for label, args, delay, want in (("loaded", "-CapSec 30", 0, "planned 6"),
+                                         ("timed out", "-CapSec 0.4", 1200, "DVE_LEGSET_READ_TIMEOUT "),
+                                         ("deadline", "-CapSec 30 -NotAfterUtc ([DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))", 0, "DVE_LEGSET_READ_DEADLINE ")):
+            with self.subTest(plan=label):
+                prelude = (f"Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                           f"$hostLoad = {self.R8_HOST_LOADER} -Path '{host}' {args} -DelayMs {delay}\n"
+                           "$planNa = $(if ('" + label + "' -eq 'deadline') { [DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) } else { $null })\n")
+                proc, got1 = self.run_planner_timed(dv, "-NotAfterUtc $planNa -ReadCapSec $hostLoad.capLeftSec", prelude=prelude, preload=False)
+                msg = str(got1.get("msg", ""))
+                self.assertTrue(msg.startswith(want) if want.endswith(" ") else msg == want, proc.stdout + proc.stderr)
+                self.assertLess(int(got1.get("ms", 99999)), 3000, got1)
+
+    def test_legset_planner_r8_a5_the_wrappers_backend_reaches_the_planner_in_its_one_canonical_spelling(self) -> None:
+        """RED on 8d96eac59 (adversary 40cfccfe A5, the base's own: ValidateSet('cuda', 'cpu') binds case-insensitively, so -Backend CPU was accepted and kept as typed,
+        and the planner core's ordinal backend filter then found no cpu cell: the set was refused). Each wrapper now carries the canonical lower-case spelling on before
+        anything reads it: -Backend CPU plans exactly what -Backend cpu plans."""
+        outs = {}
+        for spelling in ("cpu", "CPU", "Cpu"):
+            proc = run_pwsh(["-File", str(DV / "Invoke-VenueLeg.ps1"), "-LegSet", "display-matrix", "-PlanOnly", "-Backend", spelling])
+            outs[spelling] = (proc.returncode, proc.stdout.strip())
+        self.assertEqual(outs["cpu"][0], 0, outs)
+        self.assertEqual(outs["CPU"], outs["cpu"], outs)
+        self.assertEqual(outs["Cpu"], outs["cpu"], outs)
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
+            with self.subTest(caller=name):
+                code = "\n".join(l for l in (DV / name).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+                norm = code.find("if ($Backend) { $Backend = $Backend.ToLowerInvariant() }")
+                self.assertTrue(0 <= norm < code.find("Get-DvLegSetPlan -LegSetPath"), f"{name}: the backend is not put in its canonical spelling before the plan")
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
