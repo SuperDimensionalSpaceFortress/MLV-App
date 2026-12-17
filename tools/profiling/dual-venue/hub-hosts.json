@@ -1,7 +1,7 @@
 {
   "schema": "mlv-app/hub-hosts/v1",
-  "rule": "HUB-VM-NO-LOCAL-PLAYBACK-1 (owner 2026-10-11): no MLVApp GUI or playback run of any kind on a hub host. A hub host is a VMware guest on Ultra-Magnus, so a local playback shows a window on the owner's machine and contaminates the Ultra-Magnus venue legs. Playback runs only on a venue (bachelor / ultra-magnus) through the tracked venue chain. Local builds and unit, console and pipeline tests stay allowed.",
-  "hubHosts": ["VIRTUAL-TEN"],
+  "rule": "HUB-VM-NO-LOCAL-PLAYBACK-1 (owner 2026-10-11): no MLVApp GUI or playback run of any kind on a hub host. VIRTUAL-TEN is a VMware guest on Ultra-Magnus, so a local playback shows a window on the owner's machine and contaminates the Ultra-Magnus venue legs. HUB-HOSTS-ADD-PC-MINI3-1 (owner 2026-12-01: \"MLV App should never run directly on this machine. Only on Bachelor or Ultra Magnus.\"): PC-MINI3 is the hub host since 2026-11-14; VIRTUAL-TEN stays listed because it may still run hub tooling. Playback runs only on a venue (bachelor / ultra-magnus) through the tracked venue chain. Local builds and unit, console and pipeline tests stay allowed.",
+  "hubHosts": ["VIRTUAL-TEN", "PC-MINI3"],
   "matchedAgainst": "COMPUTERNAME, case-insensitive, whole name",
   "refusalToken": "HUB_VM_LOCAL_PLAYBACK_REFUSED",
   "refusalExitCode": 17,
