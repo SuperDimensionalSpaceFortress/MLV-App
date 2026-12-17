@@ -1705,24 +1705,28 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'ffd8'
                 'ffc3000b0c0001000401011100'
                 'ffc40014000100000000000000000000000000000000'
-                'ffda0008010100000000'
-                '0000ffd9'
+                'ffda0008010100010000'
+                '00ffd9'
             )
-            dri_strip = base_strip[:2] + bytes.fromhex('ffdd00040001') + base_strip[2:]
-            sof0_strip = base_strip[:2] + bytes.fromhex('ffc0000b080001000401011100') + base_strip[2:]
-            for bad_strip in (dri_strip, sof0_strip):
-                dng = root / 'bad_marker.dng'
+            def _make_dng(name, strip):
+                p = root / name
                 entries = [(256, 4, 1, 2), (257, 4, 1, 2), (258, 3, 1, 16), (259, 3, 1, 7),
-                           (273, 4, 1, 200), (279, 4, 1, len(bad_strip)),
+                           (273, 4, 1, 200), (279, 4, 1, len(strip)),
                            (50718, 5, 2, 120), (50728, 5, 3, 136), (50730, 10, 1, 160)]
-                buf = bytearray(200 + len(bad_strip))
+                buf = bytearray(200 + len(strip))
                 struct.pack_into('<4sIH', buf, 0, b'II*\x00', 8, len(entries))
                 for idx, (tag, kind, cnt, val) in enumerate(entries):
                     struct.pack_into('<HHII', buf, 10 + 12 * idx, tag, kind, cnt, val)
                 for off in (120, 128, 136, 144, 152, 160):
                     struct.pack_into('<ii', buf, off, 1, 2)
-                buf[200:] = bad_strip
-                dng.write_bytes(buf)
+                buf[200:] = strip
+                p.write_bytes(buf)
+                return p
+            exp.read_tags(_make_dng('good_control.dng', base_strip), expected_compression=7, expected_width=2, expected_height=2, expected_bps=16)
+            dri_strip = base_strip[:2] + bytes.fromhex('ffdd00040001') + base_strip[2:]
+            sof0_strip = base_strip[:2] + bytes.fromhex('ffc0000b080001000401011100') + base_strip[2:]
+            for idx, bad_strip in enumerate((dri_strip, sof0_strip)):
+                dng = _make_dng(f'bad_marker_{idx}.dng', bad_strip)
                 with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                     exp.read_tags(dng, expected_compression=7, expected_width=2, expected_height=2, expected_bps=16)
 
@@ -1745,3 +1749,43 @@ Add-Content "$PSScriptRoot/calls" $Id
                        display_width=1920, display_height=1080, readbacks=0, trace=['a'])
             with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
                 gate.check_modules(pv_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), row)
+
+    def test_r42_sol_blockers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            chain = [dict(timedOut=True, killAttempted=True, terminationConfirmed=True)]
+            for idx, (reason, code) in enumerate((('BASELINE_CAP_EXCEEDED', 24), ('CHAIN_FAILED', 27))):
+                d = root / f'timeout_{idx}'
+                d.mkdir()
+                (d / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+                (d / 'result.json').write_text(json.dumps(dict(plan, status='NO_MEASUREMENT', running=False)), encoding='utf-8')
+                (d / 'venue-baseline.json').write_text(json.dumps(dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                    reason=reason, exitCode=code, measuredRows=0, chains=chain)), encoding='utf-8')
+                self.assertEqual(gate.decision(plan, d), ('reconcile', 'unexpected baseline reason for non-measurement status'))
+
+            pv_dir = root / 'pv_obs'
+            pv_dir.mkdir()
+            binding = dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)
+            (pv_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            (pv_dir / 'preview-1-pause.modules.json').write_text(json.dumps(dict(
+                observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(pv_dir / 'binding.json'),
+                host='ultra-magnus', attempt=1, scale=1, mode='pause', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
+            row = dict(scale=1, mode='pause', actual_scale=1, frames=1, cuda_frames=1,
+                       display_width=1920, display_height=1080, readbacks=0, trace=['a'])
+            for bad_scale in (True, 1.0):
+                (pv_dir / 'preview-1-pause.receipt.json').write_text(json.dumps(dict(
+                    process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
+                    inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                    validation=dict(ok=True, scale=bad_scale, presentedFrames=1))), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'preview receipt scale mismatch'):
+                    gate.check_modules(pv_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), row)
+
+            import unittest.mock as _mock
+            with _mock.patch.object(gate, 'publish') as mock_pub:
+                adm_dir = root / 'adm' / SHA / 'ultra-magnus' / '1'
+                adm_dir.mkdir(parents=True)
+                (adm_dir / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+                gate.decision(plan, adm_dir, read_only=True)
+                mock_pub.assert_not_called()

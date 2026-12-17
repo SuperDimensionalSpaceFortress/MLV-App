@@ -394,7 +394,8 @@ def check_modules(folder, binding, plan, row):
     ]
     observed_scales = [s for s in scale_candidates if s is not None]
     if observed_scales:
-        require(all(s == row['actual_scale'] for s in observed_scales), 'preview receipt scale mismatch')
+        require(all(_is_strict_int(s) and s == row['actual_scale'] for s in observed_scales),
+                'preview receipt scale mismatch')
     vq = gui.get('visualQuality')
     requested_scales = [s for s in (
         vq.get('scaleRequestStart') if isinstance(vq, dict) else None,
@@ -602,7 +603,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     publish(folder / 'mesh-run.json', record)
 
 
-def assess(plan, folder):
+def assess(plan, folder, read_only=False):
     """Markers commit completed writes. Absence is not permission to replay a job."""
     _reject_reparse_point(folder, folder)
     terminal = folder / 'result.json'
@@ -683,6 +684,8 @@ def assess(plan, folder):
             if (summary.get('buildManifestSha256') and not result.get('buildManifestSha256')) or (
                     result.get('buildManifestSha256') and not summary.get('buildManifestSha256')):
                 return 'reconcile', 'venue baseline build identity incomplete'
+            if summary.get('reason') not in ('AGENT_BUSY', 'NO_MEASUREMENT'):
+                return 'reconcile', 'unexpected baseline reason for non-measurement status'
             if summary.get('reason') != 'AGENT_BUSY' and not chains:
                 return 'reconcile', 'missing venue process history'
             if summary.get('reason') == 'AGENT_BUSY' and (
@@ -732,7 +735,9 @@ def assess(plan, folder):
             pins = dict(binding['long'], source=plan['source'], host=plan['host'])
             pins.update({'MLVApp.exe': binding['exe'], 'igpu_recon_cuda.dll': binding['dll']})
             _reject_reparse_point(folder, folder / 'long.log')
-            publish(folder / 'timings.json', verify_export((folder / 'long.log').read_text(), pins))
+            timings = verify_export((folder / 'long.log').read_text(), pins)
+            if not read_only:
+                publish(folder / 'timings.json', timings)
     if 'preview' in plan['cases']:
         ref = folder / 'preview-reference.json'
         if not plan.get('reference_sha256'):
@@ -753,9 +758,9 @@ def assess(plan, folder):
     return 'verified', 'all requested checks passed'
 
 
-def decision(plan, folder):
+def decision(plan, folder, read_only=False):
     try:
-        return assess(plan, folder)
+        return assess(plan, folder, read_only=read_only)
     except (ValueError, KeyError, IndexError, TypeError, OSError, AttributeError, OverflowError) as error:
         return 'repair', str(error)[:200]
 
@@ -921,7 +926,7 @@ def check_bench_admission(request, expected_hash, card, state=None):
         if assessment.exists() or assessment.is_symlink():
             _reject_reparse_point(state_root, assessment)
             require(json.loads(assessment.read_text())['status'] == expected, 'bench assessment changed')
-        require(decision(prior, current)[0] == expected, 'bench history requires reconciliation')
+        require(decision(prior, current, read_only=True)[0] == expected, 'bench history requires reconciliation')
 
 
 def prepare_retry(folder, plan, state=None):

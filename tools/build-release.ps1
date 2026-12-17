@@ -113,6 +113,8 @@ elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != H
 
 function Enter-BuildPackageLock {
     param([Parameter(Mandatory = $true)][string]$DestPath)
+    $budgetMs = 600000
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)
     $full = [IO.Path]::GetFullPath($full).TrimEnd('\', '/')
     $suffix = [System.Collections.Generic.List[string]]::new()
@@ -180,28 +182,44 @@ public static class MLVBuildReleaseFinalPath {
     $mutex = $null
     $lockStream = $null
     $held = $false
-    $budgetMs = 600000
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $lockParent = [IO.Path]::GetDirectoryName($full)
     if (-not $lockParent) { $lockParent = $full }
     if (-not (Test-Path -LiteralPath $lockParent)) { New-Item -ItemType Directory -Force -Path $lockParent | Out-Null }
     $lockPath = [IO.Path]::Combine($lockParent, ".MLVAppBuildRelease-$destHash.lock")
     while ($true) {
-        if ($sw.ElapsedMilliseconds -ge $budgetMs) { break }
+        $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
+        if ($remMs -le 0) { break }
+        $openTask = [System.Threading.Tasks.Task]::Run([Func[IO.FileStream]]{
+            [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        })
+        $completed = $false
         try {
-            $candidate = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-            if ($sw.ElapsedMilliseconds -ge $budgetMs) {
-                try { $candidate.Dispose() } catch {}
-                break
+            $completed = $openTask.Wait([Math]::Max(1, $remMs))
+        } catch [System.AggregateException] {
+            if ($openTask.Exception.InnerException -is [IO.IOException]) {
+                $remAfter = [int]($budgetMs - $sw.ElapsedMilliseconds)
+                if ($remAfter -le 0) { break }
+                Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
+                continue
             }
-            $lockStream = $candidate
-            $held = $true
-            break
-        } catch [IO.IOException] {
-            $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
-            if ($remMs -le 0) { break }
-            Start-Sleep -Milliseconds ([Math]::Min(200, $remMs))
+            throw $openTask.Exception.InnerException
         }
+        if (-not $completed) {
+            $null = $openTask.ContinueWith([Action[System.Threading.Tasks.Task[IO.FileStream]]]{
+                param($t)
+                if ($t.Status -eq 'RanToCompletion' -and $null -ne $t.Result) { try { $t.Result.Dispose() } catch {} }
+                elseif ($t.IsFaulted) { $null = $t.Exception }
+            })
+            break
+        }
+        $candidate = $openTask.Result
+        if ($sw.ElapsedMilliseconds -ge $budgetMs) {
+            try { $candidate.Dispose() } catch {}
+            break
+        }
+        $lockStream = $candidate
+        $held = $true
+        break
     }
     if ($held) {
         try {
