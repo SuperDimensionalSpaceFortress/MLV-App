@@ -52,6 +52,28 @@ QUIET = DV / "Wait-VenueQuiet.ps1"
 UM_RUN = DV.parent / "um-run.ps1"
 PWSH = base.PWSH
 requires_windows_pwsh = base.requires_windows_pwsh
+CHILD_STOP_BOUND = 30.0
+
+
+def stop_children(children: list, bound: float = CHILD_STOP_BOUND, clock=time.monotonic) -> list[str]:
+    """Kill every child still running, then wait for each within ONE shared bound; never raises, returns what failed. Adversary c7c28256 A8: a kill that raised (PermissionError)
+    left the later children unvisited, and an unbounded wait() on a child pending on I/O hung the teardown, so the stall diagnostic that called it was never reported."""
+    problems = []
+    for p in children:   # every child is visited, whatever an earlier one did
+        try:
+            if p.poll() is None:
+                p.kill()
+        except OSError as exc:
+            problems.append(f"pid {p.pid}: kill failed: {exc!r}")
+    deadline = clock() + bound
+    for p in children:
+        try:
+            p.wait(timeout=max(0.0, deadline - clock()))
+        except subprocess.TimeoutExpired:
+            problems.append(f"pid {p.pid}: still running {bound} s after the kill")
+        except OSError as exc:
+            problems.append(f"pid {p.pid}: wait failed: {exc!r}")
+    return problems
 
 
 def utc_iso(dt: datetime) -> str:
@@ -88,10 +110,9 @@ class VenueClaimFifoTests(unittest.TestCase):
         self._children: list[subprocess.Popen] = []
 
     def tearDown(self) -> None:
-        for p in self._children:
-            if p.poll() is None:
-                p.kill()
-            p.wait()
+        problems = stop_children(self._children)   # adversary c7c28256 A8 (sibling)
+        if problems:
+            raise AssertionError(f"children not stopped: {problems}")
 
     # ---------------------------------------------------------------- helpers
     def ps(self, script: str, module: Path | None = None) -> dict:
@@ -2176,10 +2197,9 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         self._children: list[subprocess.Popen] = []
 
     def tearDown(self) -> None:
-        for p in self._children:
-            if p.poll() is None:
-                p.kill()
-            p.wait()
+        problems = stop_children(self._children)   # adversary c7c28256 A8: every child visited, every wait bounded
+        if problems:
+            raise AssertionError(f"children not stopped: {problems}")
 
     def sleeper(self) -> subprocess.Popen:
         # r8: a live process of its own for a ticket owner that is not the scenario's pwsh (the same helper as VenueClaimFifoTests.sleeper)
@@ -2208,28 +2228,50 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         lines = [l for l in stdout.splitlines() if l.strip()]
         if not lines:
             raise AssertionError(f"{what} wrote no result line")
-        return json.loads(lines[-1])
+        try:   # adversary c7c28256 A9: a malformed line or a wrong JSON root keeps the child's diagnostics, never a bare JSONDecodeError or a later KeyError/TypeError
+            v = json.loads(lines[-1])
+        except ValueError as exc:
+            raise AssertionError(f"{what} wrote no JSON result line ({exc}): {lines[-1]!r}") from None
+        if not isinstance(v, dict):
+            raise AssertionError(f"{what} wrote a JSON {type(v).__name__}, not an object: {lines[-1]!r}")
+        return v
 
     @staticmethod
-    def bounded(fn, limit: float):
-        """fn, called on a daemon thread each time: a call still running after `limit` s raises TimeoutError, so a look that never returns (a stuck directory read) is reported,
-        never waited on forever (adversary 973451be A2)."""
-        def call():
-            box: dict = {}
-            def run() -> None:
-                try:
-                    box["v"] = fn()
-                except BaseException as exc:   # handed to the caller
-                    box["e"] = exc
-            th = threading.Thread(target=run, daemon=True)
-            th.start()
-            th.join(limit)
-            if "e" in box:
-                raise box["e"]
-            if "v" not in box:
-                raise TimeoutError(f"one look did not return within {limit} s")
-            return box["v"]
-        return call
+    def run_by(fn, clock, deadline: float):
+        """fn() on a daemon thread, given only until `deadline` (on `clock`): TimeoutError when the deadline has passed before the call starts, or before it returns, so a look
+        that never returns (a stuck directory read) is reported at the deadline, never waited on (adversary 973451be A2), and a look started at 59.9 s of a 60 s bound is given 0.1 s,
+        never a fresh full allowance (adversary c7c28256 A4). The worker asks the clock again before it calls fn: a thread the scheduler starts late never makes its call past it."""
+        if clock() >= deadline:
+            raise TimeoutError("the deadline passed before the call started")
+        box: dict = {}
+        def run() -> None:
+            if clock() >= deadline:
+                return
+            try:
+                box["v"] = fn()
+            except BaseException as exc:   # handed to the caller
+                box["e"] = exc
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(max(0.0, deadline - clock()))
+        if "e" in box:
+            raise box["e"]
+        if "v" not in box:
+            raise TimeoutError("the call did not return before its deadline")
+        return box["v"]
+
+    @classmethod
+    def launch_by(cls, clock, deadline: float, open_logs, popen):
+        """Open the child's logs (bounded by the deadline: adversary c7c28256 A7), then start it only while the deadline has not passed (A6: a launch-inclusive bound that is asked
+        only after the launch let a child start past it). Raises TimeoutError and starts nothing past the deadline; the logs are closed once the child holds them."""
+        logs = cls.run_by(open_logs, clock, deadline)
+        try:
+            if clock() >= deadline:
+                raise TimeoutError("the deadline passed before the child was started")
+            return popen(*logs)
+        finally:
+            for f in logs:
+                f.close()
 
     def scenario(self, script: str, module: Path | None = None, sha256: str | None = None) -> Path:
         f = self.case / f"scenario-{len(list(self.case.glob('scenario-*.ps1')))}.ps1"
@@ -2251,45 +2293,57 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     # 60 s bound always fires first. Swept with a fake clock in test_the_stall_watch_fails_a_child_with_no_progress_for_its_bound_whatever_the_probe_and_nap_cost.
     STALL_BOUND = 240.0
 
+    @staticmethod
+    def direct(fn, clock, deadline: float):
+        """The look runner of the fake-clock sweeps: fn() called in line (a look's cost is the fake clock's own advance)."""
+        return fn()
+
     @classmethod
-    def stall_watch(cls, progress, clock, sleep, alive, bound: float, t0: float, last) -> bool:
-        """True when the child STALLED: no change of progress() from `last` seen within `bound` of t0 (taken by the caller BEFORE the child was started, with `last` read
-        then: a slow first look counts against the bound; adversary 973451be A2), or of the start of the look that saw the last change; False when the child ended first. Each
-        window is a hang_wait, so no look starts at or past the bound and a change first seen at or past it is a stall."""
-        state = {"last": last, "seen_at": t0}
-        def changed() -> bool:
-            start = clock()
-            cur = progress()
-            if cur == state["last"]:
-                return False
-            state["last"], state["seen_at"] = cur, start
-            return True
+    def stall_watch(cls, progress, clock, sleep, alive, bound: float, t0: float, last, run=None) -> bool:
+        """True when the child STALLED: it was seen ALIVE by a liveness check that started at or past `bound` after t0 (taken by the caller BEFORE the child was started, with
+        `last` read then: a slow first look counts against the bound; adversary 973451be A2), or after the start of the look that last saw progress() change; False when the
+        child was seen ended. Each look runs through run(fn, clock, deadline) (run_by in the real test), so no look starts at or past the deadline and none runs past it (adversary
+        c7c28256 A4); a change first seen at or past the deadline is not progress in time. Adversary c7c28256 A5: a late look no longer short-circuits the liveness check, so a child
+        that exited before the deadline is never called stalled. A child seen ended is never a stall: Popen.poll() gives no exit time, so an exit just before the deadline and one
+        just after it, both first seen ended past it, cannot be told apart by any watcher; an ended child is not hung, and its result is judged by the test's own assertions."""
+        run = run or cls.direct
         while True:
-            hit, late = cls.hang_wait(changed, clock, sleep, alive, bound=bound, t0=t0)
-            if late:
-                return True
-            if not hit:
+            t = clock()
+            if not alive():
                 return False
-            t0 = state["seen_at"]
+            if t - t0 >= bound:   # alive at a check that started at or past the deadline: alive AT the deadline, with no progress since the window opened
+                return True
+            start = clock()
+            if start - t0 >= bound:
+                continue
+            try:
+                cur = run(progress, clock, t0 + bound)
+            except TimeoutError:
+                continue   # the look was given up at the deadline: the liveness check above decides
+            if clock() - t0 >= bound:
+                continue   # a change first seen at or past the deadline is not progress in time
+            if cur != last:
+                last, t0 = cur, start
+            sleep(0.1)
 
     def ps_watched(self, script: str, module: Path, sha256: str, progress) -> dict:
         """ps() for a run with no fixed length: the child runs while it makes progress (progress() changes), and STALL_BOUND without progress fails the test and tears it down.
-        Each look runs bounded (a look that never returns is a stall too)."""
+        Each look, the log opens and the launch run by the window's deadline (a look that never returns is a stall too)."""
         f = self.scenario(script, module, sha256)
         out_path, err_path = f.with_suffix(".out.txt"), f.with_suffix(".err.txt")
-        look = self.bounded(progress, self.STALL_BOUND)
         t0 = time.monotonic()
         try:
-            last = look()
-            with open(out_path, "w", encoding="utf-8") as out, open(err_path, "w", encoding="utf-8") as err:
-                p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], stdout=out, stderr=err)
+            last = self.run_by(progress, time.monotonic, t0 + self.STALL_BOUND)
+            p = self.launch_by(time.monotonic, t0 + self.STALL_BOUND, lambda: (open(out_path, "w", encoding="utf-8"), open(err_path, "w", encoding="utf-8")),
+                               lambda out, err: subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], stdout=out, stderr=err))
             self._children.append(p)
-            stalled = self.stall_watch(look, time.monotonic, time.sleep, lambda: p.poll() is None, self.STALL_BOUND, t0, last)
+            stalled = self.stall_watch(progress, time.monotonic, time.sleep, lambda: p.poll() is None, self.STALL_BOUND, t0, last, run=self.run_by)
         except TimeoutError as exc:
             stalled = exc
         if stalled:
-            self.tearDown()   # every child of this case: the stuck one and the process it races
-            self.fail(f"scenario {f.name} made no progress for {self.STALL_BOUND} s (stuck{'' if stalled is True else ': ' + str(stalled)}):\n{self.read_log(out_path)}\n{self.read_log(err_path)}")
+            problems = stop_children(self._children)   # every child of this case: the stuck one and the process it races (adversary c7c28256 A8: never raises, every wait bounded)
+            self.fail(f"scenario {f.name} made no progress for {self.STALL_BOUND} s (stuck{'' if stalled is True else ': ' + str(stalled)}){' teardown: ' + str(problems) if problems else ''}:\n"
+                      f"{self.read_log(out_path)}\n{self.read_log(err_path)}")
         p.wait()
         stdout = self.read_log(out_path)
         if p.returncode != 0:
@@ -2528,24 +2582,35 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
     # at entry (the worst case: any look would see it). Entered at or past the bound: no look at all, and it fails; entered before: one look, which passes iff it ends before the bound.
     SWEEP_ENTER = (0.0, 30.0, 59.0, 59.9, 59.99, 59.999, 60.0, 60.0001, 60.01, 60.1, 61.0, 62.0, 120.0)
 
-    @staticmethod
-    def read_log(path: Path) -> str:
-        """A diagnostic file's text for a failure message; an unreadable file (gone, or held without read sharing) is named, never raised over the failure it explains."""
+    LOG_READ_BOUND = 30.0
+
+    @classmethod
+    def read_log(cls, path: Path, limit: float | None = None) -> str:
+        """A diagnostic file's text for a failure message; an unreadable file (gone, or held without read sharing) is named, never raised over the failure it explains, and a read
+        that does not return within `limit` s (a share that stopped answering) is named too, never waited on (adversary c7c28256 A7)."""
+        limit = cls.LOG_READ_BOUND if limit is None else limit
         try:
-            return path.read_text(encoding="utf-8", errors="replace")
+            return cls.run_by(lambda: path.read_text(encoding="utf-8", errors="replace"), time.monotonic, time.monotonic() + limit)
+        except TimeoutError:
+            return f"<{path.name} unreadable: the read did not return within {limit} s>"
         except OSError as exc:
             return f"<{path.name} unreadable: {exc}>"
 
-    @staticmethod
-    def hang_wait(seen, clock, sleep, alive=lambda: True, bound: float = 60.0, t0: float | None = None) -> tuple[bool, bool]:
+    @classmethod
+    def hang_wait(cls, seen, clock, sleep, alive=lambda: True, bound: float = 60.0, t0: float | None = None, run=None) -> tuple[bool, bool]:
         """(seen, late): read the clock, THEN look for the signal, THEN read the clock again; stop on a sighting, at the bound, or when the process it waits on is gone. No look
         starts at or past the bound, the first one included (adversary c6d64879 A1), and a signal first seen at or past it is late. t0: when the clock started (read BEFORE the
-        signal's writer was started; adversary a5b270cc A5)."""
+        signal's writer was started; adversary a5b270cc A5). Each look runs through run(fn, clock, t0 + bound) (run_by in the real test: a look is given only what is left of
+        the bound and is given up at it, adversary c7c28256 A4); a look given up is late."""
+        run = run or cls.direct
         t0 = clock() if t0 is None else t0
         while True:
             if clock() - t0 >= bound:
                 return False, True
-            hit = seen()
+            try:
+                hit = run(seen, clock, t0 + bound)
+            except TimeoutError:
+                return False, True
             late = clock() - t0 >= bound
             if late or hit or not alive():
                 return hit, late
@@ -2598,7 +2663,7 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
                 return now[0] >= appear
             def oversleep(_sec: float, nap=nap, now=now) -> None:
                 now[0] += nap
-            hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep, t0=0.0)
+            hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep, t0=0.0, run=self.fake_run(now))   # the real wait's run_by, on the fake clock
             results.append((enter, probe, nap, appear, hit and not late, looks[0], late_start[0]))
         self.check_hang_sweep("python updater-ready wait", results)
         # adversary a5b270cc A5 / c6d64879 A1: the updater is started at t=0 and writes ready at 61 s, and the parent resumes only at 62 s: late, and with no look at all
@@ -2643,21 +2708,31 @@ foreach ($pt in @({rows})) {{
     )
     # The heartbeat's one read of the ticket, whitespace dropped and lower-cased: the only open, the only FileMode and the only FileAccess in Update-VenueTicket.
     UPDATER_READ_OPEN = "[io.file]::open($ticket.path,[io.filemode]::open,[io.fileaccess]::read,([io.fileshare]::read-bor[io.fileshare]::delete))"
+    # adversary c7c28256 A2: everything Update-VenueTicket may RUN (from its AST, lower-cased): the commands and the method calls this race test was reviewed for. A list of refused
+    # spellings was beaten by the alias `ac` (Add-Content); a name outside these sets, a '&' / '.' call, a computed command or member name, or a redirection fails the pin.
+    UPDATER_COMMANDS = frozenset({"convertto-venueticketphase", "resolve-venuenow", "start-sleep", "get-venuebackoffms", "test-path", "enter-venueticketlock", "convertfrom-json",
+                                  "test-venueadoptedbyname", "convertto-venueutc", "write-venueticketatomic", "convertto-venueticketbytes", "exit-venueticketlock"})
+    UPDATER_CALLS = frozenset({"[diagnostics.stopwatch]::startnew", "[math]::max", "[math]::min", "[io.file]::open", "[io.streamreader]::new", "[text.utf8encoding]::new",
+                               ".readtoend", ".dispose", ".tostring"})
 
     def pin_ticket_writers(self, src: str) -> None:
         """The publish of an older ticket's rewrite is pinned STRUCTURALLY (the held race rounds cannot stop inside the rename itself): Write-VenueTicketAtomic is exactly
         WRITER_CODE, and Update-VenueTicket writes the ticket ONLY through it. The heartbeat is checked whitespace-free and lower-cased (PowerShell names are case-insensitive), so
         no spelling or case of a write gets past: no 'write' at all but the one writer call (a write-capable open, an enum given as 'Write', .Write, WriteAllBytes, StreamWriter),
         no open but its one read, and no truncation, rename, copy, item or content cmdlet, or indirection."""
+        import hashlib
         import re
         # adversary 973451be A1: comments are dropped by PowerShell's OWN tokenizer (Parser.ParseInput), never by a regex: a '# <#' line comment opened a regex block comment
         # that erased a live write. Each function must be defined exactly once in the whole module (a later definition would replace it), and the module must parse cleanly.
+        # Adversary c7c28256 A3: the child reads the scratch file ONCE as bytes and reports their SHA-256; the pin holds only if those are src's own bytes (a second writer that
+        # replaced the file between this write and the child's read made the pin certify other bytes than the copy the race embeds).
+        data = src.encode("utf-8")
         f = self.case / f"pin-{len(list(self.case.glob('pin-*.psm1')))}.psm1"
-        f.write_bytes(src.encode("utf-8"))
+        f.write_bytes(data)
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"""
-$text = [IO.File]::ReadAllText('{f}'); $tokens = $null; $errs = $null
+$bytes = [IO.File]::ReadAllBytes('{f}'); $text = [Text.UTF8Encoding]::new($false).GetString($bytes); $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
-$res = [ordered]@{{ errors = @($errs).Count }}
+$res = [ordered]@{{ sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)); errors = @($errs).Count }}
 foreach ($name in 'Write-VenueTicketAtomic', 'Update-VenueTicket') {{
     $fns = @($ast.FindAll({{ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ieq $name }}, $true))
     if ($fns.Count -ne 1) {{ $res[$name] = $fns.Count; continue }}
@@ -2665,18 +2740,34 @@ foreach ($name in 'Write-VenueTicketAtomic', 'Update-VenueTicket') {{
     foreach ($t in $tokens) {{ if ($t.Kind -eq 'Comment' -and $t.Extent.StartOffset -ge $s -and $t.Extent.EndOffset -le $e) {{ [void]$sb.Append($text, $pos, $t.Extent.StartOffset - $pos); $pos = $t.Extent.EndOffset }} }}
     [void]$sb.Append($text, $pos, $e - $pos)
     $res[$name] = @($sb.ToString() -split "\\r?\\n" | ForEach-Object {{ $_.Trim() }} | Where-Object {{ $_ }})
+    # adversary c7c28256 A2: what the function RUNS, from the AST: every command (its literal name, or '?dynamic' / '?<operator>' for an invoked expression or a '&' / '.' call),
+    # every method call ('[type]::name' for a static one, '.name' on an instance, '?dynamic' for a computed name) and every redirection
+    $cmds = @($fns[0].FindAll({{ param($a) $a -is [System.Management.Automation.Language.CommandAst] }}, $true) | ForEach-Object {{
+        $n = $_.GetCommandName(); if ($_.InvocationOperator -ne 'Unknown') {{ '?' + $_.InvocationOperator }} elseif ($null -eq $n) {{ '?dynamic' }} else {{ $n.ToLowerInvariant() }} }})
+    $calls = @($fns[0].FindAll({{ param($a) $a -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }}, $true) | ForEach-Object {{
+        $m = $_.Member; if ($m -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) {{ '?dynamic' }}
+        elseif ($_.Static) {{ ($_.Expression.Extent.Text -replace '\\s', '').ToLowerInvariant() + '::' + $m.Value.ToLowerInvariant() }} else {{ '.' + $m.Value.ToLowerInvariant() }} }})
+    $redirs = @($fns[0].FindAll({{ param($a) $a -is [System.Management.Automation.Language.RedirectionAst] }}, $true)).Count
+    $res[$name + '#ast'] = [ordered]@{{ commands = @($cmds | Sort-Object -Unique); calls = @($calls | Sort-Object -Unique); redirections = $redirs }}
 }}
-$res | ConvertTo-Json -Compress -Depth 4
+$res | ConvertTo-Json -Compress -Depth 5
 """], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, f"the module could not be tokenized:\n{out.stdout}\n{out.stderr}")
-        parsed = json.loads(out.stdout.strip().splitlines()[-1])
+        parsed = self.last_json(out.stdout, f"the pin's tokenizer ({out.stderr})")
+        self.assertEqual(parsed["sha256"], hashlib.sha256(data).hexdigest().upper(), "the pin parsed other bytes than the source it was given (the scratch file was replaced)")
         self.assertEqual(parsed["errors"], 0, "the module does not parse")
         def body(name: str) -> list[str]:   # the function's code lines, comments dropped, without its 'function X {' and closing '}' lines
             lines = parsed[name]
             self.assertIsInstance(lines, list, f"{name} is defined {lines} times in the module, not once")
+            # adversary c7c28256 A1: the two dropped lines must be EXACTLY 'function X {' and '}': code on either one (an append on the closing-brace line) was dropped unchecked
+            self.assertEqual((lines[0].lower(), lines[-1]), (f"function {name.lower()} {{", "}"), f"{name} has code on its opening or closing line")
             return lines[1:-1]
         writer = [ln.strip() for ln in body("Write-VenueTicketAtomic")]
         self.assertEqual(tuple(writer), self.WRITER_CODE, "the ticket writer is not the one rename-over of its flushed private temp that this race test was reviewed for")
+        ast = parsed["Update-VenueTicket#ast"]   # adversary c7c28256 A2: an ALLOWLIST of what the heartbeat runs, so an alias (ac), a '&' call or a redirection is refused by name
+        self.assertEqual(sorted(set(ast["commands"]) - self.UPDATER_COMMANDS), [], "the heartbeat runs a command this race test was not reviewed for")
+        self.assertEqual(sorted(set(ast["calls"]) - self.UPDATER_CALLS), [], "the heartbeat calls a method this race test was not reviewed for")
+        self.assertEqual(ast["redirections"], 0, "the heartbeat redirects output (a redirection to $Ticket.path writes the live ticket)")
         u = re.sub(r"\s+", "", "\n".join(body("Update-VenueTicket"))).lower()
         call = "write-venueticketatomic-path$ticket.path-bytes("
         self.assertEqual((u.count("write"), u.count(call)), (1, 1), "the heartbeat writes other than by exactly one Write-VenueTicketAtomic of its own ticket")
@@ -2708,10 +2799,30 @@ $res | ConvertTo-Json -Compress -Depth 4
             "updater: File.Open with numeric enums": (publish, "            [IO.File]::Open($Ticket.path, 5, 2).Dispose()\n"),
             "updater: WriteAllBytes in another case": (publish, "            [io.file]::WRITEALLBYTES($ticket.PATH, [byte[]]@())\n"),
             "updater: Set-Content": (publish, "            Set-Content -LiteralPath $Ticket.path -Value ''\n"),
+            # adversary c7c28256 A2: an alias, a computed '&' call and a redirection write the live ticket without any refused spelling
+            "updater: the alias ac (Add-Content)": (publish, "            ac -LiteralPath $Ticket.path -Value ' '\n"),
+            "updater: '&' with a computed command name": (publish, "            & ('Add-' + 'Content') -LiteralPath $Ticket.path -Value ' '\n"),
+            "updater: a redirection to the live ticket": (publish, "            ' ' >> $Ticket.path\n"),
+            "updater: a method with a computed name": (publish, "            [IO.File]::('Append' + 'AllText')($Ticket.path, ' ')\n"),
+            # adversary c7c28256 A1: code on the closing-brace line or the opening line was dropped with it
+            "writer: an append on its closing-brace line": None,
+            "writer: a write on its opening line": None,
+            "updater: an append on its closing-brace line": None,
         }
+        writer_close = "    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }\n}\n"
+        updater_close = "        } finally { Exit-VenueTicketLock $lock }\n    }\n    'BUSY'\n}\n"
         for name, edit in mutants.items():
             with self.subTest(name):
-                if name == "writer: a live write hidden from a regex comment stripper by '# <#' ... '# #>'":   # adversary 973451be A1
+                if name == "writer: an append on its closing-brace line":   # adversary c7c28256 A1, the finding's exact input
+                    self.assertEqual(src.count(writer_close), 1, "mutant anchor moved: the writer's closing lines")
+                    mut = src.replace(writer_close, writer_close[:-2] + "    [IO.File]::AppendAllText($Path, ' ') }\n")
+                elif name == "writer: a write on its opening line":
+                    self.assertEqual(src.count("function Write-VenueTicketAtomic {\n"), 1, "mutant anchor moved: the writer's opening line")
+                    mut = src.replace("function Write-VenueTicketAtomic {\n", "function Write-VenueTicketAtomic { [IO.File]::AppendAllText($Path, ' ')\n")
+                elif name == "updater: an append on its closing-brace line":
+                    self.assertEqual(src.count(updater_close), 1, "mutant anchor moved: the heartbeat's closing lines")
+                    mut = src.replace(updater_close, updater_close[:-2] + "    [IO.File]::AppendAllText($Ticket.path, ' ') }\n")
+                elif name == "writer: a live write hidden from a regex comment stripper by '# <#' ... '# #>'":   # adversary 973451be A1
                     tail = "try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }\n"
                     self.assertEqual(src.count(tail), 1, "mutant anchor moved: the writer's flush line")
                     mut = src.replace(tail, tail[:-1] + "   # <#\n        [IO.File]::WriteAllBytes($Path, $Bytes)\n        # #>\n")
@@ -2730,6 +2841,20 @@ $res | ConvertTo-Json -Compress -Depth 4
                 self.assertNotEqual(mut, src)
                 with self.assertRaises(AssertionError, msg=f"the writer pin accepted: {name}"):
                     self.pin_ticket_writers(mut)
+        # adversary c7c28256 A3, the finding's input: the Flush($false) mutant is given to the pin, and a second writer replaces the pin's scratch file with the unmodified module
+        # before the child reads it. The pin must refuse: it certifies only the bytes it was given.
+        from unittest import mock
+        flush = "try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) }"
+        mut = src.replace(flush, flush.replace("Flush($true)", "Flush($false)"))
+        real_write = Path.write_bytes
+        def replaced_after_write(path: Path, data: bytes) -> int:
+            n = real_write(path, data)
+            if path.name.startswith("pin-"):
+                real_write(path, src.encode("utf-8"))   # the second writer
+            return n
+        with mock.patch.object(Path, "write_bytes", replaced_after_write):
+            with self.assertRaises(AssertionError, msg="the pin certified a replaced scratch file"):
+                self.pin_ticket_writers(mut)
 
     def test_the_stall_watch_fails_a_child_with_no_progress_for_its_bound_whatever_the_probe_and_nap_cost(self) -> None:
         # TIMING-BOUND-SWEEP (r5, adversary c6d64879 A3): stall_watch with a fake clock, over (gap without progress) x look cost x poll-sleep cost, in two shapes: the gap runs from the
@@ -2752,15 +2877,19 @@ $res | ConvertTo-Json -Compress -Depth 4
                             return sum(1 for e in events if e <= now[0])
                         def nap_(_sec: float, now=now, nap=nap) -> None:
                             now[0] += nap
-                        stalled = self.stall_watch(progress, lambda now=now: now[0], nap_, lambda now=now, end=end: now[0] < end, bound, 0.0, 0)
+                        stalled = self.stall_watch(progress, lambda now=now: now[0], nap_, lambda now=now, end=end: now[0] < end, bound, 0.0, 0, run=self.fake_run(now))
                         n += 1
-                        # the window opens at t0 = 0 (the start), or at the START of the look that saw the lead progress: at most one look before it, at most one nap after it
+                        # the window opens at t0 = 0 (the start), or at the START of the look that saw the lead progress, in [lead - probe, lead + nap): D <= lead + slack + bound
+                        # (slack = one nap after progress). A look is given up AT D, so the first liveness check at or past D is at most one nap after it (adversary c7c28256 A4/A5)
+                        slack = nap if lead else 0.0
                         if gap + 2 * probe + nap < bound - 1e-6 and stalled:
                             bad.append(("stalled although progress came in time", lead, probe, nap, gap))
-                        if gap >= bound + (nap if lead else 0.0) and not stalled:
+                        if gap >= bound + slack and gap + 1.0 > bound + slack + nap + 1e-6 and not stalled:   # alive (it ends 1 s after the gap) at every check up to D + nap
                             bad.append(("no stall although no progress for the bound", lead, probe, nap, gap))
-                        if stalled and not (lead + bound - (probe if lead else 0.0) - 1e-6 <= now[0] <= lead + bound + 3 * (probe + nap) + 1e-6):
+                        if stalled and not (lead + bound - (probe if lead else 0.0) - 1e-6 <= now[0] <= lead + bound + slack + nap + 1e-6):
                             bad.append(("the stall was called at the wrong time", lead, probe, nap, gap, now[0]))
+                        if stalled and not now[0] < end:
+                            bad.append(("a child seen ended was called stalled", lead, probe, nap, gap, now[0]))
                         if looks[0] > (end + bound) / (probe + nap) + 4:
                             bad.append(("looked without bound", lead, probe, nap, gap, looks[0]))
         self.assertEqual(n, 2 * len(self.SWEEP_PROBE) * len(self.SWEEP_NAP) * len(gaps))
@@ -2771,12 +2900,109 @@ $res | ConvertTo-Json -Compress -Depth 4
             return 0
         self.assertTrue(self.stall_watch(slow_first, lambda: now[0], lambda _s: now.__setitem__(0, now[0] + 0.1), lambda: now[0] < 242.0, bound, 0.0, 0),
                         "a first look that returned past the bound restarted the stall window")
-        # and a look that never returns is a stall too: bounded() gives up on it
+        # and a look that never returns is a stall too: run_by gives up on it at its deadline
         gate = threading.Event()
         with self.assertRaises(TimeoutError):
-            self.bounded(lambda: gate.wait(), 0.2)()
+            self.run_by(lambda: gate.wait(), time.monotonic, time.monotonic() + 0.2)
         gate.set()
         self.assertEqual(len(bad), 0, f"the stall watch is wrong at {len(bad)} of {n} points: {bad}")
+
+    @staticmethod
+    def fake_run(now: list):
+        """run(fn, clock, deadline) on a fake clock: no look starts at or past the deadline, and a look whose cost carries it past the deadline is given up AT the deadline."""
+        def run(fn, clock, deadline: float):
+            if clock() >= deadline:
+                raise TimeoutError("past the deadline before the look")
+            v = fn()
+            if now[0] > deadline:
+                now[0] = deadline
+                raise TimeoutError("the look did not return before the deadline")
+            return v
+        return run
+
+    def test_every_look_launch_write_and_teardown_of_the_race_runs_by_its_deadline(self) -> None:
+        # adversary c7c28256 A4-A8, each finding's own input, on fake clocks and fake children (no real sleep)
+        bound = self.STALL_BOUND
+        # A4: the readiness look starts at 59.9 s and would return true at 119.9 s: it is given 0.1 s, and the wait fails AT 60 s
+        now = [0.0]
+        costs = iter([59.9, 60.0])
+        def ready_look() -> bool:
+            now[0] += next(costs)
+            return now[0] >= 119.9
+        self.assertEqual(self.hang_wait(ready_look, lambda: now[0], lambda _s: None, t0=0.0, run=self.fake_run(now)), (False, True), "a look past the bound counted")
+        self.assertLessEqual(now[0], self.HANG_BOUND, "the readiness look was given a fresh full allowance at 59.9 s")
+        # A4 (stall): a look started at 239.9 s with a 240 s allowance would return at 479.9 s: it is given up at 240 s, and the live child is a stall there
+        now = [0.0]
+        costs = iter([239.9, 240.0, 0.0])
+        def stall_look() -> int:
+            now[0] += next(costs)
+            return 0
+        self.assertTrue(self.stall_watch(stall_look, lambda: now[0], lambda _s: None, lambda: True, bound, 0.0, 0, run=self.fake_run(now)))
+        self.assertLessEqual(now[0], bound, "the stall look was given a fresh full allowance at 239.9 s")
+        # and run_by itself: a call is never started at or past its deadline, and a worker started late by the scheduler never makes its call
+        calls = []
+        with self.assertRaises(TimeoutError):
+            self.run_by(lambda: calls.append(1), lambda: 60.0, 60.0)
+        late_clock = iter([59.0, 61.0, 61.0, 61.0, 61.0])
+        with self.assertRaises(TimeoutError):
+            self.run_by(lambda: calls.append(1), lambda: next(late_clock), 60.0)
+        self.assertEqual(calls, [], "a call ran at or past its deadline")
+        # A5, schedule 1: a look starts at 239.9 s, the child exits at 239.95 s, the look would return at 240.1 s: the child exited in time, so it is NOT a stall (with or without
+        # the deadline runner: a late look never short-circuits the liveness check)
+        for run in (None, self.fake_run):
+            now = [0.0]
+            costs = iter([239.9, 0.2, 0.0])
+            def exit_look() -> int:
+                now[0] += next(costs)
+                return 0
+            self.assertFalse(self.stall_watch(exit_look, lambda: now[0], lambda _s: None, lambda: now[0] < 239.95, bound, 0.0, 0, run=run and run(now)),
+                             "a child that exited before the deadline was called stalled")
+        # A6: the baseline look returns at 239.9 s and each log open costs 0.11 s: the waiter is NOT started (the launch is at 240.12 s, past the deadline)
+        now, started = [239.9], []
+        def open_logs() -> tuple:
+            now[0] += 0.22
+            return ()
+        with self.assertRaises(TimeoutError):
+            self.launch_by(lambda: now[0], bound, open_logs, lambda *logs: started.append(now[0]))
+        self.assertEqual(started, [], "a child was started past the launch-inclusive deadline")
+        # A7: a stop-file create (or a log read) that never returns is given up at its deadline, and an unreadable log is named, never waited on
+        gate = threading.Event()
+        t = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            self.run_by(gate.wait, time.monotonic, t + 0.2)
+        from unittest import mock
+        with mock.patch.object(Path, "read_text", lambda *_a, **_k: gate.wait()):
+            self.assertIn("did not return within 0.2 s", self.read_log(self.case / "stuck.log", limit=0.2))
+        gate.set()
+        self.assertLess(time.monotonic() - t, 30.0)
+        # A8: the first child's kill raises PermissionError and the second is still running: both are visited, every wait is bounded, and the teardown names the failure
+        class FakeChild:
+            def __init__(self, pid: int, kill_error: bool) -> None:
+                self.pid, self.kill_error, self.killed, self.waits = pid, kill_error, False, []
+            def poll(self):
+                return None
+            def kill(self) -> None:
+                if self.kill_error:
+                    raise PermissionError("access denied")
+                self.killed = True
+            def wait(self, timeout=None) -> int:
+                self.waits.append(timeout)
+                if timeout is None:
+                    raise AssertionError("an unbounded wait on a child pending on I/O")
+                if not self.killed:
+                    raise subprocess.TimeoutExpired("pwsh", timeout)
+                return 1
+        bad_child, good_child = FakeChild(1, True), FakeChild(2, False)
+        saved, self._children = self._children, [bad_child, good_child]
+        try:
+            with self.assertRaises(AssertionError) as cm:
+                self.tearDown()
+        finally:
+            self._children = saved
+        self.assertTrue(good_child.killed, "a kill that raised left a later child running")
+        self.assertNotIn(None, bad_child.waits + good_child.waits, "a teardown wait had no timeout")
+        self.assertIn("pid 1: kill failed", str(cm.exception))
+        self.assertIn("pid 1: still running", str(cm.exception))
 
     def test_an_older_ready_ticket_being_heartbeat_rewritten_is_never_overtaken_by_a_younger_waiter(self) -> None:
         # Grok CoS G4 (#878, 678e5fad): Update-VenueTicket rewrote the ticket IN PLACE (open ReadWrite + FileShare.Read, SetLength(0), Write), so a younger waiter that read the older
@@ -2865,13 +3091,14 @@ $res | ConvertTo-Json -Compress -Depth 4
             "}\n"
             f"[IO.File]::WriteAllText('{done}', ([pscustomobject]@{{ held = $held; other = $other; error = $global:FifoRaceError }} | ConvertTo-Json -Compress))\n", encoding="utf-8")
         t0 = time.monotonic()   # adversary a5b270cc A5: the startup clock starts BEFORE the updater (the writer of the ready signal) is started, so a ready written at 61 s fails
-        with open(updater_log, "w", encoding="utf-8") as out:   # adversary 8b242be4 A6: an updater that dies is reported with its own error, never as a bare missing file
-            p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT)
+        try:   # adversary 8b242be4 A6: an updater that dies is reported with its own error, never as a bare missing file; c7c28256 A6/A7: the log open and the launch run by the 60 s
+            p = self.launch_by(time.monotonic, t0 + self.HANG_BOUND, lambda: (open(updater_log, "w", encoding="utf-8"),),
+                               lambda out: subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT))
+        except TimeoutError as exc:
+            self.fail(f"the updater process was not started within {self.HANG_BOUND} s ({exc})")
         self._children.append(p)
-        try:   # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails; 973451be A2 (sibling): one look that never returns fails too
-            seen, late = self.hang_wait(self.bounded(ready.exists, self.HANG_BOUND), time.monotonic, time.sleep, lambda: p.poll() is None, t0=t0)
-        except TimeoutError:
-            seen, late = False, True
+        # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails; 973451be A2 / c7c28256 A4 (sibling): each look is given only what is left of the 60 s
+        seen, late = self.hang_wait(ready.exists, time.monotonic, time.sleep, lambda: p.poll() is None, t0=t0, run=self.run_by)
         if not (seen and not late):   # adversary a5b270cc A7: the log is read only on the failure path, and an unreadable log never replaces the failure
             self.fail(f"the updater process did not start within 60 s (seen={seen}):\n{self.read_log(updater_log)}")
         pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
@@ -2906,16 +3133,21 @@ for ($k = 1; $k -le {rounds}; $k++) {{
         # the updater ends at the stop file once its current heartbeat returns (no hold is armed past the last round): a hang bound of the swept shape, never a bare wait. The PARENT
         # writes the stop file and starts the clock right before it (adversary 973451be A3: the waiter wrote it and the clock started only when the parent saw the waiter end).
         t_stop = time.monotonic()
-        stop.write_text("1", encoding="utf-8")
-        ended, late = self.hang_wait(lambda: p.poll() is not None, time.monotonic, time.sleep, t0=t_stop)
+        try:   # adversary c7c28256 A7: the stop file's write runs by the same 60 s deadline (a share that stops answering the create is a failure at the deadline, never a hang)
+            self.run_by(lambda: stop.write_text("1", encoding="utf-8"), time.monotonic, t_stop + self.HANG_BOUND)
+            ended, late = self.hang_wait(lambda: p.poll() is not None, time.monotonic, time.sleep, t0=t_stop)
+        except TimeoutError:
+            ended, late = False, True
         if late or not ended:
-            self.tearDown()
-            self.fail(f"the updater did not end within {self.HANG_BOUND} s of the waiter's stop file:\n{self.read_log(updater_log)}")
+            problems = stop_children(self._children)   # adversary c7c28256 A8 (sibling)
+            self.fail(f"the updater did not end within {self.HANG_BOUND} s of the waiter's stop file{' teardown: ' + str(problems) if problems else ''}:\n{self.read_log(updater_log)}")
         try:   # adversary c6d64879 A7: an updater that failed is reported with its exit code and its own output, never as a bare JSONDecodeError
             if p.returncode != 0:
                 raise ValueError(f"exit code {p.returncode}")
-            u = json.loads(done.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:   # json.JSONDecodeError is a ValueError
+            u = json.loads(self.run_by(lambda: done.read_text(encoding="utf-8"), time.monotonic, time.monotonic() + self.HANG_BOUND))
+            if not isinstance(u, dict) or set(u) != {"held", "other", "error"} or not isinstance(u["held"], dict):   # adversary c7c28256 A9: a wrong root keeps the diagnostics
+                raise ValueError(f"not the updater's result object: {u!r}")
+        except (OSError, ValueError, TimeoutError) as exc:   # json.JSONDecodeError is a ValueError
             self.fail(f"the updater ended without its result ({exc}):\n{self.read_log(updater_log)}")
         self.assertEqual(u["error"], "", f"the race was not exercised: {u}")
         held = [row for row in r["rows"] if row["held"]]
