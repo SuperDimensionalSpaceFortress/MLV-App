@@ -186,7 +186,15 @@ $referenceFrameParameters = @('SourceCommit', 'ToolsCommit', 'BuildManifestSha25
                               'AgentRoot', 'RepoRoot', 'OfflineTestMode', 'ConsentPath', 'VenueTablePath')
 $referenceFrameSelfSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes([string]$MyInvocation.MyCommand.ScriptBlock.Ast.Extent.Text))).ToLowerInvariant()
 $referenceFrameIsChild = $false
-if ([string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildMarker), $referenceFrameSelfSha256, [StringComparison]::Ordinal)) {
+# THE MARKER ALSO CARRIES A NONCE OF THIS INVOCATION (adversary pass-21 A2 on 004bde6a: a child that only repeated an earlier run's genuine success record,
+# with another -Seconds, was accepted, since nothing bound the record to this invocation). The value is '<sha256 of the loaded text>:<32 hex>'; the session
+# mints the hex fresh for each run, the child copies it into its record, and the session accepts only a record that carries its own.
+$referenceFrameMarkerValue = [Environment]::GetEnvironmentVariable($referenceFrameChildMarker)
+$referenceFrameChildNonce = ''
+if ($referenceFrameMarkerValue -is [string] -and $referenceFrameMarkerValue.Length -eq $referenceFrameSelfSha256.Length + 33 -and
+    $referenceFrameMarkerValue.StartsWith($referenceFrameSelfSha256 + ':', [StringComparison]::Ordinal) -and
+    $referenceFrameMarkerValue.Substring($referenceFrameSelfSha256.Length + 1) -cmatch '^[0-9a-f]{32}\z') {
+    $referenceFrameChildNonce = $referenceFrameMarkerValue.Substring($referenceFrameSelfSha256.Length + 1)
     $referenceFrameCommandLine = [Environment]::GetCommandLineArgs()
     if ($referenceFrameCommandLine.Length -gt $referenceFrameChildPrefix.Length + 1) {
         $referenceFrameIsChild = $true
@@ -289,7 +297,8 @@ if (-not $referenceFrameIsChild) {
             if ([string]::Equals($name, 'OutFile', [StringComparison]::Ordinal)) { $valueText = $childOutFile }
             if ($valueText.Length -eq 0) { $childStart.ArgumentList.Add("-$name"); $childStart.ArgumentList.Add('') } else { $childStart.ArgumentList.Add("-${name}:$valueText") }
         }
-        $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256
+        $childNonce = [Guid]::NewGuid().ToString('N')
+        $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256 + ':' + $childNonce
         $childStart.WorkingDirectory = $callerLocation
         $childStart.UseShellExecute = $false
         $childStart.CreateNoWindow = $true
@@ -356,6 +365,7 @@ if (-not $referenceFrameIsChild) {
             try {
                 $kind = [System.Text.Json.JsonValueKind]
                 if (-not [string]::Equals($childDocument.RootElement.GetProperty('generator').GetString(), $referenceFrameSelfSha256, [StringComparison]::Ordinal)) { throw 'generator' }
+                if (-not [string]::Equals($childDocument.RootElement.GetProperty('nonce').GetString(), $childNonce, [StringComparison]::Ordinal)) { throw 'nonce' }
                 $childJobSha256 = $childDocument.RootElement.GetProperty('jobSha256').GetString()
                 $childJobBytes = [Convert]::FromBase64String($childDocument.RootElement.GetProperty('jobBytes').GetString())
                 if (-not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($childJobBytes)).ToLowerInvariant(), $childJobSha256, [StringComparison]::Ordinal)) { throw 'jobBytes' }
@@ -372,7 +382,8 @@ if (-not $referenceFrameIsChild) {
                         foreach ($childItem in $childValue.EnumerateArray()) {
                             $childItemFields = [ordered]@{}
                             foreach ($childItemProperty in $childItem.EnumerateObject()) { $childItemFields[$childItemProperty.Name] = $childItemProperty.Value.GetString() }
-                            $childItems.Add([pscustomobject]$childItemFields)
+                            # an ordered dictionary, as an in-process run returned each row (adversary pass-21 A4 on 004bde6a: a pscustomobject row has no Contains)
+                            $childItems.Add($childItemFields)
                         }
                         $childFields[$childProperty.Name] = $childItems.ToArray()
                     } else { throw 'object' }
@@ -1794,6 +1805,7 @@ $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } e
 # redirected stdout cannot change a character of either (the job path is in both); the caller's session emits the line and the object rebuilt from it
 $emittedRecord = [ordered]@{
     generator = $referenceFrameSelfSha256
+    nonce = $referenceFrameChildNonce
     jobSha256 = $jobBytesSha256
     jobBytes = [Convert]::ToBase64String($jobBytes)
     line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"

@@ -1259,8 +1259,9 @@ class GeneratorTests(_GeneratorCase):
         probe = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
                       "[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes("
                       f"[System.Management.Automation.Language.Parser]::ParseFile({_q(str(GENERATOR))}, [ref]$null, [ref]$null).Extent.Text))).ToLowerInvariant()"])
-        marker = probe.stdout.strip()
-        self.assertRegex(marker, r"^[0-9a-f]{64}$", probe.stdout + probe.stderr)
+        self.assertRegex(probe.stdout.strip(), r"^[0-9a-f]{64}$", probe.stdout + probe.stderr)
+        # the child-form marker is '<sha256 of the loaded text>:<32 hex nonce>' (adversary pass-21 A2 on 004bde6a)
+        marker = probe.stdout.strip() + ":" + "0123456789abcdef" * 2
         actual = self.tmp / "child-form-actual.job.ps1"
         other = self.tmp / "child-form-other.job.ps1"
         proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
