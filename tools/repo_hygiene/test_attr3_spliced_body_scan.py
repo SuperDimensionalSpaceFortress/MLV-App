@@ -3171,7 +3171,9 @@ def unprefixed_names(name: str, prefixes: list[str]) -> set[str]:
             low = prefix.lower()
             if dash > 0:
                 rest = current[dash + 1:]
-                if len(prefix) < len(rest) and rest.lower().startswith(low):
+                # sol r10 pass 11 A1: the noun may be empty (`function Get-` under -Prefix X is Get-X), so a peel after the dash may
+                # take all of what follows it; a whole-name peel must still leave a name.
+                if len(prefix) <= len(rest) and rest.lower().startswith(low):
                     peeled = current[:dash + 1] + rest[len(prefix):]
                     if peeled.lower() not in seen:
                         seen.add(peeled.lower())
@@ -3499,6 +3501,118 @@ class SplicedBodyScanR10SoundnessTests(unittest.TestCase):
 
     def count_for(self, build, label: str, counters: tuple[str, ...], sizes=(1, 2, 4)) -> list[int]:
         return SplicedBodyScanR8SoundnessTests.count_for(self, build, label, counters, sizes)
+
+    def test_r10b_a1_an_after_dash_peel_may_take_the_whole_noun(self) -> None:
+        """sol r10 pass 11 A1 verbatim: -Prefix X and a command Get- followed by k X characters. `function Get- { 1 }` under -Prefix X is
+        Get-X, so Get-X^k peels back to k names, Get- included: k=63 binds (64 names with the original), 64 and 65 are refused."""
+        rows = {}
+        for k in (63, 64, 65):
+            name = "Get-" + "X" * k
+            rows[f"k{k}"] = f"Import-Module Microsoft.PowerShell.Utility -Prefix X\nfunction {name} {{ 1 }}\n{name}\n"
+        self.assertEqual([peeled_name_count("Get-" + "X" * k, ["X"]) for k in (63, 64, 65)], [63, 64, 65])
+        result = self.scan_rows(rows, "attr3-r10b-a1-")
+        got = {label: self.call_tokens(result, f"{label}.ps1") for label in rows}
+        self.assertEqual(got, {"k63": [], "k64": ["unproven-binding"], "k65": ["unproven-binding"]}, describe(result["splicedViolations"]))
+
+    def test_r10b_a2_a_module_alias_of_out_null_is_no_stock_out_null_in_a_template(self) -> None:
+        """sol r10 pass 11 A2 verbatim: a -ModulePath module's `Set-Alias Out-Null Write-Output -Scope Global` makes `$Host | Out-Null` in a
+        template emit $Host. The template is not clean with that module, and is clean with a module that defines no such alias (control)."""
+        verdicts = {}
+        for label, module_text in (("alias", "Set-Alias Out-Null Write-Output -Scope Global\n"), ("control", "function Unused {\n    1\n}\n")):
+            with tempfile.TemporaryDirectory(prefix=f"attr3-r10b-a2-{label}-") as tmp:
+                td = _long_path(Path(tmp))
+                (td / "M.psm1").write_text(module_text, encoding="utf-8")
+                (td / "T.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\n$Host | Out-Null\n", encoding="utf-8")
+                result = run_scan(templates=[td / "T.ps1"], modules=[td / "M.psm1"])
+            verdicts[label] = [v["rule"] for v in result["violations"] if str(v["source"]).endswith("T.ps1")]
+        self.assertEqual(verdicts["control"], [], verdicts)
+        self.assertNotEqual(verdicts["alias"], [], verdicts)
+
+    def test_r10b_a4_a_module_path_through_a_junction_is_the_file_it_reaches(self) -> None:
+        """sol r10 pass 11 A4 verbatim shape: <td>/Link is a junction to <td>/Real. -ModulePath naming Real\\Extractor.psm1 and
+        Link\\Extractor.psm1 is one module (the default call binds it, no ambiguity), and with only Real supplied a call whose literal
+        -ModulePath goes through Link binds it too."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r10b-a4-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Real").mkdir()
+            (td / "Real" / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            made = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(td / "Link"), str(td / "Real")], capture_output=True, text=True, timeout=60, creationflags=_NO_WINDOW)
+            if made.returncode != 0:
+                self.skipTest("this host cannot make a junction: " + (made.stdout + made.stderr).strip()[:120])
+            try:
+                (td / "default.ps1").write_text(self.CALL, encoding="utf-8")
+                (td / "literal.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'Link' / 'Extractor.psm1'}'\n", encoding="utf-8")
+                both = run_scan(modules=[td / "Real" / "Extractor.psm1", td / "Link" / "Extractor.psm1"], splice_sources=[td / "default.ps1"])
+                real_only = run_scan(modules=[td / "Real" / "Extractor.psm1"], splice_sources=[td / "literal.ps1"])
+            finally:
+                os.rmdir(td / "Link")
+        self.assertEqual(self.call_tokens(both, "default.ps1"), [], describe(both["splicedViolations"]))
+        self.assertEqual(self.call_tokens(real_only, "literal.ps1"), [], describe(real_only["splicedViolations"]))
+        self.assertEqual([s["name"] for s in real_only["spliced"]], ["Probe"], describe(real_only["splicedViolations"]))
+
+    def test_r10b_a5_two_modules_with_one_repo_relative_label_stay_two_modules(self) -> None:
+        """sol r10 pass 11 A5, on a real case-sensitive directory when this host lets the test enable one: a copy of the scanner rooted at
+        <td>/Repo, and modules <td>/Repo/M.psm1 (an engine escape) and <td>/repo/M.psm1 (clean), which both get the label 'M.psm1'. The
+        escape is still found: the second module no longer overwrites the first one's text and tree."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r10b-a5-") as tmp:
+            td = _long_path(Path(tmp))
+            enabled = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(td), "enable"], capture_output=True, text=True, timeout=60, creationflags=_NO_WINDOW)
+            if enabled.returncode != 0:
+                self.skipTest("this host cannot enable a case-sensitive directory: " + (enabled.stdout + enabled.stderr).strip()[:120])
+            scanner_copy = td / "Repo" / "tools" / "repo_hygiene" / SCANNER.name
+            scanner_copy.parent.mkdir(parents=True)
+            scanner_copy.write_bytes(SCANNER.read_bytes())
+            (td / "repo").mkdir()
+            (td / "Repo" / "M.psm1").write_text("$commandObject = @(Get-Command Get-Date); Write-Output $commandObject\n", encoding="utf-8")
+            (td / "repo" / "M.psm1").write_text("Get-Date\n", encoding="utf-8")
+            (td / "T.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\nGet-Date\n", encoding="utf-8")
+            proc = run_bounded([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(scanner_copy), "-TemplateFile", str(td / "T.ps1"),
+                                "-ModulePath", f"{td / 'Repo' / 'M.psm1'};{td / 'repo' / 'M.psm1'}"], SCAN_TIMEOUT_SECONDS)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertNotEqual(result["violations"], [], "the first M.psm1's engine escape was not judged")
+
+    def test_r10b_a6_a8_a9_work_grows_linearly_in_each_input_class(self) -> None:
+        """TB-01 scaling pins (counts at n, 2n, 4n). A6: n sources that each alias the key Shared, next to a module that aliases Shared to
+        n targets (each source copied all n). A8: n supplied modules next to n Out-Null pipelines and n item reads (each walked every
+        module tree). A9: n assignments nested in one another's right-hand sides (each re-read every node nested in it)."""
+        def a6_shared_key(run_dir, size):
+            module = (standard_extractor_module(["Probe"] + [f"Target{i:04d}" for i in range(1, size + 1)])
+                      + "".join(f"Set-Alias Shared Target{i:04d}\n" for i in range(1, size + 1)))
+            (run_dir / "Extractor.psm1").write_text(module, encoding="utf-8")
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text("Set-Alias Shared Get-Date\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
+        def a8_many_modules(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for i in range(1, size + 1):
+                (run_dir / f"M{i:04d}.psm1").write_text(f"function F{i:04d} {{\n    Get-Date\n}}\n", encoding="utf-8")
+            body = "".join("Get-Command Get-Date | Out-Null\n" for _ in range(size)) + "".join("Get-Item -LiteralPath 'C:\\Windows' | Out-Null\n" for _ in range(size))
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"] + [run_dir / f"M{i:04d}.psm1" for i in range(1, size + 1)], [run_dir / "src.ps1"]
+
+        def a9_nested(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            body = "$key = 'Year'\n$outside = [datetime]\n"
+            if size:
+                body += "".join(f"$a{i} = $(\n" for i in range(1, size)) + f"$a{size} = [datetime]\n" + ")\n" * (size - 1)
+            body += "$null = $outside.GetProperty($key)\n"
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        shapes = {
+            "a6-shared-key": (a6_shared_key, ("prefixIndexWork", "prefixSteps", "aliasWork")),
+            "a8-many-modules": (a8_many_modules, ("moduleNameWork",)),
+            "a9-nested-assignments": (a9_nested, ("sessionChainWork",)),
+        }
+        for label, (build, counters) in shapes.items():
+            with self.subTest(shape=label):
+                counts = self.count_for(build, f"r10b-{label}", counters)
+                print(f"SCALING {label}: counts at n, 2n, 4n = {counts}")
+                self.assertGreater(counts[0], 0, f"{label}: the seam counted nothing at n={ENGINE_COUNT_N}")
+                self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+                self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
 
     def test_r10_a2_a3_a5_a6_work_grows_linearly_in_each_input_class(self) -> None:
         """TB-01 scaling pins, counts at n, 2n, 4n through -CostCounters. A2: n sources next to a module with -Prefix Z and n Set-Alias rows

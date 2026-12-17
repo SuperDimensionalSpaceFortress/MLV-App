@@ -1004,17 +1004,24 @@ function Test-AliasMapKey($Map, [string]$Key) {
 }
 
 function Get-AliasMapTargets($Map, [string]$Key) {
-    # The targets an alias map gives $Key (nothing when it has none); an overlay's own entry, when it has one, already holds the base's.
+    # The targets an alias map gives $Key (nothing when it has none): an overlay's imported targets, then the ones its tree adds.
     if ($Map -is [hashtable]) { if ($Map.ContainsKey($Key)) { return $Map[$Key] }; return }
-    if ($Map.own.ContainsKey($Key)) { return $Map.own[$Key] }
-    if ($Map.base.ContainsKey($Key)) { return $Map.base[$Key] }
+    if ($Map.base.ContainsKey($Key)) { $Map.base[$Key] }
+    if ($Map.own.ContainsKey($Key)) { $Map.own[$Key] }
+}
+
+function New-AliasTargetSet($Targets) {
+    # An alias key's targets: a set (Ordinal, as List.Contains compared them) that enumerates in the order the targets were added.
+    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($target in @($Targets)) { [void]$set.Add([string]$target) }
+    return , $set
 }
 
 function Get-AliasMapOwnSize($Map) {
     # The number of targets a tree's own share of an alias map holds (an overlay's own entries; every entry of a plain map).
     $own = if ($Map -is [hashtable]) { $Map } else { $Map.own }
     $size = 0
-    foreach ($targets in $own.Values) { $script:scanCost.aliasWork++; $size += @($targets).Count }
+    foreach ($targets in $own.Values) { $script:scanCost.aliasWork++; $size += $targets.Count }
     return $size
 }
 
@@ -1138,13 +1145,13 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
         $base = if ($InitialMap -is [hashtable]) { $InitialMap } else { $InitialMap.base }
         $ownMap = @{}
         if ($InitialMap -isnot [hashtable]) {
-            foreach ($key in @($InitialMap.own.Keys)) { $script:scanCost.aliasWork++; $ownMap[$key] = [System.Collections.Generic.List[string]]::new([string[]]@($InitialMap.own[$key])) }
+            foreach ($key in @($InitialMap.own.Keys)) { $script:scanCost.aliasWork += 1 + $InitialMap.own[$key].Count; $ownMap[$key] = New-AliasTargetSet $InitialMap.own[$key] }
         }
         $map = [pscustomobject]@{ own = $ownMap; base = $base }
     }
     else {
         $map = @{}
-        foreach ($key in @($InitialMap.Keys)) { $script:scanCost.aliasWork++; $map[$key] = [System.Collections.Generic.List[string]]::new([string[]]@($InitialMap[$key])) }
+        foreach ($key in @($InitialMap.Keys)) { $script:scanCost.aliasWork++; $map[$key] = New-AliasTargetSet $InitialMap[$key] }
     }
     $wildcard = [System.Collections.Generic.List[string]]::new([string[]]@($InitialWildcard | Where-Object { $_ }))
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -1167,14 +1174,12 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
         if ([string]::IsNullOrEmpty($AliasName) -or $AliasName -match '[*?\[\]]') { $wildcard.Add($Target); return }
         $key = Get-BareCommandName $AliasName
         $entries = if ($map -is [hashtable]) { $map } else { $map.own }
-        if (-not $entries.ContainsKey($key)) {
-            # An overlay's own entry for a key the imported map has starts as a copy of the imported targets (copy on write).
-            $inherited = [System.Collections.Generic.List[string]]::new()
-            if ($map -isnot [hashtable] -and $map.base.ContainsKey($key)) { foreach ($baseTarget in @($map.base[$key])) { $inherited.Add([string]$baseTarget) } }
-            $script:scanCost.aliasWork += 1 + $inherited.Count
-            $entries[$key] = $inherited
-        }
-        if (-not $entries[$key].Contains($Target)) { $entries[$key].Add($Target) }
+        # r10 (sol r10 pass 11 A6): an overlay's own entry holds only the targets THIS tree adds (Get-AliasMapTargets reads the imported
+        # ones beside them), so n sources that each alias a key the modules alias to n targets copy nothing; and every entry is a set, so
+        # n definitions of one key cost n adds, not n(n+1)/2 list scans.
+        if (-not $entries.ContainsKey($key)) { $entries[$key] = New-AliasTargetSet @() }
+        $script:scanCost.aliasWork++
+        [void]$entries[$key].Add($Target)
     }
     $hasAliasRoute = $false
     $renamesWithoutSource = [System.Collections.Generic.List[string]]::new()
@@ -1645,15 +1650,35 @@ function Get-SessionCarrierVariables($Root) {
     if ($script:sessionCarrierVariables.ContainsKey($Root)) { return , $script:sessionCarrierVariables[$Root] }
     $carriers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $readers = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
-    $null = Get-AssignmentsTo $Root ''
-    $index = $script:assignmentIndexes[$Root]
     $pending = [System.Collections.Generic.Queue[string]]::new()
     $treeCarrier = $null
-    foreach ($target in @($index.Keys)) {
-        foreach ($assignment in $index[$target]) {
-            foreach ($x in @($assignment.Right.FindAll({ param($n)
-                    $n -is [System.Management.Automation.Language.VariableExpressionAst] -or $n -is [System.Management.Automation.Language.TypeExpressionAst] -or
-                    $n -is [System.Management.Automation.Language.TypeConstraintAst] -or $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+    # r10 (sol r10 pass 11 A9): ONE walk of the tree, each node read once and charged to the INNERMOST assignment (to a variable) whose
+    # right-hand side holds it. A nested assignment's own target variable lies inside the outer right-hand side, so it is read there as a
+    # variable the outer one depends on, and the nested assignment's sources reach the outer one through it (a superset of the old answer,
+    # which read every nested node again for each enclosing assignment: n nested levels cost n(n+1)/2).
+    $open = [System.Collections.Generic.List[object]]::new()
+    $reads = [System.Collections.Generic.List[object]]::new()
+    foreach ($n in @($Root.FindAll({ param($x)
+            $x -is [System.Management.Automation.Language.VariableExpressionAst] -or $x -is [System.Management.Automation.Language.TypeExpressionAst] -or
+            $x -is [System.Management.Automation.Language.TypeConstraintAst] -or $x -is [System.Management.Automation.Language.CommandAst] -or
+            $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
+        $start = $n.Extent.StartOffset
+        while ($open.Count -gt 0 -and $start -ge $open[$open.Count - 1].end) { $open.RemoveAt($open.Count - 1) }
+        # The innermost open right-hand side that holds the node (a node of a nested assignment's left side is in the enclosing one).
+        $owner = $null
+        for ($i = $open.Count - 1; $i -ge 0; $i--) { if ($start -ge $open[$i].start -and $start -lt $open[$i].end) { $owner = $open[$i]; break } }
+        if ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) {
+            $left = Get-AssignmentTarget $n.Left
+            if ($left -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                $open.Add(@{ start = $n.Right.Extent.StartOffset; end = $n.Right.Extent.EndOffset; target = [string](Get-VariableName $left).name })
+            }
+            continue
+        }
+        if ($null -ne $owner) { $reads.Add(@{ target = $owner.target; x = $n }) }
+    }
+    foreach ($read in $reads) {
+        $target = $read.target
+        foreach ($x in @($read.x)) {
                 $script:scanCost.sessionChainWork++
                 $direct = $false
                 if ($x -is [System.Management.Automation.Language.TypeExpressionAst] -or $x -is [System.Management.Automation.Language.TypeConstraintAst]) {
@@ -1676,7 +1701,6 @@ function Get-SessionCarrierVariables($Root) {
                     }
                 }
                 if ($direct -and $carriers.Add([string]$target)) { $pending.Enqueue([string]$target) }
-            }
         }
     }
     while ($pending.Count -gt 0) {
@@ -2155,7 +2179,9 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
                     [void]$seen.Add($peeled)
                     if ($distinct.Add($peeled) -and $distinct.Count + 1 -gt $limit) { $script:prefixPeelOverflow = $true; return @($seen) }
                 }
-                foreach ($end in (Get-PrefixWalk $index $original $at $length $index.root $index.extra).ends) { $pending.Enqueue($end) }
+                # r10 (sol r10 pass 11 A1): an after-dash peel may take the whole noun: `function Get- { 1 }` imported with -Prefix X is
+                # Get-X, so Get-X peels back to Get- (-AllowEmptyRest). Only a whole-name peel must leave a name.
+                foreach ($end in (Get-PrefixWalk $index $original $at $length $index.root $index.extra -AllowEmptyRest).ends) { $pending.Enqueue($end) }
             }
             # Whole-name peels of the form (i) names: the trie state after Head (a prefix ending there leaves '-' + Tail[k..], form ii)
             # and after Head- (a prefix ending at or past it leaves a suffix of the original, form iii when it does not split).
@@ -2198,7 +2224,7 @@ function Get-UnprefixedNames([string[]]$Names, $Prefixes) {
     return @($seen)
 }
 
-function Get-PrefixWalk($Index, [string]$Text, [int]$From, [int]$Stop, $Node, $Extra) {
+function Get-PrefixWalk($Index, [string]$Text, [int]$From, [int]$Stop, $Node, $Extra, [switch]$AllowEmptyRest) {
     # r5 (pass 6 A3), r10: one walk of a prefix trie (and its overlay, New-OverlayPrefixIndex) along $Text from $From, starting at the trie
     # state ($Node, $Extra), consuming no character at or past $Stop and none that would leave nothing of $Text after it (a prefix is a
     # peel only when it ends strictly before the end of the name). @{ ends = positions (exclusive) past $From where a prefix ends; node;
@@ -2208,7 +2234,7 @@ function Get-PrefixWalk($Index, [string]$Text, [int]$From, [int]$Stop, $Node, $E
     $at = $From
     while ($at -lt $Stop -and ($null -ne $Node -or $null -ne $Extra)) {
         $key = Get-PrefixTrieKey $Text $at
-        if ($at + $key.Length -ge $Text.Length -or $at + $key.Length -gt $Stop) { break }
+        if (($at + $key.Length -ge $Text.Length -and -not ($AllowEmptyRest -and $at + $key.Length -eq $Text.Length)) -or $at + $key.Length -gt $Stop) { break }
         $script:scanCost.prefixSteps++
         $child = $null
         if ($null -ne $Node -and $Node.next.TryGetValue($key, [ref]$child)) { $Node = $child } else { $Node = $null }
@@ -2256,13 +2282,41 @@ function Test-StockOutNull($Command, $Root) {
     $names = @(Get-ResolvedCommandNames $Command)
     if ($names.Count -ne 1 -or $names[0] -ne 'out-null') { return $false }
     if ((Get-DefinedFunctionNameSet $Root).Contains('out-null')) { return $false }
+    # r10 (sol r10 pass 11 A2): an alias a -ModulePath module's top-level code defines (`Set-Alias Out-Null Write-Output -Scope Global`)
+    # replaces Out-Null in a template or body too, which reads its own aliases only; so does a module alias the scan cannot read.
+    if (Test-ImportedAliasReplaces @('out-null')) { return $false }
     # r2 (r1 pass 3 A2): a function the function: drive defines (`${function:Out-Null} = {...}`, `Set-Item Function:Out-Null`), in the tree
     # or in a -ModulePath module, replaces it too; a write to that drive whose name the scan cannot read could be Out-Null.
-    foreach ($tree in @(@($Root) + @($script:prefixModuleAsts))) {
-        $writes = Get-ProviderFunctionWrites $tree
+    # r10 (sol r10 pass 11 A8): the modules' writes are one union read once per run (Get-ModuleProviderFunctionWrites), not a walk of
+    # every module tree per Out-Null pipeline.
+    foreach ($writes in @((Get-ProviderFunctionWrites $Root), (Get-ModuleProviderFunctionWrites))) {
         if ($writes.Contains('out-null') -or $writes.Contains('*')) { return $false }
     }
     return (-not (Get-ModuleFunctionNameSet).Contains('out-null'))
+}
+
+$script:moduleProviderWrites = $null
+$script:moduleProviderWritesFor = $null
+
+function Get-ModuleProviderFunctionWrites {
+    # r10 (sol r10 pass 11 A8): Get-ProviderFunctionWrites of every -ModulePath module tree, as ONE set built once per module list.
+    if ($null -eq $script:moduleProviderWrites -or -not [object]::ReferenceEquals($script:moduleProviderWritesFor, $script:prefixModuleAsts)) {
+        $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($tree in @($script:prefixModuleAsts)) { foreach ($name in (Get-ProviderFunctionWrites $tree)) { $script:scanCost.moduleNameWork++; [void]$set.Add([string]$name) } }
+        $script:moduleProviderWrites = $set
+        $script:moduleProviderWritesFor = $script:prefixModuleAsts
+    }
+    $script:scanCost.moduleNameWork++
+    return , $script:moduleProviderWrites
+}
+
+function Test-ImportedAliasReplaces([string[]]$Names) {
+    # r10 (sol r10 pass 11 A2): true when an alias a -ModulePath module's top-level code defines may answer to one of $Names (a bare,
+    # lower-case command name): it names it, or it is an alias whose name the scan cannot read, or the modules' aliases are unreadable.
+    $imported = $script:importedAliases
+    if ($imported.problem -or @($imported.wildcard).Count -gt 0) { return $true }
+    foreach ($name in $Names) { if (Test-AliasMapKey $imported.map ([string]$name)) { return $true } }
+    return $false
 }
 
 $script:moduleFunctionNameSet = $null
@@ -2309,8 +2363,10 @@ function Get-ItemPathOperands($Command, [string[]]$ItemNames) {
     foreach ($itemName in $ItemNames) {
         if ($defined.Contains($itemName) -or $moduleNames.Contains($itemName)) { return $all }
     }
-    foreach ($tree in @(@($top) + @($script:prefixModuleAsts))) {
-        $writes = Get-ProviderFunctionWrites $tree
+    # r10 (sol r10 pass 11 A2 sibling): a module alias under an item name runs its target instead of the cmdlet.
+    if (Test-ImportedAliasReplaces $ItemNames) { return $all }
+    # r10 (sol r10 pass 11 A8 sibling): the tree's writes and the modules' union, not a walk of every module tree per item read.
+    foreach ($writes in @((Get-ProviderFunctionWrites $top), (Get-ModuleProviderFunctionWrites))) {
         if ($writes.Contains('*') -or @($ItemNames | Where-Object { $writes.Contains($_) }).Count -gt 0) { return $all }
     }
     # r5 (pass 6 A5): a resolved name that is not an item name is allowed when it is only an alias the tree defines (`Set-Alias Read-Fixture
@@ -3736,7 +3792,7 @@ function Select-ModuleKeysByFullPath($Keys, $FullPaths, [string]$Path) {
     return @($Keys | Where-Object { [string]::Equals([string]$FullPaths[$_], $Path, [StringComparison]::Ordinal) })
 }
 
-function Get-PhysicalPath([string]$Path) {
+function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {
     # r10 (sol r9 pass 10 A1, A8): the full path of the FILE $Path opens, spelled as the file system stores each component, or $null when
     # no file answers to it. A component spelled exactly as a directory entry is that entry (on any file system); otherwise the file system
     # opened it ignoring case, and a directory where it opens can hold only one entry equal to it ignoring case, so that entry is the one.
@@ -3752,13 +3808,29 @@ function Get-PhysicalPath([string]$Path) {
     $options.MatchType = [IO.MatchType]::Simple
     $options.AttributesToSkip = [IO.FileAttributes]::None
     $options.IgnoreInaccessible = $true
-    foreach ($component in @($full.Substring([IO.Path]::GetPathRoot($full).Length).Split([IO.Path]::DirectorySeparatorChar, [StringSplitOptions]::RemoveEmptyEntries))) {
+    $components = @($full.Substring([IO.Path]::GetPathRoot($full).Length).Split([IO.Path]::DirectorySeparatorChar, [StringSplitOptions]::RemoveEmptyEntries))
+    for ($index = 0; $index -lt $components.Count; $index++) {
+        $component = $components[$index]
         $entries = @()
         try { $entries = @([IO.Directory]::GetFileSystemEntries($current, $component, $options) | ForEach-Object { [IO.Path]::GetFileName($_) }) } catch { $entries = @() }
         $exact = @($entries | Where-Object { [string]::Equals($_, $component, [StringComparison]::Ordinal) })
         $folded = @($entries | Where-Object { [string]::Equals($_, $component, [StringComparison]::OrdinalIgnoreCase) })
         $spelled = if ($exact.Count -ge 1) { $component } elseif ($folded.Count -eq 1) { [string]$folded[0] } else { $component }
         $current = [IO.Path]::Combine($current, $spelled)
+        # r10 (sol r10 pass 11 A4): a component that is a link (a junction or a symbolic link) is the file or directory it resolves to,
+        # so C:\case\Link\Extractor.psm1 through a junction to C:\case\Real is the module C:\case\Real\Extractor.psm1. A link that does
+        # not resolve, or more than 32 of them, binds nothing (fail closed). A hard link is a second NAME of one file, which this
+        # spelling-based identity cannot see: two hard-linked names stay two modules (refused as ambiguous, never merged).
+        $item = $null
+        try { $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop } catch { return $null }
+        if ($null -ne $item.LinkTarget) {
+            if ($Hops -ge 32) { return $null }
+            $target = $null
+            try { $target = $item.ResolveLinkTarget($true) } catch { $target = $null }
+            if ($null -eq $target) { return $null }
+            $rest = @($components | Select-Object -Skip ($index + 1))
+            return (Get-PhysicalPath ([IO.Path]::Combine([string[]](@($target.FullName) + $rest))) ($Hops + 1))
+        }
     }
     return $current
 }
@@ -3776,6 +3848,10 @@ foreach ($modulePath in $ModulePath) {
     $physical = Get-PhysicalPath $full
     if ($null -eq $physical) { $physical = [IO.Path]::GetFullPath($full) }
     if (-not $modulePhysicalPaths.Add($physical)) { continue }
+    # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
+    # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full
+    # on-disk path instead of overwriting the first module's text, path and tree.
+    if ($moduleTexts.Contains($key)) { $key = $physical -replace '\\', '/' }
     $moduleTexts[$key] = [IO.File]::ReadAllText($full)
     $moduleFullPaths[$key] = $physical
     # r9 rule 1: a generator imports these modules, and their top-level code runs in its session, so a reference to
@@ -3800,7 +3876,10 @@ for ($pass = 0; $pass -lt 8; $pass++) {
         # r10 (sol r9 pass 10 A2 sibling): read as an overlay and merged in place, so n modules of one alias each copy n entries in all,
         # not the whole imported map per module.
         $moduleAliases = Get-AliasDefinitions $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard) -TopLevelOnly -Overlay
-        foreach ($ownKey in @($moduleAliases.map.own.Keys)) { $script:importedAliases.map[$ownKey] = $moduleAliases.map.own[$ownKey] }
+        foreach ($ownKey in @($moduleAliases.map.own.Keys)) {
+            if (-not $script:importedAliases.map.ContainsKey($ownKey)) { $script:importedAliases.map[$ownKey] = $moduleAliases.map.own[$ownKey]; continue }
+            foreach ($ownTarget in $moduleAliases.map.own[$ownKey]) { [void]$script:importedAliases.map[$ownKey].Add($ownTarget) }
+        }
         $script:importedAliases.wildcard = $moduleAliases.wildcard
         if ($moduleAliases.problem -and -not $script:importedAliases.problem) { $script:importedAliases.problem = "$($moduleAliases.problem) ($moduleKey)" }
     }
