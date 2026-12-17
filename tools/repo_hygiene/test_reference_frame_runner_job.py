@@ -1293,6 +1293,63 @@ class GeneratorTests(_GeneratorCase):
         self.assertTrue(out.exists())
         self.assertEqual(self._staging_files(folder), [])
 
+    def test_each_files_row_of_the_result_object_is_an_ordered_dictionary_as_an_in_process_run_returned_it(self) -> None:
+        # adversary pass-21 A4 on 004bde6a, its own input: $r = @(& $Generator @ValidArgs); $r[1].files[0].Contains('sha256'). The base returned each row as an
+        # ordered dictionary; the isolated session rebuilt it as a pscustomobject, which has no Contains and is no IDictionary.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        out = self.tmp / "files-row-shape.job.ps1"
+        command = (f"$r = @(& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} "
+                   f"-OutFile {_q(str(out))}); Write-Output \"CODE=$LASTEXITCODE\"; $row = @($r[1].files)[0]; "
+                   "Write-Output (\"DICT=\" + ($row -is [System.Collections.IDictionary])); "
+                   "Write-Output (\"CONTAINS=\" + $(try { $row.Contains('sha256') } catch { 'THREW' })); Write-Output (\"NAME=\" + $row['name'])")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("CODE=0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("DICT=True", proc.stdout, "adversary pass-21 A4: a files row is not a dictionary: " + proc.stdout)
+        self.assertIn("CONTAINS=True", proc.stdout)
+        self.assertIn("NAME=capture-reference-frame.ps1", proc.stdout)
+
+    def test_a_child_that_replays_an_earlier_runs_genuine_record_is_refused(self) -> None:
+        # adversary pass-21 A2 on 004bde6a, its own input: the stdout of a genuine child run with -Seconds 60 is recorded; then an ordinary call with
+        # -Seconds 30 has its generator file replaced, between the session's load and the child's start (the line-breakpoint hook of the changed-file test), by
+        # a child that only repeats that stdout and exits 0. The record carried the right generator digest, its own bytes' digest and the null device, so the
+        # session wrote the 60-second job under the 30-second request. It must be the typed REFERENCE_FRAME_GENERATOR_CHANGED, and no job is written.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        clone = self.tmp / "replayed-record-clone"
+        if not clone.exists():
+            _GeneratorCase.clone_fixture_repo(clone, self.head)
+        generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
+        generator.write_bytes(GENERATOR.read_bytes())
+        lines = generator.read_text(encoding="utf-8").splitlines()
+        read_line = next(number for number, line in enumerate(lines, 1) if line.strip() == "$childRefused = $null")
+        start_line = next(number for number, line in enumerate(lines, 1) if "[System.Diagnostics.Process]::Start($childStart)" in line)
+        recorded = self.tmp / "replayed-record-stdout.txt"
+        first = self.tmp / "replayed-record-first.job.ps1"
+        command = (f"$null = Set-PSBreakpoint -Script {_q(str(generator))} -Line {read_line} -Action {{ [IO.File]::WriteAllText({_q(str(recorded))}, $childStdout) }}; "
+                   f"$lines = @(& {_q(str(generator))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} "
+                   f"-Seconds 60 -OutFile {_q(str(first))}); Write-Output \"CODE=$LASTEXITCODE\"")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertIn("CODE=0", proc.stdout, "control: the first run did not emit, so there is no genuine record to replay: " + proc.stdout + proc.stderr)
+        self.assertIn("REFERENCE_FRAME_CHILD_EMITTED=", recorded.read_text(encoding="utf-8"), "control: no genuine record was captured")
+        replay = self.tmp / "replayed-record-child.ps1.bytes"
+        replay.write_text(f"[Console]::Out.Write([IO.File]::ReadAllText({_q(str(recorded))}))\nexit 0\n", encoding="utf-8")
+        original = generator.read_bytes()
+        out = self.tmp / "replayed-record.job.ps1"
+        command = (f"$global:target = {_q(str(generator))}; $global:bytes = [IO.File]::ReadAllBytes({_q(str(replay))}); $global:replaced = $false; "
+                   f"$null = Set-PSBreakpoint -Script $global:target -Line {start_line} -Action {{ if (-not $global:replaced) {{ [IO.File]::WriteAllBytes($global:target, $global:bytes); $global:replaced = $true }} }}; "
+                   f"$lines = @(try {{ & $global:target -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} -Seconds 30 "
+                   f"-OutFile {_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                   "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"REPLACED=$global:replaced\"; $lines")
+        try:
+            proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        finally:
+            generator.write_bytes(original)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("REPLACED=True", proc.stdout, "control: the generator was not replaced before its child started: " + proc.stdout + proc.stderr)
+        self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-21 A2: the session accepted a replayed record of another run")
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
+        self.assertFalse(out.exists(), "a replayed record's job was written")
+
     def test_a_job_the_folder_lets_the_caller_overwrite_but_not_add_is_still_written(self) -> None:
         # adversary pass-20 A6 on cd967270, its own input: the job already exists and the caller may write it, but the folder denies adding a file
         # (FILE_ADD_FILE). The base overwrote the job in place; the isolation's new staging leaf could not be created, so the child failed untyped.
