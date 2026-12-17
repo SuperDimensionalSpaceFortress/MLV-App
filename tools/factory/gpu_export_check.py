@@ -151,10 +151,8 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     require(pos < limit, 'invalid lossless JPEG DNG strip')
                     marker = hdr[pos]
                     pos += 1
-                    if marker in (0xD9, 0x00):
+                    if marker in (0xD9, 0x00, 0x01) or (0xD0 <= marker <= 0xD8):
                         require(False, 'invalid lossless JPEG DNG strip')
-                    if 0xD0 <= marker <= 0xD8 or marker == 0x01:
-                        continue
                     require(pos + 2 <= limit, 'invalid lossless JPEG DNG strip')
                     seg_len, = struct.unpack_from('>H', hdr, pos)
                     require(seg_len >= 2 and pos + seg_len <= limit, 'invalid lossless JPEG DNG strip')
@@ -195,7 +193,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                                 code <<= 1
                             dht_tables[tc_th & 0x0F] = (fast_lut, codes_by_len)
                     elif marker == 0xC3:
-                        require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
+                        require(sof_ids is None and seg_len >= 8, 'invalid lossless JPEG DNG strip')
                         precision = hdr[pos + 2]
                         sof_h, sof_w = struct.unpack_from('>HH', hdr, pos + 3)
                         comps = hdr[pos + 7]
