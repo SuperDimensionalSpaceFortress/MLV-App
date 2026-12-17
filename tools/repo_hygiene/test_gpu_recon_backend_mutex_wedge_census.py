@@ -17,7 +17,10 @@ the test seams there is no blocking acquisition at all: every app site takes the
 llrawproc_gpu_recon_lock_unless_wedged (timed slices that read the wedge between them) and refuses when it answers 0.
 """
 
+import functools
+import hashlib
 import re
+import time
 import unittest
 from pathlib import Path
 
@@ -96,31 +99,639 @@ def blank_comments(source: str) -> str:
     return "".join(out)
 
 
-def blank_if0(code: str) -> str:
-    """r11 (adversary A9 on 73f48105): code under `#if 0` never runs, so a guard there is no guard. Blanks each `#if 0`
-    region up to its matching #else/#elif/#endif (nesting counted), newlines kept."""
-    out = list(code)
-    lines = code.split("\n")
-    offset = 0
-    depth = 0          # > 0 while inside an #if 0 region
-    for line in lines:
-        stripped = line.strip()
-        directive = re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", stripped)
-        if depth == 0:
-            if directive and directive.group(1) == "if" and directive.group(2).strip() == "0":
-                depth = 1
-        else:
-            if directive and directive.group(1) in ("if", "ifdef", "ifndef"):
-                depth += 1
-            elif directive and directive.group(1) == "endif":
-                depth -= 1
-            elif directive and directive.group(1) in ("else", "elif") and depth == 1:
+def split_top_level(expr: str, op: str):
+    """expr split on op where op sits outside every parenthesis."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(expr):
+        c = expr[i]
+        depth += c == "("
+        depth -= c == ")"
+        if depth == 0 and expr.startswith(op, i):
+            parts.append(expr[start:i])
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:])
+    return parts
+
+
+def const_value(expr: str):
+    """PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 A8): True or False when a C condition (or an #if expression) has a
+    constant truth value whatever its unknown names hold: `0`, `(0)`, `0 && x`, `!1`, `false`, `1 || x`. None when it
+    depends on something the census cannot evaluate (a name, a call, defined(...)).
+    r1 adversary 376714ca:A1: a real C constant-expression parser (ternary, comparisons, arithmetic, precedence), with an
+    unknown operand carried as None (Kleene logic), so `0 && 1 ? 1 : 1` is true and `1 == 0` is false. Any token it cannot
+    parse makes the whole answer None."""
+    tokens = re.findall(r"\s*(0[xX][0-9a-fA-F]+[uUlL]*|[0-9]+[uUlL]*|[A-Za-z_]\w*|&&|\|\||==|!=|<=|>=|<<|>>|[-+*/%<>!~&|^?:()]|\S)",
+                        expr)
+    pos = [0]
+
+    def peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def take():
+        pos[0] += 1
+        return tokens[pos[0] - 1]
+
+    def primary():
+        t = take() if peek() is not None else None
+        if t is None:
+            raise ValueError
+        if t == "(":
+            v = ternary()
+            if take() != ")":
+                raise ValueError
+            return v
+        if t in ("!", "-", "~", "+"):
+            v = primary()
+            # r2 (pass 3 A1): C negation and complement depend on the operand's type and width, which the census does not
+            # know, so their value is unknown; `!` and unary `+` keep it exactly
+            return None if v is None or t in ("-", "~") else {"!": int(not v), "+": v}[t]
+        if re.fullmatch(r"0[xX][0-9a-fA-F]+[uUlL]*", t):
+            return int(t.rstrip("uUlL"), 16)
+        if re.fullmatch(r"[0-9]+[uUlL]*", t):
+            digits = t.rstrip("uUlL")
+            return int(digits, 8) if len(digits) > 1 and digits[0] == "0" else int(digits)
+        if t in ("false", "FALSE"):
+            return 0
+        if t in ("true", "TRUE"):
+            return 1
+        if re.fullmatch(r"[A-Za-z_]\w*", t):
+            if peek() == "(":   # a call or defined(X): unknown, its parentheses consumed
                 depth = 0
-            if depth > 0 or (directive and directive.group(1) == "endif" and depth == 0):
-                for k in range(offset, offset + len(line)):
-                    out[k] = " "
+                while True:
+                    u = take()
+                    depth += u == "("
+                    depth -= u == ")"
+                    if depth == 0:
+                        break
+            return None
+        raise ValueError
+
+    binary_levels = (("*", "/", "%"), ("+", "-"), ("<<", ">>"), ("<", ">", "<=", ">="), ("==", "!="), ("&",), ("^",), ("|",))
+
+    def binary(level):
+        if level < 0:
+            return primary()
+        v = binary(level - 1)
+        while peek() in binary_levels[level]:
+            op = take()
+            w = binary(level - 1)
+            # r2 (pass 3 A1): C arithmetic wraps, truncates and promotes by type (`3 % -2`, `0U - 1U`, `ULL + 1`, a
+            # 64-bit division), so an arithmetic result is unknown; comparisons and bit operations of the non-negative
+            # operands left (no negation reaches here) agree with C whatever the types
+            if v is None or w is None or op in ("*", "/", "%", "+", "-", "<<", ">>"):
+                v = None
+                continue
+            try:
+                v = {"*": lambda: v * w, "/": lambda: int(v / w), "%": lambda: v % w, "+": lambda: v + w,
+                     "-": lambda: v - w, "<<": lambda: v << w, ">>": lambda: v >> w, "<": lambda: int(v < w),
+                     ">": lambda: int(v > w), "<=": lambda: int(v <= w), ">=": lambda: int(v >= w),
+                     "==": lambda: int(v == w), "!=": lambda: int(v != w), "&": lambda: v & w, "^": lambda: v ^ w,
+                     "|": lambda: v | w}[op]()
+            except (ValueError, OverflowError, ZeroDivisionError):
+                v = None
+        return v
+
+    def logical_and():
+        v = binary(len(binary_levels) - 1)
+        while peek() == "&&":
+            take()
+            w = binary(len(binary_levels) - 1)
+            v = 0 if (v == 0 or w == 0) else (None if v is None or w is None else 1)
+        return v
+
+    def logical_or():
+        v = logical_and()
+        while peek() == "||":
+            take()
+            w = logical_and()
+            v = 1 if ((v is not None and v != 0) or (w is not None and w != 0)) else (None if v is None or w is None else 0)
+        return v
+
+    def ternary():
+        c = logical_or()
+        if peek() != "?":
+            return c
+        take()
+        a = ternary()
+        if take() != ":":
+            raise ValueError
+        b = ternary()
+        if c is None:
+            return a if a == b else None
+        return a if c != 0 else b
+
+    try:
+        v = ternary()
+        if pos[0] != len(tokens):
+            return None
+    except (ValueError, IndexError, RecursionError):   # r2 (pass 3 A18): too deep to read is unknown, never a crash
+        return None
+    return None if v is None else v != 0
+
+
+def blank_if0(code: str) -> str:
+    """r11 (adversary A9 on 73f48105): code under `#if 0` never runs, so a guard there is no guard. Blanks each region of a
+    conditional whose branch can never be taken, nesting counted, newlines kept. PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1
+    (#962 A8): not only the spelling `#if 0` but every constant-false expression (`#if (0)`, `#if 0 && X`, `#if !1`, `#elif 0`)
+    and an #else/#elif after a constant-true branch. A branch whose condition the census cannot evaluate stays live."""
+    return conditional_scan(code)[0]
+
+
+# r1 adversary 376714ca:A1: a guard (positive evidence) counts only on a line every enclosing conditional branch of which is
+# known to be compiled: a constant-true branch, or the if-branch of one of these (the app is built for Windows only).
+KNOWN_COMPILED_CONDITIONS = ("defined(_WIN32)", "_WIN32")
+
+
+def conditional_scan(code: str):
+    """(code with every never-compiled region blanked, set of 1-based lines on which a guard does not count). A region is
+    blanked only when its branch is provably never taken; a guard counts only where every enclosing branch is known taken.
+    A continued directive (backslash-newline) is read as unknown, never as dead."""
+    out = list(code)
+    offset = 0
+    stack = []          # per open conditional: [parent_live, a true branch already taken, this branch live, this branch known]
+    live, known = True, True
+    guard_dead = set()
+    for number, line in enumerate(code.split("\n"), 1):
+        directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        kind = directive.group(1) if directive else None
+        text = "" if not directive else ("?" if line.rstrip().endswith("\\") else directive.group(2).strip())
+        blank = not live
+        if kind in ("if", "ifdef", "ifndef"):
+            value = const_value(text) if kind == "if" else (True if kind == "ifdef" and text == "_WIN32" else None)
+            sure = value is True or (kind == "if" and " ".join(text.split()) in KNOWN_COMPILED_CONDITIONS)
+            stack.append([live, value is True, live and value is not False, known, known and sure])
+            live, known = stack[-1][2], stack[-1][4]
+        elif kind == "elif" and stack:
+            value = const_value(text)
+            frame = stack[-1]
+            frame[2] = frame[0] and not frame[1] and value is not False
+            frame[4] = frame[3] and not frame[1] and value is True
+            frame[1] = frame[1] or value is True
+            live, known = frame[2], frame[4]
+            blank = not frame[0]
+        elif kind == "else" and stack:
+            frame = stack[-1]
+            frame[2] = frame[0] and not frame[1]
+            frame[4] = False
+            live, known = frame[2], frame[4]
+            blank = not frame[0]
+        elif kind == "endif" and stack:
+            frame = stack.pop()
+            live, known = frame[0], frame[3]
+            blank = blank or not live
+        if blank:
+            for k in range(offset, offset + len(line)):
+                out[k] = " "
+        if not known or directive:
+            guard_dead.add(number)
         offset += len(line) + 1
+    return "".join(out), guard_dead
+
+
+# PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 adversary pass 21 A8): the census reads the unit the way the compiler does
+# for every name it cares about. Grouping parentheses around one of them are dropped, a macro defined in the unit that names one
+# (or pastes tokens) is expanded, and every mention of the mutex the census cannot classify is a row of its own (UNRESOLVED).
+SENSITIVE_NAMES = ("pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock", "pthread_mutex_timedlock",
+                   "g_llrawproc_gpu_recon_backend_mutex", "llrawproc_gpu_recon_lock_unless_wedged",
+                   "llrpGpuPlaybackReconWedged", "GetTickCount64")
+MUTEX = "g_llrawproc_gpu_recon_backend_mutex"
+IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+DEFINE_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\([^)\n]*\))?((?:[^\n\\]|\\[^\n]|\\\n)*)", re.MULTILINE)
+DIRECTIVE_LINE_RE = re.compile(r"^[ \t]*#(?:[^\n\\]|\\[^\n]|\\\n)*", re.MULTILINE)
+GROUPED_NAME_RE = re.compile(r"\(\s*(&\s*)?(" + "|".join(SENSITIVE_NAMES) + r")\s*\)")
+
+
+def blank_span(text: str) -> str:
+    return "".join("\n" if c == "\n" else " " for c in text)
+
+
+def unit_macros(code: str):
+    """{name: (params or None, body)} for every #define in the code (continuations joined)."""
+    macros = {}
+    for m in DEFINE_RE.finditer(code):
+        params = None
+        if m.group(2) is not None:
+            params = [p.strip() for p in m.group(2)[1:-1].split(",") if p.strip()]
+        macros[m.group(1)] = (params, " ".join(m.group(3).replace("\\\n", " ").split()))
+    return macros
+
+
+def ambiguous_macro_names(code: str):
+    """r1 adversary 376714ca:A3: names the census cannot bind to one definition: defined more than once in the live code (a
+    redefinition, or one definition per arm of an unknown conditional) or #undef'd anywhere."""
+    counts = {}
+    for m in DEFINE_RE.finditer(code):
+        counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+    undefined = set(re.findall(r"^[ \t]*#[ \t]*undef[ \t]+([A-Za-z_]\w*)", code, re.MULTILINE))
+    return {n for n, c in counts.items() if c > 1} | undefined
+
+
+def splice_lines(source: str) -> str:
+    """r1 adversary 376714ca:A4: translation phase 2. Each backslash-newline is removed (an identifier or a // comment split
+    by one is whole again) and the newline it held is put back at the end of that logical line, so line counts stay."""
+    out, carried, i = [], 0, 0
+    while i < len(source):
+        if source.startswith("\\\n", i):
+            carried += 1
+            i += 2
+            continue
+        if source[i] == "\n" and carried:
+            out.append("\n" * carried)
+            carried = 0
+        out.append(source[i])
+        i += 1
+    out.append("\n" * carried)
     return "".join(out)
+
+
+DIGRAPHS = (("%:%:", "##  "), ("%:", "# "), ("<%", "{ "), ("%>", " }"), ("<:", "[ "), (":>", " ]"))
+
+
+def replace_digraphs(code: str) -> str:
+    """r1 adversary 376714ca:A4: the digraphs read as the tokens they are (`%:%:` pastes like `##`), outside string and
+    character literals, lengths kept."""
+    out, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and code[j] != c and code[j] != "\n":
+                j += 2 if code[j] == "\\" else 1
+            out.append(code[i:j + 1])
+            i = j + 1
+            continue
+        for digraph, token in DIGRAPHS:
+            if code.startswith(digraph, i):
+                out.append(token)
+                i += len(digraph)
+                break
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def sensitive_macros(macros):
+    """The macros whose expansion can name a census name: the body names one, pastes tokens, or uses such a macro."""
+    found = {n for n, (_, body) in macros.items()
+             if "##" in body or set(IDENT_RE.findall(body)) & set(SENSITIVE_NAMES)}
+    while True:
+        more = {n for n, (_, body) in macros.items() if n not in found and set(IDENT_RE.findall(body)) & found}
+        if not more:
+            return found
+        found |= more
+
+
+def call_arguments(text: str, open_at: int):
+    """(arguments, index after the closing parenthesis) of the call whose '(' is at open_at, or None when unbalanced."""
+    depth, start, args = 0, open_at + 1, []
+    for i in range(open_at, len(text)):
+        c = text[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                args.append(text[start:i])
+                return [a.strip() for a in args] if any(a.strip() for a in args) or len(args) > 1 else [], i + 1
+        elif c == "," and depth == 1:
+            args.append(text[start:i])
+            start = i + 1
+    return None
+
+
+def substitute(params, body: str, args) -> str:
+    """The body with each parameter replaced by its argument, `#p` made a string and `a ## b` pasted."""
+    values = dict(zip(params, args))
+    body = re.sub(r"(?<!#)#(?!#)\s*([A-Za-z_]\w*)(?!\s*#)", lambda m: '"' + values[m.group(1)] + '"' if m.group(1) in values else m.group(0), body)
+    pieces = re.split(r"\s*##\s*", body)
+    swapped = [IDENT_RE.sub(lambda m: values.get(m.group(0), m.group(0)), piece) for piece in pieces]
+    return "".join(swapped)
+
+
+class ExpansionTooLarge(Exception):
+    """The macro expansion has produced more text than its budget: it fans out and does not settle."""
+
+
+def expand_sensitive_macros(code: str, macros, names, depth: int = 0, budget=None) -> str:
+    """Every use of a macro in `names` replaced by its expansion (rescanned), the newlines of the use kept after it.
+    r4 (r2b B2): `budget` is a one-item list, the characters of expansion text this call tree may still produce; every
+    expansion is charged BEFORE it is rescanned, so a chain that fans out (each level four uses of the next) stops after a
+    bounded amount of work instead of after the whole 4^16-copy pass. Over budget raises ExpansionTooLarge."""
+    if not names or depth > 16:
+        return code
+    out, at = [], 0
+    for m in re.finditer(r"\b(" + "|".join(map(re.escape, sorted(names))) + r")\b", code):
+        if m.start() < at:
+            continue
+        params, body = macros[m.group(1)]
+        end = m.end()
+        if params is None:
+            expansion = body
+        else:
+            rest = code[end:]
+            open_at = end + (len(rest) - len(rest.lstrip()))
+            if open_at >= len(code) or code[open_at] != "(":
+                continue
+            parsed = call_arguments(code, open_at)
+            if parsed is None:
+                continue
+            args, end = parsed
+            if budget is not None:   # r4 (adversary 3b77d50b A3): charge what substitute() will build BEFORE it builds it
+                uses = {p: len(re.findall(r"\b" + re.escape(p) + r"\b", body)) for p in params}
+                budget[0] -= len(body) + 2 * len(re.findall(r"#", body)) + sum(uses[p] * len(a) for p, a in zip(params, args)) + 1
+                if budget[0] < 0:
+                    raise ExpansionTooLarge()
+            expansion = substitute(params, body, args)
+        if budget is not None and params is None:
+            budget[0] -= len(expansion) + 1
+            if budget[0] < 0:
+                raise ExpansionTooLarge()
+        expansion = expand_sensitive_macros(expansion, macros, names - {m.group(1)}, depth + 1, budget)
+        out.append(code[at:m.start()])
+        out.append(expansion + "\n" * code.count("\n", m.start(), end))
+        at = end
+    out.append(code[at:])
+    return "".join(out)
+
+
+GROUP_PASSES = 64   # r4 (r2b B2 sibling): each pass strips one layer over the whole unit, so the layers read are bounded
+
+
+def drop_grouping_parens(code: str):
+    """(code, settled): `((pthread_mutex_lock))(&m)`, `pthread_mutex_lock((&m))` and `&(m)` read as the plain spelling: a
+    parenthesis pair that holds only a census name (or `&name`) and is no call's own argument list goes, newlines kept.
+    settled is False when GROUP_PASSES passes were not enough (a deeper nest than any real code)."""
+    def drop(m):
+        before = code[max(0, m.start() - WINDOW): m.start()].rstrip()
+        # r1 376714ca:A7: a grouped function name followed by its call, `if (1) (pthread_mutex_unlock)(&m)`, is a grouped
+        # callee whatever precedes it (none of these names is a type, so it is never a cast)
+        callee = m.group(1) is None and m.group(2) != MUTEX and code[m.end():].lstrip().startswith("(")
+        if before and (before[-1].isalnum() or before[-1] in "_)]") and not callee:
+            return m.group(0)   # a call's own argument list, `f (&m)` too
+        # r1 376714ca:A15: the newlines before the name stay before it, so the row names the callee's own line
+        lead = m.group(0)[: m.start(2) - m.start()].count("\n")
+        return "\n" * lead + (m.group(1) or "").strip() + m.group(2) + "\n" * (m.group(0).count("\n") - lead)
+
+    for _ in range(GROUP_PASSES):
+        changed = GROUPED_NAME_RE.sub(drop, code)
+        if changed == code:
+            return code, True
+        code = changed
+    return code, GROUPED_NAME_RE.sub(drop, code) == code
+
+
+MACRO_PASSES = 32
+EXPANSION_LIMIT = 4   # r2 (pass 3 A19): an expanded view longer than this many times the unit has not settled
+WINDOW = 4000  # characters read back from a site; anything farther reads as unknown, never as a pass
+
+
+@functools.lru_cache(maxsize=8)   # census, helper_sites, the helper and the loop scan each read the same view of one source
+def census_parts(source: str):
+    """(view, guard_dead_lines, unresolved): the unit as the census reads it (lines spliced, digraphs read, comments and
+    never-compiled regions blanked, the macros that can name a census name expanded until nothing changes, every preprocessor
+    line blanked, grouping parentheses around a census name dropped; line numbers kept), the lines on which a guard does not
+    count (see conditional_scan), and (line, what) for each macro use the census cannot resolve (r1 adversary 376714ca:A2/A3:
+    a sensitive macro still named after expansion, one with two definitions or an #undef, an expansion that never settles)."""
+    source = source[1:] if source.startswith("﻿") else source   # r4 (adversary 3b77d50b A2): the compiler drops a leading BOM
+    code, guard_dead = conditional_scan(blank_comments(replace_digraphs(splice_lines(source))))
+    macros = unit_macros(code)
+    names = sensitive_macros(macros)
+    every_body = {}
+    for m in DEFINE_RE.finditer(code):
+        every_body.setdefault(m.group(1), []).append(m.group(3))
+    reach = set(SENSITIVE_NAMES) | names
+    ambiguous = {n for n in ambiguous_macro_names(code)
+                 if n in reach or any("##" in b or set(IDENT_RE.findall(b)) & reach for b in every_body.get(n, []))}
+    code = DIRECTIVE_LINE_RE.sub(lambda m: blank_span(m.group(0)), code)
+    unresolved = []
+    expandable = names - ambiguous
+    for _ in range(MACRO_PASSES):
+        try:
+            expanded = expand_sensitive_macros(code, macros, expandable, 0, [EXPANSION_LIMIT * max(1, len(source))])
+        except ExpansionTooLarge:   # r4 (r2b B2): the work is bounded as it is done, not after the pass
+            unresolved.append((1, "a macro expansion that never settles (fans out past %dx the unit)" % EXPANSION_LIMIT))
+            break
+        if expanded == code:
+            break
+        if len(expanded) > EXPANSION_LIMIT * max(1, len(source)):
+            # r2 (pass 3 A19): an expansion that keeps growing never settles; it is unresolved, never a pass or a hang
+            unresolved.append((1, "a macro expansion that never settles (grew past %dx the unit)" % EXPANSION_LIMIT))
+            break
+        code = expanded
+    left = names | ambiguous
+    if left:
+        for m in re.finditer(r"\b(" + "|".join(map(re.escape, sorted(left))) + r")\b", code):
+            unresolved.append((code.count("\n", 0, m.start()) + 1, "a macro use the census cannot resolve: " + m.group(1)))
+    for m in re.finditer(r"\bgoto\b", code):
+        unresolved.append((code.count("\n", 0, m.start()) + 1, "a goto (the census follows no jumps)"))
+    code, settled = drop_grouping_parens(code)
+    if not settled:   # r4 (r2b B2 sibling): a nest deeper than GROUP_PASSES is reported, not read one layer per pass
+        unresolved.append((1, "grouping parentheses nested deeper than %d" % GROUP_PASSES))
+    return code, frozenset(guard_dead), tuple(unresolved)
+
+
+def census_view(source: str) -> str:
+    return census_parts(source)[0]
+
+
+def block_heads(code: str, body_start: int, at: int):
+    """The head of each block still open at offset at, from the function body (body_start, its '{') inwards: 'for(;;)',
+    'if(<cond>)', 'while(<cond>)', 'else', 'do', or the raw text before the brace."""
+    return [head for head, _ in open_blocks(code, body_start, at)[1:]]
+
+
+def open_blocks(code: str, body_start: int, at: int):
+    """(head, brace offset) of each block still open at offset at, from body_start inwards. String and character literals
+    are skipped (r1 adversary 376714ca:A5: a "}" in a string closed a block). An `else` head names the condition of its if:
+    'else:True' / 'else:False' / 'else:None', or 'else:?' when the if cannot be found."""
+    opens, i = [], body_start
+    while i < at:
+        c = code[i]
+        if c in "\"'":
+            j = i + 1
+            while j < at and code[j] != c and code[j] != "\n":
+                j += 2 if code[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "{":
+            opens.append(i)
+        elif c == "}" and opens:
+            opens.pop()
+        i += 1
+    return [(block_head(code, brace), brace) for brace in opens]
+
+
+def block_head(code: str, brace: int) -> str:
+    before = code[max(0, brace - WINDOW): brace].rstrip()   # a head (or the if of an else) farther back reads as unknown
+    if before.endswith(")"):
+        depth, i = 0, len(before) - 1
+        while i >= 0:
+            depth += before[i] == ")"
+            depth -= before[i] == "("
+            if depth == 0:
+                break
+            i -= 1
+        keyword = re.search(r"(\w+)\s*$", before[:i])
+        return (keyword.group(1) if keyword else "") + "(" + " ".join(before[i + 1:-1].split()) + ")"
+    word = re.search(r"(\w+)\s*$", before)
+    if word and word.group(1) == "else":
+        prior = before[: word.start()].rstrip()
+        if prior.endswith("}"):
+            depth, i = 0, len(prior) - 1
+            while i >= 0:
+                depth += prior[i] == "}"
+                depth -= prior[i] == "{"
+                if depth == 0:
+                    break
+                i -= 1
+            m = re.fullmatch(r"if\((.*)\)", block_head(code, i)) if i >= 0 else None
+            if m:
+                return "else:" + str(const_value(m.group(1)))
+        return "else:?"
+    return word.group(1) if word else before[-20:]
+
+
+def head_is_dead(head: str) -> bool:
+    """A block head whose block may never run: an if/while whose condition is constant false, a for whose condition is
+    constant false (r1 376714ca:A5: `for (;0;)`), the else of a constant-true if, an else whose if the census cannot find."""
+    m = re.fullmatch(r"(if|while)\((.*)\)", head)
+    if m:
+        return const_value(m.group(2)) is False
+    m = re.fullmatch(r"for\((.*)\)", head)
+    if m:
+        parts = split_top_level(m.group(1), ";")
+        return len(parts) != 3 or (parts[1].strip() != "" and const_value(parts[1]) is False)
+    return head in ("else:True", "else:?")
+
+
+LOOP_HEAD_RE = re.compile(r"(?:for|while)\(.*\)|do")
+
+
+def statement_is_live(code: str, at: int, guard_dead=frozenset()) -> bool:
+    """The statement at offset at stands on its own (not the body of a brace-less if/else/while/for), sits on a line every
+    enclosing preprocessor branch of which is known compiled (guard_dead, see conditional_scan), and no block around it,
+    inside its column-0 function, has a head that may never run it."""
+    found = enclosing_function(code, at)
+    if found is None or not guard_is_a_statement_of_its_own(code[found[1]: at + 1], at - found[1]):
+        return False
+    if code.count("\n", 0, at) + 1 in guard_dead:
+        return False
+    return not any(head_is_dead(h) for h in block_heads(code, found[1], at))
+
+
+def inside_a_loop(code: str, at: int) -> bool:
+    """r1 376714ca:A8: a block around offset at (inside its function) is a loop, so a one-shot trylock there retries."""
+    found = enclosing_function(code, at)
+    return found is None or any(LOOP_HEAD_RE.fullmatch(h) for h in block_heads(code, found[1], at))
+
+
+def compact(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+DECLARED_MUTEX_RE = re.compile(r"\bpthread_mutex_t\s+([A-Za-z_]\w*)\s*=")
+ACQUIRE_CALL_RE = re.compile(r"\bpthread_mutex_(lock|trylock|timedlock)" + r"\s*(?:\)\s*)*" + r"\(")
+MUTEX_DEFINITION = "staticpthread_mutex_t" + MUTEX + "=PTHREAD_MUTEX_INITIALIZER;"
+
+
+CLOSE_PAREN_AT = re.compile(r"\s*\)")
+TRYLOCK_TAIL_RE = re.compile(r"\s*\)\s*(==|!=)\s*0\s*([;)])|\s*\)\s*;")
+
+
+def acquisition_callee_before(code: str, at: int):
+    """r1 adversary 376714ca:A11: 'lock' / 'trylock' / 'unlock' when the text before offset at is `pthread_mutex_<x>(&` (any
+    whitespace, grouping closers after the callee), else None. Reads back through the whole prefix, no fixed window."""
+    before = code[max(0, at - WINDOW): at].rstrip()   # whitespace past WINDOW reads as unclassified (fails closed)
+    if not before.endswith("&"):
+        return None
+    before = before[:-1].rstrip()
+    if not before.endswith("("):
+        return None
+    before = before[:-1].rstrip()
+    while before.endswith(")"):
+        before = before[:-1].rstrip()
+    m = re.search(r"\bpthread_mutex_(lock|trylock|unlock)$", before[-40:])
+    return m.group(1) if m else None
+
+
+def unresolved_mutex_uses(code: str, guard_dead=frozenset()):
+    """(line, function, what) for each use the census cannot classify, in a census_view: every mention of the backend mutex
+    that is not its definition or the plain `&mutex` argument of pthread_mutex_lock / trylock / unlock; every trylock of it
+    that is not one of the shapes below; and every acquisition whose argument is not `&<a pthread_mutex_t of this unit>` or
+    `&<object>-><member>` (a mutex reached through a name the unit cannot see may be this one)."""
+    rows = []
+
+    def row(at, what):
+        found = enclosing_function(code, at)
+        rows.append((code.count("\n", 0, at) + 1, found[0] if found else "<no column-0 function>", what))
+
+    # r1 376714ca:A10: only a file-scope declaration names a mutex of the unit (a block-local one in another function is not
+    # the name a call sees)
+    declared = {m.group(1) for m in re.finditer(r"^static pthread_mutex_t ([A-Za-z_]\w*) = PTHREAD_MUTEX_INITIALIZER;", code,
+                                                 re.MULTILINE) if enclosing_function(code, m.start()) is None}
+    for m in ACQUIRE_CALL_RE.finditer(code):
+        parsed = call_arguments(code, m.end() - 1)
+        arg = compact(parsed[0][0]) if parsed and parsed[0] else ""
+        ok = re.fullmatch(r"&([A-Za-z_]\w*)", arg) and arg[1:] in declared
+        ok = ok or re.fullmatch(r"&[A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*", arg)
+        if not ok:
+            row(m.start(), "acquisition of an unresolved mutex: " + (arg or "?"))
+    for m in re.finditer(r"\b" + MUTEX + r"\b", code):
+        line_start = code.rfind("\n", 0, m.start()) + 1
+        line_end = code.find("\n", m.end())
+        if compact(code[line_start: line_end if line_end >= 0 else len(code)]) == MUTEX_DEFINITION:
+            continue
+        call = acquisition_callee_before(code, m.start())
+        if not call or not CLOSE_PAREN_AT.match(code, m.end()):
+            row(m.start(), "a use of the mutex the census cannot classify")
+            continue
+        if call != "trylock":
+            continue
+        stmt_start = max(code.rfind(c, 0, m.start()) for c in ";{}") + 1
+        before = compact(code[stmt_start: m.start()])
+        tail = TRYLOCK_TAIL_RE.match(code, m.end())
+        after = compact(tail.group(0)) if tail else ""
+        found = enclosing_function(code, m.start())
+        at = stmt_start + len(code[stmt_start: m.start()]) - len(code[stmt_start: m.start()].lstrip())
+        live = statement_is_live(code, at, guard_dead)
+        shapes = (before == "returnpthread_mutex_trylock(&" and after == ");" and found is not None
+                  and found[0] == "llrawproc_gpu_recon_lock_slice",
+                  before == "while(pthread_mutex_trylock(&" and after == ")!=0)" and live and not inside_a_loop(code, at),
+                  re.fullmatch(r"[A-Za-z_]\w*=pthread_mutex_trylock\(&", before) is not None and after == ")==0;" and live
+                  and not inside_a_loop(code, at),
+                  before == "if(pthread_mutex_trylock(&" and after == ")==0)" and live and not inside_a_loop(code, at))
+        if not any(shapes):
+            row(m.start(), "a trylock of the mutex in a shape the census cannot classify (or under a loop, or dormant)")
+    return rows
+
+
+def releases_without_a_live_acquisition(code: str, guard_dead=frozenset()):
+    """(line, function) of the first release in each function that releases the backend mutex but takes it nowhere live: no
+    blocking lock, no live trylock and no live refusing helper call (the helper itself gives back a slice it won). A function
+    whose acquisition was made dormant (`#if (0)`, `if (0)`) is reported here even when it is not on MUST_BE_GUARDED.
+    r1 376714ca:A7: a trylock counts only when its statement is live, and a grouped `(pthread_mutex_unlock)(&m)` is a release."""
+    acquiring, first_release = set(), {}
+    for m in re.finditer(r"\bpthread_mutex_(lock|trylock)\s*(?:\)\s*)*\(\s*&\s*" + MUTEX + r"\s*\)", code):
+        found = enclosing_function(code, m.start())
+        if not found:
+            continue
+        stmt_start = max(code.rfind(c, 0, m.start()) for c in ";{}") + 1
+        at = stmt_start + len(code[stmt_start: m.start()]) - len(code[stmt_start: m.start()].lstrip())
+        if m.group(1) == "lock" or statement_is_live(code, at, guard_dead):
+            acquiring.add(found[0])
+    for m in HELPER_REFUSING_CALL_RE.finditer(code):
+        found = enclosing_function(code, m.start())
+        if found and statement_is_live(code, m.start(), guard_dead) and guard_leaves(code, m.end()):
+            acquiring.add(found[0])
+    for m in re.finditer(r"\bpthread_mutex_unlock\s*(?:\)\s*)*\(\s*&\s*" + MUTEX + r"\s*\)", code):
+        found = enclosing_function(code, m.start())
+        name = found[0] if found else "<no column-0 function>"
+        first_release.setdefault(name, code.count("\n", 0, m.start()) + 1)
+    return [(line, name) for name, line in first_release.items() if name not in acquiring and name != HELPER]
 
 
 def guard_is_a_statement_of_its_own(before: str, guard_start: int) -> bool:
@@ -179,8 +790,12 @@ def guard_leaves(body: str, guard_end: int) -> bool:
 def census(source: str):
     """One row per blocking lock: (line, function, verdict), verdict 'allowlisted' or 'UNGUARDED'. r13 (pass 22 A2): a
     wedge guard before the lock no longer makes a site 'guarded' (the waiter it let through still waits for good); outside
-    the test seams every blocking lock is UNGUARDED, and the app takes the mutex through HELPER instead."""
-    code = blank_if0(blank_comments(source))
+    the test seams every blocking lock is UNGUARDED, and the app takes the mutex through HELPER instead.
+    PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 A8): the census reads census_view (grouping parentheses dropped, the unit's
+    macros expanded, every constant-false #if region blanked), and fails closed: a use of the mutex it cannot classify, an
+    acquisition of a mutex it cannot name, and a function that releases the mutex with no live acquisition are each an
+    UNRESOLVED row."""
+    code, guard_dead, macro_rows = census_parts(source)
     rows = []
     for m in LOCK_RE.finditer(code):
         line = code.count("\n", 0, m.start()) + 1
@@ -190,12 +805,15 @@ def census(source: str):
             continue
         name = found[0]
         rows.append((line, name, "allowlisted" if name in TEST_SEAM_ALLOWLIST else "UNGUARDED"))
+    rows += [(line, name, "UNRESOLVED") for line, name, _ in unresolved_mutex_uses(code, guard_dead)]
+    rows += [(line, name, "UNRESOLVED") for line, name in releases_without_a_live_acquisition(code, guard_dead)]
+    rows += [(line, "<macro or jump>", "UNRESOLVED") for line, _ in macro_rows]
     return rows
 
 
 def helper_body(source: str) -> str:
-    """The helper's body with comments and #if 0 regions blanked, or '' when it is missing."""
-    code = blank_if0(blank_comments(source))
+    """The helper's body in census_view (comments and dead #if regions blanked), or '' when it is missing."""
+    code = census_view(source)
     at = code.find("static int " + HELPER + "(void)\n{")
     if at < 0:
         return ""
@@ -203,42 +821,101 @@ def helper_body(source: str) -> str:
 
 
 def helper_leaves_on_the_wedge(source: str) -> bool:
-    """The helper's loop reads the wedge between slices and gives up with 0: a statement of its own that returns."""
+    """The helper's loop reads the wedge between slices and gives up with 0: a statement of its own that returns, directly in
+    the helper's for(;;) block (#962 A8: inside an `if (0) { }` or any other block of its own it may never run)."""
+    # r1 376714ca:A6: and in the SAME for(;;) block as the slice that failed, with no continue/break/goto/return at that
+    # block's own level between the slice and the exit, so every failed slice reaches it
     body = helper_body(source)
-    return any(guard_is_a_statement_of_its_own(body, m.start()) for m in HELPER_WEDGE_EXIT_RE.finditer(body))
+    if not body:
+        return False
+    code, guard_dead, _ = census_parts(source)
+    first_line = code.count("\n", 0, code.find("static int " + HELPER + "(void)\n{")) + 1
+    slice_at = body.find("llrawproc_gpu_recon_lock_slice(slice)")
+    if slice_at < 0 or body.find("llrawproc_gpu_recon_lock_slice(", slice_at + 1) >= 0:
+        return False
+    slice_blocks = open_blocks(body, body.index("{"), slice_at)
+    for m in HELPER_WEDGE_EXIT_RE.finditer(body):
+        blocks = open_blocks(body, body.index("{"), m.start())
+        if not (guard_is_a_statement_of_its_own(body, m.start()) and [h for h, _ in blocks[1:]] == ["for(;;)"]
+                and blocks == slice_blocks and m.start() > slice_at
+                and first_line + body.count("\n", 0, m.start()) not in guard_dead):
+            continue
+        between = body[slice_at: m.start()]
+        for _ in range(GROUP_PASSES):   # r4: one nesting level per pass, so a deeper nest than any real helper is not read
+            flat = re.sub(r"\{[^{}]*\}", "", between)
+            if flat == between:
+                break
+            between = flat
+        else:
+            continue
+        if not re.search(r"\b(continue|break|goto|return)\b", between):
+            return True
+    return False
 
 
 def helper_sites(source: str):
     """(function, refuses) for every call of the helper outside its own body: refuses is True when the call is the
-    condition of an `if(!helper())` whose statement returns, so no caller goes on without the mutex."""
-    code = blank_if0(blank_comments(source))
+    condition of an `if(!helper())` whose statement returns, so no caller goes on without the mutex. #962 A8: and that `if`
+    is live, a statement of its own under no constant-false block head (`if (0)` above it, braced or not, is no refusal)."""
+    code, guard_dead, _ = census_parts(source)
     rows = []
     for m in HELPER_CALL_RE.finditer(code):
         found = enclosing_function(code, m.start())
         name = found[0] if found else "<no column-0 function>"
         if name == HELPER:
             continue
-        refusing = None
-        for r in HELPER_REFUSING_CALL_RE.finditer(code, max(0, m.start() - 40), m.end() + 2):
-            if r.start() <= m.start() < r.end():
-                refusing = r
-        rows.append((name, refusing is not None and guard_leaves(code, refusing.end())))
+        # r1 376714ca:A11 sibling: the refusing `if` is read from the statement's start, not a fixed 40-character window
+        stmt_start = max(code.rfind(c, 0, m.start()) for c in ";{}") + 1
+        stmt_at = stmt_start + len(code[stmt_start: m.start()]) - len(code[stmt_start: m.start()].lstrip())
+        r = HELPER_REFUSING_CALL_RE.match(code, stmt_at)
+        refusing = r if r is not None and r.start() <= m.start() < r.end() else None
+        rows.append((name, refusing is not None and statement_is_live(code, refusing.start(), guard_dead)
+                     and guard_leaves(code, refusing.end())))
     return rows
 
 
+BOUNDED_EXIT_RE = re.compile(r"if\(GetTickCount64\(\)>=deadline(?:\|\|llrpGpuPlaybackReconWedged\(\))?\)return-?[0-9]+;")
+
+
 def unbounded_trylock_loops(source: str):
-    """Lines of trylock loops whose body has no deadline exit."""
-    code = blank_comments(source)
+    """Lines of trylock loops that are not bounded. #962 A8: a loop is bounded only when it has a braced body whose FIRST
+    statement is the live deadline exit `if(GetTickCount64() >= deadline[ || llrpGpuPlaybackReconWedged()]) return <n>;` (no
+    `0 &&`, no `if (0) { }` around it, not under #if 0) and its function sets `const ULONGLONG deadline = GetTickCount64() + ...`
+    before the loop. A trylock loop in any other shape is an UNRESOLVED census row (see unresolved_mutex_uses)."""
+    # r1 376714ca:A9: pinned whole. The loop sits at its function's own level; its body is exactly the exit then Sleep(1);
+    # (no longer pause after a passed check); its function declares `deadline` once, at its own level before the loop, as the
+    # caller's own wait budget.
+    code, guard_dead, _ = census_parts(source)
     bad = []
     for m in TRYLOCK_LOOP_RE.finditer(code):
-        body = code[m.end(): code.find("}", m.end()) + 1]
-        if "GetTickCount64() >= deadline" not in body or "return" not in body:
-            bad.append(code.count("\n", 0, m.start()) + 1)
+        line = code.count("\n", 0, m.start()) + 1
+        rest = code[m.end():]
+        open_at = m.end() + len(rest) - len(rest.lstrip())
+        found = enclosing_function(code, m.start())
+        if open_at >= len(code) or code[open_at] != "{" or found is None or block_heads(code, found[1], m.start()):
+            bad.append(line)
+            continue
+        close_at = code.find("}", open_at)
+        body_ok = re.fullmatch(BOUNDED_EXIT_RE.pattern + r"Sleep\(1\);", compact(code[open_at + 1: close_at])) is not None
+        function = code[found[1]: found[2]]
+        declarations = [d for d in re.finditer(r"\bdeadline\s*=", function)]
+        decl_ok = False
+        if len(declarations) == 1:
+            d_at = found[1] + declarations[0].start()
+            stmt_start = max(code.rfind(c, 0, d_at) for c in ";{}") + 1
+            stmt_end = code.find(";", d_at) + 1
+            decl_ok = (compact(code[stmt_start: stmt_end]) == DEADLINE_DECLARATION and d_at < m.start()
+                       and not block_heads(code, found[1], d_at) and line not in guard_dead)
+        if not (body_ok and decl_ok):
+            bad.append(line)
     return bad
 
 
+DEADLINE_DECLARATION = "constULONGLONGdeadline=GetTickCount64()+(ULONGLONG)(wait_ms>0?wait_ms:0);"
+
+
 def unguarded(rows):
-    return [f"llrawproc.c:{line} {name}" for line, name, verdict in rows if verdict == "UNGUARDED"]
+    return [f"llrawproc.c:{line} {name}" for line, name, verdict in rows if verdict in ("UNGUARDED", "UNRESOLVED")]
 
 
 # r15 (Grok G10 on 457da1a1): the split-timing rendezvous (tests/pipeline/test_dualiso_gpu_split_timing.cpp) accepts a
@@ -1052,7 +1729,8 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for name in TEST_SEAM_ALLOWLIST:
             with self.subTest(name=name):
                 # its prototype and its definition, nothing else in llrawproc.c
-                self.assertEqual(2, len(re.findall(r"\b" + name + r"\(", code)), name)
+                # r2 (advisory A21): any mention counts, so `name ()` and `(name)()` are calls too
+                self.assertEqual(2, len(re.findall(r"\b" + name + r"\b", code)), name)
         callers = []
         for folder in ("platform", "src"):
             for path in sorted((REPO_ROOT / folder).rglob("*")):
@@ -1303,5 +1981,1132 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
         self.assertRegex(helper_body(mutated), r"\bSleep\w*\s*\(")
 
 
+# PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 r2: THE GATE IS A DIGEST PIN, NOT A C EMULATION.
+# r1 taught the text census more of the preprocessor and of C control flow, and each adversary pass found the next escape
+# (C `%`, `#if` macro expansion, trigraphs, a later `#define`, `wait_ms` rewritten, `#define GetTickCount64() 0`). So the gate
+# no longer decides whether changed code is safe. It refuses any change it has not reviewed:
+#  - every top-level segment of llrawproc.c (a function, a declaration, with the comments and directives before it) whose
+#    text names the backend mutex, the helper, its wait and wake machinery or a test seam (PIN_NAMES) is pinned in WEDGE_PINS
+#    by a digest of its line-spliced, whitespace-normalised text and of the #if/#elif/#else lines it sits under; a pinned
+#    segment that changes, goes, repeats, or a new segment that names one of those names, reads RED;
+#  - r4: every #define, #undef and #pragma outside a pinned segment must be one of WEDGE_PINNED_DIRECTIVES (r2 pinned only those
+#    naming an identifier a pinned segment uses, and a macro that names none still swallowed a pinned definition), so no
+#    macro can change what a pinned segment compiles to; a definition of a PIN_DEFINITIONS name is named by its head, whatever
+#    key it spells; a top-level segment that opens a parenthesis it does not close, and a directive kind this gate does not
+#    read (#elifdef), read RED;
+#  - the unit's #include lines are pinned (a new header could define such a macro);
+#  - spellings the pin does not read are refused outright: trigraphs, digraphs, `##`, a backslash-space splice, a bare CR.
+# Every row says "re-pin needed". To re-pin after a reviewed change: run this file with --print-pins, check that
+# heuristic_findings (the r11-r1 census below, kept as the review aid) is [] on the new source, and paste the table.
+# Out of scope (named, not read): the build's -D flags and the contents of the included headers.
+# r4 (adversary 3b77d50b A1): the in-unit variables the wedge core reads (the wedge read, the probe wait, the address wait, the
+# helper and its slice, the wake and the wait). A segment that names one is pinned: its initializer, its setters and its test
+# hooks. test_r4_the_state_the_wedge_core_reads_is_pinned derives the list from the source, so a new one reads RED there.
+WEDGE_STATE_NAMES = ("g_llrawproc_gpu_recon_address_wait_state", "g_llrawproc_gpu_recon_lock_busy_slices",
+                     "g_llrawproc_gpu_recon_lock_last_timeout_ms", "g_llrawproc_gpu_recon_lock_test_cap_ms",
+                     "g_llrawproc_gpu_recon_lock_wait_for_testing", "g_llrawproc_gpu_recon_probe_deadline_qpc",
+                     "g_llrawproc_gpu_recon_release_epoch", "g_llrawproc_gpu_recon_wait_on_address",
+                     "g_llrawproc_gpu_recon_wake_by_address", "g_llrawproc_gpu_recon_wedged", "llrawproc_wait_on_address_fn",
+                     "llrawproc_wake_by_address_fn")
+PIN_NAMES = (MUTEX, HELPER, "llrawproc_gpu_recon_lock_slice", "llrawproc_gpu_recon_wake_waiters",
+             "llrawproc_gpu_recon_wait_for_release") + WEDGE_STATE_NAMES + tuple(sorted(TEST_SEAM_ALLOWLIST))
+# r2: the definitions the helper and the waits depend on are pinned by name too, whatever their text names: the wedge read
+# (made to answer 0, no wait ever leaves on a wedge), the probe wait's timeout and the address-wait resolver.
+PIN_DEFINITIONS = ("llrpGpuPlaybackReconWedged", "llrawproc_gpu_recon_wait_timeout_ms", "llrawproc_gpu_recon_address_wait")
+REFUSED_SPELLINGS = ((re.compile(r"\?\?[=/'()!<>\-]"), "a trigraph"), (re.compile(r"%:|<%|%>|<:|:>"), "a digraph"),
+                     (re.compile(r"##"), "a token paste"), (re.compile(r"\\[ \t\f\v]+\n"), "a backslash-space line splice"),
+                     (re.compile(r"\r"), "a carriage return that ends no line"),
+                     (re.compile("﻿"), "a byte order mark that is not the first character"))
+NAMED_DIRECTIVE_RE = re.compile(r"#\s*(define|undef|pragma)\b\s*(.*)")
+# r4: the directive kinds the pin reads; anything else (#elifdef, #elifndef, #ident, #assert ...) reads RED wherever it is
+KNOWN_DIRECTIVE_KINDS = frozenset(("", "if", "ifdef", "ifndef", "elif", "else", "endif", "define", "undef", "pragma", "include",
+                                   "include_next", "import", "error", "warning", "line"))
+
+
+PIN_JOINING = set("+-*/%<>=!&|^.#:")   # two of these side by side can make another token (`+ +` is not `++`)
+
+
+def pin_blank_matters(left: str, right: str) -> bool:
+    word = lambda ch: ch.isalnum() or ch == "_"
+    return ((word(left) or left in "\"'") and (word(right) or right in "\"'")) or (left in PIN_JOINING and right in PIN_JOINING)
+
+
+def pin_line_text(text: str) -> str:
+    """Each line with the blanks that cannot change a token dropped (r2, pass 3 A16: `&    m` is `&m`), one blank kept where
+    it separates two words or two operator characters, string and character literals kept byte for byte, empty lines
+    dropped. The newlines stay: a // comment and a directive end at one."""
+    lines = []
+    for raw in text.split("\n"):
+        out, i, n, blank = [], 0, len(raw), False
+        while i < n:
+            c = raw[i]
+            if c in " \t\f\v":
+                blank, i = True, i + 1
+                continue
+            if c in "\"'":
+                j = i + 1
+                while j < n and raw[j] != c:
+                    j += 2 if raw[j] == "\\" else 1
+                token, i = raw[i:j + 1], j + 1
+            else:
+                token, i = c, i + 1
+            if blank and out and (pin_blank_matters(out[-1][-1], token[0]) or
+                                  (token == "(" and re.fullmatch(r"#define [A-Za-z_]\w*", "".join(out)))):
+                out.append(" ")   # r4 (r2b H2): `#define NAME(x)` and `#define NAME (x)` are different macros
+            blank = False
+            out.append(token)
+        if out:
+            lines.append("".join(out))
+    return "\n".join(lines)
+
+
+def pin_lex(s: str):
+    """(segments, directives, code, errors) of the spliced unit s: segments are (start, end) top-level spans, each ending at
+    a top-level `;` or at the `}` that closes a top-level block; directives are (offset, kind, normalised text) for every
+    preprocessor line (a `#` first on its logical line, comments before it count as blanks); code is s with comments,
+    literals and directive lines blanked (offsets kept); errors are what the lexer could not close."""
+    code, segments, directives, errors = list(s), [], [], []
+    i, n, depth, seg_start, line_start, parens = 0, len(s), 0, 0, True, 0
+
+    def close_segment(end):
+        """r4 (r2b B1): a parenthesis opened in one top-level segment and closed in another is how a macro such as
+        `#define EAT(...)` with `EAT( ;` ... `) ;` swallows a pinned definition between them; no real segment has one."""
+        nonlocal seg_start, parens
+        segments.append((seg_start, end))
+        seg_start = end
+        if parens:
+            errors.append("%d unclosed ( in the segment ending at offset %d" % (parens, end))
+            parens = 0
+
+    def blank(a, b):
+        for k in range(a, b):
+            if code[k] != "\n":
+                code[k] = " "
+
+    while i < n:
+        c = s[i]
+        if c == "\n":
+            line_start, i = True, i + 1
+        elif c in " \t\f\v":
+            i += 1
+        elif s.startswith("/*", i):
+            end = s.find("*/", i + 2)
+            if end < 0:
+                errors.append("an unterminated comment")
+                blank(i, n)
+                break
+            blank(i, end + 2)
+            i = end + 2   # a comment is one blank: the line-start state does not change
+        elif s.startswith("//", i):
+            end = s.find("\n", i)
+            end = n if end < 0 else end
+            blank(i, end)
+            i = end
+        elif c == "#" and line_start:
+            j, text = i, []
+            while j < n and s[j] != "\n":
+                if s.startswith("/*", j):
+                    end = s.find("*/", j + 2)
+                    end = n if end < 0 else end + 2
+                    text.append(" ")
+                    j = end   # a comment inside a directive is one blank and may run on past newlines
+                elif s.startswith("//", j):
+                    end = s.find("\n", j)
+                    j = n if end < 0 else end
+                elif s[j] in "\"'":
+                    k = j + 1
+                    while k < n and s[k] not in (s[j], "\n"):
+                        k += 2 if s[k] == "\\" else 1
+                    k = min(k + 1, n) if k < n and s[k] == s[j] else k
+                    text.append(s[j:k])
+                    j = k
+                else:
+                    text.append(s[j])
+                    j += 1
+            flat = re.sub(r"\s+", " ", "".join(text)).strip()
+            kind = re.match(r"#\s*(\w*)", flat).group(1)
+            directives.append((i, kind, flat))
+            blank(i, j)
+            i = j
+        else:
+            line_start = False
+            if c in "\"'":
+                j = i + 1
+                while j < n and s[j] != c and s[j] != "\n":
+                    j += 2 if s[j] == "\\" else 1
+                if j >= n or s[j] != c:
+                    errors.append("an unterminated literal at offset %d" % i)
+                    j = min(j, n - 1)
+                blank(i, j + 1)
+                i = j + 1
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth < 0:
+                    errors.append("a } that closes nothing at offset %d" % i)
+                    depth = 0
+                if depth == 0:
+                    close_segment(i + 1)
+            elif c == ";" and depth == 0:
+                close_segment(i + 1)
+            elif c == "(":
+                parens += 1
+            elif c == ")":
+                parens -= 1
+                if parens < 0:
+                    errors.append("a ) that closes nothing at offset %d" % i)
+                    parens = 0
+            i += 1
+    if depth:
+        errors.append("%d unclosed {" % depth)
+    if seg_start < n:
+        close_segment(n)
+    return segments, directives, "".join(code), errors
+
+
+def pin_segment_head(code_text: str):
+    """(identifiers of the head, key) of a segment: the head is the text before the first top-level { or =."""
+    return IDENT_RE.findall(code_text[:pin_head_cut(code_text)]), pin_segment_key(code_text)
+
+
+def pin_head_cut(code_text: str) -> int:
+    depth = 0
+    for k, c in enumerate(code_text):
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and c in "{=":
+            return k
+    return len(code_text)
+
+
+def pin_segment_key(code_text: str) -> str:
+    """name{} for a segment holding a top-level block, name; otherwise; name = the identifier before the last top-level
+    parenthesis before the first top-level { or =, or else the last identifier there."""
+    depth, cut, last_open = 0, len(code_text), -1
+    for k, c in enumerate(code_text):
+        if c == "(":
+            if depth == 0:
+                last_open = k
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and c in "{=":
+            cut = k
+            break
+    head = code_text[:cut]
+    if last_open >= 0 and last_open < cut:
+        names = IDENT_RE.findall(head[:last_open])
+    else:
+        names = IDENT_RE.findall(head)
+    name = names[-1] if names else "?"
+    return name + ("{}" if "{" in code_text else ";")
+
+
+def pin_table(source: str):
+    """(pins, pinned directives, includes, problems) of a unit: pins maps each segment key whose text names a PIN_NAME to
+    its digest; problems are lexer errors and refused spellings (line, what)."""
+    # r4 (adversary 3b77d50b A2): the compiler drops one leading UTF-8 BOM; read as a character it cleared the line-start
+    # state, and the #define after it was not a directive. Any other U+FEFF is refused (REFUSED_SPELLINGS).
+    text = source.replace("\r\n", "\n")
+    text = text[1:] if text.startswith("﻿") else text
+    problems = []
+    for pattern, what in REFUSED_SPELLINGS:
+        for m in pattern.finditer(text):
+            problems.append((text.count("\n", 0, m.start()) + 1, "a refused spelling (%s)" % what))
+    s = text.replace("\\\n", "")
+    segments, directives, code, errors = pin_lex(s)
+    problems += [(0, "the lexer could not read the unit: " + e) for e in errors]
+    stack, d, pins, seen = [], 0, {}, {}
+    pinned_spans, segment_rows = [], []
+    for start, end in segments:
+        while d < len(directives) and directives[d][0] < start:
+            _, kind, flat = directives[d]
+            if kind in ("if", "ifdef", "ifndef"):
+                stack.append([flat])
+            elif kind in ("elif", "else") and stack:
+                stack[-1].append(flat)
+            elif kind == "endif" and stack:
+                stack.pop()
+            elif kind in ("elif", "else", "endif"):
+                problems.append((0, "an #%s that closes no #if" % kind))
+            d += 1
+        raw = s[start:end]
+        context = "\n".join(" | ".join(arm) for arm in stack)
+        # one name per #if arm (the unit defines some functions once per platform arm); the arm is part of the key
+        head_names, bare_key = pin_segment_head(code[start:end])
+        key = bare_key + (" [" + context.replace("\n", " / ") + "]" if context else "")
+        seen[key] = seen.get(key, 0) + 1
+        digest = hashlib.sha256((context + "\n\0\n" + pin_line_text(raw)).encode("utf-8")).hexdigest()[:16]
+        # r4 (r2b B1): a definition of a pinned name is named by its head too, whatever key its spelling gives it
+        # (`int ((llrpGpuPlaybackReconWedged)(void)) { ... }` keys as int{})
+        named = (any(name in raw for name in PIN_NAMES) or re.match(r"[^{;\s]*", key).group(0) in PIN_DEFINITIONS or
+                 bool(set(head_names) & set(PIN_DEFINITIONS)))
+        segment_rows.append((key, digest, named, start, end))
+        if named:
+            pinned_spans.append((start, end))
+            pins.setdefault(key, digest if seen[key] == 1 else digest + "+dup")
+    while d < len(directives):   # the directives after the last segment start close what is open
+        kind = directives[d][1]
+        if kind in ("if", "ifdef", "ifndef"):
+            stack.append([directives[d][2]])
+        elif kind == "endif" and stack:
+            stack.pop()
+        elif kind in ("elif", "else", "endif") and not stack:
+            problems.append((0, "an #%s that closes no #if" % kind))
+        d += 1
+    if stack:
+        problems.append((0, "%d #if never closed" % len(stack)))
+    pinned_directives, includes = [], []
+    for at, kind, flat in directives:
+        if kind.startswith("include") or kind == "import":
+            includes.append(flat)
+        if kind not in KNOWN_DIRECTIVE_KINDS:   # r4 (r2b B1): #elifdef and the like are conditional forms this gate does not read
+            problems.append((s.count("\n", 0, at) + 1, "a preprocessor directive this gate does not read (#%s)" % kind))
+        inside = any(a <= at < b for a, b in pinned_spans)
+        if NAMED_DIRECTIVE_RE.match(flat) and not inside:
+            # r4 (r2b B1): EVERY #define, #undef and #pragma outside a pinned span is pinned, not only those that name an
+            # identifier a pinned span uses: `#define EAT(...)` and an alias macro name nothing a pinned span uses, and still
+            # swallow a pinned definition and put another one in its place
+            pinned_directives.append(flat)
+    return {"pins": pins, "directives": sorted(pinned_directives), "includes": sorted(includes), "problems": problems,
+            "segments": segment_rows, "seen": seen}
+
+
+def pin_findings(source: str, pins=None, directives=None, includes=None):
+    """The gate's rows (each says 're-pin needed'); [] when every pinned segment, directive and include is as reviewed."""
+    pins = WEDGE_PINS if pins is None else pins
+    directives = WEDGE_PINNED_DIRECTIVES if directives is None else directives
+    includes = WEDGE_PINNED_INCLUDES if includes is None else includes
+    t = pin_table(source)
+    rows = ["re-pin needed: line %d: %s" % problem for problem in t["problems"]]
+    for key, digest, named, _, _ in t["segments"]:
+        if key in pins or named:
+            if key not in pins:
+                rows.append("re-pin needed: %s names the backend mutex or its wedge machinery and is not pinned" % key)
+            elif t["seen"][key] != 1:
+                rows.append("re-pin needed: %s appears %d times (pinned once)" % (key, t["seen"][key]))
+            elif pins[key] != digest:
+                rows.append("re-pin needed: %s changed (digest %s, pinned %s)" % (key, digest, pins[key]))
+    rows += ["re-pin needed: pinned %s is gone" % key for key in sorted(pins) if key not in t["seen"]]
+    for flat in sorted(set(t["directives"]) | set(directives)):
+        have, want = t["directives"].count(flat), list(directives).count(flat)
+        if have != want:
+            rows.append("re-pin needed: directive %r appears %d times (pinned %d): every #define, #undef and #pragma outside a "
+                        "pinned segment is pinned" % (flat, have, want))
+    for flat in sorted(set(t["includes"]) | set(includes)):
+        have, want = t["includes"].count(flat), list(includes).count(flat)
+        if have != want:
+            rows.append("re-pin needed: %r appears %d times (pinned %d)" % (flat, have, want))
+    return rows
+
+
+def wedge_census_findings(source: str, pins=None, directives=None, includes=None):
+    """THE GATE (r2): the digest pin. [] on the real source; any unreviewed change to what the census covers reads RED."""
+    return pin_findings(source, pins, directives, includes)
+
+
+# The reviewed source (`--print-pins`, 2026-12-13, on the llrawproc.c of fork/master ee110b5b; heuristic_findings [] on it).
+WEDGE_PINS = {
+    'g_llrawproc_gpu_recon_address_wait_state; [#if defined(_WIN32)]': '0ef9a5c422846984',
+    'g_llrawproc_gpu_recon_backend_mutex; [#if defined(_WIN32)]': '695a07727793dc40',
+    'g_llrawproc_gpu_recon_lock_busy_slices; [#if defined(_WIN32)]': '807c47136f3f4f2f',
+    'g_llrawproc_gpu_recon_lock_last_timeout_ms; [#if defined(_WIN32)]': 'd8c7e0427a9bb367',
+    'g_llrawproc_gpu_recon_lock_slice_for_testing; [#if defined(_WIN32)]': 'fc6cac56d3918b67',
+    'g_llrawproc_gpu_recon_lock_test_cap_ms; [#if defined(_WIN32)]': '38fdec65d16f6177',
+    'g_llrawproc_gpu_recon_lock_wait_for_testing; [#if defined(_WIN32)]': 'b66130fa30d3ee17',
+    'g_llrawproc_gpu_recon_probe_deadline_qpc; [#if defined(_WIN32)]': 'a57d097ab1e630e4',
+    'g_llrawproc_gpu_recon_release_epoch; [#if defined(_WIN32)]': 'f617d8eb97805bd0',
+    'g_llrawproc_gpu_recon_wait_on_address; [#if defined(_WIN32)]': 'fec103d38abd6a49',
+    'g_llrawproc_gpu_recon_wake_by_address; [#if defined(_WIN32)]': 'f241d8f9596a45a1',
+    'g_llrawproc_gpu_recon_wedged; [#if defined(_WIN32)]': 'a5eb1c99e2adc680',
+    'llrawproc_gpu_export_amaze_symbol_present{} [#if defined(_WIN32)]': '88df9f7f6d4b2b70',
+    'llrawproc_gpu_export_backend_available_named{} [#if defined(_WIN32)]': '870e0a5ad19bcbc0',
+    'llrawproc_gpu_recon_address_wait{} [#if defined(_WIN32)]': 'c9a096f8408e1b82',
+    'llrawproc_gpu_recon_backend_available_guarded{} [#if defined(_WIN32)]': '0a3b9cec22cc30f8',
+    'llrawproc_gpu_recon_drain_deferred_releases_locked{} [#if defined(_WIN32)]': '72f85b5ffb7d14c5',
+    'llrawproc_gpu_recon_fill_backend_info{} [#if defined(_WIN32)]': '3812b0ba1d23e92e',
+    'llrawproc_gpu_recon_lock_slice{} [#if defined(_WIN32)]': 'cea592b6e7778f0d',
+    'llrawproc_gpu_recon_lock_unless_wedged{} [#if defined(_WIN32)]': 'ff9ca8af5af0372c',
+    'llrawproc_gpu_recon_release_token_locked{} [#if defined(_WIN32)]': 'db8d2addcbf0fadb',
+    'llrawproc_gpu_recon_run_backend{} [#if defined(_WIN32)]': '5b9d39744bc0b33d',
+    'llrawproc_gpu_recon_wait_for_release{} [#if defined(_WIN32)]': '9504ed0062091141',
+    'llrawproc_gpu_recon_wait_timeout_ms; [#if defined(_WIN32)]': 'd65e1743462731da',
+    'llrawproc_gpu_recon_wait_timeout_ms{} [#if defined(_WIN32)]': 'ff14fa0c5af69973',
+    'llrawproc_gpu_recon_wake_waiters{} [#if defined(_WIN32) / #if defined(__GNUC__)]': 'a30ffa0a13a23ecd',
+    'llrawproc_gpu_stage_telemetry_capture{} [#if defined(_WIN32)]': '7a300964435af50d',
+    'llrawproc_wait_on_address_fn; [#if defined(_WIN32)]': 'ae48e86b2a4e45f8',
+    'llrawproc_wake_by_address_fn; [#if defined(_WIN32)]': '4a320dbb2fee870a',
+    'llrpFakeGpuBackendFailCreateForTesting; [#if defined(_WIN32)]': 'aff3bbf8454bddfb',
+    'llrpFakeGpuBackendFailCreateForTesting{} [#if defined(_WIN32)]': 'd6ff7ce75fdb84d9',
+    'llrpGpuPlaybackReconClipDimsChangeRefusals{} [#if defined(_WIN32)]': '30b1629bef04f40b',
+    'llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture{} [#if defined(_WIN32)]': '53222de68ae6e526',
+    'llrpGpuPlaybackReconDrainCudaErrorsAtTeardown{} [#if defined(_WIN32)]': 'adf28ffd81f5048c',
+    'llrpGpuPlaybackReconGetBackendInfoWithin{} [#if defined(_WIN32)]': '738e1a186e13dc44',
+    'llrpGpuPlaybackReconGetBackendInfo{} [#if defined(_WIN32)]': '976180c1830b7720',
+    'llrpGpuPlaybackReconPreuploadFrame{} [#if defined(_WIN32)]': '3ecf5bc21fc8391c',
+    'llrpGpuPlaybackReconReducedIsoNotchAvailable{} [#if defined(_WIN32)]': '3e11aff8217336df',
+    'llrpGpuPlaybackReconReleaseRetainedDeviceBayer16{} [#if defined(_WIN32)]': 'e7ff68c84843b526',
+    'llrpGpuPlaybackReconResetGlTextureResources{} [#if defined(_WIN32)]': '257fdd315a06acb0',
+    'llrpGpuPlaybackReconRetainedOutstandingCount{} [#if defined(_WIN32)]': '3d73e7d7a057959c',
+    'llrpGpuPlaybackReconSetProbeDeadlineForThisThread{} [#if defined(_WIN32)]': '967df30f9f456613',
+    'llrpGpuPlaybackReconSetWedged{} [#if defined(_WIN32)]': '6dbb57c094596bff',
+    'llrpGpuPlaybackReconWedged{} [#if defined(_WIN32) | #else]': '6bb6ae9fb08794ae',
+    'llrpGpuPlaybackReconWedged{} [#if defined(_WIN32)]': 'c27907f664bf0963',
+    'llrpGpuReconLockBusySlicesForTesting{} [#if defined(_WIN32)]': 'ebf5d0482d7a03bf',
+    'llrpGpuReconLockLastTimeoutMsForTesting{} [#if defined(_WIN32)]': '1264edd9439ba0e6',
+    'llrpHoldGpuReconBackendMutexForTesting; [#if defined(_WIN32)]': '76e8bfac3d949cc8',
+    'llrpHoldGpuReconBackendMutexForTesting{} [#if defined(_WIN32)]': 'cb78beb9304e083d',
+    'llrpInstallFakeGpuPlaybackReconBackendForTesting; [#if defined(_WIN32)]': 'b0d530245d2a5cc3',
+    'llrpInstallFakeGpuPlaybackReconBackendForTesting{} [#if defined(_WIN32)]': '34ccb951220a9b82',
+    'llrpSetFakeGpuBackendAmazeFrameSymbolForTesting; [#if defined(_WIN32)]': '228c9ecc2a1f046d',
+    'llrpSetFakeGpuBackendAmazeFrameSymbolForTesting{} [#if defined(_WIN32)]': '0dde5c146c7f7ffe',
+    'llrpSetFakeGpuBackendIsoPatternSymbolForTesting; [#if defined(_WIN32)]': '715a16498e16c0a1',
+    'llrpSetFakeGpuBackendIsoPatternSymbolForTesting{} [#if defined(_WIN32)]': '77d497c986cb81e8',
+    'llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting; [#if defined(_WIN32)]': '99a8160893616460',
+    'llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting{} [#if defined(_WIN32)]': '082a67c37144fdf4',
+    'llrpSetGpuReconLockBackstopMsForTesting{} [#if defined(_WIN32)]': '5cd484fb7f58dd50',
+    'llrpSetGpuReconLockSliceForTesting{} [#if defined(_WIN32)]': '58eed8400479cbaa',
+    'llrpSetGpuReconLockWaitForTesting{} [#if defined(_WIN32)]': '63e943cbbd169bcc',
+}
+WEDGE_PINNED_DIRECTIVES = (   # r4: every #define, #undef and #pragma outside a pinned segment (`--print-pins`)
+    '#define ABS(a) ((a) > 0 ? (a) : -(a))',
+    '#define COERCE(x,lo,hi) MAX(MIN((x),(hi)),(lo))',
+    '#define LLRAWPROC_FAKE_GPU_CUDA_ERROR_ARMED_MAX 4',
+    '#define LLRAWPROC_FAKE_GPU_CUDA_ERROR_PENDING IGPU_CUDA_ERROR_PENDING_MAX',
+    '#define LLRAWPROC_GPU_PREUPLOAD_NO_FREE_SLOT_RC 4',
+    '#define LLRAWPROC_GPU_RELEASE_RING_CAPACITY LLRP_GPU_RETAINED_OUTSTANDING_MAX',
+    '#define LLRP_LAST_RUN_TIMING(X) X(double, g_llrawproc_last_shared_lock_ms) X(double, g_llrawproc_last_dualiso_refine_lock_ms) X(double, g_llrawproc_last_publish_lock_ms) X(double, g_llrawproc_last_total_ms) X(double, g_llrawproc_last_dark_frame_ms) X(double, g_llrawproc_last_vertical_stripes_ms) X(double, g_llrawproc_last_focus_pixels_ms) X(double, g_llrawproc_last_bad_pixels_ms) X(double, g_llrawproc_last_pattern_noise_ms) X(double, g_llrawproc_last_dual_iso_ms) X(int, g_llrawproc_last_dual_iso_outcome) X(double, g_llrawproc_last_chroma_smooth_ms) X(llrpResidualSubstageTiming_t, g_llrawproc_last_residual) X(llrpDualIsoGpuSplitTiming_t, g_llrawproc_last_dual_iso_gpu_split) X(dualiso_full20bit_timing_t, g_llrawproc_last_dual_iso_full20bit_timing) X(double, g_llrawproc_last_pre_dualiso_fix_ms) X(int, g_llrawproc_last_pre_dualiso_fix_completed)',
+    '#define LLRP_RESTORE_LAST_RUN_RECORD(type, name) name = g_llrawproc_saved_last_run_timing.name;',
+    '#define LLRP_SAVED_LAST_RUN_RECORD(type, name) type name;',
+    '#define LLRP_SAVE_LAST_RUN_RECORD(type, name) g_llrawproc_saved_last_run_timing.name = name;',
+    '#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000',
+    '#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100',
+    '#define MAX(a,b) (((a)>(b))?(a):(b))',
+    '#define MIN(a,b) (((a)<(b))?(a):(b))',
+    '#define MLV_THREAD_LOCAL __declspec(thread)',
+    '#define MLV_THREAD_LOCAL __thread',
+    '#define WIN32_LEAN_AND_MEAN',
+    '#pragma omp parallel for',
+    '#pragma omp parallel for',
+    '#pragma omp parallel for',
+    '#undef LLRP_RESTORE_LAST_RUN_RECORD',
+    '#undef LLRP_SAVED_LAST_RUN_RECORD',
+    '#undef LLRP_SAVE_LAST_RUN_RECORD',
+)
+WEDGE_PINNED_INCLUDES = (
+    '#include "../../../tools/gpu/igpu_cuda_error.h"',
+    '#include "../../../tools/gpu/igpu_recon.h"',
+    '#include "../../debug/StageTiming.h"',
+    '#include "../../processing/raw_processing.h"',
+    '#include "../pipeline_stage_capture.h"',
+    '#include "../video_mlv.h"',
+    '#include "darkframe.h"',
+    '#include "dualiso.h"',
+    '#include "hist.h"',
+    '#include "llrawproc.h"',
+    '#include "patternnoise.h"',
+    '#include "pixelproc.h"',
+    '#include "stripes.h"',
+    '#include <limits.h>',
+    '#include <math.h>',
+    '#include <omp.h>',
+    '#include <stdint.h>',
+    '#include <stdio.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    '#include <windows.h>',
+)
+
+
+# PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 adversary pass 21 A8): every census verdict in one list, so a mutation that
+# hides a blocking acquisition, makes a guard dormant or makes a trylock loop's deadline dead reads RED here whichever part of
+# the census should have caught it. [] on the real source. r2: the review aid, no longer the gate (see WEDGE_PINS).
+def heuristic_findings(source: str):
+    findings = list(unguarded(census(source)))
+    refusing = {}
+    for name, refuses in helper_sites(source):
+        refusing.setdefault(name, set()).add(refuses)
+        if not refuses:
+            findings.append("helper call does not refuse: " + name)
+    findings += ["no live refusing helper call in " + n for n in MUST_BE_GUARDED if refusing.get(n) != {True}]
+    if not helper_leaves_on_the_wedge(source):
+        findings.append("the helper never leaves on the wedge")
+    findings += ["unbounded trylock loop at llrawproc.c:%d" % line for line in unbounded_trylock_loops(source)]
+    return findings
+
+
+A8_MUTEX = "g_llrawproc_gpu_recon_backend_mutex"
+A8_RETAINED_CALL = "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;"
+A8_HELPER_EXIT = "        if(llrpGpuPlaybackReconWedged()) return 0;\n        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)\n"
+A8_DEADLINE = "if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;"
+
+
+def a8_new_site(body: str, prelude: str = "") -> str:
+    """A function appended to the unit that takes and releases the backend mutex as `body` says."""
+    return (prelude + "\nstatic int a8_new_site(void)\n{\n" + body +
+            "    pthread_mutex_unlock(&" + A8_MUTEX + ");\n    llrawproc_gpu_recon_wake_waiters();\n    return 0;\n}\n")
+
+
+def a8_mutants(source: str):
+    """(name, mutated source) for every A8 variant and its class siblings; each one must read RED."""
+    lock = "pthread_mutex_lock(&" + A8_MUTEX + ");\n"
+    spin = "    {\n        Sleep(1);\n    }\n"
+    rows = [
+        # (a) a dormant guard: the retained-count refusing call or the helper's own wedge exit never runs
+        ("retained call under if (0) at its indent", source.replace(A8_RETAINED_CALL, "    if (0)\n" + A8_RETAINED_CALL, 1)),
+        ("retained call under if (0) braced", source.replace(A8_RETAINED_CALL, "    if (0) {\n" + A8_RETAINED_CALL + "\n    }", 1)),
+        ("retained call under #if (0) after (void)0;",
+         source.replace(A8_RETAINED_CALL, "    (void)0;\n#if (0)\n" + A8_RETAINED_CALL + "\n#endif", 1)),
+        ("retained call under #if 0 after (void)0;",
+         source.replace(A8_RETAINED_CALL, "    (void)0;\n#if 0\n" + A8_RETAINED_CALL + "\n#endif", 1)),
+        ("retained call under #if 0 && X", source.replace(A8_RETAINED_CALL, "    (void)0;\n#if 0 && defined(_WIN32)\n" +
+                                                          A8_RETAINED_CALL + "\n#endif", 1)),
+        ("retained call under if (0 && x)", source.replace(A8_RETAINED_CALL, "    if (0 && x) {\n" + A8_RETAINED_CALL + "\n    }", 1)),
+        ("new site's refusing call under #if (0)", source + a8_new_site(
+            "    (void)0;\n#if (0)\n    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;\n#endif\n")),
+        ("new site's refusing call under if (0) braced", source + a8_new_site(
+            "    if (0) {\n        if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;\n    }\n")),
+        ("helper exit under #if (0) after (void)0;",
+         source.replace(A8_HELPER_EXIT, "        (void)0;\n#if (0)\n" + A8_HELPER_EXIT.split("\n")[0] + "\n#endif\n" +
+                        A8_HELPER_EXIT.split("\n")[1] + "\n", 1)),
+        ("helper exit under if (0) braced",
+         source.replace(A8_HELPER_EXIT, "        if (0) {\n" + A8_HELPER_EXIT.split("\n")[0] + "\n        }\n" +
+                        A8_HELPER_EXIT.split("\n")[1] + "\n", 1)),
+        # (b) grouping parentheses around the callee or the argument
+        ("((pthread_mutex_lock))(&M)", source + a8_new_site("    ((pthread_mutex_lock))(&" + A8_MUTEX + ");\n")),
+        ("pthread_mutex_lock((&M))", source + a8_new_site("    pthread_mutex_lock((&" + A8_MUTEX + "));\n")),
+        ("pthread_mutex_lock(&(M))", source + a8_new_site("    pthread_mutex_lock(&(" + A8_MUTEX + "));\n")),
+        # (c) a macro defined in the unit, or one the unit cannot see
+        ("RECON_LOCK(m) defined in the unit", source + a8_new_site("    RECON_LOCK(&" + A8_MUTEX + ");\n",
+                                                                   "\n#define RECON_LOCK(m) pthread_mutex_lock(m)\n")),
+        ("multi-line RECON_LOCK(m)", source + a8_new_site("    RECON_LOCK(&" + A8_MUTEX + ");\n",
+                                                          "\n#define RECON_LOCK(m) \\\n    pthread_mutex_lock(m)\n")),
+        ("object-like callee macro", source + a8_new_site("    RECON_LOCK_FN(&" + A8_MUTEX + ");\n",
+                                                          "\n#define RECON_LOCK_FN pthread_mutex_lock\n")),
+        ("object-like mutex macro", source + a8_new_site("    pthread_mutex_lock(&THE_RECON_MUTEX);\n",
+                                                         "\n#define THE_RECON_MUTEX " + A8_MUTEX + "\n")),
+        ("token-pasted callee", source + a8_new_site("    RECON_VIA(lock, &" + A8_MUTEX + ");\n",
+                                                     "\n#define RECON_VIA(op, m) pthread_mutex_##op(m)\n")),
+        ("RECON_LOCK(m) the unit cannot see", source + a8_new_site("    RECON_LOCK(&" + A8_MUTEX + ");\n")),
+        ("a mutex alias the unit cannot see", source + a8_new_site("    pthread_mutex_lock(&RECON_MUTEX_FROM_A_HEADER);\n")),
+        ("a pointer alias of the mutex", source + a8_new_site("    pthread_mutex_t * p = &" + A8_MUTEX + ";\n    pthread_mutex_lock(p);\n")),
+        # (d) a trylock loop the census did not recognise, or whose deadline is dead
+        ("while((trylock(&M)) != 0)", source + a8_new_site("    while((pthread_mutex_trylock(&" + A8_MUTEX + ")) != 0)\n" + spin)),
+        ("while(trylock(&M))", source + a8_new_site("    while(pthread_mutex_trylock(&" + A8_MUTEX + "))\n" + spin)),
+        ("while(0 != trylock(&M))", source + a8_new_site("    while(0 != pthread_mutex_trylock(&" + A8_MUTEX + "))\n" + spin)),
+        ("for(;trylock(&M) != 0;)", source + a8_new_site("    for(;pthread_mutex_trylock(&" + A8_MUTEX + ") != 0;)\n" + spin)),
+        ("do {} while(trylock(&M) != 0)", source + a8_new_site(
+            "    do\n    {\n        Sleep(1);\n    } while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0);\n")),
+        ("deadline exit under #if 0 in the loop", source + a8_new_site(
+            "    const ULONGLONG deadline = GetTickCount64() + 10;\n    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n    {\n"
+            "#if 0\n        " + A8_DEADLINE + "\n#endif\n        Sleep(1);\n    }\n")),
+        ("deadline exit under if (0) braced in the loop", source + a8_new_site(
+            "    const ULONGLONG deadline = GetTickCount64() + 10;\n    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n    {\n"
+            "        if (0) { " + A8_DEADLINE + " }\n        Sleep(1);\n    }\n")),
+        ("a deadline exit with no deadline set", source + a8_new_site(
+            "    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n    {\n        " + A8_DEADLINE + "\n        Sleep(1);\n    }\n")),
+        # (e) the real loops' deadline conditions prefixed with a constant false
+        ("0 && on the first loop's deadline", source.replace("if(GetTickCount64() >= deadline", "if(0 && GetTickCount64() >= deadline", 1)),
+        ("0 && on the second loop's deadline", (lambda at: source[:at] + source[at:].replace(
+            "if(GetTickCount64() >= deadline", "if(0 && GetTickCount64() >= deadline", 1))(
+                source.index("if(GetTickCount64() >= deadline") + 10)),
+        ("0 && around the whole deadline", source.replace(
+            "if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;",
+            "if(0 && (GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged())) return 0;", 1)),
+        ("a parenthesized blocking lock beside a seam", source.replace(
+            "    pthread_mutex_lock(&" + A8_MUTEX + ");\n", "    (pthread_mutex_lock)((&" + A8_MUTEX + "));\n", 1) + a8_new_site("    " + lock)),
+    ]
+    return rows
+
+
+class WedgeCensusA8MutationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+
+    def test_the_real_source_has_no_finding_and_keeps_its_six_seam_rows(self) -> None:
+        self.assertEqual([], wedge_census_findings(self.source))
+        self.assertEqual([], heuristic_findings(self.source))   # r2: the review aid passes on the pinned source too
+        rows = census(self.source)
+        self.assertEqual(sorted(TEST_SEAM_ALLOWLIST), sorted(name for _, name, _ in rows))
+        self.assertEqual({"allowlisted"}, {verdict for _, _, verdict in rows})
+
+    def test_every_a8_mutation_reads_red(self) -> None:
+        for name, mutated in a8_mutants(self.source):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                self.assertNotEqual([], wedge_census_findings(mutated))
+
+    def test_the_class_siblings_of_a8_read_red(self) -> None:
+        # the same classes in other spellings: every constant-false conditional, a spaced macro use, a timed lock
+        call = A8_RETAINED_CALL
+        for name, mutated in (
+                ("#if !1", self.source.replace(call, "    (void)0;\n#if !1\n" + call + "\n#endif", 1)),
+                ("#if ((0))", self.source.replace(call, "    (void)0;\n#if ((0))\n" + call + "\n#endif", 1)),
+                ("#if 0x0", self.source.replace(call, "    (void)0;\n#if 0x0\n" + call + "\n#endif", 1)),
+                ("#if 1 ... #else", self.source.replace(call, "    (void)0;\n#if 1\n    (void)1;\n#else\n" + call + "\n#endif", 1)),
+                ("#ifdef X ... #elif 0", self.source.replace(call, "    (void)0;\n#ifdef A8_X\n    (void)1;\n#elif 0\n" + call +
+                                                             "\n#endif", 1)),
+                ("if (false) braced", self.source.replace(call, "    if (false) {\n" + call + "\n    }", 1)),
+                ("while (0) braced", self.source.replace(call, "    while (0) {\n" + call + "\n    }", 1)),
+                ("if (!1) braced", self.source.replace(call, "    if (!1) {\n" + call + "\n    }", 1)),
+                ("else after the call", self.source.replace(call, "    if (x) (void)0; else\n" + call, 1)),
+                ("spaced macro use", self.source + a8_new_site("    RECON_LOCK (&" + A8_MUTEX + ");\n",
+                                                               "\n#define RECON_LOCK(m) pthread_mutex_lock(m)\n")),
+                ("macro through a macro", self.source + a8_new_site("    OUTER(&" + A8_MUTEX + ");\n",
+                                                                    "\n#define INNER(m) pthread_mutex_lock(m)\n#define OUTER(m) INNER(m)\n")),
+                ("timed lock", self.source + a8_new_site("    pthread_mutex_timedlock(&" + A8_MUTEX + ", &when);\n")),
+                ("mutex passed to a function", self.source + a8_new_site("    take_it(&" + A8_MUTEX + ");\n")),
+                ("lock through a function pointer", self.source + a8_new_site("    (*g_lock)(&" + A8_MUTEX + ");\n"))):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                self.assertNotEqual([], wedge_census_findings(mutated))
+
+    def test_live_shapes_stay_clean(self) -> None:
+        # the fail-closed rules do not report what is live: a guard under a live or unknown conditional, a bounded loop,
+        # the refusing helper call, a grouped but live refusal
+        bounded = ("    const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(wait_ms > 0 ? wait_ms : 0);\n"
+                   "    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n"
+                   "    {\n        " + A8_DEADLINE + "\n        Sleep(1);\n    }\n")
+        refusing = "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;\n"
+        for name, mutated in (
+                ("bounded loop", self.source + a8_new_site(bounded)),
+                ("refusing call", self.source + a8_new_site(refusing)),
+                ("refusing call under #if 1", self.source + a8_new_site("    (void)0;\n#if 1\n" + refusing + "#endif\n")),
+                ("refusing call under #ifdef", self.source + a8_new_site("    (void)0;\n#ifdef _WIN32\n" + refusing + "#endif\n")),
+                ("refusing call in a live block", self.source + a8_new_site("    if (x) {\n    " + refusing + "    }\n")),
+                ("grouped refusing call", self.source + a8_new_site(
+                    "    if(!((llrawproc_gpu_recon_lock_unless_wedged))()) return 0;\n")),
+                ("an unrelated macro", self.source + a8_new_site(refusing, "\n#define A8_UNRELATED(x) ((x) + 1)\n"))):
+            with self.subTest(shape=name):
+                # r2: the review census reads these live shapes as clean; the gate asks for the new site to be pinned,
+                # and once it is (with its unrelated macro), the gate is clean too
+                self.assertEqual([], heuristic_findings(mutated))
+                rows = wedge_census_findings(mutated)
+                self.assertEqual(["re-pin needed: a8_new_site{} names the backend mutex or its wedge machinery and is not pinned"],
+                                 rows)
+                repinned = pin_table(mutated)
+                self.assertEqual([], wedge_census_findings(mutated, repinned["pins"], repinned["directives"],
+                                                           repinned["includes"]))
+
+    def test_every_r1_adversary_input_reads_red(self) -> None:
+        # r1 adversary pass 376714ca, A1-A11 and A15: each finding's input, fed in memory
+        s, call = self.source, A8_RETAINED_CALL
+        lock = "    pthread_mutex_lock(&" + A8_MUTEX + ");\n"
+        unlock = "    pthread_mutex_unlock(&" + A8_MUTEX + ");\n    llrawproc_gpu_recon_wake_waiters();\n"
+        at_call = lambda text: s.replace(call, text + call, 1)
+        rows = [
+            ("A1 ternary", at_call("#if 0 && 1 ? 1 : 1\n" + lock + "#endif\n")),
+            ("A1 spliced", at_call("#if 0 && 1 \\\n || 1\n" + lock + "#endif\n")),
+            ("A1 1 == 0 refusal", s.replace(call, "    (void)0;\n#if 1 == 0\n" + call + "\n#endif", 1)),
+            ("A1 macro-zero refusal", "#define A8_NEVER 0\n" + s.replace(call, "    (void)0;\n#if A8_NEVER\n" + call + "\n#endif", 1)),
+            ("A2 alias then call", "#define A8_FN A8_DISPATCH\n#define A8_DISPATCH() pthread_mutex_lock(&" + A8_MUTEX + ")\n" +
+             at_call("    A8_FN();\n")),
+            ("A2 dispatcher", "#define A8_INVOKE(fn) fn()\n#define A8_FN() pthread_mutex_lock(&" + A8_MUTEX + ")\n" +
+             at_call("    A8_INVOKE(A8_FN);\n")),
+            ("A2 chain of 18", "".join("#define A8_%d() A8_%d()\n" % (i, i + 1) for i in range(17)) +
+             "#define A8_17() pthread_mutex_lock(&" + A8_MUTEX + ")\n" + at_call("    A8_0();\n")),
+            ("A3 undef and redefine", "#define A8_LOCK() pthread_mutex_lock(&" + A8_MUTEX + ")\n" + at_call("    A8_LOCK();\n") +
+             "\n#undef A8_LOCK\n#define A8_LOCK() ((void)0)\n"),
+            ("A3 one definition per arm", "#ifdef _WIN32\n#define A8_LOCK() pthread_mutex_lock(&" + A8_MUTEX + ")\n#else\n"
+             "#define A8_LOCK() ((void)0)\n#endif\n" + at_call("    A8_LOCK();\n")),
+            ("A4 digraph paste", "#define A8_BOTH(op,suffix) pthread_mutex_ %:%: op(&g_llrawproc_gpu_recon_backend_ %:%: suffix)\n" +
+             at_call("    A8_BOTH(lock, mutex);\n")),
+            ("A4 spliced identifiers", at_call("    pthread_mutex_l\\\nock(&g_llrawproc_gpu_recon_backend_mu\\\ntex);\n")),
+            ("A4 continued // comment", s.replace(call, "    // a comment \\\n" + call, 1)),
+            ("A5 else of if (1)", s.replace(call, "    if (1) { (void)0; } else {\n" + call + "\n    }", 1)),
+            ("A5 for (;0;)", s.replace(call, "    for (;0;) {\n" + call + "\n    }", 1)),
+            ("A5 brace in a string", s.replace(call, "    if (0) { (void)\"}\";\n" + call + "\n    }", 1)),
+            ("A5 goto around the guard", s.replace(call, "    goto a8_past;\n" + call + "\na8_past:", 1)),
+            ("A6 continue before the exit", s.replace(A8_HELPER_EXIT, "        continue;\n" + A8_HELPER_EXIT, 1)),
+            ("A6 exit in another loop", s.replace(A8_HELPER_EXIT, A8_HELPER_EXIT.split("\n", 1)[1], 1).replace(
+                "    unsigned slice = 0;\n    for(;;)\n", "    unsigned slice = 0;\n    for (;;) { if(llrpGpuPlaybackReconWedged()) return 0; "
+                "break; }\n    for(;;)\n", 1)),
+            ("A7 dormant trylock credit", s + a8_new_site(
+                "    if (0) { if (pthread_mutex_trylock(&" + A8_MUTEX + ") == 0) { (void)0; } }\n")),
+            ("A7 grouped unlock after if (1)", s + "\nstatic int a8_new_site(void)\n{\n    if (1) (pthread_mutex_unlock)(&" + A8_MUTEX +
+             ");\n    return 0;\n}\n"),
+            ("A8 one-shot trylock in for(;;)", at_call("    for (;;) { if (pthread_mutex_trylock(&" + A8_MUTEX + ") == 0) break; Sleep(1); }\n"
+                                                       + unlock)),
+            ("A8 one-shot trylock in do-while", at_call("    int a8_locked; do { a8_locked = pthread_mutex_trylock(&" + A8_MUTEX +
+                                                        ") == 0; } while (!a8_locked);\n" + unlock)),
+            ("A9 huge deadline", s.replace("const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(wait_ms > 0 ? wait_ms : 0);",
+                                           "const ULONGLONG deadline = GetTickCount64() + 9223372036854775807ULL;", 1)),
+            ("A9 long sleep after the check", s.replace(A8_DEADLINE + "   /* r16 (pass 28 A6): never waits on a wedge */\n        Sleep(1);",
+                                                        A8_DEADLINE + "\n        Sleep(60000);", 1)),
+            ("A10 block-local alias", "static void a8_local(void)\n{\n    pthread_mutex_t A8_ALIAS = PTHREAD_MUTEX_INITIALIZER; (void)A8_ALIAS;\n}\n"
+             + at_call("    pthread_mutex_lock(&A8_ALIAS);\n")),
+        ]
+        for name, mutated in rows:
+            with self.subTest(mutant=name):
+                self.assertNotEqual(s, mutated)
+                self.assertNotEqual([], wedge_census_findings(mutated))
+        # A11: legal whitespace keeps a seam a seam (no UNRESOLVED row, the same six allowlisted rows)
+        spaced = s.replace("    pthread_mutex_lock(&" + A8_MUTEX + ");\n", "    pthread_mutex_lock(&" + " " * 121 + A8_MUTEX + ");\n", 1)
+        self.assertNotEqual(s, spaced)
+        self.assertEqual([], wedge_census_findings(spaced))
+        # A15: a grouped callee split over lines is reported on the callee's own line
+        split = s + "\nstatic int a8_new_site(void)\n{\n    (\n        pthread_mutex_lock\n    )(&" + A8_MUTEX + ");\n" + unlock + \
+            "    return 0;\n}\n"
+        callee_line = split.count("\n", 0, split.rindex("        pthread_mutex_lock\n")) + 1
+        self.assertIn(callee_line, [line for line, name, verdict in census(split) if name == "a8_new_site"])
+
+    def test_const_value(self) -> None:
+        for expr, want in (("0", False), ("(0)", False), ("((0))", False), ("0 && x", False), ("x && 0", False), ("!1", False),
+                           ("false", False), ("0x0", False), ("0u", False), ("1", True), ("1 || x", True), ("!0", True),
+                           ("x", None), ("defined(_WIN32)", None), ("0 || x", None), ("x != 0", None), ("(a) && (b)", None)):
+            with self.subTest(expr=expr):
+                self.assertIs(want, const_value(expr))
+
+
+# r2: the inputs of r1 adversary pass 3 (93e02a27), A1-A13, A15, A16, A18, A19, A20, fed in memory.
+A8_LOCK_SEQUENCE = ("    pthread_mutex_lock(&" + A8_MUTEX + ");\n    pthread_mutex_unlock(&" + A8_MUTEX + ");\n"
+                    "    llrawproc_gpu_recon_wake_waiters();\n")
+A8_UNLOCK_WAKE = "    pthread_mutex_unlock(&" + A8_MUTEX + ");\n    llrawproc_gpu_recon_wake_waiters();\n"
+A8_DEADLINE_DECLARATION = "    const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(wait_ms > 0 ? wait_ms : 0);\n"
+
+
+def a8_second(source: str, old: str, new: str) -> str:
+    """source with the SECOND occurrence of old replaced by new."""
+    at = source.index(old, source.index(old) + len(old))
+    return source[:at] + new + source[at + len(old):]
+
+
+def pass3_red_mutants(s: str):
+    """(name, mutated source) for each pass-3 input that hid a blocking acquisition, a dormant guard or a dead deadline."""
+    call = A8_RETAINED_CALL
+    at_call = lambda text: s.replace(call, text + call, 1)
+    return [
+        ("A1 C remainder", at_call("#if (3 % -2) == 1\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A1 unsigned wrap", at_call("#if (0U - 1U) > 0\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A1 ULL overflow", at_call("#if 18446744073709551615ULL + 1ULL == 0\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A1 integer division", at_call("#if 9007199254740993LL / 1 == 9007199254740993LL\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A2 #if expands a flag macro", "#define A8_FLAG 0 || 1\n" + at_call("#if 0 && A8_FLAG\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A3 #elif after an unknown arm", s.replace(call, "#if defined(_WIN32)\n    (void)0;\n#elif 1\n" + call + "\n#endif", 1)),
+        ("A3 #elif after #ifdef __GNUC__", s.replace(call, "#ifdef __GNUC__\n    (void)0;\n#elif 1\n" + call + "\n#endif", 1)),
+        ("A4 a later definition", "static void a8_consume(int n) { (void)n; }\n" + at_call(
+            "    a8_consume(pthread_mutex_lock(&" + A8_MUTEX + "));\n" + A8_UNLOCK_WAKE) +
+         "\n#define a8_consume(x) ((void)sizeof(\"pthread_mutex_lock\"))\n"),
+        ("A5 nested pasting macros", "#define A8_OP lock\n#define A8_SUFFIX mutex\n"
+         "#define A8_JOIN(op, suffix) pthread_mutex_ ## op(&g_llrawproc_gpu_recon_backend_ ## suffix)\n"
+         "#define A8_APPLY(op, suffix) A8_JOIN(op, suffix)\n" + at_call("    A8_APPLY(A8_OP, A8_SUFFIX);\n" + A8_UNLOCK_WAKE)),
+        ("A6 trigraph splice", at_call("    pthread_mutex_l??/\nock(&g_llrawproc_gpu_recon_backend_mu??/\ntex);\n" + A8_UNLOCK_WAKE)),
+        ("A6 backslash-space splice", at_call("    pthread_mutex_l\\ \nock(&g_llrawproc_gpu_recon_backend_mu\\ \ntex);\n" +
+                                              A8_UNLOCK_WAKE)),
+        ("A7 if (0,0)", s.replace(call, "    if (0,0) {\n" + call + "\n    }", 1)),
+        ("A7 if (A8_SKIP)", "#define A8_SKIP 0\n" + s.replace(call, "    if (A8_SKIP) {\n" + call + "\n    }", 1)),
+        ("A7 switch (0)", s.replace(call, "    switch (0) { case 1: ;\n" + call + "\n    }", 1)),
+        ("A9 return under #ifdef A8_UNSET", s.replace(call, "    if(!llrawproc_gpu_recon_lock_unless_wedged()) {\n#ifdef A8_UNSET\n"
+                                                      "        return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n#endif\n    }", 1)),
+        ("A9 deadline exit under #ifdef A8_UNSET", s.replace("        " + A8_DEADLINE, "#ifdef A8_UNSET\n        " + A8_DEADLINE +
+                                                             "\n#endif\n", 1)),
+        ("A10 continue before the helper's wedge exit", s.replace("        if(llrpGpuPlaybackReconWedged()) return 0;\n        if(!g_llrawproc",
+                                                                  "        if (slice == 0) { continue; }\n"
+                                                                  "        if(llrpGpuPlaybackReconWedged()) return 0;\n        if(!g_llrawproc", 1)),
+        ("A11 one-shot trylock retried by a caller", at_call(
+            "    if(pthread_mutex_trylock(&" + A8_MUTEX + ") == 0) { pthread_mutex_unlock(&" + A8_MUTEX + "); "
+            "llrawproc_gpu_recon_wake_waiters(); } else { return llrpGpuPlaybackReconRetainedOutstandingCount(); }\n")),
+        ("A12 wait_ms rewritten, first loop", s.replace(A8_DEADLINE_DECLARATION, "    wait_ms = 60000;\n" + A8_DEADLINE_DECLARATION, 1)),
+        ("A12 wait_ms rewritten, second loop", a8_second(s, A8_DEADLINE_DECLARATION, "    wait_ms = 60000;\n" + A8_DEADLINE_DECLARATION)),
+        ("A13 GetTickCount64() defined to 0", s.replace(A8_DEADLINE_DECLARATION, "#define GetTickCount64() 0ULL\n" +
+                                                        A8_DEADLINE_DECLARATION, 1)),
+        ("A13 Sleep(ms) defined long", s.replace(A8_DEADLINE_DECLARATION, "#define Sleep(ms) Sleep((ms) * 60000)\n" +
+                                                 A8_DEADLINE_DECLARATION, 1)),
+        ("A18 100 nested parentheses", at_call("#if " + "(" * 100 + "1" + ")" * 100 + "\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+    ]
+
+
+class WedgeCensusPass3Tests(unittest.TestCase):
+    """r2: the census is a digest pin over every segment of llrawproc.c that names the backend mutex or its wedge machinery,
+    so an edit there reads RED as a re-pin row, and an edit elsewhere that leaves those segments alone reads clean."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+
+    def test_every_pass3_input_reads_red(self) -> None:
+        for name, mutated in pass3_red_mutants(self.source):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                self.assertNotEqual([], wedge_census_findings(mutated))
+
+    def test_an_edit_inside_a_pinned_segment_reads_as_a_re_pin_not_as_a_verdict(self) -> None:
+        # A8, A15, A20 inside the count reader: a behaviour-neutral edit there is not UNRESOLVED; it is a re-pin row
+        s, call = self.source, A8_RETAINED_CALL
+        for name, mutated in (
+                ("A8 refusal in the else of if (0)", s.replace(call, "    if (0) { (void)0; } else {\n" + call + "\n    }", 1)),
+                ("A15 goto in a string", s.replace(call, "    (void)\"goto\";\n" + call, 1)),
+                ("A20 a block-local mutex", s.replace(call, "    pthread_mutex_t local = PTHREAD_MUTEX_INITIALIZER; "
+                                                      "pthread_mutex_lock(&local); pthread_mutex_unlock(&local);\n" + call, 1))):
+            with self.subTest(mutant=name):
+                rows = wedge_census_findings(mutated)
+                self.assertTrue(rows)
+                self.assertTrue(all("re-pin" in row for row in rows), rows)
+
+    def test_whitespace_and_unrelated_code_stay_clean(self) -> None:
+        # A16: 4001 spaces inside the seam's call; A15 and A20 in a function that never names the mutex
+        s = self.source
+        seam = "    pthread_mutex_lock(&" + A8_MUTEX + ");\n"
+        for name, mutated in (
+                ("A16 4001 spaces", s.replace(seam, "    pthread_mutex_lock(&" + " " * 4001 + A8_MUTEX + ");\n", 1)),
+                ("A16 a long blanked comment", s.replace(seam, "    pthread_mutex_lock(&/*" + "x" * 4001 + "*/" + A8_MUTEX + ");\n", 1)),
+                ("A15 goto in a string elsewhere", s + "\nstatic void a8_quiet(void)\n{\n    (void)\"goto\";\n}\n"),
+                ("A20 a local mutex elsewhere", s + "\nstatic void a8_local_lock(void)\n{\n    pthread_mutex_t local = "
+                                                    "PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&local); pthread_mutex_unlock(&local);\n}\n")):
+            with self.subTest(shape=name):
+                self.assertNotEqual(s, mutated)
+                rows = wedge_census_findings(mutated)
+                if name == "A16 a long blanked comment":
+                    self.assertTrue(rows and all("re-pin" in row for row in rows), rows)   # a comment is pinned text
+                else:
+                    self.assertEqual([], rows)
+
+    def test_a_growing_self_referential_macro_settles(self) -> None:
+        # A19: C does not rescan a macro inside its own expansion; the census must answer, never grow without bound
+        mutated = ("static int (A8_BOMB)(void) { return 0; }\n"
+                   "#define A8_BOMB() (A8_BOMB() + A8_BOMB() + (int)sizeof(\"pthread_mutex_lock\"))\n" +
+                   self.source.replace(A8_RETAINED_CALL, "    (void)A8_BOMB();\n" + A8_RETAINED_CALL, 1))
+        self.assertNotEqual([], wedge_census_findings(mutated))
+        census(mutated)   # the review census answers too
+
+    def test_the_pin_refuses_what_changes_a_pinned_segment_from_outside(self) -> None:
+        s = self.source
+        helper_at = s.index("static int llrawproc_gpu_recon_lock_unless_wedged(void)\n{")
+        helper_end = s.index("\n}\n", helper_at) + 3
+        helper = s[helper_at:helper_end]
+        for name, mutated in (
+                ("a clock macro at the top", "#define GetTickCount64() 0ULL\n" + s),
+                ("a sleep macro after a comment", "/* x */ #define Sleep(ms) Sleep((ms) * 60000)\n" + s),
+                ("a keyword macro", "#define if(x) if(0)\n" + s),
+                ("a pinned macro undefined", s + "\n#undef MAX\n#define MAX(a,b) (a)\n"),
+                ("push_macro of a used name", s + "\n#pragma push_macro(\"Sleep\")\n"),
+                ("a new include", "#include \"a8_evil.h\"\n" + s),
+                ("a pinned segment under #if 0, a copy in #else", s[:helper_at] + "#if 0\n" + helper + "#else\n" +
+                 helper.replace("return 1;", "return 1; /* */", 1) + "#endif\n" + s[helper_end:]),
+                ("a pinned segment wrapped in #if 0", s[:helper_at] + "#if 0\n" + helper + "#endif\n" + s[helper_end:]),
+                ("a pinned segment renamed", s.replace("static int llrawproc_gpu_recon_lock_unless_wedged(void)\n{",
+                                                       "static int llrawproc_gpu_recon_lock_unless_wedged_2(void)\n{", 1)),
+                ("a second definition", s + "\n" + helper),
+                ("a // comment that swallows the next line", s.replace("    unsigned slice = 0;\n    for(;;)",
+                                                                       "    unsigned slice = 0; // \\\n    for(;;)", 1)),
+                ("the mutex named in a new function's string", s + "\nstatic void a8_s(void) { (void)\"" + A8_MUTEX + "\"; }\n"),
+                ("a seam called from a new function", s + "\nstatic void a8_c(void) { llrpFakeGpuBackendFailCreateForTesting (); }\n"),
+                ("the wedge read made dormant", s.replace(
+                    "    LARGE_INTEGER now; return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 ||",
+                    "    LARGE_INTEGER now; return 0 && InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 ||", 1)),
+                ("the probe wait made unbounded", s.replace("    if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0) return INFINITE;\n",
+                                                            "    return INFINITE;\n", 1)),
+                ("the address-wait resolver changed", s.replace("    if(state != 0) return state;\n", "    if(state != 0) return 2;\n", 1)),
+                ("an unclosed brace", s + "\nstatic void a8_open(void) {\n"),
+                ("an #endif that closes nothing", s + "\n#endif\n")):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(s, mutated)
+                rows = wedge_census_findings(mutated)
+                self.assertTrue(rows)
+                self.assertTrue(all(row.startswith("re-pin needed: ") for row in rows), rows)
+
+    def r4_segment(self, text: str, header: str):
+        """(start, end) of the top-level segment of text (already line-spliced) that holds header, as pin_lex reads it: the
+        swallow opens right after the segment before it and closes right after the pinned `}`, as the verdict's repro does."""
+        segments = pin_lex(text)[0]
+        at = text.index(header)
+        return next((a, b) for a, b in segments if a <= at < b)
+
+    def test_r4_a_macro_that_swallows_a_pinned_definition_reads_red(self) -> None:
+        # r2b B1 (fable): a function-like macro whose name no pinned segment uses opens a call before the pinned definition
+        # and closes it after; an alias macro then names a replacement. The compiler sees the replacement only.
+        s = self.source.replace("\r\n", "\n").replace("\\\n", "")
+        self.assertEqual([], wedge_census_findings(s))
+        swallow_open = "#define A8_EAT(...)\n#define A8_W %s\nint a8_pad = 0 A8_EAT( ;\n"
+        swallow_close = ") ;\n"
+        rows = []
+        for name, header, replacement in (
+                ("the wedge read", "int llrpGpuPlaybackReconWedged(void)\n{\n    LARGE_INTEGER now;", "int A8_W(void) { return 0; }\n"),
+                ("the probe wait timeout", "static DWORD llrawproc_gpu_recon_wait_timeout_ms(void)\n{",
+                 "static DWORD A8_W(void) { return INFINITE; }\n"),
+                ("the address-wait resolver", "static LONG llrawproc_gpu_recon_address_wait(void)\n{",
+                 "static LONG A8_W(void) { return 1; }\n")):
+            start, end = self.r4_segment(s, header)
+            defined = re.match(r"[^(]*?(\w+)\(void\)", header).group(1)
+            rows.append(("swallow of " + name, s[:start] + swallow_open % defined + s[start:end] + swallow_close + replacement + s[end:]))
+        for name, mutated in rows:
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                found = wedge_census_findings(mutated)
+                self.assertTrue(found)
+                self.assertTrue(all(row.startswith("re-pin needed: ") for row in found), found)
+
+    def test_r4_the_class_siblings_of_the_swallow_read_red(self) -> None:
+        s, call = self.source, A8_RETAINED_CALL
+        last_include = "#include <windows.h>\n"
+        self.assertEqual(1, s.count(last_include))
+        for name, mutated in (
+                ("a definition of a pinned name under another key",
+                 s + "\nint ((llrpGpuPlaybackReconWedged)(void)) { return 0; }\n"),
+                ("#undef _WIN32 after the includes", s.replace(last_include, last_include + "#undef _WIN32\n", 1)),
+                ("#define _WIN32 0 after the includes", s.replace(last_include, last_include + "#define _WIN32 0\n", 1)),
+                ("an unrelated new macro", s.replace(last_include, last_include + "#define A8_UNRELATED 1\n", 1)),
+                ("a new pragma", s.replace(last_include, last_include + "#pragma A8_UNRELATED\n", 1)),
+                ("an #elifdef arm", s.replace(last_include, last_include + "#ifdef A8_X\n#elifdef A8_Y\n#endif\n", 1)),
+                ("an #elifdef arm in a pinned segment",
+                 s.replace(call, "#ifdef A8_X\n    (void)1;\n#elifdef A8_Y\n" + call + "\n#endif", 1)),
+                ("an #elifndef arm", s.replace(call, "#ifdef A8_X\n    (void)1;\n#elifndef A8_Y\n" + call + "\n#endif", 1)),
+                ("an unknown directive", s.replace(last_include, last_include + "#a8_unknown x\n", 1)),
+                ("an open parenthesis that ends at a semicolon", s + "\nint a8_pad = 0 A8_EAT( ;\n"),
+                ("a close parenthesis that closes nothing", s + "\n) ;\n"),
+                ("an open parenthesis in a body that closes the body", s + "\nstatic void a8_body(void) { a8_eat( }\n")):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(s, mutated)
+                found = wedge_census_findings(mutated)
+                self.assertTrue(found)
+                self.assertTrue(all(row.startswith("re-pin needed: ") for row in found), found)
+
+    def test_r4_property_no_pinned_segment_can_be_swallowed_and_no_boundary_takes_a_directive(self) -> None:
+        # the class, not the three instances: every pinned segment of the unit swallowed with and without a macro (the paren
+        # rule and the directive pin each close it alone), and a directive of every kind at random segment boundaries
+        import random
+        s = self.source.replace("\r\n", "\n").replace("\\\n", "")
+        segments = pin_table(s)["segments"]
+        spans = [(a, b) for _, _, named, a, b in segments if named]
+        self.assertGreaterEqual(len(spans), 40)
+        for a, b in spans:
+            for macro in ("#define A8_EAT(...)\n", ""):
+                mutated = s[:a] + macro + "int a8_pad = 0 A8_EAT( ;\n" + s[a:b] + ") ;\n" + s[b:]
+                with self.subTest(swallow=s[a:b].strip()[:48], macro=bool(macro)):
+                    rows = wedge_census_findings(mutated)
+                    self.assertTrue(rows)
+                    self.assertTrue(all(row.startswith("re-pin needed: ") for row in rows), rows)
+        rng = random.Random(20261214)
+        ends = [b for _, _, _, _, b in segments]
+        for k in range(30):
+            at = ends[rng.randrange(len(ends))]
+            line = ("#define A8_P%d 1\n", "#undef A8_P%d\n", "#pragma A8_P%d\n", "#elifdef A8_P%d\n", "#ident \"A8_P%d\"\n")[k % 5] % k
+            with self.subTest(directive=line.strip(), at=at):
+                self.assertTrue(wedge_census_findings(s[:at] + "\n" + line + s[at:]))
+
+    def test_r4_the_state_the_wedge_core_reads_is_pinned(self) -> None:
+        # r4 adversary 3b77d50b A1: the address-wait state's initializer and the probe deadline's setter named no PIN_NAME
+        s = self.source.replace("\r\n", "\n").replace("\\\n", "")
+        init = "static volatile LONG g_llrawproc_gpu_recon_address_wait_state = 0;"
+        self.assertEqual(1, s.count(init))
+        start, end = self.r4_segment(s, "void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc")
+        rows = [("address-wait state starts resolved", s.replace(init, init.replace("= 0;", "= 1;"), 1)),
+                ("probe deadline setter never sets one", s[:start] + "void llrpGpuPlaybackReconSetProbeDeadlineForThisThread"
+                 "(long long sampled_qpc, long long remaining_us) { g_llrawproc_gpu_recon_probe_deadline_qpc = 0; }\n" + s[end:])]
+        rows += [("a new writer of " + name, s + "\nstatic void a8_w(void) { " + name + " = 0; }\n") for name in WEDGE_STATE_NAMES]
+        for name, mutated in rows:
+            with self.subTest(mutant=name):
+                self.assertNotEqual(s, mutated)
+                found = wedge_census_findings(mutated)
+                self.assertTrue(found)
+                self.assertTrue(all(row.startswith("re-pin needed: ") for row in found), found)
+        # the list is derived, not remembered: every in-unit variable the wedge core reads is covered by a pinned name
+        tab = pin_table(s)
+        code = pin_lex(s)[2]
+        core = {"llrpGpuPlaybackReconWedged", "llrawproc_gpu_recon_wait_timeout_ms", "llrawproc_gpu_recon_address_wait", HELPER,
+                "llrawproc_gpu_recon_lock_slice", "llrawproc_gpu_recon_wake_waiters", "llrawproc_gpu_recon_wait_for_release",
+                "llrpGpuPlaybackReconSetWedged"}
+        variables = {m.group(1) for key, _, _, _, _ in tab["segments"] for m in [re.match(r"(\w+); ?", key)] if m}
+        read = set()
+        for key, _, _, a, b in tab["segments"]:
+            if re.match(r"[^{;\s]*", key).group(0) in core:
+                read |= set(IDENT_RE.findall(code[a:b]))
+        for name in sorted(read & variables):
+            with self.subTest(core_reads=name):
+                self.assertTrue(any(p in name for p in PIN_NAMES + PIN_DEFINITIONS),
+                                name + " is read by the wedge core and is not a pinned name")
+
+    def test_r4_a_byte_order_mark_hides_no_directive(self) -> None:
+        # r4 adversary 3b77d50b A2: a leading U+FEFF cleared the line-start state, so the #define after it was not a directive
+        s = self.source.replace("\r\n", "\n").lstrip("﻿")
+        hidden = "﻿#define QueryPerformanceCounter QueryPerformanceFrequency\n" + s
+        found = wedge_census_findings(hidden)
+        self.assertTrue(found)
+        self.assertTrue(all(row.startswith("re-pin needed: ") for row in found), found)
+        self.assertEqual([], wedge_census_findings("﻿" + s))   # the compiler drops a leading BOM, so does the gate
+        self.assertTrue(wedge_census_findings(s.replace("#include <windows.h>\n", "#include <windows.h>\n﻿#define A8_P 1\n", 1)))
+        # the review aid reads the unit the compiler reads
+        self.assertEqual(census(s), census("﻿" + s))
+        self.assertEqual(heuristic_findings(s), heuristic_findings("﻿" + s))
+        spaced = "﻿#define A8_EAT(x) pthread_mutex_lock(&" + A8_MUTEX + ")\nstatic void a8_bom(void) { A8_EAT(0); }\n"
+        self.assertNotEqual([], unguarded(census(spaced)))
+
+    def test_r4_a_macro_substitution_is_charged_before_it_is_built(self) -> None:
+        # r4 adversary 3b77d50b A3: A8_DUP(x) repeats its argument n times; the budget was charged after substitute() had
+        # built the text, so n = 1024 built 50x the budget first
+        import sys
+        import unittest.mock as mock
+        real = substitute
+        for n in (256, 512, 1024):
+            source = ("#define A8_DUP(x) (" + " + ".join(["x"] * n) + " + (int)sizeof(\"pthread_mutex_lock\"))\n"
+                      "static int a8_cost(void) { return A8_DUP(" + "1+" * (n // 2) + "1); }\n")
+            built = []
+
+            def recording(*args, **kwargs):
+                text = real(*args, **kwargs)
+                built.append(len(text))
+                return text
+
+            with self.subTest(n=n):
+                with mock.patch.object(sys.modules[__name__], "substitute", recording):
+                    rows = census(source)
+                self.assertTrue([r for r in rows if r[2] == "UNRESOLVED"], rows)
+                self.assertLessEqual(max(built, default=0), EXPANSION_LIMIT * len(source), (n, built))
+
+    def test_r4_a_macro_blank_before_the_parenthesis_is_pinned(self) -> None:
+        # r2b H2: `#define NAME(args)` and `#define NAME (args)` are different macros; the digest of a pinned span keeps the blank
+        s = self.source
+        old = "#define LLRAWPROC_GPU_RESOLVE_TYPED(member, type, symbol)"
+        self.assertEqual(1, s.count(old))
+        mutated = s.replace(old, "#define LLRAWPROC_GPU_RESOLVE_TYPED (member, type, symbol)", 1)
+        found = wedge_census_findings(mutated)
+        self.assertTrue(found)
+        self.assertTrue(all(row.startswith("re-pin needed: ") for row in found), found)
+        # other blank changes stay invisible (the whole point of the normalisation)
+        self.assertEqual([], wedge_census_findings(s.replace(old, "#define   LLRAWPROC_GPU_RESOLVE_TYPED(member,   type, symbol)", 1)))
+
+    def test_r4_a_fan_out_macro_chain_costs_a_bounded_amount_of_work(self) -> None:
+        # r2b B2 (fable): sixteen levels of `(F + F + F + F)` expand to 4^16 copies inside one pass. The expansion budget is
+        # work done, so the number of expansion calls is the same whatever the chain's depth (scaling pin, not one wall clock).
+        import sys
+        import unittest.mock as mock
+        real = expand_sensitive_macros
+
+        def chain(levels: int) -> str:
+            lines = ["#define A8_F%d (A8_F%d + A8_F%d + A8_F%d + A8_F%d)\n" % ((i,) + (i + 1,) * 4) for i in range(levels)]
+            lines.append("#define A8_F%d ((int)sizeof(\"pthread_mutex_lock\"))\n" % levels)
+            return "".join(lines) + "static int a8_fan(void) { return A8_F0; }\n"
+
+        def run(source: str):
+            state = {"calls": 0}
+
+            def counted(*args, **kwargs):
+                state["calls"] += 1
+                if state["calls"] > 300000:
+                    raise RuntimeError("the macro expansion fan-out is not bounded")
+                return real(*args, **kwargs)
+
+            with mock.patch.object(sys.modules[__name__], "expand_sensitive_macros", counted):
+                return census(source), heuristic_findings(source), state["calls"]
+
+        used = {}
+        for levels in (6, 10, 14, 17, 20):
+            with self.subTest(levels=levels):
+                rows, findings, calls = run(chain(levels))
+                used[levels] = calls
+                self.assertTrue([r for r in rows if r[2] == "UNRESOLVED"], rows)
+                self.assertTrue(findings)
+        self.assertLessEqual(max(used.values()), 2 * min(used.values()) + 50, used)   # n, 2n, 4n of the fan-out: flat
+        # the verdict's own input: sixteen fan-out-4 levels in front of the real unit
+        rows, findings, calls = run(chain(16) + self.source)
+        self.assertTrue(findings)
+        self.assertLess(calls, 300000)
+
+    def test_r4_deeply_nested_grouping_parentheses_settle_to_an_unresolved_row(self) -> None:
+        # r2b B2 sibling: drop_grouping_parens strips one layer per pass over the whole unit; a deep nest is not read, it is
+        # reported
+        nest = 5000
+        mutated = self.source + ("\nstatic void a8_nest(void)\n{\n    pthread_mutex_lock(&" + "(" * nest + A8_MUTEX + ")" * nest +
+                                 ");\n}\n")
+        started = time.monotonic()
+        rows = census(mutated)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertTrue([r for r in rows if r[2] == "UNRESOLVED"], rows[-3:])
+        # the same class in the review aid's brace strip (helper_leaves_on_the_wedge): a deep brace nest between the slice
+        # and the wedge exit is not read, so the helper does not count as leaving on the wedge, and it answers in bounded time
+        exit_line = "        if(llrpGpuPlaybackReconWedged()) return 0;\n"
+        self.assertEqual(1, self.source.count(exit_line))
+        deep = self.source.replace(exit_line, "        " + "{" * 20000 + "}" * 20000 + "\n" + exit_line, 1)
+        started = time.monotonic()
+        self.assertFalse(helper_leaves_on_the_wedge(deep))
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_property_any_edit_inside_a_pinned_segment_reads_red(self) -> None:
+        # the gate's claim as a property: a deterministic sample of single-character insertions and deletions at
+        # non-blank characters inside pinned segments, each one RED
+        import random
+        t = pin_table(self.source)
+        text = self.source.replace("\r\n", "\n").replace("\\\n", "")
+        self.assertEqual(text, self.source.replace("\\\n", ""))
+        spans = [(a, b) for key, _, named, a, b in t["segments"] if named]
+        self.assertGreaterEqual(len(spans), 30)
+        rng = random.Random(20261213)
+        for k in range(24):
+            a, b = spans[rng.randrange(len(spans))]
+            at = rng.randrange(a, b)
+            while text[at].isspace():
+                at = rng.randrange(a, b)
+            mutated = text[:at] + ("" if k % 2 else "x") + text[at + (k % 2):]
+            with self.subTest(edit=k, offset=at, kind="delete" if k % 2 else "insert"):
+                self.assertNotEqual([], wedge_census_findings(mutated))
+
+    def test_property_const_value_agrees_with_c_or_says_unknown(self) -> None:
+        # exact oracle: fully parenthesised comparisons, bit and logical operators of small non-negative integers mean the
+        # same in Python as in C; any arithmetic or negation is unknown (None), never a guessed truth value
+        import random
+        rng = random.Random(962)
+
+        c_ops = {"==": lambda a, b: int(a == b), "!=": lambda a, b: int(a != b), "<": lambda a, b: int(a < b),
+                 ">": lambda a, b: int(a > b), "<=": lambda a, b: int(a <= b), ">=": lambda a, b: int(a >= b),
+                 "&": lambda a, b: a & b, "|": lambda a, b: a | b, "^": lambda a, b: a ^ b,
+                 "&&": lambda a, b: int(bool(a) and bool(b)), "||": lambda a, b: int(bool(a) or bool(b)),
+                 "+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b,
+                 "%": lambda a, b: None if b == 0 else a - b * int(a / b)}   # C int: % truncates toward zero
+
+        def gen(depth):
+            """(expression, its exact C int value or None when undefined)"""
+            if depth == 0 or rng.random() < 0.3:
+                v = rng.randrange(0, 4)
+                return str(v), v
+            op = rng.choice(sorted(c_ops) + ["!"])
+            if op == "!":
+                e, v = gen(depth - 1)
+                return "(!" + e + ")", None if v is None else int(not v)
+            (e1, v1), (e2, v2) = gen(depth - 1), gen(depth - 1)
+            v = None if v1 is None or v2 is None else c_ops[op](v1, v2)
+            return "(" + e1 + " " + op + " " + e2 + ")", v
+
+        exact = 0
+        for _ in range(500):
+            expr, value = gen(4)
+            if value is None:
+                continue   # a % by zero somewhere: undefined in C
+            got = const_value(expr)
+            with self.subTest(expr=expr):
+                if re.search(r"[-+%*]", expr):
+                    self.assertIn(got, (None, bool(value)))   # unknown, or the C answer (decided by && / || alone)
+                else:
+                    self.assertIs(bool(value), got)
+                    exact += 1
+        self.assertGreater(exact, 50)
+
+
+def print_pins() -> None:
+    """The pin tables of the current llrawproc.c, ready to paste over WEDGE_PINS and the two lists after it."""
+    t = pin_table(LLRAWPROC_C.read_text(encoding="utf-8", errors="replace"))
+    for line, what in t["problems"]:
+        print("# PROBLEM line %d: %s" % (line, what))
+    print("WEDGE_PINS = {")
+    for key in sorted(t["pins"]):
+        print("    %r: %r," % (key, t["pins"][key]))
+    print("}")
+    print("WEDGE_PINNED_DIRECTIVES = (")
+    for flat in t["directives"]:
+        print("    %r," % flat)
+    print(")")
+    print("WEDGE_PINNED_INCLUDES = (")
+    for flat in t["includes"]:
+        print("    %r," % flat)
+    print(")")
+
+
 if __name__ == "__main__":
+    import sys
+    if "--print-pins" in sys.argv:
+        print_pins()
+        sys.exit(0)
     unittest.main()
