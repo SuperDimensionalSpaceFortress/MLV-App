@@ -62,17 +62,21 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
         meta_ranges = []
         for i in range(count):
             tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
-            if tag == 256 and n == 1 and kind in (3, 4):
+            if tag == 256:
                 require(img_width is None, 'duplicate DNG image width')
+                require(n == 1 and kind in (3, 4), 'incomplete DNG image geometry')
                 img_width = offset & 0xFFFF if kind == 3 else offset
-            elif tag == 257 and n == 1 and kind in (3, 4):
+            elif tag == 257:
                 require(img_height is None, 'duplicate DNG image height')
+                require(n == 1 and kind in (3, 4), 'incomplete DNG image geometry')
                 img_height = offset & 0xFFFF if kind == 3 else offset
-            elif tag == 258 and n == 1 and kind in (3, 4):
+            elif tag == 258:
                 require(img_bps is None, 'duplicate DNG bit depth')
+                require(n == 1 and kind in (3, 4), 'incomplete DNG image geometry')
                 img_bps = offset & 0xFFFF if kind == 3 else offset
-            elif tag == 259 and n == 1 and kind in (3, 4):
+            elif tag == 259:
                 require(img_comp is None, 'duplicate DNG compression')
+                require(n == 1 and kind in (3, 4), 'incomplete DNG image geometry')
                 img_comp = offset & 0xFFFF if kind == 3 else offset
             elif tag == 273:
                 require(strip_offsets is None, 'duplicate DNG strip offsets')
