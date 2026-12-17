@@ -3127,17 +3127,24 @@ function Get-DvLegSetPlanGateLook {
     # at most lookWallGapMs old (the time between the two stopwatch reads around it), so the end counts as seen when the room the wall showed is within that gap, and the
     # room granted is the wall's room less that gap: neither end is ever judged on a read older than the look's last one.
     # r6 (adversary 83e30456 A2): a pause BEFORE the wall re-read (stopwatch 100 ms, a 400 ms pause, the wall re-read at 500 ms with 300 ms of room, the stopwatch at 501 ms)
-    # made the bracket 401 ms wide, and the end counted as seen with 299 ms of room left. The (wall, stopwatch) pair is now RETAKEN while its bracket is wider than 0.5 ms,
-    # at most 4 times (a count, no sleep), as the entry sample is: each retake's bracket starts at the previous stopwatch read, and the last pair decides both ends.
+    # made the bracket 401 ms wide, and the end counted as seen with 299 ms of room left. The (wall, stopwatch) pair is now RETAKEN while its bracket is wider than 0.5 ms
+    # (no sleep): each retake's bracket starts at the previous stopwatch read, and the last pair decides both ends.
+    # r7 (adversary 663fdb9b A3, A4): the retakes are no longer COUNTED. Four wide pairs in a row ended the retakes with the last pair still wide, and its 350 ms bracket
+    # counted the end as seen with 50 ms of wall room left (A3); and a retake overwrote a pair whose wall read was AT the end with one read after the wall stepped back,
+    # so the look answered open (A4). A pair is now retaken while its bracket is wider than 0.5 ms and the stopwatch has not seen the cap, and a pair whose wall read is at
+    # or past the end ENDS the retakes: an end actually read stays seen. Bounded by the cap, never by a count or a sleep: each wide pair is one the stopwatch saw take more
+    # than 0.5 ms, so the retakes end once the cap is seen at the latest. A pair still wide when the cap was seen counts the end by its width only when both ends are then
+    # judged together (the both-seen rule), so no wide pair ever closes the gate on the end alone.
     $lookWallGapMs = 0.0
     if ($lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) {
-        for ($lookTry = 0; $lookTry -lt 4 -and ($lookTry -eq 0 -or $lookWallGapMs -gt 0.5); $lookTry++) {
+        do {
             $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
             $lookSteadyLastMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
             $lookWallGapMs = [Math]::Max(0.0, $lookSteadyLastMs - $lookSteadyMs)
             $lookSteadyMs = $lookSteadyLastMs
             $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
-        }
+            if ($lookWallTicks -ge $lookEndTicks) { break }
+        } while ($lookWallGapMs -gt 0.5 -and -not $lookCapSeen)
     }
     $lookEndSeen = ($lookEndTicks -gt 0 -and ($lookWallTicks -ge $lookEndTicks -or (($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond) -le $lookWallGapMs))
     # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
@@ -3307,53 +3314,44 @@ $script:LegSetPlanModuleFile = [string]$PSCommandPath
 # r3 (adversary 57dd17e4 A1): it is NO LONGER loaded at this module's load (that opened a new file on every importer, the chain's preflight import included, before any
 # deadline was parsed or any gate existed). Get-DvLegSetPlan loads it on first use, AFTER its gate was asked (Import-DvLegSetPlanHost), so an expired caller never opens it and a
 # held or vanished host file is the typed DVE_LEGSET_UNREADABLE. The worker runspace never plans through Get-DvLegSetPlan, so it never loads it.
+# r7 (adversary 663fdb9b A1): and this module never OPENS it either: the planner caller loads it beside this module, and Get-DvLegSetPlan attaches the loaded module.
 $script:LegSetPlanHostLoaded = $false
 
 function Import-DvLegSetPlanHost {
-    # r3 (adversary 57dd17e4 A1): loads the planner's runspace host into this module, once, as a gated step: the gate is asked before the load and again once it answered
+    <#
+    .SYNOPSIS
+    r3 (adversary 57dd17e4 A1): makes the planner's runspace host usable in this module, once, as a gated step: the gate is asked before and again after.
+    r7 (adversary 663fdb9b A1 = 83e30456 A1 = f4231a8c A1 = cd134686 A1, blocker): NO host file is opened here. r4-r6 read the host on a thread-pool task under the gate
+    and then Import-Module opened it AGAIN, synchronously and unbounded, so a share that answered the first read and stalled the next held the caller past its gate; and
+    the read task itself could start (663fdb9b A2) or read on (83e30456 A4) after the end. Every in-memory load route is unprovable in this splice source
+    (attr3_publish_write_scan.ps1), so the host is loaded by the PLANNER CALLER beside this module, before any gate exists (Invoke-VenueLeg.ps1, Invoke-VenueChain.ps1 and
+    Invoke-VenueLeaseBatch.ps1 load it on the line after their own import of this module, from the same folder; no other importer opens it: 57dd17e4 A1). Under the gate,
+    this only ATTACHES that loaded module: Get-Module -All reads the session's module table and Import-Module -ModuleInfo of a loaded module imports its exports, neither
+    touches the file (probe: attach answers with the file held without sharing, and with it deleted). Only the host loaded from THIS module's own folder is attached, by its
+    path as a string; a caller that did not load it (or loaded another copy) gets the typed DVE_LEGSET_UNREADABLE naming the host, after the gate's own answer.
+    #>
     param([Parameter(Mandatory)][hashtable]$Gate)
     if ($script:LegSetPlanHostLoaded) { return }
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
-    $Gate['step'] = 'the load of the planner host module'
-    # r4 (adversary 55a889bf A1): the host file's FIRST open and read run on a thread-pool task (a .NET delegate closed over the path: no runspace, no command a caller could
-    # replace), and this caller waits for it under the gate in bounded slices, as for the worker: a stalled open or read ends at the gate's end with its typed line, and the task
-    # is abandoned (a thread-pool thread never holds the process exit). hostLoadDelayMs is the offline seam that holds that read. Only a host file that was read in full within
-    # the bound is then imported.
-    $hostReadCall = [Delegate]::CreateDelegate([Func[byte[]]], (Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1'), [IO.File].GetMethod('ReadAllBytes', [type[]]@([string])))
-    # r5 (adversary f4231a8c A2): the read task carries a cancellation token that is cancelled on EVERY way out of this wait, so a read still QUEUED on the thread pool when the
-    # gate refused (queued at 50 ms, dispatched at 1500 ms with a 1 s cap) never runs: a task cancelled before it starts never calls its delegate. (A read already running is a
-    # read-only step admitted before the end: dfb7ac4f-A2, DISTINGUISHED.)
-    $hostReadCancel = [Threading.CancellationTokenSource]::new()
-    $hostReadTask = [Threading.Tasks.Task[byte[]]]::Factory.StartNew($hostReadCall, $hostReadCancel.Token)
-    $hostReadHoldMs = [int]$Gate['seam']['hostLoadDelayMs']
-    $hostReadDone = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($hostReadTask, $(if ($hostReadHoldMs -gt 0) { [Threading.Tasks.Task]::Delay($hostReadHoldMs) } else { [Threading.Tasks.Task]::CompletedTask })))
-    try {
-        while (-not $hostReadDone.IsCompleted) {
-            if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
-            try { [void]$hostReadDone.Wait((Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate))) } catch { }   # (a faulted read ends the wait; it is typed below)
-        }
-        # the gate is asked BEFORE either answer is used: a read that failed (or answered) after the end is the gate's refusal, never DVE_LEGSET_UNREADABLE or a load
+    $Gate['step'] = 'the attach of the planner host module'
+    # (joined by the cmdlet's module-qualified name, so a caller's Join-Path function never moves it: r2 fix 3, adversary 57dd17e4 A7; a string join, no file access)
+    $hostWantPath = [string](Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1')
+    $hostLoaded = @(Microsoft.PowerShell.Core\Get-Module -All -Name 'DvLegSetPlanHost' | Where-Object { [string]::Equals([string]$_.Path, $hostWantPath, [StringComparison]::OrdinalIgnoreCase) })
+    if ($hostLoaded.Count -lt 1) {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
-    } finally { $hostReadCancel.Cancel() }
-    if (-not $hostReadTask.IsCompletedSuccessfully) {
-        $hostReadError = $(if ($null -ne $hostReadTask.Exception -and $null -ne $hostReadTask.Exception.InnerException) { [string]$hostReadTask.Exception.InnerException.Message } else { [string]$hostReadTask.Status })
-        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($hostReadError -replace '\s+', ' '))")
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' is not loaded (a planner caller loads it beside DualVenueRunner.psm1, before any gate)")
     }
-    try {
-        # (the import is a statement of its own line: tools/repo_hygiene/venue_fixture_modules.py derives every fixture's module closure from such lines; the path is joined by
-        # the cmdlet's module-qualified name, so a caller's Join-Path function never moves it: r2 fix 3, adversary 57dd17e4 A7)
-        Import-Module (Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1') -DisableNameChecking -ErrorAction Stop
-    } catch {
-        # (r4, adversary 55a889bf A1: a failure seen after the end is the gate's refusal too)
+    try { Microsoft.PowerShell.Core\Import-Module -ModuleInfo $hostLoaded[$hostLoaded.Count - 1] -DisableNameChecking -ErrorAction Stop }
+    catch {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
-        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be loaded ($($_.Exception.Message -replace '\s+', ' '))")
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module could not be attached ($($_.Exception.Message -replace '\s+', ' '))")
     }
     $script:LegSetPlanHostLoaded = $true
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
 }
 
 # r2 (adversary 034e4899 A12): every offline seam that holds or delays is a whole number of ms in [0, 600000], checked before any step (an unchecked [int] cast threw raw)
-$script:LegSetPlanSeamMsKeys = @('holdBeforeStartMs', 'holdAnswerMs', 'readDelayMs', 'metadataDelayMs', 'hostLoadDelayMs')   # (r4: hostLoadDelayMs, adversary 55a889bf A1)
+$script:LegSetPlanSeamMsKeys = @('holdBeforeStartMs', 'holdAnswerMs', 'readDelayMs', 'metadataDelayMs')   # (r7: r4's hostLoadDelayMs is gone with the host read it held)
 $script:LegSetPlanLegTypeReaderLoaded = $false   # (set once the worker has loaded the strict leg-type reader: r2, adversary dc761279 A5)
 
 function Get-DvLegSetPlanWaitSliceMs {
@@ -3361,6 +3359,40 @@ function Get-DvLegSetPlanWaitSliceMs {
     param([Parameter(Mandatory)][double]$LeftMs)
     if (-not ($LeftMs -gt 0)) { return 0 }
     [int][Math]::Floor([Math]::Min(50.0, $LeftMs))
+}
+
+function New-DvLegSetPlanGateWake {
+    <#
+    .SYNOPSIS
+    r7 (adversary 663fdb9b A5): arms the gate's END WAKE: a cancellation source whose timer fires when the room the gate has left now (Get-DvLegSetPlanGateLeftMs, rounded
+    up to a whole ms) has run out, i.e. at the gate's nearer end. Every wait slice of the waiter also waits on it (Wait-DvLegSetPlanGateSlice), so a waiter descheduled
+    between computing a slice and entering its wait (a 50 ms slice computed at 940 ms of a 1 s cap, entered at 999 ms) is woken at the end, not up to a whole slice after it.
+    The wake is a hint: the gate's own look stays the only answer (a wall clock stepped back can make it fire early; the slice that sees it fired with the gate still open
+    arms a new one, so no waiter spins on a fired wake). The source it replaces is disposed.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $wakeBefore = $Gate['wake']
+    $wakeArmed = [Threading.CancellationTokenSource]::new()
+    $wakeArmed.CancelAfter([int][Math]::Min([double][int]::MaxValue, [Math]::Ceiling((Get-DvLegSetPlanGateLeftMs -Gate $Gate))))
+    $Gate['wake'] = $wakeArmed
+    if ($null -ne $wakeBefore) { $wakeBefore.Dispose() }
+}
+
+function Wait-DvLegSetPlanGateSlice {
+    <#
+    .SYNOPSIS
+    r7 (adversary 663fdb9b A5): ONE wait slice of the waiter: at most -SliceMaxMs and never more than the room left (Get-DvLegSetPlanWaitSliceMs), on -SliceWaitHandle (the
+    worker's answer; none for the open poll) AND the gate's end wake, whichever comes first. The slice is computed before the wait is entered, so a pause in between could
+    carry a plain relative wait up to one slice past the end; the end wake, already fired or firing at the end, ends that wait there. A wake that fired while the gate is
+    still open (an early hint) is re-armed for the room left now. (The parameter names are used nowhere else in this file.)
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate, [AllowNull()][Threading.WaitHandle]$SliceWaitHandle, [ValidateRange(0, 50)][int]$SliceMaxMs = 50)
+    $sliceMs = [Math]::Min($SliceMaxMs, (Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate)))
+    $sliceHandles = [Collections.Generic.List[Threading.WaitHandle]]::new()
+    if ($null -ne $SliceWaitHandle) { $sliceHandles.Add($SliceWaitHandle) }
+    $sliceHandles.Add($Gate['wake'].Token.WaitHandle)
+    [void][Threading.WaitHandle]::WaitAny($sliceHandles.ToArray(), $sliceMs)
+    if ($Gate['wake'].IsCancellationRequested -and -not (Test-DvLegSetPlanGate -Gate $Gate)) { New-DvLegSetPlanGateWake -Gate $Gate }
 }
 
 function Get-DvLegSetPlanAbandonedCount {
@@ -3396,11 +3428,15 @@ function Read-DvLegSetPlanFileBytes {
 function Test-DvLegSetPlanShape {
     # r5 (adversary 55a889bf A8): $true only for the shape Get-DvLegSetPlanCore returns: legSet, card and clipId strings, repeats an [int], and cells and plan arrays (an empty
     # one included). Member presence alone took plan = 42 and cells = $null as a plan. (The parameter's name is used nowhere else in this file.)
-    param([AllowNull()]$PlanShapeSeen)
+    # r7 (adversary 663fdb9b A6): and the plan is for THIS request: its repeats are the requested repeats, and with a backend requested every cell is that backend (the
+    # core keeps only the cells whose backend equals it, ordinally). A coherent one-repeat CPU plan crossed for a `-Repeats 2 -Backend cuda` request. (The parameter names
+    # are used nowhere else in this file either.)
+    param([AllowNull()]$PlanShapeSeen, [Parameter(Mandatory)][int]$PlanShapeAskedRepeats, [AllowEmptyString()][string]$PlanShapeAskedBackend = '')
     if ($null -eq $PlanShapeSeen) { return $false }
     $shapeProps = $PlanShapeSeen.PSObject.Properties
     foreach ($shapeName in @('legSet', 'card', 'clipId')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [string]) { return $false } }
     if ($null -eq $shapeProps['repeats'] -or $shapeProps['repeats'].Value -isnot [int]) { return $false }
+    if ([int]$shapeProps['repeats'].Value -ne $PlanShapeAskedRepeats) { return $false }
     foreach ($shapeName in @('cells', 'plan')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [object[]]) { return $false } }
     # r5 fix 2 (adversary f4231a8c A7): and only a plan the core COULD return: a non-empty legSet, repeats in [1, 20], at least one cell (the core refuses a set with none), a
     # walk of exactly cells x repeats entries numbered 1..n, and every cell and entry carrying the core's members with their types (strings non-empty, a 64-hex specSha256,
@@ -3430,7 +3466,10 @@ function Test-DvLegSetPlanShape {
     # table is), and entry i is repeat floor(i / n) + 1, walking the cells forward on an odd repeat and back on an even one, with every member equal to that cell's. Counts,
     # types and ranges alone took a walk of [A, A] for the cells [A, B].
     $shapeIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($shapeCell in $shapeCells) { if (-not $shapeIds.Add([string]$shapeCell.cellId)) { return $false } }
+    foreach ($shapeCell in $shapeCells) {
+        if (-not $shapeIds.Add([string]$shapeCell.cellId)) { return $false }
+        if ($PlanShapeAskedBackend.Length -gt 0 -and -not [string]::Equals([string]$shapeCell.backend, $PlanShapeAskedBackend, [StringComparison]::Ordinal)) { return $false }   # (r7, A6)
+    }
     for ($shapeAt = 0; $shapeAt -lt $shapeWalk.Length; $shapeAt++) {
         $shapeRound = [Math]::Floor($shapeAt / $shapeCells.Length) + 1
         $shapeK = $shapeAt % $shapeCells.Length
@@ -3489,6 +3528,8 @@ function Get-DvLegSetPlan {
     if ([int]$seam['holdBeforeStartMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdBeforeStartMs']) }   # offline seam: this caller suspended between the gate and the worker
     # r2 fix 2 (adversary 111b87c7 A3): asked again right before the worker is created, so a caller held past the end creates and opens no runspace
     if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }
+    # r7 (adversary 663fdb9b A5): the end wake every wait slice below also waits on (disposed once both waits are over)
+    New-DvLegSetPlanGateWake -Gate $gate
     # r2 (adversary dc761279 A3): the worker runspace OPENS asynchronously, and this caller waits for the open under the gate, as for the plan itself
     $worker = New-DvLegSetPlanHostWorker -ModulePath $script:LegSetPlanModuleFile -Arguments @{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate }
     $why = ''
@@ -3496,7 +3537,8 @@ function Get-DvLegSetPlan {
         $why = Test-DvLegSetPlanGate -Gate $gate
         $state = Get-DvLegSetPlanHostWorkerState -Worker $worker
         if ($why -or ($state -cne 'BeforeOpen' -and $state -cne 'Opening')) { break }
-        [Threading.Thread]::Sleep([Math]::Min(5, (Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $gate))))
+        # (r7, A5 sibling: the 5 ms open poll is a wait on the end wake, never a sleep a pause could carry past the end)
+        Wait-DvLegSetPlanGateSlice -Gate $gate -SliceWaitHandle $null -SliceMaxMs 5
     }
     # r5 (adversary f4231a8c A6): the open's result is judged against the gate as it is NOW, not as the last poll saw it: a runspace seen Broken (or Opened) after the end is the
     # gate's refusal, and the pipeline is never started then. A worker that did not open is stopped and counted before the typed line, as an abandoned one is.
@@ -3511,9 +3553,11 @@ function Get-DvLegSetPlan {
             $why = Test-DvLegSetPlanGate -Gate $gate
             if ($why -or $worker.async.IsCompleted) { break }
             # r1 fix 2 (adversary dfb7ac4f A3) and r2 (adversary dc761279 A6): a wait slice never runs past the nearer end (at most 50 ms, and 0 ms when under 1 ms is left)
-            [void]$worker.async.AsyncWaitHandle.WaitOne((Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $gate)))
+            # r7 (adversary 663fdb9b A5): and it also ends on the gate's end wake, so a pause between computing the slice and entering it cannot carry it past the end
+            Wait-DvLegSetPlanGateSlice -Gate $gate -SliceWaitHandle $worker.async.AsyncWaitHandle
         }
     }
+    $gate['wake'].Dispose()
     if (-not $why -and [int]$seam['holdAnswerMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdAnswerMs']) }   # offline seam: this caller suspended after the worker answered
     $answer = $null
     if (-not $why) { $answer = Complete-DvLegSetPlanHostWorker -Worker $worker }
@@ -3524,7 +3568,7 @@ function Get-DvLegSetPlan {
     # (r5, adversary 55a889bf A8: a plan is the planner's WHOLE object: legSet, card and clipId strings, repeats a whole number, plan and cells lists; plan = 42 or cells = $null
     # inside an envelope was taken as a plan)
     $shapeOk = ($null -ne $res -and @($answer.out).Count -eq 1 -and $null -ne $res.PSObject.Properties['plan'] -and $null -ne $res.PSObject.Properties['error'] -and
-        (($null -ne $res.plan -and $null -eq $res.error -and (Test-DvLegSetPlanShape -PlanShapeSeen $res.plan)) -or
+        (($null -ne $res.plan -and $null -eq $res.error -and (Test-DvLegSetPlanShape -PlanShapeSeen $res.plan -PlanShapeAskedRepeats $Repeats -PlanShapeAskedBackend $Backend)) -or
          ($null -eq $res.plan -and $res.error -is [string] -and $res.error.Length -gt 0)))
     # adversary dde0f984 A4 / dfb7ac4f A4: the gate is asked once more AFTER the answer was collected and the worker disposed, as the LAST step before the answer (or its error) is
     # given back, so an answer collected after the end is never used. (A caller suspended between this check and its own next statement is past any check a function can make.)

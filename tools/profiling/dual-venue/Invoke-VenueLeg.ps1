@@ -120,6 +120,12 @@ if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
 $setPlan = $null
 if ($PSCmdlet.ParameterSetName -eq 'Set') {
     if ($HealthOnly) { throw 'DVE_LEGSET_HEALTH_ONLY_REFUSED -HealthOnly probes one venue for one leg; run it with -LegSpec' }
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, from the runner's own folder, before any gate exists, and
+    # only on the set route; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner
+    # answers its typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
+    try {
+        Import-Module (Join-Path $here 'DvLegSetPlanHost.psm1') -DisableNameChecking -ErrorAction Stop
+    } catch { }
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was
     # abandoned at its cap ends this process at once (no VenueChain is loaded here yet, so Complete-VenueProcess cannot): the host would otherwise wait for the stuck read at exit
     try { $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -NotAfterUtc $null -ReadCapSec 120.0 -ReadDelayMs 0 -TestSeam $null }   # (r2 fix 2, adversary 111b87c7 A9: the bound explicit too)

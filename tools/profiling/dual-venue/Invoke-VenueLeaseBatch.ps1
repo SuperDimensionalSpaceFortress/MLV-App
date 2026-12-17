@@ -1829,6 +1829,12 @@ if ($legPlanMode) {
     }
 } elseif ($LegSet) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, beside the runner and from its folder, before the planner's
+    # gate exists; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner answers its
+    # typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
+    try {
+        Import-Module (Join-Path $here 'DvLegSetPlanHost.psm1') -DisableNameChecking -ErrorAction Stop
+    } catch { }
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2, batch sibling): the planner reads the set and its specs through the bounded read, under -DeadlineUtc and
     # the 120 s cap, so a stalled share never holds the batch past its deadline and no read starts after it. Either no-answer is this route's typed SPEC_READ_TIMEOUT (the
     # scalar route's code for a read the deadline or the cap ended: Get-ScalarLegShapeRefusal), before any claim or lease.
