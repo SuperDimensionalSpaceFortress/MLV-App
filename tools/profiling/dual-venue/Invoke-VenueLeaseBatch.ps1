@@ -2285,7 +2285,7 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         $ok = (Test-AgentWhyText $why "$endedTail|the batch job left without a normal end, or the wrapper exited") -or
             (Test-AgentWhyOwnGatedJob $why ' found ' "it $endedTail" $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'demoted', [StringComparison]::Ordinal)) {
-        $ok = (Test-AgentWhyText $why $gapTail) -or (Test-AgentWhyOwnGatedJob $why ' found ' "a $($gapTail -replace '\)s between', ')s gap between')" $Token $Rec $Line)
+        $ok = (Test-AgentWhyText $why $gapTail) -or (Test-AgentWhyOwnGatedJob $why ' found ' 'a (?<double_gap>[0-9]+(?:\.[0-9])?)s gap between successful renews > (?<int_stale>120)s' $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'remaining-short', [StringComparison]::Ordinal)) {
         $ok = (Test-AgentWhyText $why $shortTail) -or (Test-AgentWhyOwnGatedJob $why ' found ' $shortTail $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'job-stopped-lease-lost', [StringComparison]::Ordinal)) {
