@@ -929,7 +929,19 @@ function Get-VenueSupplementarySpecSkip {
     # r1 continuation (adversary A1 on 671d374b): `-cnotcontains` converted the backend to each element's type, so backends:[true] held 'cpu' (the validator's [string] reads "True").
     # r3 (adversary pass 5 A1 on 91cbc8d2): the r1 ordinal rule then refused what the validator binds (backends:["c" + U+00AD + "pu"] with cpu). The test is now the validator's
     # own function, DualVenueRunner.psm1 Test-DvLegSpecBackend (one function, never a copy), so the offer and the binding can never disagree.
-    if ($backends.Count -gt 0) {
+    # No backend to judge (no -Backend and no listed one) is no block for any backend, as before.
+    if (-not $b) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    $block = $null
+    if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
+    # r8 (pass 16 advisory A5): membership is judged for every backend, never only when the spec lists a truthy member: the `$backends.Count -gt 0` gate dropped falsy
+    # members first, so backends [false], [null], [] or no backends at all skipped the check the receipt binder (which lists nothing for each) applies; a scalar backends
+    # ("cpu") lists nothing there either (A3).
+    # r8 (adversary pass 16 A1 on cf9a7d16): membership needs the shared helper, and a missing helper throws. For a spec with NO supplementary block that throw made the leg
+    # census-eligible (Invoke-VenueChain.ps1 Test-ChainSuppCensusEligible fails closed), so ultra-magnus's claim was listed as an output of a Bachelor-only chain and a spec
+    # at that path ended the chain LEG_SPEC_IS_CHAIN_OUTPUT. Such a spec is a skip whatever membership says (membership only names the reason), so with no block a helper
+    # failure is the block's skip, NO_SUPPLEMENTARY_CRITERIA, as on base; with a block it still throws (the caller's typed SUPPLEMENTARY_ERROR).
+    $listed = $null
+    try {
         # r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no command of that name": a caller's
         # global function of the same name satisfied that test and answered for the validator's rule. The module-scope import is what the name resolves to here.
         if (-not $script:VenueDvMembershipImported) {
@@ -953,10 +965,9 @@ function Get-VenueSupplementarySpecSkip {
             }
             $script:VenueDvMembershipImported = $true
         }
-        if (-not (Test-DvLegSpecBackend -Spec $spec -Backend $b)) { return 'BACKEND_NOT_IN_SPEC' }
-    }
-    $block = $null
-    if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary -and $b) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
+        $listed = [bool](Test-DvLegSpecBackend -Spec $spec -Backend $b)
+    } catch { if ($null -ne $block) { throw } }
+    if ($false -eq $listed) { return 'BACKEND_NOT_IN_SPEC' }
     if ($null -eq $block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
     # r1 (adversary A3 on a08e84db): the block is a JSON LIST of criterion objects ([] is the informational list). null, a scalar, an object or a list holding a non-object
     # ([null]) is no criteria list: Test-DvCriteria drops the nulls and would grade such a leg informational, so it is never offered (and takes no claim or probe)

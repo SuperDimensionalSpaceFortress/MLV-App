@@ -254,6 +254,9 @@ function Test-DvLegSpecBackend {
     # "c" + U+00AD + "pu" bound a cpu receipt but was never offered. This is the validator's former inline test, unchanged; a plain foreach (no pipeline cmdlet).
     param($Spec, [AllowNull()][AllowEmptyString()][string]$Backend)
     if ($null -eq $Spec -or $null -eq $Spec.PSObject.Properties['backends']) { return $false }
+    # r8 (adversary pass 16 A3 on cf9a7d16): `backends` is a JSON ARRAY (the schema). @() made the scalar "backends": "cpu" a one-member list, so the planner, the offer and
+    # the receipt binder all bound cpu to a spec the schema refuses. A value that is not an array lists nothing (Get-DvLegSpecShapeRefusal refuses the spec itself).
+    if ($Spec.backends -isnot [array]) { return $false }
     # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r6 (adversary pass 13 A1 on 25daff76): a member is a backend only when it IS one string. [string] of a nested ["cpu"] read "cpu", so the
     # planner and the offer admitted a spec the leg preflight refuses BAD_BACKEND (the schema's items are enum strings).
     foreach ($e in @($Spec.backends)) { if ($e -is [string] -and $Backend -ceq $e) { return $true } }
@@ -3996,6 +3999,13 @@ function Get-DvLegSpecShapeRefusal {
             $shape = $(if ($null -eq $present.Value) { 'null' } elseif ($present.Value -is [array]) { 'an array' } else { "a $(Get-DvTypeName $present.Value)" })
             return "$container must be a single JSON object (it is $shape)"
         }
+    }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 16 A3 on cf9a7d16): `backends` is a JSON array of backend names (leg-spec.schema.json). Every reader wraps it
+    # in @() (the leg's default first backend and its -notin, the shared preflight, the lease batch's first backend, the planner), so "backends": "cpu" read as ["cpu"] and
+    # passed every check here. A present, non-null value that is not an array is refused here, for the leg and every preflight that calls this predicate.
+    $backendsProp = $Spec.PSObject.Properties['backends']
+    if ($null -ne $backendsProp -and $null -ne $backendsProp.Value -and $backendsProp.Value -isnot [array]) {
+        return "backends must be a JSON array of backend names (it is $(ConvertTo-Json -InputObject $backendsProp.Value -Compress -Depth 3))"
     }
     # DUAL-VENUE-RUNNER-BOOL-ARGS-STRICT-1: every generatorArgs switch is a JSON boolean (leg-spec.schema.json types each one boolean), refused here otherwise.
     # Invoke-VenueLeg reads most of them with a plain [bool] cast, which is true for ANY non-empty string: "disableLookAssist": "false" ran a Look-Assist-OFF leg,

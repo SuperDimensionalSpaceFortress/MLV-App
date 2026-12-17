@@ -123,6 +123,15 @@ param(
     [string]$QuietScript = '',
     [string]$LegScript = ''
 )
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 16 A2 on cf9a7d16): dot-sourced, this script's scope IS its caller's, so the $PSDefaultParameterValues reset below
+# cleared the caller's own table, and under a caller's ReadOnly table it was a terminating variable-write error before the mode's typed result (as were the preference
+# assignments next). A dot-sourced run is refused here, before any variable is assigned, as Invoke-VenueStageChain.ps1 refuses one (no cmdlet, so no caller default reaches
+# it). Run in process with `&`, the script's scope is its own: an AllScope (or AllScope and ReadOnly) caller table is shadowed there and the caller's table is untouched
+# (PowerShell 7.6.11, test_venue_chain_runner.py r8 p16 A2 controls).
+if ([string]::Equals([string]$MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) {
+    [Console]::Error.WriteLine("CHAIN_USAGE DOT_SOURCED Invoke-VenueChain.ps1 was dot-sourced, so its variables would be its caller's (the caller's `$PSDefaultParameterValues would be cleared); run it with & or pwsh -File; no probe or claim is taken")
+    exit 2
+}
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`, and with Stop it turns a
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read

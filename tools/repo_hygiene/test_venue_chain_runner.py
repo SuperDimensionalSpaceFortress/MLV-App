@@ -3775,6 +3775,130 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed for an offer nobody could judge")
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
 
+    def test_r8_p16_a1_a_leg_without_a_supplementary_block_needs_no_offer_helper_and_its_chain_runs(self) -> None:
+        """r8 (adversary pass 16 A1 on cf9a7d16): Get-VenueSupplementarySpecSkip judged membership (which needs the shared helper) before it looked for the leg's
+        supplementary block, so with a mixed-revision DualVenueRunner.psm1 that no longer exports Test-DvLegSpecBackend a leg with NO block threw; the census counts a throw
+        as "may be offered" and listed ultra-magnus's claim file as a chain output, so a leg spec sitting at that path ended a Bachelor-only chain LEG_SPEC_IS_CHAIN_OUTPUT
+        before CHAIN_START. The block is looked up first: no block is NO_SUPPLEMENTARY_CRITERIA without the helper, as on base. The adversary's input (the spec at
+        <ClaimDir>\\ultra-magnus.claim.json, criteria.supplementary {}), the helper-level reading with a stub sibling, and the control with the intact sibling."""
+        stub = "function Get-VenueStubOnly { 'stub' }\nExport-ModuleMember -Function Get-VenueStubOnly\n"
+        d = Path(tempfile.mkdtemp(prefix="p16a1-", dir=self.case))
+        for p in DV.glob("*.psm1"):
+            if p.name != "DualVenueRunner.psm1":
+                shutil.copy2(p, d / p.name)
+        (d / "DualVenueRunner.psm1").write_text(stub, encoding="utf-8")
+        texts = {"none": '{"backends":["cpu"],"criteria":{"supplementary":{}}}', "nocrit": '{"backends":["cpu"]}', "other": '{"backends":["cpu"],"criteria":{"supplementary":{"cuda":[]}}}'}
+        body = "".join(f"try {{ '{k}=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{v}') }} catch {{ '{k}=THREW ' + $_.Exception.Message }}\n" for k, v in texts.items())
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"Import-Module '{d / 'VenueChain.psm1'}' -Force -DisableNameChecking\n" + body],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual([l for l in r.stdout.splitlines() if "=" in l], [f"{k}=NO_SUPPLEMENTARY_CRITERIA" for k in texts], r.stdout + r.stderr)
+        for mutate in (True, False):
+            with self.subTest(helper_missing=mutate):
+                runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
+                if mutate:
+                    dvr = runner.parent / "DualVenueRunner.psm1"
+                    text = dvr.read_text(encoding="utf-8")
+                    anchor = "Export-ModuleMember -Function Test-DvOrdinalIn, Test-DvLegSpecBackend, "
+                    self.assertEqual(text.count(anchor), 1)
+                    dvr.write_text(text.replace(anchor, "Export-ModuleMember -Function Test-DvOrdinalIn, "), encoding="utf-8")
+                self.claims.mkdir(parents=True, exist_ok=True)
+                at_claim = self.claims / "ultra-magnus.claim.json"
+                at_claim.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "p16a1", "criteria": {"acceptance": {"cpu": []}, "supplementary": {}}}), encoding="utf-8")
+                rd = self.case / f"lane-P16A1-{int(mutate)}"
+                r = self.run_chain(rd, [at_claim], "-Backend", "cpu", runner=runner)
+                self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([(l, v) for l, v, _ in self.starts()], [("ultra-magnus.claim.json", "bachelor")], r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual([l["status"] for l in res["legs"]], ["RAN"])
+                self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "NO_SUPPLEMENTARY_CRITERIA")], res["supplementary"])
+                self.assertTrue(at_claim.exists(), "the judged spec at the ultra-magnus claim path was deleted")
+                self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [])
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+
+    def test_r8_p16_a2_a_dot_sourced_chain_is_refused_before_it_assigns_anything_and_an_ampersand_call_keeps_the_callers_table(self) -> None:
+        """r8 (adversary pass 16 A2 on cf9a7d16): dot-sourced, the chain's scope is its caller's, so `$PSDefaultParameterValues = @{}` cleared the caller's table, and under a
+        caller's AllScope,ReadOnly table it was a terminating variable-write error before -ClaimStatus printed anything. A dot-sourced run is refused CHAIN_USAGE DOT_SOURCED
+        (exit 2) before any assignment. Controls: run with `&`, an AllScope and an AllScope,ReadOnly caller table holding an unrelated default ('Select-Object:Skip' = 1)
+        is shadowed in the script's own scope: -ClaimStatus exits 0 and the caller's table still holds its entry (measured on PowerShell 7.6.11; the pass's claim that
+        AllScope alone lets `&` clear the caller's table does not reproduce)."""
+        claims = Path(tempfile.mkdtemp(prefix="p16a2-claims-", dir=self.case))
+        runner = "'" + str(RUNNER).replace("'", "''") + "'"
+        seed = "$PSDefaultParameterValues['Select-Object:Skip'] = 1; "
+        for opts in ("", "Set-Variable -Name PSDefaultParameterValues -Option AllScope; ", "Set-Variable -Name PSDefaultParameterValues -Option AllScope,ReadOnly; "):
+            for call in (".", "&"):
+                with self.subTest(opts=opts, call=call):
+                    cmd = (seed + opts + f"Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {{ [Console]::Out.WriteLine('EXIT_TABLE=' + $global:PSDefaultParameterValues.Count) }} | Out-Null; "
+                           f"try {{ {call} {runner} -ClaimStatus -Venue bachelor -ClaimDir '{claims}' }} catch {{ [Console]::Out.WriteLine('THREW ' + $_.Exception.Message) }}; "
+                           "[Console]::Out.WriteLine('AFTER_TABLE=' + $PSDefaultParameterValues.Count); exit $LASTEXITCODE")
+                    r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                       timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                    self.assertNotIn("THREW", r.stdout, r.stdout + r.stderr)
+                    self.assertNotIn("read-only or constant", r.stdout + r.stderr)
+                    if call == ".":
+                        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                        self.assertIn("CHAIN_USAGE DOT_SOURCED", r.stderr)
+                        self.assertNotIn("CLAIM_STATUS", r.stdout)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                        self.assertNotIn("DOT_SOURCED", r.stderr)
+                        self.assertIn("AFTER_TABLE=1", r.stdout, r.stdout + r.stderr)
+
+    def test_r8_p16_a3_a_scalar_backends_lists_nothing_and_is_refused_by_the_shape_predicate(self) -> None:
+        """r8 (adversary pass 16 A3 on cf9a7d16): Test-DvLegSpecBackend read `backends` through @(), so the scalar "backends": "cpu" (the schema's items live in an array)
+        listed cpu for the planner, the offer and the receipt binder, and Get-DvLegSpecShapeRefusal let it through to every @() reader (the leg, the shared preflight, the
+        lease batch). A value that is not an array lists nothing, and a present non-array is refused by the shape predicate. The adversary's input (the committed
+        m16-1243-display-fullscreen-s1.json with "backends": "cpu") against all three, and the unchanged spec as the control."""
+        spec = json.loads((DV / "legs" / "m16-1243-display-fullscreen-s1.json").read_text(encoding="utf-8"))
+        rows = []
+        for name, value in (("scalar", "cpu"), ("control", spec["backends"])):
+            s = {**spec, "backends": value, "criteria": {**spec.get("criteria", {}), "supplementary": {"cpu": []}}}
+            rows.append((name, json.dumps(s)))
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force -DisableNameChecking\nImport-Module '{MODULE}' -Force -DisableNameChecking\n"
+                  + "".join(f"$t = @'\n{t}\n'@\n$o = $t | ConvertFrom-Json\n'{n} member=' + [bool](Test-DvLegSpecBackend -Spec $o -Backend cpu) + ' offer=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText $t) + ' shape=' + [bool]([string](Get-DvLegSpecShapeRefusal -Spec $o) -like '*backends must be a JSON array*')\n" for n, t in rows))
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=300, stdin=subprocess.DEVNULL)
+        got = [l for l in r.stdout.splitlines() if " member=" in l]
+        self.assertEqual(got, ["scalar member=False offer=BACKEND_NOT_IN_SPEC shape=True", "control member=True offer= shape=False"], r.stdout + r.stderr)
+
+    def test_r8_p16_a3_membership_offer_and_shape_differential_over_generated_backends_values(self) -> None:
+        """r8 (adversary pass 16 A3 + advisory A5, rule 4): generated `backends` values (absent, scalars of every JSON type, lists of zero to two members drawn from strings,
+        a nested list, booleans, null and a number) for -Backend cpu and cuda, against an exact oracle: the spec lists the backend iff `backends` is a JSON array holding that
+        exact string; the offer (a spec carrying a supplementary block for the backend) is $null iff the spec lists it, else BACKEND_NOT_IN_SPEC (A5: [false], [null], [] and
+        no backends were offered); the shape predicate refuses `backends` iff it is present, not null and not an array."""
+        absent = object()
+        pool = ["cpu", "cuda", "CPU", " cpu", "", ["cpu"], True, False, None, 1]
+        values: list = [absent, "cpu", "cuda", "", True, 1, None, {"cpu": "cpu"}]
+        values += [[]] + [[a] for a in pool] + [[a, b] for a in pool for b in pool]
+        cases = []
+        for v in values:
+            for be in ("cpu", "cuda"):
+                spec = {"legId": "diff", "criteria": {"supplementary": {be: []}}}
+                if v is not absent:
+                    spec["backends"] = v
+                member = isinstance(v, list) and any(type(e) is str and e == be for e in v)
+                cases.append({"text": json.dumps(spec), "backend": be, "member": member, "offer": "" if member else "BACKEND_NOT_IN_SPEC",
+                              "shape": v is not absent and v is not None and not isinstance(v, list)})
+        case_file = self.case / "p16-diff-cases.json"
+        case_file.write_text(json.dumps([{"text": c["text"], "backend": c["backend"]} for c in cases]), encoding="utf-8")
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force -DisableNameChecking\nImport-Module '{MODULE}' -Force -DisableNameChecking\n"
+                  f"$cases = [IO.File]::ReadAllText('{case_file}') | ConvertFrom-Json\n"
+                  "$out = foreach ($c in $cases) { $o = $c.text | ConvertFrom-Json; [pscustomobject]@{ member = [bool](Test-DvLegSpecBackend -Spec $o -Backend $c.backend); "
+                  "offer = [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend $c.backend -SpecText $c.text); "
+                  "shape = [bool]([string](Get-DvLegSpecShapeRefusal -Spec $o) -like '*backends must be a JSON array*') } }\n"
+                  "'RESULT=' + (ConvertTo-Json -InputObject @($out) -Compress -Depth 3)\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=600, stdin=subprocess.DEVNULL)
+        line = [l for l in r.stdout.splitlines() if l.startswith("RESULT=")]
+        self.assertEqual(len(line), 1, r.stdout + r.stderr)
+        got = json.loads(line[0][len("RESULT="):])
+        self.assertEqual(len(got), len(cases))
+        self.assertGreater(len(cases), 200)
+        bad = [(c["text"], c["backend"], g, {k: c[k] for k in ("member", "offer", "shape")}) for c, g in zip(cases, got)
+               if (g["member"], g["offer"], g["shape"]) != (c["member"], c["offer"], c["shape"])]
+        self.assertEqual(bad, [], bad[:20])
+
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
         The chain also empties the table at entry, before any cmdlet runs; the lease batch keeps the caller's table (tests drive its seams through it, test_venue_lease_batch.py)."""
