@@ -463,6 +463,9 @@ if (-not $referenceFrameIsChild) {
                     '$Venue = ' = "'" + $Venue + "'"
                     '$AdmissionMode = ' = "'" + $childAdmission + "'"
                     '$GateProfileId = ' = "'" + $GateProfile + "'"
+                    # r13, adversary r11 pass-2 A5 on 15fb5be1: the genuine 'off' record with object.gpuPlaybackRecon and the RESULT line edited to 'on'
+                    # passed both checks above, so an 'on' request published the 'off' job; the job's own recon assignment is bound here too
+                    '$GpuPlaybackRecon = ' = "'" + $GpuPlaybackRecon + "'"
                     '$Seconds = ' = $Seconds.ToString([Globalization.CultureInfo]::InvariantCulture)
                     '$PresentedFrames = ' = $PresentedFrames.ToString([Globalization.CultureInfo]::InvariantCulture)
                 }
