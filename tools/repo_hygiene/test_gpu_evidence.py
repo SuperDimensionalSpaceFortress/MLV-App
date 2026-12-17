@@ -1590,13 +1590,14 @@ Add-Content "$PSScriptRoot/calls" $Id
                                                gate.digest(real_dir / 'request.json'), card, state=junc_state)
                 real_root = root / 'real-state-parent'
                 (real_root / 'state' / SHA / 'bachelor' / '1').mkdir(parents=True)
-                gate.publish(real_root / 'state' / SHA / 'bachelor' / '1' / 'request.json', plan)
+                real_req = real_root / 'state' / SHA / 'bachelor' / '1' / 'request.json'
+                gate.publish(real_req, plan)
                 r2 = subprocess.run(['cmd', '/c', 'mklink', '/J', str(root / 'state-link'), str(real_root)],
                                     capture_output=True, text=True)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
                 anc_req = root / 'state-link' / 'state' / SHA / 'bachelor' / '1' / 'request.json'
                 with self.assertRaisesRegex(ValueError, 'reparse point under state'):
-                    gate.check_bench_admission(anc_req, gate.digest(anc_req), card, state=root / 'state-link' / 'state')
+                    gate.check_bench_admission(anc_req, gate.digest(real_req), card, state=root / 'state-link' / 'state')
 
     def test_check_oracles_rejects_indented_fail(self):
         log = '\n'.join([
@@ -1650,3 +1651,32 @@ Add-Content "$PSScriptRoot/calls" $Id
                 gate.fixture(folder, dict(source=SHA, exe=HEX, dll=HEX, host='bachelor'))
             with self.assertRaisesRegex(ValueError, 'reparse point'):
                 gate.digest(mat)
+
+    def test_vectors_digest_and_ancestor_digest_reject_reparse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vec = root / 'vectors'
+            vec.mkdir()
+            ext = root / 'ext.bin'
+            ext.write_bytes(b'abc')
+            sym = vec / 'ext.bin'
+            try:
+                os.symlink(ext, sym)
+            except OSError:
+                sym.write_bytes(b'abc')
+                with unittest.mock.patch.object(Path, 'is_symlink', autospec=True,
+                                                side_effect=lambda self: self == sym):
+                    with self.assertRaisesRegex(ValueError, 'reparse point'):
+                        gate.vectors_digest(vec)
+            else:
+                with self.assertRaisesRegex(ValueError, 'reparse point'):
+                    gate.vectors_digest(vec)
+            if os.name == 'nt':
+                real_dir = root / 'real-bin'
+                real_dir.mkdir()
+                (real_dir / 'MLVApp.exe').write_bytes(b'exe')
+                r = subprocess.run(['cmd', '/c', 'mklink', '/J', str(root / 'bin-link'), str(real_dir)],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with self.assertRaisesRegex(ValueError, 'reparse point'):
+                    gate.digest(root / 'bin-link' / 'MLVApp.exe')

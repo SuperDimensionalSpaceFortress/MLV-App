@@ -17,10 +17,21 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def reject_reparse_ancestors(path, label='path'):
+    """Ensure path and all existing ancestors are real directories/files, not symlinks or junctions."""
+    abs_path = Path(os.path.abspath(path))
+    for ancestor in reversed((abs_path, *abs_path.parents)):
+        if ancestor == ancestor.parent:
+            continue
+        if ancestor.exists() or ancestor.is_symlink():
+            if ancestor.is_symlink() or (getattr(ancestor.lstat(), 'st_file_attributes', 0) & 0x400):
+                raise ValueError(f'reparse point under {label}: {ancestor}')
+    return abs_path
+
+
 def digest(path):
     p = Path(path)
-    if p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400):
-        raise ValueError('reparse point: ' + str(p))
+    reject_reparse_ancestors(p, label='digest')
     with p.open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
@@ -320,8 +331,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
 def read_tags_and_digest(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
     """Read tags and compute SHA-256 from one atomic in-memory read of a DNG."""
     p = Path(path)
-    if p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400):
-        raise ValueError('reparse point: ' + str(p))
+    reject_reparse_ancestors(p, label='dng')
     raw = p.read_bytes()
     return (
         read_tags(

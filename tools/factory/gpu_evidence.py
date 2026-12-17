@@ -17,10 +17,10 @@ import zlib
 from pathlib import Path
 
 if __package__:
-    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, require, saved_curve_check, verify_export
+    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
     from .gpu_fixture import recipe_for
 else:
-    from gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, require, saved_curve_check, verify_export
+    from gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
     from gpu_fixture import recipe_for
 
 HOSTS = ('ultra-magnus', 'bachelor')
@@ -244,13 +244,7 @@ def check_preview(rows, baseline):
 
 def _reject_reparse_point(root, target):
     """Ensure root, its ancestors, target, and every existing component under root are real directories/files, not junctions or symlinks."""
-    abs_root = Path(os.path.abspath(root))
-    for ancestor in reversed((abs_root, *abs_root.parents)):
-        if ancestor == ancestor.parent:
-            continue
-        if ancestor.exists() or ancestor.is_symlink():
-            if ancestor.is_symlink() or (getattr(ancestor.lstat(), 'st_file_attributes', 0) & 0x400):
-                raise ValueError('reparse point under state: ' + str(ancestor))
+    abs_root = reject_reparse_ancestors(root, label='state')
     resolved_root = abs_root.resolve()
     current = root
     for part in target.relative_to(root).parts:
@@ -267,9 +261,13 @@ def _reject_reparse_point(root, target):
 
 
 def vectors_digest(vectors):
-    root = Path(vectors).resolve(strict=True)
-    if not root.is_dir():
+    vroot = Path(vectors)
+    _reject_reparse_point(vroot, vroot)
+    if not vroot.is_dir():
         raise ValueError('vectors must be a directory')
+    for p in sorted(vroot.rglob('*')):
+        _reject_reparse_point(vroot, p)
+    root = vroot.resolve(strict=True)
     h = hashlib.sha256()
     files = sorted(p for p in root.rglob('*') if p.is_file())
     require(bool(files), 'empty vectors directory')
@@ -527,6 +525,7 @@ def build_identity(plan, folder, archive):
 
 
 def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
+    _reject_reparse_point(folder, folder / 'request.json')
     plan = json.loads((folder / 'request.json').read_text())
     binding = build_identity(plan, folder, archive.lower())
     require(digest(exe) == binding['exe'] and digest(dll) == binding['dll'], 'staged binary mismatch')
@@ -558,6 +557,11 @@ def mesh_identity(folder, binding, plan):
 
 def capture_mesh(folder, dll, harness, oracle, vectors):
     """Venue only. A failed or interrupted attempt keeps its files for reconciliation."""
+    _reject_reparse_point(folder, folder / 'request.json')
+    _reject_reparse_point(folder, folder / 'binding.json')
+    for p in (dll, harness, oracle):
+        reject_reparse_ancestors(p, label='mesh')
+    _reject_reparse_point(vectors, vectors)
     folder, dll, harness, oracle, vectors = (p.resolve(strict=True)
                                              for p in (folder, dll, harness, oracle, vectors))
     plan = json.loads((folder / 'request.json').read_text())
