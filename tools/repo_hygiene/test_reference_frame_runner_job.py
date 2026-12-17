@@ -646,7 +646,7 @@ class GeneratorTests(_GeneratorCase):
         # core.attributesFile, so a clean filter the global config names ran in DualVenueRunner's `hash-object` of the consent file and wrote a file. The
         # generator's own git environment reads NO attributes file: the in-tree ones from the empty tree (GIT_ATTR_SOURCE), never core.attributesFile or the
         # system attributes file, whatever the caller set. The block is run AS IT STANDS in the generator (between its markers), then the read the finding names,
-        # with a forward-slash path: git 2.56 for Windows selects no filter for the backslash path DualVenueRunner passes, so the generator alone shows nothing.
+        # with a relative path: git 2.56 for Windows selects no filter for the backslash path DualVenueRunner passes, so the generator alone shows nothing.
         # adversary pass-11 A3 on 34c6ac66, its own input: GIT_ATTR_SOURCE=HEAD (the r5 first fix) read a COMMITTED filter row the working copy omits, whose
         # driver the user config names, so the filter ran; the committed-row case pins it (its control reads the committed row the way that fix did).
         text = GENERATOR.read_text(encoding="utf-8")
@@ -681,7 +681,9 @@ class GeneratorTests(_GeneratorCase):
                 ("dirty-worktree-gitattributes", repo, False, {}, True, {}),
                 ("adversary-pass11-A3-committed-row", committed_repo, False, {}, False, {"GIT_ATTR_SOURCE": "HEAD"})):
             with self.subTest(label=label):
-                consent = str(target / consent_rel).replace("\\", "/")
+                # relative to the repository (-C): git 2.56 for Windows applies attributes to a relative path in every case here, but not always to an
+                # absolute one (with an attribute tree source, not even with forward slashes), so a relative path is the read that shows a filter
+                consent = consent_rel
                 script = self.tmp / f"attr-filter-read-{label}.ps1"
                 script.write_text("$ErrorActionPreference = 'Stop'\n" + block + f"\n& git -C {_q(str(target))} hash-object -- {_q(consent)}\nexit $LASTEXITCODE\n",
                                   encoding="utf-8")
