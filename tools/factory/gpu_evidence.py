@@ -15,10 +15,10 @@ import zlib
 from pathlib import Path
 
 if __package__:
-    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_tags, require, saved_curve_check, verify_export
+    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, require, saved_curve_check, verify_export
     from .gpu_fixture import recipe_for
 else:
-    from gpu_export_check import CLIP_HASH, check_tags, digest, read_tags, require, saved_curve_check, verify_export
+    from gpu_export_check import CLIP_HASH, check_tags, digest, read_tags_and_digest, require, saved_curve_check, verify_export
     from gpu_fixture import recipe_for
 
 HOSTS = ('ultra-magnus', 'bachelor')
@@ -152,9 +152,11 @@ def fixture(folder, binding, attempt=None):
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
         dng_dir = folder / name / 'input'
         dngs = sorted(dng_dir.glob('*.dng')) if dng_dir.is_dir() else []
-        require(len(dngs) == 16 and [digest(p) for p in dngs] == row['hashes'], 'files')
+        require(len(dngs) == 16, 'files')
         expected_comp = 1 if codec == 'uncompressed' else 7
-        disk_tags = [read_tags(p, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for p in dngs]
+        parsed_dngs = [read_tags_and_digest(p, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for p in dngs]
+        require([h for _, h in parsed_dngs] == row['hashes'], 'files')
+        disk_tags = [t for t, _ in parsed_dngs]
         if mode in ('saved', 'resume', 'fresh'):
             require(len(row['tags']) == 16 and disk_tags == [{int(k): tuple(v) for k, v in t.items()} for t in row['tags']],
                     'dng tags mismatch')
@@ -692,15 +694,18 @@ def plan_for(sha, paths, host, attempt=1):
     return dict(source=sha, host=host, attempt=attempt, cases=affected(paths))
 
 
-def publish(path, value):
+def publish(path, value, root=None):
+    check_root = root if root is not None else path.parent
+    _reject_reparse_point(check_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise ValueError('reparse point target: ' + str(path))
+    _reject_reparse_point(check_root, path)
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    _reject_reparse_point(check_root, tmp)
     if tmp.exists() or tmp.is_symlink():
         tmp.unlink()
     with tmp.open('xb') as stream:
         stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
+    _reject_reparse_point(check_root, path)
     os.replace(tmp, path)
 
 
@@ -743,7 +748,7 @@ def scan(state, repo, before, head):
                         with copy.open('xb') as stream:
                             stream.write(ref_bytes)
                     plan['reference_sha256'] = digest(copy)
-                publish(path, plan)
+                publish(path, plan, root=state)
     return affected(paths)
 
 
@@ -802,7 +807,7 @@ def prepare_retry(folder, plan, state=None):
             with target.open('xb') as stream:
                 stream.write(data)
     if not queued:
-        publish(request, following)
+        publish(request, following, root=state)
     return successor, following, queued
 
 
@@ -823,10 +828,10 @@ def work(state):
             # A queued retry can outlive the evidence that justified it. Reassess
             # all earlier attempts on this scan before handing out any new lease.
             if attempt > 1 and folder not in eligible_retries:
-                publish(folder / 'assessment.json', dict(status='held', reason='predecessor no longer retryable'))
+                publish(folder / 'assessment.json', dict(status='held', reason='predecessor no longer retryable'), root=state)
                 continue
             status, reason = decision(plan, folder)
-            publish(folder / 'assessment.json', dict(status=status, reason=reason))
+            publish(folder / 'assessment.json', dict(status=status, reason=reason), root=state)
             if status == 'verified':
                 continue
             if status == 'retry':
@@ -834,7 +839,7 @@ def work(state):
                     successor, following, queued = prepare_retry(folder, plan, state=state)
                 except (OSError, ValueError) as error:
                     status = 'repair'
-                    publish(folder / 'assessment.json', dict(status=status, reason=str(error)[:200]))
+                    publish(folder / 'assessment.json', dict(status=status, reason=str(error)[:200]), root=state)
                 else:
                     eligible_retries.add(successor)
                     if queued:
@@ -848,8 +853,8 @@ def work(state):
                                   plan=plan, folder=str(folder), role=role))
         except (OSError, ValueError, KeyError, TypeError) as error:
             try:
-                publish(folder / 'assessment.json', dict(status='reconcile', reason=str(error)[:200]))
-            except OSError:
+                publish(folder / 'assessment.json', dict(status='reconcile', reason=str(error)[:200]), root=state)
+            except (OSError, ValueError):
                 pass
             continue
     return cards

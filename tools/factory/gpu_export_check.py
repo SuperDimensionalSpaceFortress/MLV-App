@@ -1,5 +1,7 @@
 """Verify the measured export protocol. No clip access or rendering on the hub."""
+import contextlib
 import hashlib
+import io
 import math
 import os
 import re
@@ -41,9 +43,11 @@ def _read_u32_array(buf, kind, n, offset):
 
 def read_tags(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
     """Read the numeric IFD entries directly from a little-endian CinemaDNG."""
-    with path.open('rb') as f:
+    is_bytes = isinstance(path, (bytes, bytearray, memoryview))
+    ctx = contextlib.nullcontext(io.BytesIO(path)) if is_bytes else path.open('rb')
+    with ctx as f:
         buf = f.read(65536)
-        file_size = os.fstat(f.fileno()).st_size
+        file_size = len(path) if is_bytes else os.fstat(f.fileno()).st_size
         require(len(buf) >= 8 and buf[:4] == b'II*\x00', 'DNG byte order or header')
         table, = struct.unpack_from('<I', buf, 4)
         require(8 <= table and table + 2 <= len(buf), 'truncated DNG IFD')
@@ -306,6 +310,21 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     # liblj92 (src/mlv/liblj92/lj92.c:2009-2015) zero-pads the final partial byte; ITU-T T.81 uses 1-bits.
                     require(pad == 0 or pad == (1 << nbits) - 1, 'invalid lossless JPEG DNG strip')
     return tags
+
+
+def read_tags_and_digest(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
+    """Read tags and compute SHA-256 from one atomic in-memory read of a DNG."""
+    raw = Path(path).read_bytes()
+    return (
+        read_tags(
+            raw,
+            expected_compression=expected_compression,
+            expected_width=expected_width,
+            expected_height=expected_height,
+            expected_bps=expected_bps,
+        ),
+        hashlib.sha256(raw).hexdigest(),
+    )
 
 
 def expected_neutral(kelvin, tint):
