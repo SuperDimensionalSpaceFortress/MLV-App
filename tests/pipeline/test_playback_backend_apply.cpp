@@ -4569,6 +4569,39 @@ TEST(PlaybackBackendApply, ADllWithNoPendingWordStillSplitsByTheNoteCount)
     ASSERT_EQ(std::string("[recon:uncaptured 719 dropped=0][" LLRP_GPU_STAGE_PROBE_CREATE " 100 dropped=0]"), stageRecords());
 }
 
+// r6 (adversary 91a3d27e:A2): a channel whose released notes hold drops and no note (one lost note kept before the probe, and
+// a create that notes nothing) keeps its drops: one code-0 "recon:uncaptured" record carries them. r5's split and the base
+// emitter ran their per-note loops zero times and freed the buffer, so the sink heard of no loss of any note.
+TEST(PlaybackBackendApply, ADropOnlyChannelInTheProbeSplitStillReportsItsDrops)
+{
+    Scope scope;
+    SplitScope split;
+    llrpNoteReleasedCudaDropsForTesting(0, 1);
+    double ms = 0.0;
+    const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+    ASSERT_EQ(0, available);
+    ASSERT_EQ(std::string("[recon:uncaptured 0 dropped=1]"), stageRecords());
+}
+
+// The base emitter's sibling (91a3d27e:A2 siblings): the teardown drain of released notes that hold only drops emits one
+// code-0 record with them and counts it.
+TEST(PlaybackBackendApply, ADropOnlyChannelAtTheTeardownDrainStillReportsItsDrops)
+{
+    Scope scope;
+    const llrpGpuStageTelemetrySink_t previousSink = llrpGetGpuStageTelemetrySinkForTesting();
+    llrpNoteReleasedCudaErrorForTesting(-1, 0);
+    g_stageRecords.clear();
+    llrpSetGpuStageTelemetrySink(&recordingStageSink);
+    llrpNoteReleasedCudaDropsForTesting(0, 2);
+    const int emitted = llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(1000);
+    const std::string records = stageRecords();
+    llrpSetGpuStageTelemetrySink(previousSink);
+    llrpNoteReleasedCudaErrorForTesting(-1, 0);
+    g_stageRecords.clear();
+    ASSERT_EQ(1, emitted);
+    ASSERT_EQ(std::string("[recon:uncaptured 0 dropped=2]"), records);
+}
+
 // r5 pass 1 (adversary c32d2535:A4): the capture's GL identity and clip are a pair the process held at one instant. Clip A is
 // open with no GL surface; while the render worker's capture reads the (absent) GL identity, the GUI opens clip B. The loss
 // keeps no clip (unknown), never B with a GL identity B was never open under; before r5 it stored ";;3840x2160x12c".

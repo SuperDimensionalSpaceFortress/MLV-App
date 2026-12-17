@@ -3490,6 +3490,11 @@ static void llrawproc_gpu_stage_telemetry_emit(llrpGpuStageTelemetrySink_t sink,
         sink("recon:uncaptured", 0, -1.0, e->code, e->name, e->site, "orphan",
              i == 0 ? ev->orphans.dropped : 0, e->utc_ms);
     }
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r6 (adversary 91a3d27e:A2 sibling): drops with no surviving note (a drain that
+     * returned none, after takes emptied a ring that had overflowed) go out on one code-0 record, as a failed call's drops
+     * with no noted code do ("primary" below), never discarded with an empty buffer. */
+    if(ev->orphans.count == 0 && ev->orphans.dropped != 0)
+        sink("recon:uncaptured", 0, -1.0, 0, NULL, NULL, "orphan", ev->orphans.dropped, 0.0);
     if(emit_call)
     {
         if(ev->rc == 0)
@@ -3550,7 +3555,9 @@ static void llrawproc_gpu_stage_telemetry_take_leftovers(llrawprocGpuExportBacke
 static int llrawproc_gpu_stage_telemetry_emit_leftovers(llrpGpuStageTelemetrySink_t sink,
                                                         llrawprocGpuStageTelemetryEvent_t ev[2])
 {
-    const int emitted = ev[0].orphans.count + ev[1].orphans.count;
+    /* r6 (91a3d27e:A2 sibling): a drop-only channel is one record */
+    const int emitted = (ev[0].orphans.count != 0 ? ev[0].orphans.count : (ev[0].orphans.dropped != 0 ? 1 : 0))
+                      + (ev[1].orphans.count != 0 ? ev[1].orphans.count : (ev[1].orphans.dropped != 0 ? 1 : 0));
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[0], 0);
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[1], 0);
     return emitted;
@@ -3682,6 +3689,10 @@ static void llrawproc_gpu_stage_telemetry_emit_checked(llrpGpuStageTelemetrySink
         for(i = 0; i < ev[channel].probe_own_from && i < n->count; ++i)
             sink("recon:uncaptured", 0, -1.0, n->notes[i].code, n->notes[i].name, n->notes[i].site, "orphan",
                  i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+        /* r6 (adversary 91a3d27e:A2): drops with no surviving note on the channel go out on one code-0 older record (no note
+         * proves them the probe's), never discarded with the empty share */
+        if(n->count == 0 && n->dropped != 0)
+            sink("recon:uncaptured", 0, -1.0, 0, NULL, NULL, "orphan", n->dropped, 0.0);
     }
     for(channel = 0; channel < 2; ++channel)
     {
