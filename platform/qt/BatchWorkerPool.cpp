@@ -335,7 +335,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
             },
             spent );
     };
-    return censusOrLost( [&]() { return takeCensus( read, hold, spent, child.owedPids ); }, child.censusLost );
+    return censusOf( read, hold, spent, child.owedPids, child.censusLost );
 #else
     Q_UNUSED( child );
     Q_UNUSED( spent );

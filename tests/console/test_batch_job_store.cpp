@@ -1762,6 +1762,126 @@ TEST(BatchWorkerPool, APidCheckWhoseKeepEndsAfterTheWaitIsNotDecided)
     ASSERT_EQ(1, closed);
 }
 
+namespace {
+/* r10, adversary cb701453 A1: trackMembers' hold captures three values (24 bytes), so turning it into a std::function
+ * allocates in libstdc++. This hold's copy throws std::bad_alloc the way that allocation can, once. */
+struct HoldWhoseCopyThrows
+{
+    int *copies;
+    explicit HoldWhoseCopyThrows(int *c) : copies(c) {}
+    HoldWhoseCopyThrows(const HoldWhoseCopyThrows &other) : copies(other.copies) { ++*copies; throw std::bad_alloc(); }
+    bool operator()(quint32) const { return true; }
+};
+/* the read sibling: a read whose copy throws, listing worker 8000 and encoder 9000 whole */
+struct ReadWhoseCopyThrows
+{
+    int *copies;
+    explicit ReadWhoseCopyThrows(int *c) : copies(c) {}
+    ReadWhoseCopyThrows(const ReadWhoseCopyThrows &other) : copies(other.copies) { ++*copies; throw std::bad_alloc(); }
+    BatchWorkerPool::CensusRead operator()(quint32, QVector<quint32> &pids, quint32 &assigned) const
+    {
+        pids << 8000u << 9000u;
+        assigned = 2;
+        return BatchWorkerPool::CensusRead::Whole;
+    }
+};
+} // namespace
+
+/* r10, adversary cb701453 A1 (the json's input): a paused job runs worker 8000 and encoder 9000, and only the allocation
+ * that turns the census's hold into a std::function throws std::bad_alloc. Nothing has been read, so nothing may be lost:
+ * the census hands read and hold to takeCensus by reference (a std::function made from a std::reference_wrapper never
+ * throws), never copies either, and ends whole with both decided. Both processes then end, the next census lists nothing
+ * whole, and the tree is gone, so the slot is freed. The read sibling: a read whose copy throws, the same. */
+TEST(BatchWorkerPool, ACensusWhoseSetupFailsOnceDoesNotLoseTheTree)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    const auto nothingListed = [](quint32, QVector<quint32> &, quint32 &assigned) { assigned = 0; return R::Whole; };
+    for (int sibling = 0; sibling < 2; ++sibling)
+    {
+        int copies = 0;
+        bool censusLost = false;
+        QVector<quint32> owed;
+        bool threw = false;
+        bool whole = false;
+        try
+        {
+            if (sibling == 0)
+                whole = BatchWorkerPool::censusOf(
+                    [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 8000u << 9000u; assigned = 2; return R::Whole; },
+                    HoldWhoseCopyThrows(&copies), never, owed, censusLost);
+            else
+                whole = BatchWorkerPool::censusOf(ReadWhoseCopyThrows(&copies), [](quint32) { return true; }, never, owed,
+                                                  censusLost);
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+        ASSERT_TRUE(!threw);
+        ASSERT_EQ(0, copies);
+        ASSERT_TRUE(whole);
+        ASSERT_TRUE(!censusLost);
+        ASSERT_TRUE(owed.isEmpty());
+        ASSERT_TRUE(BatchWorkerPool::censusOf(nothingListed, [](quint32) { return true; }, never, owed, censusLost));
+        ASSERT_TRUE(BatchWorkerPool::treeGone(censusLost, !owed.isEmpty(), false, QVector<void*>(), never));
+    }
+}
+
+/* r10, adversary cb701453 A1 (the class): nothing the census records after its read allocates, so an allocation that fails
+ * once fails a read that is asked again (before anything is read), never a census that may have dropped a listed pid.
+ * Every attempt gives owed (a late read's hand-over), the union and the undecided room for every pid it may hold, before it
+ * asks spent() and reads: seen from the read (owed's own room), from each hold (owed is then the union) and after the
+ * census (owed is then the undecided). Swept over 0, 1 and 3 pids owed before, Whole reads of 1, 2 and 64 pids and a Short
+ * read of 64 of 100 assigned, and holds that decide every pid, none, or every other one. owed ends exactly as the oracle
+ * says: the undecided, the owed first, then what was listed, without repeats. */
+TEST(BatchWorkerPool, TheCensusRecordsNothingAfterItsReadThatCouldAllocate)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    int points = 0;
+    for (int before : { 0, 1, 3 })
+        for (int n : { 1, 2, 64, 100 })
+            for (int decide : { 0, 1, 2 })
+            {
+                const auto decides = [decide](quint32 pid) { return decide == 0 || (decide == 2 && (pid / 4u) % 2u == 0u); };
+                QVector<quint32> owed;
+                QVector<quint32> expected;
+                for (int i = 0; i < before; ++i)
+                {
+                    const quint32 pid = quint32(7000 + 4 * i);
+                    owed << pid;
+                    if (!decides(pid)) expected << pid;
+                }
+                for (int i = 0; i < n; ++i)
+                {
+                    const quint32 pid = quint32(9000 + 4 * i);
+                    if (!decides(pid) && !expected.contains(pid)) expected << pid;
+                }
+                qsizetype need = 0;
+                int roomless = 0;
+                BatchWorkerPool::takeCensus(
+                    [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+                        need = owed.size() + qsizetype(capacity);
+                        if (owed.capacity() < need) ++roomless;
+                        assigned = quint32(n);
+                        const quint32 m = qMin<quint32>(capacity, quint32(n));
+                        for (quint32 i = 0; i < m; ++i) pids << quint32(9000 + 4 * i);
+                        return m < quint32(n) ? R::Short : R::Whole;
+                    },
+                    [&](quint32 pid) {
+                        if (owed.capacity() < need) ++roomless;
+                        return decides(pid);
+                    },
+                    never, owed);
+                if (owed.capacity() < need) ++roomless;
+                ASSERT_EQ(0, roomless);
+                ASSERT_TRUE(owed == expected);
+                ++points;
+            }
+    ASSERT_EQ(3 * 4 * 3, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles

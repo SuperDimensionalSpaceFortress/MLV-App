@@ -94,6 +94,14 @@ public:
             return false;
         }
     }
+    /* r10 (adversary cb701453 A1): one census of a tree (trackMembers): takeCensus over read and hold, through
+     * censusOrLost (public for tests). */
+    template <typename Read, typename Hold>
+    static bool censusOf( const Read &read, const Hold &hold, const std::function<bool()> &spent, QVector<quint32> &owed,
+                          bool &censusLost )
+    {
+        return censusOrLost( [&]() { return takeCensus( read, hold, spent, owed ); }, censusLost );
+    }
     /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
      * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold
