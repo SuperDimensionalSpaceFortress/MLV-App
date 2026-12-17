@@ -8308,32 +8308,36 @@ exit 0
         slice is computed is swept 0.25 .. 200 ms (fake stopwatch) for both waits (at most 50 ms and 5 ms), and at each point the end either passed during the pause before
         the wait (the gate's end wake already fired) or did not. Fired: the slice returns at once, whatever its length; not fired: it waits its slice. The wake is armed at
         the room left (a fake 30 ms: not fired at once, fired by 400 ms). Class guard: both waits of Get-DvLegSetPlan go through the slice, no sleep and no bare wait."""
-        rooms = [0.25, 1.0, 5.0, 20.0, 49.0, 200.0]
+        # r7 fix 2 (pass 12, 5034ba9b A3): the wake is now re-armed at the start of EVERY slice from the gate's due time, so "the end passed during the pause" is made by the
+        # offline seam holdSliceMs (a pause between computing the slice and entering its wait), on a fake stopwatch whose room stays R: the wake fires R ms after arming.
+        rows_in = [(r, h) for r in (20.0, 49.0) for h in (0, 10, r + 15.0, r + 60.0)] + [(5.0, 0), (5.0, 40.0), (200.0, 0)]
         script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
                   "& (Get-Module DualVenueRunner) {\n"
                   "  function New-R7Gate([double]$room) { $g = New-DvLegSetPlanGate -NotAfterUtc $null -CapSec 120 -LegSetPath 'x' -Seam @{}\n"
                   "    $g['sw'] = [pscustomobject]@{ Elapsed = [TimeSpan]::FromTicks([long](([double]$g['capMs'] - $room) * 10000)) }; $g }\n"
-                  "  $warm = New-R7Gate 5.0; $warm['wake'] = [Threading.CancellationTokenSource]::new(); $warm['wake'].Cancel()   # (one untimed call first: the cold one compiles)\n"
+                  "  $warm = New-R7Gate 5.0   # (one untimed call first: the cold one compiles)\n"
                   "  Wait-DvLegSetPlanGateSlice -Gate $warm -SliceWaitHandle ([Threading.ManualResetEvent]::new($false)) -SliceMaxMs 5\n"
-                  "  $out = foreach ($max in @(50, 5)) { foreach ($room in @(" + ", ".join(repr(r) for r in rooms) + ")) { foreach ($fired in @($true, $false)) {\n"
-                  "    $g = New-R7Gate $room; $w = [Threading.CancellationTokenSource]::new(); if ($fired) { $w.Cancel() }; $g['wake'] = $w\n"
+                  "  $out = foreach ($max in @(50, 5)) { foreach ($r in @(" + ", ".join(f"@({r!r}, {h!r})" for r, h in rows_in) + ")) {\n"
+                  "    $g = New-R7Gate $r[0]; $g['seam']['holdSliceMs'] = [int]$r[1]\n"
                   "    $h = [Threading.ManualResetEvent]::new($false); $t = [Diagnostics.Stopwatch]::StartNew()\n"
                   "    Wait-DvLegSetPlanGateSlice -Gate $g -SliceWaitHandle $h -SliceMaxMs $max\n"
-                  "    [ordered]@{ max = $max; room = $room; fired = $fired; ms = $t.Elapsed.TotalMilliseconds } } } }\n"
+                  "    [ordered]@{ max = $max; room = $r[0]; hold = $r[1]; ms = $t.Elapsed.TotalMilliseconds } } }\n"
                   "  $a = New-R7Gate 30.0; New-DvLegSetPlanGateWake -Gate $a; $armedAtOnce = $a['wake'].IsCancellationRequested; [Threading.Thread]::Sleep(400)\n"
                   "  [ordered]@{ rows = @($out); armedAtOnce = $armedAtOnce; firedBy400 = $a['wake'].IsCancellationRequested } | ConvertTo-Json -Compress -Depth 4 }")
         proc = run_pwsh(["-Command", script], timeout=120)
         got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("{") else {}
         rows = got.get("rows", [])
-        self.assertEqual(len(rows), 2 * len(rooms) * 2, proc.stdout + proc.stderr)
+        self.assertEqual(len(rows), 2 * len(rows_in), proc.stdout + proc.stderr)
         for row in rows:
-            with self.subTest(max=row["max"], room=row["room"], fired=row["fired"]):
-                slice_ms = min(int(row["max"]), int(row["room"])) if row["room"] >= 1 else 0
-                if row["fired"]:
-                    self.assertLess(float(row["ms"]), 20.0, row)
-                elif slice_ms >= 20:
+            with self.subTest(max=row["max"], room=row["room"], hold=row["hold"]):
+                slice_ms = min(int(row["max"]), int(row["room"]))
+                if row["hold"] >= row["room"] + 10 and slice_ms >= 40:
+                    # the end passed during the pause: the wait returns at once, never a whole slice after the pause (the margin covers one 15.6 ms timer tick of the sleep)
+                    self.assertLess(float(row["ms"]), float(row["hold"]) + slice_ms - 10.0, row)
+                elif row["hold"] == 0 and slice_ms >= 20:
                     self.assertGreaterEqual(float(row["ms"]), slice_ms - 16.0, row)
         self.assertEqual((got.get("armedAtOnce"), got.get("firedBy400")), (False, True), got)
+        self.assertIn("'holdSliceMs'", (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8").split("$script:LegSetPlanSeamMsKeys = @(", 1)[1].split(")", 1)[0])
         runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         plan = runner[runner.index("function Get-DvLegSetPlan {"):]
         plan = "\n".join(l for l in plan[:plan.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
@@ -8411,6 +8415,81 @@ exit 0
         self.assertTrue(msg.startswith("DVE_LEGSET_INVALID ") and "leg-set name" in msg, msg)
         leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         self.assertIn("[ValidatePattern('\\A[a-z0-9][a-z0-9-]{1,62}\\z')][string]$LegSet", leg)
+
+    # r7 fix 2 (adversary pass 12, 5034ba9b A3-A6, A9, A10): each row below is RED on 5034ba9b9.
+    def test_legset_planner_r7b_a3_the_wake_is_due_at_the_looks_end_not_at_its_arming_sweep(self) -> None:
+        """TIMING_SWEEP. RED on 5034ba9b9 (adversary 5034ba9b A3: the room was sampled (900 ms at t=100) and handed to the timer at its ARMING (t=700), so the wake was due at
+        t=1600 and a slice entered at t=999 ran to 1019). The wake is due at the look's own stopwatch read plus the room it saw, and the timer gets that due time less a
+        stopwatch read taken right before arming. Fake stopwatch: the look at 100 ms of a 1000 ms cap; the arming read swept 100 .. 1100 ms: the wake fires by the due time
+        (each point waits at most 400 ms of real time), and an arming read at or past the end cancels at once."""
+        arms = [100.0, 600.0, 900.0, 960.0, 999.0, 1000.0, 1100.0]
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R5_FAKE_SW +
+                  "  $out = foreach ($arm in @(" + ", ".join(repr(a) for a in arms) + ")) {\n"
+                  "    $g = New-DvLegSetPlanGate -NotAfterUtc $null -CapSec 1 -LegSetPath 'x' -Seam @{}; $g['sw'] = New-R5FakeSw @(100.0, $arm, ($arm + 0.1))\n"
+                  "    $t = [Diagnostics.Stopwatch]::StartNew(); New-DvLegSetPlanGateWake -Gate $g\n"
+                  "    $fired = $g['wake'].Token.WaitHandle.WaitOne(400); [ordered]@{ arm = $arm; fired = $fired; ms = $t.Elapsed.TotalMilliseconds } }\n"
+                  "  ConvertTo-Json -InputObject @($out) -Compress }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        got = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip().startswith("[") else []
+        self.assertEqual(len(got), len(arms), proc.stdout + proc.stderr)
+        for row in got:
+            with self.subTest(arm=row["arm"]):
+                due_in = max(0.0, 1000.0 - row["arm"])
+                if due_in <= 300.0:
+                    self.assertTrue(row["fired"], row)
+                    self.assertLess(float(row["ms"]), due_in + 60.0, row)
+                elif due_in >= 600.0:
+                    self.assertFalse(row["fired"], row)
+
+    def test_legset_planner_r7b_a4_the_gate_is_asked_after_the_wake_is_armed_and_before_the_worker(self) -> None:
+        """RED on 5034ba9b9 (adversary 5034ba9b A4: the gate was asked, THEN the wake's own look latched TIMEOUT, and the worker was still created and opened). The last gate
+        check before New-DvLegSetPlanHostWorker comes after the wake is armed."""
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        plan = runner[runner.index("function Get-DvLegSetPlan {"):]
+        plan = "\n".join(l for l in plan[:plan.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
+        arm, worker = plan.index("New-DvLegSetPlanGateWake -Gate $gate"), plan.index("New-DvLegSetPlanHostWorker")
+        self.assertLess(arm, worker)
+        self.assertIn("if (Test-DvLegSetPlanGate -Gate $gate)", plan[arm:worker])
+
+    def test_legset_planner_r7b_a5_a_plan_of_another_set_never_crosses_the_worker_boundary(self) -> None:
+        """RED on 5034ba9b9 (adversary 5034ba9b A5: a coherent plan of ANOTHER committed set, with the requested repeats and backend, came back as the plan of the requested
+        one). The core names the set file it read (setPath) and only a plan naming the requested set's own path crosses. Control: the stock set plans."""
+        dv = self.mutated_runner([])
+        mod = str(dv / "DualVenueRunner.psm1").replace("'", "''")
+        other = str(dv / "legsets" / "hfr-conform.json").replace("'", "''")
+        script = (host_preload(dv) + f"Import-Module '{mod}' -Force\n"
+                  f"$real = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 60\n"
+                  "$fake = $real | Select-Object *; $fake.setPath = '" + other + "'\n"
+                  "$m = Get-Module DualVenueRunner\n"
+                  "& $m { param($p, $want) Test-DvLegSetPlanShape -PlanShapeSeen $p -PlanShapeAskedRepeats 1 -PlanShapeAskedBackend 'cpu' -PlanShapeAskedSetPath $want } $fake "
+                  f"'{dv / 'legsets' / 'display-matrix.json'}'\n"
+                  "& $m { param($p, $want) Test-DvLegSetPlanShape -PlanShapeSeen $p -PlanShapeAskedRepeats 1 -PlanShapeAskedBackend 'cpu' -PlanShapeAskedSetPath $want } $real "
+                  f"'{dv / 'legsets' / 'display-matrix.json'}'\n")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        self.assertEqual(proc.stdout.split(), ["False", "True"], proc.stdout + proc.stderr)
+
+    def test_legset_planner_r7b_a6_a10_the_core_and_the_check_agree_on_spellings_and_every_seam_is_checked(self) -> None:
+        """RED on 5034ba9b9 (adversary 5034ba9b A6: -Backend 'c<U+00AD>pu' bound and the core kept the cpu cells (-ceq ignores the soft hyphen), but the ordinal reply check refused
+        the plan as malformed; A10: -TestSeam @{ Keys = 'Keys'; metadataDelayMs = '-1' } copied only the Keys entry ($TestSeam.Keys read the entry, not the key list), so the
+        bad delay was never checked; A9 (the base's own): legSet = ["display-matrix"] became the string display-matrix and was planned)."""
+        dv = self.mutated_runner([])
+        _, soft, _ = self.planner_outcome(dv, "-ReadCapSec 60", prelude="")
+        self.assertTrue(soft.startswith("planned 6 "), soft)
+        script = (host_preload(dv) + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend ('c' + [char]0x00AD + 'pu') -ReadCapSec 60; 'planned ' + @($p.plan).Count }} catch {{ $_.Exception.Message }}\n"
+                  f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -TestSeam @{{ Keys = 'Keys'; metadataDelayMs = '-1' }}; 'planned ' + @($p.plan).Count }} catch {{ $_.Exception.Message }}\n")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        lines = proc.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2, proc.stdout + proc.stderr)
+        self.assertEqual(lines[0], "planned 6", proc.stdout + proc.stderr)
+        self.assertTrue(lines[1].startswith("DVE_LEGSET_USAGE ") and "metadataDelayMs" in lines[1], proc.stdout + proc.stderr)
+        setf = dv / "legsets" / "display-matrix.json"
+        doc = json.loads(setf.read_text(encoding="utf-8"))
+        doc["legSet"] = ["display-matrix"]
+        setf.write_text(json.dumps(doc), encoding="utf-8")
+        _, msg, _ = self.planner_outcome(dv, "")
+        self.assertTrue(msg.startswith("DVE_LEGSET_INVALID ") and "leg-set name" in msg, msg)
 
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
