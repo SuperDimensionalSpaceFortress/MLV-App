@@ -475,6 +475,7 @@ HEADERS += MainWindow.h \
     PreviewEvidenceDeadline.h \
     PreviewEvidenceStretch.h \
     PreviewEvidenceIndexBinding.h \
+    PreviewEvidenceClipHeader.h \
     GpuWindowViewerInput.h \
     GpuWindowViewerInputForwarder.h \
     ViewerDoubleClickPolicy.h \

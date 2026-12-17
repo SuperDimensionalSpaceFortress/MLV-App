@@ -521,8 +521,9 @@ class AppWiringContractTests(unittest.TestCase):
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         # the call (whose drain after the acquire can block for good) runs on its own detached thread; this thread waits
         # for its answer at most the bound, in fact
-        worker = finish.index("std::thread( [answer, backendInfoMutexWaitMs]() {")
-        call = finish.index("llrpGpuPlaybackReconGetBackendInfoWithin( &answer->info, backendInfoMutexWaitMs )")
+        # r8 (adversary fc79fa4d pass-2 A15): the worker's read runs on the session's own start and bound
+        worker = finish.index("std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {")
+        call = finish.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, backendInfoStartedAtNs,")
         detach = finish.index("} ).detach();")
         # r6 (A17): the wait is on an absolute deadline, and the verdict reads the reader's own stamp
         wait = finish.index("answered.wait_until( backendInfoDeadline ) == std::future_status::ready")
@@ -955,6 +956,198 @@ class AppWiringContractTests(unittest.TestCase):
         header = (ROOT / "src" / "mlv" / "video_mlv.h").read_text(encoding="utf-8")
         self.assertIn("int getMlvVideoFrameHeaderBytes(mlvObject_t * video, uint64_t frameIndex, uint8_t header[32]);",
                       header)
+
+    # r8 (adversary fc79fa4d pass-2 A4): the app's digest size comes from the opened clip object, whose RAWI and RAWC a
+    # .MAPP sidecar or a RAWC block after the first VIDF can supply; the producer reads the file's first blocks
+    # (gpu_preview_matrix.read_clip_header). platform/qt/PreviewEvidenceClipHeader.h is the producer's rule over the same
+    # bytes; tests/console/preview_evidence_clip_header_oracle.cpp runs it on generated header files, and every answer must
+    # be read_clip_header's own. The generated files are named c<k>.bin: both readers take bytes and never look at a name.
+    _A4P2_RAWC = ((0, 0, 0, 0), (1, 0, 1, 0), (3, 0, 5, 0), (5, 0, 4, 0), (1, 2, 1, 0), (3, 0, 1, 0), (1, 0, 3, 0),
+                  (4, 0, 5, 0), (2, 3, 4, 1), (0, 0, 2, 0), (7, 0, 3, 0), (255, 255, 255, 255))
+    _A4P2_DIMS = ((1920, 1080), (1736, 976), (3072, 1290), (64, 36), (60, 24), (2, 2), (1, 5), (0, 0), (65535, 3))
+
+    @staticmethod
+    def _a4p2_block(kind: bytes, size: int, body: dict[int, bytes] | None = None, length: int | None = None) -> bytes:
+        import struct
+        raw = bytearray(max(16, size if length is None else length))
+        raw[0:4] = kind
+        struct.pack_into("<I", raw, 4, size & 0xFFFFFFFF)
+        for at, value in (body or {}).items():
+            if at + len(value) <= len(raw):
+                raw[at:at + len(value)] = value
+        return bytes(raw)
+
+    def _a4p2_case(self, rng) -> bytes:
+        import struct
+        mlvi_size = rng.choice((52, 52, 52, 16, 8, 1 << 21))
+        data = bytearray(self._a4p2_block(b"MLVI" if rng.random() > 0.04 else b"MLVX", mlvi_size,
+                                          length=52 if mlvi_size > 52 or mlvi_size < 16 else mlvi_size))
+        for _ in range(rng.randint(0, 6)):
+            pick = rng.random()
+            size = rng.choice((180, 180, 32, 40, 16, 20, 12, 1 << 22)) if pick < 0.9 else rng.randint(0, 300)
+            if pick < 0.3:
+                w, h = rng.choice(self._A4P2_DIMS)
+                data += self._a4p2_block(b"RAWI", size, {16: struct.pack("<HH", w, h)},
+                                         length=min(size, 180) if 16 <= size else 16)
+            elif pick < 0.6:
+                bx, sx, by, sy = rng.choice(self._A4P2_RAWC)
+                data += self._a4p2_block(b"RAWC", size, {24: bytes((bx, sx, by, sy))},
+                                         length=min(size, 180) if 16 <= size else 16)
+            elif pick < 0.75:
+                data += self._a4p2_block(b"VIDF", size, length=min(size, 64) if 16 <= size else 16)
+            else:
+                data += self._a4p2_block(rng.choice((b"EXPO", b"IDNT", b"LENS", b"NULL")), size,
+                                         length=min(size, 64) if 16 <= size else 16)
+        if rng.random() < 0.15 and len(data) > 1:
+            data = data[:rng.randint(0, len(data) - 1)]   # a short read: the file ends inside a block
+        return bytes(data)
+
+    def _a4p2_files(self, tmp: Path) -> list[tuple[Path, bytes]]:
+        import random
+        rng = random.Random(20261217)
+        files = []
+        for k in range(520):
+            data = self._a4p2_case(rng)
+            files.append((tmp / f"c{k}.bin", data))
+        # the adversary's two inputs: a sidecar-shaped object RAWC (1/1) over a file whose first RAWC is 5x4 (aspect 4/5),
+        # and the same file with RAWC 1/1 after the first VIDF
+        for k, tail in ((900, b""), (901, self._a4p2_block(b"RAWC", 32, {24: bytes((1, 0, 1, 0))}))):
+            data = (self._a4p2_block(b"MLVI", 52) + self._a4p2_block(b"RAWI", 180, {16: (1920).to_bytes(2, "little")
+                                                                                       + (1080).to_bytes(2, "little")})
+                    + self._a4p2_block(b"RAWC", 32, {24: bytes((5, 0, 4, 0))}) + self._a4p2_block(b"VIDF", 64) + tail)
+            files.append((tmp / f"c{k}.bin", data))
+        for path, data in files:
+            path.write_bytes(data)
+        return files
+
+    @staticmethod
+    def _a4p2_producer(path: Path) -> str:
+        try:
+            got = gpm.read_clip_header(path)
+        except gpm.Refusal as exc:
+            return f"REFUSED {exc.code}"
+        return f"SIZE {got['display_width']} {got['display_height']}"
+
+    def test_r8_a4p2_the_app_reads_the_clip_file_header_as_the_producer_does(self):
+        import shutil
+        compiler = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+        if not compiler:
+            self.skipTest("SKIP no C++ compiler on PATH")
+        source = ROOT / "tests" / "console" / "preview_evidence_clip_header_oracle.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "preview_evidence_clip_header_oracle.exe")
+            build = subprocess.run([compiler, "-std=c++17", "-O0", "-o", exe, str(source)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            gen = Path(tmp) / "gen"
+            gen.mkdir()
+            files = self._a4p2_files(gen)
+            app = []
+            for at in range(0, len(files), 64):   # batches: the command line stays far below the Windows limit
+                run = subprocess.run([exe, *[str(p) for p, _ in files[at:at + 64]]], capture_output=True, text=True,
+                                     timeout=60)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                app += run.stdout.splitlines()
+            producer = [self._a4p2_producer(p) for p, _ in files]
+        self.assertEqual(len(app), len(files))
+        disagree = [(p.name, a, b) for (p, _), a, b in zip(files, app, producer) if a != b]
+        self.assertEqual(disagree, [])
+        # the generator reaches every answer class, so agreement is not agreement on one path
+        kinds = {line.split()[0] + (" " + line.split()[1] if line.startswith("REFUSED") else "") for line in producer}
+        self.assertTrue({"SIZE", "REFUSED BAD_CLIP", "REFUSED BAD_ASPECT"} <= kinds, kinds)
+        self.assertGreater(sum(1 for line in producer if line.startswith("SIZE")), 50)
+        # the adversary's inputs: the file says 2400x1080 (RAWC 4/5 before the first VIDF) whatever comes after it, while
+        # an object whose RAWC is 1/1 (a sidecar's, or the later block's) gives the digest size 1920x1080
+        self.assertEqual(app[-2:], ["SIZE 2400 1080", "SIZE 2400 1080"])
+        self.assertNotEqual((1920, 1080), (2400, 1080))
+
+    def test_r8_a4p2_the_publish_path_binds_the_digest_size_to_the_clip_file(self):
+        helper = _function_body(self.MAIN, "static QString previewEvidenceClipHeaderRefusal( const QString &clipPath, "
+                                           "int digestWidth, int digestHeight )")
+        self.assertIn("clipFile.read( static_cast<qint64>( preview_evidence::kProducerHeaderReadBytes ) )", helper)
+        self.assertIn("preview_evidence::producerDisplaySizeFromHeader(", helper)
+        self.assertIn("if( producer.width != digestWidth || producer.height != digestHeight )", helper)
+        self.assertIn("PREVIEW_EVIDENCE_HEADER_UNBOUND", helper)
+        # it runs at the measured phase's set-up, on the opened path, against the size the digests are taken at, and its
+        # refusal is the one verdict finishPreviewEvidenceSession reads (the index-binding verdict and its generation)
+        smoke = _function_body(self.MAIN, "int MainWindow::runGuiPlaybackSmoke(")
+        size = smoke.index("preview_evidence::global().setClipDisplaySize( evidenceDisplaySize.width()")
+        index = smoke.index("m_previewEvidenceIndexRefusal = previewEvidenceIndexBindingRefusal( m_pMlvObject );")
+        at = smoke.index("m_previewEvidenceIndexRefusal = previewEvidenceClipHeaderRefusal(")
+        self.assertLess(size, index)
+        self.assertLess(index, at)
+        self.assertIn("if( m_previewEvidenceIndexRefusal.isEmpty() )", smoke[at - 120:at])
+        self.assertIn("inputInfo.absoluteFilePath(), evidenceDisplaySize.width(), evidenceDisplaySize.height() );",
+                      smoke[at:at + 200])
+        self.assertLess(at, smoke.index("programmaticPlay( \"gui-smoke-measured\""))
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        self.assertNotIn("previewEvidenceClipHeaderRefusal(", finish)   # it reads disk, so never at the session end
+        self.assertIn('#include "PreviewEvidenceClipHeader.h"', self.MAIN)
+        for pro in (ROOT / "platform" / "qt" / "MLVApp.pro", ROOT / "tests" / "gui" / "gui_tests.pro"):
+            self.assertIn("PreviewEvidenceClipHeader.h", pro.read_text(encoding="utf-8"), str(pro))
+
+    # r8 (adversary fc79fa4d pass-2 A15): the backend-info worker took a fixed 400 ms mutex allowance from the moment it
+    # was first scheduled, so a worker scheduled after the session bound still entered the backend and ran a deferred
+    # release. It now tries the mutex only while preview_evidence::backendInfoWorkerMayTry admits the instant against the
+    # session's own start. tests/console/preview_evidence_worker_start_sweep.cpp drives that loop with a fake clock over
+    # every worker start, mutex-free time and loop step; --old is the rule before r8.
+    def _a15_sweep(self, *args: str) -> str:
+        import shutil
+        compiler = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+        if not compiler:
+            self.skipTest("SKIP no C++ compiler on PATH")
+        source = ROOT / "tests" / "console" / "preview_evidence_worker_start_sweep.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "preview_evidence_worker_start_sweep.exe")
+            build = subprocess.run([compiler, "-std=c++17", "-O0", "-o", exe, str(source)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=120)
+        return run.stdout + run.stderr
+
+    def test_r8_a15_no_backend_entry_after_the_bound_for_any_worker_start(self):
+        out = self._a15_sweep()
+        self.assertIn("SWEEP_OK", out)
+        self.assertRegex(out, r"points=(\d{5,})")
+        self.assertIn("ADVERSARY_A15 entered=0", out)
+        self.assertIn("LIVENESS_OK", out)
+
+    def test_r8_a15_the_rule_before_r8_enters_the_backend_after_the_bound(self):
+        out = self._a15_sweep("--old")
+        self.assertIn("SWEEP_RED", out)
+        self.assertIn("ADVERSARY_A15 entered=1 at_ms=520", out)
+
+    def test_r8_a15_the_worker_loop_is_the_swept_loop(self):
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        thread = finish.index("std::thread(")
+        lam = finish[thread:finish.index("} ).detach();", thread)]
+        call = lam.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, backendInfoStartedAtNs,")
+        self.assertEqual(" ".join(lam[call:lam.index(";", call) + 1].split()),
+                         "answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, backendInfoStartedAtNs, "
+                         "backendInfoMutexWaitNs, backendInfoBoundNs );")
+        self.assertNotIn("llrpGpuPlaybackReconGetBackendInfoWithin(", finish)   # only through the swept loop
+        self.assertNotIn("backendInfoMutexWaitMs )", lam)   # no relative allowance that starts when the worker runs
+        body = _function_body(self.MAIN, "static int previewEvidenceReadBackendInfoInTime( "
+                                         "llrpGpuPlaybackReconBackendInfo_t *info, std::int64_t startedAtNs,")
+        loop = body[body.index("for( ;; )"):]
+        self.assertIn("if( !preview_evidence::backendInfoWorkerMayTry( nowNs, startedAtNs, mutexWaitNs, boundNs ) )\n"
+                      "            return 0;", loop)
+        self.assertIn("if( llrpGpuPlaybackReconGetBackendInfoWithin( info, 0 ) ) return 1;", loop)
+        self.assertIn("if( llrpGpuPlaybackReconWedged() ) return 0;", loop)
+        self.assertIn("std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );", loop)
+        self.assertLess(loop.index("std::chrono::steady_clock::now()"), loop.index("backendInfoWorkerMayTry("))
+        self.assertLess(loop.index("backendInfoWorkerMayTry("), loop.index("llrpGpuPlaybackReconGetBackendInfoWithin("))
+        self.assertEqual(body.count("llrpGpuPlaybackReconGetBackendInfoWithin("), 1)
+        self.assertLess(self.MAIN.index("static int previewEvidenceReadBackendInfoInTime("),
+                        self.MAIN.index("bool MainWindow::finishPreviewEvidenceSession()"))
+        # the times it checks are the session's own: the start taken before the thread, the same bound the GUI waits on
+        self.assertLess(finish.index("const auto backendInfoStartedAt = std::chrono::steady_clock::now();"), thread)
+        self.assertIn("const std::int64_t backendInfoStartedAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(",
+                      finish[:thread])
+        self.assertIn("const std::int64_t backendInfoBoundNs = std::int64_t( backendInfoBoundMs ) * 1000000;",
+                      finish[:thread])
+        deadline = (ROOT / "platform" / "qt" / "PreviewEvidenceDeadline.h").read_text(encoding="utf-8")
+        self.assertIn("inline bool backendInfoWorkerMayTry( std::int64_t nowNs, std::int64_t startedAtNs,", deadline)
 
     def test_r6_a17_the_wait_is_on_an_absolute_deadline_taken_before_the_thread(self):
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")

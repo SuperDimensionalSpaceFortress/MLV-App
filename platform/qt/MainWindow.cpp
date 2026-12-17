@@ -1874,6 +1874,7 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "PreviewEvidenceDeadline.h"       // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6 (A17)
 #include "PreviewEvidenceStretch.h"        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A16)
 #include "PreviewEvidenceIndexBinding.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A4)
+#include "PreviewEvidenceClipHeader.h"     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r8 (pass-2 A4)
 #include <QSysInfo>
 #include "FullscreenControlBar.h"   // PLAYER-FULLSCREEN-CONTROL-BAR-1
 #include "GpuWindowViewerInputForwarder.h"
@@ -11624,6 +11625,51 @@ static QString previewEvidenceIndexBindingRefusal( mlvObject_t *clip )
     return QString();
 }
 
+// r8 (adversary fc79fa4d pass-2 A4): the producer's display size for this clip, computed by its own rule from the clip
+// FILE's first blocks (PreviewEvidenceClipHeader.h), must be the size every digest is taken at. The opened object's RAWI
+// and RAWC can come from a .MAPP sidecar or from a RAWC block after the first VIDF, so they are never trusted for this.
+// Empty when the two agree. It reads disk, so it runs when the measured phase is set up, never in
+// finishPreviewEvidenceSession (which reads only the stored verdict and its generation).
+static QString previewEvidenceClipHeaderRefusal( const QString &clipPath, int digestWidth, int digestHeight )
+{
+    QFile clipFile( clipPath );
+    if( !clipFile.open( QIODevice::ReadOnly ) )
+        return QStringLiteral( "PREVIEW_EVIDENCE_HEADER_UNBOUND (the clip file could not be read)" );
+    const QByteArray head = clipFile.read( static_cast<qint64>( preview_evidence::kProducerHeaderReadBytes ) );
+    const preview_evidence::ProducerDisplaySize producer = preview_evidence::producerDisplaySizeFromHeader(
+        reinterpret_cast<const unsigned char *>( head.constData() ), static_cast<std::size_t>( head.size() ) );
+    if( producer.refusal )
+        return QStringLiteral( "PREVIEW_EVIDENCE_HEADER_UNBOUND (the producer refuses the clip file: %1)" )
+            .arg( QString::fromLatin1( producer.refusal ) );
+    if( producer.width != digestWidth || producer.height != digestHeight )
+        return QStringLiteral( "PREVIEW_EVIDENCE_HEADER_UNBOUND (the producer reads %1x%2 from the clip file, the digests "
+                               "are taken at %3x%4)" )
+            .arg( producer.width ).arg( producer.height ).arg( digestWidth ).arg( digestHeight );
+    return QString();
+}
+
+// r8 (adversary fc79fa4d pass-2 A15): the session-end backend-info worker's read, run on finishPreviewEvidenceSession's
+// detached thread (never on the GUI thread, which waits for nothing). It tries the backend mutex only while
+// backendInfoWorkerMayTry admits the instant against the session's own start (startedAtNs, taken before the worker
+// existed), so a worker first scheduled after its allowance or the bound never enters the backend, whose mutex taking
+// runs the queued deferred releases. 1 with info filled, 0 with it zeroed. The loop is the one
+// tests/console/preview_evidence_worker_start_sweep.cpp drives with a fake clock.
+static int previewEvidenceReadBackendInfoInTime( llrpGpuPlaybackReconBackendInfo_t *info, std::int64_t startedAtNs,
+                                                 std::int64_t mutexWaitNs, std::int64_t boundNs )
+{
+    memset( info, 0, sizeof( *info ) );
+    for( ;; )
+    {
+        const std::int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch() ).count();
+        if( !preview_evidence::backendInfoWorkerMayTry( nowNs, startedAtNs, mutexWaitNs, boundNs ) )
+            return 0;   // no backend work after the allowance or the bound
+        if( llrpGpuPlaybackReconGetBackendInfoWithin( info, 0 ) ) return 1;   // the mutex was free: taken at once
+        if( llrpGpuPlaybackReconWedged() ) return 0;
+        std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    }
+}
+
 bool MainWindow::finishPreviewEvidenceSession()
 {
     preview_evidence::Writer &writer = preview_evidence::global();
@@ -11717,10 +11763,19 @@ bool MainWindow::finishPreviewEvidenceSession()
     // (preview_evidence::backendInfoVerdict, swept in tests/console/preview_evidence_deadline_sweep.cpp).
     const auto backendInfoStartedAt = std::chrono::steady_clock::now();
     const auto backendInfoDeadline = backendInfoStartedAt + std::chrono::milliseconds( backendInfoBoundMs );
+    // r8 (adversary fc79fa4d pass-2 A15): the worker's mutex allowance and the bound both run from backendInfoStartedAt,
+    // never from when the worker is first scheduled. It tries the mutex only while backendInfoWorkerMayTry admits the
+    // instant, so a worker that first runs after either has ended never enters the backend (whose mutex taking runs the
+    // queued deferred releases). Swept in tests/console/preview_evidence_worker_start_sweep.cpp.
+    const std::int64_t backendInfoStartedAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        backendInfoStartedAt.time_since_epoch() ).count();
+    const std::int64_t backendInfoMutexWaitNs = std::int64_t( backendInfoMutexWaitMs ) * 1000000;
+    const std::int64_t backendInfoBoundNs = std::int64_t( backendInfoBoundMs ) * 1000000;
     try
     {
-        std::thread( [answer, backendInfoMutexWaitMs]() {
-            answer->read = llrpGpuPlaybackReconGetBackendInfoWithin( &answer->info, backendInfoMutexWaitMs );
+        std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {
+            answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, backendInfoStartedAtNs,
+                                                                 backendInfoMutexWaitNs, backendInfoBoundNs );
             answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch() ).count();
             answer->done.set_value();
@@ -12741,6 +12796,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         // before the measured Play (finishPreviewEvidenceSession reads only this verdict and its generation)
         m_previewEvidenceIndexRefusal = previewEvidenceIndexBindingRefusal( m_pMlvObject );
         m_previewEvidenceIndexCheckedGeneration = static_cast<quint64>( m_clipLifecycleBarrier.generation() );
+        // r8 (adversary fc79fa4d pass-2 A4): and the digest size, bound to the producer's reading of the clip file
+        if( m_previewEvidenceIndexRefusal.isEmpty() )
+            m_previewEvidenceIndexRefusal = previewEvidenceClipHeaderRefusal(
+                inputInfo.absoluteFilePath(), evidenceDisplaySize.width(), evidenceDisplaySize.height() );
         // r7 pass 2 (adversary fc79fa4d A6): from here on, any stretch change is latched (finishPreviewEvidenceSession)
         m_previewEvidenceStretchChanged = false;
         m_previewEvidenceStretchArmed = true;

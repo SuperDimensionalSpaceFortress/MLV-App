@@ -30,6 +30,20 @@ inline BackendInfoVerdict backendInfoVerdict( bool threadStarted, bool ready,
     return answeredAtNs - startedAtNs <= boundNs ? BackendInfoVerdict::InTime : BackendInfoVerdict::Overrun;
 }
 
+// r8 (adversary fc79fa4d pass-2 A15): whether the backend-info worker may try the backend mutex at nowNs. Its mutex
+// allowance and the session's bound both run from startedAtNs, the instant the GUI thread took its deadline before the
+// worker existed, never from when the worker is first scheduled: a worker that first runs after either one has ended
+// never enters the backend (taking the mutex runs the queued deferred releases). An instant before startedAtNs is a
+// clock that went backwards and is refused. tests/console/preview_evidence_worker_start_sweep.cpp drives the loop that
+// calls this with a fake clock.
+inline bool backendInfoWorkerMayTry( std::int64_t nowNs, std::int64_t startedAtNs,
+                                     std::int64_t mutexWaitNs, std::int64_t boundNs )
+{
+    if( nowNs < startedAtNs ) return false;
+    const std::int64_t elapsedNs = nowNs - startedAtNs;
+    return elapsedNs < mutexWaitNs && elapsedNs < boundNs;
+}
+
 } // namespace preview_evidence
 
 #endif // PREVIEW_EVIDENCE_DEADLINE_H
