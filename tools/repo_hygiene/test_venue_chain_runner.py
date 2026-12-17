@@ -3758,8 +3758,8 @@ $out | ConvertTo-Json -Compress -Depth 3
     def test_r7_p15_a2_a_missing_offer_helper_is_a_typed_skip_and_the_bachelor_leg_runs(self) -> None:
         """r7 (adversary pass 15 A2 on 0c3164f1): the chain's output census judged eligibility (Get-VenueSupplementarySpecSkip) outside Invoke-Supplementary's catch, so a
         mixed-revision DualVenueRunner.psm1 without Test-DvLegSpecBackend made the census throw VENUE_HELPER_MISSING and the chain ended before CHAIN_START: no Bachelor
-        leg, no typed skip. The census now counts an entry whose eligibility throws as one that may be offered (its outputs are listed: fail closed), and the run-time offer,
-        inside the catch, records the typed SUPPLEMENTARY_ERROR skip. The fixture is the runner with its siblings, DualVenueRunner.psm1 no longer exporting the helper."""
+        leg, no typed skip. The throw is kept and the run-time offer, inside the catch, records the typed SUPPLEMENTARY_ERROR skip (since r10, pass 21 A2, the census reads
+        that stored error as never offered: test_r10_p21_a2_...). The fixture is the runner with its siblings, DualVenueRunner.psm1 no longer exporting the helper."""
         runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
         dvr = runner.parent / "DualVenueRunner.psm1"
         text = dvr.read_text(encoding="utf-8")
@@ -3781,7 +3781,7 @@ $out | ConvertTo-Json -Compress -Depth 3
     def test_r8_p16_a1_a_leg_without_a_supplementary_block_needs_no_offer_helper_and_its_chain_runs(self) -> None:
         """r8 (adversary pass 16 A1 on cf9a7d16): Get-VenueSupplementarySpecSkip judged membership (which needs the shared helper) before it looked for the leg's
         supplementary block, so with a mixed-revision DualVenueRunner.psm1 that no longer exports Test-DvLegSpecBackend a leg with NO block threw; the census counts a throw
-        as "may be offered" and listed ultra-magnus's claim file as a chain output, so a leg spec sitting at that path ended a Bachelor-only chain LEG_SPEC_IS_CHAIN_OUTPUT
+        as "may be offered" (r7; r10 pass 21 A2 reads a stored error as never offered) and listed ultra-magnus's claim file as a chain output, so a leg spec sitting at that path ended a Bachelor-only chain LEG_SPEC_IS_CHAIN_OUTPUT
         before CHAIN_START. The block is looked up first: no block is NO_SUPPLEMENTARY_CRITERIA without the helper, as on base. The adversary's input (the spec at
         <ClaimDir>\\ultra-magnus.claim.json, criteria.supplementary {}), the helper-level reading with a stub sibling, and the control with the intact sibling."""
         stub = "function Get-VenueStubOnly { 'stub' }\nExport-ModuleMember -Function Get-VenueStubOnly\n"
@@ -4079,6 +4079,57 @@ $out | ConvertTo-Json -Compress -Depth 3
                     self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [])
                 else:
                     self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "bachelor"), ("sp-a.json", "ultra-magnus")], r.stdout[-3000:])
+
+    def test_r10_p21_a2_a_stored_offer_error_is_never_offered_so_it_lists_no_ultra_magnus_output(self) -> None:
+        """r10 (adversary pass 21 A2 on 26c4724b): the decision table kept a stored offer error (VENUE_HELPER_MISSING: a sibling without the helper, or a helper that throws)
+        as eligible for the census, so ultra-magnus's claim file was listed as a chain output and a judged spec sitting at that path ended the chain LEG_SPEC_IS_CHAIN_OUTPUT
+        before CHAIN_START, although the run-time offer always re-throws that stored error as one final SUPPLEMENTARY_ERROR skip and never claims ultra-magnus. A stored error
+        is now ineligible for the census. Rows: the adversary's input (a VenueChain.psm1 sibling without the helper, a caller global function of its name, the spec at
+        <ClaimDir>\\ultra-magnus.claim.json with criteria.supplementary {}); the same with a usable cpu block; a DualVenueRunner.psm1 sibling whose missing
+        Test-DvLegSpecBackend makes the helper throw; and the control (intact siblings, usable block): a real offer still lists the path and refuses the plan."""
+        fn = "function global:Get-VenueSupplementarySpecSkip { param($SpecPath, $Backend, $SpecText) $global:p20n++ }\n"
+        rows = (("vc-missing-empty-block", "VenueChain.psm1", {}), ("vc-missing-usable", "VenueChain.psm1", {"cpu": []}),
+                ("dvr-throws-usable", "DualVenueRunner.psm1", {"cpu": []}), ("control-usable", "", {"cpu": []}))
+        for i, (name, stub, block) in enumerate(rows):
+            with self.subTest(row=name):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
+                if stub == "VenueChain.psm1":
+                    vc = runner.parent / "VenueChain.psm1"
+                    text = vc.read_text(encoding="utf-8")
+                    for old, new in (("function Get-VenueSupplementarySpecSkip {", "function Get-VenueSupplementarySpecSkipGone {"),
+                                     ("Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle", "Get-VenueSupplementaryIdle")):
+                        self.assertEqual(text.count(old), 1, old)
+                        text = text.replace(old, new)
+                    vc.write_text(text, encoding="utf-8")
+                elif stub == "DualVenueRunner.psm1":
+                    dvr = runner.parent / "DualVenueRunner.psm1"
+                    text = dvr.read_text(encoding="utf-8")
+                    anchor = "Export-ModuleMember -Function Test-DvOrdinalIn, Test-DvLegSpecBackend, "
+                    self.assertEqual(text.count(anchor), 1)
+                    dvr.write_text(text.replace(anchor, "Export-ModuleMember -Function Test-DvOrdinalIn, "), encoding="utf-8")
+                self.claims.mkdir(parents=True, exist_ok=True)
+                at_claim = self.claims / "ultra-magnus.claim.json"
+                spec_text = json.dumps({**SUPP_SPEC_BASE, "legId": "p21a2", "criteria": {"acceptance": {"cpu": []}, "supplementary": block}})
+                at_claim.write_text(spec_text, encoding="utf-8")
+                r = self._p20_inproc(runner, [at_claim], fn, "-Backend", "cpu", "-SupplementaryHeldSec", "0", rd=self.case / f"lane-P21A2-{i}")
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertEqual(at_claim.read_text(encoding="utf-8"), spec_text, "the judged spec at the ultra-magnus claim path was replaced or deleted")
+                self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], out)
+                if stub:
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stdout + r.stderr)
+                    self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=0", "CALLS=0"], out)
+                    self.assertEqual([(l, v) for l, v, _ in self.starts()], [("ultra-magnus.claim.json", "bachelor")], out)
+                    res = chain_result(r.stdout)
+                    self.assertEqual([l["status"] for l in res["legs"]], ["RAN"])
+                    self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "SUPPLEMENTARY_ERROR")], res["supplementary"])
+                    self.assertIn("VENUE_HELPER_MISSING", res["supplementary"][0]["detail"])
+                else:
+                    self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=2", "CALLS=0"], out)
+                    self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+                    self.assertEqual(self.starts(), [], "no leg starts on a refused plan")
+                at_claim.unlink(missing_ok=True)
 
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.

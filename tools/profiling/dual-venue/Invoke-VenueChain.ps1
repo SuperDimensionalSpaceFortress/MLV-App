@@ -239,8 +239,8 @@ Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r9 (adversary pass 19 A1 on 487a4515): the offer helper is the function object of THIS import (the loaded VenueChain module whose file is
 # the one just imported), read from that module's own function drive (functions only, never an alias), and every offer decision calls that object: a caller's global alias
 # of the name outranks every function in command lookup, so by name it answered the census and the launch separately (eligible, ineligible, eligible). $null when no such
-# function was brought (a sibling from another revision): each decision then throws VENUE_HELPER_MISSING, which the census reads as "may be offered" and the run-time offer
-# as one typed SUPPLEMENTARY_ERROR skip. (The import line above keeps its shape: the fixtures derive a runner's sibling modules from it, venue_fixture_modules.py.)
+# function was brought (a sibling from another revision): each decision then throws VENUE_HELPER_MISSING, which the census reads as "never offered" (r10 pass 21 A2) and
+# the run-time offer as one typed SUPPLEMENTARY_ERROR skip. (The import line above keeps its shape: the fixtures derive a runner's sibling modules from it, venue_fixture_modules.py.)
 $suppSkipCommand = $null
 $vcPath = Join-Path $here 'VenueChain.psm1'
 $vcLoaded = Microsoft.PowerShell.Core\Get-Module -Name VenueChain
@@ -470,13 +470,15 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 }
 
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r7 (adversary pass 15 A2 on 0c3164f1): the census below judged eligibility outside Invoke-Supplementary's catch, so an offer helper that
-# throws (VENUE_HELPER_MISSING: a sibling module from another revision) ended the chain before CHAIN_START, losing the Bachelor legs and the typed skip. For the census an
-# entry whose eligibility throws MAY be offered (its ultra-magnus outputs are listed: fail closed); the run-time offer judges it again inside the catch, where the same
-# throw is one typed SUPPLEMENTARY_ERROR skip and the Bachelor legs run.
+# throws (VENUE_HELPER_MISSING: a sibling module from another revision) ended the chain before CHAIN_START, losing the Bachelor legs and the typed skip. The throw is now
+# kept and re-thrown by the run-time offer inside the catch, where it is one typed SUPPLEMENTARY_ERROR skip and the Bachelor legs run (r9; r10 below: never a census output).
 # r9 (adversary pass 19 A1 on 487a4515): each plan entry is judged ONCE, by the proved $suppSkipCommand, and the census ($suppPossible, the entry's venue alternation)
 # and the run-time offer (Invoke-SupplementaryCore) all read that one decision, so the claim, the output census and the launch can never disagree about one entry. The
 # decision is judged from the PLANNED bytes, so a second judgement could only differ by a helper that answers differently per call. A throw is kept and re-thrown by the
-# offer (a typed SUPPLEMENTARY_ERROR skip there); the census reads it as "may be offered" (fail closed).
+# offer (a typed SUPPLEMENTARY_ERROR skip there).
+# r10 (adversary pass 21 A2 on 26c4724b): since r9 the run-time offer never judges a stored error again: it re-throws it, one FINAL SUPPLEMENTARY_ERROR skip, before
+# any ultra-magnus read, claim or probe. r7's "may be offered" therefore listed ultra-magnus outputs no run could write, and a judged spec at ultra-magnus's claim path
+# ended the chain LEG_SPEC_IS_CHAIN_OUTPUT before CHAIN_START. A stored error is now ineligible for the census, exactly as the launch treats it.
 # (pass 20 A1 on 7748bfd4): the decisions are computed HERE, once, inline, for every plan entry, and every consumer reads the table: a script function that served the
 # decision was itself called by name, and a caller's global alias of THAT name split the census again. No function call and no pipeline cmdlet sits between the table and
 # its readers ($suppDecision[<name>].eligible at the claim census and the venue alternation; .why / .err at the offer).
@@ -487,7 +489,7 @@ foreach ($sdE in $plan) {
         if ($null -eq $suppSkipCommand) { throw "VENUE_HELPER_MISSING $vcPath exports no Get-VenueSupplementarySpecSkip of its own (a sibling from another revision?); no supplementary leg is offered" }
         $sdD.why = [string](& $suppSkipCommand -SpecPath ([string]$sdE.spec) -Backend ([string]$sdE.backend) -SpecText ([string]$sdE.specText))
     } catch { $sdD.err = $_ }
-    $sdD.eligible = ($null -ne $sdD.err -or -not $sdD.why)
+    $sdD.eligible = ($null -eq $sdD.err -and -not $sdD.why)
     $suppDecision[[string]$sdE.name] = $sdD
 }
 $chainLogSafe = $false
