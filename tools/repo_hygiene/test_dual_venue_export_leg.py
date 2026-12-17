@@ -3306,6 +3306,59 @@ class CdngTotalContainmentTests(unittest.TestCase):
         self.assertIn("negative", got[2])
         self.assertEqual(got[3], "")
 
+    def test_r5_a_profile_timing_past_the_ceiling_by_less_than_a_double_holds_is_typed_against_an_exact_oracle(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (adversary A3 on 29866a79): ConvertFrom-Json reads a profile's *_ms member as a [double], and 86400000.000000001 rounds onto the 24 h
+        ceiling, so Test-DvExportCdngProfileRecords admitted it (the reader then read PASS). Differential: generated writer-form figures around the ceiling (and far from it), each in
+        producer_frame_ms and in raw_read_ms, against fractions.Fraction of the same text. A figure past the ceiling EXACTLY is EXPORT_RECORD_INVALID naming that member's ceiling;
+        one at or under it is not (Grok CoS #920 G2)."""
+        from fractions import Fraction
+        import random
+        rng = random.Random(20261217)
+        ceiling = Fraction(86400000)
+        texts = ["86400000.000000001", "86400000.000000000", "86400000", "86400000.5", "86399999.999999999", "86400001", "0", "1", "999999999999.999999999"]
+        for _ in range(40):
+            whole = rng.choice([86399999, 86400000, 86400000, 86400001, rng.randrange(0, 10 ** 12)])
+            digits = rng.randrange(0, 10)
+            frac = "" if digits == 0 else "." + "".join(rng.choice("0123456789") for _ in range(digits))
+            texts.append(f"{whole}{frac}")
+        texts.extend(["86400000." + "0" * k + "1" for k in range(0, 9)])
+        cases = []
+        for t in texts:
+            for member in ("producer_frame_ms", "raw_read_ms"):
+                other = {"producer_frame_ms": "1.000000", "raw_read_ms": "1.000000"}
+                other[member] = t
+                cases.append({"text": t, "member": member, "profile": '{"schema":"mlvapp.export_stage_profile.v1","build_id":"e","frame_count":1,"frames":[{"clip":"view-0",'
+                              f'"frame_index":0,"success":true,"producer_frame_ms":{other["producer_frame_ms"]},"raw_read_ms":{other["raw_read_ms"]},"llrawproc_dual_iso_ms":0}}]}}'})
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:A3_CASES -Encoding utf8 | ConvertFrom-Json\n$m = Get-Module DualVenueRunner\n"
+                                      "@(foreach ($c in $cases) { $t = [string]$c.profile; $p = $t | ConvertFrom-Json -NoEnumerate\n"
+                                      "  $r = & $m { param($p, $t) Test-DvExportCdngProfileRecords -Profile $p -ProfileText $t } $p $t\n"
+                                      "  ,@($r.problems | ForEach-Object { [string]$_ }) }) | ConvertTo-Json -Compress -Depth 4 -AsArray", A3_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), len(cases), proc.stderr[-3000:])
+        past_seen = 0
+        for case, problems in zip(cases, got):
+            past = Fraction(case["text"]) > ceiling
+            past_seen += past
+            named = [p for p in (problems or []) if p.startswith(RECORD_INVALID + ": ") and f"{case['member']} is past the" in p and "ceiling" in p]
+            with self.subTest(text=case["text"], member=case["member"]):
+                self.assertEqual(bool(named), past, problems)
+        self.assertGreater(past_seen, 10)
+        self.assertLess(past_seen, len(cases) - 10)
+
+    def test_r5_each_job_failure_is_its_own_reason_never_one_joined_string(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (class sweep of the blanket filter fix): Get-DvProp returns a list WHOLE, so @(Get-DvProp $Playback 'jobFailures') was one element, the
+        list itself, and two job failures became one reason 'a b'. Each failure is its own reason; an empty list adds none."""
+        proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n"
+                                  "& $m { foreach ($f in @(@('first failure', 'second failure'), @())) { ,@(@(Get-DvPlaybackProblems -Playback @{ jobFailures = $f } -ExpectedClipId 'CLIP') | "
+                                  "Where-Object { ([string]$_).Contains('own oracle reported') } | ForEach-Object { [string]$_ }) } } | ConvertTo-Json -Compress -Depth 3 -AsArray")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), 2, got)
+        self.assertEqual(sorted(got[0]), ["the job's own oracle reported: first failure", "the job's own oracle reported: second failure"], got)
+        self.assertEqual(got[1] or [], [], got)
+
     def test_the_rendered_path_gates_read_unrounded_means_so_a_log_at_the_tolerance_is_not_rejected(self) -> None:
         """r2 B3 (sol r1 INV-5), the rendered sibling of the CDNG case: 29 frames of processed16_total 40 / debayered_frame 43 (processing 0) and one frame a hair inside the 5 % + 1 ms
         tolerance. The means (40.0000093, 43.0000098) are AT the tolerance; rounded to 6 places before the gate they read EXPORT_STAGE_CONTAINMENT_MISMATCH. One frame genuinely past it is
