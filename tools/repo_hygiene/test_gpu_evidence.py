@@ -1159,6 +1159,14 @@ Add-Content "$PSScriptRoot/calls" $Id
                 schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
                 reason='AGENT_BUSY', exitCode=20, startedUtc='2026-12-15T04:00:00Z', chains=[]))
             self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'stale venue baseline timestamp'))
+            gate.publish(vdir / 'result.json', dict(bplan, status='measured', running=False))
+            for bad_exit, bad_rows in ((False, 1), (0, True), (0, 1.0)):
+                gate.publish(vdir / 'venue-baseline.json', dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
+                    reason='OK', exitCode=bad_exit, measuredRows=bad_rows,
+                    chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]))
+                with self.assertRaisesRegex(ValueError, 'invalid baseline'):
+                    gate.assess(bplan, vdir)
             # check_bench_admission & work folder mismatch
             adm = root / SHA / 'bachelor/1'
             adm.mkdir(parents=True)
