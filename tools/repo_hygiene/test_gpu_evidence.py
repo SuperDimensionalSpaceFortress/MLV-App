@@ -1334,6 +1334,19 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
+            bad_ss_buf_check = bad_lj92
+            three_sof3 = struct.pack('>BHHBBBBBBBBBB', 16, 512, 1920, 3, 0, 0x11, 0, 1, 0x11, 0, 2, 0x11, 0)
+            one_sos = b'\x01\x00\x00\x01\x00\x00'
+            partial_sos_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(dht)) + dht + b'\xff\xc3' + struct.pack('>H', 2 + len(three_sof3)) + three_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(one_sos)) + one_sos
+            partial_cnt = len(partial_sos_hdr) + (1920 * 512 // 8) + 2
+            partial_buf = bytearray(200 + partial_cnt)
+            partial_buf[:200] = buf[:200]
+            struct.pack_into('<I', partial_buf, 10 + 12 * 5 + 8, partial_cnt)
+            partial_buf[200:200 + len(partial_sos_hdr)] = partial_sos_hdr
+            partial_buf[200 + partial_cnt - 2:200 + partial_cnt] = b'\xff\xd9'
+            bad_ss_buf_check.write_bytes(partial_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(bad_ss_buf_check, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             pad_dng = root / 'pad_lj92.dng'
             pad_sof3 = struct.pack('>BHHBBBB', 16, 1, 1, 1, 0, 0x11, 0)
             pad_sos = b'\x01\x00\x00\x01\x00\x00'
