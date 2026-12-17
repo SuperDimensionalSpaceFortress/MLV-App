@@ -180,16 +180,17 @@ public static class MLVBuildReleaseFinalPath {
     $mutex = $null
     $lockStream = $null
     $held = $false
-    $deadline = [DateTime]::UtcNow.AddMinutes(10)
+    $budgetMs = 600000
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $lockParent = [IO.Path]::GetDirectoryName($full)
     if (-not $lockParent) { $lockParent = $full }
     if (-not (Test-Path -LiteralPath $lockParent)) { New-Item -ItemType Directory -Force -Path $lockParent | Out-Null }
     $lockPath = [IO.Path]::Combine($lockParent, ".MLVAppBuildRelease-$destHash.lock")
     while ($true) {
-        if ([DateTime]::UtcNow -gt $deadline) { break }
+        if ($sw.ElapsedMilliseconds -gt $budgetMs) { break }
         try {
             $candidate = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-            if ([DateTime]::UtcNow -gt $deadline) {
+            if ($sw.ElapsedMilliseconds -gt $budgetMs) {
                 try { $candidate.Dispose() } catch {}
                 break
             }
@@ -197,7 +198,7 @@ public static class MLVBuildReleaseFinalPath {
             $held = $true
             break
         } catch [IO.IOException] {
-            $remMs = [int]([Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds))
+            $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
             if ($remMs -le 0) { break }
             Start-Sleep -Milliseconds ([Math]::Min(200, $remMs))
         }
@@ -205,16 +206,16 @@ public static class MLVBuildReleaseFinalPath {
     if ($held) {
         try {
             $mutex = [System.Threading.Mutex]::new($false, "Global\MLVAppBuildRelease-$destHash")
-            $rem = $deadline - [DateTime]::UtcNow
-            if ($rem.TotalMilliseconds -le 0) {
+            $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
+            if ($remMs -le 0) {
                 $held = $false
             } else {
                 try {
-                    if (-not $mutex.WaitOne($rem) -or ([DateTime]::UtcNow -gt $deadline)) {
+                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs)) -or ($sw.ElapsedMilliseconds -gt $budgetMs)) {
                         $held = $false
                     }
                 } catch [System.Threading.AbandonedMutexException] {
-                    if ([DateTime]::UtcNow -gt $deadline) {
+                    if ($sw.ElapsedMilliseconds -gt $budgetMs) {
                         try { $mutex.ReleaseMutex() } catch {}
                         $held = $false
                     }

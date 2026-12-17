@@ -704,7 +704,8 @@ def assess(plan, folder):
         state_root = folder.parents[2] if len(folder.parents) >= 3 else None
         if state_root is not None:
             approved_ref = state_root / 'approved' / plan['host'] / 'preview-reference.json'
-            if approved_ref.is_file():
+            if approved_ref.is_file() or approved_ref.is_symlink():
+                _reject_reparse_point(state_root, approved_ref)
                 require(plan['reference_sha256'] == digest(approved_ref), 'changed approved preview reference pin')
         ref_raw = _read_verified(ref, plan['reference_sha256'])
         check_preview(result['preview'], json.loads(ref_raw.decode('utf-8-sig')))
@@ -812,22 +813,24 @@ def scan(state, repo, before, head):
                 previous = json.loads(path.read_text())
                 require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
                 ref = state / 'approved' / host / 'preview-reference.json'
-                if 'preview' in previous.get('cases', []) and ref.is_file():
+                if 'preview' in previous.get('cases', []) and (ref.is_file() or ref.is_symlink()):
+                    _reject_reparse_point(state, ref)
                     ref_bytes = ref.read_bytes()
                     ref_sha = hashlib.sha256(ref_bytes).hexdigest()
                     require(previous.get('reference_sha256') == ref_sha, 'changed approved preview reference pin')
                     copy = path.parent / ref.name
-                    require(copy.is_file() and not copy.is_symlink() and _read_verified(copy, ref_sha) == ref_bytes,
+                    _reject_reparse_point(state, copy)
+                    require(copy.is_file() and _read_verified(copy, ref_sha) == ref_bytes,
                             'changed approved preview reference copy')
             else:
                 # A candidate cannot supply its own display hashes. Copy the independently
                 # approved reference at planning time, before any worker is dispatched.
                 ref = state / 'approved' / host / 'preview-reference.json'
-                if 'preview' in plan['cases'] and ref.is_file():
+                if 'preview' in plan['cases'] and (ref.is_file() or ref.is_symlink()):
+                    _reject_reparse_point(state, ref)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     copy = path.parent / ref.name
-                    if copy.is_symlink():
-                        raise ValueError('existing reference target: ' + str(copy))
+                    _reject_reparse_point(state, copy)
                     ref_bytes = ref.read_bytes()
                     if copy.exists():
                         if copy.read_bytes() != ref_bytes:
