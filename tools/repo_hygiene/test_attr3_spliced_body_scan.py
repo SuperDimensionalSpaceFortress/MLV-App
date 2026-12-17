@@ -3150,26 +3150,45 @@ class SplicedBodyScanGuardContractTests(unittest.TestCase):
         self.assertEqual(sorted({Path(f["source"]).name for f in spliced["splicedViolations"] if (f["rule"], f["token"]) == ("splice", "parse")}), broken)
 
 
-def peeled_name_count(name: str, prefixes: list[str]) -> int:
-    """Exact oracle for the scanner's -Prefix peel (Get-UnprefixedNames): the number of DISTINCT names, the original aside, a chain of
-    Import-Module -Prefix renames maps `name` back to. A dashed name is peeled after its first dash and from its start; a prefix is a peel
-    only when it ends strictly before the end of what is left; names are compared ignoring case."""
+def add_prefix(name: str, prefix: str) -> str:
+    """PowerShell's Import-Module -Prefix rename of one command name (ModuleCmdletBase.AddPrefixToCommandName): a name whose first dash
+    is past its first character is Verb-Noun and becomes Verb-<prefix>Noun; any other name (no dash, or a leading dash) becomes
+    <prefix><name>. test_r10_a4_the_forward_rename_rule_is_what_powershell_does pins this against PowerShell itself."""
     dash = name.find("-")
-    starts = [dash + 1, 0] if dash >= 0 else [0]
-    seen: set[str] = set()
-    for start in starts:
-        head, tail = name[:start], name[start:]
-        offsets, queue = {0}, [0]
-        while queue:
-            at = queue.pop()
-            rest = tail[at:]
-            for prefix in prefixes:
-                if len(prefix) < len(rest) and rest.lower().startswith(prefix.lower()) and at + len(prefix) not in offsets:
-                    offsets.add(at + len(prefix))
-                    queue.append(at + len(prefix))
-        seen.update((head + tail[at:]).lower() for at in offsets)
-    seen.discard(name.lower())
-    return len(seen)
+    return name[:dash + 1] + prefix + name[dash + 1:] if dash > 0 else prefix + name
+
+
+def unprefixed_names(name: str, prefixes: list[str]) -> set[str]:
+    """Exact oracle (r10, sol r9 pass 10 A4): every name m, compared ignoring case, from which a chain of renames add_prefix(m, p) over
+    `prefixes` reaches `name`, `name` included. It inverts add_prefix one step at a time over whole NAMES, never offsets: m is a Verb-Noun
+    preimage when the prefix sits right after the name's first dash (that dash past the first character), and a whole-name preimage when
+    the prefix starts the name and m itself is not Verb-Noun. A prefix is a peel only when it ends strictly before the end of what is left."""
+    seen, queue = {name.lower()}, [name]
+    while queue:
+        current = queue.pop()
+        dash = current.find("-")
+        for prefix in prefixes:
+            low = prefix.lower()
+            if dash > 0:
+                rest = current[dash + 1:]
+                if len(prefix) < len(rest) and rest.lower().startswith(low):
+                    peeled = current[:dash + 1] + rest[len(prefix):]
+                    if peeled.lower() not in seen:
+                        seen.add(peeled.lower())
+                        queue.append(peeled)
+            if len(prefix) < len(current) and current.lower().startswith(low):
+                peeled = current[len(prefix):]
+                if peeled.find("-") <= 0 and peeled.lower() not in seen:
+                    seen.add(peeled.lower())
+                    queue.append(peeled)
+    return seen
+
+
+def peeled_name_count(name: str, prefixes: list[str]) -> int:
+    """The number of DISTINCT names, the original aside, a chain of Import-Module -Prefix renames maps `name` back to (unprefixed_names).
+    r10 (sol r9 pass 10 A4): the old oracle peeled a dashed name from its start too, whatever was left, and so counted names such as
+    'XX-Date' for 'XXX-Date' under -Prefix X, which no rename reaches: X before a dashed name goes after its dash."""
+    return len(unprefixed_names(name, prefixes)) - 1
 
 
 @requires_pwsh
@@ -3249,7 +3268,9 @@ class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
 
     def test_r8_p9_a7_module_files_that_differ_only_by_case_stay_two_modules(self) -> None:
         """P9-A7 (pure logic, so it needs no case-sensitive directory): the module maps hold A.psm1 and a.psm1 as two entries, a call that
-        names one spelling binds that file, and a spelling that matches both only by ignoring case is ambiguous (no candidate)."""
+        names one spelling binds that file, and a spelling that matches neither exactly binds nothing. r10 (sol r9 pass 10 A1, A8): the
+        caller hands Select-ModuleKeysByFullPath the ON-DISK spelling (Get-PhysicalPath), so it compares ordinally and has no case-folded
+        fallback; 'folded' was both keys (ambiguous) and is now none, and test_r10_a1 / test_r10_a8 carry the file-system cases."""
         script = self.scanner_function_script(["New-ModuleMap", "Select-ModuleKeysByFullPath"]) + (
             "$texts = New-ModuleMap; $paths = New-ModuleMap\n"
             "$texts['tools/A.psm1'] = 'one'; $paths['tools/A.psm1'] = 'C:\\x\\A.psm1'\n"
@@ -3262,7 +3283,7 @@ class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
             proc = run_bounded([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], PROBE_TIMEOUT_SECONDS)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         got = json.loads(proc.stdout)
-        self.assertEqual(got, {"count": 2, "first": ["tools/A.psm1"], "second": ["tools/a.psm1"], "folded": ["tools/A.psm1", "tools/a.psm1"], "other": []})
+        self.assertEqual(got, {"count": 2, "first": ["tools/A.psm1"], "second": ["tools/a.psm1"], "folded": [], "other": []})
 
     def test_r8_p9_a7_two_case_distinct_module_files_bind_by_their_own_bytes(self) -> None:
         """P9-A7 verbatim, on a real case-sensitive directory when this host lets the test enable one (it needs a privilege some hosts
@@ -3349,6 +3370,193 @@ class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
         for label, (build, counters) in shapes.items():
             with self.subTest(shape=label):
                 counts = self.count_for(build, label, counters)
+                print(f"SCALING {label}: counts at n, 2n, 4n = {counts}")
+                self.assertGreater(counts[0], 0, f"{label}: the seam counted nothing at n={ENGINE_COUNT_N}")
+                self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+                self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+
+
+@requires_pwsh
+@unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
+class SplicedBodyScanR10SoundnessTests(unittest.TestCase):
+    """r10, sol r9 pass 10 (on c515a730): A4 the -Prefix peel reaches only the names a rename can reach (one closure over both rename
+    rules, against an exact oracle); A1/A8 a -ModulePath module and a call's literal -ModulePath are one file by its on-disk name; A2, A3,
+    A5, A6 the alias contexts, route buckets, session-carrier proofs and module-function lookups scale linearly (counts at n, 2n, 4n)."""
+
+    CALL = SplicedBodyScanR8SoundnessTests.CALL
+    call_tokens = staticmethod(SplicedBodyScanR8SoundnessTests.call_tokens)
+    scanner_function_script = staticmethod(SplicedBodyScanR8SoundnessTests.scanner_function_script)
+
+    def scan_rows(self, rows: dict, prefix: str, extra_modules: dict | None = None) -> dict:
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            modules = [td / "Extractor.psm1"]
+            for leaf, text in (extra_modules or {}).items():
+                (td / leaf).write_text(text, encoding="utf-8")
+                modules.append(td / leaf)
+            for label, body in rows.items():
+                (td / f"{label}.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return run_scan(modules=modules, splice_sources=[td / f"{label}.ps1" for label in rows])
+
+    def run_probe(self, script: str, prefix: str) -> str:
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+            probe = _long_path(Path(tmp)) / "probe.ps1"
+            probe.write_text(script, encoding="utf-8")
+            proc = run_bounded([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], PROBE_TIMEOUT_SECONDS)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def test_r10_a4_the_forward_rename_rule_is_what_powershell_does(self) -> None:
+        """The oracle's add_prefix is PowerShell's own -Prefix rename: names imported from a dynamic module under -Prefix Q."""
+        names = ["Get-Thing", "Thing", "-Lead", "A-B-C", "Get-", "X-X-Date"]
+        script = ("$m = New-Module -Name R10PrefixProbe -ScriptBlock {\n"
+                  + "".join(f"  function {n} {{ 1 }}\n" for n in names)
+                  + "  Export-ModuleMember -Function *\n}\n"
+                  "Import-Module $m -Prefix Q -WarningAction SilentlyContinue\n"
+                  "Get-Command -Module R10PrefixProbe | ForEach-Object { $_.Name } | Sort-Object\n")
+        # New-Module also imports the module unprefixed, so its original names are listed too; the renamed ones are the rest.
+        got = sorted(line.strip() for line in self.run_probe(script, "attr3-r10-fwd-").splitlines() if line.strip() and line.strip() not in names)
+        self.assertEqual(got, sorted(add_prefix(n, "Q") for n in names))
+
+    def test_r10_a4_the_peel_closure_matches_an_exact_oracle_on_generated_names(self) -> None:
+        """A4 (TB-01 class: exactness): Get-UnprefixedNames, run alone with no limit, returns exactly unprefixed_names on generated names
+        and prefixes that mix dashed and dashless prefixes, leading dashes and chains through both rules. The old peel also walked a dashed
+        name from its start whatever was left, so it invented 'XX...X-Date' predecessors under -Prefix X (A4 verbatim: 64 of them)."""
+        import random
+        rng = random.Random(10)
+        cases = [("X" * 65 + "-Date", ["X"]), ("X-X-Date", ["X-"]), ("Q-Lead", ["Q"]), ("Q-XLead", ["Q", "X"]), ("Review-ReadFixture", ["Review-"]),
+                 ("Get-XDate", ["X"]), ("XGet-Date", ["X"]), ("-X-Y", ["-", "X", "-X"]), ("A-B-C", ["B-", "A"]), ("Ab" * 6 + "Date", ["Ab"])]
+        pieces = ["X", "Y", "-", "X-", "-X", "XY", "a"]
+        for _ in range(400):
+            prefixes = sorted({rng.choice(pieces) for _ in range(rng.randint(1, 4))})
+            name = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 9))) + rng.choice(["Date", "-Date", "d", "-"])
+            cases.append((name, prefixes))
+        case_file_text = json.dumps([{"name": n, "prefixes": p} for n, p in cases])
+        with tempfile.TemporaryDirectory(prefix="attr3-r10-a4-") as tmp:
+            case_file = _long_path(Path(tmp)) / "cases.json"
+            case_file.write_text(case_file_text, encoding="utf-8")
+            script = self.scanner_function_script(["New-PrefixLengthIndex", "Get-PrefixTrieKey", "Get-UnprefixedNames", "Get-PrefixWalk"]) + (
+                "$script:scanCost = @{ prefixSteps = 0L; prefixIndexWork = 0L }; $script:prefixPeelLimit = 1000000; $script:prefixPeelOverflow = $false\n"
+                f"$cases = Get-Content -LiteralPath '{case_file}' -Raw | ConvertFrom-Json\n"
+                "@(foreach ($c in $cases) { ,@(@(Get-UnprefixedNames @([string]$c.name) (New-PrefixLengthIndex @($c.prefixes))) | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique) }) | ConvertTo-Json -Depth 4 -Compress\n")
+            out = self.run_probe(script, "attr3-r10-a4p-")
+        got = json.loads(out)
+        self.assertEqual(len(got), len(cases))
+        wrong = [(name, prefixes, sorted(set(g) - unprefixed_names(name, prefixes)), sorted(unprefixed_names(name, prefixes) - set(g)))
+                 for (name, prefixes), g in zip(cases, got) if set(g) != unprefixed_names(name, prefixes)]
+        self.assertEqual(wrong, [], "cases whose peel differs from the oracle (name, prefixes, extra, missing):\n" + "\n".join(map(str, wrong[:20])))
+
+    def test_r10_a4_verbatim_and_the_evaluated_name_sibling_bind_only_through_a_real_rename(self) -> None:
+        """A4 verbatim: Import-Module ... -Prefix X, then a function named 65 X characters and -Date, defined and called, is no -Prefix
+        problem (no rename reaches 64 predecessors of it), so the Probe call binds. Sibling (Get-PrefixRenamedNames): a supplied module that
+        imports with -Prefix Jo and defines in-Path does not replace Join-Path (Jo before a dashed name goes after its dash); Join-ath under
+        -Prefix P and the dashless Path under -Prefix Join- still do."""
+        long_name = "X" * 65 + "-Date"
+        rows = {"a4": f"Import-Module Microsoft.PowerShell.Utility -Prefix X\nfunction {long_name} {{ 7 }}\n{long_name}\n"}
+        result = self.scan_rows(rows, "attr3-r10-a4v-")
+        self.assertEqual(self.call_tokens(result, "a4.ps1"), [], describe(result["splicedViolations"]))
+        sibling = {
+            "start-dashed": ("Import-Module Microsoft.PowerShell.Utility -Prefix Jo\nfunction in-Path {\n    1\n}\n", []),
+            "after-dash": ("Import-Module Microsoft.PowerShell.Utility -Prefix P\nfunction Join-ath {\n    1\n}\n", ["unproven-binding"]),
+            "start-dashless": ("Import-Module Microsoft.PowerShell.Utility -Prefix Join-\nfunction Path {\n    1\n}\n", ["unproven-binding"]),
+        }
+        for label, (module_text, want) in sibling.items():
+            with self.subTest(row=label):
+                got = self.scan_rows({"src": ""}, f"attr3-r10-a4s-{label}-", extra_modules={"Other.psm1": module_text})
+                self.assertEqual(self.call_tokens(got, "src.ps1"), want, describe(got["splicedViolations"]))
+
+    def test_r10_a1_two_spellings_of_one_module_file_are_one_module(self) -> None:
+        """A1 verbatim shape: -ModulePath names one file twice, in two cases, on a case-insensitive directory. It is one module: the default
+        call and a literal -ModulePath in a third spelling both bind it, with no ambiguity, and its Probe body is spliced once."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r10-a1-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (td / "default.ps1").write_text(self.CALL, encoding="utf-8")
+            (td / "literal.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'extractor.PSM1'}'\n", encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1", td / "EXTRACTOR.psm1"], splice_sources=[td / "default.ps1", td / "literal.ps1"])
+        self.assertEqual(self.call_tokens(result, "default.ps1"), [], describe(result["splicedViolations"]))
+        self.assertEqual(self.call_tokens(result, "literal.ps1"), [], describe(result["splicedViolations"]))
+        self.assertEqual([s["name"] for s in result["spliced"]], ["Probe"], describe(result["splicedViolations"]))
+
+    def test_r10_a8_a_literal_module_path_binds_only_the_file_it_names_on_a_case_sensitive_directory(self) -> None:
+        """A8 verbatim, on a real case-sensitive directory when this host lets the test enable one: the directory holds only A.psm1, and a
+        call naming a.psm1 reads a file that does not exist, so it binds nothing (the old case-folded fallback scanned A.psm1's body for it).
+        The call naming A.psm1 is the control and binds it."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r10-a8-") as tmp:
+            td = _long_path(Path(tmp))
+            enabled = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(td), "enable"], capture_output=True, text=True, timeout=60, creationflags=_NO_WINDOW)
+            if enabled.returncode != 0:
+                self.skipTest("this host cannot enable a case-sensitive directory: " + (enabled.stdout + enabled.stderr).strip()[:120])
+            (td / "A.psm1").write_text("function Probe {\n    Get-Date\n}\n", encoding="utf-8")
+            (td / "lower.ps1").write_text(f"Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'a.psm1'}'\n", encoding="utf-8")
+            (td / "exact.ps1").write_text(f"Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{td / 'A.psm1'}'\n", encoding="utf-8")
+            lower = run_scan(modules=[td / "A.psm1"], splice_sources=[td / "lower.ps1"])
+            exact = run_scan(modules=[td / "A.psm1"], splice_sources=[td / "exact.ps1"])
+        self.assertEqual(lower["spliced"], [], describe(lower["splicedViolations"]))
+        self.assertEqual(self.call_tokens(lower, "lower.ps1"), ["unproven-binding"], describe(lower["splicedViolations"]))
+        self.assertEqual([(Path(s["module"]).name, s["name"]) for s in exact["spliced"]], [("A.psm1", "Probe")], describe(exact["splicedViolations"]))
+
+    def count_for(self, build, label: str, counters: tuple[str, ...], sizes=(1, 2, 4)) -> list[int]:
+        return SplicedBodyScanR8SoundnessTests.count_for(self, build, label, counters, sizes)
+
+    def test_r10_a2_a3_a5_a6_work_grows_linearly_in_each_input_class(self) -> None:
+        """TB-01 scaling pins, counts at n, 2n, 4n through -CostCounters. A2: n sources next to a module with -Prefix Z and n Set-Alias rows
+        (each source copied and re-peeled every imported alias), and the same with one alias of each source's own. A3: n carriers next to n
+        leading-wildcard strings 'variable:*z<i>', and one carrier of n characters next to one string with a head of n characters. A5: n
+        reflection calls down a chain of n plain assignments. A6: n Out-Null pipelines and n Get-Item reads next to n module functions."""
+        def module_with_aliases(run_dir, size):
+            aliases = "".join(f"Set-Alias ReviewAlias{i:04d} Get-Date\n" for i in range(1, size + 1))
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]) + "Import-Module Microsoft.PowerShell.Utility -Prefix Z\n" + aliases, encoding="utf-8")
+
+        def a2_imported(run_dir, size):
+            module_with_aliases(run_dir, size)
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text("Get-Date\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
+        def a2_own_alias(run_dir, size):
+            module_with_aliases(run_dir, size)
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text(f"Set-Alias Own{i:04d} Get-Date\nOwn{i:04d}\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
+        def one_source(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(body(size) + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def a3_leading(size):
+            return "".join(f"$null = 'variable:*z{i:04d}'\n" for i in range(1, size + 1)) + "".join(f"$c{i:04d} = Get-Command Get-Date\n" for i in range(1, size + 1))
+
+        def a3_long_head(size):
+            return ("$null = 'variable:" + "z" * size + "*'\n" + "$" + "a" * size + " = Get-Command Get-Date\n") if size else ""
+
+        def a5_chain(size):
+            if not size:
+                return ""
+            return ("$key = 'Year'\n$t0 = [datetime]\n" + "".join(f"$t{i} = $t{i - 1}\n" for i in range(1, size + 1))
+                    + "".join(f"$null = $t{i}.GetProperty($key)\n" for i in range(1, size + 1)))
+
+        def a6_module_functions(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"] + [f"F{i:04d}" for i in range(1, size + 1)]), encoding="utf-8")
+            body = "".join("Get-Command Get-Date | Out-Null\n" for _ in range(size)) + "".join("Get-Item -LiteralPath 'C:\\Windows' | Out-Null\n" for _ in range(size))
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        shapes = {
+            "a2-imported": (a2_imported, ("prefixIndexWork", "prefixSteps", "aliasWork")),
+            "a2-own-alias": (a2_own_alias, ("prefixIndexWork", "prefixSteps", "aliasWork")),
+            "a3-leading-wildcard": (one_source(a3_leading), ("routeNodes", "routeChars")),
+            "a3-long-head": (one_source(a3_long_head), ("routeNodes", "routeChars")),
+            "a5-receiver-chain": (one_source(a5_chain), ("sessionChainWork",)),
+            "a6-module-functions": (a6_module_functions, ("moduleNameWork", "aliasWork")),
+        }
+        for label, (build, counters) in shapes.items():
+            with self.subTest(shape=label):
+                counts = self.count_for(build, f"r10-{label}", counters)
                 print(f"SCALING {label}: counts at n, 2n, 4n = {counts}")
                 self.assertGreater(counts[0], 0, f"{label}: the seam counted nothing at n={ENGINE_COUNT_N}")
                 self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
