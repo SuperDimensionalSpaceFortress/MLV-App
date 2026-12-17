@@ -841,6 +841,10 @@ class GeneratorTests(_GeneratorCase):
         self.assertIn("CODE=REFERENCE_FRAME_TOOLING_BUNDLE_UNRESOLVED", proc.stdout)
         self.assertFalse(out.exists())
         self.assertFalse(missing_blob_present(), "a git started by the generator fetched the missing closure blob")
+        # adversary pass-16 A4 on e538cbe1, its own input: the shared cat-file launcher (AttrCudaArtifacts.psm1) starts git with the generator's own stderr, so
+        # git's diagnostic for the missing blob reached the caller's console while the run held the git environment. The generator now runs in a child process
+        # of its own whose streams it reads; nothing but the typed RESULT line reaches the caller.
+        self.assertEqual(proc.stderr, "", "a diagnostic of a process the generator started reached the caller")
 
     def test_every_process_the_generator_starts_and_every_tooling_read_is_inside_a_try_with_a_catch(self) -> None:
         # adversary pass-12 A2 on 5f2bb0c2, its class: with $ErrorActionPreference = 'Stop', a native program that cannot START throws instead of setting an exit
@@ -909,25 +913,34 @@ class GeneratorTests(_GeneratorCase):
         # B snapshotted after A scrubbed; A then restored the caller's GIT_TRACE while B's git still ran (B's git appended to the trace file), and B finally put
         # its scrubbed snapshot back over the caller's values. A generator run now holds a per-process lock from its snapshot to its restore, so a second run in
         # the same process starts its snapshot only after the first has put the caller's environment back.
-        # "held-lock": deterministic. While another thread of the process holds the lock, a run must not touch the environment (on the old code it scrubbed
-        # GIT_TRACE to '0', or had already finished, within the wait), and once the lock is released it emits and leaves GIT_TRACE as it was.
-        trace = self.tmp / "same-process-held-trace.txt"
-        out = self.tmp / "same-process-held.job.ps1"
-        command = (f"$env:GIT_TRACE = {_q(str(trace))}; "
-                   "$lock = [System.Threading.Mutex]::new($false, 'Local\\MLVApp.ReferenceFrameGenerator.GitEnvironment.' + $PID); [void]$lock.WaitOne(); "
-                   + self._runspace_generator("b", out) +
-                   "$heldDone = $bHandle.AsyncWaitHandle.WaitOne(8000); $heldTrace = $env:GIT_TRACE; $lock.ReleaseMutex(); "
-                   "$done = $bHandle.AsyncWaitHandle.WaitOne(300000); "
-                   "$output = @(try { $b.EndInvoke($bHandle) | ForEach-Object { [string]$_ } } catch { 'THREW ' + $_.Exception.Message }); "
-                   "Write-Output \"HELD_DONE=$heldDone\"; Write-Output \"HELD_TRACE=$heldTrace\"; Write-Output \"DONE=$done\"; "
-                   "Write-Output ('EMITTED=' + (@($output | Where-Object { $_ -like 'RESULT=REFERENCE_FRAME_JOB_EMITTED*' }).Count -eq 1)); Write-Output \"AFTER_TRACE=$env:GIT_TRACE\"")
+        # r7 (adversary pass-16 A3 on e538cbe1 and pass-15 A2 on 5a263262, the class): a lock only ORDERED the runs; while one held it, the process environment
+        # every runspace reads was the scrubbed one (an observer of A's result object saw B's GIT_OPTIONAL_LOCKS=0), and a peer runspace's GIT_DIR written mid-run
+        # steered the run's reads. The generator now runs in a child process of its own and never writes the calling process's environment at all.
+        # "sampled": the main thread samples the process environment the whole time two runs work in two runspaces, and sets a peer's GIT_DIR (a directory that
+        # is no repository) right after both start: no sample ever differs from the caller's values, and both runs still finish as they would alone.
+        trace = self.tmp / "same-process-sampled-trace.txt"
+        peer_git_dir = self.tmp / "same-process-peer-git-dir-not-a-repository"
+        peer_git_dir.mkdir(exist_ok=True)
+        out_a = self.tmp / "same-process-sampled-a.job.ps1"
+        out_b = self.tmp / "same-process-sampled-b.job.ps1"
+        command = (f"$env:GIT_TRACE = {_q(str(trace))}; $env:GIT_OPTIONAL_LOCKS = '1'; $samples = 0; $changed = 0; "
+                   + self._runspace_generator("a", out_a, ("GpuPlaybackRecon", "OFF")) + self._runspace_generator("b", out_b) +
+                   f"$env:GIT_DIR = {_q(str(peer_git_dir))}; "
+                   "while (-not ($aHandle.IsCompleted -and $bHandle.IsCompleted)) { $samples++; "
+                   f"if ($env:GIT_TRACE -cne {_q(str(trace))} -or $env:GIT_OPTIONAL_LOCKS -cne '1' -or $env:GIT_DIR -cne {_q(str(peer_git_dir))}) {{ $changed++ }}; "
+                   "[System.Threading.Thread]::Sleep(5) }; "
+                   "$aOut = @(try { $a.EndInvoke($aHandle) | ForEach-Object { [string]$_ } } catch { 'THREW' }); "
+                   "$bOut = @(try { $b.EndInvoke($bHandle) | ForEach-Object { [string]$_ } } catch { 'THREW' }); "
+                   "Write-Output ('A_REFUSED=' + (@($aOut | Where-Object { $_ -ceq 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID' }).Count -eq 1)); "
+                   "Write-Output ('B_EMITTED=' + (@($bOut | Where-Object { $_ -like 'RESULT=REFERENCE_FRAME_JOB_EMITTED*' }).Count -eq 1)); "
+                   "Write-Output \"SAMPLES=$samples\"; Write-Output \"CHANGED=$changed\"; Write-Output \"AFTER_TRACE=$env:GIT_TRACE\"")
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env, timeout=600)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line and line.split("=", 1)[0].isupper()}
-        self.assertEqual(lines.get("HELD_DONE"), "False", "a second run in the same process finished while another held the git environment")
-        self.assertEqual(lines.get("HELD_TRACE"), str(trace), "a second run in the same process changed the git environment while another held it")
-        self.assertEqual((lines.get("DONE"), lines.get("EMITTED")), ("True", "True"), proc.stdout + proc.stderr)
+        self.assertEqual((lines.get("A_REFUSED"), lines.get("B_EMITTED")), ("True", "True"), proc.stdout + proc.stderr)
+        self.assertGreater(int(lines.get("SAMPLES", "0")), 0, proc.stdout)
+        self.assertEqual(lines.get("CHANGED"), "0", "the calling process's git environment changed while generator runs worked in it")
         self.assertEqual(lines.get("AFTER_TRACE"), str(trace), "the caller's GIT_TRACE was not put back")
         self.assertFalse(trace.exists(), "a git started by the generator wrote the caller's GIT_TRACE target")
         # "adversary-A1-concurrent": the finding's own input without its pause (A refuses on -GpuPlaybackRecon OFF while B emits, both in one process); whatever
@@ -960,15 +973,22 @@ class GeneratorTests(_GeneratorCase):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         # adversary pass-15 A1 on 5a263262, its related input: with -Verbose and the verbose stream merged into the output (4>&1), the module imports' verbose
         # records reached the caller's pipeline under the lock. The generator pins every preference of the other streams off in its own scope.
-        for label, extra in (("adversary-A1-emitted", ""), ("typed-refusal", "-GpuPlaybackRecon OFF"), ("adversary-pass15-A1-verbose-merged", "-Verbose 4>&1"),
-                             ("every-stream-merged", "-Verbose -Debug *>&1")):
+        # adversary pass-16 A1 on e538cbe1, its own input: a caller's $PSDefaultParameterValues bound -Verbose on the generator's own Import-Module calls, so
+        # their verbose records still reached the merged pipeline under the lock. And pass-16 A3: every object the caller receives sees the caller's own git
+        # environment (GIT_OPTIONAL_LOCKS stays the caller's '1'), never a scrubbed one.
+        for label, pre, extra in (("adversary-A1-emitted", "", ""), ("typed-refusal", "", "-GpuPlaybackRecon OFF"),
+                                  ("adversary-pass15-A1-verbose-merged", "", "-Verbose 4>&1"), ("every-stream-merged", "", "-Verbose -Debug *>&1"),
+                                  ("adversary-pass16-A1-import-verbose-default", "$PSDefaultParameterValues['Import-Module:Verbose'] = $true; ", "4>&1"),
+                                  ("every-default-every-stream", "$PSDefaultParameterValues['*:Verbose'] = $true; $PSDefaultParameterValues['*:Debug'] = $true; ", "*>&1")):
             with self.subTest(label=label):
                 trace = self.tmp / f"pipeline-lock-trace-{label}.txt"
                 out = self.tmp / f"pipeline-lock-{label}.job.ps1"
                 out_b = self.tmp / f"pipeline-lock-second-{label}.job.ps1"
-                command = (f"$env:GIT_TRACE = {_q(str(trace))}; $probeText = {_q(probe[2:-2])}; $held = 0; $objects = 0; $started = $false; $secondDone = 'none'; "
+                command = (f"{pre}$env:GIT_TRACE = {_q(str(trace))}; $env:GIT_OPTIONAL_LOCKS = '1'; $probeText = {_q(probe[2:-2])}; $held = 0; $objects = 0; "
+                           "$started = $false; $secondDone = 'none'; "
                            f"& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} "
                            f"-OutFile {_q(str(out))} {extra} | ForEach-Object {{ $objects++; "
+                           "if ($env:GIT_OPTIONAL_LOCKS -cne '1') { $held++ }; "
                            "$r = [powershell]::Create(); [void]$r.AddScript($probeText); if (-not [bool](@($r.Invoke())[0])) { $held++ }; $r.Dispose(); "
                            "if ([string]$_ -like 'RESULT=*') { "
                            + self._runspace_generator("b", out_b) +
@@ -984,12 +1004,12 @@ class GeneratorTests(_GeneratorCase):
                 self.assertEqual(lines.get("AFTER_TRACE"), str(trace))
                 self.assertFalse(trace.exists(), "a git started by one of the runs wrote the caller's GIT_TRACE target")
 
-    def test_a_generator_run_re_entered_on_the_same_thread_is_refused_typed_and_never_snapshots_the_scrubbed_environment(self) -> None:
+    def test_a_callers_function_shadowing_a_command_the_generator_runs_is_never_called_so_no_run_is_re_entered(self) -> None:
         # adversary pass-14 A1 on 9a632fbb, its second input: a mutex is recursive, so a call back into the generator ON THE SAME THREAD while a run holds the git
         # environment (here: a caller's global function that shadows a command the generator runs) re-acquired it and snapshotted the first run's SCRUBBED values as
-        # "the caller's". The nested run is now refused, typed (REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED); the outer run goes on.
-        # The shadowed command was `git` until pass 15 (a caller's `git` function or alias is now refused before the lock is taken, test below); it is Test-Path,
-        # reached under the lock when the canonical validator is looked up.
+        # "the caller's". r6 refused the nested run, typed; adversary pass-16 A2 on e538cbe1, the same input: that refusal line itself reached the caller while the
+        # outer run still held the scrubbed environment. r7: the generator runs in a child process of its own (no profile, none of the caller's functions,
+        # aliases or defaults), so the caller's Test-Path is never called, nothing is re-entered, and the outer run emits.
         trace = self.tmp / "reentry-trace.txt"
         out = self.tmp / "reentry-outer.job.ps1"
         nested_out = self.tmp / "reentry-nested.job.ps1"
@@ -1006,30 +1026,93 @@ class GeneratorTests(_GeneratorCase):
         proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env, timeout=600)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line and line.split("=", 1)[0].isupper()}
-        self.assertEqual(lines.get("NESTED"), "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_ENVIRONMENT_REENTERED", proc.stdout + proc.stderr)
+        self.assertEqual(lines.get("NESTED"), "", "the caller's Test-Path function ran inside the generator and re-entered it")
         self.assertFalse(nested_out.exists())
         self.assertEqual(lines.get("OUTER_EMITTED"), "True", proc.stdout + proc.stderr)
         self.assertEqual(lines.get("AFTER_TRACE"), str(trace))
         self.assertFalse(trace.exists(), "a git started by the generator wrote the caller's GIT_TRACE target")
 
-    def test_a_git_or_python_the_callers_session_defines_as_a_function_or_alias_is_refused_before_anything_runs(self) -> None:
-        # adversary pass-15 A1 on 5a263262, its class: every `& git` of the generator (and of the modules it imports) resolves a caller's global `git` function or
-        # alias before git.exe, so the caller's code ran INSIDE the held lock (a nested run there, or a wait on a third run, deadlocked) and chose what every read
-        # returned. `git`, `python.exe` and `py.exe` must each resolve to an application, or the run is refused, typed, before the lock is taken.
-        for label, definition, code in (
-                ("adversary-pass15-A1-git-function", "function global:git { & git.exe @args }", "REFERENCE_FRAME_GIT_NOT_AN_APPLICATION"),
-                ("git-alias", "Set-Alias -Name git -Value git.exe -Scope Global", "REFERENCE_FRAME_GIT_NOT_AN_APPLICATION")):
+    def test_no_function_alias_or_default_of_the_callers_session_runs_in_the_generator(self) -> None:
+        # adversary pass-15 A1 on 5a263262, its class: every `& git` of the generator (and of the modules it imports) resolved a caller's global `git` function or
+        # alias before git.exe, so the caller's code ran INSIDE the held lock. r6 refused such a session; adversary pass-16 A1/A2 on e538cbe1 found the same class
+        # through other names (a default bound on Import-Module, a shadowed Test-Path). r7: the generator runs in a child process of its own, started with no
+        # profile, and the part that runs in the caller's session starts it through .NET alone (no command lookup), so no function, alias or default of the
+        # caller's session is ever reached: each one here counts its calls, and the run emits the same job and result object it would emit without them.
+        shadowed = ("git", "git.exe", "python.exe", "py.exe", "Get-Command", "Join-Path", "Test-Path", "Resolve-Path", "Import-Module", "Write-Output",
+                    "ConvertFrom-Json", "ConvertTo-Json", "Select-Object", "Split-Path", "New-Item", "Remove-Item", "Get-Content", "Out-Null")
+        functions = "".join(f"function global:{name} {{ $global:called++ }}; " for name in shadowed)
+        for label, definition in (("adversary-pass15-A1-functions", functions),
+                                  ("aliases-and-defaults", "function global:Shadow-Called { $global:called++ }; "
+                                   + "".join(f"Set-Alias -Name {name} -Value Shadow-Called -Scope Global; " for name in ("git", "python.exe", "py.exe", "Join-Path", "Test-Path"))
+                                   + "$PSDefaultParameterValues['*:Verbose'] = $true; $PSDefaultParameterValues['*:ErrorAction'] = 'Stop'; ")):
             with self.subTest(label=label):
-                out = self.tmp / f"git-shadow-{label}.job.ps1"
-                command = (f"{definition}; $lines = @(& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} "
-                           f"-RepoRoot {_q(str(self.repo))} -OutFile {_q(str(out))} | ForEach-Object {{ [string]$_ }}); "
-                           "Write-Output (\"CODE=$LASTEXITCODE\"); $lines")
+                out = self.tmp / f"session-shadow-{label}.job.ps1"
+                command = (f"$global:called = 0; {definition}$lines = @(& {_q(str(GENERATOR))} -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} "
+                           f"-RepoRoot {_q(str(self.repo))} -OutFile {_q(str(out))} *>&1); $code = $LASTEXITCODE; $calls = $global:called; "
+                           "$objects = @(foreach ($line in $lines) { if ($line -isnot [string]) { $line } }); "
+                           "$text = @(foreach ($line in $lines) { if ($line -is [string]) { $line } }); "
+                           "[Console]::Out.WriteLine(\"CODE=$code\"); [Console]::Out.WriteLine(\"CALLS=$calls\"); [Console]::Out.WriteLine(\"RECORDS=$($lines.Count)\"); "
+                           "[Console]::Out.WriteLine(\"OBJECTS=$($objects.Count)\"); "
+                           "if ($objects.Count -eq 1) { $o = $objects[0]; [Console]::Out.WriteLine(\"OBJ_JOBFILE=$($o.jobFile)\"); "
+                           "[Console]::Out.WriteLine(\"OBJ_STARTFRAME_INT=$($o.startFrame -is [int])\"); [Console]::Out.WriteLine(\"OBJ_FILES=$(@($o.files).Count)\"); "
+                           "[Console]::Out.WriteLine(\"OBJ_FILE0=$(@($o.files)[0].name)\"); [Console]::Out.WriteLine(\"OBJ_JOBID=$($o.jobId)\") }; "
+                           "foreach ($t in $text) { [Console]::Out.WriteLine($t) }")
                 env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
                 proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout, proc.stdout + proc.stderr)
-                self.assertIn(f"RESULT=REFERENCE_FRAME_JOB_REFUSED CODE={code}", proc.stdout)
-                self.assertFalse(out.exists())
+                lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line and line.split("=", 1)[0].isupper()}
+                self.assertEqual(lines.get("CALLS"), "0", "a function or alias of the caller's session ran inside the generator: " + proc.stdout + proc.stderr)
+                self.assertEqual(lines.get("CODE"), "0", proc.stdout + proc.stderr)
+                # exactly the RESULT line and the result object: no record of any other stream reached the caller, whatever its defaults
+                self.assertEqual((lines.get("RECORDS"), lines.get("OBJECTS")), ("2", "1"), proc.stdout + proc.stderr)
+                self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+                self.assertIn(f" JOB={out}", proc.stdout)
+                self.assertEqual(lines.get("OBJ_JOBFILE"), str(out))
+                self.assertEqual((lines.get("OBJ_STARTFRAME_INT"), lines.get("OBJ_FILES"), lines.get("OBJ_FILE0")), ("True", "2", "capture-reference-frame.ps1"), proc.stdout)
+                self.assertIn(f"JOB_ID = '{lines.get('OBJ_JOBID')}'", out.read_text(encoding="utf-8"))
+
+    def test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command(self) -> None:
+        # r7, the class of adversary pass-15 A1 and pass-16 A1/A2: any command the generator looks up in the caller's session can be the caller's function, alias
+        # or default. Everything before the ISOLATION (end) marker (the part a caller's session runs) is language and .NET calls only: no CommandAst at all.
+        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(GENERATOR)) + ", [ref]$null, [ref]$null); "
+                   "$end = @($ast.Extent.Text -split \"`n\" | Select-String -SimpleMatch '# --- ISOLATION (end) ---' | ForEach-Object { $_.LineNumber }); "
+                   "Write-Output ('END=' + ($end -join ',')); "
+                   "if ($end.Count -eq 1) { foreach ($c in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) { "
+                   "if ($c.Extent.StartLineNumber -lt $end[0]) { Write-Output ('COMMAND ' + $c.Extent.StartLineNumber + ' ' + $c.Extent.Text) } } }")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        ends = [line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("END=")]
+        self.assertEqual(len(ends), 1, proc.stdout)
+        self.assertRegex(ends[0], r"^[0-9]+$", "the generator has no single ISOLATION (end) marker")
+        self.assertGreater(int(ends[0]), 150, "the ISOLATION (end) marker sits before the parameter block's end")
+        self.assertEqual([line for line in proc.stdout.splitlines() if line.startswith("COMMAND ")], [], "a command runs in the caller's session")
+
+    def test_the_py_launcher_is_resolved_once_to_the_interpreter_it_selects(self) -> None:
+        # adversary pass-16 A5 on e538cbe1, its class: with no python.exe on PATH, Python was `py.exe -3`, and each of the probe, the validator and the resolver
+        # started the LAUNCHER again, which re-reads its selection (PY_PYTHON3, the registry) every time, so the three could run three interpreters. The launcher is
+        # now asked once for the interpreter it selects (sys.executable), and every Python step runs that file. Resolve-ReferenceFramePython is run from the
+        # generator's own AST in a test session whose application lookup finds py.exe and no python.exe (the session's Get-Command is the test's seam: the
+        # generator's child runs it with no caller functions, so this case drives only the function's launcher branch).
+        launcher = shutil.which("py.exe")
+        if launcher is None:
+            self.skipTest("no py launcher on this host")
+        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(GENERATOR)) + ", [ref]$null, [ref]$null); "
+                   "$f = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Resolve-ReferenceFramePython' }, $true); "
+                   "function Stop-Refused([string]$Code) { Write-Output \"REFUSED=$Code\"; exit 21 }; "
+                   "function Get-Command { param([string]$Name, $CommandType, $ErrorAction) if ($Name -ceq 'python.exe') { return $null }; "
+                   "Microsoft.PowerShell.Core\\Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue }; "
+                   "Invoke-Expression $f.Extent.Text; $r = @(Resolve-ReferenceFramePython); "
+                   "Write-Output ('COUNT=' + $r.Count); for ($i = 0; $i -lt $r.Count; $i++) { Write-Output ('ITEM' + $i + '=' + $r[$i]) }")
+        env = dict(os.environ)
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line}
+        self.assertEqual(lines.get("COUNT"), "1", "Python is still the launcher plus its selector, re-resolved at every step: " + proc.stdout)
+        selected = lines.get("ITEM0", "")
+        self.assertTrue(os.path.isabs(selected) and os.path.isfile(selected), proc.stdout)
+        self.assertNotEqual(os.path.normcase(os.path.basename(selected)), "py.exe", proc.stdout)
+        expected = subprocess.run([launcher, "-3", "-I", "-S", "-c", "import sys; print(sys.executable)"], capture_output=True, text=True, env=env).stdout.strip()
+        self.assertEqual(os.path.normcase(selected), os.path.normcase(expected))
 
     def test_a_startup_module_in_the_interpreters_own_site_packages_never_runs_in_the_generators_python(self) -> None:
         # adversary pass-14 A2 on 9a632fbb, its own input: -I does not turn site initialisation off, so a sitecustomize.py in the site-packages of a virtual
