@@ -940,11 +940,14 @@ function Get-VenueSupplementarySpecSkip {
     # census-eligible (Invoke-VenueChain.ps1 Test-ChainSuppCensusEligible fails closed), so ultra-magnus's claim was listed as an output of a Bachelor-only chain and a spec
     # at that path ended the chain LEG_SPEC_IS_CHAIN_OUTPUT. Such a spec is a skip whatever membership says (membership only names the reason), so with no block a helper
     # failure is the block's skip, NO_SUPPLEMENTARY_CRITERIA, as on base; with a block it still throws (the caller's typed SUPPLEMENTARY_ERROR).
+    # r8 (adversary pass 17 A2 on 40b35857): "a block" is a USABLE criteria list. The block's verdict (Get-VenueSupplementaryBlockSkip, no helper needed) is judged first, so a
+    # present but unusable block (criteria.supplementary.cpu = null) is a skip a missing helper cannot turn into a throw. BACKEND_NOT_IN_SPEC keeps its precedence.
+    $blockSkip = Get-VenueSupplementaryBlockSkip -Block $block
     $listed = $null
     try {
         # r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no command of that name": a caller's
         # global function of the same name satisfied that test and answered for the validator's rule. The module-scope import is what the name resolves to here.
-        if (-not $script:VenueDvMembershipImported) {
+        if (-not $script:VenueDvMembershipImported -or $null -eq $script:VenueDvMembershipCommand) {
             # (pass 13 A2: -ErrorAction Stop, so a failed import throws and never sets the flag; a later call imports again)
             # r7 (adversary pass 14 A2 on aa2f71e2): an import that RETURNS has not necessarily brought the helper: a sibling without it (an older DualVenueRunner.psm1 beside
             # this file) imports silently, so the flag was set, the call failed and every later call skipped the import, even once the sibling was corrected. The flag is set
@@ -964,14 +967,25 @@ function Get-VenueSupplementarySpecSkip {
                 throw "VENUE_HELPER_MISSING $(Join-Path $PSScriptRoot 'DualVenueRunner.psm1') exports no Test-DvLegSpecBackend (a sibling from another revision?); the offer's backend membership cannot be judged, so no spec is offered"
             }
             $script:VenueDvMembershipImported = $true
+            # r8 (adversary pass 17 A4 on 40b35857): the PROVED command is the one called. A caller's alias of the helper's name outranks every function in PowerShell's
+            # command lookup, so a by-name call ran the caller's command while the proof above read the module's function.
+            $script:VenueDvMembershipCommand = $dvCmd
         }
-        $listed = [bool](Test-DvLegSpecBackend -Spec $spec -Backend $b)
-    } catch { if ($null -ne $block) { throw } }
+        $listed = [bool](& $script:VenueDvMembershipCommand -Spec $spec -Backend $b)
+    } catch { if ($null -eq $blockSkip) { throw } }
     if ($false -eq $listed) { return 'BACKEND_NOT_IN_SPEC' }
-    if ($null -eq $block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    return $blockSkip
+}
+
+function Get-VenueSupplementaryBlockSkip {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 17 A2 on 40b35857): the block's own verdict, judged BEFORE membership (which needs the shared helper): $null for a
+    # usable criteria list, else NO_SUPPLEMENTARY_CRITERIA. A present but unusable block (criteria.supplementary.cpu = null) used to count as a block, so a missing helper
+    # still threw for a leg that can never be offered. Pure: reads only the property it is handed.
+    param([AllowNull()]$Block)
+    if ($null -eq $Block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
     # r1 (adversary A3 on a08e84db): the block is a JSON LIST of criterion objects ([] is the informational list). null, a scalar, an object or a list holding a non-object
     # ([null]) is no criteria list: Test-DvCriteria drops the nulls and would grade such a leg informational, so it is never offered (and takes no claim or probe)
-    if ($block.Value -isnot [array] -or @($block.Value | Where-Object { $_ -isnot [System.Management.Automation.PSCustomObject] }).Count -gt 0) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    if ($Block.Value -isnot [array] -or @($Block.Value | Where-Object { $_ -isnot [System.Management.Automation.PSCustomObject] }).Count -gt 0) { return 'NO_SUPPLEMENTARY_CRITERIA' }
     # r1 continuation (adversary A2 on 671d374b): each object must be a well-formed criterion. A missing value read as 0 and passed `gt`; an object value threw in
     # Test-DvCriteria's [double] conversion after the claim and probe. A criterion is {metric: non-blank string, op: eq|ne|gt|ge|lt|le, value: present}, where value is a
     # number for gt|ge|lt|le and any JSON scalar for eq|ne. Anything else is no criteria list. This checks the SPEC's side only: whether the captured metric is a number is
@@ -980,7 +994,7 @@ function Get-VenueSupplementarySpecSkip {
     # never list the scalar types.
     # r3 (adversary pass 5 A2 on 91cbc8d2): likewise a date-shaped METRIC name ("2026-11-01T01:30:00-05:00") is a JSON string. ConvertFrom-VenueLegSpecText keeps it a [string]
     # where the host can, and a [DateTime] / [DateTimeOffset] read on an older host is the JSON string it came from (DualVenueRunner.psm1 reads both as a JSON string the same way).
-    foreach ($c in @($block.Value)) {
+    foreach ($c in @($Block.Value)) {
         $m = $c.PSObject.Properties['metric']; $o = $c.PSObject.Properties['op']; $v = $c.PSObject.Properties['value']
         $mIsString = ($null -ne $m -and ($m.Value -is [string] -or $m.Value -is [datetime] -or $m.Value -is [datetimeoffset]))
         # r3 (adversary pass 6 A2 on 3b9c3a5c): a PRESENT null value is the JSON scalar null, which eq|ne grade (`$actual -ne $null`); only an absent value, or a null under an

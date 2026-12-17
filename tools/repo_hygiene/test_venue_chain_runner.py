@@ -3101,10 +3101,12 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertNotIn("function Test-DvLegSpecBackend", chain)
         line = [l for l in dvr.splitlines() if "LEG_SPEC_MISMATCH: the receipt backend is not one of" in l]
         self.assertEqual(len(line), 1, line)
-        self.assertIn("Test-DvLegSpecBackend -Spec $spec -Backend $backend", line[0])
+        # r8 (adversary pass 17 A4): each caller invokes the PROVED function object of Test-DvLegSpecBackend, never the name (a caller's alias outranks a function)
+        self.assertIn("& $script:DvLegSpecBackendCommand -Spec $spec -Backend $backend", line[0])
+        self.assertEqual(dvr.count("$script:DvLegSpecBackendCommand = $ExecutionContext.InvokeCommand.GetCommand('Test-DvLegSpecBackend', "), 1)
         self.assertNotIn("$specBackends", dvr)
         gate = chain[chain.index("function Get-VenueSupplementarySpecSkip {"):chain.index("function Get-VenueSupplementaryIdle {")]
-        self.assertIn("Test-DvLegSpecBackend -Spec $spec -Backend $b", gate)
+        self.assertIn("& $script:VenueDvMembershipCommand -Spec $spec -Backend $b", gate)
         self.assertNotIn("StringComparison]::Ordinal) }).Count", gate)
         # the shared function resolves from DualVenueRunner.psm1 in the offer's own module scope
         got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $null = Get-VenueSupplementarySpecSkip -SpecPath 'x' -Backend cpu -SpecText '{{\"backends\":[\"cpu\"]}}'; "
@@ -3898,6 +3900,71 @@ $out | ConvertTo-Json -Compress -Depth 3
         bad = [(c["text"], c["backend"], g, {k: c[k] for k in ("member", "offer", "shape")}) for c, g in zip(cases, got)
                if (g["member"], g["offer"], g["shape"]) != (c["member"], c["offer"], c["shape"])]
         self.assertEqual(bad, [], bad[:20])
+
+    def test_r8_p17_a2_an_unusable_supplementary_block_is_a_skip_even_without_the_offer_helper(self) -> None:
+        """r8 (adversary pass 17 A2 on 40b35857): the pass-16 fix counted a PRESENT block property as a block, so criteria.supplementary.cpu = null (or [null], a scalar, an
+        object, a malformed criterion) still let a missing helper's VENUE_HELPER_MISSING escape, and the census then listed ultra-magnus's claim file. The block's verdict is
+        judged first (Get-VenueSupplementaryBlockSkip): an unusable block is NO_SUPPLEMENTARY_CRITERIA with or without the helper; a usable one still throws without it."""
+        stub = "function Get-VenueStubOnly { 'stub' }\nExport-ModuleMember -Function Get-VenueStubOnly\n"
+        d = Path(tempfile.mkdtemp(prefix="p17a2-", dir=self.case))
+        for p in DV.glob("*.psm1"):
+            if p.name != "DualVenueRunner.psm1":
+                shutil.copy2(p, d / p.name)
+        (d / "DualVenueRunner.psm1").write_text(stub, encoding="utf-8")
+        blocks = {"null": None, "nulls": [None], "scalar": "x", "object": {}, "nometric": [{"op": "eq", "value": 1}], "badop": [{"metric": "m", "op": "zz", "value": 1}]}
+        body = "".join(f"try {{ '{k}=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{json.dumps({'backends': ['cpu'], 'criteria': {'supplementary': {'cpu': v}}})}') }} catch {{ '{k}=THREW' }}\n"
+                       for k, v in blocks.items())
+        body += "try { 'usable=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{\"backends\":[\"cpu\"],\"criteria\":{\"supplementary\":{\"cpu\":[]}}}') } catch { 'usable=THREW' }\n"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"Import-Module '{d / 'VenueChain.psm1'}' -Force -DisableNameChecking\n" + body],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual([l for l in r.stdout.splitlines() if "=" in l], [f"{k}=NO_SUPPLEMENTARY_CRITERIA" for k in blocks] + ["usable=THREW"], r.stdout + r.stderr)
+
+    def test_r8_p17_a3_a_scalar_backends_spec_refuses_the_whole_set_with_and_without_an_explicit_backend(self) -> None:
+        """r8 (adversary pass 17 A3 on 40b35857): the whole-set walk read backends through @() (the scalar "cpu" made a cpu cell) while the explicit selection (the receipt
+        membership rule) dropped that spec silently, so -Backend cpu planned a set without it and exit 0. A spec whose backends is present and not an array refuses the set
+        DVE_LEGSET_INVALID, with -Backend cpu and with no backend; the unchanged set is the control."""
+        tmp = Path(tempfile.mkdtemp(prefix="p17a3-", dir=self.case))
+        root = tmp / "dual-venue"
+        shutil.copytree(DV, root)
+        spec_path = root / "legs" / "m16-1243-display-windowed-s2.json"
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        for name, mutate in (("control", False), ("scalar", True)):
+            if mutate:
+                spec_path.write_text(json.dumps({**spec, "backends": "cpu"}, indent=2), encoding="utf-8")
+            for backend in ("cpu", ""):
+                with self.subTest(case=name, backend=backend):
+                    script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force -DisableNameChecking\n"
+                              f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{root / 'legsets' / 'display-matrix.json'}'" + (f" -Backend {backend}" if backend else "")
+                              + "; 'CELLS=' + @($p.cells).Count } catch { 'THREW ' + $_.Exception.Message }\n")
+                    r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+                    lines = [l for l in r.stdout.splitlines() if l.startswith(("CELLS=", "THREW"))]
+                    self.assertEqual(len(lines), 1, r.stdout + r.stderr)
+                    if mutate:
+                        self.assertTrue(lines[0].startswith("THREW DVE_LEGSET_INVALID") and "not a JSON array" in lines[0], lines[0])
+                    else:
+                        self.assertEqual(lines[0], "CELLS=6" if backend else "CELLS=12", r.stdout + r.stderr)
+
+    def test_r8_p17_a4_a_callers_alias_of_a_proved_helper_never_answers_for_it(self) -> None:
+        """r8 (adversary pass 17 A4 on 40b35857): the helper imports proved the module FUNCTION (GetCommand with CommandTypes Function) but then called it by NAME, and a
+        caller's alias outranks every function in PowerShell's command lookup: an alias Test-DvLegSpecBackend -> a caller function returning $false made the offer
+        BACKEND_NOT_IN_SPEC for a listed backend, and the planner's explicit selection and planned-type reader followed the same name. Each now invokes the proved function
+        object. The adversary's input on the offer, the planner's explicit selection and the planner's Get-VenuePlannedLegType; each also without the alias (control)."""
+        offer = "'R=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{\"backends\":[\"cpu\"],\"criteria\":{\"supplementary\":{\"cpu\":[]}}}')"
+        plan = (f"$p = Get-DvLegSetPlan -LegSetPath '{DV / 'legsets' / 'display-matrix.json'}' -Backend cpu; "
+                "'R=' + @($p.cells).Count + ':' + ((@($p.cells | ForEach-Object { [string]$_.plannedLegType }) | Sort-Object -Unique) -join ',')")
+        rows = (("Test-DvLegSpecBackend", "function global:Test-CallerBackend { param($Spec, $Backend) $false }", "Test-CallerBackend", "VenueChain.psm1", offer, "R="),
+                ("Test-DvLegSpecBackend", "function global:Test-CallerBackend { param($Spec, $Backend) $false }", "Test-CallerBackend", "DualVenueRunner.psm1", plan, "R=6:playback"),
+                ("Get-VenuePlannedLegType", "function global:Get-CallerType { param($SpecText) 'unknown' }", "Get-CallerType", "DualVenueRunner.psm1", plan, "R=6:playback"))
+        for name, fn, target, importer, body, want in rows:
+            for aliased in (True, False):
+                with self.subTest(name=name, importer=importer, aliased=aliased):
+                    script = ((f"{fn}\nSet-Alias -Name {name} -Value {target} -Scope Global\n" if aliased else "")
+                              + f"Import-Module '{DV / importer}' -Force -DisableNameChecking\n"
+                              f"try {{ {body} }} catch {{ 'THREW ' + $_.Exception.Message }}\n")
+                    r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+                    self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("R=", "THREW"))], [want], r.stdout + r.stderr)
 
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.
