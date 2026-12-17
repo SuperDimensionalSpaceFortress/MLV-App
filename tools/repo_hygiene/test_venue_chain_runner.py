@@ -2142,9 +2142,57 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         self.assertEqual(got["plain"], "", got)
         self.assertNotEqual(got["outside"], "", got)
         self.assertEqual((got["rename"], got["delete"]), ("REFUSED", "REFUSED"), got)
+        # r11 (48f3d56a A4): the hold and the path judgement are ONE module function the leg calls before it compares the digest
         leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
-        self.assertIn("Get-VenueContractPathReparse -Path $gf", leg)
-        self.assertLess(leg.index("Get-VenueContractPathReparse -Path $gf"), leg.index("$lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count)"))
+        self.assertIn("Lock-VenueGeneratorContract -Paths $contractPaths", leg)
+        self.assertLess(leg.index("Lock-VenueGeneratorContract -Paths $contractPaths"), leg.index("$lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count)"))
+
+    def test_vpgvp1_r11_48f3d56a_a4_a_link_swapped_for_a_plain_path_after_the_hash_never_passes(self) -> None:
+        """adversary pass 48f3d56a A4 (blocker, introduced; = f8a4916f A5): the leg hashed each contract file through a handle that followed links, then judged the
+        path BY NAME for reparse points. A link swapped for a plain path between the two (the handle still holds the old target) passed the judgement, and the generator
+        loaded the plain path's other bytes by name. The judgement is now made on the handles themselves: every component below the root is opened WITHOUT following a
+        link, refused when it is a reparse point, and held (no rename or delete) until the generator returns, so the name keeps reaching the bytes hashed. The swap is
+        the module's offline seam $script:VenueContractAfterHashHook (run once after the hash; $null in production): a junction folder on the way to the file is
+        replaced by a plain folder holding other bytes. Rows: that swap (refused, or the bytes hashed are the bytes now at the name), a junction left in place
+        (refused), a plain path with no swap (held and hashed), and a plain path whose folder the hook tries to move (the hold refuses the move)."""
+        rows = []
+        for case in ("swap", "junction", "plain", "move"):
+            root = self.case / f"r11-a4-{case}"
+            (root / "real" / "sub").mkdir(parents=True)
+            (root / "real" / "sub" / "gen.ps1").write_bytes(b"# the bytes hashed\n")
+            (root / "other" / "sub").mkdir(parents=True)
+            (root / "other" / "sub" / "gen.ps1").write_bytes(b"# other bytes\n")
+            if case in ("swap", "junction"):
+                path = root / "link" / "sub" / "gen.ps1"
+                setup = f"[void](New-Item -ItemType Junction -Path '{root / 'link'}' -Target '{root / 'real'}'); "
+            else:
+                path = root / "real" / "sub" / "gen.ps1"
+                setup = ""
+            hook = {"swap": f"{{ try {{ [IO.Directory]::Delete('{root / 'link'}'); [IO.Directory]::Move('{root / 'other'}', '{root / 'link'}'); $global:R11A4 = 'SWAPPED' }} catch {{ $global:R11A4 = 'REFUSED' }} }}",
+                    "move": f"{{ try {{ [IO.Directory]::Move('{root / 'real'}', '{root / 'moved'}'); [IO.Directory]::Move('{root / 'other'}', '{root / 'real'}'); $global:R11A4 = 'SWAPPED' }} catch {{ $global:R11A4 = 'REFUSED' }} }}"}.get(case, "$null")
+            rows.append((case, path, setup, hook, root))
+        body = "$o = [ordered]@{}; $m = Get-Module VenueLegSpecPreflight; "
+        for case, path, setup, hook, root in rows:
+            body += (setup + f"$global:R11A4 = 'NONE'; & $m {{ param($h) $script:VenueContractAfterHashHook = $h }} {hook}; "
+                     f"try {{ $r = Lock-VenueGeneratorContract -Paths @('{path}') -RepoRoot '{root}' }} finally {{ & $m {{ $script:VenueContractAfterHashHook = $null }} }}; "
+                     f"$now = try {{ $s = [IO.FileStream]::new('{path}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); "
+                     "try { ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() } } catch { 'UNREADABLE' }; "
+                     "foreach ($l in $r.locks) { $l.Dispose() }; "
+                     f"$o['{case}'] = [ordered]@{{ shas = @($r.shas); now = $now; hook = $global:R11A4 }}; ")
+        body += "[pscustomobject]$o | ConvertTo-Json -Compress -Depth 4"
+        got = self.preflight(body)
+        hashed = hashlib.sha256(b"# the bytes hashed\n").hexdigest()
+        swap = got["swap"]
+        with self.subTest(case="swap"):
+            self.assertTrue(len(swap["shas"]) == 0 or swap["shas"] == [swap["now"]],
+                            f"a junction swapped for a plain folder after the hash passed: hashed {swap['shas']}, the name now reads {swap['now']} ({swap['hook']})")
+        with self.subTest(case="junction"):
+            self.assertEqual(got["junction"]["shas"], [], got["junction"])
+        with self.subTest(case="plain"):
+            self.assertEqual(got["plain"]["shas"], [hashed], got["plain"])
+        with self.subTest(case="move"):
+            self.assertEqual(got["move"]["hook"], "REFUSED", got["move"])
+            self.assertEqual(got["move"]["shas"], [hashed], got["move"])
 
     def test_vpgvp1_r4_p7_a7_a8_bytes_only_mode_adds_no_generator_rule_and_every_bound_kind_resolves(self) -> None:
         """r4 adversary pass 7 A7: -NoGeneratorContract (the content guard's mode for changed bytes) still ran this card's argument build and combination rules, so a spec

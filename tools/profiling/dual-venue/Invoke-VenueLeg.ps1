@@ -716,30 +716,20 @@ try {
     # here (read, sharing read only: no writer, rename or delete can replace it while the handle is open), hashed through that handle, and held open until the generator
     # returns, so the bytes hashed are the bytes it loads. Any other bytes, or a file gone, is the typed refusal DVE_GENERATOR_CHANGED, before anything is generated.
     $expectGeneratorSha = $(if ($isExport) { $ExpectExportGeneratorSha256 } else { $ExpectPlaybackGeneratorSha256 })
-    $generatorLocks = [Collections.Generic.List[IO.FileStream]]::new()
+    $generatorLocks = [Collections.Generic.List[IDisposable]]::new()
     try {
         if ($expectGeneratorSha) {
-            $lockedShas = [Collections.Generic.List[string]]::new()
             # r4 (adversary pass 6 A3): EVERY file of the kind's contract, from the preflight's own list (Get-VenueGeneratorContractPaths: the generator, the time-budget module,
             # the length gate, then the dependents the generator loads by name during generation), this leg's -GeneratorScript first
-            Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Function Get-VenueGeneratorContractPaths, Get-VenueContractPathReparse -DisableNameChecking
+            Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Function Get-VenueGeneratorContractPaths, Lock-VenueGeneratorContract -DisableNameChecking
             $contractPaths = @(Get-VenueGeneratorContractPaths -Kind $(if ($isExport) { 'export' } else { 'playback' }))
             $contractPaths[0] = [IO.Path]::GetFullPath($GeneratorScript)
-            try {
-                foreach ($gf in $contractPaths) {
-                    $fs = [IO.FileStream]::new($gf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-                    $generatorLocks.Add($fs)
-                    $lockedShas.Add(([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($fs)) -replace '-', '').ToLowerInvariant())
-                }
-                # r4 (adversary pass 4c2f7edb A5): with every file held, no component of its path below the checkout may be a link: the handle holds the link's TARGET, so a link
-                # re-pointed after this hash would hand the generator other bytes by name. A plain path holding an open file can no longer be renamed or replaced.
-                # (a -GeneratorScript outside the checkout, an offline fixture, is judged on the file itself)
-                $repoRootFull = [IO.Path]::GetFullPath((Join-Path $here '..\..\..')).TrimEnd('\', '/')
-                foreach ($gf in $contractPaths) {
-                    $underRoot = $gf.StartsWith($repoRootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
-                    if (Get-VenueContractPathReparse -Path $gf -Root $(if ($underRoot) { $repoRootFull } else { [IO.Path]::GetDirectoryName($gf) })) { $lockedShas.Clear(); break }
-                }
-            } catch { $lockedShas.Clear() }
+            # r4 (adversary pass 4c2f7edb A5): with every file held, no component of its path below the checkout may be a link: the handle holds the link's TARGET, so a link
+            # re-pointed after this hash would hand the generator other bytes by name. r11 (adversary 48f3d56a A4): the hold and that judgement are ONE module function
+            # (Lock-VenueGeneratorContract); every handle it returns is held until the generator returns.
+            $lock = Lock-VenueGeneratorContract -Paths $contractPaths -RepoRoot ([IO.Path]::GetFullPath((Join-Path $here '..\..\..')))
+            foreach ($l in $lock.locks) { $generatorLocks.Add($l) }
+            $lockedShas = @($lock.shas)
             $lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count) {
                 ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((@($lockedShas | ForEach-Object { $_ + "`n" }) -join '')))) -replace '-', '').ToLowerInvariant()
             } else { '' })

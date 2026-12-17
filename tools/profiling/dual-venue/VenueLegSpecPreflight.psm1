@@ -696,6 +696,31 @@ function Get-VenueContractPathReparse {
     if (-not $cur -or -not [string]::Equals($cur.TrimEnd('\', '/'), $rootFull, [StringComparison]::OrdinalIgnoreCase)) { return [IO.Path]::GetFullPath($Path) }   # not under -Root
     ''
 }
+# r11 (adversary 48f3d56a A4): offline test seam only, $null in production: a scriptblock run once after every contract file is hashed and before any path is judged
+$script:VenueContractAfterHashHook = $null
+function Lock-VenueGeneratorContract {
+    # r11 (adversary 48f3d56a A4 / f8a4916f A5): Invoke-VenueLeg's hold of its generator contract, as ONE function the leg calls (moved from Invoke-VenueLeg.ps1). Every
+    # file of -Paths is opened, held and hashed through its handle, in order. Then no component of its path below -RepoRoot may be a reparse point (a path outside
+    # -RepoRoot, an offline fixture, is judged on the file itself). @{ locks = the handles to hold until the generator returns; shas = the lowercase sha256 of each
+    # file in order, or none when any open, hash or path judgement failed }.
+    param([Parameter(Mandatory)][string[]]$Paths, [Parameter(Mandatory)][string]$RepoRoot)
+    $locks = [Collections.Generic.List[IDisposable]]::new()
+    $shas = [Collections.Generic.List[string]]::new()
+    $repoRootFull = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+    try {
+        foreach ($gf in $Paths) {
+            $fs = [IO.FileStream]::new($gf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $locks.Add($fs)
+            $shas.Add(([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($fs)) -replace '-', '').ToLowerInvariant())
+        }
+        if ($null -ne $script:VenueContractAfterHashHook) { & $script:VenueContractAfterHashHook }
+        foreach ($gf in $Paths) {
+            $underRoot = $gf.StartsWith($repoRootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
+            if (Get-VenueContractPathReparse -Path $gf -Root $(if ($underRoot) { $repoRootFull } else { [IO.Path]::GetDirectoryName($gf) })) { $shas.Clear(); break }
+        }
+    } catch { $shas.Clear() }
+    [pscustomobject]@{ locks = $locks; shas = @($shas) }
+}
 # member =(generator parameter, the leg's cast; 'switch' = passed as $true when the JSON boolean is true): Invoke-VenueLeg.ps1, every leg that is not an export
 $script:VenuePlaybackGeneratorForwarded = [ordered]@{
     telemetryArm = @('TelemetryArm', 'string'); cpuQuiescenceThresholdPercent = @('CpuQuiescenceThresholdPercent', 'double')
@@ -1348,4 +1373,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecNativeType, Get-VenueLegSpecReadBoundSec,Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueGeneratorContractSha256, Get-VenueGeneratorShaArgs, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueGeneratorContractPaths, Get-VenueContractPathReparse
+Export-ModuleMember -Function Get-VenueLegSpecNativeType, Get-VenueLegSpecReadBoundSec,Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueGeneratorContractSha256, Get-VenueGeneratorShaArgs, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueGeneratorContractPaths, Get-VenueContractPathReparse, Lock-VenueGeneratorContract
