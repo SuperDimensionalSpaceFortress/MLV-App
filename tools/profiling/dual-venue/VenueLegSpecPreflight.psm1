@@ -190,8 +190,9 @@ public static class VenueLegSpecNative {
             // early wall reading re-reads the wall clock for its LABEL only (48f3d56a A5: a pause between the readings that the wall end passed is labelled the
             // wall end's); a wall end once seen is never unseen (ea5dccb5 A1).
             long wallNow = DateTime.UtcNow.Ticks;
+            long elapsedNow = sw.ElapsedMilliseconds;
             PauseBetweenJudgeSamples();
-            int left = BoundLeftMs(capMs, sw.ElapsedMilliseconds, notAfter, wallNow, monoEnd, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out wall);
+            int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out wall);
             if (left <= 0 && !wall) { wall = Past(notAfter); }
             return left;
         }

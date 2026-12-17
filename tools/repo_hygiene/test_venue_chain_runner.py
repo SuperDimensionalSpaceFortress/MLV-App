@@ -2260,6 +2260,31 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 elif pause == 0:
                     self.assertEqual(rc, 0, "an unpaused read was not OK")
 
+    def test_vpgvp1_r11_89165ab9_a2_a_final_judgement_never_answers_ok_from_a_stale_cap_reading(self) -> None:
+        """adversary pass 89165ab9 A2 (introduced by r11's reorder): Judge read the cap's elapsed time (the Stopwatch) and the absolute monotonic end's timestamp as
+        TWO readings, so a caller descheduled between them judged the cap on the older one and answered OK past the cap (BoundSec 0.1, no monotonic end). Both are
+        now ONE monotonic reading (the cap's elapsed time is derived from the same timestamp). The pause is TestJudgeSamplePauseMs on the caller's thread after
+        TestJudgeSampleSkip=1 (the final Over()). Swept: the pause 0, 150, 300, 600 ms x the cap 100 and 200 ms (wall end 10 s away, no monotonic end), after one
+        warm-up read: a pause at least 50 ms past the cap is TIMEOUT (the cap's); an unpaused read is OK."""
+        p = self.case / "r11-89165ab9-a2.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, cap) for cap in (100, 200) for pause in (0, 150, 300, 600)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {cap})" for pause, cap in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestJudgeSampleSkip = 1; $T::TestJudgeSamplePauseMs = [int]$row[0]; "
+                f"$rc = $T::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestJudgeSamplePauseMs = 0; $T::TestJudgeSampleSkip = 0; $o.Add(@($rc, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, cap), (rc, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, cap_ms=cap):
+                if pause >= cap + 50:
+                    self.assertEqual(rc, 2, "a read whose final judgement was paused past its cap answered OK")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+                elif pause == 0:
+                    self.assertEqual(rc, 0, "an unpaused read was not OK")
+
     def test_vpgvp1_r4_p7_a7_a8_bytes_only_mode_adds_no_generator_rule_and_every_bound_kind_resolves(self) -> None:
         """r4 adversary pass 7 A7: -NoGeneratorContract (the content guard's mode for changed bytes) still ran this card's argument build and combination rules, so a spec
         changed only by generatorArgs.qualityMode 'hq' on cuda was LEG_SPEC_INVALID (DUAL_VENUE_QUALITY_MODE_CPU_ONLY) where the base answered SPEC_CHANGED_AFTER_PREFLIGHT.
