@@ -31,6 +31,8 @@ def visual(enabled="1", temperature="5808", gpu="1"):
     return (
         "look_assist_enabled=%s look_assist_diagnostics_valid=1 look_assist_scene=night exposure=0 contrast=34 pivot=43 "
         "shadows=22 highlights=-28 vibrance=7 temperature=%s tint=8 raw_black=20470 raw_white=16200 chroma_smooth=0 "
+        "dual_iso_mode=1 dual_iso_interp=0 dual_iso_alias_map=0 dual_iso_fullres=1 "
+        "scale_request=1 quality_mode=4 receipt_supplied=0 "
         "gpu16_preview_active=%s look_assist_flavor=cinematic"
     ) % (enabled, temperature, gpu)
 
@@ -271,6 +273,113 @@ class CompareLookAssistApply(unittest.TestCase):
         self.assertNotIn("timing", got)
         timed = arm() + line("30.000", "0x1", "look_assist.apply.timing", "total_ms=12.0 gui_block_max_ms=4.0 route=worker") + "\n"
         self.assertEqual(compare.measures(compare.parse_log(timed))["timing"]["gui_block_max_ms"], "4.0")
+
+
+class DynamicCompletionTests(unittest.TestCase):
+    start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
+                 "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0 raw_fixes_enabled=1 inputs_sha256=" + "a" * 64)
+    done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
+                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64)
+    refresh = line("10.951", "0x1", "frame_refresh.request",
+                   "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 position=0")
+    play = line("11.000", "0x1", "play.toggled.begin", "checked=1 position=0")
+
+    def trace(self, *events):
+        return "\n".join((arm().rsplit("\n", 2)[0],) + events)
+
+    def test_clock_rollback_invalidates_timing_without_changing_log_order(self):
+        trace = self.trace(self.start, self.done.replace("10.950", "07.100"), self.refresh, self.play)
+        report = compare.run(trace, trace, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertIsNone(report["control"]["dynamic_ms"])
+        self.assertIsNone(compare._gap_ms("2026-12-13T10:00:05.000-06:00", "2026-12-13T10:00:03.000-06:00"))
+        self.assertEqual(0, compare._gap_ms("2026-12-13T10:00:05.000-06:00", "2026-12-13T16:00:05.000Z"))
+
+    def test_dynamic_must_finish_before_play(self):
+        start, done, refresh, play = self.start, self.done, self.refresh, self.play
+        good = self.trace(start, done, refresh, play)
+        report = compare.run(good, good, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertEqual(1850, compare.measures(compare.parse_log(good))["dynamic_ms"])
+        restart = line("11.100", "0x1", "look_assist.setSliders.frame_ready_apply", "analysis_frame=0")
+        for events in ((start, done, refresh, play, restart), (start, done, refresh, play, start, done, refresh),
+                       (play,), (start, play), (done, refresh, play), (start, play, done),
+                       (start, done, refresh, start, play), (start, done), (start, done, refresh, play, start),
+                       (start, done.replace("keyframes=4", "keyframes=0"), refresh, play),
+                       (start, done.replace("dynamic=1", "dynamic=0"), refresh, play),
+                       (start, done, refresh.replace("file_loaded=1", "file_loaded=0"), play),
+                       (start, done, play), (start, refresh, done, play), (start, done, play, refresh),
+                       (start, done, refresh.replace("dynamic-ready", "other"), play),
+                       (start, done, refresh.replace("reset_current=1", "reset_current=0"), play),
+                       (start.replace("anchor=30", ""), done, refresh, play),
+                       (start, done.replace("trim_temp=0", ""), refresh, play)):
+            with self.subTest(events=events):
+                trace = self.trace(*events)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_strict_replays_match_sampling_inputs_and_results(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for field in ("anchor=30", "cut_out=90", "temp=6000", "keyframes=4", "trim_tint=0", "position=0"):
+            with self.subTest(field=field):
+                other = good.replace(field, field + "1")
+                self.assertEqual("identical", compare.run(good, other)["verdict"])
+                self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+
+    def test_strict_replay_binds_first_play_to_refresh_in_each_arm(self):
+        for refresh, play in ((120, 45), (0, 1), (-1, -1)):
+            with self.subTest(refresh=refresh, play=play):
+                trace = self.trace(self.start, self.done,
+                                   self.refresh.replace("position=0", f"position={refresh}"),
+                                   self.play.replace("position=0", f"position={play}"))
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        trace = self.trace(self.start, self.done, self.refresh, self.play).replace("position=0", "position=45")
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+
+    def test_strict_replay_binds_private_job_receipt_and_landed_curve(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for key, before, after in (("raw_fixes_enabled", "1", "0"),
+                                   ("inputs_sha256", "a" * 64, "c" * 64),
+                                   ("curve_sha256", "b" * 64, "d" * 64)):
+            field = key + "=" + before
+            with self.subTest(key=key):
+                other = good.replace(field, key + "=" + after)
+                self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+                for replacement in ("", key + "=2", field + " " + field):
+                    bad = good.replace(field, replacement)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_strict_replay_only_accepts_whole_field_names(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for key, value in (("dual_iso_mode", "1"), ("position", "0"), ("anchor", "30")):
+            for malformed in (value + "_0", "+" + value, value + " " + key + "=" + value):
+                with self.subTest(key=key, malformed=malformed):
+                    bad = good.replace(key + "=" + value, key + "=" + malformed)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        for prefix in ("x", "0", "other.", "-", "!"):
+            for key in ("dual_iso_mode", "inputs_sha256", "curve_sha256", "raw_fixes_enabled"):
+                with self.subTest(prefix=prefix, key=key):
+                    bad = good.replace(key + "=", prefix + key + "=")
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_strict_replay_requires_matching_raw_inputs(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for field in ("dual_iso_mode=1", "dual_iso_interp=0", "dual_iso_alias_map=0",
+                      "dual_iso_fullres=1", "scale_request=1", "quality_mode=4", "receipt_supplied=0"):
+            key = field.split("=")[0]
+            with self.subTest(field=field):
+                changed = good.replace(field, key + ("=2" if field.endswith("1") else "=1"))
+                self.assertEqual("identical", compare.run(good, changed)["verdict"])
+                self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+                for replacement in ("", key + "=bad", key + "=0 " + field):
+                    broken = good.replace(field, replacement)
+                    self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
+        gpu = good.replace("gpu16_preview_active=1", "gpu16_preview_active=0")
+        self.assertEqual("identical", compare.run(good, gpu, require_dynamic=True)["verdict"])
+
+    def test_stable_clip_can_finish_with_one_keyframe(self):
+        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        trace = self.trace(self.start, done, self.refresh, self.play)
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
 
 
 if __name__ == "__main__":

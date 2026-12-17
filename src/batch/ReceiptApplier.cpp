@@ -1950,6 +1950,28 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     return true;
 }
 
+mlv_processed_thumbnail_settings_t ReceiptApplier::dynamicLookAssistMeterSettings(
+    const lookassist::LookAssistKeyframe &anchorKeyframe )
+{
+    mlv_processed_thumbnail_settings_t settings;
+    memset( &settings, 0, sizeof( settings ) );
+    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
+                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+    // The dynamic meter needs ungraded color for neutral-patch selection.
+    // Zero is monochrome in processing space. Centered slider vibrance is unity.
+    settings.vibrance = receipt_grade::vibrance( 0 );
+    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
+    settings.white_balance_kelvin = anchorKeyframe.temperature;
+    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+
+    return settings;
+}
+
 bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const processingObject_t *baseProcessing,
                                                   int cutIn0,
@@ -2006,18 +2028,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
     if( !clone ) return false;
 
-    mlv_processed_thumbnail_settings_t settings;
-    memset( &settings, 0, sizeof( settings ) );
-    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
-                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
-    settings.white_balance_kelvin = anchorKeyframe.temperature;
-    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+    const auto settings = dynamicLookAssistMeterSettings( anchorKeyframe );
 
     std::vector<unsigned char> thumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
     const int cores = qMax( 1, cpuCores );
@@ -2027,14 +2038,16 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Render anchor frame once to establish the target midtone luminance.
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
+    LookAssistStats anchorStats;
     if( get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
-        const LookAssistStats anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
 
+    const bool broadAnchor = lookAssistPreferDynamicNeutralBalance( anchorStats, width * height );
     const int totalSamples = static_cast<int>( sampleFrames.size() );
     std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
 
@@ -2088,8 +2101,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
-        const LookAssistAutoWhiteBalancePatch patch =
-            findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
+        // The isolated patch solve decodes and reconstructs this frame again.
+        // Only skip the patch when both frames have broad neutral midtones.
+        // A rejected patch still needs the graded reference for the residual.
+        const bool skipPatch = broadAnchor && lookAssistPreferDynamicNeutralBalance( sStats, width * height );
+        LookAssistAutoWhiteBalancePatch patch;
+        if( !skipPatch )
+            patch = findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
         bool hasPatchSolve = false;
         int solvedTemp = anchorKeyframe.temperature;
         int solvedTint = anchorKeyframe.tint;
@@ -2115,7 +2133,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             anchorKeyframe,
             wbBounds,
             &sample.temperature,
-            &sample.tint );
+            &sample.tint,
+            anchorStats );
 
         sample.valid = true;
         return sample;
@@ -2164,7 +2183,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         for( size_t w = 0; w < workerMlvs.size(); ++w )
         {
             mlvObject_t *wMlv = workerMlvs[w];
-            processingObject_t *wProc = extraClones[w] ? extraClones[w] : clone;
+            // Never let an allocation failure share mutable processing state.
+            // The remaining workers drain the same atomic queue.
+            processingObject_t *wProc = extraClones[w];
+            if( !wProc ) continue;
             threads.emplace_back( [&, wMlv, wProc]()
             {
                 const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );

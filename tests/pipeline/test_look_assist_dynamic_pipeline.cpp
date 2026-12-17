@@ -16,12 +16,75 @@
 #include <QTemporaryDir>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <limits>
 #include <vector>
 
 using namespace lookassist;
+
+TEST(LookAssistDynamicPipeline, DynamicMeterPreservesColorForNeutralPatchSelection)
+{
+    const LookAssistKeyframe anchor{89, 380, 6330, -12};
+    const auto meter = ReceiptApplier::dynamicLookAssistMeterSettings(anchor);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE);
+    ASSERT_EQ(6330, meter.white_balance_kelvin);
+    ASSERT_TRUE(std::abs(meter.white_balance_tint + 1.2) < 1e-6);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE);
+    // Zero in processing space destroys the chroma needed to reject colored patches.
+    ASSERT_EQ(1.0, meter.vibrance);
+}
+
+TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandle)
+{
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(job.clipPath)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    job.receipt.setLookAssistEnabled(true);
+    job.receipt.setLookAssistDynamic(true);
+    job.receipt.setRawFixesEnabled(true);
+    job.receipt.setDualIso(1);
+    job.receipt.setDualIsoAutoCorrected(1);
+    job.receipt.setChromaSmooth(1);
+    job.receiptIdentity = &job.receipt;
+    job.anchorKeyframe = LookAssistKeyframe{0, 140, 5600, 0};
+    job.workerCount = 2; // Exercise parallel sampling even on small CI runners.
+    job.config.maxKeyframes = 5;
+    job.config.sampleIntervalSeconds = 0.06;
+    job.downscaleFactor = 8;
+
+    mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(job.clipPath);
+    ASSERT_TRUE(clip != nullptr);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    setMlvCpuCores(clip, 2);
+    job.cutOut0 = static_cast<int>(getMlvFrames(clip)) - 1;
+    ASSERT_TRUE(lookAssistDynamicSampleFrames(0, job.cutOut0, getMlvFramerate(clip), job.config).size() >= 4);
+    ReceiptSettings receipt = job.receipt;
+    ReceiptApplier::applyToMlv(&receipt, clip, proc);
+    ReceiptApplier::applyLookAssistGradeToProcessing(&receipt, proc);
+    processingSetExposureStops(proc, receipt_grade::exposureStops(job.anchorKeyframe.exposure));
+    processingSetWhiteBalance(proc, job.anchorKeyframe.temperature, 0.0);
+    LookAssistKeyframeCurve serial;
+    const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+        clip, proc, 0, job.cutOut0, job.anchorKeyframe, job.wbBounds,
+        job.downscaleFactor, 2, job.config, &serial);
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+    ASSERT_TRUE(ok);
+
+    DynamicLookAssistSampler sampler;
+    DynamicLookAssistSampler::Result parallel;
+    QObject receiver;
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { parallel = r; });
+    ASSERT_TRUE(sampler.waitForIdle(90000));
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(parallel.success);
+    ASSERT_EQ(serial.serialize().toStdString(), parallel.curve.serialize().toStdString());
+}
 
 TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)
 {

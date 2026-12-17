@@ -57,17 +57,32 @@ REQUIRED_RESULT_FIELDS = ("analysis", "scene", "final_temp", "final_tint")
 _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
-_FIELD_RX = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
+_FIELD_RX = re.compile(r"(?<!\S)(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
 
 
-def parse_log(text):
+DYNAMIC_INPUT_FIELDS = (
+    "raw_black", "raw_white", "chroma_smooth", "dual_iso_mode", "dual_iso_interp",
+    "dual_iso_alias_map", "dual_iso_fullres", "scale_request", "quality_mode", "receipt_supplied",
+)
+
+
+def parse_log(text, *, strict_inputs=False):
     """Returns [(line number, stamp, event, {field: value})] for every interaction_trace line."""
     rows = []
     for number, line in enumerate(text.splitlines(), 1):
         match = _LINE_RX.match(line)
         if not match:
             continue
-        fields = {m.group("key"): m.group("value") for m in _FIELD_RX.finditer(match.group("body"))}
+        fields = {}
+        for key, value in _FIELD_RX.findall(match.group("body")):
+            # A duplicate cannot establish which RAW setting was applied.
+            if strict_inputs and key in fields:
+                if match.group("event") == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS:
+                    value = None
+                elif match.group("event") in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
+                                               "frame_refresh.request", "play.toggled.begin"):
+                    value = None
+            fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
     return rows
 
@@ -199,16 +214,83 @@ def _int_or_none(text):
 
 def _gap_ms(start, end):
     try:
-        return round(_stamp_ms(end) - _stamp_ms(start), 1)
-    except ValueError:
+        # Event order is still valid if the machine clock steps backwards.
+        delta = _stamp_ms(end) - _stamp_ms(start)
+        return round(delta, 1) if delta >= 0 else None
+    except (ValueError, OverflowError, OSError):
         return None
+
+
+def dynamic_replay(rows, arm):
+    """Validate the sampling -> refresh request -> Play chain and return its comparable fields.
+
+    A refresh request is not evidence of presented pixels. Check the captured output separately.
+    """
+    events = []
+    refresh_position = None
+    state = "idle"
+    for number, _stamp, event, fields in rows:
+        if event in ANALYSIS_START_EVENTS:
+            state = "idle"
+            continue
+        if event == VISUAL_STATE_EVENT:
+            keys = DYNAMIC_INPUT_FIELDS
+        elif event == "look_assist.dynamic.sample_start":
+            keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
+            if fields.get("raw_fixes_enabled") not in ("0", "1"):
+                return events, f"{arm}: missing or invalid RAW correction status at line {number}"
+            state = "sampling"
+        elif event == "look_assist.dynamic.sample_complete":
+            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256")
+            count = _int_or_none(fields.get("keyframes"))
+            if state != "sampling" or not count or count < 1 or fields.get("dynamic") != str(int(count > 1)):
+                return events, f"{arm}: invalid dynamic completion at line {number}"
+            state = "completed"
+        elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
+            keys = ("position",)
+            if state != "completed" or fields.get("reset_current") != "1" or fields.get("file_loaded") != "1":
+                return events, f"{arm}: invalid dynamic refresh request at line {number}"
+            refresh_position = _int_or_none(fields.get("position"))
+            if refresh_position is None or refresh_position < 0:
+                return events, f"{arm}: invalid refresh position at line {number}"
+            state = "refreshed"
+        elif event == "play.toggled.begin" and fields.get("checked") == "1":
+            keys = ("position",)
+            if state not in ("refreshed", "played"):
+                return events, f"{arm}: Play at line {number} preceded dynamic completion or refresh request"
+            position = _int_or_none(fields.get("position"))
+            if position is None or position < 0:
+                return events, f"{arm}: invalid Play position at line {number}"
+            # A subsequent resume can start later. Only the first Play after each
+            # completed refresh is evidence that playback began on that frame.
+            if state == "refreshed" and position != refresh_position:
+                return events, f"{arm}: Play at line {number} started at {position}, refreshed {refresh_position}"
+            state = "played"
+        else:
+            continue
+        for key in keys:
+            if key in ("inputs_sha256", "curve_sha256"):
+                if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
+                    return events, f"{arm}: missing or invalid {event}.{key} at line {number}"
+            elif not re.fullmatch(r"-?[0-9]+", fields.get(key) or "") or _int_or_none(fields[key]) is None:
+                return events, f"{arm}: invalid {event}.{key} at line {number}"
+        events.append((event, {key: fields[key] for key in keys}))
+    if state != "played":
+        return events, f"{arm}: missing completed dynamic sampling, refresh request or playback"
+    return events, None
 
 
 def measures(rows):
     """The numbers a table needs: wait_ms, the apply.timing fields, and the control block gap (None when unreadable)."""
     out = {}
     apply_stamp = None
+    dynamic_stamp = None
     for _number, stamp, event, fields in rows:
+        if event == "look_assist.dynamic.sample_start":
+            dynamic_stamp = stamp
+        elif event == "look_assist.dynamic.sample_complete" and dynamic_stamp is not None:
+            out["dynamic_ms"] = _gap_ms(dynamic_stamp, stamp)
+            dynamic_stamp = None
         if event == "gui_smoke.look_assist_settle" and "wait_ms" not in out:
             out["wait_ms"] = _int_or_none(fields.get("wait_ms"))
         elif event == "look_assist.apply.timing" and "timing" not in out:
@@ -222,16 +304,23 @@ def measures(rows):
     return out
 
 
-def run(control_text, treatment_text, require_walk=False, require_surface_search=False):
-    control = parse_log(control_text)
-    treatment = parse_log(treatment_text)
+def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False):
+    control = parse_log(control_text, strict_inputs=require_dynamic)
+    treatment = parse_log(treatment_text, strict_inputs=require_dynamic)
     failures = []
+    replays = {}
     for rows, arm in ((control, "control"), (treatment, "treatment")):
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
+        if require_dynamic:
+            replays[arm], dynamic = dynamic_replay(rows, arm)
+            if dynamic:
+                failures.append(dynamic)
         play = play_after_landing_failure(rows, arm)
         if play:
             failures.append(play)
     differences = compare_rows(control, treatment)
+    if require_dynamic and replays["control"] != replays["treatment"]:
+        differences.append("dynamic sampling, refresh or playback differs: %s" % replays)
     return {
         "verdict": "identical" if not failures and not differences else "differs",
         "failures": failures,
@@ -247,6 +336,7 @@ def main(argv=None):
     parser.add_argument("treatment", help="treatment arm smoke-run.log")
     parser.add_argument("--require-walk", action="store_true", help="fail if either arm has post_walk_ran=0")
     parser.add_argument("--require-surface-search", action="store_true", help="fail unless both arms have surface_search=converged")
+    parser.add_argument("--require-dynamic", action="store_true", help="compare sampling inputs, keyframe summaries and positions, require a refresh request before Play")
     parser.add_argument("--json", action="store_true", help="print the whole report as JSON")
     args = parser.parse_args(argv)
     try:
@@ -257,7 +347,7 @@ def main(argv=None):
     except OSError as error:
         print("UNREADABLE %s" % error, file=sys.stderr)
         return 2
-    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search)
+    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search, args.require_dynamic)
     if args.json:
         print(json.dumps(report, indent=1, sort_keys=True))
     else:

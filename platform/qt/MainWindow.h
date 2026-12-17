@@ -85,6 +85,7 @@
 #include "ReceiptCopyMaskDialog.h"
 #include "QRecentFilesMenu.h"
 #include "PlaybackQualityPolicy.h"
+#include "PlaybackQualityStatusLabel.h"
 #include "PlaybackConformPolicy.h"
 #include "PlaybackSourceAdvanceTracker.h"
 #include "batch/BatchTypes.h"
@@ -995,7 +996,7 @@ private:
     bool m_doubleClickViewerFullscreen = true; // PLAYER-DOUBLECLICK-FULLSCREEN-1: the persisted "Double-Click Viewer Toggles Fullscreen" setting
     viewer_dblclick::Gate m_viewerDoubleClickGate; // first-press tool record for the viewer double-click
     viewer_dblclick::ViewerState viewerDoubleClickState( const QObject *target, const QPointF &pos ) const;
-    QLabel *m_pPlaybackQualityIndicator = nullptr; // Phase 4E
+    PlaybackQualityStatusLabel *m_pPlaybackQualityIndicator = nullptr; // Phase 4E
     // Phase 4F-toolbar: Playback Quality dropdown on the main toolbar. The
     // button is a second view onto the same Playback Quality QActions used
     // by the Playback -> Playback Quality menu and the Q shortcut.

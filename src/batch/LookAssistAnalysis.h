@@ -105,6 +105,8 @@ struct LookAssistPreset
     int vibrance = 0;
     int temperatureDelta = 0;
     int tintDelta = 0;
+    // Keep the metering decision when the GUI overlays a flavor after its WB pass.
+    bool protectNightShadows = false;
 };
 
 struct LookAssistAutoWhiteBalancePatch
@@ -1503,8 +1505,11 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     const LookAssistWhiteBalanceBounds &wbBounds,
     const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
 
+// A broad field of low-chroma midtones can guide WB without another full RAW decode.
+bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount );
+
 /* Resolves one dynamic sample's white balance from an optional neutral-patch solve
- * (stability-checked against the anchor) with neutral-balance residual fallback,
+ * (stability-checked against the anchor) with anchor-relative residual fallback,
  * clamped to wbBounds. Lives in LookAssistAnalysis so consumers share one stability gate. */
 void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistStats &sampleStats,
@@ -1515,7 +1520,8 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistKeyframe &anchorKeyframe,
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
-    int *outTint );
+    int *outTint,
+    const LookAssistStats &neutralReference );
 
 /* Strict XML boundary parser for <lookAssistDynamic>: accepts only "1"/"true" (true)
  * and "0"/"false" (false), case-insensitively after trimming; rejects garbage as false. */

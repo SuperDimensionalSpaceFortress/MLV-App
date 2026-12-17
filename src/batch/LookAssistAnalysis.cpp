@@ -2035,9 +2035,14 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                     && std::isfinite( verifyBalG )
                     && std::isfinite( verifyBalBA )
                     && ( fabs( verifyBalG ) > 5.0 || fabs( verifyBalBA ) > 6.0 || verifyBalBA >= 4.0 );
-                const bool mildWarmCoolCastOvercooled =
-                    mildWarmIndoorBaseCandidate
-                    && primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
+                // A neutral patch in a dark room can put the visible mean just
+                // over the blue limit. Let the existing bounded walk try a
+                // warmer picture. Verification still uses the original limits.
+                const bool retryOvercooled =
+                    primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
+                    && ( mildWarmIndoorBaseCandidate
+                      || ( verify.stats.visibleMeanB - verify.stats.visibleMeanR <= 10.0
+                        && lookAssistCoolFraction( verify ) <= 0.25 ) )
                     && static_cast<int64_t>( verify.stats.balanceSamples ) >= requiredNeutralGain
                     && std::isfinite( out->tungstenVerifyWarmFraction )
                     && out->tungstenVerifyWarmFraction <= warmLocusFraction
@@ -2047,12 +2052,12 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                     && std::isfinite( verifyBalBA );
                 if( primaryFailReason == QStringLiteral("verify-surface-not-neutral")
                  || residualRoomBalanceBias
-                 || mildWarmCoolCastOvercooled )
+                 || retryOvercooled )
                 {
                     // Seed rendered fallback directly from (solvedTemperature, solvedTint) instead of resetting
                     // back to probeTint = 0, and steer on room neutral balance when the room has residual bias.
                     seedFallbackFromVerify = true;
-                    steerFromRoomBalance = residualRoomBalanceBias || mildWarmCoolCastOvercooled;
+                    steerFromRoomBalance = residualRoomBalanceBias || retryOvercooled;
                     verifySeedTemp = solvedTemperature;
                     verifySeedTint = solvedTint;
                     verifySeedSurface = solutionSurface;
@@ -2153,9 +2158,9 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                 const double bestCoolFrac = lookAssistCoolFraction( bestPicture );
                 const double maxAllowedCoolFrac = mildWarmIndoorBaseCandidate ? 0.38 : 0.25;
                 const double maxAllowedVisBA = mildWarmIndoorBaseCandidate ? 10.0 : 6.0;
-                const bool overCooledCoolCast = mildWarmIndoorBaseCandidate
-                    && ( ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
-                      || verifyVisBA > maxAllowedVisBA );
+                const bool overCooledCoolCast =
+                    ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
+                    || verifyVisBA > maxAllowedVisBA;
                 if( overCooledCoolCast )
                 {
                     const double visExcess = qMax( 0.0, verifyVisBA - ( maxAllowedVisBA - 2.0 ) );
@@ -4388,7 +4393,15 @@ void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scen
     // turned a BrightSun exposure of 114 into 0.
     // Every flavor has its own row (LOOK-ASSIST-FLAVOR-DISTINCT-1): Film's and Vision50d's tone used to be Cinematic's, and
     // the three graded flavors read as one look.
-    const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+    LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+    if( flavor == LookAssistFlavor::Cinematic && scene == LookAssistScene::Night
+     && preset->protectNightShadows )
+    {
+        // The normal -50 would turn the night rescue into shadow suppression.
+        // Retain half the recovered lift and keep the S-curve at half strength.
+        d.shadows = qMax( d.shadows, -preset->shadows / 2 );
+        d.contrast /= 2;
+    }
     preset->contrast += d.contrast;
     preset->pivot += d.pivot;
     preset->shadows += d.shadows;
@@ -5049,6 +5062,10 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
     }
 
     preset.exposure = exposure;
+    preset.protectNightShadows = floorLiftedNightThumbnail && displayStats
+        && displayStats->median > 0.0 && displayStats->median <= 4.0
+        && displayStats->p99 > 16.0 && displayStats->p99 <= 210.0
+        && displayStats->aboveVideoWhite <= 0.002 && !nightNeonSpike;
 
     if( stats.dynamicRange < 100.0 ) preset.contrast += 6;
     else if( stats.dynamicRange < 130.0 ) preset.contrast += 3;
@@ -6510,6 +6527,19 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     return curve;
 }
 
+bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount )
+{
+    // A moving foreground can change the chosen patch every sample. Prefer the
+    // existing median residual if at least a quarter of the image supports it.
+    // Keep the full RAW solve for dim scenes, sparse neutrals or strong casts.
+    return pixelCount > 0 && stats.median >= 64.0
+        && stats.balanceSamples >= 128 && stats.balanceSamples <= pixelCount
+        && int64_t( stats.balanceSamples ) * 4 >= pixelCount
+        && lookAssistHasNeutralBalanceSamples( stats )
+        && std::abs( stats.balanceB - stats.balanceR ) <= 16.0
+        && std::abs( stats.balanceG - ( stats.balanceR + stats.balanceB ) * 0.5 ) <= 16.0;
+}
+
 void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistStats &sampleStats,
     const LookAssistAutoWhiteBalancePatch &patch,
@@ -6519,7 +6549,8 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistKeyframe &anchorKeyframe,
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
-    int *outTint )
+    int *outTint,
+    const LookAssistStats &neutralReference )
 {
     int temp = anchorKeyframe.temperature;
     int tint = anchorKeyframe.tint;
@@ -6540,10 +6571,15 @@ void lookAssistResolveDynamicSampleWhiteBalance(
             wbSolved = true;
         }
     }
-    if( !wbSolved && lookAssistHasNeutralBalanceSamples( sampleStats ) )
+    if( !wbSolved && lookAssistHasNeutralBalanceSamples( sampleStats )
+        && lookAssistHasNeutralBalanceSamples( neutralReference ) )
     {
-        const double ba = sampleStats.balanceB - sampleStats.balanceR;
-        const double ga = sampleStats.balanceG - ( ( sampleStats.balanceR + sampleStats.balanceB ) * 0.5 );
+        double ba = sampleStats.balanceB - sampleStats.balanceR;
+        double ga = sampleStats.balanceG - ( ( sampleStats.balanceR + sampleStats.balanceB ) * 0.5 );
+        // Both thumbnails carry the same grade. Remove its residual on both
+        // axes so constant lighting reproduces the anchor, including Film warmth.
+        ba -= neutralReference.balanceB - neutralReference.balanceR;
+        ga -= neutralReference.balanceG - ( neutralReference.balanceR + neutralReference.balanceB ) * 0.5;
         const double anchorMired = kelvinToMired( static_cast<double>( anchorKeyframe.temperature ) );
         const double dMired = qBound( -80.0, -ba * 1.6, 80.0 );
         const double targetMired = qBound( 100.0, anchorMired + dMired, 500.0 );

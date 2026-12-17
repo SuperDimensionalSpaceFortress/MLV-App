@@ -49,6 +49,7 @@ public:
         lookassist::LookAssistWhiteBalanceBounds wbBounds;
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
+        int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
 
     struct Result
@@ -253,6 +254,36 @@ private:
         ProgressCallback onProgress;
     };
 
+    // Each private clip owns separate RAW state. Cloning only the grade would
+    // meter uncorrected Bayer rows on some workers and Dual ISO on others.
+    static mlvObject_t *openConfiguredClip( const Job &job, int cores )
+    {
+        mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
+        if( !clip ) return nullptr;
+        processingObject_t *proc = initProcessingObject();
+        if( !proc )
+        {
+            freeMlvObject( clip );
+            return nullptr;
+        }
+        setMlvProcessing( clip, proc );
+        setMlvCpuCores( clip, cores );
+        ReceiptSettings receipt = job.receipt;
+        ReceiptApplier::applyToMlv( &receipt, clip, proc );
+        ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, proc );
+        processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
+        processingSetWhiteBalance( proc, job.anchorKeyframe.temperature,
+                                   receipt_grade::tint( job.anchorKeyframe.tint ) );
+        return clip;
+    }
+
+    static void closeConfiguredClip( mlvObject_t *clip )
+    {
+        processingObject_t *privateProc = clip->processing;
+        freeMlvObject( clip );
+        processingFreeClone( privateProc );
+    }
+
     void executeTask( const PendingTask &task )
     {
         auto isCancelled = [this, &task]() -> bool
@@ -273,33 +304,13 @@ private:
             return;
         }
 
-        mlvObject_t *privateMlv = openPrivateClipForSampling( task.job.clipPath );
+        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
+        mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores );
         if( !privateMlv )
         {
             deliver( task, std::move( result ) );
             return;
         }
-
-        processingObject_t *privateProc = initProcessingObject();
-        if( !privateProc )
-        {
-            freeMlvObject( privateMlv );
-            deliver( task, std::move( result ) );
-            return;
-        }
-
-        setMlvProcessing( privateMlv, privateProc );
-        disableMlvCaching( privateMlv );
-        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
-        setMlvCpuCores( privateMlv, samplerCores );
-
-        ReceiptSettings receiptCopy = task.job.receipt;
-        ReceiptApplier::applyToMlv( &receiptCopy, privateMlv, privateProc );
-        ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, privateProc );
-        processingSetExposureStops( privateProc, receipt_grade::exposureStops( task.job.anchorKeyframe.exposure ) );
-        processingSetWhiteBalance( privateProc,
-                                   task.job.anchorKeyframe.temperature,
-                                   receipt_grade::tint( task.job.anchorKeyframe.tint ) );
 
         if( !isCancelled() )
         {
@@ -325,19 +336,18 @@ private:
                     Qt::QueuedConnection );
             };
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+            const int parallelWorkerCount = qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
             for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
             {
-                if( mlvObject_t *extra = openPrivateClipForSampling( task.job.clipPath ) )
+                if( mlvObject_t *extra = openConfiguredClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ) ) )
                 {
-                    setMlvCpuCores( extra, qMax( 1, samplerCores / parallelWorkerCount ) );
                     extraMlvObjects.push_back( extra );
                 }
             }
             const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
-                privateProc,
+                privateMlv->processing,
                 task.job.cutIn0,
                 task.job.cutOut0,
                 task.job.anchorKeyframe,
@@ -351,7 +361,7 @@ private:
                 extraMlvObjects );
             for( mlvObject_t *extra : extraMlvObjects )
             {
-                freeMlvObject( extra );
+                closeConfiguredClip( extra );
             }
             if( isCancelled() )
             {
@@ -368,10 +378,7 @@ private:
             result.cancelled = true;
         }
 
-        freeMlvObject( privateMlv );
-        /* Use processingFreeClone to ensure transfer-function strings and compiled
-         * expressions are released cleanly along with the processor buffers. */
-        processingFreeClone( privateProc );
+        closeConfiguredClip( privateMlv );
 
         if( !result.cancelled && !isCancelled() )
         {

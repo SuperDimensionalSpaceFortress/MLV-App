@@ -6602,6 +6602,42 @@ TEST(LookAssistScene, IndoorTungstenRejectsDarkSilhouetteAlreadyNeutralAndDaylig
     }
 }
 
+TEST(LookAssistScene, IndoorTungstenRetriesOvercoolingOnlyWithVerifiedWarmerPicture)
+{
+    const LookAssistStats raw = flatFloorNightRawStats();
+    LookAssistWhiteBalanceRequest req;
+    req.stats = &raw;
+    req.scene = LookAssistScene::Night;
+    req.baseTemperature = 6000;
+    req.rawWidth = 320;
+    req.rawHeight = 240;
+    // An amber room with a reliable neutral patch. The first solve leaves
+    // a weak blue cast that passes the patch test but fails the room check.
+    req.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out )
+    {
+        out->width = 80;
+        out->height = 60;
+        out->downscaleFactor = 4;
+        out->rgb.resize( 80 * 60 * 3 );
+        for( int i = 0; i < 80 * 60; ++i )
+        {
+            const bool base = temperature >= 5000;
+            const bool blue = temperature <= 2950;
+            out->rgb[i * 3]     = base ? 185 : ( blue ? 128 : 132 );
+            out->rgb[i * 3 + 1] = base ? 130 : 132;
+            out->rgb[i * 3 + 2] = base ? 62 : ( blue ? 136 : 132 );
+        }
+        out->stats = analyzeLookAssistThumbnail( out->rgb.data(), 80, 60 );
+        return true;
+    };
+    LookAssistPreset preset = presetForLookAssistScene( req.scene, raw );
+    const auto wb = resolveLookAssistWhiteBalance(
+        req, []( int, int, int *t, int *tint ) { *t = 2950; *tint = 0; }, &preset );
+    ASSERT_TRUE( wb.tungstenRefined );
+    ASSERT_TRUE( wb.temperature > 2950 && wb.temperature < 3500 );
+    ASSERT_EQ( 0.0, wb.tungstenVerifyBalBA );
+}
+
 TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers)
 {
     // Test 7a: Dark Dual-ISO degenerate raw solver (2300 K / -100) records candidate telemetry and recovers via

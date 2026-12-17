@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Compare a matched Look Assist frame against a local reference. Requires Pillow.
+
+Use two opaque display PNGs of the same frame with the same flavor and crop.
+Boxes are left, top, right (exclusive), bottom (exclusive) in each original PNG.
+When comparing an intentional lighting change, use a reference from that same instant.
+"""
+import argparse
+import json
+import sys
+
+
+def region(image, box):
+    if box is None:
+        return image
+    left, top, right, bottom = box
+    if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+        raise ValueError("box is empty or outside the capture")
+    return image.crop(box)
+
+
+def measure(image, content=None, neutral=None):
+    from PIL import ImageStat
+
+    if image.format != "PNG" or image.mode not in ("RGB", "RGBA") or image.info.get("transparency") is not None:
+        raise ValueError("expected a display RGB PNG")
+    if image.mode == "RGBA" and image.getextrema()[3] != (255, 255):
+        raise ValueError("transparent pixels in capture")
+    frame = region(image, content).convert("RGB")
+    # Rec. 709 coefficients on display code values, rounded to 8 bits.
+    y = frame.convert("L", (0.2126, 0.7152, 0.0722, 0))
+    hist = y.histogram()
+    pixels = sum(hist)
+    values = dict(aspect=frame.width / frame.height, mean=ImageStat.Stat(y).mean[0],
+                  dark=sum(hist[:10]) / pixels, bright=sum(hist[246:]) / pixels)
+    if neutral is not None:
+        left, top = (content or (0, 0))[:2]
+        patch = region(frame, (neutral[0] - left, neutral[1] - top,
+                               neutral[2] - left, neutral[3] - top))
+        values["rgb"] = ImageStat.Stat(patch).mean
+    return values
+
+
+def failures(reference, candidate):
+    """Tripwires for a stable backlit shot, not a universal color target."""
+    errors = []
+    if abs(candidate["aspect"] / reference["aspect"] - 1) > 0.01:
+        errors.append("content aspect mismatch")
+    if reference["mean"] < 10 or reference["mean"] > 245:
+        errors.append("reference too dark or bright to judge")
+    if abs(candidate["mean"] - reference["mean"]) > 0.20 * reference["mean"]:
+        errors.append("mean luma drift")
+    if candidate["dark"] - reference["dark"] > 0.05:
+        errors.append("shadow loss")
+    if candidate["bright"] - reference["bright"] > 0.01:
+        errors.append("highlight loss")
+    if ("rgb" in reference) != ("rgb" in candidate):
+        errors.append("neutral comparison requires both patches")
+    elif "rgb" in reference:
+        before, after = reference["rgb"], candidate["rgb"]
+        if min(before) < 32 or max(before) > 235 or max(before) - min(before) > 12:
+            errors.append("reference patch is not a usable neutral")
+        if min(after) < 32 or max(after) > 235:
+            errors.append("candidate patch too dark or bright")
+        delta = [a - b for a, b in zip(after, before)]
+        if max(delta) - min(delta) > 6:
+            errors.append("neutral channel drift")
+    return errors
+
+
+def main(argv=None):
+    from PIL import Image
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arm in ("reference", "candidate"):
+        parser.add_argument(arm)
+        parser.add_argument("--" + arm + "-content", type=int, nargs=4)
+        parser.add_argument("--" + arm + "-neutral", type=int, nargs=4)
+    args = vars(parser.parse_args(argv))
+    report = {}
+    for arm in ("reference", "candidate"):
+        with Image.open(args[arm]) as image:
+            report[arm] = measure(image, args[arm + "_content"], args[arm + "_neutral"])
+    report["failures"] = failures(**report)
+    print(json.dumps(report, sort_keys=True))
+    return int(bool(report["failures"]))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ImportError, OSError, ValueError) as error:
+        sys.exit(str(error))
