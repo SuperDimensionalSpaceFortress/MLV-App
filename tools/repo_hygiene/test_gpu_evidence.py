@@ -1607,3 +1607,22 @@ Add-Content "$PSScriptRoot/calls" $Id
         ])
         with self.assertRaisesRegex(ValueError, 'failed oracle'):
             gate.check_oracles(log)
+
+    def test_work_rejects_symlink_request_leaf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            folder = state / SHA / 'bachelor' / '1'
+            folder.mkdir(parents=True)
+            ext = root / 'external.json'
+            ext.write_text(json.dumps(dict(source=SHA, host='bachelor', attempt=1, cases=['mesh'])), encoding='utf-8')
+            req = folder / 'request.json'
+            try:
+                os.symlink(ext, req)
+            except OSError:
+                req.write_text(ext.read_text(encoding='utf-8'), encoding='utf-8')
+                with unittest.mock.patch.object(Path, 'is_symlink', autospec=True,
+                                                side_effect=lambda self: self == req):
+                    self.assertEqual(gate.work(state), [])
+                return
+            self.assertEqual(gate.work(state), [])

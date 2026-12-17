@@ -587,8 +587,13 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
 
 def assess(plan, folder):
     """Markers commit completed writes. Absence is not permission to replay a job."""
+    _reject_reparse_point(folder, folder)
     terminal = folder / 'result.json'
     baseline = folder / 'venue-baseline.json'
+    if terminal.exists() or terminal.is_symlink():
+        _reject_reparse_point(folder, terminal)
+    if baseline.exists() or baseline.is_symlink():
+        _reject_reparse_point(folder, baseline)
     if not terminal.is_file():
         if baseline.is_file():
             return 'reconcile', 'venue baseline exists without terminal receipt'
@@ -681,6 +686,7 @@ def assess(plan, folder):
                 _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0, 'invalid baseline')
         if not summary['measuredRows']:
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
+    _reject_reparse_point(folder, folder / 'binding.json')
     binding = json.loads((folder / 'binding.json').read_text())
     identity = build_identity(plan, folder, binding['archive'])
     require(all(binding[k] == v for k, v in identity.items()) and
@@ -689,9 +695,12 @@ def assess(plan, folder):
     if 'mesh' in plan['cases']:
         expected = mesh_identity(folder, binding, plan)
         for name, check in (('mesh', check_mesh), ('oracles', check_oracles)):
-            data = (folder / (name + '.log')).read_bytes()
+            log_path = folder / (name + '.log')
+            _reject_reparse_point(folder, log_path)
+            data = log_path.read_bytes()
             expected[name] = hashlib.sha256(data).hexdigest()
             check(data.decode('utf-8-sig').replace('\r\n', '\n'))
+        _reject_reparse_point(folder, folder / 'mesh-run.json')
         record = json.loads((folder / 'mesh-run.json').read_text())
         require(_is_strict_int(record.get('attempt')) and record == expected, 'mesh provenance mismatch')
     if 'export' in plan['cases']:
@@ -699,6 +708,7 @@ def assess(plan, folder):
         if 'long' in binding:
             pins = dict(binding['long'], source=plan['source'], host=plan['host'])
             pins.update({'MLVApp.exe': binding['exe'], 'igpu_recon_cuda.dll': binding['dll']})
+            _reject_reparse_point(folder, folder / 'long.log')
             publish(folder / 'timings.json', verify_export((folder / 'long.log').read_text(), pins))
     if 'preview' in plan['cases']:
         ref = folder / 'preview-reference.json'
@@ -711,6 +721,7 @@ def assess(plan, folder):
             if approved_ref.is_file() or approved_ref.is_symlink():
                 _reject_reparse_point(state_root, approved_ref)
                 require(plan['reference_sha256'] == digest(approved_ref), 'changed approved preview reference pin')
+        _reject_reparse_point(folder, ref)
         ref_raw = _read_verified(ref, plan['reference_sha256'])
         check_preview(result['preview'], json.loads(ref_raw.decode('utf-8-sig')))
         for row in result['preview']:
@@ -812,7 +823,7 @@ def scan(state, repo, before, head):
         plan = plan_for(head, paths, host)
         path = state / head / host / '1/request.json'
         if plan['cases']:
-            _reject_reparse_point(state, path.parent)
+            _reject_reparse_point(state, path)
             if path.exists():
                 previous = json.loads(path.read_text())
                 require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
@@ -898,13 +909,16 @@ def prepare_retry(folder, plan, state=None):
     following = dict(plan, attempt=plan['attempt'] + 1)
     queued = request.exists()
     if queued:
+        _reject_reparse_point(state, request)
         require(json.loads(request.read_text()) == following, 'different queued retry')
     if plan.get('reference_sha256'):
         ref = folder / 'preview-reference.json'
+        _reject_reparse_point(state, ref)
         # Hash the exact bytes transferred. Do not reopen a mutable source.
         data = ref.read_bytes()
         require(hashlib.sha256(data).hexdigest() == plan['reference_sha256'], 'changed retry reference')
         target = successor / ref.name
+        _reject_reparse_point(state, target)
         if queued or target.exists():
             require(target.read_bytes() == data, 'changed queued reference')
         else:
@@ -920,7 +934,7 @@ def work(state):
     for path in sorted(state.glob('*/*/*/request.json')):
         folder = path.parent
         try:
-            _reject_reparse_point(state, folder)
+            _reject_reparse_point(state, path)
         except (OSError, ValueError):
             continue
         try:
