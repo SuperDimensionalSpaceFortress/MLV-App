@@ -151,15 +151,13 @@ def fixture(folder, binding, attempt=None):
         profile_ok(json.loads(profile_raw.decode('utf-8')), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
         dng_dir = folder / name / 'input'
-        has_resume = f'{method}-{codec}-resume-{arm}' in rows
-        if dng_dir.is_dir() and not (mode == 'saved' and has_resume):
-            dngs = sorted(dng_dir.glob('*.dng'))
-            require(len(dngs) == 16 and [digest(p) for p in dngs] == row['hashes'], 'files')
-            expected_comp = 1 if codec == 'uncompressed' else 7
-            disk_tags = [read_tags(p, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for p in dngs]
-            if mode in ('saved', 'resume', 'fresh'):
-                require(len(row['tags']) == 16 and disk_tags == [{int(k): tuple(v) for k, v in t.items()} for t in row['tags']],
-                        'dng tags mismatch')
+        dngs = sorted(dng_dir.glob('*.dng')) if dng_dir.is_dir() else []
+        require(len(dngs) == 16 and [digest(p) for p in dngs] == row['hashes'], 'files')
+        expected_comp = 1 if codec == 'uncompressed' else 7
+        disk_tags = [read_tags(p, expected_compression=expected_comp, expected_width=1808, expected_height=2268, expected_bps=16) for p in dngs]
+        if mode in ('saved', 'resume', 'fresh'):
+            require(len(row['tags']) == 16 and disk_tags == [{int(k): tuple(v) for k, v in t.items()} for t in row['tags']],
+                    'dng tags mismatch')
     for case in expected:
         a, b = rows[case + '-cpu'], rows[case + '-cuda']
         require(all(a[k] == b[k] for k in ('sidecar', 'levels', 'hashes', 'tags')), 'route mismatch ' + case)

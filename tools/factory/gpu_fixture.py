@@ -32,7 +32,9 @@ def recipe_for(mode, mean):
 def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha=None, expected_exe_sha=None):
     arm = 'cuda' if gpu else 'cpu'
     name = f'{case}-{mode}-{arm}'
-    output = root / (case + ('-saved' if mode == 'resume' else '-' + mode) + '-' + arm)
+    output = root / name
+    if mode == 'resume':
+        shutil.copytree(root / f'{case}-saved-{arm}', output)
     profile = root / (name + '.json')
     log = root / (name + '.log')
     sidecar = root / (name + '.marxml')

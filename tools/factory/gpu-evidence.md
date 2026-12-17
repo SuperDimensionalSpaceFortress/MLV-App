@@ -90,12 +90,13 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
 
    Pass the integer request attempt (`1`, `2`, or `3`) as `--attempt ATTEMPT` so retries bind to the right attempt folder.
 
-   Keep matrix.json, the per-case profiles, receipts and logs in the evidence
-   directory. The runner uses a verified copy of the tracked fixture. It checks
+   Keep matrix.json, the per-case profiles, receipts, logs and per-case
+   `input/*.dng` outputs in the local evidence directory for `fixture()`
+   verification. The runner uses a verified copy of the tracked fixture. It checks
    CPU no-attempt and trusted CUDA replacement on every frame, two interpolation
    methods, both lossless and uncompressed, disabled, sampled, invalid and saved
    curves, the actual DNG tags, and edited-keyframe resume versus clean export.
-   The CPU-only diagnostic cannot satisfy this gate. Keep generated frames private.
+   The CPU-only diagnostic cannot satisfy this gate. Do not commit generated frames.
    Add long to the binding for a real-footage performance decision and provide
    long.log with the same three-pair format checked by gpu_export_check.verify_export.
    The short fixture checks all 16 AsShotNeutral triplets against the saved
