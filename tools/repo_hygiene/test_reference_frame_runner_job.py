@@ -877,50 +877,6 @@ class GeneratorTests(_GeneratorCase):
         self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED", proc.stdout)
         self.assertEqual(occupied.read_bytes(), b"not a folder\n")
 
-    def test_the_line_ending_normalised_blob_id_equals_gits_own_for_every_generated_input(self) -> None:
-        # adversary pass-21 A6, the exactness oracle (FIX-ROUND-CLASS-SWEEP-1 item 4): DualVenueRunner's Get-DvLfNormalisedBlobSha against git's blob id of
-        # the bytes with each CR that precedes an LF dropped, computed two ways: in Python (hashlib) and by git itself (hash-object on a `text` path). Every
-        # byte string over {a, CR, LF} up to length 6, plus longer mixed ones.
-        alphabet = (b"a", b"\r", b"\n")
-        samples: list[bytes] = [b""]
-        frontier = [b""]
-        for _ in range(6):
-            frontier = [prefix + char for prefix in frontier for char in alphabet]
-            samples.extend(frontier)
-        samples += [b"{\r\n  \"a\": 1\r\n}\r\n", b"\r\r\n\n\r", b"x" * 300 + b"\r\n" * 50 + b"\r", "é\r\n".encode("utf-8") * 7]
-        holder = self.tmp / "lf-normalised-oracle"
-        holder.mkdir(exist_ok=True)
-        listing = holder / "samples.txt"
-        listing.write_text("\n".join(base64.b64encode(sample).decode("ascii") for sample in samples) + "\n", encoding="ascii")
-        script = holder / "oracle.ps1"
-        script.write_text(
-            "$ErrorActionPreference = 'Stop'\n"
-            f"$m = Import-Module {_q(str(ROOT / 'tools' / 'profiling' / 'dual-venue' / 'DualVenueRunner.psm1'))} -Force -PassThru\n"
-            f"foreach ($line in [IO.File]::ReadAllLines({_q(str(listing))})) {{ & $m {{ param($b) Get-DvLfNormalisedBlobSha -Bytes $b }} ([byte[]][Convert]::FromBase64String($line)) }}\n",
-            encoding="utf-8")
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)], env=env)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        actual = proc.stdout.split()
-        self.assertEqual(len(actual), len(samples), proc.stdout + proc.stderr)
-        repo = holder / "repo"
-        repo.mkdir(exist_ok=True)
-        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=env)
-        (repo / ".gitattributes").write_bytes(b"*.bin text\n")
-        paths = []
-        for index, sample in enumerate(samples):
-            path = repo / f"s{index}.bin"
-            path.write_bytes(sample)
-            paths.append(str(path))
-        hashed = subprocess.run(["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "hash-object", "--stdin-paths"],
-                                input="\n".join(paths) + "\n", capture_output=True, text=True, check=True, env=env).stdout.split()
-        self.assertEqual(len(hashed), len(samples))
-        for index, sample in enumerate(samples):
-            normalised = sample.replace(b"\r\n", b"\n")
-            oracle = hashlib.sha1(b"blob %d\x00" % len(normalised) + normalised).hexdigest()
-            self.assertEqual(hashed[index], oracle, f"the oracle disagrees with git itself on {sample!r}")
-            self.assertEqual(actual[index], oracle, f"Get-DvLfNormalisedBlobSha disagrees with git on {sample!r}")
-
     def test_an_inherited_git_config_nosystem_git_cannot_read_never_breaks_a_read(self) -> None:
         # adversary pass-10 A4 on 24c6bc6d (advisory), its own input: the one inherited GIT_* value the generator kept, GIT_CONFIG_NOSYSTEM, made every git exit 128
         # ("bad boolean") when it was not a boolean, so a valid HEAD read as unresolved. No inherited GIT_* value is kept now.
