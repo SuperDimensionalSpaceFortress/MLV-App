@@ -1281,20 +1281,33 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_dng = root / 'big_lj92.dng'
-            dht = b'\x00\x01' + b'\x00' * 15 + b'\x00' + b'\x01\x01' + b'\x00' * 15 + b'\x00'
-            sof3 = struct.pack('>BHHBBBBBBB', 16, 1536, 960, 2, 0, 0x11, 0, 1, 0x11, 0)
-            sos = b'\x02\x00\x00\x01\x10\x01\x00\x00'
+            dht = b'\x00\x01' + b'\x00' * 15 + b'\x00'
+            sof3 = struct.pack('>BHHBBBB', 16, 768, 3840, 1, 0, 0x11, 0)
+            sos = b'\x01\x00\x00\x06\x00\x00'
             lj92_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(dht)) + dht + b'\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos
             big_cnt = len(lj92_hdr) + 368640 + 2
             big_buf = bytearray(200 + big_cnt)
             big_buf[:200] = buf[:200]
             struct.pack_into('<I', big_buf, 10 + 12 * 5 + 8, big_cnt)
-            trunc_sof3 = b'\xff\xd8\xff\xc3' + struct.pack('>H', 12) + sof3[:10] + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos + b'\xff\xd9'
+            trunc_sof3 = b'\xff\xd8\xff\xc3' + struct.pack('>H', 9) + sof3[:7] + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos + b'\xff\xd9'
             trunc_buf = bytearray(200 + len(trunc_sof3))
             trunc_buf[:200] = buf[:200]
             struct.pack_into('<I', trunc_buf, 10 + 12 * 5 + 8, len(trunc_sof3))
             trunc_buf[200:200 + len(trunc_sof3)] = trunc_sof3
             bad_lj92.write_bytes(trunc_buf)
+            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
+            two_comp_dht = dht + b'\x01\x01' + b'\x00' * 15 + b'\x00'
+            two_comp_sof3 = struct.pack('>BHHBBBBBBB', 16, 1536, 960, 2, 0, 0x11, 0, 1, 0x11, 0)
+            two_comp_sos = b'\x02\x00\x00\x01\x10\x01\x00\x00'
+            two_comp_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(two_comp_dht)) + two_comp_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(two_comp_sof3)) + two_comp_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(two_comp_sos)) + two_comp_sos
+            two_comp_cnt = len(two_comp_hdr) + 368640 + 2
+            two_comp_buf = bytearray(200 + two_comp_cnt)
+            two_comp_buf[:200] = buf[:200]
+            struct.pack_into('<I', two_comp_buf, 10 + 12 * 5 + 8, two_comp_cnt)
+            two_comp_buf[200:200 + len(two_comp_hdr)] = two_comp_hdr
+            two_comp_buf[200 + two_comp_cnt - 2:200 + two_comp_cnt] = b'\xff\xd9'
+            bad_lj92.write_bytes(two_comp_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
