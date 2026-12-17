@@ -7573,7 +7573,8 @@ exit 0
         self.assertIn("Wait-DvLegSetPlanGateSlice", body)
         waiter = text[text.index("function Wait-DvLegSetPlanGateSlice {"):]
         waiter = waiter[:waiter.index("\nfunction ")]
-        self.assertIn("Get-DvLegSetPlanWaitSliceMs -LeftMs (Get-DvLegSetPlanGateLeftMs -Gate $Gate)", waiter)
+        # (r7 fix 3, adversary 40cfccfe A2: from the room the wake's own look saw, so the slice and its wake come from one look)
+        self.assertIn("Get-DvLegSetPlanWaitSliceMs -LeftMs ([double]$Gate['wakeLeftMs'])", waiter)
         self.assertNotIn("[Math]::Max(1.0,", waiter)
         script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
                   "& (Get-Module DualVenueRunner) { (@(0.0, 0.25, 0.999, 1.0, 1.5, 49.9, 50.0, 70.0) | ForEach-Object { Get-DvLegSetPlanWaitSliceMs -LeftMs $_ }) -join ',' }")
@@ -8490,6 +8491,68 @@ exit 0
         setf.write_text(json.dumps(doc), encoding="utf-8")
         _, msg, _ = self.planner_outcome(dv, "")
         self.assertTrue(msg.startswith("DVE_LEGSET_INVALID ") and "leg-set name" in msg, msg)
+
+    # r7 fix 3 (adversary pass 13, 40cfccfe A2, A3, A6-A8 introduced; A4, A9 the base's own): each row below is RED on 40cfccfe3.
+    def test_legset_planner_r7c_a2_the_slice_and_its_wake_come_from_one_look(self) -> None:
+        """RED on 40cfccfe3 (adversary 40cfccfe A2: the wake was armed from one look and the slice was computed from a SECOND look, so a wall clock stepped forward between
+        them (the end moved from t=400 to t=140) left a 38 ms slice on a wake still due at t=400). The slice is taken from the room the wake's own look saw, so the two
+        agree. Fake stopwatch: room 30 ms at the look, the arming 0.1 ms later: the slice's room is 29.9 ms; the waiter reads no second look."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) {\n" + self.R5_FAKE_SW +
+                  "  $g = New-DvLegSetPlanGate -NotAfterUtc $null -CapSec 1 -LegSetPath 'x' -Seam @{}; $g['sw'] = New-R5FakeSw @(970.0, 970.0, 970.1)\n"
+                  "  New-DvLegSetPlanGateWake -Gate $g; [string]$g['wakeLeftMs'] }")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        self.assertAlmostEqual(float(proc.stdout.strip() or "-1"), 29.9, places=3, msg=proc.stdout + proc.stderr)
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        waiter = runner[runner.index("function Wait-DvLegSetPlanGateSlice {"):]
+        waiter = "\n".join(l for l in waiter[:waiter.index("\nfunction ", 1)].splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("Get-DvLegSetPlanGateLeftMs", waiter)
+        self.assertIn("Get-DvLegSetPlanWaitSliceMs -LeftMs ([double]$Gate['wakeLeftMs'])", waiter)
+
+    def test_legset_planner_r7c_a3_a_host_without_its_exports_is_typed_unreadable(self) -> None:
+        """RED on 40cfccfe3 (adversary 40cfccfe A3: a host file whose export list names only Resolve-DvLegSetPlanHostPath attached, and the call of the missing worker command
+        escaped raw). The attach checks every host command the planner calls is exported: typed DVE_LEGSET_UNREADABLE naming the host."""
+        dv = self.mutated_runner([("DvLegSetPlanHost.psm1", "Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath, New-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostWorkerState, "
+                                   "Start-DvLegSetPlanHostWorker, Stop-DvLegSetPlanHostWorker,\n    Complete-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostAbandonedCount",
+                                   "Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath")])
+        _, msg, _ = self.planner_outcome(dv, "-ReadCapSec 60")
+        self.assertTrue(msg.startswith("DVE_LEGSET_UNREADABLE ") and "planner host module" in msg and "New-DvLegSetPlanHostWorker" in msg, msg)
+
+    def test_legset_planner_r7c_a6_a7_a8_one_line_diagnostic_every_seam_key_checked_exact_digest(self) -> None:
+        """RED on 40cfccfe3 (adversary 40cfccfe A6: the chain's LEGSET_NOT_PLANNED record interpolated the raw -LegSet, so a U+2028 in it split the record; A7: two seam keys
+        differing only in case collapsed to the valid one, and -ReadDelayMs replaced a bad readDelayMs entry before it was checked; A8: '^[0-9a-f]{64}$' accepted a digest
+        with a final LF on both a cell and its walk entry)."""
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        record = [l for l in chain.splitlines() if "LEGSET_NOT_PLANNED legSet=" in l and not l.lstrip().startswith("#")]
+        self.assertEqual(len(record), 1, record)
+        self.assertNotIn("legSet=$LegSet ", record[0])
+        dv = self.mutated_runner([])
+        for seam in ("-TestSeam ('{\"metadataDelayMs\":-1,\"METADATADELAYMS\":0}' | ConvertFrom-Json -AsHashtable)", "-ReadDelayMs 1 -TestSeam @{ readDelayMs = 600001 }"):
+            with self.subTest(seam=seam):
+                _, msg, _ = self.planner_outcome(dv, seam)
+                self.assertTrue(msg.startswith("DVE_LEGSET_USAGE "), msg)
+        script = (host_preload(dv) + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"$want = '{dv / 'legsets' / 'display-matrix.json'}'\n"
+                  "$real = Get-DvLegSetPlan -LegSetPath $want -Backend cpu -ReadCapSec 60\n"
+                  "$fake = $real; $fake.cells[0].specSha256 = $fake.cells[0].specSha256 + \"`n\"; $fake.plan[0].specSha256 = $fake.plan[0].specSha256 + \"`n\"\n"
+                  "$m = Get-Module DualVenueRunner\n"
+                  "& $m { param($p, $w) Test-DvLegSetPlanShape -PlanShapeSeen $p -PlanShapeAskedRepeats 1 -PlanShapeAskedBackend 'cpu' -PlanShapeAskedSetPath $w } $fake $want\n")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        self.assertEqual(proc.stdout.split(), ["False"], proc.stdout + proc.stderr)
+
+    def test_legset_planner_r7c_a4_a9_the_set_is_one_v1_object_with_a_leg_list_and_its_identities_compare_ordinally(self) -> None:
+        """RED on 40cfccfe3 (adversary 40cfccfe A4, the base's own: a set file that is a one-element ARRAY with schema [] and legs a single string was unwrapped and planned;
+        A9, the base's own: a set card with a soft hyphen matched every spec's card, because -cne ignores U+00AD)."""
+        cases = {"array root": lambda d: [d], "schema []": lambda d: {**d, "schema": []}, "legs a string": lambda d: {**d, "legs": d["legs"][0]},
+                 "card with U+00AD": lambda d: {**d, "card": d["card"][:22] + "­" + d["card"][22:]}}
+        for label, change in cases.items():
+            with self.subTest(label):
+                self.make_harness()
+                dv = self.mutated_runner([])
+                setf = dv / "legsets" / "display-matrix.json"
+                setf.write_text(json.dumps(change(json.loads(setf.read_text(encoding="utf-8")))), encoding="utf-8")
+                _, msg, _ = self.planner_outcome(dv, "")
+                self.assertTrue(msg.startswith("DVE_LEGSET_INVALID "), msg)
 
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
