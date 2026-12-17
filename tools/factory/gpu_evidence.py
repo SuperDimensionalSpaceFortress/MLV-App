@@ -235,11 +235,15 @@ def check_preview(rows, baseline):
 
 
 def _reject_reparse_point(root, target):
-    """Ensure root, target, and every existing component under root are real directories/files, not junctions or symlinks."""
-    if root.exists() or root.is_symlink():
-        if root.is_symlink() or (getattr(root.lstat(), 'st_file_attributes', 0) & 0x400):
-            raise ValueError('reparse point under state: ' + str(root))
-    resolved_root = root.resolve()
+    """Ensure root, its ancestors, target, and every existing component under root are real directories/files, not junctions or symlinks."""
+    abs_root = Path(os.path.abspath(root))
+    for ancestor in reversed((abs_root, *abs_root.parents)):
+        if ancestor == ancestor.parent:
+            continue
+        if ancestor.exists() or ancestor.is_symlink():
+            if ancestor.is_symlink() or (getattr(ancestor.lstat(), 'st_file_attributes', 0) & 0x400):
+                raise ValueError('reparse point under state: ' + str(ancestor))
+    resolved_root = abs_root.resolve()
     current = root
     for part in target.relative_to(root).parts:
         current = current / part
