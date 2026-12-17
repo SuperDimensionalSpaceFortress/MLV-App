@@ -70,11 +70,12 @@ public static class VenueLegSpecNative {
         // with byWall=false from the stale wall sample, and the load reported the cap (chain exit 2) instead of the deadline (exit 3). An entry judged over re-reads the
         // wall clock for its label, so that pause is labelled the wall end's. (timeoutMs <= 0 is no bound at all: the cap is spent at elapsed 0.)
         long entryWallTicks = DateTime.UtcNow.Ticks;
-        PauseBetweenEntrySamples();
+        if (TestSamplePausePoint == 0) { PauseBetweenEntrySamples(); }
         bool entryWall;
         if (BoundLeftMs(timeoutMs, 0, notAfterTicks, entryWallTicks, monoEndTimestamp, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out entryWall) <= 0) {
             byWall = entryWall || Past(notAfterTicks); return 2;
         }
+        if (TestSamplePausePoint == 1) { PauseBetweenEntrySamples(); }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
@@ -139,6 +140,9 @@ public static class VenueLegSpecNative {
     // judgement (after its wait saw the read complete) between two of its readings
     public static int TestJudgeSamplePauseMs;
     public static int TestJudgeSampleSkip;
+    // r12 (adversary 0d93e1bc A2, A5): offline test seam only, 0 in production: WHERE the entry's and the caller's judgement seams pause: 0 between the first wall
+    // reading and the monotonic reading (r11's place), 1 after the monotonic reading (before the wall clock is read again)
+    public static int TestSamplePausePoint;
     static void PauseBetweenJudgeSamples() {
         if (TestJudgeSamplePauseMs > 0 && !System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
             if (System.Threading.Interlocked.Decrement(ref TestJudgeSampleSkip) >= 0) { return; }
@@ -192,11 +196,11 @@ public static class VenueLegSpecNative {
             // r11 (adversary 89165ab9 A2): ONE monotonic reading serves the cap and the absolute monotonic end: the cap's elapsed time is derived from the same
             // timestamp (two readings let a judge descheduled between them judge the cap on the older one and answer OK past it)
             long wallNow = DateTime.UtcNow.Ticks;
-            PauseBetweenJudgeSamples();
+            if (TestSamplePausePoint == 0) { PauseBetweenJudgeSamples(); }
             long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
             long elapsedNow = (long)Math.Floor((monoNow - startTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
             int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
-            if (left <= 0 && !wall) { wall = Past(notAfter); }
+            if (left <= 0 && !wall) { if (TestSamplePausePoint == 1) { PauseBetweenJudgeSamples(); } wall = Past(notAfter); }
             return left;
         }
         // r8 (adversary d91632bc A1): the judgement and its latch, never an unbounded lock on the gate (a holder paused inside its judgement would hold the caller past
