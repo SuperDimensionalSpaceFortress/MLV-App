@@ -1478,6 +1478,97 @@ TEST(GpuFieldTelemetry, TheSequenceWordIsTheNewestNotesCountWithNoLock)
         "            b->seq = __atomic_load_n(g->cuda_error_sequence, __ATOMIC_ACQUIRE);\n")));
 }
 
+namespace
+{
+// The text from `signature` to the end of its function (the first "\n}\n" after it); empty when absent.
+QString functionText(const QString & source, const QString & signature)
+{
+    const int at = source.indexOf(signature);
+    if (at < 0) return QString();
+    const int end = source.indexOf(QStringLiteral("\n}\n"), at);
+    return end < 0 ? QString() : source.mid(at, end + 3 - at);
+}
+
+// r7 pass 1 (adversary b6832e0f:A1): in the DLL loader, every export lookup (GetProcAddress) comes before the first DLL
+// callback (a resolved `.typed(` call), and each callback's `if` reads the probe deadline. Then nothing in the resolve stage
+// starts after a callback without a fresh deadline read, and the last callback is the last step before the final gate. Returns
+// what is wrong, so the test can check it against a mutant.
+QStringList loaderLookupOrderProblems(const QString & llrawproc)
+{
+    QStringList problems;
+    const QString body = functionText(llrawproc,
+        QStringLiteral("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)"));
+    if (body.isEmpty()) return {QStringLiteral("loader body not found")};
+    const QString lookup = QStringLiteral("GetProcAddress(g->dll, ");
+    const QString callback = QStringLiteral(".typed(");
+    const int lastLookup = body.lastIndexOf(lookup);
+    const int firstCallback = body.indexOf(callback);
+    if (lastLookup < 0) problems << QStringLiteral("no export lookup");
+    if (firstCallback < 0) problems << QStringLiteral("no callback");
+    if (lastLookup >= 0 && firstCallback >= 0 && lastLookup > firstCallback)
+        problems << QStringLiteral("a lookup after the first callback: %1")
+                        .arg(body.mid(lastLookup, body.indexOf(QLatin1Char('\n'), lastLookup) - lastLookup).trimmed());
+    for (int at = body.indexOf(callback); at >= 0; at = body.indexOf(callback, at + 1))
+    {
+        const int gate = body.lastIndexOf(QStringLiteral("if("), at);
+        const int gateEnd = gate < 0 ? -1 : body.indexOf(QLatin1Char('\n'), gate);
+        if (gate < 0 || !body.mid(gate, gateEnd - gate).contains(QStringLiteral("!llrpGpuPlaybackReconWedged()")))
+            problems << QStringLiteral("a callback with no deadline read in its if: %1")
+                            .arg(body.mid(at, body.indexOf(QLatin1Char('\n'), at) - at).trimmed());
+    }
+    return problems;
+}
+} // namespace
+
+TEST(GpuFieldTelemetry, EveryLoaderLookupPrecedesTheFirstDllCallback)
+{
+    const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
+    const QStringList problems = loaderLookupOrderProblems(llrawproc);
+    ASSERT_EQ(std::string(), problems.join(QStringLiteral("; ")).toStdString());
+    // The mutant: b6832e0f's order, the sequence-word lookup after the pending-word callbacks.
+    const QString lookupLine = QStringLiteral("        sequence.raw = GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\");\n");
+    const QString lastCallback = QStringLiteral("                resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);\n");
+    ASSERT_EQ(1, (int)llrawproc.count(lookupLine));
+    ASSERT_EQ(1, (int)llrawproc.count(lastCallback));
+    QString mutant = llrawproc;
+    mutant.remove(lookupLine);
+    mutant.replace(lastCallback, lastCallback + lookupLine);
+    const QStringList caught = loaderLookupOrderProblems(mutant);
+    ASSERT_EQ(1, (int)caught.size());
+    ASSERT_EQ(std::string("a lookup after the first callback: GetProcAddress(g->dll, \"igpu_recon_cuda_error_sequence_word\");"),
+              caught.first().toStdString());
+    // And a callback whose if lost its deadline read.
+    QString ungated = llrawproc;
+    ungated.replace(QStringLiteral("if(sequence.typed && (g->drain_cuda_errors || g->take_cuda_error) && !llrpGpuPlaybackReconWedged())"),
+                    QStringLiteral("if(sequence.typed && (g->drain_cuda_errors || g->take_cuda_error))"));
+    ASSERT_TRUE(ungated != llrawproc);
+    ASSERT_TRUE(loaderLookupOrderProblems(ungated).join(QStringLiteral("; ")).contains(QStringLiteral("no deadline read")));
+}
+
+// r7 pass 1 (adversary b6832e0f:A8): the real getter of the sequence word takes no lock. The runtime test above calls it
+// serially, so a lock_guard on the slot's mutex inside it would still pass there; this reads its body. The mutant is the
+// adversary's: the lock_guard inserted before the return.
+TEST(GpuFieldTelemetry, TheSequenceWordGetterTakesNoSlotLock)
+{
+    const QString slot = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_cuda_error_slot.h"));
+    const QString signature = QStringLiteral("inline const volatile unsigned long long * sequence_word()");
+    const auto locks = [&signature](const QString & source) {
+        const QString body = functionText(source, signature);
+        return body.isEmpty() || body.contains(QStringLiteral("lock")) || body.contains(QStringLiteral("mutex"));
+    };
+    ASSERT_FALSE(locks(slot));
+    const QString ret = QStringLiteral("    return reinterpret_cast<const volatile unsigned long long *>(&slot().sequence);\n");
+    ASSERT_EQ(1, (int)slot.count(ret));
+    QString mutant = slot;
+    mutant.replace(ret, QStringLiteral("    std::lock_guard<std::mutex> lock(slot().mutex);\n") + ret);
+    ASSERT_TRUE(locks(mutant));
+    // The DLL export forwards to it and nothing else.
+    const QString recon = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.cu"));
+    ASSERT_EQ(std::string("const volatile unsigned long long* igpu_recon_cuda_error_sequence_word(void)\n{\n"
+                          "    return igpu_cuda_error_slot::sequence_word();\n}\n"),
+              functionText(recon, QStringLiteral("const volatile unsigned long long* igpu_recon_cuda_error_sequence_word(void)")).toStdString());
+}
+
 // r6 B1/B2 wiring (sol r5 blockers): the AMaZE DLL exports the r5 drain and pending word over the
 // same slot; GpuDebayer resolves both, enters each of the 4 AMaZE runs (one relaxed load, orphans
 // drained) before its backend call and drains every code of a failed call; both GL resets drain

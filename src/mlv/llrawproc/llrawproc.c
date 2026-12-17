@@ -3148,7 +3148,15 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     }
     {
         union { FARPROC raw; llrawproc_gpu_cuda_error_pending_word_fn typed; } resolved;
+        union { FARPROC raw; llrawproc_gpu_cuda_error_sequence_word_fn typed; } sequence;
         resolved.raw = GetProcAddress(g->dll, "igpu_recon_cuda_error_pending_word");
+        /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 (4b0306a5:A1): the sequence word's address, for the probe's mark. Its
+         * symbol is looked up with the others, before any callback (r7 pass 1, b6832e0f:A1: a lookup placed after the
+         * pending-word callbacks started with no deadline read before it); its callback, a lock-free address read, starts
+         * only after a fresh deadline read, as the pending words' do, and those stay the last step before the final gate. */
+        sequence.raw = GetProcAddress(g->dll, "igpu_recon_cuda_error_sequence_word");
+        if(sequence.typed && (g->drain_cuda_errors || g->take_cuda_error) && !llrpGpuPlaybackReconWedged())
+            g->cuda_error_sequence = sequence.typed();
         if(resolved.typed && g->drain_cuda_errors && !llrpGpuPlaybackReconWedged())   /* r19 (6a14e44d:A3): no pending-word callback after the deadline */
         {
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] =
@@ -3156,12 +3164,6 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD] =
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);
         }
-    }
-    {
-        union { FARPROC raw; llrawproc_gpu_cuda_error_sequence_word_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_cuda_error_sequence_word");
-        if(resolved.typed && (g->drain_cuda_errors || g->take_cuda_error) && !llrpGpuPlaybackReconWedged())   /* r7 (4b0306a5:A1): as the pending words: a lock-free address read, never after the deadline */
-            g->cuda_error_sequence = resolved.typed();
     }
 
 #undef LLRAWPROC_GPU_RESOLVE_TYPED
