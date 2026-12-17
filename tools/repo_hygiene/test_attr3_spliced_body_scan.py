@@ -129,6 +129,8 @@ INERT_INSTANCE |= frozenset("""
 # IsNaN / IsInfinity because Windows PowerShell 5.1 has no double::IsFinite. A side-effecting call in the same body is still a finding
 # (test_a_raw_pub_write_added_to_a_real_spliced_helper_is_caught; ...IsNaNIsAPurePredicateButAWriteBesideItIsStillCaught below).
 INERT_STATIC |= frozenset("double::IsNaN".split())
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A5): double::NaN is a constant read (the value a clock read that is not one finite number becomes), as pure as IsNaN above.
+INERT_STATIC |= frozenset("double::NaN".split())
 # EXPORT-KILL-DESCENDANT-CONFIRM-1 r2: the process-tree helpers (Get-AttrCudaProcessTreeSnapshot, Wait-AttrCudaProcessTreeGone) walk the rows of one Win32_Process scan in memory.
 # Math::Floor / Max / Min are the same pure arithmetic as Math::Abs / Ceiling / Round above; HashSet / List / Queue of int64 or object are the same in-memory collections as the
 # HashSet[int] / List[string] / Stack[...] entries above, and .Enqueue() / .Dequeue() are the queue twins of .Push() / .Pop(). None opens, writes, moves or deletes anything. A
@@ -364,7 +366,131 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # R2-RESIDUE-3 r2 (adversary A2 on 3853fb75): the -BaselineOnly branch carries the bound too, so $budgetElapsed and $overBudget are defined BEFORE it (still pure blocks) and the branch reads them once
 # each: 3 $budgetElapsed calls (the $overBudget block, the baseline dispatch guard, the tree dispatch guard) and 9 $overBudget calls (the 8 above and the baseline's post-query check).
 # r5 (sol r4 B3 sibling): 17 $unknown calls = the 16 above plus the typed unknown for a row with no readable pid (unreadable evidence the decode cannot classify).
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 17), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 3))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1: 18 $unknown calls = the 17 above plus the typed unknown 'baseline-pins-unavailable' (a -Pins set that is $null, not ok or closed).
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12; fix 2, A1 on cebea179): 4 $budgetElapsed calls = the 3 above plus the read inside $inBase before a pin proof (a native read)
+# starts, which must be strictly under -BudgetMs (a read at exactly the bound is spent), so it reads $budgetElapsed directly rather than the strict $overBudget.
+# r8 (adversary A2 siblings on e3b0392f): 5 = the 4 plus the read inside $snapSpent, the bound handed to Test-AttrCudaBaselinePin -Spent and read there right before its probe or reopen.
+# r10 (CoS G7, adversary pass 13 A4 / pass 14 A5): every bound check reads Test-AttrCudaBudgetSpent through two pure blocks: $overBudget (12 = the 11 inline checks plus $snapSpent, now
+# { & $overBudget }) and $dispatchSpent (2: the baseline and tree dispatch guards, with the scan's timeout as the allowance needed); $budgetElapsed is read only inside those two (2), and
+# $inBase reads $snapSpent (1) instead of its own inline comparison.
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r13 (adversary pass 20 A1): $snapSpent reads $budgetElapsed itself with the 100 ms dispatch margin (-NeedMs 100) instead of & $overBudget: 11 and 3.
+# r16 (adversary pass 23 A2 on 55559aa9): the baseline copy and the pin filter read the bound per key through the pure $filterSpent block (2 calls), which reads $dispatchSpent (or
+# $overBudget with the -Processes seam) once each: 12 $overBudget and 3 $dispatchSpent; 20 $unknown = the 18 plus the typed 'deadline-exceeded' of each of those two loops.
+# r17 (adversary pass 24 A1 on 7c5cfc15): the copy and the pin filter are ONE pass over the caller's live key collection (1 $filterSpent call, so 19 $unknown), and (pass 24 A2 siblings)
+# the walk's children and the member-id loop read the bound per entry: 14 $overBudget and 21 $unknown (the 19 plus those two 'deadline-exceeded' returns)
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 21), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 14), ("R3", "& $budgetElapsed", 3),
+       ("R3", "& $dispatchSpent", 3), ("R3", "& $snapSpent", 1), ("R3", "& $filterSpent", 1))
+# ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
+# r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
+# Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+# GetProcessTimes, WaitForSingleObject(h, 0) and CloseHandle; nothing written, no process started or stopped.
+# r4 (adversary A1 on b910eede): the token-privilege read (GetTokenInformation, LookupPrivilegeNameW) is part of this one type, so a process compiles once.
+_allow("Initialize-AttrCudaProcessPinNative",
+       "compiles the pin's native half once per process (open for SYNCHRONIZE | QUERY_LIMITED, creation time, a 0 ms wait, own-token privileges); writes, starts and stops nothing",
+       ("R1", "Add-Type", 1))
+# r4 (the r3 hold): the export's job object. Initialize compiles CreateJobObjectW, AssignProcessToJobObject on THIS process only, IsProcessInJob and QueryInformationJobObject (the process
+# list); no limit is set, no process is started, stopped or opened, and no file is touched. Enter creates one job and puts this process in it; Wait reads the job's list; Close drops the handle.
+_allow("Initialize-AttrCudaProcessJobNative",
+       "compiles the job object's native half once per process (create, assign this process, two reads of the job, close the handle); sets no limit, starts and stops nothing",
+       ("R1", "Add-Type", 1))
+_allow("Enter-AttrCudaProcessJob",
+       "creates one unnamed job with no limits and puts this process in it, then reads the job's own process list; no file, no registry, no process started or stopped",
+       ("R4", "AttrCudaWin32.ProcessJobNative4::Create", 1), ("R4", "AttrCudaWin32.ProcessJobNative4::AssignSelf", 1), ("R4", "AttrCudaWin32.ProcessJobNative4::ListedPids", 1))
+# r10 (adversary pass 14 A2 on 97351d0a): Enter's first list may come from the test-only -ReadPids seam (a stand-in for ListedPids); production passes none.
+_allow("Enter-AttrCudaProcessJob",
+       "test-only seam: runs the caller's -ReadPids block (a stand-in for the job's process list) only when a test passed one; production passes none and reads ListedPids",
+       ("R3", "& $ReadPids", 1))
+_allow("Wait-AttrCudaProcessJobEmpty",
+       "reads whether the root is in the job and which processes the job lists, or a test seam's stand-in for either, and calls the pure $answer builder; sleeps between reads",
+       ("R4", "AttrCudaWin32.ProcessJobNative4::Contains", 1), ("R4", "AttrCudaWin32.ProcessJobNative4::ListedPids", 1), ("R3", "& $ReadPids", 1), ("R3", "& $RootInJob", 1),
+       ("R3", "& $answer", 12), ("R4", "System.Threading.Thread::Sleep", 1))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A5): 12 = the 11 plus the deadline return for a list whose validation ended past -WaitMs (the confirmation's re-read).
+# r6 (adversary A1 on 1c6031d9): 9 $answer calls = the 7 above plus the two deadline returns read before a job read starts (before the membership read, and at the top of each list read).
+# r10 (adversary pass 13 A1 / pass 14 A1): 10 = the 9 plus the deadline return for a list ListedPids refused because its own spent check (read after its allocation) read spent.
+# r11 (adversary pass 15 A2 on 5f2be8bb): 11 = the 10 plus the deadline return for a membership read Contains refused because its own spent check read spent.
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A5): the wait reads its clock through the pure $now reader (8 reads: the top guard, the callback, the membership deadline check,
+# the list guard, the late flag, the refused-list check, the confirmation re-read, the sleep grant), which runs the caller's -Clock test seam when one is passed (production: its own stopwatch)
+_allow("Wait-AttrCudaProcessJobEmpty",
+       "reads the elapsed time through the body's pure $now reader, which runs the caller's -Clock test seam (a clock read only) when one is passed; production reads its own stopwatch",
+       ("R3", "& $now", 8), ("R3", "& $Clock", 1))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r15: the test-only -Sleep seam stands in for the sleep between list reads (it is handed the whole milliseconds granted); production passes none and
+# sleeps through System.Threading.Thread::Sleep (the row above)
+_allow("Wait-AttrCudaProcessJobEmpty",
+       "test-only seam: runs the caller's -Sleep block in place of the sleep between list reads, handed the granted whole milliseconds; production passes none and really sleeps",
+       ("R3", "& $Sleep", 1))
+_allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed flag after disposing its handle; no file, process or registry access",
+       ("R5", "$Job.closed", 1))
+# Open opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME
+# (CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything.
+_allow("Open-AttrCudaProcessBaselinePins",
+       "opens a read-and-wait handle per listed pid (pin + disposing reopen), reads its creation FILETIME and builds the 0 ms probe; cannot write, kill or start anything",
+       ("R4", "AttrCudaWin32.ProcessPinNative8::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative8::CreationFileTime", 1),
+       ("R4", "AttrCudaWin32.ProcessPinNative8::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+# Open binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); the test-only -OpenPin seam replaces the
+# native open with a caller block that returns a record; production passes none.
+_allow("Open-AttrCudaProcessBaselinePins",
+       "binds the probe and reopen blocks to this pid's handle (.GetNewClosure() on two blocks of this body); the test-only -OpenPin seam stands in for the native open",
+       ("R4", ".GetNewClosure()", 2), ("R3", "& $OpenPin", 1))
+# r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
+_allow("Open-AttrCudaProcessBaselinePins",
+       "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
+       ("R3", "& $Clock", 2), ("R3", "& $pinBudgetSpent", 9))
+# r16 (adversary pass 23 A1 on 55559aa9): 9 = the 7 plus one right before the SID parse (SecurityIdentifier calls ConvertStringSidToSidW) and one in the native opener before the
+# creation time's local-time round trip
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 21 A3 on e3d98131): the completed set is judged by the pure $pinBudgetDone reader (the absolute bound, no dispatch margin), once;
+# so $pinBudgetSpent is 7 (the 8 less that final check) and & $Clock is 2 (one in each reader)
+_allow("Open-AttrCudaProcessBaselinePins",
+       "judges the completed set once against the caller's absolute -BudgetMs through the body's pure $pinBudgetDone reader (a clock read only)",
+       ("R3", "& $pinBudgetDone", 1))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r14 (adversary pass 22 A2 on d6c3cc41): the native opener marks the body's own in-memory [ref] flag when one of its reads was refused for time
+# (before OpenProcess, OpenProcess's callback, before the creation-time read, the creation-time read's callback), so the set is then deadline-exceeded
+_allow("Open-AttrCudaProcessBaselinePins",
+       "sets the body's own in-memory [ref] flag ($spentHit.Value) when an open or creation-time read was refused for time; no file, process or registry access",
+       ("R5", "$spentHit.Value", 5))
+# r16 (adversary pass 23 A1 sibling): 5 = the 4 plus the refusal before the creation time's local-time round trip
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A2 on cebea179): 5 $pinBudgetSpent calls = the 3 above plus one before the token's privilege read and one in the native opener between
+# OpenProcess and the creation-time read (each native read starts only while the bound is not spent).
+# r8 (adversary A2 on e3b0392f): 8 = the 5 plus one before the token read, one before the role read and one in the native opener right before OpenProcess. The same block is also handed
+# to Names as its spent check ([Func[bool]]$pinBudgetSpent, a conversion, not a call), which reads it before each of its native reads.
+# r8 pass on d90e6920 (A1): 9 = the 8 plus one after the token is acquired and before its SID read (.User reads the token).
+# r11 (adversary pass 16 A1 on 036c12cb): 8 = the 9 less the one between the managed token acquisition and its .User read: the pin native's UserSid now acquires and reads the token
+# itself, behind its own spent checks, so one PowerShell guard sits before each of the three token facts.
+# r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the opener reads ONCE whether this token is SYSTEM or an elevated administrator (cross-session evidence is admitted only when it is not)
+# r11: the opener reads this process's own token SID (UserSid: OpenProcessToken, GetTokenInformation TokenUser, ConvertSidToStringSidW) and its Administrators membership (AdminMember:
+# CreateWellKnownSid, CheckTokenMembership) through the pin native; reads of the current token only, nothing written, opened or started.
+_allow("Open-AttrCudaProcessBaselinePins",
+       "reads this process's own token SID and Administrators membership through the pin native (UserSid, AdminMember); a read only, nothing written, opened or started",
+       ("R4", "AttrCudaWin32.ProcessPinNative8::UserSid", 1), ("R4", "AttrCudaWin32.ProcessPinNative8::AdminMember", 1))
+# r3 (adversary A1 on f9874bb4): the token's held privileges count toward elevated (an allow-list of the five standard-user privileges). r11: the opener calls PrivilegeNames once, which
+# opens this process's own token for query and calls Names on it. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
+_allow("Open-AttrCudaProcessBaselinePins",
+       "calls a read of this process's own token privileges (OpenProcessToken for query, GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
+       ("R4", "AttrCudaWin32.ProcessPinNative8::PrivilegeNames", 1))
+# r10 (adversary pass 13 A5 on 97351d0a): the token's SID string is parsed into its canonical form (SecurityIdentifier); a malformed one throws and the token stays unknown.
+_allow("Open-AttrCudaProcessBaselinePins",
+       "parses this token's SID string in memory (SecurityIdentifier::new) to its canonical form; a parse only, nothing written, opened or started",
+       ("R4", "Security.Principal.SecurityIdentifier::new", 1))
+# r4 (adversary A3 on b910eede): the benign privilege names and the SYSTEM SID are held in two in-memory string sets, whose comparison is exact (ordinal).
+_allow("Open-AttrCudaProcessBaselinePins",
+       "builds two in-memory string sets (the benign privilege names, the SYSTEM SID) for an exact, ordinal comparison; nothing written, opened or started",
+       ("R4", "System.Collections.Generic.HashSet[string]::new", 2))
+_allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory closed flag after disposing its handles; no file, process or registry access",
+       ("R5", "$Pins.closed", 1))
+# r2: 17 $no calls = the 13 above plus refused-session-unknown, refused-same-session, refused-token-unknown and refused-token-elevated (a repeated denial is no longer a proof)
+# r2 pass 3 (adversary A1 on dcbfe1fe): 18 = the 17 plus refused-no-continuity (a refused pin proves no parent continuity for the direct-parent rule).
+# Test invokes the record's probe (a zero-timeout wait on the pin) or reopen (open-and-dispose) block built by Open-AttrCudaProcessBaselinePins, or a test-only seam's stand-in,
+# and the body's pure $no result builder; a read only.
+_allow("Test-AttrCudaBaselinePin",
+       "invokes the record's probe (0 ms wait on the pin) or reopen (open-and-dispose) block built by the opener, or a test seam's stand-in, and the pure $no builder (20 typed refusals)",
+       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 22))
+# r8 (adversary A2 siblings on e3b0392f): 20 $no calls = the 18 above plus the two 'deadline-exceeded' refusals read right before the probe and the reopen. The caller's -Spent block is read
+# inside the body's pure $spentNow reader (a clock read only), which runs before each of those two native reads.
+# r11 (adversary pass 15 A2 siblings on 5f2be8bb): 22 = the 20 plus the two 'deadline-exceeded' answers for a probe or reopen whose own spent check (read inside C#) read spent; 3
+# $spentNow calls = the 2 plus the one inside $spentCheck, the [Func[bool]] closure over $spentNow handed to the probe and the reopen (one .GetNewClosure() on a block of this body).
+_allow("Test-AttrCudaBaselinePin",
+       "runs the caller's -Spent block (its own bound: a clock read) inside the body's pure $spentNow reader, right before the probe or the reopen and inside them; a clock read only",
+       ("R3", "& $Spent", 1), ("R3", "& $spentNow", 3), ("R4", ".GetNewClosure()", 1))
+_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK + " ($pinProof: the pin proof of a baseline or .others match, recorded in $pinFailed when it fails)", ("R3", "& $pinProof", 2))
 # R2-RESIDUE-3 r2 fix iteration 2 (adversary A2 on 342a1ac7): 11 $overBudget calls = the 9 above plus the baseline decode's per-row check and its check before the table is returned.
 _allow("Get-AttrCudaProcessTreeSnapshot",
        "test-only seam: runs the caller's -Clock block (a stand-in for the elapsed-milliseconds read of the decode budget) only when a test passed one; production passes none and reads a Stopwatch",
@@ -377,9 +503,17 @@ _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $inBase", 2))
 # statement: `{ if ($null -ne $Clock) { [double](& $Clock) } else { $ownStopwatch.Elapsed.TotalMilliseconds } }`. 5 calls: the loop test, the scan grant (twice: the floor re-check and the whole seconds
 # left), the post-scan check and the sleep. It reads a clock and runs nothing else. r5 (sol r4 B2): the block now also refuses a read that is not one finite number and takes the larger
 # of that read and the body's own stopwatch; still one `& $Clock` inside it and still 5 calls of it, so the counts are unchanged.
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12): 6 calls = the 5 above plus the read inside $pinProof before every pin proof (a native read) starts.
+# r8 (adversary A2 siblings on e3b0392f): 7 = the 6 plus the read inside $waitSpent, the bound handed to Test-AttrCudaBaselinePin -Spent and read there right before its probe or reopen.
+# r16 (adversary pass 23 A2 siblings on 55559aa9): 8 = the 7 plus the read inside $decodeSpent, the pure block the members, outsiders and baseline decode read per entry (3 calls)
 _allow("Wait-AttrCudaProcessTreeGone",
        "runs the caller's -Clock block (the elapsed milliseconds of the caller's own clock, the one the bound -WaitMs is measured on) and the body's pure $elapsedMs reader of it; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 5))
+       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 9))
+_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $decodeSpent", 3))
+# r17 (adversary pass 24 A2 on 7c5cfc15): 9 $elapsedMs = the 8 plus the read inside $scanLate, the pure block (the absolute bound) read right after each scan returns and first in every
+# loop over its rows and tables (the future-row loop, the row decode, the recorded seeds, the walk's children, the ancestry, the unproven, the discovered, the sort, the no-pid parents)
+# r17 fix iteration 1 (adversary pass 25 A3 on 5a4c7b38): 11 = the 10 plus the read at the top of every dequeue of the walk's queue
+_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $scanLate", 11))
 _allow("Get-AttrCudaPresentMonDisplayReport", _LOCAL_BLOCK, ("R3", "& $buildWindow", 2), ("R3", "& $unavailable", 7))
 _allow("Get-AttrCudaSelfHealMetrics", _LOCAL_BLOCK,
        ("R3", "& $count", 4), ("R3", "& $field", 2), ("R3", "& $fps", 2), ("R3", "& $iniFlag", 2), ("R3", "& $readJson", 3),
