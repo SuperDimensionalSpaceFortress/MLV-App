@@ -1964,7 +1964,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         st, seen, lex, rel = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(len(st), 41)
         self.assertEqual(st, ["TIMEOUT"] + ["OK"] * 40, "a spent bound did not answer TIMEOUT, or a bound with room did not read")
-        self.assertEqual(seen, [short] * 41, "the lease batch's read expanded the 8.3 name (a filesystem query) before its bounded read")
+        # r11 (adversary 35e62355 A2): the stale type's own worker gets the 8.3 spelling behind \\?\, which its .NET open never expands after its bound check
+        self.assertEqual(seen, ["\\\\?\\" + short] * 41, "the lease batch's read expanded the 8.3 name (a filesystem query) before its bounded read, or handed it unprefixed")
         self.assertEqual(lex, [short] * 41, "the module helper expanded the 8.3 name (a filesystem query) under a type with no FullPath")
         # r11 (sol r10 B1): a relative path under such a type is the typed refusal (its join to the process directory would expand that directory's 8.3 names;
         # test_child_write_identity_r11_b1_* sweeps it), never a path resolved outside the bound
@@ -2051,8 +2052,14 @@ class VenueChainRunnerTests(unittest.TestCase):
         short_dir = buf.value if ctypes.windll.kernel32.GetShortPathNameW(str(cwd_long), buf, 2048) else ""
         buf2 = ctypes.create_unicode_buffer(2048)
         short_spec = buf2.value if ctypes.windll.kernel32.GetShortPathNameW(str(spec), buf2, 2048) else ""
-        if "~" not in short_dir or "~" not in short_spec or short_dir[1:3] != ":\\":
-            self.skipTest("this volume makes no 8.3 names (or the case folder has no drive letter), so an expansion cannot be shown")
+        if str(cwd_long)[1:3] != ":\\":
+            self.skipTest("the case folder has no drive letter, so a drive-relative spelling cannot be built")
+        # r11 (adversary 35e62355 A6): the refusal does not depend on 8.3 names; with none on this volume the process directory is the long name (only the expansion
+        # shown in the RED needs a short one) and the control reads the long spelling
+        if "~" not in short_dir:
+            short_dir = str(cwd_long)
+        if "~" not in short_spec:
+            short_spec = str(spec)
         rels = ["legs\\spec-cwi-r11b1.json", short_dir[:2] + "legs\\spec-cwi-r11b1.json", "\\nonexistent-r11b1\\spec.json"]
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         fn_file = self.case / "r11b1-read-spec.ps1"
@@ -2078,7 +2085,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertTrue(all(x.startswith("THREW ") and "STALE_TYPE_RELATIVE_PATH" in x for x in lex), lex)
         self.assertTrue(all(x.startswith("FAILED|") and "STALE_TYPE_RELATIVE_PATH" in x for x in mw), mw)
         self.assertEqual(ctl, "OK", "a fully qualified 8.3 spelling no longer reads under a type with no FullPath")
-        self.assertEqual(ctl_seen, [short_spec], "the fully qualified 8.3 spelling was expanded before the read")
+        self.assertEqual(ctl_seen, [("\\\\?\\" + short_spec) if "~" in short_spec else short_spec], "the fully qualified spelling was expanded before the read")
 
     @requires_windows_pwsh
     def test_child_write_identity_r11_b2_a_volume_guid_spelling_of_an_ordinary_file_pins(self) -> None:
@@ -2114,6 +2121,44 @@ class VenueChainRunnerTests(unittest.TestCase):
         for x in res[len(rows):]:
             self.assertTrue(x.startswith("REFUSED|"), res)
             self.assertIn("link", x)
+
+    @requires_windows_pwsh
+    def test_child_write_identity_r11_adv_a1_a2_no_dot_device_or_stale_spelling_is_expanded_after_the_check(self) -> None:
+        """adversary 35e62355 A1: Quiet passed a \\\\.\\ (dot-device) spelling through, but .NET normalises that prefix (only \\\\?\\ and \\??\\ are skipped) and so EXPANDS a '~'
+        in it (GetLongPathNameW) inside File.OpenHandle / FileStream, after the bound check: a \\\\.\\ spelling with a '~' is now the lexical full path behind \\\\?\\ (the
+        same \\??\\ object). A2: under a stale type (no FullPath, possibly no Quiet), the wrappers restored the '~' and handed it to that type's worker, whose .NET open
+        expanded it after ITS bound check: such a type now gets the spelling behind \\\\?\\ (UNC: \\\\?\\UNC\\; \\\\.\\: \\\\?\\ + the same rest).
+        TIMING SWEEP (A2): -BoundSec from 0 to 1.0 s in 25 ms steps (41 points x 5 spellings x the module wrapper and the lease batch's read; a stand-in read that answers at
+        once): at EVERY bound the stale worker is handed a spelling .NET never expands, and a spent bound is TIMEOUT."""
+        body = ("$m = @{}; foreach ($x in [VenueLegSpecNative].DeclaredMethods) { if ($x.Name -ceq 'Quiet') { $m[$x.Name] = $x } }; "
+                "$q = foreach ($p in '\\\\.\\C:\\run\\quiet\\job~raw.bin', '\\\\.\\UNC\\fixture\\share\\job~raw.bin', '\\\\.\\C:\\run\\plain.bin', '\\\\.\\C:\\run\\x\\..\\b~1\\y.bin') "
+                "{ [string]$m['Quiet'].Invoke($null, @(,$p)) }; ConvertTo-Json -Compress -InputObject @($q)")
+        self.assertEqual(self.preflight(body), ["\\\\?\\C:\\run\\quiet\\job~raw.bin", "\\\\?\\UNC\\fixture\\share\\job~raw.bin", "\\\\.\\C:\\run\\plain.bin",
+                                                "\\\\?\\C:\\run\\b~1\\y.bin"], "a dot-device spelling with a '~' reaches a .NET file API, which expands it after the check")
+        # A2: the stale type's worker is handed only spellings .NET does not expand
+        ins = ["C:\\nonexistent-r11a2\\b~1\\c.json", "\\\\srv-r11a2\\sh\\b~1\\c.json", "\\\\.\\C:\\nonexistent-r11a2\\b~1\\c.json", "C:\\nonexistent-r11a2\\plain.json",
+               "\\\\?\\C:\\nonexistent-r11a2\\a~b.json"]
+        want = ["\\\\?\\C:\\nonexistent-r11a2\\b~1\\c.json", "\\\\?\\UNC\\srv-r11a2\\sh\\b~1\\c.json", "\\\\?\\C:\\nonexistent-r11a2\\b~1\\c.json",
+                "C:\\nonexistent-r11a2\\plain.json", "\\\\?\\C:\\nonexistent-r11a2\\a~b.json"]
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        fn_file = self.case / "r11a2-read-spec.ps1"
+        fn_file.write_text(batch[batch.index("function Read-SpecBytesWithin("):batch.index("function Get-BytesSha256(")], encoding="utf-8")
+        stub = ("Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public static System.Collections.Generic.List<string> Seen = new System.Collections.Generic.List<string>(); "
+                "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { Seen.Add(p); b = new byte[] { 123, 125 }; e = null; return t <= 0 ? 2 : 0; } "
+                "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e, out string i) { Seen.Add(p); b = new byte[] { 123, 125 }; e = null; i = \"\"; return t <= 0 ? 2 : 0; } }'; ")
+        listed = ", ".join("'" + p.replace("'", "''") + "'" for p in ins)
+        cmd = stub + (f". '{fn_file}'; Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; $ins = @({listed}); $bounds = @(0..40 | ForEach-Object {{ $_ * 0.025 }}); "
+                      "$mst = @(foreach ($s in $bounds) { foreach ($p in $ins) { [string](Read-VenueLegSpecBytesWithin -Path $p -BoundSec $s).state } }); $mseen = @([VenueLegSpecNative]::Seen); [VenueLegSpecNative]::Seen.Clear(); "
+                      "$bst = @(foreach ($s in $bounds) { foreach ($p in $ins) { [string](Read-SpecBytesWithin -Path $p -BoundSec $s).state } }); $bseen = @([VenueLegSpecNative]::Seen); "
+                      "ConvertTo-Json -Compress -InputObject @(@($mst), @($mseen), @($bst), @($bseen))")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=180, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        mst, mseen, bst, bseen = json.loads(r.stdout.strip().splitlines()[-1])
+        states = ["TIMEOUT"] * len(ins) + ["OK"] * (40 * len(ins))
+        self.assertEqual(mst, states, "the module wrapper: a spent bound did not answer TIMEOUT, or a bound with room did not read")
+        self.assertEqual(bst, states, "the lease batch's read: a spent bound did not answer TIMEOUT, or a bound with room did not read")
+        self.assertEqual(mseen, want * 41, "the module wrapper handed a stale type a spelling its .NET open expands after the check")
+        self.assertEqual(bseen, want * 41, "the lease batch's read handed a stale type a spelling its .NET open expands after the check")
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so

@@ -1597,6 +1597,13 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
             [IO.Path]::GetFullPath($Path.Replace([char]'~', [char]$ph)).Replace([char]$ph, [char]'~')
         }
     } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
+    # r11 (adversary 35e62355 A2): a stale type (no FullPath) may lack Quiet, so its worker's FileStream would expand a '~' AFTER its bound check (an open started after the
+    # bound); a full path holding one is respelled behind \\?\ (UNC: \\?\UNC\; \\.\: \\?\ + the same rest), which .NET never expands (VenueLegSpecPreflight.psm1
+    # ConvertTo-VenueStaleReadSpelling's rule, inline because this body travels alone to the worker)
+    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -eq [VenueLegSpecNative].GetMethod('FullPath') -and $full.IndexOf([char]'~') -ge 0 -and
+        -not $full.StartsWith('\\?\', [StringComparison]::Ordinal) -and -not $full.StartsWith('\??\', [StringComparison]::Ordinal)) {
+        $full = $(if ($full.StartsWith('\\.\', [StringComparison]::Ordinal)) { '\\?\' + $full.Substring(4) } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full })
+    }
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })

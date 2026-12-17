@@ -248,11 +248,15 @@ public static class VenueLegSpecNative {
     // expands: with no '~' in the lexical full path, the path as given (GetFullPath does nothing but that lexical call); with one, the lexical full path behind the \\?\
     // (UNC: \\?\UNC\) prefix, which .NET passes through untouched and the kernel resolves to the same file. It does no I/O itself (Lex), so it may run anywhere in a bounded
     // step. Off Windows nothing is expanded and the path is given as it is.
+    // r11 (adversary 35e62355 A1): .NET skips normalisation only for \\?\ and \??\; a \\.\ (dot-device) spelling IS normalised, and so expanded when it holds a '~'. It is
+    // therefore made lexically full (GetFullPathNameW normalises it as .NET would, with no query) and, with a '~', respelled \\?\ + the same rest (both prefixes name \??\
+    // + that rest to the kernel), which .NET passes through untouched.
     static string Quiet(string path) {
         if (string.IsNullOrEmpty(path) || !RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { return path; }
-        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal)) { return path; }
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal)) { return path; }
         string full = Lex(path);
         if (full.IndexOf('~') < 0) { return path; }
+        if (full.StartsWith(@"\\.\", StringComparison.Ordinal)) { return @"\\?\" + full.Substring(4); }
         return Prefixed(full);
     }
     // the inverse for a path a kernel32 call answered in the prefixed form (\\?\UNC\ -> \\, \\?\ -> nothing)
@@ -642,6 +646,19 @@ function ConvertTo-VenueLexicalFullPath {
     [IO.Path]::GetFullPath($Path.Replace([char]'~', [char]$ph)).Replace([char]$ph, [char]'~')
 }
 
+function ConvertTo-VenueStaleReadSpelling {
+    # r11 (adversary 35e62355 A2): the spelling a STALE type's bounded call is given. That type (another revision, no FullPath) may lack Quiet, so its worker hands the path
+    # to a .NET file API after its bound check, and .NET expands a '~' there (GetLongPathNameW) before the open: the open could start after the bound. On Windows, under such
+    # a type, a full path holding a '~' is respelled behind \\?\ (UNC: \\?\UNC\; a \\.\ device spelling: \\?\ + the same rest), which .NET never expands and the kernel
+    # opens as the same file (Quiet's rule). Any other path, the current type, or another platform: -FullPath as given.
+    param([Parameter(Mandatory)][string]$FullPath)
+    if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -or $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { return $FullPath }
+    if ($FullPath.IndexOf([char]'~') -lt 0 -or $FullPath.StartsWith('\\?\', [StringComparison]::Ordinal) -or $FullPath.StartsWith('\??\', [StringComparison]::Ordinal)) { return $FullPath }
+    if ($FullPath.StartsWith('\\.\', [StringComparison]::Ordinal)) { return '\\?\' + $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\', [StringComparison]::Ordinal)) { return '\\?\UNC\' + $FullPath.Substring(2) }
+    '\\?\' + $FullPath
+}
+
 function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
@@ -649,7 +666,8 @@ function Read-VenueLegSpecBytesWithin {
     Initialize-VenueLegSpecNative
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
-    $full = try { ConvertTo-VenueLexicalFullPath $Path } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
+    # r11 (adversary 35e62355 A2): under a stale type, a spelling its worker's .NET open does not expand
+    $full = try { ConvertTo-VenueStaleReadSpelling (ConvertTo-VenueLexicalFullPath $Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
     $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
@@ -827,7 +845,8 @@ function Get-VenueChainOutputRefusal {
           [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
     Initialize-VenueLegSpecNative
     # r6 (adversary 086717ce A1 sibling): lexical full paths, so no list spelling is expanded (8.3, a filesystem query) on the caller after -BoundSec is set
-    $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { ConvertTo-VenueLexicalFullPath ([string]$_) }) }
+    # r11 (adversary 35e62355 A2 sibling): and, under a stale type, a spelling its census worker's .NET calls do not expand
+    $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { ConvertTo-VenueStaleReadSpelling (ConvertTo-VenueLexicalFullPath ([string]$_)) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
     try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
