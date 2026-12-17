@@ -2981,14 +2981,23 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 return "%.17G" % rnd.uniform(-1e6, 1e6)
             return rnd.choice(["%.15G", "%.3f", "%d", "%.1e"]) % (rnd.randint(-500, 500) if rnd.random() < 0.5 else rnd.uniform(-500, 500))
 
+        def slot(genuine) -> str:
+            # each slot is the agent's own kind of value 70% of the time (its relation may still fail), else any drawn text
+            return draw() if rnd.random() < 0.3 else genuine()
+
+        gap = lambda: "%.15G" % (rnd.randint(1100, 40000) / 10)  # noqa: E731
+        stale = lambda: str(rnd.choice([120, 120, 60, 2147483647]))  # noqa: E731
+        rem = lambda: str(rnd.randint(-600, 400))  # noqa: E731
         templates = [
-            ("demoted", lambda: f"{draw()}s between successful renews > {draw()}s"),
-            ("demoted", lambda: f"{own} found a {draw()}s gap between successful renews > {draw()}s"),
-            ("remaining-short", lambda: f"{draw()}s left < {draw()}s"),
-            ("remaining-short", lambda: f"{own} found {draw()}s left < {draw()}s"),
-            ("job-stopped-demoted", lambda: f"{own} {draw()}s between successful renews > {draw()}s"),
-            ("job-stopped-lease-end", lambda: f"{own} {draw()}s left before until={draw()} (guard {draw()}s)"),
-            ("job-stopped-lease-lost", lambda: f"{own} lease wrapper pid={draw()} exited rc={draw()}"),
+            ("demoted", lambda: f"{slot(gap)}s between successful renews > {slot(stale)}s"),
+            ("demoted", lambda: f"{own} found a {slot(gap)}s gap between successful renews > {slot(stale)}s"),
+            ("remaining-short", lambda: f"{slot(rem)}s left < {slot(lambda: '120')}s"),
+            ("remaining-short", lambda: f"{own} found {slot(rem)}s left < {slot(lambda: '120')}s"),
+            ("job-stopped-demoted", lambda: f"{own} {slot(gap)}s between successful renews > {slot(stale)}s"),
+            ("job-stopped-lease-end", lambda: f"{own} {slot(lambda: str(rnd.randint(-60, 20)))}s left before until={slot(lambda: str(rnd.randint(0, 2 ** 63 - 1)))} (guard {slot(lambda: '10')}s)"),
+            ("job-stopped-lease-lost", lambda: f"{own} lease wrapper pid={slot(lambda: str(rnd.randint(0, 2 ** 31 - 1)))} exited rc={slot(lambda: str(rnd.randint(-2 ** 31, 2 ** 31 - 1)))}"),
+            ("lease-ended", lambda: rnd.choice(["", f"{own} found it "]) + rnd.choice([f"exited: lease request exited rc={slot(lambda: str(rnd.randint(-9, 9)))}: x",
+                                                                                     f"pending: pending {slot(lambda: str(rnd.randint(0, 900)))}s"])),
         ]
         whys = []
         for _ in range(700):
