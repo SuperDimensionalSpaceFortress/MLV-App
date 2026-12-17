@@ -1192,31 +1192,47 @@ class GeneratorTests(_GeneratorCase):
     def _staging_files(self, folder: Path) -> list[str]:
         return sorted(path.name for path in folder.iterdir() if path.name.endswith(".staging"))
 
-    def test_only_the_verified_job_bytes_are_published_and_a_refused_publish_leaves_no_staging_file(self) -> None:
-        # adversary pass-19 A2 on 5c25bcdb, its own input: the staging file truncated after the child exited and before the session's rename was published under
-        # the child's verified identity (an empty job, exit 0). A line breakpoint (a test-harness hook, action only) on the rename line truncates it there.
-        # adversary pass-19 A5 on 5c25bcdb, its own input: a destination held open without delete sharing makes the rename fail; the refusal left the complete
-        # staging job beside it. Both are the typed REFERENCE_FRAME_JOB_PUBLISH_FAILED, and neither leaves a job or a staging file.
+    def test_the_job_written_is_the_verified_record_whatever_happens_in_its_folder_after_the_child_exits(self) -> None:
+        # adversary pass-19 A2 on 5c25bcdb: a staging file truncated after the child exited and before the session's rename was published under the child's
+        # verified identity. r8 first verified the published bytes after the rename (cd967270), and adversary pass-20 on that head found the staging file itself
+        # was the defect: A2, its own input, the rename replaced a previous job ('previous job\n') with the truncated stage before verification, and the refusal
+        # then deleted it; A4, its own input, a reader holding the staging file (FileShare.Read) kept the rename and the delete out, so the run refused and the
+        # staging job stayed. The child now writes no file of the caller's (its -OutFile is the null device) and the session writes the verified record's bytes.
+        # A line breakpoint (a test-harness hook, action only) on the line where the session starts deciding, after the child exited, truncates (A2) or holds
+        # open (A4) every file in the job's folder other than -OutFile; the job written is the generator's own job, and nothing else is left in the folder.
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
-        move_line = next(number for number, line in enumerate(GENERATOR.read_text(encoding="utf-8").splitlines(), 1)
-                         if "[IO.File]::Move($stagingOutFile, $finalOutFile, $true)" in line)
-        # A2
-        folder = self.tmp / "publish-a2-truncated"
-        folder.mkdir(exist_ok=True)
-        out = folder / "reference.job.ps1"
-        command = (f"$global:hit = 0; $null = Set-PSBreakpoint -Script {_q(str(GENERATOR))} -Line {move_line} -Action {{ "
-                   f"foreach ($f in [IO.Directory]::GetFiles({_q(str(folder))}, '*.staging')) {{ [IO.File]::WriteAllBytes($f, [byte[]]@()); $global:hit++ }} }}; "
-                   f"$lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
-                   "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"HIT=$global:hit\"; $lines")
-        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("HIT=1", proc.stdout, "control: the staging file was not truncated before the rename, so this case proves nothing: " + proc.stdout + proc.stderr)
-        self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-19 A2: bytes other than the child's were published as its job")
-        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED", proc.stdout, proc.stdout + proc.stderr)
-        self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout)
-        self.assertFalse(out.exists(), "a job that is not the verified bytes was left at -OutFile")
-        self.assertEqual(self._staging_files(folder), [])
+        decide_line = next(number for number, line in enumerate(GENERATOR.read_text(encoding="utf-8").splitlines(), 1)
+                           if "$sessionOutput = [System.Collections.Generic.List[object]]::new()" in line)
+        expected = self.emitted()
+        for label, action in (("adversary-pass20-A2-truncated", "[IO.File]::WriteAllBytes($f, [byte[]]@())"),
+                              ("adversary-pass20-A4-held-open", "$global:handles += [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)")):
+            with self.subTest(label=label):
+                folder = self.tmp / f"publish-{label}"
+                folder.mkdir(exist_ok=True)
+                out = folder / "reference.job.ps1"
+                out.write_bytes(b"previous job\n")
+                command = (f"$global:handles = @(); $null = Set-PSBreakpoint -Script {_q(str(GENERATOR))} -Line {decide_line} -Action {{ "
+                           f"foreach ($f in [IO.Directory]::GetFiles({_q(str(folder))})) {{ if ($f -ne {_q(str(out))}) {{ {action} }} }} }}; "
+                           f"try {{ $lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                           "$code = $LASTEXITCODE } finally { foreach ($h in $global:handles) { $h.Dispose() } }; Write-Output \"CODE=$code\"; $lines")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("CODE=0", proc.stdout, f"adversary pass-20 {label}: the run did not write its verified job: " + proc.stdout + proc.stderr)
+                self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+                self.assertEqual(out.read_text(encoding="utf-8"), expected, "the job at -OutFile is not the generator's job")
+                self.assertEqual(sorted(path.name for path in folder.iterdir()), [out.name], "the run left a file beside its job")
+
+    def test_the_part_of_the_generator_that_runs_in_the_callers_session_deletes_and_renames_nothing(self) -> None:
+        # adversary pass-20 A1 and A3 on cd967270: the session's staging cleanup was a pathname delete outside the owner-footage census (A1), and a refused run
+        # deleted, by the public name, a concurrent run's verified job (A3: run A's rename, run B's rename and verification, then A's mismatch deleted B's job).
+        # The session now writes the verified bytes and nothing else: no delete, rename, move or copy of any path, so no run can remove another run's job.
+        text = GENERATOR.read_text(encoding="utf-8")
+        end = text.index("# --- ISOLATION (end) ---")
+        session = text[:end]
+        code = "\n".join(line.split("#", 1)[0] if not line.lstrip().startswith("#") else "" for line in session.splitlines())
+        found = re.findall(r"\[(?:System\.)?IO\.(?:File|Directory|FileInfo|DirectoryInfo)\]::(?:Delete|Move|Replace|Copy)\b|\.(?:Delete|MoveTo|Replace|CopyTo)\(", code)
+        self.assertEqual(found, [], "the part of the generator a caller's session runs deletes or renames a path")
 
     def test_a_publish_the_destination_refuses_leaves_the_destination_and_no_staging_file(self) -> None:
         # adversary pass-19 A5 on 5c25bcdb (see the test above)
@@ -1277,6 +1293,28 @@ class GeneratorTests(_GeneratorCase):
         self.assertTrue(out.exists())
         self.assertEqual(self._staging_files(folder), [])
 
+    def test_a_job_the_folder_lets_the_caller_overwrite_but_not_add_is_still_written(self) -> None:
+        # adversary pass-20 A6 on cd967270, its own input: the job already exists and the caller may write it, but the folder denies adding a file
+        # (FILE_ADD_FILE). The base overwrote the job in place; the isolation's new staging leaf could not be created, so the child failed untyped.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        folder = self.tmp / "managed-no-add-file"
+        folder.mkdir(exist_ok=True)
+        out = folder / "reference.job.ps1"
+        out.write_bytes(b"previous job\n")
+        user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["icacls", str(folder), "/deny", f"{user}:(WD)"], capture_output=True, text=True, check=True)
+        try:
+            with self.assertRaises(OSError, msg="control: the folder still lets the caller add a file, so this case proves nothing"):
+                (folder / "probe-add.txt").write_bytes(b"x")
+            proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                         "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+        finally:
+            subprocess.run(["icacls", str(folder), "/remove:d", user], capture_output=True, text=True, check=True)
+        self.assertEqual(proc.returncode, 0, "adversary pass-20 A6: a job the base overwrote in place failed through the isolation: " + proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+        self.assertEqual(out.read_text(encoding="utf-8"), self.emitted())
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), [out.name])
+
     def test_an_admission_refusal_reaches_the_caller_exactly_as_it_was_printed(self) -> None:
         # adversary pass-19 A6 on 5c25bcdb, its own input: ownerFootage.refusal with a leading space. The child printed its refusal and exited 21, and the session's
         # `CODE=\S` pattern dropped the line and threw untyped. The class: a refusal reason holding a line break reached the caller cut at the break.
@@ -1286,7 +1324,9 @@ class GeneratorTests(_GeneratorCase):
         consent = self.tmp / "refusal-text-consent.json"
         consent.write_text(json.dumps({"schema": CONSENT_SCHEMA, "records": [owner]}), encoding="utf-8")
         for label, refusal in (("adversary-pass19-A6-leading-space", " OWNER_CLIP_REFUSED_PENDING_CROSS_VOLUME_2"),
-                               ("line-break", "OWNER_CLIP_REFUSED_FIRST\nSECOND_LINE")):
+                               ("line-break", "OWNER_CLIP_REFUSED_FIRST\nSECOND_LINE"),
+                               # adversary pass-20 A5 on cd967270, its own input: the reason also holds an empty record-looking line BEFORE the real record
+                               ("adversary-pass20-A5-record-prefix", "OWNER_FIRST\nREFERENCE_FRAME_CHILD_REFUSED=\nSECOND_LINE")):
             with self.subTest(label=label):
                 table_doc = json.loads((self.repo / "tools" / "profiling" / "dual-venue" / "venues.json").read_text(encoding="utf-8"))
                 table_doc["ownerFootage"] = {"cleanupClassGone": False, "refusal": refusal}
