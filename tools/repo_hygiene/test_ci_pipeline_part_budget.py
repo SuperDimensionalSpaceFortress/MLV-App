@@ -123,11 +123,11 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$end = [Math]::Min($offset + $testsPerShard, $testNames.Count)",
     "$window = @($testNames[$offset..($end - 1)])",
     "$windowIndex = [int]($offset / $testsPerShard)",
-    "$shared = @($window | Where-Object { $_ -notmatch $soloPattern })",
+    "$shared = @($window | Where-Object { $_ -cnotmatch $soloPattern })",
     "if ($shared.Count -gt 0) {",
     "$shards += @{ Name = (\"exact-{0:D2}\" -f $windowIndex); Filter = ($shared -join ':'); Index = $shards.Count }",
     "}",
-    "$solo = @($window | Where-Object { $_ -match $soloPattern })",
+    "$solo = @($window | Where-Object { $_ -cmatch $soloPattern })",
     "for ($i = 0; $i -lt $solo.Count; $i++) {",
     "$shards += @{ Name = (\"exact-{0:D2}-solo{1}\" -f $windowIndex, ($i + 1)); Filter = $solo[$i]; Index = $shards.Count }",
     "}",
@@ -711,11 +711,17 @@ class PipelinePartBudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.load_weights_from_text(base.replace("[1, 2, 3]", "[1, 2, 9223372036854775808]") % (1400, 3000))
 
-    def test_the_solo_match_is_case_insensitive_like_powershell(self) -> None:
-        # adversary pass 2 A3: PowerShell -match ignores case, so does the mirror.
+    def test_the_solo_match_is_case_sensitive_like_the_executable(self) -> None:
+        # adversary pass 2 A3 had the mirror ignore case because the workflow's -match does. CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1
+        # pass 2 A2: the executable selects tests by exact case, so a spelling that differs only by case is a different test and
+        # must not be taken for a solo one; the workflow now uses -cmatch / -cnotmatch and the mirror follows it.
         pattern = _solo_pattern(self.part_job)
         shards = plan.build_shards(["lookassistfixturescene.A", "lookassistfixturescene.B"], 12, pattern)
+        self.assertEqual([shard.name for shard in shards], ["exact-00"])
+        shards = plan.build_shards(["LookAssistFixtureScene.A", "LookAssistFixtureScene.B"], 12, pattern)
         self.assertEqual([shard.name for shard in shards], ["exact-00-solo1", "exact-00-solo2"])
+        self.assertIn("-cmatch $soloPattern", self.part_job)
+        self.assertIn("-cnotmatch $soloPattern", self.part_job)
 
     def test_the_mirror_reproduces_the_window_cut(self) -> None:
         # Windows are consecutive slices of the sorted names; a solo test leaves its window's
@@ -780,11 +786,16 @@ class PipelinePartBudgetTests(unittest.TestCase):
     def test_a_later_raw_levels_test_that_shares_a_prefix_with_a_solo_one_stays_shared(self) -> None:
         # Adversary pass 1 A1 (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1): the six Look Assist tests are solo by EXACT name. A
         # prefix match (P5_, R13B1_ ...) would send a light test added later under the same prefix to a shard of its own.
+        # Adversary pass 2: the same holds for a longer name that starts with a solo one (the end anchor), and for a spelling that
+        # differs only by case (the executable selects by exact case, so it is another test).
         extra = (
             "RawLevelsPipeline.P5_HeaderOnly",
             "RawLevelsPipeline.P6_HeaderOnly",
             "RawLevelsPipeline.R3A9_HeaderOnly",
             "RawLevelsPipeline.R13B1_HeaderOnly",
+            "RawLevelsPipeline.P5_HandSetLevelsSurviveReopenAndLookAssist_HeaderOnly",
+            "RawLevelsPipeline.R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist_HeaderOnly",
+            "rawlevelspipeline.P5_HandSetLevelsSurviveReopenAndLookAssist",
         )
         names = sorted(set(self.test_names) | set(extra))
         shards = plan.build_shards(names, _tests_per_shard(self.part_job), _solo_pattern(self.part_job))

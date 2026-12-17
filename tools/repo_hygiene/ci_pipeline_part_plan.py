@@ -98,8 +98,9 @@ def load_weights(path: Path = WEIGHTS_PATH) -> dict:
 
 
 def build_shards(test_names: list[str], tests_per_shard: int, solo_pattern: str) -> list[Shard]:
-    # PowerShell `-match` is case-insensitive; so is this.
-    solo = re.compile(solo_pattern, re.IGNORECASE)
+    # The workflow matches with `-cmatch` / `-cnotmatch`: a gtest name is case-sensitive (the executable selects by exact
+    # case), so a test spelled `rawlevelspipeline.P5_...` is not the solo `RawLevelsPipeline.P5_...`; so is this.
+    solo = re.compile(solo_pattern)
     shards: list[Shard] = []
     for offset in range(0, len(test_names), tests_per_shard):
         window = test_names[offset : offset + tests_per_shard]

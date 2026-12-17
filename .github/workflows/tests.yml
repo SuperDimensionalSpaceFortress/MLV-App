@@ -798,13 +798,7 @@ jobs:
       # dual-ISO clip); the curve-only Film tests are near-free. The whole Debayered16ReconReuse
       # class runs alone, so does each of those 7 Film tests, like the renders above, so a window's budget no longer depends
       # on how many of them sort into it when a test is added.
-      # EXACT08-SHARD-BUDGET-1: two single tests dominate their windows. Measured on the same
-      # build, one process per test, so only the ratios carry: GpuExportParityMatrixMissingDllFallback
-      # IsByteInertAcrossConfigs is about 70 % of exact-08 (101 of 143 s), and DngFramePayloadMatchesSave
-      # DngFrameForPipelinePrep about 27 % of exact-05 (34 of 127 s). Each runs alone, like the fixture
-      # renders above, so the shared remainder of its window stops inheriting that cost.
-      # The three CorruptFramePlayback R8 sweeps reopen a 62 MB fixture copy 35-117 times (42-72 s each locally);
-      # together they held exact-08 past 240 s (run 47619195713), so each runs alone too.
+      # The EXACT08 and R8 notes stay in the run body, just above $soloPattern: a hook test (test_mlv_never_authorized) locates them there.
       #
       # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: the 240 s shard bound stays. The RawLevelsPipeline window (exact-94, P5..R6A5) took
       # 97-184 s on 6 green merge_group runs (median 100 s) and was killed at 240 s (exit 124) by runs 50014137357 and 50030892010.
@@ -834,17 +828,24 @@ jobs:
           ) | Sort-Object -Unique
           if ($testNames.Count -eq 0) { throw "pipeline test registry discovery returned no tests" }
           $testsPerShard = 12
+          # EXACT08-SHARD-BUDGET-1: two single tests dominate their windows. Measured on the same
+          # build, one process per test, so only the ratios carry: GpuExportParityMatrixMissingDllFallback
+          # IsByteInertAcrossConfigs is about 70 % of exact-08 (101 of 143 s), and DngFramePayloadMatchesSave
+          # DngFrameForPipelinePrep about 27 % of exact-05 (34 of 127 s). Each runs alone, like the fixture
+          # renders above, so the shared remainder of its window stops inheriting that cost.
+          # The three CorruptFramePlayback R8 sweeps reopen a 62 MB fixture copy 35-117 times (42-72 s each locally);
+          # together they held exact-08 past 240 s (run 47619195713), so each runs alone too.
           $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^CorruptFramePlayback\.(R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp|R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad|R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)$|^RawLevelsPipeline\.(P5_HandSetLevelsSurviveReopenAndLookAssist|P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBaseline|R3A9_RawFixOffLookAssistLeavesTheHeaderLevels|R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBlack|R13B1_APartialVerdictOwnsOnlyTheDecidedLevel|R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist)$|^BatchRunnerCli\.(R15B3|R17bA1|R17bA2|R18K1|R19)_|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
           $shards = @()
           for ($offset = 0; $offset -lt $testNames.Count; $offset += $testsPerShard) {
             $end = [Math]::Min($offset + $testsPerShard, $testNames.Count)
             $window = @($testNames[$offset..($end - 1)])
             $windowIndex = [int]($offset / $testsPerShard)
-            $shared = @($window | Where-Object { $_ -notmatch $soloPattern })
+            $shared = @($window | Where-Object { $_ -cnotmatch $soloPattern })
             if ($shared.Count -gt 0) {
               $shards += @{ Name = ("exact-{0:D2}" -f $windowIndex); Filter = ($shared -join ':'); Index = $shards.Count }
             }
-            $solo = @($window | Where-Object { $_ -match $soloPattern })
+            $solo = @($window | Where-Object { $_ -cmatch $soloPattern })
             for ($i = 0; $i -lt $solo.Count; $i++) {
               $shards += @{ Name = ("exact-{0:D2}-solo{1}" -f $windowIndex, ($i + 1)); Filter = $solo[$i]; Index = $shards.Count }
             }
