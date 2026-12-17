@@ -3103,7 +3103,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual(len(line), 1, line)
         # r8 (adversary pass 17 A4): each caller invokes the PROVED function object of Test-DvLegSpecBackend, never the name (a caller's alias outranks a function)
         self.assertIn("& $script:DvLegSpecBackendCommand -Spec $spec -Backend $backend", line[0])
-        self.assertEqual(dvr.count("$script:DvLegSpecBackendCommand = $ExecutionContext.InvokeCommand.GetCommand('Test-DvLegSpecBackend', "), 1)
+        # r9: read from this module's function drive, never the session-state API (DualVenueRunner.psm1 is a splice source; test_r9_the_proved_helpers_keep_...)
+        self.assertEqual(dvr.count("$script:DvLegSpecBackendCommand = ${function:Test-DvLegSpecBackend}"), 1)
         self.assertNotIn("$specBackends", dvr)
         gate = chain[chain.index("function Get-VenueSupplementarySpecSkip {"):chain.index("function Get-VenueSupplementaryIdle {")]
         self.assertIn("& $script:VenueDvMembershipCommand -Spec $spec -Backend $b", gate)
@@ -3965,6 +3966,27 @@ $out | ConvertTo-Json -Compress -Depth 3
                     r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
                                        errors="replace", timeout=300, stdin=subprocess.DEVNULL)
                     self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("R=", "THREW"))], [want], r.stdout + r.stderr)
+
+    def test_r9_the_proved_helpers_keep_dualvenuerunner_a_provable_splice_source(self) -> None:
+        """r9 (r8 fast-suites on c6c7d7ca, test_attr3_spliced_body_scan.py::SplicedBodyScanOnRealSourcesTests, 4 failed): DualVenueRunner.psm1 is a splice source, and the
+        splice scan treats ANY reference to the session-state API in it ($ExecutionContext, .InvokeCommand) as a route that can rebind $PSDefaultParameterValues or
+        $PSScriptRoot, so every Get-AttrCudaEmbeddedFunctionSource call in the file became 'unproven-binding'. r7/r8's proved-helper lookups used
+        $ExecutionContext.InvokeCommand.GetCommand; they now read the module-scope function drive (${function:<name>}), which resolves functions only (never an alias)
+        in this module's scope first. The oracle is the scanner itself on this one source: no 'splice' and no 'unproven-binding' violation."""
+        scanner = ROOT / "tools" / "repo_hygiene" / "attr3_publish_write_scan.ps1"
+        source = DV / "DualVenueRunner.psm1"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(scanner), "-SpliceSource", str(source)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-4000:])
+        result = json.loads(r.stdout)
+        self.assertGreater(len(result["spliced"]), 0, "the single-source scan enumerated no spliced bodies")
+        bad = [{k: v.get(k) for k in ("rule", "token", "line", "text", "reason")} for v in result["splicedViolations"]
+               if v["rule"] == "splice" or "unproven-binding" in (v["rule"], v["token"])]
+        self.assertEqual(bad, [], json.dumps(bad, indent=1)[:6000])
+        code = "\n".join(l for l in source.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("$ExecutionContext", code)
+        self.assertIn("$script:DvLegSpecBackendCommand = ${function:Test-DvLegSpecBackend}", code)
+        self.assertIn("$dvCmd = ${function:Get-VenuePlannedLegType}", code)
 
     def test_r3_adv_a3_backend_canonicalisation_takes_no_pipeline_cmdlet(self) -> None:
         """r3 A3 sibling sweep: both canonicalisation sites (the chain's -Backend, the lease batch's Test-LegUnpacedCpu) are plain foreach loops, so no caller default reaches them.

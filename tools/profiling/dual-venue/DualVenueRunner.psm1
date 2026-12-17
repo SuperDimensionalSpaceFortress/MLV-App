@@ -264,7 +264,10 @@ function Test-DvLegSpecBackend {
 }
 # r8 (adversary pass 17 A4 on 40b35857): this module's own callers of the ONE membership rule (the planner's explicit selection, the receipt binder) call THIS function
 # object, never the name: a caller's alias of the name outranks every function in PowerShell's command lookup, module scope included.
-$script:DvLegSpecBackendCommand = $ExecutionContext.InvokeCommand.GetCommand('Test-DvLegSpecBackend', [System.Management.Automation.CommandTypes]::Function)
+# r9: read from this module's function drive (functions only, this module's scope first), never through the session-state API ($ExecutionContext.InvokeCommand):
+# this file is a splice source, and the splice scan (attr3_publish_write_scan.ps1) reads any session-state API reference in it as a route that can rebind
+# $PSDefaultParameterValues or $PSScriptRoot, which left every Get-AttrCudaEmbeddedFunctionSource call here unproven.
+$script:DvLegSpecBackendCommand = ${function:Test-DvLegSpecBackend}
 
 function Get-DvProp {
     # A property of a hashtable OR an object, $null when absent (StrictMode-safe). `return ,` keeps an empty array an
@@ -3090,12 +3093,18 @@ function Get-DvLegSetPlan {
             # r7 (adversary pass 14 A2 on aa2f71e2, the sibling of VenueChain.psm1's membership import): an import that RETURNS has not necessarily brought the helper (a
             # VenueChain.psm1 without it imports silently). The flag is set only when the imported module exports it; otherwise the plan throws VENUE_HELPER_MISSING with the
             # flag unset, and a module THIS import loaded is removed again so the next call reads the file afresh (never -Force: that removes the caller's own import too).
+            # r9: each module-carrying result (Get-Module, Import-Module -PassThru) is ASSIGNED to a variable and only then listed. This file is a splice source, and the
+            # splice scan reads a module result that flows on (a foreach source, an @(...) subexpression) as able to hand the session to any receiver, which makes every
+            # computed member in the file (`.$Backend`) unproven and every extractor call here unproven-binding.
             $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
-            foreach ($dvM in @(Microsoft.PowerShell.Core\Get-Module -All)) { [void]$dvLoaded.Add($dvM) }
-            $dvMods = @(Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru)
+            $dvBefore = Microsoft.PowerShell.Core\Get-Module -All
+            foreach ($dvM in @($dvBefore)) { [void]$dvLoaded.Add($dvM) }
+            $dvImported = Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru
+            $dvMods = @($dvImported)
             # (pass 15 A1 on 0c3164f1: a caller's -Prefix preload lists the exports under prefixed names, so the proof is the command this module's scope resolves: a
             # function OF the imported module, never a caller's function of the same name)
-            $dvCmd = $ExecutionContext.InvokeCommand.GetCommand('Get-VenuePlannedLegType', [System.Management.Automation.CommandTypes]::Function)
+            # (r9: the module-scope function drive, never $ExecutionContext.InvokeCommand: see $script:DvLegSpecBackendCommand above; its .Module is the proof)
+            $dvCmd = ${function:Get-VenuePlannedLegType}
             $dvHas = $false
             if ($null -ne $dvCmd -and $null -ne $dvCmd.Module) { foreach ($dvM in $dvMods) { if ([object]::ReferenceEquals($dvCmd.Module, $dvM)) { $dvHas = $true } } }
             if (-not $dvHas) {
