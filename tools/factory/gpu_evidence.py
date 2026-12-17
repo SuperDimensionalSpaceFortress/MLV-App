@@ -470,9 +470,9 @@ def check_modules(folder, binding, plan, row):
             and modules['binding'] == digest(folder / 'binding.json')
             and modules['host'] == plan['host']
             and _is_strict_int(modules.get('attempt')) and modules['attempt'] == plan['attempt']
-            and modules['scale'] == row['scale'] and modules['mode'] == row['mode']
+            and _is_strict_int(modules.get('scale')) and modules['scale'] == row['scale'] and modules['mode'] == row['mode']
             and modules['exe'] == app['sha256'].lower() == binding['exe']
-            and app['embeddedCommit'] == plan['source'] and app['dirty'] == 0, 'preview process mismatch')
+            and app['embeddedCommit'] == plan['source'] and _is_strict_int(app.get('dirty')) and app['dirty'] == 0, 'preview process mismatch')
     if 'display_hash' in row:
         require(isinstance(capture.get('outputPath'), str) and bool(capture['outputPath']),
                 'missing preview screenshot path')

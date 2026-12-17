@@ -1728,3 +1728,20 @@ Add-Content "$PSScriptRoot/calls" $Id
 
             dispatch_ps1 = (ROOT / 'tools/factory/Invoke-GpuBenchDispatch.ps1').read_text(encoding='utf-8')
             self.assertIn('--admit-state $StateDir', dispatch_ps1)
+
+            # Boolean true must not match integer scale=1 in check_modules
+            pv_dir = root / 'pv_bool'
+            pv_dir.mkdir()
+            binding = dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)
+            (pv_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            (pv_dir / 'preview-1-pause.modules.json').write_text(json.dumps(dict(
+                observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(pv_dir / 'binding.json'),
+                host='ultra-magnus', attempt=1, scale=True, mode='pause', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
+            (pv_dir / 'preview-1-pause.receipt.json').write_text(json.dumps(dict(
+                process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
+                inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                validation=dict(ok=True, scale=1, presentedFrames=1))), encoding='utf-8')
+            row = dict(scale=1, mode='pause', actual_scale=1, frames=1, cuda_frames=1,
+                       display_width=1920, display_height=1080, readbacks=0, trace=['a'])
+            with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
+                gate.check_modules(pv_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), row)

@@ -76,7 +76,8 @@ def trial(app, env, root, case, mode, codec, mean, gpu, source, expected_dll_sha
     p = json.loads(profile.read_text())
     require(p['frame_count'] == len(p['frames']) == 16, 'incomplete profile')
     for i, row in enumerate(p['frames']):
-        require(row['success'] and row['frame_index'] == i and row['gpu_export_rc'] == 0
+        require(row['success'] and type(row['frame_index']) is int and row['frame_index'] == i
+                and type(row['gpu_export_rc']) is int and row['gpu_export_rc'] == 0
                 and all(row['gpu_export_' + key] == gpu for key in ('attempted', 'replaced', 'trusted')),
                 f'{name} backend frame {i}')
     files = sorted((output / 'input').glob('*.dng'))
