@@ -76,6 +76,12 @@ HANDLE createKillOnCloseJob()
     return job;
 }
 
+/* r11 (adversary f6ae05a8 A2): keepMember's close, handed over as a function pointer (no std::function allocates) */
+void closeWinHandle( void *h )
+{
+    CloseHandle( static_cast<HANDLE>( h ) );
+}
+
 } // namespace
 #endif
 
@@ -366,27 +372,9 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
                 return read;
             },
             []( void *h ) { CloseHandle( static_cast<HANDLE>( h ) ); },
-            [&child]( void *h, quint32 p ) {
-                try
-                {
-                    child.members.append( h );
-                }
-                catch( ... )
-                {
-                    CloseHandle( static_cast<HANDLE>( h ) );
-                    throw;
-                }
-                try
-                {
-                    child.memberPids.append( p );
-                }
-                catch( ... )
-                {
-                    /* r9 (advisory 5b052375 A4): no handle is held without its pid, so a later census holds no duplicate */
-                    child.members.removeLast();
-                    CloseHandle( static_cast<HANDLE>( h ) );
-                    throw;
-                }
+            [&child, &spent]( void *h, quint32 p ) {
+                /* r11 (adversary f6ae05a8 A2): through keepMember; a function pointer, so no std::function allocates */
+                keepMember( child.members, child.memberPids, h, p, &closeWinHandle, spent );
             },
             spent );
     };
@@ -449,6 +437,32 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
     /* r9 (adversary 58774617 A2): a keep that ended after the wait does not count as decided (the pid stays owed); what it
      * kept is a live member's handle, which never eases a release (treeSettled waits for it) and closeTree closes */
     return !spent();
+}
+
+void BatchWorkerPool::keepMember( QVector<void*> &members, QVector<quint32> &memberPids, void *handle, quint32 pid,
+                                  const std::function<void( void *handle )> &close, const std::function<bool()> &spent )
+{
+    Q_UNUSED( spent ); /* RED (r11, adversary f6ae05a8 A2): the pid's append starts whatever the time */
+    try
+    {
+        members.append( handle );
+    }
+    catch( ... )
+    {
+        close( handle );
+        throw;
+    }
+    try
+    {
+        memberPids.append( pid );
+    }
+    catch( ... )
+    {
+        /* r9 (advisory 5b052375 A4): no handle is held without its pid, so a later census holds no duplicate */
+        members.removeLast();
+        close( handle );
+        throw;
+    }
 }
 
 bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole )
