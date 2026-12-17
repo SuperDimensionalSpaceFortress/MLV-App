@@ -159,6 +159,15 @@ $ErrorActionPreference = 'Stop'
 # $PSNativeCommandUseErrorActionPreference = $true would make a non-zero exit THROW first (with Stop above), so a refusal became an untyped error (adversary A4
 # on cc0944cb). Pinned off for this script's own scope.
 $PSNativeCommandUseErrorActionPreference = $false
+# THE CALLER'S SESSION KEEPS ITS GIT ENVIRONMENT (adversary pass-12 A4 on 5f2bb0c2). The block below sets this PROCESS's git environment, which every git the
+# generator starts inherits. Run with & in a session (as the tests and a hub script may), that process is the caller's, so its GIT_* variables are recorded
+# here and put back exactly in the finally at the end of this script, which runs on every way out: the emitted result, a typed refusal (exit runs a finally),
+# and an untyped error.
+$callerGitEnvironment = [ordered]@{}
+foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
+    if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { $callerGitEnvironment[$gitVariable] = [Environment]::GetEnvironmentVariable($gitVariable) }
+}
+try {
 # --- GIT ENVIRONMENT (begin; a test runs this block as it stands, so it stays self-contained) ---
 # THE AMBIENT GIT ENVIRONMENT NEVER STEERS WHAT IS READ (adversary A4 on dfa94523; A8, the same class). Every git this generator starts -- directly, through
 # AttrCudaArtifacts.psm1 and DualVenueRunner.psm1, and through the Python clip resolver -- inherits this process's environment. Replace objects are turned off
@@ -183,7 +192,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 # (set to /dev/null, an empty file to git on every platform, as command-level configuration, which outranks every config file). With no attribute, git's
 # line-ending normalisation is core.autocrlf's alone: an LF checkout (what the committed `text eol=lf` rows produce) hashes to its LF blob, and a checkout git
 # cannot match is refused as dirty (fail closed). Boundary: $GIT_DIR/info/attributes and the repository's own config are the repository itself, read as they are.
-# This sets the generator's own process environment; it is run as its own pwsh process (Usage), so no caller session is changed.
+# This sets the generator's process environment; a caller's session that runs it with & gets its own GIT_* variables back at the end ($callerGitEnvironment).
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
     # [NullString]::Value, never $null: PowerShell hands $null to a .NET string parameter as '', which SETS the variable empty (an empty GIT_DIR is
     # "not a git repository") instead of removing it
@@ -262,7 +271,9 @@ Import-Module (Join-Path $PSScriptRoot 'AttrCudaArtifacts.psm1') -Force
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Join-Path $PSScriptRoot '..\..\..' }
 try { $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path } catch { throw 'REFERENCE_FRAME_REPOROOT_INVALID -RepoRoot does not resolve to an existing path' }
 if ([string]::IsNullOrWhiteSpace($ToolsCommit)) {
-    $ToolsCommit = ([string](& git -C $RepoRoot rev-parse --verify HEAD 2>$null)).Trim()
+    # EVERY PROCESS THIS GENERATOR STARTS FAILS TYPED (adversary pass-12 A2 on 5f2bb0c2): with Stop above, a native program that cannot START (renamed or removed
+    # after a probe found it) throws instead of setting an exit code, so each launch below is caught and refused, typed, like a non-zero exit.
+    try { $ToolsCommit = ([string](& git -C $RepoRoot rev-parse --verify HEAD 2>$null)).Trim() } catch { $ToolsCommit = '' }
     if ($ToolsCommit -cnotmatch '^[0-9a-f]{40}$') { Stop-Refused 'REFERENCE_FRAME_TOOLS_COMMIT_UNRESOLVED' }
 }
 
@@ -354,8 +365,10 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
 function Resolve-ReferenceFramePython {
     $python = Get-Command python.exe -ErrorAction SilentlyContinue
     if ($null -ne $python) {
-        $major = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $major.Count -eq 1 -and $major[0] -eq '3') { return @($python.Source) }
+        # a python.exe that cannot start is not Python 3 (header: EVERY PROCESS THIS GENERATOR STARTS FAILS TYPED)
+        $majorExit = -1
+        try { $major = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null); $majorExit = $LASTEXITCODE } catch { $major = @() }
+        if ($majorExit -eq 0 -and $major.Count -eq 1 -and $major[0] -eq '3') { return @($python.Source) }
     }
     $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
     if ($null -eq $launcher) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
@@ -427,8 +440,12 @@ Assert-ReferenceFramePythonGitNoLazyFetch -Command $pythonCommand
 # PowerShell encodes text piped to a native command with $OutputEncoding, which the calling session can set to anything (adversary A3 on dfa94523: UTF-16 made the
 # valid spec unreadable). Base64 is ASCII, so the pipe is pinned to ASCII here, in this script's scope, and Python reads the raw stdin bytes.
 $OutputEncoding = [Text.ASCIIEncoding]::new()
-[void]([Convert]::ToBase64String($specBytes) | & $pythonCommand[0] @pythonArgs '-I' '-B' '-c' "import sys, base64, types; p = sys.argv[1]; o = types.ModuleType('output_budget'); o.__file__ = p; sys.modules['output_budget'] = o; f = open(p, 'rb'); c = f.read(); f.close(); exec(compile(c, p, 'exec', dont_inherit=True), o.__dict__); d = base64.b64decode(sys.stdin.buffer.read().strip(), validate=True); B = type('B', (), {'read_bytes': lambda s: d, '__str__': lambda s: 'committed spec'}); o.validate_spec(o.load_json(B()))" $canonicalValidator 2>&1)
-if ($LASTEXITCODE -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
+$validatorExit = -1
+try {
+    [void]([Convert]::ToBase64String($specBytes) | & $pythonCommand[0] @pythonArgs '-I' '-B' '-c' "import sys, base64, types; p = sys.argv[1]; o = types.ModuleType('output_budget'); o.__file__ = p; sys.modules['output_budget'] = o; f = open(p, 'rb'); c = f.read(); f.close(); exec(compile(c, p, 'exec', dont_inherit=True), o.__dict__); d = base64.b64decode(sys.stdin.buffer.read().strip(), validate=True); B = type('B', (), {'read_bytes': lambda s: d, '__str__': lambda s: 'committed spec'}); o.validate_spec(o.load_json(B()))" $canonicalValidator 2>&1)
+    $validatorExit = $LASTEXITCODE
+} catch { $validatorExit = -1 }   # the validator could not start (header: EVERY PROCESS THIS GENERATOR STARTS FAILS TYPED)
+if ($validatorExit -ne 0) { Stop-Refused 'REFERENCE_FRAME_GATE_SPEC_INVALID' }
 
 $gateStartFrame = [int]$gateSpec.startFrame
 $gateProcessing = [string]$gateSpec.processing
@@ -446,10 +463,15 @@ function Resolve-ReferenceFrameClipParts([string]$Id) {
     $pyExe = $pythonCommand[0]
     $pyArgs = @($pythonCommand | Select-Object -Skip 1)
     $emitPath = Join-Path ([IO.Path]::GetTempPath()) "refframe-clip-$([Guid]::NewGuid().ToString('N')).json"
+    $resolved = $null
     try {
-        [void](& $pyExe @pyArgs $resolverPath '--clip-id' $Id '--repo-root' $RepoRoot '--emit-json' $emitPath 2>&1)
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $emitPath -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVE_REFUSED' }
-        $resolved = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($emitPath)) | ConvertFrom-Json
+        # a resolver that cannot start, or an emit file that cannot be read or parsed, is the same typed refusal as a non-zero exit (header: EVERY PROCESS
+        # THIS GENERATOR STARTS FAILS TYPED); exit (Stop-Refused) is never caught by a catch, so the typed refusals inside keep their code
+        $resolverExit = -1
+        try { [void](& $pyExe @pyArgs $resolverPath '--clip-id' $Id '--repo-root' $RepoRoot '--emit-json' $emitPath 2>&1); $resolverExit = $LASTEXITCODE } catch { $resolverExit = -1 }
+        if ($resolverExit -ne 0 -or -not (Test-Path -LiteralPath $emitPath -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVE_REFUSED' }
+        try { $resolved = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($emitPath)) | ConvertFrom-Json } catch { $resolved = $null }
+        if ($null -eq $resolved) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVE_REFUSED' }
     } finally {
         if (Test-Path -LiteralPath $emitPath) { Remove-Item -LiteralPath $emitPath -Force -ErrorAction SilentlyContinue }
     }
@@ -469,7 +491,11 @@ $CaptureClosure = @(
     'tools/profiling/capture-reference-frame.ps1',
     'tools/profiling/gui-smoke-length-gate.ps1'
 )
-$closure = @(Resolve-AttrCudaSmokeRunnerClosure -RepoRoot $RepoRoot -Commit $ToolsCommit -RepoRelativePaths $CaptureClosure)
+# A closure file the tooling commit names but this repository cannot read (adversary pass-12 A1 on 5f2bb0c2: a partial clone missing the blob, which git no longer
+# fetches) is a typed refusal, never an untyped error out of the module.
+$closure = $null
+try { $closure = @(Resolve-AttrCudaSmokeRunnerClosure -RepoRoot $RepoRoot -Commit $ToolsCommit -RepoRelativePaths $CaptureClosure) } catch { $closure = $null }
+if ($null -eq $closure -or $closure.Count -ne $CaptureClosure.Count) { Stop-Refused 'REFERENCE_FRAME_TOOLING_BUNDLE_UNRESOLVED' }
 
 function ConvertTo-ReferenceFramePsLiteral([string]$Value) { "'" + $Value.Replace("'", "''") + "'" }
 
@@ -509,18 +535,43 @@ function Get-ReferenceFrameConstantValue($Expression) {
     if ($Expression -is [System.Management.Automation.Language.HashtableAst] -and @($Expression.KeyValuePairs).Count -eq 0) { return [pscustomobject]@{ ok = $true; value = @{} } }
     return [pscustomobject]@{ ok = $false; value = $null }
 }
+# A type or attribute NAME AS WRITTEN, mapped by an exact table to the type a FRESH pwsh resolves it to, or $null (adversary pass-12 A3 on 5f2bb0c2). The name is never
+# resolved here: resolution consults this process's type accelerators, which a caller that runs the generator with & can extend (TypeAccelerators.Add), so
+# [ReferenceFrameInt] resolved to Int32 here and to nothing in the venue's fresh pwsh, where the capture then failed before its body. Every spelling below
+# resolves alike in any pwsh (a built-in accelerator, a System. or full name); the comparison ignores case, as PowerShell's does. -Attribute selects the
+# attribute table (CmdletBinding, Parameter, ValidateSet, ValidateRange; with or without the Attribute suffix and the namespace).
+function Get-ReferenceFrameNamedType($TypeName, [switch]$Attribute) {
+    if ($null -eq $TypeName) { return $null }
+    if ($Attribute) {
+        $table = @(foreach ($kind in @(@([System.Management.Automation.CmdletBindingAttribute], 'CmdletBinding'), @([System.Management.Automation.ParameterAttribute], 'Parameter'),
+                                        @([System.Management.Automation.ValidateSetAttribute], 'ValidateSet'), @([System.Management.Automation.ValidateRangeAttribute], 'ValidateRange'))) {
+            , @($kind[0], $kind[1], "$($kind[1])Attribute", "System.Management.Automation.$($kind[1])", "System.Management.Automation.$($kind[1])Attribute")
+        })
+    } else {
+        $table = @(@([string], 'string', 'System.String'), @([int], 'int', 'int32', 'System.Int32'), @([long], 'long', 'int64', 'System.Int64'), @([double], 'double', 'System.Double'),
+                   @([bool], 'bool', 'System.Boolean'), @([switch], 'switch', 'System.Management.Automation.SwitchParameter'), @([hashtable], 'hashtable', 'System.Collections.Hashtable'),
+                   @([string[]], 'string[]', 'System.String[]'), @([int[]], 'int[]', 'int32[]', 'System.Int32[]'))
+    }
+    $written = [string]$TypeName.FullName
+    foreach ($row in $table) {
+        foreach ($spelling in @($row | Select-Object -Skip 1)) { if ([string]::Equals($written, [string]$spelling, [StringComparison]::OrdinalIgnoreCase)) { return $row[0] } }
+    }
+    return $null
+}
 function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [string]$PlaybackProcessing, [int]$Seconds, [int]$PresentedFrames, [string]$Commit, [string]$ProfileId) {
     $parseTokens = $null
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
     if (@($parseErrors).Count -ne 0 -or $null -eq $scriptAst.ParamBlock -or $null -ne $scriptAst.DynamicParamBlock) { return $false }
+    # a class or enum the script defines can take a name in the table above (class Hashtable { }), so a script that defines one is not admitted
+    if (@($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeDefinitionAst] }, $true)).Count -ne 0) { return $false }
     # adversary A2 on 43b899b6: a #Requires line (a version, edition, module, assembly, administrator) or a using statement is checked by PowerShell BEFORE the
     # parameters bind, against the venue's host, which this check cannot see: the script would refuse to start. Neither is admitted.
     if ($null -ne $scriptAst.ScriptRequirements -or @($scriptAst.UsingStatements).Count -ne 0) { return $false }
     # an attribute is judged by the type PowerShell resolves it to (so [Alias()], [AliasAttribute()] and [System.Management.Automation.Alias()] are one), and
     # one that resolves to no type is refused: the script would not even start
     foreach ($attribute in @($scriptAst.ParamBlock.Attributes)) {
-        if ($attribute -isnot [System.Management.Automation.Language.AttributeAst] -or $attribute.TypeName.GetReflectionAttributeType() -ne [System.Management.Automation.CmdletBindingAttribute] -or
+        if ($attribute -isnot [System.Management.Automation.Language.AttributeAst] -or (Get-ReferenceFrameNamedType $attribute.TypeName -Attribute) -ne [System.Management.Automation.CmdletBindingAttribute] -or
             @($attribute.PositionalArguments).Count -ne 0 -or @($attribute.NamedArguments).Count -ne 0) { return $false }
     }
     # name, the type the job hands it, the value it hands it ($null = known only on the venue, or a switch / hashtable with no validation to judge)
@@ -559,15 +610,15 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
         foreach ($candidate in $passed) { if ([string]::Equals([string]$candidate[0], $name, [StringComparison]::OrdinalIgnoreCase)) { $needed = $candidate } }
         $typeConstraints = @($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
         $attributes = @($parameter.Attributes | Where-Object { $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] })
-        if ($null -ne $needed -and ($typeConstraints.Count -ne 1 -or $parameter.StaticType -ne $needed[1])) { return $false }
+        if ($null -ne $needed -and ($typeConstraints.Count -ne 1 -or (Get-ReferenceFrameNamedType $typeConstraints[0].TypeName) -ne $needed[1])) { return $false }
         # adversary A1 on dfa94523: binding builds EVERY parameter's metadata and converts every unbound default, so a parameter the job never passes can stop it
         # too. Its type must resolve (to a plain value type), and its default must be a constant that converts to that type (a default is code PowerShell runs).
         if ($null -eq $needed) {
             if ($typeConstraints.Count -gt 1) { return $false }
             $declaredType = $null
             if ($typeConstraints.Count -eq 1) {
-                $declaredType = $typeConstraints[0].TypeName.GetReflectionType()
-                if (@(@([string], [int], [long], [double], [bool], [switch], [hashtable], [string[]], [int[]]) | Where-Object { $_ -eq $declaredType }).Count -eq 0) { return $false }
+                $declaredType = Get-ReferenceFrameNamedType $typeConstraints[0].TypeName
+                if ($null -eq $declaredType) { return $false }
             }
             if ($null -ne $parameter.DefaultValue) {
                 $default = Get-ReferenceFrameConstantValue $parameter.DefaultValue
@@ -592,8 +643,8 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
         $kinds = [System.Collections.Generic.List[type]]::new()
         foreach ($attribute in $attributes) {
             if ($attribute -isnot [System.Management.Automation.Language.AttributeAst]) { return $false }
-            $kind = $attribute.TypeName.GetReflectionAttributeType()
-            if ($null -eq $kind -or $kind -eq [System.Management.Automation.AliasAttribute]) { return $false }
+            $kind = Get-ReferenceFrameNamedType $attribute.TypeName -Attribute
+            if ($null -eq $kind) { return $false }
             # one attribute of each kind (adversary A1 on dfa94523: two [Parameter] attributes in one set stop the binding)
             if ($kinds.Contains($kind)) { return $false }
             $kinds.Add($kind)
@@ -649,10 +700,12 @@ try {
     [void](New-Item -ItemType Directory -Path $bundleTemp -Force)
     foreach ($entry in $closure) {
         [void](Assert-AttrCudaSafeArtifactName -Name $entry.name)
-        if ($entry.sha256 -notmatch '^[0-9a-f]{64}$') { throw "ATTRCUDA_BLOB_SHA_MALFORMED bundle file sha256 is not 64 lowercase hex for $($entry.name)" }
+        # a malformed hash, a blob git cannot read a second time or bytes that hash otherwise are typed refusals (adversary pass-12 A1 on 5f2bb0c2, sibling)
+        if ($entry.sha256 -cnotmatch '^[0-9a-f]{64}\z') { Stop-Refused 'REFERENCE_FRAME_BUNDLE_BLOB_MISMATCH' }
         $local = Join-Path $bundleTemp $entry.name
-        $saved = Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $entry.blobId -Destination $local
-        if ($saved -ne $entry.sha256) { throw "ATTRCUDA_BLOB_SHA_MALFORMED re-saved bytes for $($entry.name) hash to $saved, expected $($entry.sha256)" }
+        $saved = $null
+        try { $saved = Save-AttrCudaCommittedBlobBytes -RepoRoot $RepoRoot -BlobId $entry.blobId -Destination $local } catch { $saved = $null }
+        if (-not [string]::Equals([string]$saved, [string]$entry.sha256, [StringComparison]::Ordinal)) { Stop-Refused 'REFERENCE_FRAME_BUNDLE_BLOB_MISMATCH' }
         # ONE READ, PROVEN, THEN MEMORY ONLY (above; adversary A3 on cc0944cb, sibling): the text check and the base64 the job carries are the same in-memory
         # bytes, proven to be the committed blob and to hash to the sha256 the job bakes beside them.
         $entryBytes = [IO.File]::ReadAllBytes($local)
@@ -1420,4 +1473,11 @@ Write-Output "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$Too
     bundleDigest = $bundleDigest
     files = @($closure | ForEach-Object { [ordered]@{ name = $_.name; sha256 = $_.sha256 } })
     agentRoot = $AgentRoot
+}
+} finally {
+    # the caller's git environment, exactly as it was (header of $callerGitEnvironment): every GIT_* now set is removed, then each recorded one is put back
+    foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
+        if ($gitVariable.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable($gitVariable, [NullString]::Value) }
+    }
+    foreach ($gitVariable in @($callerGitEnvironment.Keys)) { [Environment]::SetEnvironmentVariable([string]$gitVariable, [string]$callerGitEnvironment[$gitVariable]) }
 }
