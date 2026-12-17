@@ -35,7 +35,7 @@ function Register-ProofWorker($Item, $Request) {
     if ($Item.role -ceq 'BENCH') {
         $dispatcher = Join-Path $PSScriptRoot 'Invoke-GpuBenchDispatch.ps1'
         $hash = (Get-FileHash -LiteralPath $Request -Algorithm SHA256).Hash.ToLowerInvariant()
-        $argsText += ' -Repo "{0}" -Request "{1}" -RequestSha256 {2}' -f $Repo, $Request, $hash
+        $argsText += ' -Repo "{0}" -StateDir "{1}" -Request "{2}" -RequestSha256 {3}' -f $Repo, $StateDir, $Request, $hash
     }
     $existing = @(([IO.File]::ReadAllText($pending) | ConvertFrom-Json) | Where-Object { $_.id -eq $id })
     if ($existing.Count -eq 0) {

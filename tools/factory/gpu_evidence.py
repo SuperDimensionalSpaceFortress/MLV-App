@@ -685,14 +685,20 @@ def assess(plan, folder):
                 return 'reconcile', 'venue baseline build identity incomplete'
             if summary.get('reason') != 'AGENT_BUSY' and not chains:
                 return 'reconcile', 'missing venue process history'
-            if summary.get('reason') == 'AGENT_BUSY' and not chains and (
+            if summary.get('reason') == 'AGENT_BUSY' and (
                     not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 20):
                 return 'reconcile', 'unexpected AGENT_BUSY exit code'
+            if summary.get('reason') == 'NO_MEASUREMENT' and 'exitCode' in summary and (
+                    not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0):
+                return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
     if summary is not None:
         if summary['reason'] == 'NO_MEASUREMENT':
+            if 'exitCode' in summary and (
+                    not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0):
+                return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
             if _is_occupied_dir(folder):
                 return 'reconcile', 'occupied request directory'
             if _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0:

@@ -187,10 +187,10 @@ public static class MLVBuildReleaseFinalPath {
     if (-not (Test-Path -LiteralPath $lockParent)) { New-Item -ItemType Directory -Force -Path $lockParent | Out-Null }
     $lockPath = [IO.Path]::Combine($lockParent, ".MLVAppBuildRelease-$destHash.lock")
     while ($true) {
-        if ($sw.ElapsedMilliseconds -gt $budgetMs) { break }
+        if ($sw.ElapsedMilliseconds -ge $budgetMs) { break }
         try {
             $candidate = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-            if ($sw.ElapsedMilliseconds -gt $budgetMs) {
+            if ($sw.ElapsedMilliseconds -ge $budgetMs) {
                 try { $candidate.Dispose() } catch {}
                 break
             }
@@ -211,11 +211,11 @@ public static class MLVBuildReleaseFinalPath {
                 $held = $false
             } else {
                 try {
-                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs)) -or ($sw.ElapsedMilliseconds -gt $budgetMs)) {
+                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs)) -or ($sw.ElapsedMilliseconds -ge $budgetMs)) {
                         $held = $false
                     }
                 } catch [System.Threading.AbandonedMutexException] {
-                    if ($sw.ElapsedMilliseconds -gt $budgetMs) {
+                    if ($sw.ElapsedMilliseconds -ge $budgetMs) {
                         try { $mutex.ReleaseMutex() } catch {}
                         $held = $false
                     }
@@ -223,6 +223,15 @@ public static class MLVBuildReleaseFinalPath {
             }
         } catch [System.UnauthorizedAccessException] {
             $mutex = $null
+            if ($sw.ElapsedMilliseconds -ge $budgetMs) {
+                $held = $false
+            }
+        }
+        if ($held -and ($sw.ElapsedMilliseconds -ge $budgetMs)) {
+            if ($null -ne $mutex) {
+                try { $mutex.ReleaseMutex() } catch {}
+            }
+            $held = $false
         }
         if (-not $held -and $null -ne $lockStream) {
             try { $lockStream.Dispose() } catch {}

@@ -513,7 +513,7 @@ function Get-Process {
                 'Set-Content -LiteralPath "$PSScriptRoot/launched" -Value "$Card $Profile $TimeoutSec"')
             request = second / 'request.json'
             wrapper = ROOT / 'tools/factory/Invoke-GpuBenchDispatch.ps1'
-            command = ['pwsh', '-NoProfile', '-File', str(wrapper), '-Repo', tmp, '-Request', str(request),
+            command = ['pwsh', '-NoProfile', '-File', str(wrapper), '-Repo', tmp, '-StateDir', str(state), '-Request', str(request),
                        '-RequestSha256', gate.digest(request), '-Card', card, '-RunDir', str(root / 'worker'),
                        '-TimeoutSec', '12600', '-Profile', 'measured-objective']
 
@@ -586,7 +586,7 @@ function Get-Process {
             for stopped in (dict(chain, terminationConfirmed=True),
                             dict(timedOut=False, killAttempted=False, terminationConfirmed=None)):
                 gate.publish(folder / 'venue-baseline.json',
-                             dict(baseline, measuredRows=0, reason='NO_MEASUREMENT', chains=[stopped]))
+                             dict(baseline, exitCode=0, measuredRows=0, reason='NO_MEASUREMENT', chains=[stopped]))
                 self.assertEqual(gate.decision(plan, folder)[0], 'retry')
 
     def test_zero_exit_unmeasured_and_build_only_do_not_pass(self):
@@ -1680,3 +1680,51 @@ Add-Content "$PSScriptRoot/calls" $Id
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with self.assertRaisesRegex(ValueError, 'reparse point'):
                     gate.digest(root / 'bin-link' / 'MLVApp.exe')
+
+    def test_r39_sol_blockers_and_dispatch_state_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            chain = [dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]
+            for idx, (reason, bad_exit, expected_msg) in enumerate((
+                ('AGENT_BUSY', 22, 'unexpected AGENT_BUSY exit code'),
+                ('NO_MEASUREMENT', 3, 'unexpected NO_MEASUREMENT exit code'),
+            )):
+                req_dir = root / f'case_{idx}'
+                req_dir.mkdir()
+                (req_dir / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+                (req_dir / 'result.json').write_text(json.dumps(dict(plan, status='busy', running=False)), encoding='utf-8')
+                (req_dir / 'venue-baseline.json').write_text(json.dumps(dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                    reason=reason, exitCode=bad_exit, measuredRows=0, chains=chain)), encoding='utf-8')
+                self.assertEqual(gate.assess(plan, req_dir), ('reconcile', expected_msg))
+
+            # Lossless JPEG allowlist rejects DRI (0xDD) and SOF0 (0xC0) markers before SOS
+            from tools.factory import gpu_export_check as exp
+            base_strip = bytes.fromhex(
+                'ffd8'
+                'ffc3000b0c0001000401011100'
+                'ffc40014000100000000000000000000000000000000'
+                'ffda0008010100000000'
+                '0000ffd9'
+            )
+            dri_strip = base_strip[:2] + bytes.fromhex('ffdd00040001') + base_strip[2:]
+            sof0_strip = base_strip[:2] + bytes.fromhex('ffc0000b080001000401011100') + base_strip[2:]
+            for bad_strip in (dri_strip, sof0_strip):
+                dng = root / 'bad_marker.dng'
+                entries = [(256, 4, 1, 2), (257, 4, 1, 2), (258, 3, 1, 16), (259, 3, 1, 7),
+                           (273, 4, 1, 200), (279, 4, 1, len(bad_strip)),
+                           (50718, 5, 2, 120), (50728, 5, 3, 136), (50730, 10, 1, 160)]
+                buf = bytearray(200 + len(bad_strip))
+                struct.pack_into('<4sIH', buf, 0, b'II*\x00', 8, len(entries))
+                for idx, (tag, kind, cnt, val) in enumerate(entries):
+                    struct.pack_into('<HHII', buf, 10 + 12 * idx, tag, kind, cnt, val)
+                for off in (120, 128, 136, 144, 152, 160):
+                    struct.pack_into('<ii', buf, off, 1, 2)
+                buf[200:] = bad_strip
+                dng.write_bytes(buf)
+                with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                    exp.read_tags(dng, expected_compression=7, expected_width=2, expected_height=2, expected_bps=16)
+
+            dispatch_ps1 = (ROOT / 'tools/factory/Invoke-GpuBenchDispatch.ps1').read_text(encoding='utf-8')
+            self.assertIn('--admit-state $StateDir', dispatch_ps1)
