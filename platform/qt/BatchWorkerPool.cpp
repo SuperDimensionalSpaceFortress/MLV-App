@@ -220,13 +220,23 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
             return false;
         }
         if( answer == CensusRead::Whole ) listed = true;
+        /* r9 (adversary e59820bd A3): the union (the owed, then what was listed, without repeats) asks spent() before each
+         * pid and once after the last; a deadline it meets ends the census as a late read does */
         QVector<quint32> check;
         const QVector<quint32> &owedBefore = owed;
         const QVector<quint32> &listedNow = pids;
-        for( quint32 pid : owedBefore )
+        const int toUnite = owedBefore.size() + listedNow.size();
+        for( int i = 0;; ++i )
+        {
+            if( spent() )
+            {
+                owed += pids;
+                return false;
+            }
+            if( i == toUnite ) break;
+            const quint32 pid = i < owedBefore.size() ? owedBefore.at( i ) : listedNow.at( i - owedBefore.size() );
             if( !check.contains( pid ) ) check.append( pid );
-        for( quint32 pid : listedNow )
-            if( !check.contains( pid ) ) check.append( pid );
+        }
         owed = check; /* r9 (adversary 9ca82620 A3): all owed before the first hold, so a check cut short records nothing */
         QVector<quint32> undecided;
         const QVector<quint32> &toCheck = check; /* shared with owed: read only, never detached */
@@ -245,6 +255,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
             if( spent() ) return false; /* r9 (adversary 9ca82620 A3): a check that ended after the wait records nothing */
             if( !decided ) undecided.append( pid ); /* r7 (2354944c A2/A3): undecided */
         }
+        if( spent() ) return false; /* r9 (adversary e59820bd A3): nothing is published once the wait is spent */
         owed = undecided;
         if( answer == CensusRead::Whole && owed.isEmpty() ) break;
         if( answer != CensusRead::Short ) continue; /* Failed, or Whole leaving a pid owed: asked again, same capacity */
@@ -301,7 +312,17 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
                     CloseHandle( static_cast<HANDLE>( h ) );
                     throw;
                 }
-                child.memberPids.append( p );
+                try
+                {
+                    child.memberPids.append( p );
+                }
+                catch( ... )
+                {
+                    /* r9 (advisory 5b052375 A4): no handle is held without its pid, so a later census holds no duplicate */
+                    child.members.removeLast();
+                    CloseHandle( static_cast<HANDLE>( h ) );
+                    throw;
+                }
             },
             spent );
     };
@@ -330,6 +351,7 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
                                const std::function<bool()> &spent )
 {
     if( isHeld( pid ) ) return true;
+    if( spent() ) return false; /* r9 (adversary e59820bd A4): no OpenProcess after a lookup that took the wait */
     unsigned long openError = 0;
     void *h = open( pid, openError );
     if( h && spent() ) /* r7 (adversary 2354944c A2): no membership check once the wait is spent */
@@ -339,6 +361,11 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
     }
     bool inJob = false;
     const bool membershipRead = h && membership( h, inJob );
+    if( h && spent() ) /* r9 (adversary e59820bd A2): a membership read that ended after the wait keeps nothing */
+    {
+        close( h );
+        return false;
+    }
     const PidCheck check = pidCheck( h != nullptr, h ? 0 : openError, membershipRead, inJob );
     if( check != PidCheck::Held )
     {
@@ -353,21 +380,6 @@ bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool 
 {
     /* r8 (adversary f75cc0e5 A2): a kill census after a whole one adds nothing the whole one missed (residual r1) */
     return censusLost || ( !thisWhole && !earlierWhole );
-}
-
-bool BatchWorkerPool::censusOrLost( const std::function<bool()> &census, bool &censusLost )
-{
-    try
-    {
-        return census();
-    }
-    catch( ... )
-    {
-        /* r9 (adversary 9ca82620 A2): out of memory in the census's own bookkeeping, which may have dropped a listed pid
-         * before it was owed: nothing could later prove that pid signaled, so the tree is lost */
-        censusLost = true;
-        return false;
-    }
 }
 
 bool BatchWorkerPool::treeGone( bool censusLost, bool pidsOwed, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,

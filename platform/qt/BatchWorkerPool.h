@@ -78,8 +78,22 @@ public:
     /* r9 (adversary 9ca82620 A2): runs one census (census, a takeCensus call) and answers whether it ended whole. Nothing
      * it throws reaches a kill or a shutdown. A census that throws (out of memory in its own bookkeeping) may have
      * dropped a listed pid before it was owed, so it is not whole and it sets censusLost: like a first kill census that
-     * did not end whole, the tree is then never confirmed gone, and its slot stays held (public for tests). */
-    static bool censusOrLost( const std::function<bool()> &census, bool &censusLost );
+     * did not end whole, the tree is then never confirmed gone, and its slot stays held. r9 (adversary e59820bd A1): the
+     * census is taken as it is, never copied into a std::function (which may allocate, and would throw before the try)
+     * (public for tests). */
+    template <typename Census>
+    static bool censusOrLost( const Census &census, bool &censusLost )
+    {
+        try
+        {
+            return census();
+        }
+        catch( ... )
+        {
+            censusLost = true; /* out of memory: a listed pid may have been dropped before it was owed */
+            return false;
+        }
+    }
     /* r7 (adversary 1159b71c A1/A2): one census of a job, its Windows query behind read (public for tests). read lists
      * up to capacity pids into pids, sets assigned (the job's NumberOfAssignedProcesses) and answers Whole, Short
      * (ERROR_MORE_DATA: pids holds what fit) or Failed. Every pid of every read, a Short one included, is handed to hold
@@ -97,7 +111,8 @@ public:
      * before its first hold, and nothing more is recorded once spent(): a read that ends after the wait hands its pids to
      * owed and the census ends; a hold cut short, or one that ends after the wait, ends it with owed as it was before the
      * holds (a pid already decided in that attempt is then checked again by the next census). A2: what its own
-     * bookkeeping throws is left to the caller (censusOrLost). */
+     * bookkeeping throws is left to the caller (censusOrLost). r9 (adversary e59820bd A3): spent() is asked before each
+     * pid an attempt unites (a deadline met there ends the census as a late read does) and before owed is published. */
     enum class CensusRead { Whole, Short, Failed };
     enum { censusReads = 4, censusFirstCapacity = 64, censusMaxCapacity = 65536 };
     static bool takeCensus( const std::function<CensusRead( quint32 capacity, QVector<quint32> &pids, quint32 &assigned )> &read,
@@ -212,7 +227,8 @@ private:
      *  (r1) a tree member created after the last census, which can leave the active count unseen by any census;
      *  (r2) PID reuse between a census and its OpenProcess: the pid then names another process, which IsProcessInJob
      *       refuses, so it is not held (pidCheck Other). A pid whose open is denied, or whose membership cannot be
-     *       read, is never taken as reuse: the census is then not whole (r7, adversary 2354944c A3);
+     *       read, is never taken as reuse: it is owed, and a tree that owes a pid is not gone (r7, adversary 2354944c
+     *       A3; since r8 owed rather than "not whole", r9 advisory e59820bd A7);
      *  (r3) an output-alias or fresh-id restart of a job on the same output; the pool keys nothing by output.
      * Not new here, and not closed by it either: a member that had already left the active count before the first
      * census (it was exiting on its own when the kill came) is listed by no census; the base code did not wait for it

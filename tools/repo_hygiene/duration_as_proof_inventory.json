@@ -4630,7 +4630,7 @@
       "clock": "other",
       "justification": "CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 treeWaitBudgetMs: elapsedMs is the QElapsedTimer time already spent of one child's stopAndWaitAll wait; when none is spent the whole wait is left. Selects the remaining wait budget, never decides whether any stage ran.",
       "lines": [
-        381
+        420
       ]
     },
     {
