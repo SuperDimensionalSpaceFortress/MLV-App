@@ -383,12 +383,13 @@ def check_modules(folder, binding, plan, row):
     observed_scales = [s for s in scale_candidates if s is not None]
     if observed_scales:
         require(all(s == row['actual_scale'] for s in observed_scales), 'preview receipt scale mismatch')
+    vq = gui.get('visualQuality')
     requested_scales = [s for s in (
-        gui.get('visualQuality', {}).get('scaleRequestStart'),
-        gui.get('visualQuality', {}).get('scaleRequestLast'),
+        vq.get('scaleRequestStart') if isinstance(vq, dict) else None,
+        vq.get('scaleRequestLast') if isinstance(vq, dict) else None,
     ) if s is not None]
     if requested_scales:
-        require(all(s == row['scale'] for s in requested_scales), 'preview receipt requested scale mismatch')
+        require(all(_is_strict_int(s) and s == row['scale'] for s in requested_scales), 'preview receipt requested scale mismatch')
     capture = gui.get('screenshot', {}).get('capture', {})
     capture_image = capture.get('image') if isinstance(capture, dict) else None
     if isinstance(capture_image, dict) and 'display_hash' in row:
@@ -468,6 +469,11 @@ def check_modules(folder, binding, plan, row):
         require(bool(observed_scales), 'missing preview receipt scale')
     elif row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
         require(isinstance(gpu_summary, dict), 'missing preview gpu_summary')
+    if row.get('actual_scale', row['scale']) != row['scale']:
+        require(isinstance(vq, dict)
+                and _is_strict_int(vq.get('scaleRequestStart'))
+                and _is_strict_int(vq.get('scaleRequestLast')),
+                'missing preview receipt requested scale')
     for key in ('dll', 'debayer'):
         require(modules[key] == binding[key] or (not row['cuda_frames'] and modules[key] is None),
                 'wrong preview module ' + key)
@@ -625,6 +631,8 @@ def assess(plan, folder):
             require(False, 'invalid baseline')
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
+        if chains is not None and not isinstance(chains, list):
+            return 'reconcile', 'invalid venue process history'
         if not pre_launch_busy:
             if not isinstance(chains, list) or (((summary.get('measuredRows') or 0) > 0 or (summary.get('exitCode') or 0) != 0) and not chains):
                 return 'reconcile', 'missing venue process history'

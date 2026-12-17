@@ -176,27 +176,52 @@ public static class MLVBuildReleaseFinalPath {
     $mutex = $null
     $lockStream = $null
     $held = $false
-    try {
-        $mutex = New-Object System.Threading.Mutex($false, "Global\MLVAppBuildRelease-$destHash")
+    $deadline = [DateTime]::UtcNow.AddMinutes(10)
+    $lockParent = [IO.Path]::GetDirectoryName($full)
+    if (-not $lockParent) { $lockParent = $full }
+    if (-not (Test-Path -LiteralPath $lockParent)) { New-Item -ItemType Directory -Force -Path $lockParent | Out-Null }
+    $lockPath = [IO.Path]::Combine($lockParent, ".MLVAppBuildRelease-$destHash.lock")
+    while ($true) {
+        if ([DateTime]::UtcNow -gt $deadline) { break }
         try {
-            $held = $mutex.WaitOne([TimeSpan]::FromMinutes(10))
-        } catch [System.Threading.AbandonedMutexException] {
-            $held = $true
-        }
-    } catch [System.UnauthorizedAccessException] {
-        $lockParent = [IO.Path]::GetDirectoryName($full)
-        if (-not $lockParent) { $lockParent = $full }
-        if (-not (Test-Path -LiteralPath $lockParent)) { New-Item -ItemType Directory -Force -Path $lockParent | Out-Null }
-        $lockPath = [IO.Path]::Combine($lockParent, ".MLVAppBuildRelease-$destHash.lock")
-        $deadline = [DateTime]::UtcNow.AddMinutes(10)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            try {
-                $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-                $held = $true
+            $candidate = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            if ([DateTime]::UtcNow -gt $deadline) {
+                try { $candidate.Dispose() } catch {}
                 break
-            } catch [IO.IOException] {
-                Start-Sleep -Milliseconds 200
             }
+            $lockStream = $candidate
+            $held = $true
+            break
+        } catch [IO.IOException] {
+            $remMs = [int]([Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds))
+            if ($remMs -le 0) { break }
+            Start-Sleep -Milliseconds ([Math]::Min(200, $remMs))
+        }
+    }
+    if ($held) {
+        try {
+            $mutex = [System.Threading.Mutex]::new($false, "Global\MLVAppBuildRelease-$destHash")
+            $rem = $deadline - [DateTime]::UtcNow
+            if ($rem.TotalMilliseconds -le 0) {
+                $held = $false
+            } else {
+                try {
+                    if (-not $mutex.WaitOne($rem) -or ([DateTime]::UtcNow -gt $deadline)) {
+                        $held = $false
+                    }
+                } catch [System.Threading.AbandonedMutexException] {
+                    if ([DateTime]::UtcNow -gt $deadline) {
+                        try { $mutex.ReleaseMutex() } catch {}
+                        $held = $false
+                    }
+                }
+            }
+        } catch [System.UnauthorizedAccessException] {
+            $mutex = $null
+        }
+        if (-not $held -and $null -ne $lockStream) {
+            try { $lockStream.Dispose() } catch {}
+            $lockStream = $null
         }
     }
     return [pscustomobject]@{
