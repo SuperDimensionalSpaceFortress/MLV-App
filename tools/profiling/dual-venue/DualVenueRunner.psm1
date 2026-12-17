@@ -1455,7 +1455,9 @@ function Get-DvPlaybackProblems {
     if (($null -ne $jobAdvanced -and $jobAdvanced -ne $advanced) -or ($null -ne $jobRequired -and $jobRequired -ne $required)) {
         $reasons.Add('JOB_DISAGREES_WITH_LOG: the job''s source-frame block does not match the playback_smoke.summary line of the run log')
     }
-    foreach ($f in @(Get-DvProp $Playback 'jobFailures')) { if ($null -ne $f -and [string]$f -ne '') { $reasons.Add("the job's own oracle reported: $f") } }
+    # (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5, sibling of the blanket filter: Get-DvProp returns the list whole, so the assignment unrolls it once and each failure is its own reason, never one joined string)
+    $jobFailures = Get-DvProp $Playback 'jobFailures'
+    foreach ($f in @($jobFailures)) { if ($null -ne $f -and [string]$f -ne '') { $reasons.Add("the job's own oracle reported: $f") } }
     $rehearsal = Get-DvProp $Playback 'fixtureRehearsal'
     if ($rehearsal -ne $false) { $reasons.Add('FIXTURE_REHEARSAL: the job did not report fixtureRehearsal=false; a fixture rehearsal is never venue playback evidence') }
     $jobClip = [string](Get-DvProp $Playback 'clipId')
@@ -5941,6 +5943,10 @@ function Test-DvExportCdngProfileRecords {
     # R3a: the raw JSON number text of every *_ms member of every frame record, from a System.Text.Json walk of the same text (list index -> the member names not in the writer's
     # form). Text System.Text.Json does not accept is the strict reader's refusal (Get-DvExportStrictJsonRefusal, typed by the caller), so the walk then finds nothing.
     $rawForm = @{}
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (adversary A3 on 29866a79): ConvertFrom-Json reads every member as a [double], and 86400000.000000001 rounds onto the 24 h ceiling, so the
+    # value check below admitted it. The same walk reads each writer-form figure as the EXACT [decimal] its text is (digits and a fraction of at most 21 digits, which a decimal holds),
+    # and a figure past the ceiling is held to it (list index -> the member names past it).
+    $rawOver = @{}
     if (-not [string]::IsNullOrEmpty($ProfileText)) {
         try {
             $doc = [System.Text.Json.JsonDocument]::Parse($ProfileText)
@@ -5952,9 +5958,16 @@ function Test-DvExportCdngProfileRecords {
                         foreach ($el in $top.Value.EnumerateArray()) {
                             if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
                                 foreach ($p in $el.EnumerateObject()) {
-                                    if ($p.Name.EndsWith('_ms', [StringComparison]::OrdinalIgnoreCase) -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and $p.Value.GetRawText() -cnotmatch $script:ExportProfileNumberForm) {
-                                        if (-not $rawForm.ContainsKey($j)) { $rawForm[$j] = [System.Collections.Generic.List[string]]::new() }
-                                        $rawForm[$j].Add($p.Name)
+                                    if ($p.Name.EndsWith('_ms', [StringComparison]::OrdinalIgnoreCase) -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number) {
+                                        $rawText = $p.Value.GetRawText()
+                                        if ($rawText -cnotmatch $script:ExportProfileNumberForm) {
+                                            if (-not $rawForm.ContainsKey($j)) { $rawForm[$j] = [System.Collections.Generic.List[string]]::new() }
+                                            $rawForm[$j].Add($p.Name)
+                                        }
+                                        elseif ([decimal]::Parse($rawText, [System.Globalization.NumberStyles]::AllowDecimalPoint, [System.Globalization.CultureInfo]::InvariantCulture) -gt [decimal]$script:ExportTimingMaxMs) {
+                                            if (-not $rawOver.ContainsKey($j)) { $rawOver[$j] = [System.Collections.Generic.List[string]]::new() }
+                                            $rawOver[$j].Add($p.Name)
+                                        }
                                     }
                                 }
                             }
@@ -5965,7 +5978,7 @@ function Test-DvExportCdngProfileRecords {
             }
             finally { $doc.Dispose() }
         }
-        catch { $rawForm = @{} }
+        catch { $rawForm = @{}; $rawOver = @{} }
     }
     $schemaFields = @(@($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields))
     # the per-record schema
@@ -5986,6 +5999,13 @@ function Test-DvExportCdngProfileRecords {
             foreach ($name in $rawForm[$rowAt[$i]]) {
                 if ($schemaFields -contains $name -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
                 & $note $name "is not in the writer's number form (dng.c %.6f: digits, an optional fraction, no sign, no exponent)" $i
+            }
+        }
+        # (r5, A3: a schema timing whose exact text is past the ceiling, which its [double] value hid; one the value check already refused is not counted twice)
+        if ($rawOver.ContainsKey($rowAt[$i])) {
+            foreach ($name in $rawOver[$rowAt[$i]]) {
+                if ($schemaFields -notcontains $name -or $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
+                & $note $name "is past the $($script:ExportTimingMaxMs) ms ceiling" $i
             }
         }
     }
@@ -7281,7 +7301,10 @@ function Test-DvReceiptValid {
                     if ($prefix -cne '' -and -not $lineSha.StartsWith($prefix, [StringComparison]::Ordinal)) { $invalid.Add('CONSENT_LINE_MISMATCH: admission.consentSha256Prefix is not the prefix of admission.ownerLineSha256') }
                     $ownRecords = @($consent.records | Where-Object { [string]$_.venue -ceq $venueName -and [string]$_.clipId -ceq $clipId })
                     if ($consentKind -ceq 'blanket') {
-                        $ownBlankets = @(@(Get-DvProp $consent 'blankets') | Where-Object { $null -ne $_ -and [string]$_.ownerSentenceSha256 -ceq $lineSha -and [string]$_.recordedBy -ceq 'owner' -and [string]$_.writtenBy -ceq 'owner' })
+                        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5: Get-DvProp returns the list WHOLE (`return ,`), so @(Get-DvProp ...) was ONE element, the list itself: an empty list made
+                        # `$_.ownerSentenceSha256` a StrictMode throw (fatal under the r4 guard's try) and two blankets read as one joined string. The assignment unrolls it once.
+                        $blanketList = Get-DvProp $consent 'blankets'
+                        $ownBlankets = @(@($blanketList) | Where-Object { $null -ne $_ -and [string](Get-DvProp $_ 'ownerSentenceSha256') -ceq $lineSha -and [string](Get-DvProp $_ 'recordedBy') -ceq 'owner' -and [string](Get-DvProp $_ 'writtenBy') -ceq 'owner' })
                         if ($ownBlankets.Count -eq 0) { $invalid.Add('CONSENT_NOT_IN_BLOB: the committed consent blob holds no owner blanket record whose sentence sha256 equals admission.ownerLineSha256') }
                     }
                     elseif ($ownRecords.Count -eq 0) { $invalid.Add('CONSENT_NOT_IN_BLOB: the committed consent blob holds no owner record for this venue and clip id') }
@@ -7322,7 +7345,7 @@ function Test-DvReceiptValid {
                         $nowBlob = Get-DvBlobById -RepoRoot $RepoRoot -BlobSha $nowId
                         $now = $(if ($nowBlob.ok) { Read-DvClipConsent -Text $nowBlob.text -Table $table } else { $null })
                         if ($null -ne $now -and $now.ok) {
-                            if ([string](Get-DvProp $admission 'consentKind') -ceq 'blanket') { $stillConsented = (@(@(Get-DvProp $now 'blankets') | Where-Object { $null -ne $_ -and [string]$_.ownerSentenceSha256 -ceq $lineSha -and [string]$_.recordedBy -ceq 'owner' }).Count -gt 0) }
+                            if ([string](Get-DvProp $admission 'consentKind') -ceq 'blanket') { $nowBlankets = Get-DvProp $now 'blankets'; $stillConsented = (@(@($nowBlankets) | Where-Object { $null -ne $_ -and [string](Get-DvProp $_ 'ownerSentenceSha256') -ceq $lineSha -and [string](Get-DvProp $_ 'recordedBy') -ceq 'owner' }).Count -gt 0) }   # (r5: unrolled once, as above)
                             else { $stillConsented = (@($now.records | Where-Object { [string]$_.venue -ceq $venueName -and [string]$_.clipId -ceq $clipId -and [string]$_.ownerLineSha256 -ceq $lineSha -and [string]$_.recordedBy -ceq 'owner' }).Count -gt 0) }
                         }
                     }
