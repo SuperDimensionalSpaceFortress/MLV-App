@@ -160,7 +160,9 @@ public:
                          const std::function<void( void *handle, quint32 pid )> &keep,
                          const std::function<bool()> &spent );
     /* r11 (adversary f6ae05a8 A2): holdPid's keep in a census (trackMembers). The handle joins members, then its pid joins
-     * memberPids; a throw closes the handle and leaves neither (r9, advisory 5b052375 A4) (public for tests). */
+     * memberPids; a throw closes the handle and leaves neither (r9, advisory 5b052375 A4). spent() is asked before each
+     * append, so no append starts once the wait is spent (an append that ends after it is the last step): a handle not
+     * kept is closed and leaves neither, and holdPid then answers not decided, so the pid stays owed (public for tests). */
     static void keepMember( QVector<void*> &members, QVector<quint32> &memberPids, void *handle, quint32 pid,
                             const std::function<void( void *handle )> &close, const std::function<bool()> &spent );
     /* What is left of one child's stopAndWaitAll wait once elapsedMs of it are spent: the child's process wait and its

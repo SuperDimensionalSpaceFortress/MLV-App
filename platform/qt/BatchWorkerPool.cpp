@@ -241,6 +241,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
             const auto most = owed.size() + static_cast<int>( capacity );
             if( spent() ) return false;
             owed.detach();
+            if( spent() ) return false; /* r11 (adversary f6ae05a8 A2 sibling): no reserve after a detach that took the wait */
             owed.reserve( most );
             if( spent() ) return false;
             check.reserve( most );
@@ -442,7 +443,13 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
 void BatchWorkerPool::keepMember( QVector<void*> &members, QVector<quint32> &memberPids, void *handle, quint32 pid,
                                   const std::function<void( void *handle )> &close, const std::function<bool()> &spent )
 {
-    Q_UNUSED( spent ); /* RED (r11, adversary f6ae05a8 A2): the pid's append starts whatever the time */
+    /* r11 (adversary f6ae05a8 A2): spent() is asked before each append, so none starts once the wait is spent. A handle
+     * not kept is closed, and its pid stays owed (holdPid answers !spent()), never a handle held without its pid. */
+    if( spent() )
+    {
+        close( handle );
+        return;
+    }
     try
     {
         members.append( handle );
@@ -451,6 +458,12 @@ void BatchWorkerPool::keepMember( QVector<void*> &members, QVector<quint32> &mem
     {
         close( handle );
         throw;
+    }
+    if( spent() ) /* the handle's append ended after the wait: the pid's append does not start */
+    {
+        members.removeLast();
+        close( handle );
+        return;
     }
     try
     {
