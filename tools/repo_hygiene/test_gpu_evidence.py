@@ -1327,6 +1327,22 @@ Add-Content "$PSScriptRoot/calls" $Id
             big_buf[200 + len(lj92_hdr):200 + big_cnt - 2] = b'\x00' * (big_cnt - 2 - len(lj92_hdr))
             big_dng.write_bytes(big_buf)
             self.assertEqual(len(read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)), 3)
+            # Real liblj92 dng.c layout: (2W, H/2, comps=1, Ss=6)
+            lj_dng = root / 'lj92_real_1808x2268.dng'
+            lj_dht = b'\x00\x01' + b'\x00' * 15 + b'\x00'
+            lj_sof3 = struct.pack('>BHHBBBB', 16, 1134, 3616, 1, 0, 0x11, 0)
+            lj_sos = b'\x01\x00\x00\x06\x00\x00'
+            lj_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(lj_dht)) + lj_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(lj_sof3)) + lj_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(lj_sos)) + lj_sos
+            lj_cnt = len(lj_hdr) + (3616 * 1134 // 8) + 2
+            lj_buf = bytearray(200 + lj_cnt)
+            lj_buf[:200] = buf[:200]
+            struct.pack_into('<I', lj_buf, 10 + 8, 1808)
+            struct.pack_into('<I', lj_buf, 10 + 12 * 1 + 8, 2268)
+            struct.pack_into('<I', lj_buf, 10 + 12 * 5 + 8, lj_cnt)
+            lj_buf[200:200 + len(lj_hdr)] = lj_hdr
+            lj_buf[200 + lj_cnt - 2:200 + lj_cnt] = b'\xff\xd9'
+            lj_dng.write_bytes(lj_buf)
+            self.assertEqual(len(read_tags(lj_dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)), 3)
             bad_ss_sos = b'\x02\x00\x00\x01\x10\x00\x00\x00'
             bad_ss_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(dht)) + dht + b'\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(bad_ss_sos)) + bad_ss_sos
             big_buf[200:200 + len(bad_ss_hdr)] = bad_ss_hdr
