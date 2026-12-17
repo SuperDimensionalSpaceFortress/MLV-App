@@ -55,11 +55,10 @@ inline void matchMaskRows(const uint16_t *src, uint16_t *dst, int width, int hei
             {
                 const unsigned a = above ? above[x] & 0x3fffU : 0;
                 const unsigned b = below ? below[x] & 0x3fffU : 0;
-                // Zero marks a missing tap. The clipped reading remains a
-                // lower bound even at an edge where both neighbours are dark.
-                const uint16_t low = a && b
+                // Use pointer presence rather than sample value: zero is a valid dark sample.
+                const uint16_t low = above && below
                     ? static_cast<uint16_t>((lut[0][a] + lut[0][b] + 1u) >> 1)
-                    : lut[0][a ? a : b];
+                    : (above ? lut[0][a] : (below ? lut[0][b] : 0));
                 value = std::max(value, low);
             }
             dst[offset + x] = value;

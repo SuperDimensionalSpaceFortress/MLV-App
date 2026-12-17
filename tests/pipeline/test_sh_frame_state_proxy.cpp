@@ -378,8 +378,8 @@ TEST(ShFrameStateProxy, SensorClippingDoesNotFollowTheEditableWhiteSlider)
 TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
 {
     const std::array<int, 4> bright{{1, 1, 0, 0}};
-    // Odd tail with only one low neighbour. The two Bayer colours have
-    // different intensities. A zero tap must not pull the estimate down.
+    // Two present neighbours (including a zero-valued dark sample) average together;
+    // a missing neighbour at an image edge uses only the present neighbour.
     constexpr int black = 2048, white = 15000;
     const uint16_t src[] = {white, white, 11000, 9000, white, white, 13000, 0, white};
     uint16_t dst[9]{};
@@ -388,7 +388,7 @@ TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
     ASSERT_EQ(44000, dst[0]);
     ASSERT_EQ(36000, dst[1]);
     ASSERT_EQ(48000, dst[4]);
-    ASSERT_EQ(36000, dst[5]);
+    ASSERT_EQ(21144, dst[5]);
     ASSERT_EQ(0, dst[7]);
     ASSERT_EQ(52000, dst[8]);
 
@@ -402,6 +402,12 @@ TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
     ASSERT_EQ(21144, dst[1]);
     ASSERT_EQ(21144, dst[4]);
     ASSERT_EQ(21143, dst[5]);
+
+    const uint16_t validZero[] = {0, 0, 0, 0, white, 0, 10000, 0, 0};
+    uint16_t validZeroDst[9]{};
+    dual_iso_preview::matchMaskRows(validZero, validZeroDst, 1, 9, bright, black * 64, white * 64,
+                                    0, 2.0, false, 1);
+    ASSERT_EQ(21144, validZeroDst[4]);
 }
 
 TEST(ShFrameStateProxy, PreparedMaskHonoursDeltaZeroSamplesAndPartialPairs)
