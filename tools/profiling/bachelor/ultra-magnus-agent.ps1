@@ -4275,9 +4275,8 @@ function Complete-LeaseBatchJob {
 
 function ConvertTo-LeaseBatchReceiptB64 {
     # Pure. BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r6 pass 13: a receipt text field, lossless through the receipt's printable-ASCII rule: base64 of its UTF-16 code units
-    # ([Text.Encoding]::Unicode); $null for $null
-    param([AllowNull()][AllowEmptyString()][string]$Text)
-    if ($null -eq $Text) { return $null }
+    # ([Text.Encoding]::Unicode). r7 (adversary-453e83b8.json A4): a [string] parameter binds $null as "", so $null gives "" (no null branch: it was unreachable)
+    param([AllowEmptyString()][string]$Text)
     return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Text))
 }
 

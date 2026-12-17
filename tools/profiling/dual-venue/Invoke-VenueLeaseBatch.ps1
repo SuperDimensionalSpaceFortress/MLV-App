@@ -2255,9 +2255,13 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     #                    before until=<until> (guard <n>s)"; demoted "<gap>s between successful renews > <stale>s"
     #   job-not-completed  Close-LeaseBatchAfterRelease's callers (cancel, close queued, not-after, queue expired, pre-launch) and Exit-HeavySlot's text
     #   agent-exit       "the agent is stopping"
+    # r7 (adversary-453e83b8.json A2, A3 and their class): and every value in it is the agent's own: the close job's token is THIS batch's (Invoke-QueuedJob names the
+    # admitted job's own batch, and only that batch's lease ends there), each number is the agent's [int], [long] or [double] text with the relation it was written under
+    # (Test-AgentWhyText), and the not-after and pre-launch texts are the agent's closed set ($notAfterAdmitted's two phases; Confirm-HeavySlotHeldForLaunch's two reasons)
     $r = [string]$Rec.endReason
     $why = $wr.why
-    $num = '[0-9][0-9.,E+-]*'
+    $gapTail = '(?<double_gap>-?[0-9][0-9.E+-]*)s between successful renews > (?<int_stale>-?[0-9]+)s'
+    $shortTail = '(?<int_rem>-?[0-9]+)s left < (?<int_min>-?[0-9]+)s'
     $ok = $false
     if ($why -isnot [string]) { $ok = $false }
     elseif ([string]::Equals($r, 'closed', [StringComparison]::Ordinal)) {
@@ -2270,24 +2274,28 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         $jid = Get-AgentReceiptJobId $why " found its batch's close job queued; not reused"
         $ok = ($null -ne $jid -and (Test-AgentOwnBatchJobId $jid $Token) -and (Test-AgentGatedJobId $jid $Rec $Line))
     } elseif ([string]::Equals($r, 'lease-ended', [StringComparison]::Ordinal)) {
-        $ok = ($why -cmatch '\A(?:(?:exited|owner-mismatch|pending): .*|the batch job left without a normal end, or the wrapper exited)\z') -or
-            (Test-AgentWhyOwnGatedJob $why ' found ' 'it (?:exited|owner-mismatch|pending): .*' $Token $Rec $Line)
+        # r7 (A3 sibling): each state's why as Update-QuietLeaseRequest writes it ("lease request exited rc=<int>[ after it was active]: <stderr line>", the owner check's
+        # own text, "pending <int>s")
+        $endedTail = '(?:exited: lease request exited rc=(?<int_rc>-?[0-9]+)(?: after it was active)?: .*|owner-mismatch: .*|pending: pending (?<int_wait>-?[0-9]+)s)'
+        $ok = (Test-AgentWhyText $why "$endedTail|the batch job left without a normal end, or the wrapper exited") -or
+            (Test-AgentWhyOwnGatedJob $why ' found ' "it $endedTail" $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'demoted', [StringComparison]::Ordinal)) {
-        $ok = ($why -cmatch "\A${num}s between successful renews > ${num}s\z") -or (Test-AgentWhyOwnGatedJob $why ' found ' "a ${num}s gap between successful renews > ${num}s" $Token $Rec $Line)
+        $ok = (Test-AgentWhyText $why $gapTail) -or (Test-AgentWhyOwnGatedJob $why ' found ' "a (?<double_gap>-?[0-9][0-9.E+-]*)s gap between successful renews > (?<int_stale>-?[0-9]+)s" $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'remaining-short', [StringComparison]::Ordinal)) {
-        $ok = ($why -cmatch '\A-?[0-9]+s left < -?[0-9]+s\z') -or (Test-AgentWhyOwnGatedJob $why ' found ' '-?[0-9]+s left < -?[0-9]+s' $Token $Rec $Line)
+        $ok = (Test-AgentWhyText $why $shortTail) -or (Test-AgentWhyOwnGatedJob $why ' found ' $shortTail $Token $Rec $Line)
     } elseif ([string]::Equals($r, 'job-stopped-lease-lost', [StringComparison]::Ordinal)) {
-        $ok = Test-AgentWhyOwnGatedJob $why ' ' 'no active batch lease|lease wrapper pid=[0-9]* exited rc=\S*' $Token $Rec $Line
+        $ok = Test-AgentWhyOwnGatedJob $why ' ' 'no active batch lease|lease wrapper pid=(?<int_pid>-?[0-9]+) exited rc=(?<int_rc>-?[0-9]+)' $Token $Rec $Line
     } elseif ([string]::Equals($r, 'job-stopped-lease-end', [StringComparison]::Ordinal)) {
-        $ok = Test-AgentWhyOwnGatedJob $why ' ' '-?[0-9]+s left before until=[0-9]+ \(guard [0-9]+s\)' $Token $Rec $Line
+        $ok = Test-AgentWhyOwnGatedJob $why ' ' '(?<int_rem>-?[0-9]+)s left before until=(?<long_until>-?[0-9]+) \(guard (?<int_guard>-?[0-9]+)s\)' $Token $Rec $Line
     } elseif ([string]::Equals($r, 'job-stopped-demoted', [StringComparison]::Ordinal)) {
-        $ok = Test-AgentWhyOwnGatedJob $why ' ' "${num}s between successful renews > ${num}s" $Token $Rec $Line
+        $ok = Test-AgentWhyOwnGatedJob $why ' ' $gapTail $Token $Rec $Line
     } elseif ([string]::Equals($r, 'superseded', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why ' took a fresh lease'
         $ok = ($null -ne $jid -and $jid -cmatch '-lb[0-9a-f]{12}$' -and (Test-AgentGatedJobId $jid $Rec $Line))
     } elseif ([string]::Equals($r, 'job-not-completed', [StringComparison]::Ordinal)) {
-        $ok = $why -cmatch ('\A(?:cancel file present after admission, before launch|the close job of lease batch [0-9a-f]{12} is queued after admission, before launch|not-after passed .*' +
-            '|queue expired after admission, before launch|pre-launch .*|the batch job left without a normal end, or the wrapper exited)\z')
+        $ok = $Token -cmatch '\A[0-9a-f]{12}\z' -and $why -cmatch ('\A(?:cancel file present after admission, before launch|the close job of lease batch ' + $Token +
+            ' is queued after admission, before launch|not-after passed (?:after admission, before launch|at the last check before launch)' +
+            '|queue expired after admission, before launch|pre-launch (?:holder-lost|busy): .*|the batch job left without a normal end, or the wrapper exited)\z')
     } elseif ([string]::Equals($r, 'agent-exit', [StringComparison]::Ordinal)) {
         $ok = [string]::Equals($why, 'the agent is stopping', [StringComparison]::Ordinal)
     }
@@ -2303,8 +2311,63 @@ function Get-AgentReceiptWhy($Rec, [string]$Line) {
     $wl = Get-JsonRawStringMember $Line 'why'
     if (-not ($null -ne $Rec -and $null -ne $Rec.PSObject -and $null -ne $Rec.PSObject.Properties['whyB64'])) { return [pscustomobject]@{ ok = $true; why = $wl } }
     $dec = ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'whyB64')
-    if ($null -eq $dec -or $null -eq $wl -or -not [string]::Equals(($dec -replace '[^\x20-\x7E]', '?'), $wl, [StringComparison]::Ordinal)) { return [pscustomobject]@{ ok = $false; why = $null } }
+    if ($null -eq $dec -or $null -eq $wl -or -not [string]::Equals((ConvertTo-AgentReceiptPrintable $dec), $wl, [StringComparison]::Ordinal)) { return [pscustomobject]@{ ok = $false; why = $null } }
     [pscustomobject]@{ ok = $true; why = $dec }
+}
+
+function Format-AgentEndedUtcText($Value) {
+    # r7 (pass 10 A8): an agent record's endedUtc as a log or detail prints it: the text as published; for $null (Test-LeaseAgentEndUsable's value for an endedUtc that is
+    # not one JSON string: a number, null, an array, absent) a name for that, never an empty field
+    if ($null -eq $Value) { return '(not one JSON string)' }
+    [string]$Value
+}
+
+function ConvertTo-AgentReceiptPrintable([string]$Text) {
+    # r7 (adversary-453e83b8.json A1): a text field as the agent's receipt line hands it back (Write-LeaseBatchReceipt: ConvertTo-Json, then every character outside printable
+    # ASCII becomes '?'). ConvertTo-Json writes a C0 control, U+0085, U+2028 and U+2029 as ASCII \uXXXX escapes (pwsh 7 and Windows PowerShell 5.1 alike), so those pass the
+    # '?' rule and the JSON read returns them as they were; every other character outside U+0020-U+007E (DEL, Latin-1, a surrogate half, ...) reads back as '?'.
+    $Text -replace '[^\x00-\x7E\x85  ]', '?'
+}
+
+function Test-AgentNumberText([string]$Text, [string]$Kind) {
+    # r7 (adversary-453e83b8.json A3): is <Text> the agent's own text for a number of <Kind>, as its why interpolates it ("${rem}s", "rc=$($p.ExitCode)"): int ([int]: the
+    # remaining seconds Get-QuietLeaseRemainingSec floors, the -LeaseBatchMinRemainingSec parameter, $script:LeaseRenewStaleSec / LeaseBatchJobGuardSec, a process id or exit
+    # code), long (until=$([long]...)) or double (the renew gap ConvertTo-RenewGapCeilingSec returns). The text must parse as that type, invariant, and be exactly what
+    # PowerShell's expansion prints for the value it parses to, so "1..2", "0131", "+5", "131.0", "1,5", an overflow ("2147483648" as an int) and an empty text are no number.
+    if ([string]::IsNullOrEmpty($Text) -or $Text -cnotmatch '\A-?[0-9][0-9.E+-]*\z') { return $false }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    switch -CaseSensitive ($Kind) {
+        'int' { $v = 0; if (-not [int]::TryParse($Text, [Globalization.NumberStyles]::AllowLeadingSign, $inv, [ref]$v)) { return $false } }
+        'long' { $v = [long]0; if (-not [long]::TryParse($Text, [Globalization.NumberStyles]::AllowLeadingSign, $inv, [ref]$v)) { return $false } }
+        'double' { $v = [double]0; if (-not [double]::TryParse($Text, [Globalization.NumberStyles]::Float, $inv, [ref]$v) -or [double]::IsNaN($v) -or [double]::IsInfinity($v)) { return $false } }
+        default { return $false }
+    }
+    [string]::Equals("$v", $Text, [StringComparison]::Ordinal)
+}
+
+function Test-AgentWhyText($Text, [string]$Pattern) {
+    # r7 (adversary-453e83b8.json A3 and its class): is <Text> whole the agent's own text for <Pattern> (-cmatch "\A(?:<Pattern>)\z"). Each named group is one number the
+    # agent interpolates, typed by its name's prefix (int_, long_, double_: Test-AgentNumberText), and the values hold the relation the agent wrote the reason under:
+    #   double_gap > int_stale              demoted (Update-LeaseBatchHold, Use-LeaseBatchForJob, Get-LeaseBatchJobStop: "$gap -gt $script:LeaseRenewStaleSec")
+    #   int_rem < int_min                   remaining-short ("$rem -lt $LeaseBatchMinRemainingSec")
+    #   int_rem <= int_guard                job-stopped-lease-end ("$rem -le $script:LeaseBatchJobGuardSec")
+    #   int_pid >= 0, long_until >= 0       a process id; heavy-slot.py's until= epoch (Read-HeavySlotActiveLine: digits only)
+    if ($Text -isnot [string]) { return $false }
+    $m = [regex]::Match($Text, "\A(?:$Pattern)\z")
+    if (-not $m.Success) { return $false }
+    $val = @{}
+    foreach ($g in $m.Groups) {
+        $gn = [regex]::Match($g.Name, '\A(int|long|double)_([a-z]+)\z')
+        if (-not $g.Success -or -not $gn.Success) { continue }
+        $kind = $gn.Groups[1].Value; $name = $gn.Groups[2].Value
+        if (-not (Test-AgentNumberText $g.Value $kind)) { return $false }
+        $val[$name] = $(if ($kind -ceq 'double') { [double]::Parse($g.Value, [Globalization.CultureInfo]::InvariantCulture) } else { [long]::Parse($g.Value, [Globalization.CultureInfo]::InvariantCulture) })
+    }
+    if ($val.ContainsKey('gap') -and $val.ContainsKey('stale') -and -not ($val['gap'] -gt $val['stale'])) { return $false }
+    if ($val.ContainsKey('rem') -and $val.ContainsKey('min') -and -not ($val['rem'] -lt $val['min'])) { return $false }
+    if ($val.ContainsKey('rem') -and $val.ContainsKey('guard') -and -not ($val['rem'] -le $val['guard'])) { return $false }
+    if (($val.ContainsKey('pid') -and $val['pid'] -lt 0) -or ($val.ContainsKey('until') -and $val['until'] -lt 0)) { return $false }
+    $true
 }
 
 function ConvertFrom-AgentB64Text($Text) {
@@ -2326,7 +2389,8 @@ function Test-AgentWhyOwnGatedJob($Why, [string]$Sep, [string]$Tail, [string]$To
     while ($i -ge 0) {
         $jid = Get-AgentReceiptJobId $Why.Substring(0, $i + 15) ''
         $rest = $Why.Substring($i + $needle.Length)
-        if ($null -ne $jid -and $rest -cmatch "\A(?:$Tail)\z" -and (Test-AgentOwnBatchJobId $jid $Token) -and (Test-AgentGatedJobId $jid $Rec $Line)) { return $true }
+        # r7 (adversary-453e83b8.json A3): whole, with each number the agent's own text (Test-AgentWhyText)
+        if ($null -ne $jid -and (Test-AgentWhyText $rest $Tail) -and (Test-AgentOwnBatchJobId $jid $Token) -and (Test-AgentGatedJobId $jid $Rec $Line)) { return $true }
         $i = $Why.IndexOf($needle, $i + 1, [StringComparison]::Ordinal)
     }
     $false
@@ -2494,12 +2558,14 @@ function Set-BatchLeaseIdleEnded($B, $Ie, [string]$LegName, [string]$DetailTail,
     if ($null -ne $ieAt -and $null -ne $script:leaseEnd -and $ieAt -lt $script:leaseEnd) { $script:leaseEnd = $ieAt; $B.leaseEndUtc = $ieAt.ToString('o') }
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (adversary-dbbb696e.json A4 sibling): the recorded end never precedes the recorded start, as Set-BatchLeaseAgentEnded's
     if ($null -ne $script:leaseEnd -and $null -ne $script:leaseStartUtc -and $script:leaseEnd -lt $script:leaseStartUtc) { $script:leaseEnd = $script:leaseStartUtc; $B.leaseEndUtc = $script:leaseEnd.ToString('o') }
-    $what = "the agent released lease $($B.leaseId) as idle (endedUtc=$($Ie.endedUtc) heldSec=$($Ie.heldSec) why=$($Ie.why)) $DetailTail"
+    # r7 (pass 10 A8 sibling): an endedUtc that is not one JSON string is named as such (Format-AgentEndedUtcText), never printed empty
+    $ieText = Format-AgentEndedUtcText $Ie.endedUtc
+    $what = "the agent released lease $($B.leaseId) as idle (endedUtc=$ieText heldSec=$($Ie.heldSec) why=$($Ie.why)) $DetailTail"
     $B.endReason = 'LEASE_IDLE_ENDED'
     $script:agentEndTyped = $Ie   # r5 (adversary-1af4fe24.json A4): the record this end was typed from, attached at the close as it is
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (sol r3b A4 sibling): the agent's text stays on one physical line, in the detail and the line, as Set-BatchLeaseAgentEnded's
     $B.endDetail = $(if ($AppendDetail -and $B.endDetail) { "$($B.endDetail); $what" } else { $what }) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'
-    $g = @{}; foreach ($k in 'endedUtc', 'heldSec') { $g[$k] = ([string]$Ie.$k) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' }
+    $g = @{ endedUtc = $ieText -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?'; heldSec = ([string]$Ie.heldSec) -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?' }
     LogBest "LEASE_IDLE_ENDED batch=$($B.batch) leg=$($LegName -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') lease=$($B.leaseId -replace '[\p{Cc}\p{Zl}\p{Zp}]', '?') endedUtc=$($g.endedUtc) heldSec=$($g.heldSec) ($LogWhy)"
 }
 
@@ -2540,7 +2606,8 @@ function Set-BatchLeaseAgentEnded($B, $Ae, [string]$LegName, [string]$DetailTail
     # adversary-dbbb696e.json A4: the floor holds on EVERY agent end, an unconfirmed release too (that one never lowers the end, but an earlier on-lease result may have)
     if ($null -ne $script:leaseEnd -and $null -ne $script:leaseStartUtc -and $script:leaseEnd -lt $script:leaseStartUtc) { $script:leaseEnd = $script:leaseStartUtc; $B.leaseEndUtc = $script:leaseEnd.ToString('o') }
     # the agent's instant as ISO UTC (ConvertFrom-Json hands a DateTime back, which interpolates in a culture format with no zone and no fraction); as published when unreadable
-    $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { $f.endedUtc })
+    # r7 (pass 10 A8): an endedUtc that is not one JSON string (Test-LeaseAgentEndUsable leaves $null for it) is named as such, never printed empty
+    $aeText = $(if ($null -ne $aeAt) { $aeAt.ToString('o') } else { Format-AgentEndedUtcText $Ae.endedUtc })
     $rel = $(if ($released) { "release=confirmed wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)" } else { "release UNCONFIRMED (wrapperRc=$($f.wrapperRc) releaseRc=$($f.releaseRc)): the venue may still be held, the agent's endedUtc does not move the lease's end" })
     $what = "the agent ended lease $($B.leaseId) (endReason=$($f.endReason) endedUtc=$aeText heldSec=$($f.heldSec) why=$($f.why); $rel) $DetailTail"
     $B.endReason = $cls
