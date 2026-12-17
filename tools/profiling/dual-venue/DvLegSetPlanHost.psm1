@@ -23,7 +23,7 @@ $ErrorActionPreference = 'Stop'
 $g = $A.Gate
 $latch = $g['closed']
 if ($latch.IsEmpty) {
-    $wall = [DateTime]::UtcNow.Ticks; $steady = [double]$g['sw'].Elapsed.TotalMilliseconds; $capSeen = ($steady -ge [double]$g['capMs'])
+    $wall = [DateTime]::UtcNow.Ticks; $steady = ([double]$g['sw'].Elapsed.TotalMilliseconds + [double]$g['swOffsetMs']); $capSeen = ($steady -ge [double]$g['capMs'])
     # (r5, adversary f4231a8c A3 and cd134686 A2: the wall is re-read after the stopwatch, then the stopwatch after the wall, and each end is judged on its last read; the
     # wall read is at most $wallGap old, so an end within that gap counts as seen)
     $wallGap = 0.0
@@ -33,7 +33,7 @@ if ($latch.IsEmpty) {
     # actually read stays seen, exactly as Get-DvLegSetPlanGateLook does)
     if ($g['endTicks'] -gt 0 -and $wall -lt $g['endTicks']) {
         do {
-            $wall = [DateTime]::UtcNow.Ticks; $steadyLast = [double]$g['sw'].Elapsed.TotalMilliseconds; $wallGap = [Math]::Max(0.0, $steadyLast - $steady); $steady = $steadyLast; $capSeen = ($steady -ge [double]$g['capMs'])
+            $wall = [DateTime]::UtcNow.Ticks; $steadyLast = ([double]$g['sw'].Elapsed.TotalMilliseconds + [double]$g['swOffsetMs']); $wallGap = [Math]::Max(0.0, $steadyLast - $steady); $steady = $steadyLast; $capSeen = ($steady -ge [double]$g['capMs'])
             if ($wall -ge $g['endTicks']) { break }
         } while ($wallGap -gt 0.5 -and -not $capSeen)
     }
@@ -46,7 +46,7 @@ if ($latch.IsEmpty) {
         for ($try = 0; -not $why; $try++) {
             if ($cap -lt $lo) { $why = 'TIMEOUT'; break }
             if ($cap -ge $hi -or $try -eq 4) { $why = 'DEADLINE'; break }
-            $before = [double]$g['sw'].Elapsed.TotalMilliseconds; $w = [DateTime]::UtcNow.Ticks; $after = [double]$g['sw'].Elapsed.TotalMilliseconds
+            $before = ([double]$g['sw'].Elapsed.TotalMilliseconds + [double]$g['swOffsetMs']); $w = [DateTime]::UtcNow.Ticks; $after = ([double]$g['sw'].Elapsed.TotalMilliseconds + [double]$g['swOffsetMs'])
             $room = ($g['endTicks'] - $w) / 10000.0
             if ($before + $room -gt $hi -or $after + $room -lt $lo) { $why = 'DEADLINE'; break }
             $lo = [Math]::Max($lo, $before + $room); $hi = [Math]::Min($hi, $after + $room)

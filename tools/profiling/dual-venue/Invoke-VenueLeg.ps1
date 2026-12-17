@@ -130,7 +130,10 @@ if ($PSCmdlet.ParameterSetName -eq 'Set') {
     # answers its typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
     # r8 (adversary 40cfccfe A1 sibling, blocker): through ONE bounded read under the planner's 120 s cap (VenueLegSpecPreflight.psm1's loader, from this folder), never a
     # synchronous Import-Module of the file (a host held for 130 s spent the whole cap before the planner's own started); the plan gets the cap this load left.
-    Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking
+    # r9 (adversary 851a3c12 A5 = 6bd99af6 A2): that loader's module (a file of this folder, as DualVenueRunner.psm1 above is) that cannot be loaded is this set's typed
+    # DVE_LEGSET_UNREADABLE naming it, never a raw import error
+    try { Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking }
+    catch { throw ("DVE_LEGSET_UNREADABLE the leg-set planner loader module '$(Join-Path $here 'VenueLegSpecPreflight.psm1')' could not be loaded ($($_.Exception.Message))" -replace '\s+', ' ') }
     # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, and the plan counts the same cap on the loader's running clock)
     $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $null -DelayMs 0
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was

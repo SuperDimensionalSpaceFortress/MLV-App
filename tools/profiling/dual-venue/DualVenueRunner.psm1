@@ -3021,16 +3021,30 @@ function New-DvLegSetPlanGate {
     # (e0 + the room seen at the sample) is NEVER later than the true one: a pause between the two samples can only move the projection earlier (a tie names DEADLINE), and
     # TIMEOUT is named only when the cap truly ran out first on the steady clock. (A wall clock stepped after entry is not observable on the steady clock: DISTINGUISHED.)
     # r8 pass 1 (adversary 0d8c3676 A5): a RUNNING clock the caller hands in (its bounded host load's) is the cap's clock, counted from that clock's own start
-    $gateClock = $(if ($null -ne $Clock -and $Clock.IsRunning) { $Clock } else { [Diagnostics.Stopwatch]::StartNew() })
+    # r9 (adversary 851a3c12 A7): the caller's clock is READ, never kept: a caller that stopped (or reset) its stopwatch after this gate adopted it froze the cap. The gate
+    # keeps its OWN stopwatch, started here, plus the caller clock's elapsed time at adoption (swOffsetMs; 0 with no caller clock), and the cap is counted on the sum. The
+    # offset is sampled as a bracket (own clock, caller clock, own clock), retaken while wider than 0.5 ms, at most 4 times, and taken against the bracket's FIRST read,
+    # so a pause inside it can only make the offset larger (the cap counted earlier), never smaller.
+    $gateClock = [Diagnostics.Stopwatch]::StartNew()
+    $capClockOffsetMs = 0.0
+    if ($null -ne $Clock -and $Clock.IsRunning) {
+        $capClockBestGapMs = [double]::PositiveInfinity
+        for ($capClockTry = 0; $capClockTry -lt 4 -and $capClockBestGapMs -gt 0.5; $capClockTry++) {
+            $capClockLoMs = $gateClock.Elapsed.TotalMilliseconds
+            $capClockSeenMs = $Clock.Elapsed.TotalMilliseconds
+            $capClockHiMs = $gateClock.Elapsed.TotalMilliseconds
+            if (($capClockHiMs - $capClockLoMs) -lt $capClockBestGapMs) { $capClockBestGapMs = $capClockHiMs - $capClockLoMs; $capClockOffsetMs = $capClockSeenMs - $capClockLoMs }
+        }
+    }
     # r4 (adversary 55a889bf A3, the sample gap): the entry sample is a BRACKET (stopwatch, wall, stopwatch), retaken while it is wider than 0.5 ms, at most 4 times (a count,
     # no sleep), and the tightest bracket is kept: a thread paused between the stopwatch read and the wall read (40 ms, say) no longer moves the end's projection by the pause.
     # What is left is the kept bracket's width (recorded as entryGapMs), the resolution of the projection. (wallClock is an offline seam: a fake wall, $null in production.)
     $entryWallSeam = $(if ($null -ne $Seam) { $Seam['wallClock'] } else { $null })
     $entryBestGapMs = [double]::PositiveInfinity; $entryBestLoMs = [double]0; $entryBestWallTicks = [long]0
     for ($entryTry = 0; $entryTry -lt 4 -and $entryBestGapMs -gt 0.5; $entryTry++) {
-        $entryLoMs = $gateClock.Elapsed.TotalMilliseconds
+        $entryLoMs = $gateClock.Elapsed.TotalMilliseconds + $capClockOffsetMs
         $entryWallTicks = $(if ($null -ne $entryWallSeam) { [long]$entryWallSeam.Ticks } else { [DateTime]::UtcNow.Ticks })
-        $entryHiMs = $gateClock.Elapsed.TotalMilliseconds
+        $entryHiMs = $gateClock.Elapsed.TotalMilliseconds + $capClockOffsetMs
         if (($entryHiMs - $entryLoMs) -lt $entryBestGapMs) { $entryBestGapMs = $entryHiMs - $entryLoMs; $entryBestLoMs = $entryLoMs; $entryBestWallTicks = $entryWallTicks }
     }
     [hashtable]::Synchronized(@{
@@ -3042,7 +3056,11 @@ function New-DvLegSetPlanGate {
         # (adversary dfb7ac4f A3: how far the end was at entry, on the same clock as the cap, so a gate seen closed on BOTH counts names the one that ran out first)
         endMsAtEntry = $(if ($endTicks -gt 0) { $entryBestLoMs + [double](($endTicks - $entryBestWallTicks) / [TimeSpan]::TicksPerMillisecond) } else { [double]::PositiveInfinity })
         entryGapMs = $entryBestGapMs; wallClock = $entryWallSeam
-        capSec = ($capMs / 1000.0); capMs = $capMs; sw = $gateClock
+        capSec = ($capMs / 1000.0); capMs = $capMs; sw = $gateClock; swOffsetMs = $capClockOffsetMs
+        # r9 (adversary 6bd99af6 A6): what the WORKER records goes into one-element arrays made here, written by element (no table lock), so the worker never takes the
+        # synchronized table's lock and no waiter write can ever wait on a worker suspended inside a setter. stepSlot[0] is the step the worker is starting ($null: the
+        # table's own step, which only the waiter writes), linkSlot[0] the link seam's once flag.
+        stepSlot = [string[]]::new(1); linkSlot = [bool[]]::new(1)
         seam = $(if ($null -ne $Seam) { $Seam } else { @{} })
     })
 }
@@ -3094,9 +3112,9 @@ function Get-DvLegSetPlanGateBothSeenWhy {
     for ($bothSeenTry = 0; $bothSeenTry -le 4; $bothSeenTry++) {
         if ($bothSeenCapMs -lt $bothSeenLoMs) { return 'TIMEOUT' }
         if ($bothSeenCapMs -ge $bothSeenHiMs -or $bothSeenTry -eq 4) { return 'DEADLINE' }
-        $bothSeenBeforeMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+        $bothSeenBeforeMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
         $bothSeenWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
-        $bothSeenAfterMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+        $bothSeenAfterMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
         $bothSeenRoomMs = ([long]$Gate['endTicks'] - $bothSeenWallTicks) / [double][TimeSpan]::TicksPerMillisecond
         if ($bothSeenBeforeMs + $bothSeenRoomMs -gt $bothSeenHiMs -or $bothSeenAfterMs + $bothSeenRoomMs -lt $bothSeenLoMs) { return 'DEADLINE' }
         $bothSeenLoMs = [Math]::Max($bothSeenLoMs, $bothSeenBeforeMs + $bothSeenRoomMs)
@@ -3118,7 +3136,7 @@ function Get-DvLegSetPlanGateLook {
     $lookEndTicks = [long]$Gate['endTicks']
     $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
     # (r2 fix 2, adversary 111b87c7 A5: the elapsed time keeps its fraction; ElapsedMilliseconds truncated 999.75 ms to 999 and granted 1 ms with 0.25 ms left)
-    $lookSteadyMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+    $lookSteadyMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
     $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
     # r5 (adversary f4231a8c A3): the wall is read AGAIN after the stopwatch whenever the first wall read was short of the end, not only when the cap was seen: a thread
     # paused between the first wall read (7999 ms of an 8000 ms end) and the stopwatch read (10010 ms) judged the gate open on the stale wall read. The wall read that
@@ -3140,7 +3158,7 @@ function Get-DvLegSetPlanGateLook {
     if ($lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) {
         do {
             $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
-            $lookSteadyLastMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+            $lookSteadyLastMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
             $lookWallGapMs = [Math]::Max(0.0, $lookSteadyLastMs - $lookSteadyMs)
             $lookSteadyMs = $lookSteadyLastMs
             $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
@@ -3213,12 +3231,20 @@ function Format-DvLegSetPlanLine {
     [string]$PlanLineText -replace '[\p{Cc}\p{Zl}\p{Zp}]+', ' '
 }
 
+function Get-DvLegSetPlanGateStep {
+    # r9 (adversary 6bd99af6 A6): the step a gate's line names: the worker's latest (its lock-free slot) once it recorded one, else the table's own step (the waiter's)
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $stepSeenSlot = $Gate['stepSlot']
+    if ($null -ne $stepSeenSlot -and $null -ne $stepSeenSlot[0]) { return [string]$stepSeenSlot[0] }
+    [string]$Gate['step']
+}
+
 function Get-DvLegSetPlanGateRefusal {
     # the ONE typed line of a closed gate: DVE_LEGSET_READ_DEADLINE (the caller's deadline path) or DVE_LEGSET_READ_TIMEOUT (the cap, with the deadline still further off)
     # (r5, adversary 55a889bf A11: one line whatever the path or the step holds: Format-DvLegSetPlanLine)
     param([Parameter(Mandatory)][hashtable]$Gate)
-    if ((Get-DvLegSetPlanGateReason -Gate $Gate) -ceq 'TIMEOUT') { return (Format-DvLegSetPlanLine "DVE_LEGSET_READ_TIMEOUT the leg set '$($Gate['legSet'])' could not be planned within $($Gate['capSec']) s ($($Gate['step']) did not answer in time)") }
-    Format-DvLegSetPlanLine "DVE_LEGSET_READ_DEADLINE the leg set '$($Gate['legSet'])' was not planned before its deadline $(([datetime]$Gate['deadline']).ToString('o')) less $($script:LegSetPlanReadReserveSec) s ($($Gate['step']) was not started or not answered in time)"
+    if ((Get-DvLegSetPlanGateReason -Gate $Gate) -ceq 'TIMEOUT') { return (Format-DvLegSetPlanLine "DVE_LEGSET_READ_TIMEOUT the leg set '$($Gate['legSet'])' could not be planned within $($Gate['capSec']) s ($(Get-DvLegSetPlanGateStep -Gate $Gate) did not answer in time)") }
+    Format-DvLegSetPlanLine "DVE_LEGSET_READ_DEADLINE the leg set '$($Gate['legSet'])' was not planned before its deadline $(([datetime]$Gate['deadline']).ToString('o')) less $($script:LegSetPlanReadReserveSec) s ($(Get-DvLegSetPlanGateStep -Gate $Gate) was not started or not answered in time)"
 }
 
 function Assert-DvLegSetPlanGate {
@@ -3232,7 +3258,8 @@ function Assert-DvLegSetPlanGate {
     if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
     # (adversary dfb7ac4f A2, DISTINGUISHED: the step this admits may physically start just after the gate closes, if this thread is suspended between the check and the
     # call; every step is read-only, and the CALLER's contract is held by the waiter, which never waits past either end and never takes an answer after one)
-    $Gate['step'] = $Step
+    # (r9, adversary 6bd99af6 A6: written by ELEMENT into the slot the gate made, never through the synchronized table's setter, which takes its lock)
+    $Gate['stepSlot'][0] = $Step
     $seam = $Gate['seam']
     $delay = [int]$(if ($StepId -like '*-read') { $seam['readDelayMs'] } elseif (-not $seam['metadataDelayStep'] -or [string]$seam['metadataDelayStep'] -ceq $StepId) { $seam['metadataDelayMs'] } else { 0 })
     if ($delay -gt 0) {
@@ -3272,8 +3299,8 @@ function Assert-DvLegSetPlanGate {
     }
     # (linkStep/linkPath/linkTo: once, just before the named step, linkPath becomes a symbolic link to linkTo: a link flipped in between the walk and the read. The planner runs
     # in its own worker runspace, so a test can no longer replace a module function in the caller's copy of the module to make that interleaving exact.)
-    if ($seam['linkStep'] -and [string]$seam['linkStep'] -ceq $StepId -and -not $Gate['linkDone']) {
-        $Gate['linkDone'] = $true
+    if ($seam['linkStep'] -and [string]$seam['linkStep'] -ceq $StepId -and -not $Gate['linkSlot'][0]) {
+        $Gate['linkSlot'][0] = $true
         # r5 (adversary 55a889bf A7): the link is made FIRST under a fresh name beside linkPath and then moved over it (MoveFileEx, replace), so a host that may not create a
         # symbolic link fails before linkPath is touched: the fixture is never left deleted
         $linkFresh = [string]$seam['linkPath'] + '.' + [guid]::NewGuid().ToString('N') + '.link'
@@ -3305,7 +3332,7 @@ function ConvertTo-DvLegSetPlanError {
         if ($e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e -is [Management.Automation.ItemNotFoundException]) { $io = $true; break }
     }
     if (-not $io -and $ErrorRecord.CategoryInfo -and [string]$ErrorRecord.CategoryInfo.Category -in @('ObjectNotFound', 'ReadError', 'PermissionDenied', 'ResourceUnavailable')) { $io = $true }
-    if ($io) { return (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: $($Gate['step']) failed ($($msg -replace '\s+', ' '))") }
+    if ($io) { return (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: $(Get-DvLegSetPlanGateStep -Gate $Gate) failed ($($msg -replace '\s+', ' '))") }
     $msg
 }
 
@@ -3356,7 +3383,10 @@ function Import-DvLegSetPlanHost {
     # must be exported, or the answer is typed here. The host must also be the one from THIS module's folder, compared as a string.
     # (r8 pass 2, adversary 6bd99af6 A7: every host command is called MODULE-QUALIFIED, DvLegSetPlanHost\..., so the commands checked here are the ones the plan calls:
     # a global function of the same name, defined after the import, never stands in for one)
-    $hostSeen = try { DvLegSetPlanHost\Get-DvLegSetPlanHostPath } catch { $null }
+    # r9 (adversary 851a3c12 A6): a module-qualified call to a host module that is NOT loaded makes PowerShell discover and IMPORT one of that name from PSModulePath
+    # (even with module auto-loading off), a file open this gate cannot bound. So the host is called only once its command is seen ALREADY IMPORTED in the session
+    # (Test-DvLegSetPlanHostImported: a listing of imported commands, no discovery); else it is not loaded, the typed refusal below.
+    $hostSeen = $(if (Test-DvLegSetPlanHostImported) { try { DvLegSetPlanHost\Get-DvLegSetPlanHostPath } catch { $null } } else { $null })
     if ($null -eq $hostSeen) {
         if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
         throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' is not loaded (a planner caller loads it beside DualVenueRunner.psm1, before any gate)")
@@ -3417,10 +3447,10 @@ function New-DvLegSetPlanGateWake {
     if (Get-DvLegSetPlanGateReason -Gate $Gate) { $wakeArmed.Cancel(); return }
     $wakeDueMs = [double]$wakeLook.atMs + [double]$wakeLook.leftMs
     do {
-        $wakeFromMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+        $wakeFromMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
         if ($wakeFromMs -ge $wakeDueMs) { $wakeArmed.Cancel(); return }
         $wakeArmed.CancelAfter([int][Math]::Min([double][int]::MaxValue, [Math]::Ceiling($wakeDueMs - $wakeFromMs)))
-        $wakeToMs = [double]$Gate['sw'].Elapsed.TotalMilliseconds
+        $wakeToMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
     } while ($wakeToMs - $wakeFromMs -gt 0.5)
     $Gate['wakeLeftMs'] = [Math]::Max(0.0, $wakeDueMs - $wakeToMs)
 }
@@ -3450,7 +3480,17 @@ function Get-DvLegSetPlanAbandonedCount {
     # r2 (adversary dc761279 A2): how many planner workers this process abandoned; a caller with no VenueChain Complete-VenueProcess ends the process itself when it is above 0
     # (r3: 0 while the host was never loaded: no worker was ever created)
     if (-not $script:LegSetPlanHostLoaded) { return 0 }
+    # (r9, adversary 851a3c12 A6 sibling: never a module-qualified call to a host that is no longer imported, which would discover and import one)
+    if (-not (Test-DvLegSetPlanHostImported)) { return 0 }
     try { [int](DvLegSetPlanHost\Get-DvLegSetPlanHostAbandonedCount) } catch { 0 }
+}
+
+function Test-DvLegSetPlanHostImported {
+    # r9 (adversary 851a3c12 A6): is the host's command ALREADY IMPORTED in this session? It is looked up in the session's function table by its provider path, which
+    # discovers, analyses and imports no module (a module-qualified call, and even Get-Command -ListImported, imported one of that name from PSModulePath: a file open
+    # no gate bounds). A function of that name that no DvLegSetPlanHost module defines is no host.
+    $hostImportedSeen = Microsoft.PowerShell.Management\Get-Item -LiteralPath 'Function:\Get-DvLegSetPlanHostPath' -ErrorAction Ignore
+    ($null -ne $hostImportedSeen -and [string]::Equals([string]$hostImportedSeen.ModuleName, 'DvLegSetPlanHost', [StringComparison]::Ordinal))
 }
 
 function Read-DvLegSetPlanFileBytes {

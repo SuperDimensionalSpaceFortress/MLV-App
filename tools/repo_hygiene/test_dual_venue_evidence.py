@@ -8768,7 +8768,8 @@ exit 0
         self.assertTrue(str(got.get("b", "")).startswith("DVE_LEGSET_UNREADABLE ") and "planner host module" in str(got.get("b", "")), got)
 
     # r8 pass 2 (adversary 6bd99af6 A1, A3, A4, A5, A7, A8): each row below is RED on 6bd99af6f.
-    R8C_READ_LINE = "        $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $boundSec -DelayMs $DelayMs -NotAfterUtc $readEnd\n"
+    # (r9, adversary 851a3c12 A1: the read also takes the loader's clock start and the cap counted from it)
+    R8C_READ_LINE = "        $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $boundSec -DelayMs $DelayMs -NotAfterUtc $readEnd -StartTimestamp $readStartTs -CapMs $readCapMs\n"
     R8C_AFTER_READ = "        $state = [string]$read.state; $err = $read.error\n"
     R8C_BUILT = "                $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full\n"
 
@@ -9011,7 +9012,8 @@ exit 0
         for banned in ("StartNew", "ReadAllBytes", "CancellationTokenSource", "FileStream", "Import-Module (", "Import-Module -", "Core\\Import-Module", "Get-Module -", "Core\\Get-Module", "-ListAvailable"):
             self.assertNotIn(banned, body, banned)
         self.assertNotIn("Function:", body)
-        self.assertIn("$hostSeen = try { DvLegSetPlanHost\\Get-DvLegSetPlanHostPath } catch { $null }", body)   # (r8 pass 2, adversary 6bd99af6 A7: module-qualified)
+        # (r8 pass 2, adversary 6bd99af6 A7: module-qualified; r9, adversary 851a3c12 A6: and called only once the host is seen imported, so no call can autoload one)
+        self.assertIn("$hostSeen = $(if (Test-DvLegSetPlanHostImported) { try { DvLegSetPlanHost\\Get-DvLegSetPlanHostPath } catch { $null } } else { $null })", body)
 
     def test_legset_planner_r5b_a7_only_a_plan_the_core_could_return_crosses_the_worker_boundary(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A7: repeats = [int]0 with empty cells and plan passed the shallow type check, so -PlanOnly printed LEGS=0 and exited 0; a cell
