@@ -2859,21 +2859,13 @@ int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
 }
 /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 pass 1 test-only (adversary c32d2535:A3): with 1, the create-for-testing route
  * also takes the in-process fake's error exports (take, drain, pending word), so the DLL's own notes, pending before the
- * create included, are drained by the release as a real DLL's are. 0 (the default) keeps the route as it was. */
+ * create included, are drained by the release as a real DLL's are. r5 pass 2 (69460492:A2): with 2, the same without the
+ * pending word, as a DLL that predates it. 0 (the default) keeps the route as it was. */
 static volatile LONG g_llrawproc_gpu_create_for_testing_fake_errors = 0;
-int llrpSetGpuReconCreateForTestingFakeErrors(int on);
-int llrpSetGpuReconCreateForTestingFakeErrors(int on)
+int llrpSetGpuReconCreateForTestingFakeErrors(int mode);
+int llrpSetGpuReconCreateForTestingFakeErrors(int mode)
 {
-    InterlockedExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, on ? 1 : 0);
-    return 1;
-}
-/* r5 pass 1 test-only (adversary c32d2535:A1): with 1, the probe split's copy of its own share fails as an allocation
- * failure would (llrawproc_gpu_stage_telemetry_take_probe_refused). */
-static volatile LONG g_llrawproc_gpu_probe_split_alloc_fails_for_testing = 0;
-int llrpFailProbeSplitAllocForTesting(int on);
-int llrpFailProbeSplitAllocForTesting(int on)
-{
-    InterlockedExchange(&g_llrawproc_gpu_probe_split_alloc_fails_for_testing, on ? 1 : 0);
+    InterlockedExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, (mode == 1 || mode == 2) ? mode : 0);
     return 1;
 }
 static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); return present; }   /* r19: the default-absence pin is NOT lifted here (a render worker could load between this check and the label) */ void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, pinned ? 1 : 0); } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0, 0) != 0; }   /* r19 (4dd9315f:A1): see llrawproc.h */ void llrpGpuPlaybackReconPinOff(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, pinned ? 1 : 0); } int llrpGpuPlaybackReconPinnedOff(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_pinned_off, 0, 0) != 0; }   /* r19 (6a14e44d:A6): see llrawproc.h */
@@ -2975,8 +2967,11 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         {
             g->take_cuda_error = llrawproc_fake_gpu_backend_take_cuda_error;
             g->drain_cuda_errors = llrawproc_fake_gpu_backend_drain_cuda_errors;
-            g->cuda_error_pending[0] = llrawproc_fake_gpu_backend_cuda_error_pending_word(0);
-            g->cuda_error_pending[1] = llrawproc_fake_gpu_backend_cuda_error_pending_word(1);
+            if(InterlockedCompareExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, 0, 0) == 1)
+            {
+                g->cuda_error_pending[0] = llrawproc_fake_gpu_backend_cuda_error_pending_word(0);
+                g->cuda_error_pending[1] = llrawproc_fake_gpu_backend_cuda_error_pending_word(1);
+            }
         }
         llrawproc_gpu_probe_boundary_mark(g);   /* r5 (faf16828:A1): the probe's own codes start here */
         g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): as the DLL route below: a late create is never used; r23 (25cc9c1e:A1): a late NULL is abandoned too, never torn down */
@@ -3208,6 +3203,8 @@ typedef struct
     double ms;
     llrawprocGpuCudaNotes_t orphans; /* pending at the call's entry: not this call's */
     llrawprocGpuCudaNotes_t noted;   /* noted during this failed call: [0] primary */
+    int probe_own_from; /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5: set by take_probe_refused only; orphans[probe_own_from,
+                         * count) are the refused probe's own, [0, probe_own_from) older (emit_checked) */
 } llrawprocGpuStageTelemetryEvent_t;
 
 /* GPU-LOSS-EMIT-BEFORE-UNLOCK-1: see llrpSetGpuDeviceLossClassifier in llrawproc.h.
@@ -3554,22 +3551,28 @@ static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t 
     {
         b->count[channel] = g_llrawproc_gpu_released_notes[channel].count;
         b->dropped[channel] = g_llrawproc_gpu_released_notes[channel].dropped;
+        /* r5 pass 2 (adversary 69460492:A2): -1 = unknown, a DLL that can hold notes (a drain or take export) but has no
+         * pending word to count them */
         b->dll_pending[channel] = g->cuda_error_pending[channel]
-            ? __atomic_load_n(g->cuda_error_pending[channel], __ATOMIC_RELAXED) : 0;
+            ? __atomic_load_n(g->cuda_error_pending[channel], __ATOMIC_RELAXED)
+            : ((g->drain_cuda_errors || g->take_cuda_error) ? -1 : 0);
     }
     b->marked = 1;
 }
 
 /* r5 (adversary faf16828:A1, A2): a refused probe check's take, split at the probe's mark. Each channel's released notes
- * before the mark (older: a backend the check replaced, a released backend's kept codes) go to ev[channel]; the notes from the
- * mark on (the probe's own create and its failure's cleanup) go to ev[2 + channel]. Drops split the same way. With no mark
- * (refused before any create) every note is older. Caller holds the backend mutex. Makes no DLL call: what a loaded backend
- * still holds pending stays on its channel for the next captured call (r4's pre-take drained it here with no deadline read).
- * r5 pass 1 (adversary c32d2535): the DLL's notes pending at the mark (A3) are older as well, the first of those drained
- * after it. Nothing is lost to the split (A1): when the copy of the probe's share cannot be allocated, the whole channel
- * stays in the older share, scanned before the unlock and emitted after it ("recon:uncaptured", never a startup key it may
- * not own). Drops survive it (A2): a share with no note hands its drops to the other share of its channel, so they ride on
- * the channel's first emitted note as before. */
+ * go, whole and in order, to ev[channel]; ev[channel].probe_own_from is where the probe's own start. Notes before it are
+ * older (a backend the check replaced, a released backend's kept codes); from it on they are the probe's (its create and
+ * its failure's cleanup). With no mark (refused before any create) every note is older. Caller holds the backend mutex.
+ * Makes no DLL call: what a loaded backend still holds pending stays on its channel for the next captured call (r4's
+ * pre-take drained it here with no deadline read).
+ * r5 pass 1/2 (adversary c32d2535, 69460492): one buffer per channel and an index, so the split allocates nothing and loses
+ * nothing (c32:A1), labels a known own note as the probe's (69460492:A3), and the channel's drops ride on its first emitted
+ * note as the base reported them (c32:A2; the drops a drain reports are the oldest notes the ring evicted). The DLL's notes
+ * pending at the mark (c32:A3) are older too: the first dll_pending of the notes appended after the mark, less those the
+ * ring evicted to make room for the create's (69460492:A1: only a drain that returned a full ring can have evicted, and the
+ * drops appended after the mark bound it). A DLL with no pending word (dll_pending -1: a take-only or pre-word DLL) cannot
+ * show which notes its create made, so all its notes are older (69460492:A2): the startup key is booked only on proof. */
 static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTelemetryEvent_t ev[4],
                                                              const llrawprocGpuProbeBoundary_t * b)
 {
@@ -3577,55 +3580,27 @@ static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTe
     memset(ev, 0, 4 * sizeof(*ev));
     for(channel = 0; channel < 2; ++channel)
     {
-        llrawprocGpuCudaNotes_t all = g_llrawproc_gpu_released_notes[channel];
-        llrawprocGpuCudaNotes_t * const older = &ev[channel].orphans;
-        llrawprocGpuCudaNotes_t * const own = &ev[2 + channel].orphans;
-        int at = all.count;
-        unsigned long long dropped_at = all.dropped;
+        llrawprocGpuCudaNotes_t * const notes = &ev[channel].orphans;
+        int at;
+        *notes = g_llrawproc_gpu_released_notes[channel];
         memset(&g_llrawproc_gpu_released_notes[channel], 0, sizeof(g_llrawproc_gpu_released_notes[channel]));
+        at = notes->count;
         if(b->marked)
         {
-            const long pending = b->dll_pending[channel] > 0 ? b->dll_pending[channel] : 0;
-            at = b->count[channel] < 0 ? 0 : (b->count[channel] > all.count ? all.count : b->count[channel]);
-            at = (long)(all.count - at) < pending ? all.count : at + (int)pending;
-            dropped_at = b->dropped[channel] > all.dropped ? all.dropped : b->dropped[channel];
-        }
-        if(at < all.count)
-        {
-            own->notes = InterlockedCompareExchange(&g_llrawproc_gpu_probe_split_alloc_fails_for_testing, 0, 0) != 0 ? NULL
-                : (igpu_cuda_error_t *)calloc((size_t)(all.count - at), sizeof(*own->notes));
-            if(own->notes)
+            const int kept = b->count[channel] < 0 ? 0 : (b->count[channel] > notes->count ? notes->count : b->count[channel]);
+            const int appended = notes->count - kept;
+            const unsigned long long drops = notes->dropped > b->dropped[channel] ? notes->dropped - b->dropped[channel] : 0;
+            long dll_older = appended;
+            if(b->dll_pending[channel] >= 0)
             {
-                memcpy(own->notes, all.notes + at, (size_t)(all.count - at) * sizeof(*own->notes));
-                own->count = all.count - at;
+                unsigned long long evicted = appended >= IGPU_CUDA_ERROR_PENDING_MAX ? drops : 0;
+                if(evicted > (unsigned long long)b->dll_pending[channel]) evicted = (unsigned long long)b->dll_pending[channel];
+                dll_older = b->dll_pending[channel] - (long)evicted;
+                if(dll_older > appended) dll_older = appended;
             }
-            else
-            {
-                at = all.count;   /* A1: keep every note (older share) rather than drop the probe's */
-                dropped_at = all.dropped;
-            }
+            at = kept + (int)dll_older;
         }
-        own->dropped = all.dropped - dropped_at;
-        older->dropped = dropped_at;
-        if(at > 0)
-        {
-            older->notes = all.notes;
-            older->count = at;
-        }
-        else
-        {
-            free(all.notes);
-        }
-        if(own->count == 0)   /* A2: no note to carry them */
-        {
-            older->dropped += own->dropped;
-            own->dropped = 0;
-        }
-        else if(older->count == 0)
-        {
-            own->dropped += older->dropped;
-            older->dropped = 0;
-        }
+        ev[channel].probe_own_from = at;
     }
 }
 
@@ -3642,35 +3617,42 @@ static void llrawproc_gpu_stage_telemetry_emit_refused(llrpGpuStageTelemetrySink
     free(ev[1].orphans.notes);
 }
 
-/* The guarded availability check's emit, after the unlock. For a refused probe, ev[0..1] hold the codes kept from before
- * its own create and ev[2..3] those noted from that create on (llrawproc_gpu_stage_telemetry_take_probe_refused, r5);
- * otherwise ev[2..3] hold the refused check's codes. PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary
- * 02665260:A1, bd22b3c0:A2): the older codes go first, as "recon:uncaptured"; a probe's own then go as
- * LLRP_GPU_STAGE_PROBE_CREATE, so GpuDeviceLossBreaker books only those on the startup key, whatever thread delivers
- * them and whatever their note times say. A check that is not the probe's emits as before. */
+/* The guarded availability check's emit, after the unlock. For a refused probe with a sink, ev[0..1] hold each channel's
+ * codes split at ev[channel].probe_own_from (llrawproc_gpu_stage_telemetry_take_probe_refused, r5); otherwise ev[2..3]
+ * hold the refused check's codes. PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1, bd22b3c0:A2): the
+ * older codes go first, both channels, as "recon:uncaptured"; a probe's own then go as LLRP_GPU_STAGE_PROBE_CREATE, so
+ * GpuDeviceLossBreaker books only those on the startup key, whatever thread delivers them and whatever their note times
+ * say. A channel's drops ride on its first emitted note. A check that is not the probe's emits as before. */
 static void llrawproc_gpu_stage_telemetry_emit_checked(llrpGpuStageTelemetrySink_t sink,
                                                        llrawprocGpuStageTelemetryEvent_t ev[4],
                                                        int probe)
 {
     int channel;
     int i;
-    llrawproc_gpu_stage_telemetry_emit_refused(sink, ev);
     if(!sink || !probe)
     {
+        llrawproc_gpu_stage_telemetry_emit_refused(sink, ev);
         llrawproc_gpu_stage_telemetry_emit_refused(sink, ev + 2);
         return;
     }
-    for(channel = 2; channel < 4; ++channel)
+    for(channel = 0; channel < 2; ++channel)
     {
-        llrawprocGpuCudaNotes_t * own = &ev[channel].orphans;
-        for(i = 0; i < own->count; ++i)
-        {
-            const igpu_cuda_error_t * e = &own->notes[i];
-            sink(LLRP_GPU_STAGE_PROBE_CREATE, 0, -1.0, e->code, e->name, e->site, "orphan",
-                 i == 0 ? own->dropped : 0, e->utc_ms);
-        }
-        free(own->notes);
-        own->notes = NULL;
+        const llrawprocGpuCudaNotes_t * const n = &ev[channel].orphans;
+        for(i = 0; i < ev[channel].probe_own_from && i < n->count; ++i)
+            sink("recon:uncaptured", 0, -1.0, n->notes[i].code, n->notes[i].name, n->notes[i].site, "orphan",
+                 i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+    }
+    for(channel = 0; channel < 2; ++channel)
+    {
+        const llrawprocGpuCudaNotes_t * const n = &ev[channel].orphans;
+        for(i = ev[channel].probe_own_from < 0 ? 0 : ev[channel].probe_own_from; i < n->count; ++i)
+            sink(LLRP_GPU_STAGE_PROBE_CREATE, 0, -1.0, n->notes[i].code, n->notes[i].name, n->notes[i].site, "orphan",
+                 i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+    }
+    for(channel = 0; channel < 4; ++channel)
+    {
+        free(ev[channel].orphans.notes);
+        ev[channel].orphans.notes = NULL;
     }
 }
 
