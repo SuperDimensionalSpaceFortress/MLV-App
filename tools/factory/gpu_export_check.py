@@ -1,6 +1,7 @@
 """Verify the measured export protocol. No clip access or rendering on the hub."""
 import hashlib
 import math
+import os
 import re
 import struct
 from pathlib import Path
@@ -40,9 +41,9 @@ def _read_u32_array(buf, kind, n, offset):
 
 def read_tags(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
     """Read the numeric IFD entries directly from a little-endian CinemaDNG."""
-    file_size = path.stat().st_size
     with path.open('rb') as f:
         buf = f.read(65536)
+        file_size = os.fstat(f.fileno()).st_size
         require(len(buf) >= 8 and buf[:4] == b'II*\x00', 'DNG byte order or header')
         table, = struct.unpack_from('<I', buf, 4)
         require(8 <= table and table + 2 <= len(buf), 'truncated DNG IFD')
@@ -123,6 +124,9 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     covered += e - max(s, cur_end)
                     cur_end = e
             require(covered >= img_width * img_height * ((img_bps + 7) // 8), 'truncated DNG image strip')
+            for off, cnt in zip(strip_offsets, strip_counts):
+                f.seek(off + cnt - 1)
+                require(len(f.read(1)) == 1, 'truncated DNG image strip')
         elif img_comp == 7:
             for off, cnt in zip(strip_offsets, strip_counts):
                 require(cnt >= 4, 'invalid lossless JPEG DNG strip')
@@ -133,8 +137,12 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                 require(len(hdr) >= 4 and hdr[:2] == b'\xff\xd8' and eoi == b'\xff\xd9',
                         'invalid lossless JPEG DNG strip')
                 pos = 2
-                saw_sof3 = False
+                sof_dims = None
+                sof_ids = None
+                dht_tables = {}
+                sos_tables = []
                 saw_sos = False
+                sos_end = None
                 limit = len(hdr) - (2 if cnt <= 4096 else 0)
                 while pos < limit:
                     require(hdr[pos] == 0xFF, 'invalid lossless JPEG DNG strip')
@@ -143,15 +151,49 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                     require(pos < limit, 'invalid lossless JPEG DNG strip')
                     marker = hdr[pos]
                     pos += 1
-                    if marker in (0xD9, 0x00):
+                    if marker in (0xD9, 0x00, 0x01) or (0xD0 <= marker <= 0xD8):
                         require(False, 'invalid lossless JPEG DNG strip')
-                    if 0xD0 <= marker <= 0xD8 or marker == 0x01:
-                        continue
                     require(pos + 2 <= limit, 'invalid lossless JPEG DNG strip')
                     seg_len, = struct.unpack_from('>H', hdr, pos)
                     require(seg_len >= 2 and pos + seg_len <= limit, 'invalid lossless JPEG DNG strip')
-                    if marker == 0xC3:
-                        require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
+                    if marker == 0xC4:
+                        t_pos = pos + 2
+                        t_end = pos + seg_len
+                        require(t_pos < t_end, 'invalid lossless JPEG DNG strip')
+                        while t_pos < t_end:
+                            require(t_pos + 17 <= t_end, 'invalid lossless JPEG DNG strip')
+                            tc_th = hdr[t_pos]
+                            require((tc_th >> 4) == 0 and (tc_th & 0x0F) <= 3, 'invalid lossless JPEG DNG strip')
+                            counts = hdr[t_pos + 1:t_pos + 17]
+                            num_syms = sum(counts)
+                            require(num_syms > 0, 'invalid lossless JPEG DNG strip')
+                            kraft = sum(c << (15 - idx) for idx, c in enumerate(counts))
+                            require(kraft < 65536, 'invalid lossless JPEG DNG strip')
+                            t_pos += 17
+                            require(t_pos + num_syms <= t_end, 'invalid lossless JPEG DNG strip')
+                            syms = hdr[t_pos:t_pos + num_syms]
+                            require(all(s <= 16 for s in syms) and len(set(syms)) == num_syms,
+                                    'invalid lossless JPEG DNG strip')
+                            t_pos += num_syms
+                            codes_by_len = [{} for _ in range(17)]
+                            fast_lut = [None] * 256
+                            code = 0
+                            sym_idx = 0
+                            for bit_len in range(1, 17):
+                                for _ in range(counts[bit_len - 1]):
+                                    sym = syms[sym_idx]
+                                    sym_idx += 1
+                                    codes_by_len[bit_len][code] = sym
+                                    if bit_len <= 8:
+                                        shift = 8 - bit_len
+                                        base_b = code << shift
+                                        for suffix in range(1 << shift):
+                                            fast_lut[base_b | suffix] = (bit_len, sym)
+                                    code += 1
+                                code <<= 1
+                            dht_tables[tc_th & 0x0F] = (fast_lut, codes_by_len)
+                    elif marker == 0xC3:
+                        require(sof_ids is None and seg_len >= 8, 'invalid lossless JPEG DNG strip')
                         precision = hdr[pos + 2]
                         sof_h, sof_w = struct.unpack_from('>HH', hdr, pos + 3)
                         comps = hdr[pos + 7]
@@ -161,17 +203,108 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                                 'invalid lossless JPEG DNG strip')
                         require(sof_w > 0 and sof_h > 0 and comps > 0
                                 and ((sof_w == img_width and sof_h * comps == img_height)
-                                     or (sof_h == img_height and sof_w * comps == img_width)),
+                                     or (sof_h == img_height and sof_w * comps == img_width)
+                                     or (comps == 1 and sof_w == 2 * img_width and 2 * sof_h == img_height)),
                                 'invalid lossless JPEG DNG strip')
-                        saw_sof3 = True
+                        sof_dims = (sof_w, sof_h)
+                        sof_ids = []
+                        for j in range(comps):
+                            cid, hv, tq = hdr[pos + 8 + 3 * j:pos + 11 + 3 * j]
+                            require(hv == 0x11 and tq == 0, 'invalid lossless JPEG DNG strip')
+                            sof_ids.append(cid)
+                        require(len(set(sof_ids)) == comps, 'invalid lossless JPEG DNG strip')
                     elif marker == 0xDA:
-                        require(seg_len >= 6, 'invalid lossless JPEG DNG strip')
+                        require(sof_ids is not None and dht_tables and seg_len >= 6,
+                                'invalid lossless JPEG DNG strip')
                         ns = hdr[pos + 2]
-                        require(ns > 0 and seg_len == 6 + 2 * ns, 'invalid lossless JPEG DNG strip')
+                        require(ns == len(sof_ids) and seg_len == 6 + 2 * ns, 'invalid lossless JPEG DNG strip')
+                        sos_ids = [hdr[pos + 3 + 2 * j] for j in range(ns)]
+                        require(len(set(sos_ids)) == ns and set(sos_ids) == set(sof_ids),
+                                'invalid lossless JPEG DNG strip')
+                        sos_tables = []
+                        for j in range(ns):
+                            td_ta = hdr[pos + 4 + 2 * j]
+                            require((td_ta & 0x0F) == 0, 'invalid lossless JPEG DNG strip')
+                            th = td_ta >> 4
+                            require(th in dht_tables, 'invalid lossless JPEG DNG strip')
+                            tbl = dht_tables[th]
+                            require(all(s <= precision for d in tbl[1] for s in d.values()),
+                                    'invalid lossless JPEG DNG strip')
+                            sos_tables.append(tbl)
+                        ss = hdr[pos + 3 + 2 * ns]
+                        se = hdr[pos + 4 + 2 * ns]
+                        ah_al = hdr[pos + 5 + 2 * ns]
+                        require(1 <= ss <= 7 and se == 0 and (ah_al >> 4) == 0 and (ah_al & 0x0F) < precision,
+                                'invalid lossless JPEG DNG strip')
                         saw_sos = True
+                        sos_end = pos + seg_len
                         break
                     pos += seg_len
-                require(saw_sof3 and saw_sos, 'invalid lossless JPEG DNG strip')
+                require(sof_ids is not None and sof_dims is not None and saw_sos and sos_end is not None and sos_end < cnt - 2,
+                        'invalid lossless JPEG DNG strip')
+                f.seek(off + sos_end)
+                entropy = f.read((cnt - 2) - sos_end)
+                require(len(entropy) == (cnt - 2) - sos_end, 'invalid lossless JPEG DNG strip')
+                if b'\xff' in entropy:
+                    raw = bytearray()
+                    e_idx = 0
+                    while True:
+                        ff_pos = entropy.find(b'\xff', e_idx)
+                        if ff_pos < 0:
+                            raw.extend(entropy[e_idx:])
+                            break
+                        raw.extend(entropy[e_idx:ff_pos])
+                        require(ff_pos + 1 < len(entropy), 'invalid lossless JPEG DNG strip')
+                        nxt = entropy[ff_pos + 1]
+                        require(nxt == 0x00, 'invalid lossless JPEG DNG strip')
+                        raw.append(0xFF)
+                        e_idx = ff_pos + 2
+                    bit_bytes = bytes(raw)
+                else:
+                    bit_bytes = entropy
+                b_len = len(bit_bytes)
+                b_pos = 0
+                acc = 0
+                nbits = 0
+                total_pixels = sof_dims[0] * sof_dims[1]
+                for _ in range(total_pixels):
+                    for fast_lut, codes_by_len in sos_tables:
+                        while nbits < 16 and b_pos < b_len:
+                            acc = (acc << 8) | bit_bytes[b_pos]
+                            b_pos += 1
+                            nbits += 8
+                        require(nbits >= 1, 'invalid lossless JPEG DNG strip')
+                        if nbits >= 8:
+                            hit = fast_lut[(acc >> (nbits - 8)) & 0xFF]
+                        else:
+                            hit = None
+                        if hit is not None:
+                            code_bits, ssss = hit
+                            nbits -= code_bits
+                        else:
+                            code_val = 0
+                            ssss = -1
+                            max_try = min(16, nbits)
+                            for blen in range(1, max_try + 1):
+                                code_val = (code_val << 1) | ((acc >> (nbits - blen)) & 1)
+                                sym = codes_by_len[blen].get(code_val)
+                                if sym is not None:
+                                    ssss = sym
+                                    nbits -= blen
+                                    break
+                            require(ssss >= 0, 'invalid lossless JPEG DNG strip')
+                        if ssss and ssss != 16:
+                            while nbits < ssss and b_pos < b_len:
+                                acc = (acc << 8) | bit_bytes[b_pos]
+                                b_pos += 1
+                                nbits += 8
+                            require(nbits >= ssss, 'invalid lossless JPEG DNG strip')
+                            nbits -= ssss
+                require(b_pos == b_len and 0 <= nbits < 8, 'invalid lossless JPEG DNG strip')
+                if nbits:
+                    pad = acc & ((1 << nbits) - 1)
+                    # liblj92 (src/mlv/liblj92/lj92.c:2009-2015) zero-pads the final partial byte; ITU-T T.81 uses 1-bits.
+                    require(pad == 0 or pad == (1 << nbits) - 1, 'invalid lossless JPEG DNG strip')
     return tags
 
 
@@ -225,7 +358,7 @@ def verify_export(text, pins):
     lines = text.splitlines()
     require(single(lines, 'HOST ').split()[0].lower() == host, 'wrong hardware')
     device_lines = [s for s in lines if s.startswith('DEVICE ')]
-    require(len(device_lines) == 1 and re.match(r'^DEVICE NVIDIA(?: +.*)? +driver=\S+', device_lines[0]) is not None,
+    require(len(device_lines) == 1 and re.match(r'^DEVICE NVIDIA(?!(?: +.*)?(?i:\bcompatible\b))(?: +.*)? +driver=\S+', device_lines[0]) is not None,
             'NVIDIA driver record')
     require(not re.search(r'GPU_FALLBACK|ATTRCUDA_OWNER_VIEW_LEFT|'
             r'\[BATCH\] ERROR|NO_MEASUREMENT', text), 'incomplete or failed job')

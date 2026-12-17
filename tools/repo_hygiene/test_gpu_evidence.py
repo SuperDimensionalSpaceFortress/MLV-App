@@ -1061,6 +1061,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=dict(proc, id=True), inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1, scale_active_last=2)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
@@ -1083,15 +1084,31 @@ Add-Content "$PSScriptRoot/calls" $Id
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
                 gate.check_modules(proot, binding, plan, row)
-            # Missing validation.trace rejected when row requires trace
+            # Standard smoke receipt without validation.trace is accepted; mismatched trace is rejected
+            gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
+                binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
+                processCreationTimeUtc='2026-11-19T07:00:00Z',
+                binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z'))
+            proc_with_ct = dict(proc, creationTimeUtc='2026-11-19T07:00:00Z')
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
-                process=proc, inputBindings=dict(executable=app),
+                process=proc_with_ct, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1, scale_active_last=2)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc_with_ct, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, trace=['A:17', 'B:17', 'Z:99']),
                 gpu_summary=good_gpu,
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'preview receipt trace mismatch'):
                 gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
+            gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
+                binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
+                binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z'))
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
@@ -1101,19 +1118,36 @@ Add-Content "$PSScriptRoot/calls" $Id
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
                 gate.check_modules(proot, binding, plan, row)
-            # Missing validation.trace rejected when row requires trace
+            # Standard smoke receipt without validation.trace is accepted; mismatched trace is rejected
+            gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
+                binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
+                processCreationTimeUtc='2026-11-19T07:00:00Z',
+                binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z'))
+            proc_with_ct = dict(proc, creationTimeUtc='2026-11-19T07:00:00Z')
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
-                process=proc, inputBindings=dict(executable=app),
+                process=proc_with_ct, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1, scale_active_last=2)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc_with_ct, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, trace=['A:17', 'B:17', 'Z:99']),
                 gpu_summary=good_gpu,
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'preview receipt trace mismatch'):
                 gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
+            gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
+                binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
+                binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z'))
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
                 gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1, scale_active_last=2)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
@@ -1247,12 +1281,14 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
             big_dng = root / 'big_lj92.dng'
-            big_cnt = 70000
+            dht = b'\x00\x01' + b'\x00' * 15 + b'\x00' + b'\x01\x01' + b'\x00' * 15 + b'\x00'
+            sof3 = struct.pack('>BHHBBBBBBB', 16, 1536, 960, 2, 0, 0x11, 0, 1, 0x11, 0)
+            sos = b'\x02\x00\x00\x01\x10\x01\x00\x00'
+            lj92_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(dht)) + dht + b'\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos
+            big_cnt = len(lj92_hdr) + 368640 + 2
             big_buf = bytearray(200 + big_cnt)
             big_buf[:200] = buf[:200]
             struct.pack_into('<I', big_buf, 10 + 12 * 5 + 8, big_cnt)
-            sof3 = struct.pack('>BHHBBBBBBB', 16, 1536, 960, 2, 0, 0x11, 0, 1, 0x11, 0)
-            sos = b'\x02\x00\x00\x01\x10\x01\x00\x00'
             trunc_sof3 = b'\xff\xd8\xff\xc3' + struct.pack('>H', 12) + sof3[:10] + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos + b'\xff\xd9'
             trunc_buf = bytearray(200 + len(trunc_sof3))
             trunc_buf[:200] = buf[:200]
@@ -1261,11 +1297,26 @@ Add-Content "$PSScriptRoot/calls" $Id
             bad_lj92.write_bytes(trunc_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(bad_lj92, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)
-            lj92_hdr = b'\xff\xd8\xff\xc3' + struct.pack('>H', 2 + len(sof3)) + sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(sos)) + sos
             big_buf[200:200 + len(lj92_hdr)] = lj92_hdr
             big_buf[200 + big_cnt - 2:200 + big_cnt] = b'\xff\xd9'
             big_dng.write_bytes(big_buf)
             self.assertEqual(len(read_tags(big_dng, expected_compression=7, expected_width=1920, expected_height=1536, expected_bps=16)), 3)
+            # Real liblj92 dng.c layout: (2W, H/2, comps=1, Ss=6)
+            lj_dng = root / 'lj92_real_1808x2268.dng'
+            lj_dht = b'\x00\x01' + b'\x00' * 15 + b'\x00'
+            lj_sof3 = struct.pack('>BHHBBBB', 16, 1134, 3616, 1, 0, 0x11, 0)
+            lj_sos = b'\x01\x00\x00\x06\x00\x00'
+            lj_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(lj_dht)) + lj_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(lj_sof3)) + lj_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(lj_sos)) + lj_sos
+            lj_cnt = len(lj_hdr) + (3616 * 1134 // 8) + 2
+            lj_buf = bytearray(200 + lj_cnt)
+            lj_buf[:200] = buf[:200]
+            struct.pack_into('<I', lj_buf, 10 + 8, 1808)
+            struct.pack_into('<I', lj_buf, 10 + 12 * 1 + 8, 2268)
+            struct.pack_into('<I', lj_buf, 10 + 12 * 5 + 8, lj_cnt)
+            lj_buf[200:200 + len(lj_hdr)] = lj_hdr
+            lj_buf[200 + lj_cnt - 2:200 + lj_cnt] = b'\xff\xd9'
+            lj_dng.write_bytes(lj_buf)
+            self.assertEqual(len(read_tags(lj_dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)), 3)
             dup_dng = root / 'dup_width.dng'
             dup_entries = [(256, 4, 1, 1), (256, 4, 1, 1920), (257, 4, 1, 1536), (258, 3, 1, 16), (259, 3, 1, 7),
                            (273, 4, 1, 220), (279, 4, 1, big_cnt), (50718, 5, 2, 132), (50728, 5, 3, 148), (50730, 10, 1, 172)]
@@ -1295,7 +1346,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 verify_export(log, dict(pins, **{'MLVApp.exe': '0' * 64}))
             # 5. SOF3 precision=0 and missing DNG files on disk rejected
             p0_buf = bytearray(big_buf)
-            p0_buf[206] = 0
+            p0_buf[200 + lj92_hdr.index(b'\xff\xc3') + 4] = 0
             p0_dng = root / 'p0_lj92.dng'
             p0_dng.write_bytes(p0_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
@@ -1334,14 +1385,33 @@ Add-Content "$PSScriptRoot/calls" $Id
                          '50728': list(short_neutral(i, mode))}
                         for i in range(16)
                     ] if mode in ('saved', 'resume', 'fresh') else []
+                    mode_tag = 'resume' if mode in ('resume', 'fresh') else mode
+                    if mode in ('saved', 'resume', 'fresh'):
+                        row_hashes = [hashlib.sha256(f'{method}:{codec}:saved:0'.encode()).hexdigest()] + [
+                            hashlib.sha256(f'{method}:{codec}:{mode_tag}:{i}'.encode()).hexdigest() for i in range(1, 16)]
+                    elif mode in ('sampled', 'invalid'):
+                        row_hashes = [hashlib.sha256(f'{method}:{codec}:sampled:{i}'.encode()).hexdigest() for i in range(16)]
+                    else:
+                        row_hashes = [hashlib.sha256(f'{method}:{codec}:off:{i}'.encode()).hexdigest() for i in range(16)]
                     fx_rows.append(dict(
                         name=tname, seconds=1.0,
                         profile=gate.digest(fx_dir / (tname + '.json')),
                         log=gate.digest(fx_dir / (tname + '.log')),
                         sidecar=gate.digest(fx_dir / (tname + '.marxml')),
-                        levels=f' la={int(mode != "off")} dyn=1', tags=fx_tags, hashes=[HEX] * 16))
+                        levels=f' la={int(mode != "off")} dyn=1', tags=fx_tags, hashes=row_hashes))
             gate.publish(fx_dir / 'matrix.json', dict(
                 identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
                 rows=fx_rows))
-            with self.assertRaisesRegex(ValueError, 'files'):
+            gate.fixture(fx_dir, fx_binding)
+            for row in fx_rows:
+                inp = fx_dir / row['name'] / 'input'
+                inp.mkdir(parents=True)
+                junk = (b'JUNK_' + row['name'].encode('utf-8'))
+                row['hashes'] = [hashlib.sha256(junk + bytes([i])).hexdigest() for i in range(16)]
+                for i in range(16):
+                    (inp / f'{i:02d}.dng').write_bytes(junk + bytes([i]))
+            gate.publish(fx_dir / 'matrix.json', dict(
+                identity=dict(source=SHA, exe=HEX, dll=HEX, clip=gate.CLIP_HASH, host='BACHELOR'),
+                rows=fx_rows))
+            with self.assertRaisesRegex(ValueError, 'DNG byte order or header'):
                 gate.fixture(fx_dir, fx_binding)
