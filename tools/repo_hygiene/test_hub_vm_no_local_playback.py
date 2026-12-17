@@ -4804,7 +4804,7 @@ class HereStatusAndNegatedComplementTests(unittest.TestCase):
          "mut-fp2r6-a1-delimiter-run"),
         ("H1 a paragraph break keeps an open quotation's marks", " -and -not (Test-LintQuoteOpen -State $quote)) { $quote = New-LintQuoteState }",
          ") { $quote = New-LintQuoteState }", "mut-fp2r6f1-a2-paragraph-carry"),
-        ("H1 every Unicode quotation mark counts", "$cat -eq 'InitialQuotePunctuation' -or", "", "mut-fp2r6f1-a2-quote-category"),
+        ("H1 every Unicode quotation mark counts", "\\p{Ps}\\p{Pe}\\p{Pi}\\p{Pf}", "\\p{Ps}\\p{Pe}\\p{Pf}", "mut-fp2r6f1-a2-quote-category"),
         ("H1 the only launch verb of the whole real sentence", "($j -gt $first -and $items[$j].RealStart)", "($j -gt $first)",
          "mut-fp2r6-a2-real-sentence-continues"),
         ("H1 the sentence's launch verbs are read over one-space white space", "($sentenceText.ToString() -replace '\\s+', ' ')",

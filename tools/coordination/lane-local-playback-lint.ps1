@@ -388,18 +388,16 @@ function Step-LintQuoteRun {
 
 function Update-LintQuoteState {
     param([object]$State, [string]$Text)
-    $i = 0
-    while ($i -lt $Text.Length) {
+    # Marks: the ASCII quotes and backtick and EVERY Unicode opening / closing / initial-quote / final-quote punctuation (brackets, curly and
+    # low-9 quotes, guillemets, CJK corner brackets), a closed set by category; an apostrophe between two letters is taken back below.
+    # FP-2 r6 fix 2 (1 MB bound, PromptLintTests): ONE regex finds each RUN of one such mark (the backreference repeats the same character),
+    # so only the marks are visited, never every character in a PowerShell loop (a per-character category read cost 3x the r6 fix 1 scan).
+    foreach ($mk in (Get-LintRegex '(["`''\p{Ps}\p{Pe}\p{Pi}\p{Pf}])\1*').Matches($Text)) {
+        $i = $mk.Index
         $ch = $Text[$i]
-        # the run of this same character that starts at $i (one forward step per character: the scan stays linear)
-        $j = $i + 1
-        while ($j -lt $Text.Length -and $Text[$j] -eq $ch) { $j++ }
-        $run = $j - $i
-        # Marks: the ASCII quotes and backtick and EVERY Unicode opening / closing / initial-quote / final-quote punctuation (brackets,
-        # curly and low-9 quotes, guillemets, CJK corner brackets), a closed set by category; an apostrophe between two letters is taken back
-        $cat = [char]::GetUnicodeCategory($ch)
-        if ('"`'''.IndexOf($ch) -ge 0 -or $cat -eq 'OpenPunctuation' -or $cat -eq 'ClosePunctuation' -or $cat -eq 'InitialQuotePunctuation' -or
-            $cat -eq 'FinalQuotePunctuation') { $State.Marks += $run }
+        $run = $mk.Length
+        $j = $i + $run
+        $State.Marks += $run
         switch ([int]$ch) {
             0x22 { $State.Dq += $run; $State.DqRun = Step-LintQuoteRun -Open $State.DqRun -Run $run }
             0x60 { $State.Bt += $run; $State.BtRun = Step-LintQuoteRun -Open $State.BtRun -Run $run }
@@ -422,7 +420,6 @@ function Update-LintQuoteState {
                 }
             }
         }
-        $i = $j
     }
 }
 
