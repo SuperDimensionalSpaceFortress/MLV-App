@@ -29,7 +29,8 @@ function Initialize-VenueLegSpecNative {
     # r9 (adversary 1da91301 A3): the type is keyed on the SOURCE below, never on its name. A process that compiled another build of VenueLegSpecNative (a host that imported
     # an older copy of this module first) kept that build, and this module's calls (nine-argument ReadWithin, the census) threw or ran its timing. The source is compiled
     # inside a namespace named by its own sha256, so this module only ever reads through the type compiled from these bytes; $script:VenueLegSpecNativeType holds it
-    # (Get-VenueLegSpecNativeType answers it), and the process-wide AppDomain slot 'MLV.VenueLegSpecNative' carries it to a body lifted alone (the lease batch's reader).
+    # (Get-VenueLegSpecNativeType answers it). r10 (adversary 48f3d56a A2): no process-wide slot carries it (another runspace's import of another build replaced one);
+    # a body lifted alone (the lease batch's reader) takes the type from its own session (Invoke-VenueLeaseBatch.ps1 Read-SpecBytesWithin).
     if ($null -ne $script:VenueLegSpecNativeType) { return }
     $venueLegSpecNativeSource = @'
 using System;
@@ -168,15 +169,15 @@ public static class VenueLegSpecNative {
             int left;
             if (System.Threading.Monitor.TryEnter(gate)) {
                 try {
-                    if (expired || abandoned) { return 0; }
+                    if (Latched()) { return 0; }
                     left = Judge(out wall);
-                    if (abandoned) { return 0; }
+                    if (Latched()) { return 0; }   // r10 (48f3d56a A1 sibling): a give-up latched meanwhile, flag written or not
                     if (left <= 0) { Latch(wall); expired = true; }
                     if (left > 0) { PauseAfterLiveJudgement(); }
                     return left;
                 } finally { System.Threading.Monitor.Exit(gate); }
             }
-            if (expired || abandoned) { return 0; }
+            if (Latched()) { return 0; }
             left = Judge(out wall);
             if (left <= 0) { Latch(wall); PauseAfterGiveUpLatch(); abandoned = true; }
             if (left > 0) { PauseAfterLiveJudgement(); }
@@ -195,7 +196,10 @@ public static class VenueLegSpecNative {
         // no end was latched meanwhile: Over() and WaitFor read the sticky flags again AFTER the judgement, and that read is the last step before the worker's next I/O
         // call (an open, a buffer read, a listing step, an identity query: every one goes through Check). What stays is the time between that read and the system call
         // itself, which no check in this process can close; the caller never takes an answer from a worker it gave up on.
-        bool Latched() { return expired || abandoned; }
+        // r10 (adversary 48f3d56a A1): the latch itself is read, not only the flags: a give-up publishes `first` by compare-and-swap BEFORE it writes its flag, so a
+        // worker resumed between the two saw both flags false and opened the spec after the end was latched. `first` is set only when an end was seen (Latch), never
+        // cleared, so it is the earliest sticky sign of an end.
+        bool Latched() { return expired || abandoned || System.Threading.Volatile.Read(ref first) != 0; }
         // r9 (adversary 1da91301 A1): offline test seam only, 0 in production: the next LIVE judgement on a pool thread (a read's or a census's worker) pauses this long
         // after its last give-up check and before it answers, once, so test_venue_chain_runner.py can deschedule a worker exactly where the adversary did
         static void PauseAfterLiveJudgement() {
@@ -205,7 +209,7 @@ public static class VenueLegSpecNative {
             }
         }
         public bool Over() {
-            if (expired || abandoned) { return true; }
+            if (Latched()) { return true; }
             if (JudgeAndLatch() <= 0) { return true; }
             return Latched();   // r9 (1da91301 A1): a give-up that landed while the live judgement ran (or while its worker was descheduled after it) is over
         }
@@ -216,7 +220,7 @@ public static class VenueLegSpecNative {
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                if (expired || abandoned) { return false; }
+                if (Latched()) { return false; }
                 int left = JudgeAndLatch();
                 if (left <= 0 || Latched()) { return false; }   // r9 (1da91301 A1): the same re-read after a live judgement as Over()
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
@@ -490,7 +494,6 @@ public static class VenueLegSpecNative {
         $t = [type]"$ns.VenueLegSpecNative"
     }
     $script:VenueLegSpecNativeType = $t
-    [AppDomain]::CurrentDomain.SetData('MLV.VenueLegSpecNative', $t)
 }
 
 function Get-VenueLegSpecNativeType {

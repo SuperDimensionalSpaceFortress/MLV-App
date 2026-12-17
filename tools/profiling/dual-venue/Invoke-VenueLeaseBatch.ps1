@@ -294,6 +294,9 @@ Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecki
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueChain.ps1 (the bounded spec read and the leg's own refusals: Read-SpecBytesWithin, Get-BytesSha256,
 # Get-LegSpecRefusal and Get-ScalarLegShapeRefusal below call it; the claim-guard worker imports it too)
 Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r10 (adversary 48f3d56a A2): the native type THIS batch's module compiled from its own source, kept in this session and handed to
+# the claim-guard worker by value ($vars), so Read-SpecBytesWithin never reads through a type another runspace's import of another build published process-wide
+$script:VenueLegSpecNativeType = Get-VenueLegSpecNativeType
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2): the bounded child's job type compiles on a background runspace from here, long before the first leg (non-blocking).
 # r2: after the DualVenueRunner import, so the warm-up holds that module (its Start-DvGitInJob starts each leg suspended in its job) instead of importing a second copy.
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
@@ -1106,7 +1109,8 @@ function Invoke-InputGuard {
         stagedBuildProbe = $stagedBuildProbe; artifactProbe = $artifactProbe; RunDir = $RunDir; Venue = $Venue; ClaimDir = $ClaimDir; here = $here; ClaimDirPath = $script:ClaimDirPath
         RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
         SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
-        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns }
+        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns
+        VenueLegSpecNativeType = $script:VenueLegSpecNativeType }   # r10 (adversary 48f3d56a A2): the batch's own native type, by value
     $ps = $null; $abandoned = $false
     try {
         $iss = [initialsessionstate]::CreateDefault()
@@ -1605,12 +1609,14 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the reader is VenueLegSpecPreflight.psm1's (Read-VenueLegSpecBytesWithin, the one Invoke-VenueChain.ps1 reads its plan through). This body
     # calls its process-wide native type directly, because the claim-guard worker receives this function's body by name ($script:GuardWorkerFunctions) and imports no module on the
     # scalar routes; the module compiled the type at import, in this process.
-    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r9 (adversary 1da91301 A3): the type is found through the process-wide slot the module sets when it compiles its OWN
-    # source (Initialize-VenueLegSpecNative), never by a type name another build of the module may have taken first in this process
-    $native = [AppDomain]::CurrentDomain.GetData('MLV.VenueLegSpecNative')
-    if ($null -eq $native) {   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
-        Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global
-        $native = [AppDomain]::CurrentDomain.GetData('MLV.VenueLegSpecNative')
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r9 (adversary 1da91301 A3): the type is the one the module compiled from its OWN source, never one found by a type
+    # name another build of the module may have taken first in this process. r10 (adversary 48f3d56a A2): and it comes from THIS session, never a process-wide slot
+    # another runspace's import could replace: the batch's own $VenueLegSpecNativeType (the claim-guard worker receives it by value in its $vars), else this session's
+    # Get-VenueLegSpecNativeType (an offline probe that imported the module), else the module beside VenueChain.psm1, imported here (a body lifted alone)
+    $native = Get-Variable -Name VenueLegSpecNativeType -ValueOnly -ErrorAction Ignore
+    if ($native -isnot [type]) {
+        if (-not (Get-Command Get-VenueLegSpecNativeType -ErrorAction Ignore)) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }
+        $native = Get-VenueLegSpecNativeType
     }
     # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
     if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }

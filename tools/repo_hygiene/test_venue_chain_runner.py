@@ -1427,7 +1427,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         wait_for = bound[bound.index("public bool WaitFor("):]
         # r8 (adversary b1654656 A4, 7a343f58 A5, d91632bc A1): the slice's bound is judged (both clocks, one reading each) and latched before every slice, the gate
         # taken for at most one slice (JudgeAndLatch)
-        self.assertRegex(wait_for, r"while \(true\) \{\s*if \(expired \|\| abandoned\) \{ return false; \}\s*int left = JudgeAndLatch\(\);\s*"
+        # (r10, adversary 48f3d56a A1: every "already over" read is Latched(), which reads the latch as well as the flags)
+        self.assertRegex(wait_for, r"while \(true\) \{\s*if \(Latched\(\)\) \{ return false; \}\s*int left = JudgeAndLatch\(\);\s*"
                                    r"if \(left <= 0 \|\| Latched\(\)\) \{ return false; \}[^\n]*\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
         # (r9, adversary 1da91301 A1: a live judgement counts only when no end was latched meanwhile, the same re-read as Over())
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
@@ -1487,12 +1488,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         # the wall end is recorded only when ITS remainder is spent (BoundLeftMs, swept by test_vpgvp1_r8_b1654656_a4_7a343f58_a5_...); still sticky
         # r8 (d91632bc A1): the gate is taken for at most one wait slice; a judge that cannot take it gives up without it (abandoned, as sticky as expired)
         # r9 (1da91301 A1): a live judgement is answered only when no end was latched meanwhile (the sticky flags read again after it); both ends latch through Latch()
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired \|\| abandoned\) \{ return true; \}\s*if \(JudgeAndLatch\(\) <= 0\) \{ return true; \}\s*return Latched\(\);")
+        # r10 (48f3d56a A1): Latched() reads the latch (first) too, and every "already over" read goes through it
+        self.assertRegex(bound, r"bool Latched\(\) \{ return expired \|\| abandoned \|\| System\.Threading\.Volatile\.Read\(ref first\) != 0; \}")
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(Latched\(\)\) \{ return true; \}\s*if \(JudgeAndLatch\(\) <= 0\) \{ return true; \}\s*return Latched\(\);")
         latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
         # (f8a4916f A1, A2, same round: the gate is only tried, and a give-up is checked before and after the judgement)
-        self.assertRegex(latch, r"if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
-                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
-        self.assertRegex(latch, r"if \(left <= 0\) \{ Latch\(wall\); abandoned = true; \}")
+        self.assertRegex(latch, r"if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*if \(Latched\(\)\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
+                                r"if \(Latched\(\)\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
+        self.assertRegex(latch, r"if \(left <= 0\) \{ Latch\(wall\); PauseAfterGiveUpLatch\(\); abandoned = true; \}")
+        self.assertNotIn("expired || abandoned)", bound.replace("return expired || abandoned ||", ""), "a flag-only 'already over' read remains")
         self.assertNotIn("lock (gate)", bound, "an unbounded lock on the gate remains")
         self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 1, "the bound reads the wall clock in one place (Judge)")
 
@@ -2543,7 +2547,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         # (d91632bc A1, same round: the gate is taken by Monitor.TryEnter for at most one wait slice, in JudgeAndLatch, which Over() and WaitFor both go through)
         over = bound[bound.index("int JudgeAndLatch() {"):bound.index("public void Check(")]
         self.assertRegex(over, r"^int JudgeAndLatch\(\) \{\s*bool wall;\s*int left;\s*if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*"
-                               r"if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);", "the judgement reads a clock outside the latch")
+                               r"if \(Latched\(\)\) \{ return 0; \}\s*left = Judge\(out wall\);", "the judgement reads a clock outside the latch")
         self.assertNotIn("Past(", over)
         wait_for = bound[bound.index("public bool WaitFor("):]
         self.assertIn("int left = JudgeAndLatch();", wait_for)
@@ -2562,8 +2566,9 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
         self.assertIn("System.Threading.Monitor.TryEnter(gate)", latch)
         self.assertNotRegex(bound, r"TryEnter\(gate,", "a judge still waits for the gate")
-        self.assertRegex(latch, r"TryEnter\(gate\)\) \{\s*try \{\s*if \(expired \|\| abandoned\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
-                                r"if \(abandoned\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
+        # (r10, 48f3d56a A1: both give-up checks read Latched(), the latch as well as the flags)
+        self.assertRegex(latch, r"TryEnter\(gate\)\) \{\s*try \{\s*if \(Latched\(\)\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
+                                r"if \(Latched\(\)\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
 
     def test_vpgvp1_r8_d91632bc_a1_a_worker_paused_inside_the_gate_never_holds_the_caller(self) -> None:
         """adversary pass d91632bc A1 (introduced by r8's lock): WaitFor took the gate with an unbounded lock, so a worker paused INSIDE its judgement (holding the gate)
