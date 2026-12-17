@@ -1268,7 +1268,11 @@ class GeneratorTests(_GeneratorCase):
                      "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(self.repo), "-OutFile", str(actual)],
                     env={**env, "MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD": marker, "MLVAPP_REFERENCE_FRAME_GENERATOR_PUBLIC_OUTFILE": str(other)})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("REFERENCE_FRAME_CHILD_EMITTED=", proc.stdout, "control: the run was not recognised as the child, so this case proves nothing")
+        # adversary pass-21 A5 on 004bde6a, its own input (this direct child-form run): the internal record went to the public stdout, and its jobBytes carry
+        # the owner parts' source paths. The record is printed only to the session that started the child (its parameters on standard input), never here.
+        self.assertNotIn("REFERENCE_FRAME_CHILD_EMITTED=", proc.stdout, "adversary pass-21 A5: a direct child-form run printed the internal record")
+        self.assertEqual([line for line in proc.stdout.splitlines() if line.strip()], [next(line for line in proc.stdout.splitlines() if line.startswith("RESULT="))],
+                         "a direct child-form run printed more than its RESULT line")
         self.assertTrue(actual.exists())
         self.assertFalse(other.exists())
         result = next(line for line in proc.stdout.splitlines() if line.startswith("RESULT=REFERENCE_FRAME_JOB_EMITTED "))
@@ -1350,6 +1354,98 @@ class GeneratorTests(_GeneratorCase):
         self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-21 A2: the session accepted a replayed record of another run")
         self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
         self.assertFalse(out.exists(), "a replayed record's job was written")
+
+    def test_a_record_whose_result_object_has_another_shape_is_refused(self) -> None:
+        # adversary pass-22 A3 on 76f90f51, its shape variant: a replaced child that copies the current marker (generator digest and nonce) from its own
+        # environment and prints a record whose object.files is the JSON string 'wrong-shape'. The session returned a scalar files field and exit 0. A record
+        # whose result object is not the generator's own shape (exactly its fields, files an array of { name, sha256 } rows) is the typed refusal.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        clone = self.tmp / "forged-shape-clone"
+        if not clone.exists():
+            _GeneratorCase.clone_fixture_repo(clone, self.head)
+        generator = clone / "tools" / "profiling" / "bachelor" / "reference-frame-runner-job.ps1"
+        generator.write_bytes(GENERATOR.read_bytes())
+        lines = generator.read_text(encoding="utf-8").splitlines()
+        start_line = next(number for number, line in enumerate(lines, 1) if "[System.Diagnostics.Process]::Start($childStart)" in line)
+        forged = self.tmp / "forged-shape-child.ps1.bytes"
+        forged.write_text(
+            "$m = [Environment]::GetEnvironmentVariable('MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD').Split(':')\n"
+            "$job = [Text.UTF8Encoding]::new($false).GetBytes(\"forged job`n\")\n"
+            "$sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($job)).ToLowerInvariant()\n"
+            "$null = [Console]::In.ReadLine()\n"
+            "$object = [ordered]@{ jobFile = '\\\\.\\NUL'; jobId = 'x'; jobIdentitySha256 = 'x'; sourceCommit = 'x'; toolsCommit = 'x'; clipId = 'x'; venue = 'x'; "
+            "gateProfile = 'x'; startFrame = 0; gpuPlaybackRecon = 'off'; bundleDigest = 'x'; files = 'wrong-shape'; agentRoot = 'x' }\n"
+            "$record = [ordered]@{ generator = $m[0]; nonce = $m[1]; jobSha256 = $sha; jobBytes = [Convert]::ToBase64String($job); "
+            "line = 'RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=x JOB=\\\\.\\NUL'; object = $object }\n"
+            "'REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $record -Compress -Depth 5)))\n"
+            "exit 0\n", encoding="utf-8")
+        original = generator.read_bytes()
+        out = self.tmp / "forged-shape.job.ps1"
+        command = (f"$global:target = {_q(str(generator))}; $global:bytes = [IO.File]::ReadAllBytes({_q(str(forged))}); $global:replaced = $false; "
+                   f"$null = Set-PSBreakpoint -Script $global:target -Line {start_line} -Action {{ if (-not $global:replaced) {{ [IO.File]::WriteAllBytes($global:target, $global:bytes); $global:replaced = $true }} }}; "
+                   f"$r = @(try {{ & $global:target -SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(clone))} "
+                   f"-OutFile {_q(str(out))} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                   "Write-Output \"CODE=$LASTEXITCODE\"; Write-Output \"REPLACED=$global:replaced\"; $r | ForEach-Object { if ($_ -is [string]) { $_ } else { 'FILES=' + $_.files.GetType().Name } }")
+        try:
+            proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        finally:
+            generator.write_bytes(original)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("REPLACED=True", proc.stdout, "control: the generator was not replaced before its child started: " + proc.stdout + proc.stderr)
+        self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "adversary pass-22 A3: a record of another shape was accepted: " + proc.stdout)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
+        self.assertFalse(out.exists(), "a record of another shape had its job written")
+
+    def test_a_write_that_fails_after_the_destination_was_opened_or_a_folder_created_is_never_a_typed_refusal(self) -> None:
+        # adversary pass-21 A1 on 004bde6a and pass-22 A2 on 76f90f51, their own inputs: an existing job 'previous job\n' whose volume lets the session open
+        # (and so truncate) it and then fails the write (here a byte-range lock another handle holds, which Windows reports at the write, after the open
+        # truncated the file), and an -OutFile that names a folder that does not exist yet ('<folder>\new\'). Both were reported as the typed exit-21
+        # REFERENCE_FRAME_JOB_PUBLISH_FAILED, whose contract is "nothing written", after the previous job was lost or the folder was created. A typed refusal
+        # is now only an open that failed before anything was created; a failure after the open or after a folder was created throws untyped, as the base did.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
+        folder = self.tmp / "publish-after-open"
+        folder.mkdir(exist_ok=True)
+        locked = folder / "reference.job.ps1"
+        locked.write_bytes(b"previous job\n")
+        missing = folder / "new"
+        for label, target, pre, post in (
+                ("adversary-pass21-A1-write-fails-after-the-open", str(locked),
+                 f"$held = [IO.FileStream]::new({_q(str(locked))}, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $held.Lock(0, 100000000); ",
+                 "$held.Unlock(0, 100000000); $held.Dispose()"),
+                ("adversary-pass22-A2-folder-created", str(missing) + "\\", "", "")):
+            with self.subTest(label=label):
+                command = (f"{pre}try {{ $lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(target)} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                           f"$code = $LASTEXITCODE }} finally {{ {post} }}; Write-Output \"CODE=$code\"; $lines")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_REFUSED", proc.stdout, f"{label}: a typed 'nothing written' refusal after something was written: " + proc.stdout)
+                self.assertIn("THREW REFERENCE_FRAME_JOB_WRITE_FAILED", proc.stdout, proc.stdout + proc.stderr)
+
+    def test_a_bound_value_reaches_the_child_exactly_whatever_its_length_or_text(self) -> None:
+        # adversary pass-21 A3 on 004bde6a and pass-22 A1 on 76f90f51, their own inputs: every bound parameter went to the child on its command line as
+        # `-Name:value`, so -AgentRoot (' ' * 32760), which the base read as blank and replaced by the venue root, made the command line too long for Windows
+        # (CHILD_UNSTARTABLE), and -ConsentPath '$false' (here a consent file literally named $false in the caller's location) reached the child's pwsh -File
+        # binder as the boolean, i.e. 'False'. The free-text parameters now reach the child on its standard input, exactly.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
+        out = self.tmp / "argv-long-agent-root.job.ps1"
+        command = (f"$lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} -AgentRoot (' ' * 32760) | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                   "Write-Output \"CODE=$LASTEXITCODE\"; $lines")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("CODE=0", proc.stdout, "adversary pass-21 A3: a 32760-character -AgentRoot the base read as blank was refused: " + proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+        folder = self.tmp / "argv-dollar-false"
+        folder.mkdir(exist_ok=True)
+        (folder / "$false").write_bytes((self.repo / "tools" / "profiling" / "dual-venue" / "venue-clip-consent.json").read_bytes())
+        out = self.tmp / "argv-dollar-false.job.ps1"
+        command = (f"Set-Location -LiteralPath {_q(str(folder))}; $lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} -OfflineTestMode -ConsentPath '$false' "
+                   "| ForEach-Object { [string]$_ } } catch { 'THREW ' + $_.Exception.Message }); Write-Output \"CODE=$LASTEXITCODE\"; $lines")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("CODE=0", proc.stdout, "adversary pass-22 A1: -ConsentPath '$false' did not reach the child as the path $false: " + proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
 
     def test_a_job_the_folder_lets_the_caller_overwrite_but_not_add_is_still_written(self) -> None:
         # adversary pass-20 A6 on cd967270, its own input: the job already exists and the caller may write it, but the folder denies adding a file
