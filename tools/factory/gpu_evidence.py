@@ -1,5 +1,7 @@
 """Plan exact-revision GPU bench cards, check evidence and route retry/repair work."""
 import argparse
+import contextlib
+import ctypes
 from datetime import datetime
 import hashlib
 import json
@@ -701,19 +703,36 @@ def plan_for(sha, paths, host, attempt=1):
     return dict(source=sha, host=host, attempt=attempt, cases=affected(paths))
 
 
+@contextlib.contextmanager
+def _pin_directory(directory):
+    """Hold a non-share-delete handle on Windows so directory/ancestors cannot be renamed to junctions."""
+    if os.name != 'nt':
+        yield
+        return
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    handle = k32.CreateFileW(str(directory), 0x80, 3, None, 3, 0x02200000, None)
+    invalid = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+    if not handle or handle == invalid:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(handle))
+
+
 def publish(path, value, root=None):
     check_root = root if root is not None else path.parent
     _reject_reparse_point(check_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _reject_reparse_point(check_root, path)
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    _reject_reparse_point(check_root, tmp)
-    if tmp.exists() or tmp.is_symlink():
-        tmp.unlink()
-    with tmp.open('xb') as stream:
-        stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
-    _reject_reparse_point(check_root, path)
-    os.replace(tmp, path)
+    with _pin_directory(path.parent):
+        _reject_reparse_point(check_root, path)
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        _reject_reparse_point(check_root, tmp)
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        with tmp.open('xb') as stream:
+            stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
+        os.replace(tmp, path)
 
 
 def scan(state, repo, before, head):
