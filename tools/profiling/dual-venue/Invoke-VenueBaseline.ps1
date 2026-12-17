@@ -272,6 +272,15 @@ if ($WhatIf) {
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 $script:RunDirResolved = $RunDir
+# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (the chain's PR #1000 pass-7 A10, this script's sibling): each chain's transcript (<RunDir>\chain-<backend>.out.txt) is written AFTER that
+# chain ran, by a throwing WriteAllText, so a directory (or link or device) at that name lost every row and BASELINE_RESULT once the chain had run. It is refused here, before any
+# child or venue read: absent or a regular file only.
+foreach ($b in $StandardBackends) {
+    $tp = Join-Path $RunDir "chain-$b.out.txt"
+    $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch { 'unreadable' }
+    $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
+    if ($tk) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$tp kind=$tk (a chain transcript name in -RunDir is not a regular file; no chain is started)" }
+}
 $hubStart = Get-HubLoad
 Out-Line "BASELINE_START venue=$Venue sourceCommit=$commit runDir=$RunDir deadlineUtc=$($deadline.ToString('o')) hubLoadStart=$($hubStart | ConvertTo-Json -Compress)"
 

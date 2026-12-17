@@ -736,6 +736,60 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("quiet-01-fx-a-spec-pre-claim.out.txt", r.stdout + r.stderr)
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (PR #1000 pass-7 A10)
+    def assert_transcript_refused(self, r: subprocess.CompletedProcess, rd: Path, leaf: str, legs: int) -> dict:
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("could not be written", r.stdout + r.stderr, "an unhandled throw, not the typed refusal")
+        res = chain_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["failed"], res["notRun"]), (2, "TRANSCRIPT_PATH_REFUSED", 0, 0, legs), res)
+        self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "TRANSCRIPT_PATH_REFUSED")] * legs, res)
+        self.assertTrue(all(leaf in l["reason"] and "kind=directory" in l["reason"] for l in res["legs"]), res)
+        self.assertTrue(any(re.search(r" TRANSCRIPT_PATH_REFUSED path=.*" + re.escape(leaf) + " kind=directory", l) for l in r.stdout.splitlines()), r.stdout)
+        self.assertTrue((rd / leaf).is_dir(), "the squatting directory was touched")
+        self.assertEqual(self.leg_calls(), [], "a leg child launched")
+        return res
+
+    def test_tdr1_a_transcript_name_that_is_a_directory_is_refused_before_any_probe_with_a_chain_result(self) -> None:
+        """PR #1000 pass-7 A10: an empty DIRECTORY at a transcript name passed the census (a matching directory is walked and cleared) and opening it then threw: no verdict,
+        no CHAIN_RESULT. Every transcript name the chain opens (both probe phases and the leg's own, of every planned leg) is judged before any probe, claim or leg: a name that
+        is anything but absent or a regular file is one typed TRANSCRIPT_PATH_REFUSED, every leg NOT_RUN, exit 2, and the CHAIN_RESULT line."""
+        for leaf in ("quiet-01-fx-a-spec-pre-claim.out.txt", "quiet-01-fx-a-spec-under-claim.out.txt", "leg-01-fx-a-spec.out.txt", "quiet-02-fx-b-spec-pre-claim.out.txt",
+                     "leg-02-fx-b-spec.out.txt"):
+            with self.subTest(leaf):
+                self.setUp()
+                rd = self.case / "lane-tdr1"
+                (rd / leaf).mkdir(parents=True)
+                r = self.run_chain(rd, self.specs[:2], "-NoSupplementary")
+                self.assert_transcript_refused(r, rd, leaf, 2)
+                self.assertEqual(self.quiet_calls(), [], "a quiet probe started before the transcript names were judged\n" + r.stdout + r.stderr)
+                self.assertFalse(self.claim_path.exists(), "a claim was left behind")
+                self.assertTrue(chain_result("\n".join(self.chain_log(rd))), "the chain log carries no CHAIN_RESULT")
+
+    def test_tdr1_sibling_a_chainlog_that_is_a_directory_is_the_same_typed_refusal_on_stdout(self) -> None:
+        """The sibling -ChainLog (default <RunDir>\\chain.log): a directory there threw at CHAIN_START's own append, exit 1 and no CHAIN_RESULT anywhere. It is the same refusal
+        before any probe, and the lines and CHAIN_RESULT go to stdout only."""
+        rd = self.case / "lane-tdr1-chainlog"
+        (rd / "chain.log").mkdir(parents=True)
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
+        self.assert_transcript_refused(r, rd, "chain.log", 1)
+        self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
+        self.assertFalse(self.claim_path.exists())
+        self.assertEqual(list((rd / "chain.log").iterdir()), [], "something was written inside the squatting directory")
+
+    def test_tdr1_a_transcript_directory_made_after_the_preflight_is_a_typed_stop_never_a_throw(self) -> None:
+        """The same class at run time: a directory made at the under-claim transcript name AFTER the preflight (here: by the pre-claim probe) fails the open before the child.
+        That is the typed TRANSCRIPT_PATH_REFUSED stop (the claim released, exit 2, CHAIN_RESULT), never an unhandled throw."""
+        rd = self.case / "lane-tdr1-late"
+        leaf = "quiet-01-fx-a-spec-under-claim.out.txt"
+        wrap = self.case / "late-dir-quiet.ps1"
+        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap)
+        res = self.assert_transcript_refused(r, rd, leaf, 1)
+        self.assertEqual(res["legs"][0].get("phase"), "under-claim", res)
+        self.assertEqual(len(self.quiet_calls()), 1, "only the pre-claim probe may have run\n" + r.stdout + r.stderr)
+        self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
         FileShare.Read during the probe made the second open fail and threw the observed verdict away. The handle is now held across the probe, as the base's redirect held it."""
@@ -2550,6 +2604,33 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertTrue(all("maxWait=0" in c and "adm=120" in c for c in um_probes), um_probes)
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
         self.assertFalse((self.claims / "bachelor.claim.json").exists())
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (PR #1000 pass-7 A10, the supplementary siblings)
+    def test_tdr1_a_supplementary_transcript_name_that_is_a_directory_is_refused_before_any_probe(self) -> None:
+        """The supplementary transcripts are the same class: the ultra-magnus probe's (quiet-<leg>-um-suppl-<trigger>.out.txt, opened before that probe as the Bachelor ones are)
+        and the supplementary leg's (leg-<leg>-ultra-magnus-supplementary.out.txt). A directory at either, for a leg that can be offered there, is refused with the plan: no probe on
+        either venue, no claim, no leg, every leg NOT_RUN TRANSCRIPT_PATH_REFUSED, exit 2 and CHAIN_RESULT. With -NoSupplementary those names are never opened and refuse nothing."""
+        for leaf in ("quiet-01-sp-a-spec-um-suppl-after-leg.out.txt", "quiet-01-sp-a-spec-um-suppl-held.out.txt", "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt"):
+            with self.subTest(leaf):
+                self.setUp()
+                rd = self.case / "lane-tdr1-supp"
+                (rd / leaf).mkdir(parents=True)
+                r = self.run_chain(rd, [self.specs[0]])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["stopReason"], [(l["status"], l["verdict"]) for l in res["legs"]], res["supplementary"]),
+                                 ("TRANSCRIPT_PATH_REFUSED", [("NOT_RUN", "TRANSCRIPT_PATH_REFUSED")], []), res)
+                self.assertIn(leaf, res["legs"][0]["reason"])
+                self.assertEqual((self.quiet_calls(), self.starts()), ([], []), r.stdout + r.stderr)
+                self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+                self.assertFalse((self.claims / "bachelor.claim.json").exists())
+        with self.subTest("-NoSupplementary"):
+            self.setUp()
+            rd = self.case / "lane-tdr1-nosupp"
+            (rd / "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt").mkdir(parents=True)
+            r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
 
     # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A4)
     def test_efvls_r3_a5_supplementary_eligibility_is_judged_from_the_planned_bytes(self) -> None:

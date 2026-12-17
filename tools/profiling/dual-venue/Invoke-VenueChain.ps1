@@ -33,6 +33,9 @@
 #      (30) on at least -MinWindowProbes probes and a later hour within -WindowHorizonHours is at or above it, the chain waits (unclaimed) for that hour.
 #   5. LOG. -ChainLog (default <RunDir>\chain.log): one line per event, UTC stamp first; the last line is CHAIN_RESULT=<json> (also printed on stdout).
 #      The leg's own output goes to <RunDir>\leg-<name>.out.txt, each probe's to <RunDir>\quiet-<name>-<phase>.out.txt, probes append to <RunDir>\gate.log.
+#      VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1: each of those transcript names (and -ChainLog) must be absent or a regular file. One that is a directory, a link or a device is judged
+#      before any probe, claim or leg: `CHAIN_STOP TRANSCRIPT_PATH_REFUSED path=<p> kind=<k>`, every leg NOT_RUN TRANSCRIPT_PATH_REFUSED, exit 2, CHAIN_RESULT (stdout only when
+#      it is -ChainLog); one that turns up later is the same typed stop at its probe, before the child.
 #   6. SUPPLEMENTARY LEGS (VENUE-UM-SUPPLEMENTARY-WHEN-BACHELOR-HELD-1; owner directive 2026-10-18: every playback chain ALSO runs its legs on ultra-magnus when that agent is idle).
 #      Only a -Venue bachelor chain, ON by default, off with -NoSupplementary. The same leg is offered on ultra-magnus (role supplementary) (a) after each Bachelor leg ran, and (b) once a leg
 #      has waited more than -SupplementaryHeldSec (1800), checked each time the wait loop comes round (queue/heat gate that returns GATE_BUSY, claim line) AND once more when a Bachelor pre-claim
@@ -404,6 +407,36 @@ if (-not $planDeadlineHit) {
     }
 }
 
+# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (PR #1000 pass-7 A10): every transcript the chain opens in -RunDir must be absent or a regular file: each planned leg's two probe transcripts
+# and its own, and, for a leg a supplementary offer can take, the ultra-magnus probe's (both triggers) and the supplementary leg's. The census above walks a DIRECTORY at such a
+# name and clears it (it holds no spec), and opening it later threw before any verdict or CHAIN_RESULT (a probe's), or lost the transcript of a leg that ran anyway (a leg's).
+# A name that is a directory, a link or a device, or whose kind cannot be read, is judged HERE, before any probe, claim or leg: every leg NOT_RUN TRANSCRIPT_PATH_REFUSED,
+# exit 2, and the CHAIN_RESULT line. A name made after this check is the same typed stop at the probe's open (Invoke-QuietProbe).
+function Get-TranscriptPathRefusal([string]$Path) {
+    # '' for an absent name or a regular file; else 'path=<p> kind=directory|link|device|unreadable'
+    $a = try { [IO.File]::GetAttributes($Path) } catch [IO.FileNotFoundException] { return '' } catch [IO.DirectoryNotFoundException] { return '' } catch { return "path=$Path kind=unreadable" }
+    if ($a -band [IO.FileAttributes]::Directory) { return "path=$Path kind=directory" }
+    if ($a -band [IO.FileAttributes]::ReparsePoint) { return "path=$Path kind=link" }
+    if ($a -band [IO.FileAttributes]::Device) { return "path=$Path kind=device" }
+    ''
+}
+$transcriptRefusal = ''
+if (-not $planDeadlineHit) {
+    $suppNames = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary)
+    $tNames = foreach ($pe in $plan) {
+        "quiet-$($pe.name)-pre-claim.out.txt"; "quiet-$($pe.name)-under-claim.out.txt"; "leg-$($pe.name).out.txt"
+        if ($suppNames -and -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$pe.spec) -Backend ([string]$pe.backend) -SpecText ([string]$pe.specText))) {
+            "quiet-$($pe.name)-um-suppl-held.out.txt"; "quiet-$($pe.name)-um-suppl-after-leg.out.txt"; "leg-$($pe.name)-ultra-magnus-supplementary.out.txt"
+        }
+    }
+    $tRefused = @($tNames | ForEach-Object { Get-TranscriptPathRefusal (Join-Path $RunDir $_) } | Where-Object { $_ })
+    # (the sibling -ChainLog: a directory there threw at CHAIN_START's own append, before any CHAIN_RESULT. It is the same refusal, and the log is then never written: the
+    # lines and CHAIN_RESULT go to stdout. A link to a file that is no judged spec stays allowed, as the identity guard above already decided.)
+    $clWhy = $(if ($chainLogSafe) { Get-TranscriptPathRefusal $chainLogFs } else { '' })
+    if ($clWhy -and $clWhy -notlike '* kind=link') { $chainLogSafe = $false; $tRefused += $clWhy }
+    $transcriptRefusal = $tRefused -join ', '
+}
+
 function Get-LegSpecRefusalLine([string[]]$StdoutLines, [object]$Leg) {
     # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1: the leg child's own typed refusal of a spec that is not the planned bytes (Invoke-VenueLeg prints these anchored whole-line STDOUT records
     # before anything is generated or submitted), naming THIS leg's planned hash; '' when there is none. A line that merely quotes a token is not one (the #892 r7 A1 rule).
@@ -455,7 +488,13 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     # during the probe cannot fail a second open; a write that still fails is reported on stderr and never replaces the observed verdict.
     $tx = Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys
     if ($tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
-    elseif ($tx.state -cne 'OPEN') { throw "'$out' could not be written: $($tx.reason)" }
+    elseif ($tx.state -cne 'OPEN') {
+        # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1: a name that cannot be opened (a directory made after the preflight, a denied ACL) is the typed TRANSCRIPT_PATH_REFUSED, before the
+        # child; it threw here, so the chain ended with no verdict and no CHAIN_RESULT
+        $why = Get-TranscriptPathRefusal $out
+        return [pscustomobject]@{ verdict = 'TRANSCRIPT_PATH_REFUSED'; code = 'none'; mean = $null; waitedSec = $null; out = $out
+            reason = $(if ($why) { $why } else { "path=$out kind=unopenable error=$($tx.reason -replace '\s+', '_')" }) }
+    }
     # r10 (adversary pass 13 A2): the probe appends to -GateLog BY NAME (Wait-VenueQuiet.ps1 Write-Gate), so a gate.log replaced by a link to a judged spec after the census took
     # that append into the spec. The name is pinned across the probe (VenueLegSpecPreflight.psm1 Lock-VenueChainOutputName: created when absent, identity-checked against the
     # judged specs, held without delete sharing, so it cannot be deleted, renamed or replaced while the probe runs). A name that is a spec, a link or a directory, or that cannot
@@ -700,9 +739,12 @@ if ($PreferQuietWindows) {
 }
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
+if ($transcriptRefusal) { $stopReason = 'TRANSCRIPT_PATH_REFUSED'; $exitCode = 2; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $transcriptRefusal (a transcript name in -RunDir is not a regular file; no probe, claim or leg)" }
+
 $legIndex = 0
 foreach ($leg in $plan) {
     $legIndex++
+    if ($transcriptRefusal) { Add-Result $leg 'NOT_RUN' @{ verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = $transcriptRefusal }; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $transcriptRefusal"; continue }
     if ($null -ne $stopReason) { Add-Result $leg 'NOT_RUN' @{ verdict = $stopReason; reason = 'chain-stopped' }; L "LEG $($leg.name) NOT_RUN $stopReason reason=chain-stopped"; continue }
     $ran = $false
     $ticket = $null; $ticketKeeps = 0
@@ -730,6 +772,7 @@ foreach ($leg in $plan) {
         if ($pre.foreignFloor) { $legPreFF = $true; $legPreFFLine = $pre.foreignFloorLine }
         L "QUIET leg=$($leg.name) phase=pre-claim exit=$($pre.code) verdict=$($pre.verdict) mean=$(Format-Mean $pre.mean) waitedSec=$($pre.waitedSec)$(if ($pre.reason) { " reason=$($pre.reason)" }) (no claim held)"
         if ($pre.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'wait-venuequiet-usage' }; L "LEG $($leg.name) NOT_RUN USAGE reason=wait-venuequiet-usage"; break }
+        if ($pre.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $pre.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $pre.verdict; reason = $pre.reason; phase = 'pre-claim' }; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($pre.reason) phase=pre-claim"; break }
         if ($pre.verdict -in @('GATE_UNREADABLE', 'HOST_MISMATCH')) { $stopReason = $pre.verdict; $exitCode = $(if ($pre.verdict -ceq 'GATE_UNREADABLE') { 4 } else { 5 }); Add-Result $leg 'NOT_RUN' @{ verdict = $pre.verdict; reason = 'phase=pre-claim' }; L "LEG $($leg.name) NOT_RUN $($pre.verdict) phase=pre-claim"; break }
         if ($pre.verdict -ceq 'VENUE_DRIVER_SCRIPT_MISSING') { Stop-DriverScriptMissing $leg $pre.reason 'pre-claim'; break }
         if ($pre.verdict -ceq 'VENUE_QUIET_UNKNOWN') {
@@ -785,6 +828,7 @@ foreach ($leg in $plan) {
             }
             Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting'
             if ($re.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN USAGE phase=under-claim"; break }
+            if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = $re.reason; phase = 'under-claim' }; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; break }
             if ($re.verdict -in @('GATE_UNREADABLE', 'HOST_MISMATCH')) { $stopReason = $re.verdict; $exitCode = $(if ($re.verdict -ceq 'GATE_UNREADABLE') { 4 } else { 5 }); Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN $($re.verdict) phase=under-claim"; break }
             if ($re.verdict -ceq 'VENUE_DRIVER_SCRIPT_MISSING') { Stop-DriverScriptMissing $leg $re.reason 'under-claim'; break }
             $legMissing = Get-VenueDriverScriptMissing -Path @($LegScript)

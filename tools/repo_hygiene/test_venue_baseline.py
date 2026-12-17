@@ -257,6 +257,21 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertEqual(self.chain_calls(), [])
         self.assertFalse((self.case / "hub-count.txt").exists())
 
+    def test_tdr1_a_chain_transcript_name_that_is_a_directory_is_refused_before_any_chain(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (the chain's PR #1000 pass-7 A10 sibling here): <RunDir>\\chain-<backend>.out.txt was written by a throwing WriteAllText AFTER the
+        chain ran, so a directory at that name lost every row and BASELINE_RESULT. It is a typed USAGE refusal before any chain, hub-load sample or venue read."""
+        for b in ("cuda", "cpu"):
+            with self.subTest(b):
+                self.setUp()
+                (self.run_dir / f"chain-{b}.out.txt").mkdir(parents=True)
+                p = self.run_baseline()
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertRegex(p.stdout, r"BASELINE_EXIT code=2 reason=USAGE detail=TRANSCRIPT_PATH_REFUSED path=.*chain-" + b + r"\.out\.txt kind=directory")
+                self.assertEqual(self.chain_calls(), [], "a chain started")
+                self.assertFalse((self.case / "hub-count.txt").exists(), "the hub load was sampled")
+                self.assertEqual(json.loads((self.run_dir / "baseline-result.json").read_text(encoding="utf-8"))["reason"], "USAGE")
+                self.assertTrue((self.run_dir / f"chain-{b}.out.txt").is_dir())
+
     def test_whatif_default_venue_is_ultra_magnus(self) -> None:
         p = self.run_baseline("-WhatIf")
         self.assertIn("BASELINE_PLAN venue=ultra-magnus", p.stdout)
