@@ -263,17 +263,21 @@ if (-not $referenceFrameIsChild) {
         $childStart.ArgumentList.Add($PSCommandPath)
         # every parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes exactly);
         # an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on
-        # THE CHILD WRITES A STAGING FILE, NEVER -OutFile (adversary pass-18 A1 on 64279fce): a child running other code (A5 below) wrote the requested job before
-        # the session refused it. The child is handed a fresh staging name in the job's directory (-OutFile's full path from the caller's location gives the
-        # directory); only a VERIFIED record moves the staging file onto -OutFile (one rename, replacing a file already there as the generator always has), and
-        # every other outcome deletes it. Other code leaves at most that staging file, never the requested job.
-        # The staging LEAF is fixed-length, never -OutFile's leaf plus a suffix (adversary pass-19 A4 on 5c25bcdb: a 217-character leaf the base writes became a
-        # 258-character staging leaf, past the 255 a file system allows one name, so the child failed untyped): '.reference-frame-<32 hex>.staging' is 57.
-        # The child reports the path it WROTE (the staging name), in its RESULT line and result object, and the session puts the caller's -OutFile in its place
+        # THE CHILD WRITES NO FILE OF THE CALLER'S; THE SESSION WRITES THE VERIFIED BYTES (adversary pass-18 A1 on 64279fce: a child running other code, A5
+        # below, wrote the requested job before the session refused it). The child's -OutFile is the NULL DEVICE, so whatever code it runs writes nothing a
+        # caller can see; the child's record carries the job's exact bytes and their sha256, and only a verified record is written to -OutFile, by the session,
+        # exactly as the base wrote it (WriteAllBytes: the file created or overwritten in place, its directory created when missing).
+        # r8, adversary pass-20 on cd967270: r7/r8 had the child write a staging file the session renamed onto -OutFile. Every finding was a property of that file:
+        # A1, the deletes that cleaned it up were pathname deletes outside the owner-footage census; A2, the rename replaced a previous job before its bytes were
+        # verified; A3, a refused run deleted, by the public name, a concurrent run's verified job; A4, a reader holding the staging file kept the rename and
+        # the delete out, so it stayed behind; A6, a folder whose ACL allows overwriting the existing job but not adding a file refused the new staging leaf the
+        # base never needed. With no staging file and no delete, none of them has a file to act on, and pass-19 A2, A4 and A5 (the staging file rewritten
+        # before the rename, a staging leaf past 255 characters, a staging file a held destination left behind) have none either.
+        # The child names the path it wrote (the null device) in its RESULT line and result object, and the session puts the caller's -OutFile in its place
         # (adversary pass-19 A3 on 5c25bcdb: a public path handed over in an environment variable was printed by a direct child-form run that wrote elsewhere).
         $callerLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
         $finalOutFile = [IO.Path]::GetFullPath([string]$OutFile, $callerLocation)
-        $stagingOutFile = [IO.Path]::Combine([IO.Path]::GetDirectoryName($finalOutFile), '.reference-frame-' + [Guid]::NewGuid().ToString('N') + '.staging')
+        $childOutFile = if ([OperatingSystem]::IsWindows()) { '\\.\NUL' } else { '/dev/null' }
         foreach ($name in $referenceFrameParameters) {
             if (-not $PSBoundParameters.ContainsKey($name)) { continue }
             $value = $PSBoundParameters[$name]
@@ -282,7 +286,7 @@ if (-not $referenceFrameIsChild) {
                 continue
             }
             $valueText = if ($value -is [int]) { $value.ToString([Globalization.CultureInfo]::InvariantCulture) } else { [string]$value }
-            if ([string]::Equals($name, 'OutFile', [StringComparison]::Ordinal)) { $valueText = $stagingOutFile }
+            if ([string]::Equals($name, 'OutFile', [StringComparison]::Ordinal)) { $valueText = $childOutFile }
             if ($valueText.Length -eq 0) { $childStart.ArgumentList.Add("-$name"); $childStart.ArgumentList.Add('') } else { $childStart.ArgumentList.Add("-${name}:$valueText") }
         }
         $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256
@@ -319,7 +323,9 @@ if (-not $referenceFrameIsChild) {
         # the first refusal line, whatever follows CODE= (adversary pass-19 A6 on 5c25bcdb: Stop-Refused prints an admission reason as the venue table holds it,
         # and a reason with a leading space missed a `CODE=\S` pattern, so the refusal was rethrown untyped)
         if ($null -eq $childRefused -and $childLine.StartsWith('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=', [StringComparison]::Ordinal)) { $childRefused = $childLine }
-        if ($null -eq $childRefusedRecord -and $childLine.StartsWith('REFERENCE_FRAME_CHILD_REFUSED=', [StringComparison]::Ordinal)) { $childRefusedRecord = $childLine.Substring('REFERENCE_FRAME_CHILD_REFUSED='.Length) }
+        # the LAST record line of each kind (adversary pass-20 A5 on cd967270: a reason holding a line break and the record prefix printed a record-looking line
+        # BEFORE the real one; Stop-Refused and the emitter each print their record as their last line before they exit, so the last one is theirs)
+        if ($childLine.StartsWith('REFERENCE_FRAME_CHILD_REFUSED=', [StringComparison]::Ordinal)) { $childRefusedRecord = $childLine.Substring('REFERENCE_FRAME_CHILD_REFUSED='.Length) }
         if ($childLine.StartsWith('REFERENCE_FRAME_CHILD_EMITTED=', [StringComparison]::Ordinal)) { $childEmitted = $childLine.Substring('REFERENCE_FRAME_CHILD_EMITTED='.Length) }
     }
     # Stop-Refused also prints its line as base64 of UTF-8 (A6, the class: a reason holding a line break or a carriage return reached the caller cut at it);
@@ -330,31 +336,32 @@ if (-not $referenceFrameIsChild) {
             if ($childRefusedText.StartsWith('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=', [StringComparison]::Ordinal)) { $childRefused = $childRefusedText }
         } catch { $null = $_ }
     }
-    # ONE OUTCOME, THEN ONE EXIT (adversary pass-19 A5 on 5c25bcdb: a publish that failed, or any other refusal after the child started, left the staging job
-    # behind, and every retry another): every outcome but a published job deletes the staging file before the session emits or throws
+    # ONE OUTCOME, THEN ONE EXIT: the session writes -OutFile only for a verified record, and deletes nothing in any outcome
     $sessionOutput = [System.Collections.Generic.List[object]]::new()
     $sessionExit = 21
     $sessionThrow = $null
     if ($childExit -eq 21 -and $null -ne $childRefused) {
         $sessionOutput.Add($childRefused)
     } elseif ($childExit -eq 0 -and $null -ne $childEmitted) {
-        # the record is { generator: <sha256 of the child's loaded text>, jobSha256: <sha256 of the job bytes it wrote>, line: <the RESULT line>, object: <the
-        # result object> }: strings, integers and one array of { name, sha256 } (files); a record whose generator is not this session's loaded text came from
-        # other code (A5) and is not accepted, nor is one whose line and jobFile do not name the staging file this session handed the child (A3 above)
+        # the record is { generator: <sha256 of the child's loaded text>, jobSha256: <sha256 of the job bytes>, jobBytes: <the job bytes, base64>, line: <the
+        # RESULT line>, object: <the result object> }: strings, integers and one array of { name, sha256 } (files); a record whose generator is not this
+        # session's loaded text came from other code (A5) and is not accepted, nor is one whose bytes do not hash to its jobSha256, nor one whose line and
+        # jobFile do not name the null device this session handed the child as -OutFile (A3 above)
         $childLineOut = $null
         $childObjectOut = $null
-        $childJobSha256 = $null
-        $stagingSuffix = ' JOB=' + $stagingOutFile
+        $childJobBytes = $null
+        $childSuffix = ' JOB=' + $childOutFile
         try {
             $childDocument = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($childEmitted)))
             try {
                 $kind = [System.Text.Json.JsonValueKind]
                 if (-not [string]::Equals($childDocument.RootElement.GetProperty('generator').GetString(), $referenceFrameSelfSha256, [StringComparison]::Ordinal)) { throw 'generator' }
                 $childJobSha256 = $childDocument.RootElement.GetProperty('jobSha256').GetString()
-                if ($childJobSha256 -cnotmatch '^[0-9a-f]{64}\z') { throw 'jobSha256' }
+                $childJobBytes = [Convert]::FromBase64String($childDocument.RootElement.GetProperty('jobBytes').GetString())
+                if (-not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($childJobBytes)).ToLowerInvariant(), $childJobSha256, [StringComparison]::Ordinal)) { throw 'jobBytes' }
                 $childLineOut = $childDocument.RootElement.GetProperty('line').GetString()
-                if (-not $childLineOut.EndsWith($stagingSuffix, [StringComparison]::Ordinal)) { throw 'line' }
-                $childLineOut = $childLineOut.Substring(0, $childLineOut.Length - $stagingSuffix.Length) + ' JOB=' + [string]$OutFile
+                if (-not $childLineOut.EndsWith($childSuffix, [StringComparison]::Ordinal)) { throw 'line' }
+                $childLineOut = $childLineOut.Substring(0, $childLineOut.Length - $childSuffix.Length) + ' JOB=' + [string]$OutFile
                 $childFields = [ordered]@{}
                 foreach ($childProperty in $childDocument.RootElement.GetProperty('object').EnumerateObject()) {
                     $childValue = $childProperty.Value
@@ -370,34 +377,28 @@ if (-not $referenceFrameIsChild) {
                         $childFields[$childProperty.Name] = $childItems.ToArray()
                     } else { throw 'object' }
                 }
-                if (-not [string]::Equals([string]$childFields['jobFile'], $stagingOutFile, [StringComparison]::Ordinal)) { throw 'jobFile' }
+                if (-not [string]::Equals([string]$childFields['jobFile'], $childOutFile, [StringComparison]::Ordinal)) { throw 'jobFile' }
                 $childFields['jobFile'] = [string]$OutFile
                 $childObjectOut = [pscustomobject]$childFields
             } finally { $childDocument.Dispose() }
         } catch { $childLineOut = $null }
         if ($childLineOut -is [string] -and $childLineOut.StartsWith('RESULT=REFERENCE_FRAME_JOB_EMITTED ', [StringComparison]::Ordinal)) {
-            # THE PUBLISHED BYTES ARE THE VERIFIED BYTES (adversary pass-19 A2 on 5c25bcdb: the staging file was rewritten after the child exited and before the
-            # rename, and the session published those bytes under the child's verified identity). The staging file moves onto -OutFile, then the session opens
-            # the published file denying every writer and every rename or delete, and its bytes must hash to the record's jobSha256; a published file that does
-            # not, or cannot be read, is deleted (the session moved it there) and the run is the typed refusal. A destination the move cannot replace (held open
-            # without delete sharing) is left as it was, and the staging file is deleted below.
-            $childMoved = $false
+            # THE WRITTEN BYTES ARE THE VERIFIED BYTES (adversary pass-19 A2 on 5c25bcdb; pass-20 A2/A3 on cd967270): they come from the verified record, held in
+            # this session's memory, and nothing on disk stands between the record and -OutFile. The write is the base's own: the directory created when missing,
+            # then the file created or overwritten in place (a folder that allows overwriting the existing job and not adding a file still takes it, pass-20 A6).
+            # A write that fails is the typed refusal (the base threw untyped there); the session deletes nothing.
             $childPublished = $false
             try {
-                [IO.File]::Move($stagingOutFile, $finalOutFile, $true)
-                $childMoved = $true
-                $publishedStream = [IO.FileStream]::new($finalOutFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-                try {
-                    $publishedSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($publishedStream)).ToLowerInvariant()
-                    $childPublished = [string]::Equals($publishedSha256, $childJobSha256, [StringComparison]::Ordinal)
-                } finally { $publishedStream.Dispose() }
+                $finalDirectory = [IO.Path]::GetDirectoryName($finalOutFile)
+                if (-not [string]::IsNullOrEmpty($finalDirectory) -and -not [IO.Directory]::Exists($finalDirectory)) { [void][IO.Directory]::CreateDirectory($finalDirectory) }
+                [IO.File]::WriteAllBytes($finalOutFile, $childJobBytes)
+                $childPublished = $true
             } catch { $childPublished = $false }
             if ($childPublished) {
                 $sessionOutput.Add($childLineOut)
                 $sessionOutput.Add($childObjectOut)
                 $sessionExit = 0
             } else {
-                if ($childMoved) { try { [IO.File]::Delete($finalOutFile) } catch { $null = $_ } }
                 $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED')
             }
         } else {
@@ -411,12 +412,11 @@ if (-not $referenceFrameIsChild) {
         if ($childToken.Length -eq 0) { $childToken = 'REFERENCE_FRAME_GENERATOR_FAILED' }
         $sessionThrow = "$childToken the generator's isolated run failed untyped (exit $childExit)"
     }
-    if ($sessionExit -ne 0) { try { [IO.File]::Delete($stagingOutFile) } catch { $null = $_ } }
     if ($null -ne $sessionThrow) { throw $sessionThrow }
     foreach ($sessionItem in $sessionOutput) { $sessionItem }
     exit $sessionExit
 }
-# the child: the marker is not passed on to anything it starts. -OutFile is the path it writes (the session's staging name, or the requested job for a direct
+# the child: the marker is not passed on to anything it starts. -OutFile is the path it writes (the session's null device, or the requested job for a direct
 # run), and its RESULT line and result object name exactly that path (adversary pass-19 A3 on 5c25bcdb)
 [Environment]::SetEnvironmentVariable($referenceFrameChildMarker, [NullString]::Value)
 # --- ISOLATION (end) ---
@@ -1776,14 +1776,15 @@ $jobIdentitySha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::Hash
 $jobId = "reference-frame-$($SourceCommit.Substring(0,12))-$ClipId-$($jobIdentitySha256.Substring(0,12))"
 [void](Assert-AttrCudaSafeArtifactName -Name $jobId)
 
-$jobDir = Split-Path -Parent ([IO.Path]::GetFullPath($OutFile))
-if (-not (Test-Path -LiteralPath $jobDir)) { [void](New-Item -ItemType Directory -Path $jobDir -Force) }
+# the job's directory is created when missing; the null device the session hands the child (ISOLATION) has none, so nothing is created for it
+$jobDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutFile))
+if (-not [string]::IsNullOrEmpty($jobDir) -and -not (Test-Path -LiteralPath $jobDir)) { [void](New-Item -ItemType Directory -Path $jobDir -Force) }
 # the same tokens, now with the job's identity: the emitted job is the hashed text with exactly its two identity placeholders filled
 $jobTokens['JOB_ID'] = $jobId
 $jobTokens['JOB_IDENTITY_SHA256'] = $jobIdentitySha256
 $text = Expand-AttrCudaTemplate -Template $template -Tokens $jobTokens
-# the exact bytes written (UTF-8, no BOM, as WriteAllText wrote them) and their sha256, which the record carries so the session publishes only these bytes
-# (adversary pass-19 A2 on 5c25bcdb)
+# the exact bytes written (UTF-8, no BOM, as WriteAllText wrote them), and in the record those bytes and their sha256: the session writes exactly them to the
+# caller's -OutFile (ISOLATION; adversary pass-19 A2 on 5c25bcdb, pass-20 A2/A3/A6 on cd967270)
 $jobBytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
 [IO.File]::WriteAllBytes($OutFile, $jobBytes)
 $jobBytesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($jobBytes)).ToLowerInvariant()
@@ -1794,6 +1795,7 @@ $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } e
 $emittedRecord = [ordered]@{
     generator = $referenceFrameSelfSha256
     jobSha256 = $jobBytesSha256
+    jobBytes = [Convert]::ToBase64String($jobBytes)
     line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
     object = $null
 }
