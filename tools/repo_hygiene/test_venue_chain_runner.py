@@ -1745,8 +1745,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r3 (adversary pass 4 A4): the end is no longer one wall-clock instant; the room is re-judged on a monotonic clock before every read and after every parse. The
         # behaviour is swept on a fake clock in test_vpgvp1_r3_a4_a8_the_load_room_sweep_on_a_fake_clock; here only that every read and every kept parse asks the room first.
         # before each read, after each parse, after the lift (r3 pass 5 A3), and before a lift refusal is answered (r4 pass 6 A4); r4 pass 7 A4: never after a timed-out
-        # read (it is labelled by the room that bounded it)
-        self.assertEqual(body.count("$r = & $room"), 4, body)
+        # read (it is labelled by the room that bounded it); r11 (48f3d56a A6): and before each parse or hash, before the shared lift and before the export budget's lift
+        self.assertEqual(body.count("$r = & $room"), 7, body)
         self.assertLess(body.index("$room = {"), body.index("foreach ($k in $keys)"))
         batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         for fn in ("function Get-BatchNotAfterUtc", "function Get-SpecReadBoundSec"):
@@ -2382,7 +2382,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 else:
                     self.assertEqual(res["error"], "", res)
         native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        self.assertIn("if (Past(notAfterTicks)) { byWall = true; return 2; }", native)
+        # (r11, 48f3d56a A5: the entry's ONE judgement labels its TIMEOUT by the wall end, read last)
+        self.assertIn("out entryWall) <= 0) { byWall = entryWall; return 2; }", native)
 
     def test_vpgvp1_r6_ea5dccb5_a3_a_failed_read_the_caller_resumed_from_past_its_room_is_a_timeout(self) -> None:
         """adversary pass ea5dccb5 A3: a generator read that FAILED (a sharing violation) at once, whose caller was suspended after the return and resumed past its room,
