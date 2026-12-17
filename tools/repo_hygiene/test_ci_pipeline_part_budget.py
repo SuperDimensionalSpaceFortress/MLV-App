@@ -744,6 +744,36 @@ class PipelinePartBudgetTests(unittest.TestCase):
                 self.assertEqual(tuple(owners[0].tests), (name,))
                 self.assertIn("-solo", owners[0].name)
 
+    def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
+        # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
+        # Assist over the tiny dual-ISO fixture (9 renders together), so each runs alone and the six that only set levels stay shared.
+        look_assist = (
+            "RawLevelsPipeline.P5_HandSetLevelsSurviveReopenAndLookAssist",
+            "RawLevelsPipeline.P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBaseline",
+            "RawLevelsPipeline.R3A9_RawFixOffLookAssistLeavesTheHeaderLevels",
+            "RawLevelsPipeline.R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBlack",
+            "RawLevelsPipeline.R13B1_APartialVerdictOwnsOnlyTheDecidedLevel",
+            "RawLevelsPipeline.R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist",
+        )
+        for name in look_assist:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertEqual(tuple(owners[0].tests), (name,))
+                self.assertIn("-solo", owners[0].name)
+        # The tests that only set levels do not render, so they are not solo: they stay in shared shards.
+        for name in (
+            "RawLevelsPipeline.P7_NoRawLevelsValidateMeansNoMeasurement",
+            "RawLevelsPipeline.R2A11_RawFixOffAppliesTheHeaderLikeTheGui",
+            "RawLevelsPipeline.R6A5_TheLiteralHeaderPairReachesTheRuntimeUnchanged",
+        ):
+            with self.subTest(shared=name):
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertNotIn("-solo", owners[0].name)
+
 
 def _insert_before(part_job: str, anchor: str, new_line: str) -> str:
     """Put `new_line` on its own line, at the step's indentation, just before the line starting `anchor`."""

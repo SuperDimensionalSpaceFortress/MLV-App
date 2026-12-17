@@ -780,6 +780,13 @@ jobs:
       # RAW-LEVELS-AUTO-DETECT-GUI-1: BatchRunnerCli.R15B3/R17bA1/R17bA2/R18K1/R19 each launch multiple MLVApp
       # batch CLI exports (~6.5 s per invocation); together in exact-04 they exceeded 240 s (merge_group 48158312979),
       # so each runs alone via $soloPattern.
+      #
+      # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: the 240 s shard bound stays. The RawLevelsPipeline window (exact-94, P5..R6A5) took
+      # 97-184 s on 6 green merge_group runs (median 100 s) and was killed at 240 s (exit 124) by runs 50014137357 and 50030892010.
+      # Six of its 12 tests run headless Look Assist over the tiny dual-ISO fixture (9 renders together); each of those six runs
+      # alone via $soloPattern (by the name prefixes P5_ P6_ R3A9_ R13B1_, which match those six and no other RawLevelsPipeline test), so
+      # the window's budget no longer depends on how many of them sort into it. The six that only set levels stay shared. The notes sit
+      # here, not in the run body: the body is within 21000 characters of GitHub's expression cap.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -825,7 +832,7 @@ jobs:
           # renders above, so the shared remainder of its window stops inheriting that cost.
           # The three CorruptFramePlayback R8 sweeps reopen a 62 MB fixture copy 35-117 times (42-72 s each locally);
           # together they held exact-08 past 240 s (run 47619195713), so each runs alone too.
-          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^CorruptFramePlayback\.(R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp|R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad|R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)$|^BatchRunnerCli\.(R15B3|R17bA1|R17bA2|R18K1|R19)_|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
+          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^CorruptFramePlayback\.(R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp|R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad|R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)$|^RawLevelsPipeline\.(P5_|P6_|R3A9_|R13B1_)|^BatchRunnerCli\.(R15B3|R17bA1|R17bA2|R18K1|R19)_|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
           $shards = @()
           for ($offset = 0; $offset -lt $testNames.Count; $offset += $testsPerShard) {
             $end = [Math]::Min($offset + $testsPerShard, $testNames.Count)
