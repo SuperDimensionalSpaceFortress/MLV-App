@@ -3677,6 +3677,182 @@ class SplicedBodyScanR10SoundnessTests(unittest.TestCase):
                 self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
 
 
+# r11 (sol r10 pass 11 A11, pass 12 A6): the most names one alias resolution may reach ($script:aliasClosureLimit in the scanner).
+ENGINE_ALIAS_CLOSURE_LIMIT = 32
+
+
+@requires_pwsh
+@unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
+class SplicedBodyScanR11SoundnessTests(unittest.TestCase):
+    """r11, sol r10 pass 11 (on d58a4745) A3, A7, A11 and pass 12 (on 65fd4360) A1-A6: S2 trusts no recipient the file removes (A1); a
+    scriptblock-typed variable bound by any route holds runtime code (A2); a [char] cast of any numeric literal is the character it makes
+    (A3); the -f length bound is an upper bound for every number .NET formats (P11-A3); and the alias closures, nested -f summaries and
+    infix wildcard routes scale linearly (counts at n, 2n, 4n)."""
+
+    CALL = SplicedBodyScanR8SoundnessTests.CALL
+    call_tokens = staticmethod(SplicedBodyScanR8SoundnessTests.call_tokens)
+    scanner_function_script = staticmethod(SplicedBodyScanR8SoundnessTests.scanner_function_script)
+
+    def scan_rows(self, rows: dict, prefix: str) -> dict:
+        return SplicedBodyScanR8SoundnessTests.scan_rows(self, rows, prefix)
+
+    def count_for(self, build, label: str, counters: tuple[str, ...], sizes=(1, 2, 4)) -> list[int]:
+        return SplicedBodyScanR8SoundnessTests.count_for(self, build, label, counters, sizes)
+
+    def assert_linear(self, shapes: dict) -> None:
+        for label, (build, counters) in shapes.items():
+            with self.subTest(shape=label):
+                counts = self.count_for(build, f"r11-{label}", counters)
+                print(f"SCALING {label}: counts at n, 2n, 4n = {counts}")
+                self.assertGreater(counts[0], 0, f"{label}: the seam counted nothing at n={ENGINE_COUNT_N}")
+                self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+                self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: counts at n, 2n, 4n = {counts}")
+
+    def assert_rows(self, rows: dict, prefix: str) -> None:
+        result = self.scan_rows({label: body for label, (body, _) in rows.items()}, prefix)
+        got = {label: self.call_tokens(result, f"{label}.ps1") for label in rows}
+        self.assertEqual(got, {label: want for label, (_, want) in rows.items()}, describe(result["splicedViolations"]))
+
+    def test_r11_p12_a1_s2_trusts_no_recipient_the_file_removes(self) -> None:
+        """pass 12 A1 verbatim: Write-Output is defined, then removed through the function: drive, so `Write-Output ${function:X}` runs the
+        stock cmdlet and emits the script block. Siblings: rm on function:\\, del, Clear-Item. Control: the same file without the removal is S2."""
+        head = "function X { 7 }\nfunction Write-Output { param($b) }\n"
+        rows = {
+            "verbatim": (head + "Remove-Item -LiteralPath function:Write-Output\nWrite-Output ${function:X}\n", ["unproven-binding"]),
+            "rm": (head + "rm function:\\Write-Output\nWrite-Output ${function:X}\n", ["unproven-binding"]),
+            "del": (head + "del -Path 'function:Write-Output'\nWrite-Output ${function:X}\n", ["unproven-binding"]),
+            "clear": (head + "Clear-Item function:Write-Output\nWrite-Output ${function:X}\n", ["unproven-binding"]),
+            "control": (head + "Write-Output ${function:X}\n", []),
+        }
+        self.assert_rows(rows, "attr3-r11-a1-")
+
+    def test_r11_p12_a2_a_scriptblock_typed_variable_bound_by_any_route_is_runtime_code(self) -> None:
+        """pass 12 A2 verbatim: `[scriptblock]$b = { 7 }` and then Set-Variable stores a string in $b, which the typed variable converts to a
+        script block. Siblings: Set-Item on variable:b, an alias of Set-Variable, -OutVariable b. Control: only the literal store."""
+        head = "[scriptblock]$b = { 7 }\n"
+        rows = {
+            "verbatim": (head + "Set-Variable -Name b -Value 'Write-Output 8'\n& $b\n", ["unproven-binding"]),
+            "set-item": (head + "Set-Item -LiteralPath variable:b -Value 'Write-Output 8'\n& $b\n", ["unproven-binding"]),
+            "alias": (head + "Set-Alias Sv2 Set-Variable\nSv2 -Name b -Value 'Write-Output 8'\n& $b\n", ["unproven-binding"]),
+            "outvariable": (head + "Write-Output 'Write-Output 8' -OutVariable b\n& $b\n", ["unproven-binding"]),
+            "control": (head + "& $b\n", []),
+        }
+        self.assert_rows(rows, "attr3-r11-a2-")
+
+    def test_r11_p12_a3_a_char_cast_of_any_numeric_literal_is_its_character(self) -> None:
+        """pass 12 A3 verbatim: `[string][char]102L + 'unction:X'` is function:X (Get-Item hands back the FunctionInfo). Siblings: 102u, 102s,
+        102ul, 0x66, a computed (100+2) (an unread character fails closed). Control: 103L is 'gunction:X', no drive."""
+        rows = {}
+        for label, literal in (("int64", "102L"), ("uint", "102u"), ("short", "102s"), ("ulong", "102ul"), ("hex", "0x66"), ("computed", "(100+2)")):
+            rows[label] = (f"function X {{ 7 }}\nGet-Item -LiteralPath ([string][char]{literal} + 'unction:X')\n", ["unproven-binding"])
+        rows["control"] = ("function X { 7 }\nGet-Item -LiteralPath ([string][char]103L + 'unction:X') -ErrorAction SilentlyContinue\n", [])
+        self.assert_rows(rows, "attr3-r11-a3-")
+
+    def test_r11_p11_a3_the_format_bound_is_an_upper_bound_for_every_number_dotnet_formats(self) -> None:
+        """pass 11 A3 (TB-01 class: exactness; a number-conversion bound): Get-FormatLengthBound, against the exact oracle .NET's own
+        [string]::Format, on generated numbers (BigInteger of 1-3200 digits, the verbatim 3200 nines included, long, double, decimal) and
+        specifiers (N, F, D, E, X, P, G, R, custom '#,#' and '0000', alignments). Every bound is at least the length .NET makes."""
+        import random
+        rng = random.Random(11)
+        literals = ["9" * 3200 + "n", "1" + "0" * 2000 + "n", "-" + "7" * 999 + "n", "1e300", "-1.5e-300", "79228162514264337593543950335d", "9223372036854775807", "0x7FFFFFFF", "15"]
+        for _ in range(60):
+            literals.append("".join(rng.choice("123456789") for _ in range(rng.randint(1, 1200))) + "n")
+        formats = ["{0:N0}", "{0:N2}", "{0:F0}", "{0:F3}", "{0:D}", "{0:D12}", "{0:E}", "{0:E9}", "{0:X}", "{0:P}", "{0:P0}", "{0:G}", "{0:R}",
+                   "{0:#,#}", "{0:0000}", "{0,40:N0}", "{0,-12:F1}", "x{0:N0}y{0:N0}"]
+        cases = [(lit, fmt) for lit in literals for fmt in formats]
+        with tempfile.TemporaryDirectory(prefix="attr3-r11-p11a3-") as tmp:
+            case_file = _long_path(Path(tmp)) / "cases.json"
+            case_file.write_text(json.dumps([{"literal": l, "format": f} for l, f in cases]), encoding="utf-8")
+            script = self.scanner_function_script(["Get-FormatLengthBound"]) + (
+                f"$cases = Get-Content -LiteralPath '{case_file}' -Raw | ConvertFrom-Json\n"
+                "$bad = [System.Collections.Generic.List[object]]::new(); $checked = 0\n"
+                "foreach ($c in $cases) {\n"
+                "  $raw = [scriptblock]::Create($c.literal).InvokeReturnAsIs()\n"
+                "  try { $actual = [string]::Format([cultureinfo]::InvariantCulture, $c.format, [object[]]@($raw)) } catch { continue }\n"
+                "  $checked++\n"
+                "  $bound = Get-FormatLengthBound $c.format @(@{ value = [string]$raw; kind = 'number'; raw = $raw })\n"
+                "  if ($bound -lt $actual.Length) { $bad.Add(@{ literal = $c.literal.Substring(0, [Math]::Min(20, $c.literal.Length)); format = $c.format; bound = $bound; actual = $actual.Length }) }\n"
+                "}\n"
+                "@{ checked = $checked; bad = @($bad) } | ConvertTo-Json -Depth 4 -Compress\n")
+            out = SplicedBodyScanR10SoundnessTests.run_probe(self, script, "attr3-r11-p11a3p-")
+        got = json.loads(out)
+        self.assertGreater(got["checked"], len(cases) // 2, got)
+        self.assertEqual(got["bad"], [], "formats whose bound is below the length .NET makes:\n" + "\n".join(map(str, got["bad"][:20])))
+
+    def test_r11_alias_closure_limit_binds_at_the_limit_and_refuses_past_it(self) -> None:
+        """pass 12 A6 / pass 11 A11 boundary: a chain of k aliases to Get-Date reaches k + 1 names. At the limit (k + 1 = 32) the call binds;
+        past it (33, 34) the alias context cannot be read and the call is an unproven binding."""
+        rows = {}
+        for names in (ENGINE_ALIAS_CLOSURE_LIMIT, ENGINE_ALIAS_CLOSURE_LIMIT + 1, ENGINE_ALIAS_CLOSURE_LIMIT + 2):
+            k = names - 1
+            chain = "".join(f"Set-Alias B{i:03d} B{i + 1:03d}\n" for i in range(k - 1)) + f"Set-Alias B{k - 1:03d} Get-Date\n"
+            rows[f"n{names}"] = (chain + "B000\n", [] if names <= ENGINE_ALIAS_CLOSURE_LIMIT else ["unproven-binding"])
+        self.assert_rows(rows, "attr3-r11-limit-")
+
+    def test_r11_p12_a5_a_nested_format_seam_is_still_read(self) -> None:
+        """pass 12 A5 correctness rows: twenty nested -f formats whose literal fragments join into 'PSDefault' across a seam are still a
+        $PSDefaultParameterValues reference; the same nesting with 'aulx' is not."""
+        nest = "'{0}' -f " * 20
+        rows = {
+            "seam": (f"$null = ({nest}'PSDef' -f 'ault')\n", ["unproven-binding"]),
+            "control": (f"$null = ({nest}'PSDef' -f 'aulx')\n", []),
+        }
+        self.assert_rows(rows, "attr3-r11-a5-")
+
+    def test_r11_p11_a7_p12_a4_an_infix_wildcard_route_still_reaches_the_names_it_matches(self) -> None:
+        """pass 11 A7 / pass 12 A4 correctness rows: 'variable:*0001*' (no literal head or tail) can bind $c0001, so the carrier is not a
+        single-binding variable; 'variable:*zzz*' and 'variable:*0002*' cannot."""
+        carrier = "$c0001 = Get-Command Get-Date\nif ($null -ne $c0001) {}\n"
+        rows = {
+            "hit": ("$null = 'variable:*0001*'\n" + carrier, ["unproven-binding"]),
+            "hit-two-segments": ("$null = 'variable:*c*01*'\n" + carrier, ["unproven-binding"]),
+            "miss": ("$null = 'variable:*zzz*'\n" + carrier, []),
+            "miss-near": ("$null = 'variable:*0002*'\n" + carrier, []),
+        }
+        self.assert_rows(rows, "attr3-r11-a7-")
+
+    def test_r11_work_grows_linearly_in_each_input_class(self) -> None:
+        """TB-01 scaling pins (counts at n, 2n, 4n through -CostCounters). P12-A6: one source with an n-link alias chain called n times (no
+        prefix). P11-A11: a module with -Prefix Z and an n-link alias chain, next to n sources that each call its far end. P12-A5: n nested
+        -f formats. P11-A7 / P12-A4: n infix wildcard strings 'variable:*z<i>*' next to n single-binding carriers."""
+        def a6_chain(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            body = ""
+            if size:
+                body = ("".join(f"Set-Alias A{i:04d} A{i + 1:04d}\n" for i in range(size - 1)) + f"Set-Alias A{size - 1:04d} Get-Date\n"
+                        + "A0000\n" * size)
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        def a11_module_chain(run_dir, size):
+            chain = "Set-Alias A0000 Get-Date\n" + "".join(f"Set-Alias A{i:04d} A{i - 1:04d}\n" for i in range(1, size + 1))
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]) + "Import-Module Microsoft.PowerShell.Utility -Prefix Z\n" + chain, encoding="utf-8")
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text(f"A{size:04d}\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
+        def one_source(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(body(size) + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def a5_nested_format(size):
+            return ("$null = (" + "'{0}' -f " * size + "'x')\n") if size else ""
+
+        def a7_infix(size):
+            return ("".join(f"$null = 'variable:*z{i:04d}*'\n" for i in range(1, size + 1))
+                    + "".join(f"$c{i:04d} = Get-Command Get-Date\nif ($null -ne $c{i:04d}) {{}}\n" for i in range(1, size + 1)))
+
+        self.assert_linear({
+            "p12-a6-alias-chain": (a6_chain, ("aliasWork", "prefixIndexWork", "prefixSteps")),
+            "p11-a11-module-alias-chain": (a11_module_chain, ("aliasWork", "prefixIndexWork", "prefixSteps")),
+            "p12-a5-nested-format": (one_source(a5_nested_format), ("literalWork", "constantVisits")),
+            "p11-a7-infix-wildcard": (one_source(a7_infix), ("routeNodes", "routeChars")),
+        })
+
+
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
 

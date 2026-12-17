@@ -255,11 +255,17 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # map entries copied, summed or checked per tree; moduleNameWork: -ModulePath function names read per lookup;
                                # sessionChainWork: assignment links a session-carrier proof reads; routeChars: characters a route bucket
                                # probe reads from a name.
-                               aliasWork = 0L; moduleNameWork = 0L; sessionChainWork = 0L; routeChars = 0L }
+                               aliasWork = 0L; moduleNameWork = 0L; sessionChainWork = 0L; routeChars = 0L
+                               # r11 (sol r10 pass 11 A11, pass 12 A5, A6): aliasWork also counts each name an alias resolution dequeues;
+                               # literalWork: AST nodes a literal-only test or a literal text summary visits.
+                               literalWork = 0L }
 # r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
 $script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r5 (pass 7 A1): Get-LiteralTextSummary's per-node memo.
 $script:literalTextMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+# r11 (sol r10 pass 12 A5): each node's children (one walk per tree) and each node's literal fragment summary, memoized.
+$script:astChildIndex = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:fragmentSummaryMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r9: Get-VariableParameterSpellings reads a command's own parameter set with module auto-loading off; the modules that hold the
 # cmdlets with variable parameters of their own (Tee-Object, Invoke-WebRequest, ...) are loaded here so those resolve.
 Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management -ErrorAction SilentlyContinue
@@ -543,6 +549,15 @@ function Get-ConstantTypedUncached($Ast) {
     if ($Ast -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $typed = @{ value = [string]$Ast.Value; kind = 'string' } }
     # r2 (r1 pass 3 A1): a number keeps its typed value (raw) too, so a -f format specifier ('{0:x}' -f 15 is 'f') formats it as PowerShell does.
     elseif ($Ast -is [System.Management.Automation.Language.ConstantExpressionAst]) { $typed = @{ value = [string]$Ast.Value; kind = 'number'; raw = $Ast.Value } }
+    # r11 (sol r10 pass 12 A3): `[char]102L` (and 102u, 102s, 102ul, 0x66) is the character that number makes. Its kind is 'char', not
+    # 'string': a '+' with a char on the left is not folded (only a string on the left concatenates), so only a [string] cast or a
+    # string on the left reads it as text.
+    elseif ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Ast.Type.TypeName.FullName -match '(?i)^(System\.)?char$') {
+        $number = Get-GroupedOperand $Ast.Child
+        if ($number -is [System.Management.Automation.Language.ConstantExpressionAst] -and $number -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and $null -ne $number.Value) {
+            try { $asChar = [char]$number.Value; $typed = @{ value = [string]$asChar; kind = 'char'; raw = $asChar } } catch { $typed = $null }
+        }
+    }
     elseif ($Ast -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $Ast.Splatted) {
         switch ($Ast.VariablePath.UserPath.ToLowerInvariant()) {
             'true' { $typed = @{ value = 'True'; kind = 'bool' } }
@@ -575,7 +590,7 @@ function Test-BuiltFromLiteralsOnly($Ast) {
     # True when nothing in the expression is decided at run time: no variable (other than $true / $false / $null), no command and
     # no sub-expression holding one. Its value is fixed by the source text, so a scan that cannot read that value fails closed;
     # an operand that DOES hold a variable or a command is a run-time-built value, a declared limit of this scan.
-    foreach ($n in @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -or $x -is [System.Management.Automation.Language.CommandAst] -or
+    foreach ($n in @($Ast.FindAll({ param($x) $script:scanCost.literalWork++; $x -is [System.Management.Automation.Language.VariableExpressionAst] -or $x -is [System.Management.Automation.Language.CommandAst] -or
                                            $x -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $x -is [System.Management.Automation.Language.UsingExpressionAst] }, $true))) {
         if ($n -is [System.Management.Automation.Language.VariableExpressionAst] -and @('true', 'false', 'null') -contains $n.VariablePath.UserPath.ToLowerInvariant()) { continue }
         return $false
@@ -977,6 +992,9 @@ $script:aliasDefiningCommands = @('set-alias', 'new-alias', 'sal', 'nal')
 $script:aliasRoutePattern = '^\s*(?:[A-Za-z0-9_.]+\\)?alias::?'
 $script:functionRoutePattern = '^\s*(?:[A-Za-z0-9_.]+\\)?function::?'
 $script:aliasContexts = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+# r11 (sol r10 pass 11 A11, pass 12 A6): the most names one alias resolution (Resolve-CommandNames) may reach; past it they are unreadable.
+$script:aliasClosureLimit = 32
+$script:aliasClosureOverflow = $false
 $script:importedAliases = @{ map = @{}; wildcard = [System.Collections.Generic.List[string]]::new(); problem = '' }
 $script:sessionCommands = @{}
 
@@ -1025,16 +1043,39 @@ function Get-AliasMapOwnSize($Map) {
     return $size
 }
 
+function Get-AliasMapTargetCount($Map, [string]$Key) {
+    # How many targets an alias map gives $Key, read without enumerating them.
+    if ($Map -is [hashtable]) { if ($Map.ContainsKey($Key)) { return @($Map[$Key]).Count }; return 0 }
+    $count = 0
+    if ($Map.base.ContainsKey($Key)) { $count += $Map.base[$Key].Count }
+    if ($Map.own.ContainsKey($Key)) { $count += $Map.own[$Key].Count }
+    return $count
+}
+
 function Resolve-CommandNames([string]$Name, $Map, $Wildcard) {
     # Every name $Name may run as: itself, each target the source's aliases give it (chains followed), the session's own alias
     # resolution of each, and every target of an alias whose name the scan cannot read (any command may be that alias).
+    # r11 (sol r10 pass 11 A11, pass 12 A6): one resolution reaches at most $script:aliasClosureLimit names. Past it the names are
+    # unreadable: $script:aliasClosureOverflow is set, the walk stops, and each caller that reads a tree's aliases makes that a problem of
+    # the tree (fails closed). An n-link chain called n times used to cost every call the whole chain (n x n, and n x n x n through the
+    # -Prefix census); now every call costs at most the limit, and a key with more targets than the limit is not even enumerated.
     $seen = [System.Collections.Generic.HashSet[string]]::new()
     $queue = [System.Collections.Generic.Queue[string]]::new()
+    if (@($Wildcard).Count -ge $script:aliasClosureLimit) {
+        # The name and the first wildcard targets (a caller reading "runs as something else" still sees that it does).
+        $script:aliasClosureOverflow = $true
+        return @(@((Get-BareCommandName $Name)) + @(@($Wildcard)[0..($script:aliasClosureLimit - 1)] | ForEach-Object { Get-BareCommandName $_ }))
+    }
     $queue.Enqueue((Get-BareCommandName $Name))
     foreach ($target in @($Wildcard)) { $queue.Enqueue((Get-BareCommandName $target)) }
     while ($queue.Count -gt 0) {
         $next = $queue.Dequeue()
+        $script:scanCost.aliasWork++
         if ([string]::IsNullOrEmpty($next) -or -not $seen.Add($next)) { continue }
+        if ($seen.Count -gt $script:aliasClosureLimit -or $seen.Count + $queue.Count + (Get-AliasMapTargetCount $Map $next) -gt 4 * $script:aliasClosureLimit) {
+            $script:aliasClosureOverflow = $true
+            break
+        }
         foreach ($target in @(Get-AliasMapTargets $Map $next)) { $queue.Enqueue((Get-BareCommandName $target)) }
         $session = Get-SessionCommand $next
         if ($null -ne $session -and [string]$session.CommandType -eq 'Alias' -and $session.ResolvedCommandName) { $queue.Enqueue((Get-BareCommandName $session.ResolvedCommandName)) }
@@ -1225,13 +1266,17 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
         }
         $commandName = Get-LiteralCommandName $n
         if ([string]::IsNullOrEmpty($commandName)) { continue }
+        $script:aliasClosureOverflow = $false
         $names = Resolve-CommandNames $commandName $map $wildcard
-        if ($censusIndex.Count -gt 0) {
+        # r11 (sol r10 pass 12 A6): an EMPTY prefix trie is not a prefix (the index is a hashtable whose Count was always 3), so a file
+        # with no -Prefix no longer re-resolves the whole alias closure of every name a second time.
+        if (-not $script:aliasClosureOverflow -and (Test-PrefixIndexHasPrefixes $censusIndex)) {
             # r3 (r2 pass 5 A1): a name the prefixes peel past the limit may be any alias command.
             $script:prefixPeelOverflow = $false
-            $names = @(@(foreach ($u in @(Get-UnprefixedNames $names $censusIndex)) { Resolve-CommandNames $u $map $wildcard }) | Select-Object -Unique)
+            $names = @(@(foreach ($u in @(Get-UnprefixedNames $names $censusIndex)) { if ($script:aliasClosureOverflow) { break }; Resolve-CommandNames $u $map $wildcard }) | Select-Object -Unique)
             if ($script:prefixPeelOverflow) { $script:prefixPeelOverflow = $false; $problems.Add("$commandName, a name the -Prefix values peel into more than $($script:prefixPeelLimit) names"); continue }
         }
+        if ($script:aliasClosureOverflow) { $script:aliasClosureOverflow = $false; $problems.Add("$commandName, a name its aliases resolve into more than $($script:aliasClosureLimit) names"); continue }
         if (@($names | Where-Object { @('import-alias', 'ipal') -contains $_ }).Count -gt 0) { $problems.Add('Import-Alias defines aliases from a file the scan does not read'); continue }
         if (@($names | Where-Object { $script:aliasDefiningCommands -contains $_ }).Count -gt 0) {
             $bound = Get-BoundOperands $n 'Set-Alias'
@@ -1350,7 +1395,11 @@ function Get-AliasContext($Root, [switch]$Imported) {
         if ($context.map -isnot [hashtable]) { foreach ($target in (Get-ImportedAliasesUnanswered)) { $targets.Add([string]$target) } }
         foreach ($target in $targets) {
             $script:scanCost.aliasWork++
-            if (-not (& $answers $target $context.map)) { $context.problem = "an alias whose target '$target' is not a command the scan can resolve"; break }
+            $script:aliasClosureOverflow = $false
+            $answered = & $answers $target $context.map
+            # r11 (sol r10 pass 12 A6): a target whose aliases reach past the limit is unreadable, answered or not.
+            if ($script:aliasClosureOverflow) { $script:aliasClosureOverflow = $false; $context.problem = "an alias whose target '$target' resolves into more than $($script:aliasClosureLimit) names"; break }
+            if (-not $answered) { $context.problem = "an alias whose target '$target' is not a command the scan can resolve"; break }
         }
     }
     $script:aliasContexts[$top] = $context
@@ -1370,10 +1419,14 @@ function Get-ImportedAliasesUnanswered {
         foreach ($target in @($list)) {
             $script:scanCost.aliasWork++
             $answered = $false
+            $script:aliasClosureOverflow = $false
             foreach ($resolved in @(Resolve-CommandNames ([string]$target) $script:importedAliases.map @())) {
                 $session = Get-SessionCommand $resolved
                 if ($moduleNames.Contains($resolved) -or ($null -ne $session -and [string]$session.CommandType -ne 'Alias')) { $answered = $true; break }
             }
+            # r11 (sol r10 pass 11 A11): a target past the alias closure limit stays unanswered, so every tree that reads it re-checks it
+            # (and finds the same overflow, a problem of that tree).
+            if ($script:aliasClosureOverflow) { $script:aliasClosureOverflow = $false; $answered = $false }
             if (-not $answered) { $unanswered.Add([string]$target) }
         }
     }
@@ -1415,14 +1468,23 @@ function Resolve-NameThroughContext($Command, [string]$Name) {
     # Every name $Name may run as in the tree that holds $Command: its aliases (Resolve-CommandNames), then its -Prefix values (E5).
     $name = $Name
     $context = Get-AliasContext $Command
+    $script:aliasClosureOverflow = $false
     $names = @(Resolve-CommandNames $name $context.map $context.wildcard)
     # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 E5: and every name an Import-Module -Prefix of the file or of a -ModulePath module maps it back to
     # (`Import-Module Microsoft.PowerShell.Utility -Prefix X; Set-XVariable ...` runs Set-Variable), aliases followed again.
     $prefixes = Get-CommandPrefixes $Command
-    if ($prefixes.count -eq 0) { return $names }
     $all = [System.Collections.Generic.HashSet[string]]::new([string[]]$names)
-    foreach ($unprefixed in @(Get-UnprefixedNames $names $prefixes.byLength)) {
-        foreach ($resolved in @(Resolve-CommandNames $unprefixed $context.map $context.wildcard)) { [void]$all.Add($resolved) }
+    if ($prefixes.count -gt 0 -and -not $script:aliasClosureOverflow) {
+        foreach ($unprefixed in @(Get-UnprefixedNames $names $prefixes.byLength)) {
+            foreach ($resolved in @(Resolve-CommandNames $unprefixed $context.map $context.wildcard)) { [void]$all.Add($resolved) }
+            if ($script:aliasClosureOverflow) { break }
+        }
+    }
+    # r11 (sol r10 pass 12 A6): a name whose aliases reach past the limit is unreadable; it makes the tree's alias context a problem (every
+    # binding the tree could reach is unproven), as the alias census itself does for each command it reads.
+    if ($script:aliasClosureOverflow) {
+        $script:aliasClosureOverflow = $false
+        if (-not $context.problem) { $context.problem = "$Name, a name its aliases resolve into more than $($script:aliasClosureLimit) names" }
     }
     return @($all)
 }
@@ -1923,6 +1985,8 @@ $script:reducedLengthLimit = 4096
 # r2 (r1 pass 3 A2, A5): the commands that write an item, so on the function: drive they define (or replace) a function.
 $script:engineItemWriteCommands = @('set-item', 'si', 'new-item', 'ni', 'copy-item', 'cpi', 'copy', 'cp', 'move-item', 'mi', 'move', 'mv',
                                     'rename-item', 'rni', 'ren', 'set-content', 'sc', 'add-content', 'ac')
+# r11 (sol r10 pass 12 A1): the commands that remove or clear an item, so on the function: drive the name runs the session command again.
+$script:engineItemRemoveCommands = @('remove-item', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir', 'clear-item', 'cli', 'clear-content', 'clc')
 $script:bindingProofMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:bindingClosureMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:providerFunctionWrites = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -1968,7 +2032,11 @@ function Read-TreeImportPrefixes($Top, $Map, $Wildcard) {
     foreach ($import in @($Top.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
         $name = Get-LiteralCommandName $import
         if ([string]::IsNullOrEmpty($name)) { continue }
-        if (@(Resolve-CommandNames $name $Map $Wildcard | Where-Object { @('import-module', 'ipmo') -contains $_ }).Count -eq 0) { continue }
+        $script:aliasClosureOverflow = $false
+        $isImport = @(Resolve-CommandNames $name $Map $Wildcard | Where-Object { @('import-module', 'ipmo') -contains $_ }).Count -gt 0
+        # r11 (sol r10 pass 11 A11): a name past the alias closure limit may be Import-Module; its prefixes cannot be read.
+        if ($script:aliasClosureOverflow) { $script:aliasClosureOverflow = $false; $entry.problem = "is reached through a name its aliases resolve into more than $($script:aliasClosureLimit) names"; continue }
+        if (-not $isImport) { continue }
         if (@($import.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted }).Count -gt 0) { $entry.problem = 'splats its arguments'; continue }
         foreach ($operand in (Get-NamedArguments $import @('Prefix') 'Import-Module')) {
             $prefix = Get-SingleConstant $operand
@@ -2053,7 +2121,10 @@ function Get-PrefixPeelProblem($Tree, $Index) {
     foreach ($command in @($Tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
         $literal = Get-LiteralCommandName $command
         if ([string]::IsNullOrEmpty($literal)) { continue }
+        $script:aliasClosureOverflow = $false
         foreach ($resolved in @(Resolve-CommandNames $literal $context.map $context.wildcard)) { [void]$candidates.Add([string]$resolved) }
+        # r11 (sol r10 pass 11 A11): a name past the alias closure limit is unreadable, so the tree's prefixes are too.
+        if ($script:aliasClosureOverflow) { $script:aliasClosureOverflow = $false; return "names a command '$literal' its aliases resolve into more than $($script:aliasClosureLimit) names" }
     }
     $problem = ''
     foreach ($candidate in $candidates) {
@@ -2079,6 +2150,13 @@ function Get-CensusModuleIndex {
         $script:censusModuleIndexFor = $script:censusModulePrefixes
     }
     return $script:censusModuleIndex
+}
+
+function Test-PrefixIndexHasPrefixes($Index) {
+    # r11 (sol r10 pass 12 A6): whether a prefix trie (New-PrefixLengthIndex, or an overlay of two) holds any prefix at all.
+    if ($null -eq $Index) { return $false }
+    if ($Index -isnot [hashtable] -or $Index['kind'] -ne 'prefix-trie') { return (@($Index).Count -gt 0) }
+    return (($null -ne $Index.root -and $Index.root.next.Count -gt 0) -or ($null -ne $Index.extra -and $Index.extra.next.Count -gt 0))
 }
 
 function New-OverlayPrefixIndex($Base, $Extra) {
@@ -2411,7 +2489,9 @@ function Get-ProviderFunctionWrites($Root) {
             if ($n.VariablePath.UserPath -match '^(?i:function):(.*)$' -and (Test-AssignmentTargetNode $n)) { [void]$writes.Add((Get-BareCommandName (Get-ProviderLeaf $Matches[1]))) }
             continue
         }
-        if (@(Get-ResolvedCommandNames $n | Where-Object { $script:engineItemWriteCommands -contains $_ }).Count -eq 0) { continue }
+        # r11 (sol r10 pass 12 A1): removing or clearing a function: item changes what its name runs too (the session command of that name
+        # answers again), so a removal is a write of that name here.
+        if (@(Get-ResolvedCommandNames $n | Where-Object { $script:engineItemWriteCommands -contains $_ -or $script:engineItemRemoveCommands -contains $_ }).Count -eq 0) { continue }
         foreach ($element in @($n.CommandElements | Select-Object -Skip 1)) {
             $operand = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
             if ($null -eq $operand -or -not (Test-EngineDriveOperand $operand $Root)) { continue }
@@ -2429,8 +2509,22 @@ function Test-FragmentsCanSpell($Operand, [string[]]$Words) {
     if (-not (Test-BuiltFromLiteralsOnly $Operand)) { return $false }
     $letters = [System.Text.StringBuilder]::new()
     foreach ($s in @($Operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $x -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true))) { [void]$letters.Append([string]$s.Value) }
+    # r11 (sol r10 pass 12 A3): a [char] cast of ANY numeric literal (102L, 102u, 102s, 102ul, not only an Int32) is its character
+    # (Get-ConstantTyped reads it), a string inside one is already counted above, and any other value in a [char] or [char[]] cast is a
+    # character the scan cannot read: it may be any letter, so the operand can spell the word (fails closed).
     foreach ($c in @($Operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.ConvertExpressionAst] -and $x.Type.TypeName.FullName -match '(?i)^(System\.)?char(\[\])?$' }, $true))) {
-        foreach ($k in @($c.FindAll({ param($x) $x -is [System.Management.Automation.Language.ConstantExpressionAst] -and $x.Value -is [int] }, $true))) { try { [void]$letters.Append([char][int]$k.Value) } catch { } }
+        $typed = Get-ConstantTyped $c
+        if ($null -ne $typed -and $typed.kind -eq 'char') { [void]$letters.Append($typed.value); continue }
+        $child = Get-GroupedOperand $c.Child
+        if ($child -is [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+        if ($c.Type.TypeName.FullName -notmatch '\[\]$') { return $true }
+        foreach ($k in @($c.Child.FindAll({ param($x) $x -isnot [System.Management.Automation.Language.ArrayLiteralAst] -and $x -isnot [System.Management.Automation.Language.ParenExpressionAst] -and
+                                                   $x -isnot [System.Management.Automation.Language.PipelineAst] -and $x -isnot [System.Management.Automation.Language.CommandExpressionAst] -and
+                                                   $x -isnot [System.Management.Automation.Language.ArrayExpressionAst] -and $x -isnot [System.Management.Automation.Language.StatementBlockAst] }, $true))) {
+            if ($k -is [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+            if ($k -isnot [System.Management.Automation.Language.ConstantExpressionAst]) { return $true }
+            try { [void]$letters.Append([char]$k.Value) } catch { return $true }
+        }
     }
     $have = @{}
     foreach ($ch in $letters.ToString().ToLowerInvariant().ToCharArray()) { $have[$ch] = 1 + [int]$have[$ch] }
@@ -2506,6 +2600,7 @@ function Get-RouteCandidates($Root) {
                  byPrefix = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase); maxPrefix = 0
                  bySuffix = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
                  headTrie = (New-RouteTrieNode); tailTrie = (New-RouteTrieNode)
+                 byInfix = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase); infixTrie = (New-RouteTrieNode)
                  order = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
     $script:routeCensus[$Root] = $census
     if ((Get-AliasContext $Root).problem -or (Get-CommandPrefixes $Root).problem) { $census.global = $true; return $census }
@@ -2515,6 +2610,7 @@ function Get-RouteCandidates($Root) {
         $bucketKeys = $null
         $prefixKey = $null
         $suffixKey = $null
+        $infixKey = $null
         if ($n -is [System.Management.Automation.Language.CommandAst]) {
             $names = @(Get-ResolvedCommandNames $n)
             if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) { $candidate = $true; $bucketKeys = Get-ConstantVariableCommandNames $n $names }
@@ -2555,6 +2651,13 @@ function Get-RouteCandidates($Root) {
                 # names that end with that run (a '?' only narrows it), so it is filed under the run (bySuffix) and a name reads it only
                 # when the name ends with it. Only a pattern with neither a literal head nor a literal tail ('*z*', '*') stays general.
                 elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
+                # r11 (sol r10 pass 11 A7, pass 12 A4): a tail with wildcards at both ends ('variable:*z0001*') still holds literal runs, and
+                # it matches only names that CONTAIN each of them, so it is filed under its longest run (byInfix) and a name reads it only
+                # when the name contains that run (one Aho-Corasick walk of the name, Get-RouteBucketNodes). Only a pattern with no literal
+                # character at all ('*', '*?*') stays general.
+                elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '[^*?]') {
+                    $infixKey = @($tail -split '[*?]' | Where-Object { $_ } | Sort-Object -Property Length -Descending)[0]
+                }
             }
         }
         elseif ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) {
@@ -2587,6 +2690,12 @@ function Get-RouteCandidates($Root) {
             Add-RouteTrieBucket $census.tailTrie $suffixKey $census.bySuffix[$suffixKey] $true
             continue
         }
+        if ($null -ne $infixKey) {
+            if (-not $census.byInfix.ContainsKey($infixKey)) { $census.byInfix[$infixKey] = [System.Collections.Generic.List[object]]::new() }
+            $census.byInfix[$infixKey].Add($n)
+            Add-RouteTrieBucket $census.infixTrie $infixKey $census.byInfix[$infixKey] $false
+            continue
+        }
         if ($null -eq $bucketKeys) { $census.general.Add($n); continue }
         foreach ($key in $bucketKeys) {
             if (-not $census.byName.ContainsKey($key)) { $census.byName[$key] = [System.Collections.Generic.List[object]]::new() }
@@ -2594,7 +2703,36 @@ function Get-RouteCandidates($Root) {
             if ($bucket.Count -eq 0 -or -not [object]::ReferenceEquals($bucket[$bucket.Count - 1], $n)) { $bucket.Add($n) }
         }
     }
+    Complete-RouteInfixAutomaton $census.infixTrie
     return $census
+}
+
+function Complete-RouteInfixAutomaton($Trie) {
+    # r11 (sol r10 pass 11 A7, pass 12 A4): the Aho-Corasick links of the infix trie, by one breadth-first walk: each node's fail link is
+    # the longest proper suffix of its key that is also a key prefix, and its out link the nearest node on that fail chain that files a
+    # bucket. Get-RouteBucketNodes then finds every infix key a name contains in one pass over the name.
+    $Trie.fail = $Trie
+    $Trie.out = $null
+    $queue = [System.Collections.Generic.Queue[object]]::new()
+    foreach ($entry in $Trie.next.GetEnumerator()) { $entry.Value.fail = $Trie; $entry.Value.out = $null; $queue.Enqueue($entry.Value) }
+    while ($queue.Count -gt 0) {
+        $node = $queue.Dequeue()
+        foreach ($entry in $node.next.GetEnumerator()) {
+            $child = $entry.Value
+            $fail = $node.fail
+            $target = $null
+            while ($true) {
+                $script:scanCost.routeNodes++
+                $next = $null
+                if ($fail.next.TryGetValue($entry.Key, [ref]$next) -and -not [object]::ReferenceEquals($next, $child)) { $target = $next; break }
+                if ([object]::ReferenceEquals($fail, $Trie)) { $target = $Trie; break }
+                $fail = $fail.fail
+            }
+            $child.fail = $target
+            $child.out = if ($null -ne $target.bucket) { $target } else { $target.out }
+            $queue.Enqueue($child)
+        }
+    }
 }
 
 function Get-ConstantVariableCommandNames($Command, $Names) {
@@ -2677,6 +2815,23 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
             if (-not $node.next.TryGetValue([string][char]::ToUpperInvariant($Name[$at]), [ref]$child)) { break }
             $node = $child
             if ($null -ne $node.bucket) { $lists.Add($node.bucket) }
+        }
+    }
+    # r11 (sol r10 pass 11 A7, pass 12 A4): every infix key the name contains, by one Aho-Corasick walk along the name (fail links are
+    # amortized over the walk). An out chain stops at the first key already reported, whose own chain was reported with it.
+    $infix = $Census.infixTrie
+    if ($infix.next.Count -gt 0) {
+        $state = $infix
+        $reported = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        for ($at = 0; $at -lt $Name.Length; $at++) {
+            $edge = [string][char]::ToUpperInvariant($Name[$at])
+            $script:scanCost.routeNodes++
+            $script:scanCost.routeChars++
+            $child = $null
+            while (-not $state.next.TryGetValue($edge, [ref]$child) -and -not [object]::ReferenceEquals($state, $infix)) { $script:scanCost.routeNodes++; $state = $state.fail }
+            if ($state.next.TryGetValue($edge, [ref]$child)) { $state = $child }
+            $hit = if ($null -ne $state.bucket) { $state } else { $state.out }
+            while ($null -ne $hit -and $reported.Add($hit)) { $script:scanCost.routeNodes++; $lists.Add($hit.bucket); $hit = $hit.out }
         }
     }
     if ($lists.Count -eq 0) { return $null }
@@ -2842,6 +2997,9 @@ function Get-FormatLengthBound([string]$Format, $Arguments) {
                 # digits, N adds a separator per three digits and % two more digits. A double has at most 309 integer digits, so a number
                 # adds room for 309 digits, 103 separators, a sign and a percent shift on top of its own text.
                 if ($argument.kind -eq 'number') { $width += 512 }
+                # r11 (sol r10 pass 11 A3): a BigInteger (or any number) whose OWN text is long gains one separator per three digits
+                # under N or a custom ',' and two digits under P, so the allowance grows with its text: up to its length again.
+                if ($argument.kind -eq 'number') { $width += [long]([string]$argument.value).Length }
             }
             if ($m.Groups[2].Success) {
                 $alignment = 0L
@@ -3056,6 +3214,17 @@ function Get-EngineRuntimeSite($Node, $Root) {
                     return "runtime code (a value stored in the [$($Node.Type.TypeName.FullName)] variable $($inner.Extent.Text) that is not a script block literal)"
                 }
             }
+            # r11 (sol r10 pass 12 A2): an assignment is not the only store. Set-Variable, Set-Item on variable:, an alias of either,
+            # -OutVariable, a parameter, a loop variable or [ref] stores a value the typed variable converts (a string becomes a script
+            # block), so any other binding or route of the variable is runtime code too.
+            $typedTop = Get-TreeTop $Node
+            $typedName = (Get-VariableName $inner).name
+            $otherBinding = $null
+            if ((Get-OtherBindingIndex $typedTop).TryGetValue($typedName, [ref]$otherBinding)) {
+                return "runtime code (the [$($Node.Type.TypeName.FullName)] variable $($inner.Extent.Text) is also bound by $(@($otherBinding) -join ', '))"
+            }
+            $typedRoute = Get-EngineVariableRoute $typedTop $typedName
+            if ($typedRoute) { return "runtime code (the [$($Node.Type.TypeName.FullName)] variable $($inner.Extent.Text) is also bound by $typedRoute)" }
         }
         else { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
     }
@@ -3231,6 +3400,10 @@ function Test-EngineS2($Node, $Root) {
                 if ($script:topLevelFunctionEnds[$scope].TryGetValue($bare, [ref]$definedEnd) -and $definedEnd -le $parent.Extent.StartOffset) { $definedBefore = $true }
             }
             if (-not $definedBefore) { return $false }
+            # r11 (sol r10 pass 12 A1): a recipient the file writes, renames, removes or clears through the function: drive (or a function:
+            # write the scan cannot read, '*') may not be the file's own function when the call runs: the stock command may receive it.
+            $writes = Get-ProviderFunctionWrites $Root
+            if ($writes.Contains('*') -or $writes.Contains($bare)) { return $false }
             return ($defined.Contains($bare) -and @(Get-ResolvedCommandNames $parent | Where-Object { $_ -ne $bare }).Count -eq 0)
         }
         return $false
@@ -3402,25 +3575,80 @@ function Get-LiteralTextSummary($Ast) {
     if ($inner -is [System.Management.Automation.Language.BinaryExpressionAst] -and $inner.Operator -eq [System.Management.Automation.Language.TokenKind]::Plus) {
         $left = Get-LiteralTextSummary $inner.Left
         $right = if ($null -ne $left) { Get-LiteralTextSummary $inner.Right } else { $null }
-        if ($null -ne $left -and $null -ne $right) {
-            $seam = $left.tail + $right.head
-            $hit = $left.hit -or $right.hit -or ($seam -match '(?i)PSDefault|ParameterValues')
-            $match = if ($left.hit) { $left.match } elseif ($right.hit) { $right.match } elseif ($hit) { $Matches[0] } else { '' }
-            $joinedHead = $left.head + $right.head
-            $summary = @{ hit = $hit; match = $match; head = $joinedHead.Substring(0, [Math]::Min(15, $joinedHead.Length))
-                          tail = $seam.Substring([Math]::Max(0, $seam.Length - 15)) }
-            if ($left.head.Length -ge 15) { $summary.head = $left.head }
-            if ($right.tail.Length -ge 15) { $summary.tail = $right.tail }
-        }
+        if ($null -ne $left -and $null -ne $right) { $summary = Join-LiteralTextSummary $left $right }
     }
-    elseif (Test-BuiltFromLiteralsOnly $Ast) {
+    else {
+        # r11 (sol r10 pass 12 A5): any other node is read by its constant value when it folds to one, else by its literal fragments in
+        # source order (Get-LiteralFragmentSummary: the same text the old walk joined, '' for a number), summarized per node from its
+        # children's summaries. The old walk of every node's whole subtree (and a literal-only test that walked it again) made n nested
+        # -f formats cost n(n+3)/2 node reads; each node is now read once.
         $text = Get-ConstantString $Ast
-        if ($null -eq $text) { $text = -join @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value }) }
-        $hit = $text -match '(?i)PSDefault|ParameterValues'
-        $summary = @{ hit = $hit; match = $(if ($hit) { $Matches[0] } else { '' }); head = $text.Substring(0, [Math]::Min(15, $text.Length))
-                      tail = $text.Substring([Math]::Max(0, $text.Length - 15)) }
+        $summary = if ($null -ne $text) { New-LiteralTextSummary $text } else { Get-LiteralFragmentSummary $Ast }
     }
     $script:literalTextMemo[$Ast] = $summary
+    return $summary
+}
+
+function New-LiteralTextSummary([string]$Text) {
+    # The summary of one known text: whether it holds 'PSDefault' or 'ParameterValues', and its first and last 15 characters.
+    $hit = $Text -match '(?i)PSDefault|ParameterValues'
+    return @{ hit = $hit; match = $(if ($hit) { $Matches[0] } else { '' }); head = $Text.Substring(0, [Math]::Min(15, $Text.Length))
+              tail = $Text.Substring([Math]::Max(0, $Text.Length - 15)) }
+}
+
+function Join-LiteralTextSummary($Left, $Right) {
+    # The summary of the text of $Left followed by the text of $Right (a hit across the seam is found in the left tail and the right head).
+    $seam = $Left.tail + $Right.head
+    $hit = $Left.hit -or $Right.hit -or ($seam -match '(?i)PSDefault|ParameterValues')
+    $match = if ($Left.hit) { $Left.match } elseif ($Right.hit) { $Right.match } elseif ($hit) { $Matches[0] } else { '' }
+    $joinedHead = $Left.head + $Right.head
+    $summary = @{ hit = $hit; match = $match; head = $joinedHead.Substring(0, [Math]::Min(15, $joinedHead.Length))
+                  tail = $seam.Substring([Math]::Max(0, $seam.Length - 15)) }
+    if ($Left.head.Length -ge 15) { $summary.head = $Left.head }
+    if ($Right.tail.Length -ge 15) { $summary.tail = $Right.tail }
+    return $summary
+}
+
+function Get-AstChildren($Ast) {
+    # r11 (sol r10 pass 12 A5): the direct children of $Ast in source order, from an index of its whole tree built by ONE walk.
+    $children = $null
+    if ($script:astChildIndex.TryGetValue($Ast, [ref]$children)) { return , $children }
+    $top = Get-TreeTop $Ast
+    foreach ($n in @($top.FindAll({ param($x) $true }, $true))) {
+        $script:scanCost.literalWork++
+        if (-not $script:astChildIndex.ContainsKey($n)) { $script:astChildIndex[$n] = [System.Collections.Generic.List[object]]::new() }
+        if ($null -eq $n.Parent -or [object]::ReferenceEquals($n, $top)) { continue }
+        $list = $null
+        if (-not $script:astChildIndex.TryGetValue($n.Parent, [ref]$list)) { $list = [System.Collections.Generic.List[object]]::new(); $script:astChildIndex[$n.Parent] = $list }
+        $list.Add($n)
+    }
+    if (-not $script:astChildIndex.TryGetValue($Ast, [ref]$children)) { $children = [System.Collections.Generic.List[object]]::new(); $script:astChildIndex[$Ast] = $children }
+    return , $children
+}
+
+function Get-LiteralFragmentSummary($Ast) {
+    # r11 (sol r10 pass 12 A5): the summary (New-LiteralTextSummary) of the string constants under $Ast joined in source order, or $null
+    # when $Ast holds a variable (other than $true, $false, $null), a command, a script block or a $using: (Test-BuiltFromLiteralsOnly).
+    # Memoized per node and built from the children's summaries, so every node of a tree is summarized once.
+    $memoized = $null
+    if ($script:fragmentSummaryMemo.TryGetValue($Ast, [ref]$memoized)) { return $memoized }
+    $script:scanCost.literalWork++
+    $summary = $null
+    if ($Ast -is [System.Management.Automation.Language.VariableExpressionAst]) {
+        if (@('true', 'false', 'null') -contains $Ast.VariablePath.UserPath.ToLowerInvariant()) { $summary = New-LiteralTextSummary '' }
+    }
+    elseif ($Ast -is [System.Management.Automation.Language.CommandAst] -or $Ast -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+            $Ast -is [System.Management.Automation.Language.UsingExpressionAst]) { $summary = $null }
+    elseif ($Ast -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $summary = New-LiteralTextSummary ([string]$Ast.Value) }
+    else {
+        $summary = New-LiteralTextSummary ''
+        foreach ($child in (Get-AstChildren $Ast)) {
+            $part = Get-LiteralFragmentSummary $child
+            if ($null -eq $part) { $summary = $null; break }
+            $summary = Join-LiteralTextSummary $summary $part
+        }
+    }
+    $script:fragmentSummaryMemo[$Ast] = $summary
     return $summary
 }
 
@@ -4107,7 +4335,10 @@ function Get-SpliceCallSites([string]$Path) {
     # call there binds the way the replacement says, not the way its text reads. The source's own aliases are the shadow rule above.
     $importedReplacement = ''
     foreach ($evaluated in @('Join-Path', 'Split-Path', 'New-Object', 'Get-AttrCudaEmbeddedFunctionSource')) {
+        $script:aliasClosureOverflow = $false
         $runsAs = @(Resolve-CommandNames $evaluated $script:importedAliases.map $script:importedAliases.wildcard | Where-Object { $_ -ne $evaluated.ToLowerInvariant() })
+        # r11: a closure past the limit is unreadable, so it may run as anything.
+        if ($script:aliasClosureOverflow) { $script:aliasClosureOverflow = $false; $importedReplacement = "an alias a -ModulePath module defines makes $evaluated resolve into more than $($script:aliasClosureLimit) names"; break }
         if ($runsAs.Count -gt 0) { $importedReplacement = "an alias a -ModulePath module defines makes $evaluated run as $($runsAs -join ', ')"; break }
     }
     # r11 adversary pass 2 (A3): so does a function a -ModulePath module defines under that name (`function Join-Path { ... }`, exported).
