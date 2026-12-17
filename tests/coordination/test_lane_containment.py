@@ -41,6 +41,81 @@ def run_lane(cmd, env, timeout=None, **kwargs):
             f"lane run exceeded its {budget} s budget (LANE_RUN_TIMEOUT_SEC): {subprocess.list2cmdline([str(c) for c in cmd])}"
         ) from exc
 
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r11 (r10 verdict, sol): fixture cleanup must end only the process the fixture started. A bare
+# `taskkill /F /PID <number read from a file>` kills whatever Windows has since given that number to, when the fixture child exited and
+# the pid was reused before the finally block ran. A fixture process writes its (or its child's) pid file AFTER it was created, so the
+# process the file names was created at or before the file's last write; a process created after that is a reuse and is left alone.
+# A process that cannot be read (gone, or no access) is never killed blind.
+_PID_REUSE_SLACK_NS = 100_000_000
+
+
+def _end_pinned_process(pid, accept, tree=False):
+    """End `pid` only when accept(creation time as Unix ns) is True, reading that time and ending the process on ONE open handle.
+
+    r12 (F8-siblings): Windows never gives a pid to a new process while any handle to the old one is open, so holding the handle from the
+    identity read to the kill leaves no window in which the number can be reused. Never kills blind: a process that cannot be opened, whose
+    times cannot be read, or that has already exited is left alone. True when the kill was issued and the process had not exited."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    handle = k.OpenProcess(0x1000 | 0x0001, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+    if not handle:
+        return False
+    try:
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not k.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
+            return False
+        if exited.dwHighDateTime or exited.dwLowDateTime:
+            return False   # already exited (a handle held elsewhere keeps the object readable): nothing left to end
+        filetime = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        if not accept((filetime - 116444736000000000) * 100):
+            return False
+        if tree:
+            # taskkill resolves the number while this handle is still open, so the number still names the process accepted above.
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False)
+            return True
+        return bool(k.TerminateProcess(handle, 1))
+    finally:
+        k.CloseHandle(handle)
+
+
+_UTC_O_TEXT = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,7}))?Z")
+
+
+def _created_ns_from_utc_text(text):
+    """A .NET round-trip ('o') UTC time, as identity() and the receipts write it, as Unix ns at its 100 ns precision; None otherwise."""
+    import calendar
+    m = _UTC_O_TEXT.fullmatch(text) if isinstance(text, str) else None
+    if m is None:
+        return None
+    seconds = calendar.timegm(tuple(int(m.group(i)) for i in range(1, 7)))
+    return seconds * 1_000_000_000 + int((m.group(7) or "").ljust(7, "0")) * 100
+
+
+def _kill_fixture_pid(pid_file, tree=False):
+    """End the process a fixture's pid file names, only if it is that fixture's own process. True when a kill was sent."""
+    pid_file = Path(pid_file)
+    if not pid_file.exists():
+        return False
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8-sig").strip())
+    except ValueError:
+        return False
+    written = pid_file.stat().st_mtime_ns
+    return _end_pinned_process(pid, lambda created: created <= written + _PID_REUSE_SLACK_NS, tree=tree)
+
+
 # PR #105 round 4: Invoke-Lane.ps1 classifies containment.ownerAbsentReason into a
 # CLOSED set of fixed tokens, chosen by WHERE a failure happened rather than by what
 # its raw exception message said -- free text is not admissible evidence about a
@@ -130,8 +205,11 @@ def wait_absent(item, seconds=10):
 
 
 def stop_exact(item):
-    if identity(item["pid"]) == item["createdUtc"]:
-        subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",f"Stop-Process -Id {int(item['pid'])} -Force"],timeout=PWSH_PROBE_TIMEOUT_SEC,check=False)
+    # r12 (F8-siblings): the identity read and the kill share one pinned handle (_end_pinned_process); an unreadable createdUtc kills nothing.
+    expected = _created_ns_from_utc_text(item.get("createdUtc"))
+    if expected is None or item.get("pid") is None:
+        return
+    _end_pinned_process(item["pid"], lambda created: created == expected)
 
 
 @pytest.fixture
@@ -696,6 +774,309 @@ def test_codex_lane_resolves_tier_to_the_highest_version_slug_in_the_cache(fixtu
     assert json.loads(cache.read_text(encoding="utf-8"))["fetched_at"]==q["codexModelsFetchedAt"]
     # ...and the version of the CLI that wrote that shared cache (it can differ from codexExe.version).
     assert q["codexModelsClientVersion"]==CODEX_MODELS_CACHE_CLIENT_VERSION
+
+
+@pytest.mark.parametrize("prefix,separator,fraction", [
+    ("", "T", ""), ("", "T", ".5"), ("", "T", ".707255"), ("", "T", ".7072559"), ("", "T", ".707255900"),
+    ("", "t", ".707255900"), ("", " ", ".707255900")])
+def test_codex_lane_receipt_keeps_the_catalogue_stamp_text_exactly(fixture_tree, prefix, separator, fraction):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2, adversary A3 (sibling of A1 in Promote-CodexPin.ps1):
+    # ConvertFrom-Json turned a short enough ISO stamp into a [datetime], and [string] then wrote
+    # '12/04/2026 03:29:38' (no zone, no fraction) into the receipt. Every accepted stamp shape
+    # must reach codexModelsFetchedAt as the cache wrote it.
+    # r3 (r2b pass 3 A3): an accepted stamp is RFC 3339 text (T, t or a space between date and time,
+    # 1-9 fraction digits, Z/z or +hh:mm); the stamps r2 had to decode (a tab before, a quote or a
+    # backslash as the separator) are now refused by the resolver, below.
+    stamp=prefix+time.strftime("%Y-%m-%d\x00%H:%M:%S",time.gmtime()).replace("\x00",separator)+fraction+"Z"
+    cache=fixture_tree["root"]/"models_cache.json"
+    cache.write_text(codex_models_cache_text(("gpt-6-sol",),fetched_at=stamp),encoding="utf-8")
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    env=dict(env); env["MLV_CODEX_MODELS_CACHE"]=str(cache)
+    r=run_lane(cmd,env)
+    assert r.returncode==0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["resolvedModel"]=="gpt-6-sol"
+    assert q["codexModelsFetchedAt"]==stamp,(q["codexModelsFetchedAt"],stamp)
+
+
+@pytest.mark.parametrize("stamp_shape", ["\t{d}T{t}.707255900Z", '{d}"{t}.707255900Z', "{d}\\{t}.707255900Z",
+                                         "{d}é{t}.707255900Z", "{d}T{t}.7072559001Z", "{d}T{t}Z\n", "{d}T{t}+0000"])
+def test_codex_lane_refuses_a_catalogue_stamp_that_is_not_rfc3339(fixture_tree, stamp_shape):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): Python's fromisoformat takes any one character
+    # between date and time, so the resolver used to answer ok for stamps no consumer could check. The
+    # resolver now accepts only the RFC 3339 shape both consumers re-check; anything else is refused.
+    stamp=stamp_shape.format(d=time.strftime("%Y-%m-%d",time.gmtime()),t=time.strftime("%H:%M:%S",time.gmtime()))
+    cache=fixture_tree["root"]/"models_cache.json"
+    cache.write_text(codex_models_cache_text(("gpt-6-sol",),fetched_at=stamp),encoding="utf-8")
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    env=dict(env); env["MLV_CODEX_MODELS_CACHE"]=str(cache)
+    r=run_lane(cmd,env)
+    assert r.returncode!=0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"]=="failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert "cache-malformed:no-parseable-fetched_at" in q["failure"], q["failure"]
+    assert q["resolvedModel"]=="unknown"
+
+
+# An independent statement of the stamp grammar the resolver and both consumers share (RFC 3339, the
+# shape the Codex CLI writes): written here, not imported, so the property test checks the resolver
+# against the contract rather than against itself. r5 (r4 pass A4): every field is bounded (the stamps the
+# property test below generates are real instants, so this regex is exact over its domain; the calendar
+# itself is checked by the arithmetic oracle of the differential test after it).
+_RFC3339_ORACLE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])[Tt ](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
+                             r"(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.ASCII)
+
+
+def test_codex_resolver_stamp_is_exact_unicode_text_or_refused_over_generated_stamps(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2 pass A6), property test: over generated catalogue stamps the
+    # multi-tier resolver either refuses with a typed cache-* error, or returns every tier from the one
+    # catalogue with fetchedAt equal to the input text exactly (oracle: Python string equality) and
+    # encodable as strict UTF-8 (what System.Text.Json's GetString needs). A stamp holding a lone
+    # surrogate (oracle: a code point in U+D800..U+DFFF) is always refused as cache-malformed.
+    # r3 (r2b pass 3 A3): the resolver accepts a stamp EXACTLY when the independent RFC 3339 oracle above
+    # matches it whole (every generated stamp is fresh), and refuses every other one as cache-malformed.
+    import datetime as dt, random
+    spec = importlib.util.spec_from_file_location("resolve_codex_tier_r2b", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    rng = random.Random(20261204)
+    now = dt.datetime.now(dt.timezone.utc)
+    separators = ["T", "T", "T", "t", " ", "\t", "x", "é", " ", '"', "\\", "\ud800", "\udfff"]
+    accepted = refused_surrogate = refused_shape = 0
+    for i in range(600):
+        at = now - dt.timedelta(seconds=rng.randint(0, 6 * 86400))
+        fraction = "" if rng.random() < 0.2 else "." + "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 12)))
+        stamp = (rng.choice(["", "", "", "", "\t", " "]) + at.strftime("%Y-%m-%d") + rng.choice(separators) + at.strftime("%H:%M:%S")
+                 + fraction + rng.choice(["Z", "z", "+00:00", "", "Z\n"]))
+        cache = tmp_path / ("c%d.json" % i)
+        write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"), fetched_at=stamp)
+        meta, tier, error = mod.resolve_tiers(["sol", "luna"], str(cache), now=now)
+        has_surrogate = any(0xD800 <= ord(c) <= 0xDFFF for c in stamp)
+        in_grammar = _RFC3339_ORACLE.fullmatch(stamp) is not None
+        assert (meta is not None) == in_grammar, (stamp, error)
+        if meta is None:
+            assert error.startswith("cache-malformed:no-parseable-fetched_at"), (stamp, tier, error)
+            if has_surrogate:
+                refused_surrogate += 1
+            else:
+                refused_shape += 1
+            continue
+        assert not has_surrogate, stamp
+        assert meta["fetchedAt"] == stamp, (meta["fetchedAt"], stamp)
+        stamp.encode("utf-8")
+        assert meta["models"] == {"sol": "gpt-6.1-sol", "luna": "gpt-6-luna"}, meta
+        accepted += 1
+    assert accepted > 50 and refused_surrogate > 5 and refused_shape > 50, (accepted, refused_surrogate, refused_shape)
+
+
+def _rfc3339_stamp_oracle(stamp):
+    # Exact arithmetic statement of the catalogue-stamp grammar, no regex and no datetime: YYYY-MM-DD, one of
+    # T/t/space, hh:mm:ss, an optional 1-9 digit fraction, then Z/z or +hh:mm/-hh:mm. Year >= 1, the day exists
+    # in its month (Gregorian leap rule), hour <= 23, minute and second <= 59, offset hour <= 23, minute <= 59.
+    digits = set("0123456789")
+    def num(text):
+        return int(text) if text and all(c in digits for c in text) else None
+    if len(stamp) < 20 or stamp[4] != "-" or stamp[7] != "-" or stamp[10] not in "Tt " or stamp[13] != ":" or stamp[16] != ":":
+        return False
+    year, month, day = num(stamp[0:4]), num(stamp[5:7]), num(stamp[8:10])
+    hour, minute, second = num(stamp[11:13]), num(stamp[14:16]), num(stamp[17:19])
+    if None in (year, month, day, hour, minute, second):
+        return False
+    rest = stamp[19:]
+    if rest.startswith("."):
+        end = 1
+        while end < len(rest) and rest[end] in digits:
+            end += 1
+        if not 1 <= end - 1 <= 9:
+            return False
+        rest = rest[end:]
+    if rest in ("Z", "z"):
+        pass
+    elif len(rest) == 6 and rest[0] in "+-" and rest[3] == ":":
+        oh, om = num(rest[1:3]), num(rest[4:6])
+        if oh is None or om is None or oh > 23 or om > 59:
+            return False
+    else:
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    return year >= 1 and 1 <= month <= 12 and 1 <= day <= days[month - 1] and hour <= 23 and minute <= 59 and second <= 59
+
+
+_STAMP_CHECK_HARNESS = r'''param([string]$Launcher, [string]$Promoter, [string]$In, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$doc = [System.Text.Json.JsonDocument]::Parse([System.IO.File]::ReadAllText($In))
+$stamps = @(foreach ($el in $doc.RootElement.EnumerateArray()) { $el.GetString() })
+$result = [ordered]@{}
+foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($pair[1], [ref]$null, [ref]$null)
+    $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$CODEX_FETCHED_AT_PATTERN' }, $true)
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-CodexFetchedAtStamp' }, $true)
+    if ($null -eq $assign -or $null -eq $fn) { throw "$($pair[0]) has no `$CODEX_FETCHED_AT_PATTERN or no Test-CodexFetchedAtStamp" }
+    . ([scriptblock]::Create($assign.Extent.Text))
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $result[$pair[0]] = @(foreach ($s in $stamps) { [bool](Test-CodexFetchedAtStamp $s) })
+}
+[System.IO.File]::WriteAllText($Out, ($result | ConvertTo-Json -Compress -Depth 3))
+'''
+
+
+def test_codex_fetched_at_grammar_matches_an_exact_calendar_oracle_in_the_resolver_and_both_consumers(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A4, FIX-ROUND-CLASS-SWEEP-1 item 4): the shared stamp pattern took
+    # any two digits per field, so the resolver answered ok for offset +00:60 (Python normalized it to +01:00) and
+    # both consumers accepted 2026-02-30, which the resolver itself refuses. Differential test over generated
+    # field values (in and out of range, leap and non-leap Februaries, year 0000): the resolver's own stamp parser
+    # and both consumers' Test-CodexFetchedAtStamp accept a stamp EXACTLY when the arithmetic oracle above does.
+    import random
+    spec = importlib.util.spec_from_file_location("resolve_codex_tier_r5", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    rng = random.Random(20261205)
+    def two(top):
+        return "%02d" % rng.randint(0, top)
+    stamps = ["2026-12-04T12:00:00+00:60", "2026-02-30T12:00:00Z", "2024-02-29T00:00:00Z", "2100-02-29T00:00:00Z",
+              "2000-02-29T00:00:00Z", "0000-01-01T00:00:00Z", "0001-01-01T00:00:00Z", "2026-12-04T24:00:00Z",
+              "2026-12-04T23:59:60Z", "2026-04-31T00:00:00Z", "2026-12-04T00:00:00-23:59", "2026-12-04T00:00:00+24:00"]
+    for _ in range(1500):
+        year = rng.choice(["0000", "0001", "1900", "2000", "2024", "2025", "2026", "2100", "2400", "9999", "%04d" % rng.randint(0, 9999)])
+        month = rng.choice([two(13), "%02d" % rng.randint(1, 12)])
+        day = rng.choice([two(32), "%02d" % rng.randint(28, 31), "%02d" % rng.randint(1, 28)])
+        clock = rng.choice([two(25), "%02d" % rng.randint(0, 23)]) + ":" + rng.choice([two(61), two(59)]) + ":" + rng.choice([two(61), two(59)])
+        fraction = rng.choice(["", "", "." + "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 10)))])
+        zone = rng.choice(["Z", "z", rng.choice("+-") + rng.choice([two(25), two(23)]) + ":" + rng.choice([two(61), two(59)])])
+        stamps.append(year + "-" + month + "-" + day + rng.choice(["T", "t", " "]) + clock + fraction + zone)
+    expected = [_rfc3339_stamp_oracle(s) for s in stamps]
+    assert sum(expected) > 300 and len(expected) - sum(expected) > 300, sum(expected)
+    resolver = [mod._parse_fetched_at(s) is not None for s in stamps]
+    assert [s for s, e, g in zip(stamps, expected, resolver) if e != g] == []
+    stamp_file = tmp_path / "stamps.json"; stamp_file.write_text(json.dumps(stamps), encoding="utf-8")
+    harness = tmp_path / "stamp-check.ps1"; harness.write_text(_STAMP_CHECK_HARNESS, encoding="utf-8")
+    out = tmp_path / "stamp-check.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE),
+                        "-Promoter", str(ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"),
+                        "-In", str(stamp_file), "-Out", str(out)], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads(out.read_text(encoding="utf-8"))
+    for consumer in ("launcher", "promoter"):
+        assert len(got[consumer]) == len(stamps), consumer
+        assert [s for s, e, g in zip(stamps, expected, got[consumer]) if e != g] == [], consumer
+
+
+_FRESH_BOUNDARY_HARNESS = r'''param([string]$Launcher, [string]$Promoter, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$result = [ordered]@{}
+foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($pair[1], [ref]$null, [ref]$null)
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-CodexFetchedAtFresh' }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    # Stamps built from THIS process's clock just before the check: whole seconds plus a .999999 fraction.
+    # r9 (r8 pass A9): built at the START of a UTC second (fraction under 0.2 s), so a check up to 0.5 s later
+    # still sits on the same side of both boundaries; a stamp built at .9999989 could cross one before the check.
+    # r9 (r9 pass A6): a pause between building the stamps and the check (a descheduled process) can still move
+    # the clock across a boundary, so a measurement is kept only when no more than 0.5 s passed between the clock
+    # read and the end of both checks; otherwise it is taken again (at most 20 times, then the harness fails loudly).
+    $kept = $null
+    for ($attempt = 0; $attempt -lt 20 -and $null -eq $kept; $attempt++) {
+        # r9 re-pass A17: the elapsed time is also read from a monotonic Stopwatch, so a wall clock that is stepped
+        # between the read and the check cannot make a bad measurement look quick.
+        $monotonic = [System.Diagnostics.Stopwatch]::new()
+        do { $now = [DateTime]::UtcNow } while (($now.Ticks % 10000000) -gt 2000000)
+        $monotonic.Restart()
+        $ahead = [DateTime]::new($now.AddDays(1).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
+        $old = [DateTime]::new($now.AddDays(-7).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
+        $measured = @([bool](Test-CodexFetchedAtFresh $ahead), [bool](Test-CodexFetchedAtFresh $old))
+        $wallMs = ([DateTime]::UtcNow - $now).TotalMilliseconds
+        if ($monotonic.ElapsedMilliseconds -le 500 -and $wallMs -ge 0 -and $wallMs -le 500) { $kept = $measured }
+    }
+    if ($null -eq $kept) { throw 'no uninterrupted measurement in 20 attempts' }
+    $result[$pair[0]] = $kept
+}
+[System.IO.File]::WriteAllText($Out, ($result | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_fetched_at_freshness_counts_the_fraction_like_the_resolver(tmp_path):
+    # r5 pass 2 A1: the consumers' freshness check dropped the fraction, so a stamp 1 day + 0.99 s ahead passed
+    # (the resolver refuses it) and one 6 days 23:59:59.0 old was refused (the resolver accepts it). The check
+    # now keeps microseconds, as the resolver's fromisoformat does: [refused ahead, accepted old] in both scripts.
+    harness = tmp_path / "fresh-boundary.ps1"; harness.write_text(_FRESH_BOUNDARY_HARNESS, encoding="utf-8")
+    out = tmp_path / "fresh-boundary.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE),
+                        "-Promoter", str(ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"), "-Out", str(out)],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads(out.read_text(encoding="utf-8"))
+    assert got == {"launcher": [False, True], "promoter": [False, True]}, got
+
+
+def _semver_pin_oracle(text):
+    # Exact, regex-free: <digits>.<digits>.<digits> then optionally '-' and one or more ASCII letters, digits or dots.
+    ascii_digits = set("0123456789")
+    ascii_alnum_dot = ascii_digits | set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.")
+    core, sep, pre = text.partition("-")
+    parts = core.split(".")
+    if len(parts) != 3 or not all(p and all(c in ascii_digits for c in p) for p in parts):
+        return False
+    return not sep or (bool(pre) and all(c in ascii_alnum_dot for c in pre))
+
+
+def _mcp_name_oracle(text):
+    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+    return bool(text) and all(c in allowed for c in text)
+
+
+_ASCII_CHECK_HARNESS = r'''param([string]$Launcher, [string]$Promoter, [string]$In, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$doc = [System.Text.Json.JsonDocument]::Parse([System.IO.File]::ReadAllText($In))
+$texts = @(foreach ($el in $doc.RootElement.EnumerateArray()) { $el.GetString() })
+$result = [ordered]@{}
+foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
+    $source = [System.IO.File]::ReadAllText($pair[1])
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($pair[1], [ref]$null, [ref]$null)
+    $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$CODEX_PIN_VERSION_PATTERN' }, $true)
+    . ([scriptblock]::Create($assign.Extent.Text))
+    # The MCP server-name check is an inline literal at its one call site; take it from the source.
+    $m = [regex]::Match($source, '\$name -cnotmatch (''[^'']+'')')
+    if (-not $m.Success) { throw "$($pair[0]) has no `$name -cnotmatch '<pattern>' MCP name check" }
+    $namePattern = $m.Groups[1].Value.Trim("'")
+    $result[$pair[0] + '-version'] = @(foreach ($t in $texts) { [bool]($t -cmatch $CODEX_PIN_VERSION_PATTERN) })
+    $result[$pair[0] + '-name'] = @(foreach ($t in $texts) { [bool]($t -cmatch $namePattern) })
+}
+[System.IO.File]::WriteAllText($Out, ($result | ConvertTo-Json -Compress -Depth 3))
+'''
+
+
+def test_codex_pin_version_and_mcp_name_checks_match_an_exact_ascii_oracle(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (FIX-ROUND-CLASS-SWEEP-1 item 4 for r4 pass A6, fixed in 5f3a2d68 by rows
+    # only): over generated strings mixing ASCII with the characters a case-insensitive or Unicode-aware match
+    # lets through (U+212A KELVIN SIGN, U+0130, U+017F long s, fullwidth digits, a trailing LF), the pin
+    # version check and the MCP server-name check in BOTH scripts accept a string exactly when the regex-free
+    # ASCII oracles above do.
+    import random
+    rng = random.Random(20261205)
+    alphabet = list("0123456789") * 3 + list("abkKsSzZ") + [".", ".", "-", "-", "_", " ", "\n", "K", "İ", "ſ", "１", "é"]
+    texts = ["0.168.0", "0.168.0-alpha.1", "0.168.0\n", "0.168.0-K", "node_repl", "node_repl\n", "Kelvin", "a-b_C9", ""]
+    for _ in range(1200):
+        if rng.random() < 0.5:
+            parts = ["".join(rng.choice("0123456789１") for _ in range(rng.randint(0, 3))) for _ in range(rng.choice([2, 3, 3, 3, 4]))]
+            text = ".".join(parts)
+            if rng.random() < 0.5:
+                text += "-" + "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 5)))
+        else:
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 10)))
+        texts.append(text)
+    want_version = [_semver_pin_oracle(t) for t in texts]
+    want_name = [_mcp_name_oracle(t) for t in texts]
+    assert sum(want_version) > 40 and sum(want_name) > 100, (sum(want_version), sum(want_name))
+    text_file = tmp_path / "texts.json"; text_file.write_text(json.dumps(texts), encoding="utf-8")
+    harness = tmp_path / "ascii-check.ps1"; harness.write_text(_ASCII_CHECK_HARNESS, encoding="utf-8")
+    out = tmp_path / "ascii-check.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE),
+                        "-Promoter", str(ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"),
+                        "-In", str(text_file), "-Out", str(out)], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads(out.read_text(encoding="utf-8"))
+    for script in ("launcher", "promoter"):
+        assert [t for t, e, g in zip(texts, want_version, got[script + "-version"]) if e != g] == [], script
+        assert [t for t, e, g in zip(texts, want_name, got[script + "-name"]) if e != g] == [], script
 
 
 def _write_png(path, payload):
@@ -2223,10 +2604,6 @@ def _pid_alive(pid):
     return r.returncode==0
 
 
-def _stop_pid(pid):
-    subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",f"Stop-Process -Id {int(pid)} -Force -ErrorAction SilentlyContinue"],capture_output=True,timeout=PWSH_PROBE_TIMEOUT_SEC,check=False)
-
-
 def _assert_the_reader_was_gone_before_release(root, q):
     pid=_reader_pid(root)
     try:
@@ -2235,7 +2612,7 @@ def _assert_the_reader_was_gone_before_release(root, q):
         assert not _pid_alive(pid), "a descendant holding the snapshot path outlived the lane"
         assert q.get("imageHoldRelease")=="released",q
     finally:
-        _stop_pid(pid)
+        _kill_fixture_pid(root/"reader.pid")
 
 
 def test_r12_iter1_a1_a_codex_child_alive_when_the_launch_path_throws_is_killed_before_its_holds_are_released(fixture_tree):
@@ -2476,12 +2853,14 @@ def test_r13_iter2_a1_sibling_the_mcp_probe_starts_no_process_after_its_deadline
     # with it, so a host that finishes the shim re-hash in under 1 ms reads 0 ms, starts the probe, and the probe's own expiry is codex-mcp-list-unreadable (127,
     # pinned elsewhere as the contract for a probe that ran) -- seen on three hosted jobs. The delay below sits between the stopwatch start and that check, so the
     # budget is spent on any host and this test pins only the branch it names.
-    old="$probeBudgetMs = [math]::Max(1, $TimeoutMs)"
-    check="        if ($probeSw.ElapsedMilliseconds -ge $probeBudgetMs) { throw [TimeoutException]::new('launch-budget-exhausted') }\n"
+    # r10 (r9 pass 4 A1): the probe's deadline is an absolute point on the lane's clock; the mutation puts it 1 ms after entry.
+    old="    # For the messages only: what was left of the deadline when the probe was asked for.\n"
+    check="        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { Stop-McpProbeExpired $null }\n"
     def mutation(text):
         assert text.count(old)==1, "the probe budget moved; update this fixture mutation"
         assert text.count(check)==1, "the probe's pre-start deadline check moved; update this fixture mutation"
-        text=text.replace(old,"$probeBudgetMs = 1")
+        # r11: which budget ran out decides the typed answer, so the mutation spends the LANE's budget (its deadline is this same point).
+        text=text.replace(old,"    $DeadlineMs = $Clock.Elapsed.TotalMilliseconds + 1\n    $LaneDeadlineMs = $DeadlineMs\n"+old)
         return text.replace(check,"        Start-Sleep -Milliseconds 50\n"+check)
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol",mutation=mutation)
     r=run_lane(cmd,env)
@@ -2549,7 +2928,7 @@ def test_r14_b3_b_an_exited_child_with_a_live_descendant_is_explicit_uncertainty
         assert q["codexDirectChildStop"]=="uncertain:already-exited",q
         assert "codex-direct-child-uncertain:already-exited" in q["failure"],q
     finally:
-        _stop_pid(pid)
+        _kill_fixture_pid(hold)
 
 
 @pytest.mark.parametrize("token,mutations",[
@@ -3321,6 +3700,73 @@ def test_codex_resolver_degenerate_json_without_ok_field_fails_closed_with_typed
     assert q["state"]=="failed"
     assert "codex-tier-resolution-failed" in (q["failure"] or "")
     assert q["resolvedModel"]=="unknown"
+
+
+@pytest.mark.parametrize("out", [
+    '[{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"2026-12-04T00:00:00.123456789Z"}]',
+    '{"ok":"false","tier":"luna","resolvedModel":"gpt-6-luna"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6-luna","fetchedAt":"2026-12-04T00:00:00Z"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol\\n","fetchedAt":"2026-12-04T00:00:00Z"}'])
+def test_codex_resolver_result_the_lane_cannot_trust_fails_closed(fixture_tree, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2b pass 2 A3): ConvertFrom-Json unwrapped a one-element array
+    # and read "false" as true, so the lane ran with a null stamp or another tier's model. The result
+    # must be a JSON object, ok must be JSON true, and resolvedModel a whole gpt-<version>-<tier> slug.
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    (fixture_tree["root"]/"resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    r=run_lane(cmd,env)
+    assert r.returncode!=0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"]=="failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert q["resolvedModel"]=="unknown"
+
+
+# r5 (r4 pass A9): the consumers now refuse a stamp more than 7 days old, so a success fixture is stamped now.
+_R3_STAMP = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".123456789Z"
+
+
+@pytest.mark.parametrize("out", [
+    # A1: a member given twice (the first string won, the last ok won)
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","resolvedModel":null,"fetchedAt":"%s"}' % _R3_STAMP,
+    '{"ok":false,"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s"}' % _R3_STAMP,
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","fetchedAt":false}' % _R3_STAMP,
+    # A2: a culture comparison ignores U+00AD, so 'fetched<SHY>At' was read as fetchedAt
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetched\\u00adAt":"%s"}' % _R3_STAMP,
+    '{"ok":true,"tier":"so\\u00adl","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s"}' % _R3_STAMP,
+    # A3: a contrary tier, a stamp that is not catalogue text, a missing stamp, a non-string writer version
+    '{"ok":true,"tier":"luna","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s"}' % _R3_STAMP,
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":{"from":"luna"}}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"yesterday"}',
+    # r5 (r4 pass A9): a well-formed stamp the resolver itself refuses as stale (or as too far ahead)
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"1900-01-01T00:00:00Z"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"9999-01-01T00:00:00Z"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","clientVersion":true}' % _R3_STAMP,
+    # r4 pass A5: 'cache' is emitted only on failure; a success result carrying it (here an object) is refused
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","cache":{"path":"other.json"}}' % _R3_STAMP])
+def test_codex_resolver_result_with_ambiguous_or_untyped_members_fails_closed(fixture_tree, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A1-A3): the lane reads the resolver result strictly --
+    # a JSON object whose member names are known and unique (compared ordinally), ok JSON true, tier
+    # equal to the lane's tier, fetchedAt RFC 3339 text, clientVersion a string or null.
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    (fixture_tree["root"]/"resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    r=run_lane(cmd,env)
+    assert r.returncode!=0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"]=="failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert q["resolvedModel"]=="unknown"
+
+
+def test_codex_resolver_result_in_the_resolvers_own_shape_is_read_exactly(fixture_tree):
+    # r3 control for the strict reader above: the shape resolve-codex-tier.py prints is accepted, and the
+    # receipt carries the stamp and the writer version as that text.
+    out='{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"%s","clientVersion":"0.168.0"}' % _R3_STAMP
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    (fixture_tree["root"]/"resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    r=run_lane(cmd,env)
+    assert r.returncode==0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["resolvedModel"]=="gpt-6.2-sol"
+    assert q["codexModelsFetchedAt"]==_R3_STAMP and q["codexModelsClientVersion"]=="0.168.0", q
 
 
 # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 1): a REAL lane launch (an unmodified
@@ -4246,7 +4692,19 @@ def test_codex_workspace_write_lane_keeps_mcp_servers_unchanged(fixture_tree):
     ('{"name":"node_repl"}', "0"),                      # not a JSON array
     ('[{"enabled":true}]', "0"),                        # entry without a name
     ('[{"name":"a.b","enabled":true}]', "0"),           # name unsafe in a dotted -c key
-], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name"])
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (`$` anchor class, sibling of the pin version pattern): `$` also
+    # matched before a final LF, so 'node_repl<LF>' passed and its -c key could not disable that server.
+    ('[{"name":"node_repl\\n","enabled":true}]', "0"),
+    # r4 pass A6: -notmatch is case-insensitive, so [A-Za-z] also matched U+212A KELVIN SIGN and U+0130
+    ('[{"name":"\\u212a","enabled":true}]', "0"),
+    ('[{"name":"\\u0130","enabled":true}]', "0"),
+    # r11 (r10 verdict, sol): [string] cast these into names that passed the pattern ('7', 'True', 'node_repl'); a name must BE a JSON string
+    ('[{"name":7,"enabled":true}]', "0"),
+    ('[{"name":true,"enabled":true}]', "0"),
+    ('[{"name":["node_repl"],"enabled":true}]', "0"),
+    ('[{"name":null,"enabled":true}]', "0"),
+], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name","name-trailing-lf","name-kelvin","name-dotted-i",
+        "name-number","name-boolean","name-array","name-null"])
 def test_codex_read_only_lane_refuses_launch_when_mcp_list_is_unreadable(fixture_tree, output, exit_code):
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
     listing=fixture_tree["root"]/"mcp-list.json"; listing.write_text(output,encoding="utf-8")
@@ -4263,9 +4721,15 @@ def test_codex_read_only_lane_refuses_launch_when_mcp_list_is_unreadable(fixture
 # stream is capped. (a) the wrapper exits 0 while a descendant keeps the inherited stdout open for far
 # longer than the probe budget -> a named stream refusal inside budget plus margin, not an unbounded wait.
 def test_codex_read_only_lane_refuses_when_a_descendant_holds_the_mcp_list_pipe(fixture_tree):
-    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
-    budget_sec=10; hold_sec=40
-    cmd[cmd.index("-TimeoutSec")+1]=str(budget_sec)
+    # r11 (r10 verdict, sol): an expiry is classified by WHICH budget ran out. This is the probe's OWN cap running out on a lane that still
+    # has time (the cap is mutated to 8 s on a 60 s lane), so it is the probe's typed refusal; the lane-budget twin is the next test.
+    cap="$mcpListDeadlineMs = [math]::Min($sw.Elapsed.TotalMilliseconds + 60000.0, $TimeoutSec * 1000.0)"
+    def mutation(text):
+        assert text.count(cap)==1, "the probe cap moved; update this fixture mutation"
+        return text.replace(cap, cap.replace("60000.0","8000.0"))
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol",mutation=mutation)
+    budget_sec=8; hold_sec=40
+    cmd[cmd.index("-TimeoutSec")+1]="60"
     hold_pid=fixture_tree["root"]/"hold.pid"
     env["MLV_FIXTURE_MCP_LIST_HOLD_PIPE_SECONDS"]=str(hold_sec); env["MLV_FIXTURE_MCP_HOLD_PID"]=str(hold_pid)
     # Files, not pipes: the lingering descendant may inherit the launcher's own handles, and only the
@@ -4276,15 +4740,35 @@ def test_codex_read_only_lane_refuses_when_a_descendant_holds_the_mcp_list_pipe(
         with open(out,"wb") as f:
             r=subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=hold_sec+30)
     finally:
-        if hold_pid.exists():
-            subprocess.run(["taskkill","/F","/PID",hold_pid.read_text(encoding="utf-8-sig").strip()],capture_output=True,check=False)
+        _kill_fixture_pid(hold_pid)
     elapsed=time.monotonic()-started
     assert r.returncode!=0,out.read_text(encoding="utf-8",errors="replace")
     q=json.loads(receipt.read_text(encoding="utf-8"))
     assert q["state"]=="failed"
-    assert "codex-mcp-list-unreadable: output streams did not close within" in (q["failure"] or ""), q["failure"]
-    assert "a descendant may hold the pipe" in q["failure"], q["failure"]
+    assert "codex-mcp-list-unreadable: 'codex mcp list --json' did not complete within its" in (q["failure"] or ""), q["failure"]
+    assert "probe budget (the lane budget is not spent)" in q["failure"], q["failure"]
     assert elapsed<budget_sec+10, f"refusal took {elapsed:.1f}s against a {budget_sec}s probe budget (descendant held the pipe {hold_sec}s)"
+    assert not (fixture_tree["root"]/"args.json").exists(), "the codex exec lane must never start"
+
+
+def test_r11_a4_a_descendant_holding_the_mcp_list_pipe_past_the_lane_budget_is_the_lane_timeout(fixture_tree):
+    # r10 verdict (sol) INV-1 twin: -TimeoutSec 10 is the budget that binds (the probe cap is 60 s), and the wrapper exited while a
+    # descendant held the pipe. The lane ran out of time: timedOut, exit 124, never 'codex-mcp-list-unreadable'. r10 classified this from the
+    # pipe state ('output streams did not close') and booked an unreadable listing on a lane whose own deadline had expired.
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    budget_sec=10; hold_sec=40
+    cmd[cmd.index("-TimeoutSec")+1]=str(budget_sec)
+    hold_pid=fixture_tree["root"]/"hold.pid"
+    env["MLV_FIXTURE_MCP_LIST_HOLD_PIPE_SECONDS"]=str(hold_sec); env["MLV_FIXTURE_MCP_HOLD_PID"]=str(hold_pid)
+    out=fixture_tree["root"]/"launcher.out.txt"
+    try:
+        with open(out,"wb") as f:
+            r=subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=hold_sec+30)
+    finally:
+        _kill_fixture_pid(hold_pid)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert r.returncode==124, (r.returncode, q.get("failure"), out.read_text(encoding="utf-8",errors="replace")[-1500:])
+    assert q["timedOut"] is True and "codex-mcp-list-unreadable" not in (q["failure"] or ""), q.get("failure")
     assert not (fixture_tree["root"]/"args.json").exists(), "the codex exec lane must never start"
 
 
@@ -4332,8 +4816,7 @@ def _run_with_held_pipe(fixture_tree, lane):
             except subprocess.TimeoutExpired:
                 hung=True; r=None
     finally:
-        if hold_pid.exists():
-            subprocess.run(["taskkill","/F","/T","/PID",hold_pid.read_text(encoding="utf-8-sig").strip()],capture_output=True,check=False)
+        _kill_fixture_pid(hold_pid, tree=True)
     return r,hung,time.monotonic()-started,receipt,out
 
 
@@ -4380,7 +4863,7 @@ def _real_codex_is_shim(fixture_tree):
 
 
 def _pin_case(fixture_tree, pin=None, exe_version=PIN_VERSION, create_exe=True, real_is_shim=True,
-              editing=False, keep_low_effort=False):
+              editing=False, keep_low_effort=False, extra_mutation=None):
     root = fixture_tree["root"]; pin_root = root / "codex-pin"
     pinned = pin_root / PIN_VERSION / "node_modules" / ".bin" / "codex.cmd"
     if create_exe:
@@ -4402,6 +4885,7 @@ def _pin_case(fixture_tree, pin=None, exe_version=PIN_VERSION, create_exe=True, 
     mutations = []
     if real_is_shim: mutations.append(_real_codex_is_shim(fixture_tree))
     if editing: mutations.append(_bypass_codex_never_edits)
+    if extra_mutation: mutations.append(extra_mutation)
     def mutation(text):
         for m in mutations: text = m(text)
         return text
@@ -4447,6 +4931,19 @@ def test_codex_pin_present_and_matching_runs_the_pinned_exe_on_its_promoted_sand
     # PR #339 r2 (CODEX-PIN-CASE-EXACT-1): pin validation is case-exact.
     ("sandbox-case", "PIN_INVALID"),
     ("version-case", "PIN_INVALID"),
+    # r3 (r2b pass 3 A2 sibling): an ordinal compare -- a culture compare ignores U+00AD (soft hyphen)
+    ("sandbox-soft-hyphen", "PIN_INVALID"),
+    # r4 (r3 noted sibling): the version pattern ended in `$`, which also matches before a final LF, so a
+    # version with a trailing LF read PIN_EXE_MISSING instead of PIN_INVALID; it is anchored with \z now.
+    ("version-trailing-lf", "PIN_INVALID"),
+    # r4 pass A6: a case-insensitive match let U+212A KELVIN SIGN pass as [A-Za-z] in the prerelease
+    ("version-kelvin", "PIN_INVALID"),
+    # r11 (r10 verdict, sol): [string] cast a one-element JSON array into a valid-looking value; both fields must BE strings
+    ("version-array", "PIN_INVALID"),
+    ("sandbox-array", "PIN_INVALID"),
+    ("version-number", "PIN_INVALID"),
+    # adversary A8: a one-element ROOT array was unwrapped by ConvertFrom-Json into the pin object and read as a valid pin
+    ("root-array", "PIN_INVALID"),
 ])
 def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason(fixture_tree, case, state):
     kw = {"no-pin": dict(pin=False), "exe-missing": dict(create_exe=False),
@@ -4454,6 +4951,13 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
           "path-in-version": dict(pin={"version": "..\\..\\evil", "windowsSandbox": "elevated"}),
           "bad-sandbox": dict(pin={"version": PIN_VERSION, "windowsSandbox": "danger-full-access"}),
           "sandbox-case": dict(pin={"version": PIN_VERSION, "windowsSandbox": "Elevated"}),
+          "sandbox-soft-hyphen": dict(pin={"version": PIN_VERSION, "windowsSandbox": "elev­ated"}),
+          "version-trailing-lf": dict(pin={"version": PIN_VERSION + "\n", "windowsSandbox": "elevated"}),
+          "version-array": dict(pin={"version": [PIN_VERSION], "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}),
+          "sandbox-array": dict(pin={"version": PIN_VERSION, "windowsSandbox": ["elevated"], "probedModels": ["gpt-6-sol"]}),
+          "version-number": dict(pin={"version": 9, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}),
+          "root-array": dict(pin=json.dumps([{"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}])),
+          "version-kelvin": dict(pin={"version": "0.168.0-K", "windowsSandbox": "elevated"}),
           # the exe directory is found case-insensitively and reports PIN_VERSION's own spelling
           "version-case": dict(pin={"version": PIN_VERSION.upper(), "windowsSandbox": "elevated"})}[case]
     cmd, env, receipt, pinned = _pin_case(fixture_tree, **kw)
@@ -4477,6 +4981,8 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
     ("empty-probed-list", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": []}, None),
     # slugs match whole and case-exactly: a near name is not a probed model
     ("near-slug-probed", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol-mini", "GPT-6-SOL"]}, None),
+    # r3 (r2b pass 3 A2): ordinally -- a culture compare ignores U+00AD, so this counted as gpt-6-sol
+    ("soft-hyphen-probed", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-so­l"]}, None),
     # an explicit -ModelOverride is checked against the probed slugs the same way
     ("override-unprobed", {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}, "gpt-7-sol-experimental"),
 ])
@@ -4579,6 +5085,139 @@ def test_codex_pin_rule_is_shared_by_the_promoter_and_the_tracked_pin_is_well_fo
         assert isinstance(probed, list) and all(isinstance(m, str) and m for m in probed), pin
 
 
+def test_codex_fetched_at_pattern_is_one_grammar_in_the_resolver_and_both_consumers():
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A3): a stamp the resolver answers ok for must be one both
+    # consumers accept, so the launcher and the promoter declare the identical pattern, and it is the
+    # resolver's FETCHED_AT_RE anchored with \A ... \z (the resolver uses fullmatch).
+    promoter = (ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1").read_text(encoding="utf-8")
+    launcher = CANDIDATE.read_text(encoding="utf-8")
+    decl = [l.strip() for l in launcher.splitlines() if l.startswith("$CODEX_FETCHED_AT_PATTERN =")]
+    assert len(decl) == 1, decl
+    assert [l.strip() for l in promoter.splitlines() if l.startswith("$CODEX_FETCHED_AT_PATTERN =")] == decl
+    spec = importlib.util.spec_from_file_location("resolve_codex_tier_r3", ROOT / "tools" / "coordination" / "resolve-codex-tier.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    assert decl[0] == "$CODEX_FETCHED_AT_PATTERN = '\\A" + mod.FETCHED_AT_RE.pattern + "\\z'", decl[0]
+    # r5 (r4 pass A4): the pattern cannot see the calendar (2026-02-30), so both consumers apply it through the
+    # same Test-CodexFetchedAtStamp, whose text is identical in the two scripts, and call it at their check site.
+    def function_text(source):
+        start = source.index("function Test-CodexFetchedAtStamp(")
+        return source[start:source.index("\n}", start) + 2]
+    assert function_text(launcher).replace("\r\n", "\n") == function_text(promoter).replace("\r\n", "\n")
+    assert "-not (Test-CodexFetchedAtStamp $stjText['fetchedAt'])" in launcher
+    assert "-not (Test-CodexFetchedAtStamp $stampText)" in promoter
+    assert "-cnotmatch $CODEX_FETCHED_AT_PATTERN" not in launcher.replace(function_text(launcher), "")
+    assert "-cnotmatch $CODEX_FETCHED_AT_PATTERN" not in promoter.replace(function_text(promoter), "")
+    pin_path = ROOT / "tools" / "coordination" / "codex-pin.json"
+    if pin_path.exists():
+        stamp = json.loads(pin_path.read_text(encoding="utf-8")).get("modelsFetchedAt")
+        assert stamp is None or mod.FETCHED_AT_RE.fullmatch(stamp), stamp
+
+
+def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promotes():
+    # adversary A2: without -Version the promoter takes the GLOBAL codex version, so a checklist that
+    # leaves it out can put another version back into the tracked pin after setup installed this one.
+    version = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))["version"]
+    setup = (ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1").read_text(encoding="utf-8")
+    readme = (ROOT / "tools" / "workstation" / "README.md").read_text(encoding="utf-8")
+    assert f"[string]$CodexPinVersion = '{version}'" in setup
+    assert f"codex lane pin {version} |" in readme
+    setup_calls = [l for l in setup.splitlines() if "Promote-CodexPin.ps1" in l]
+    readme_calls = [l for l in readme.splitlines() if "Promote-CodexPin.ps1" in l]
+    assert setup_calls and all("-Version ' + $CodexPinVersion" in l for l in setup_calls), setup_calls
+    assert readme_calls and all(f"-Version {version}`" in l for l in readme_calls), readme_calls
+
+
+def _read_only_git(*args, cwd=None):
+    # r11 (r10 verdict, sol hardening): a read-only provenance query runs with every inherited GIT_TRACE* destination removed. A trace
+    # variable naming a tracked file (GIT_TRACE2_EVENT=<path>) made this guard's own git child APPEND to that file, so the guard was
+    # not read-only in an environment that set one. GIT_TRACE, GIT_TRACE2, GIT_TRACE2_EVENT and GIT_TRACE2_PERF are all dropped.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_TRACE")}
+    return subprocess.run(["git", "-C", str(cwd or ROOT), *args], capture_output=True, text=True, encoding="utf-8", env=env)
+
+
+def test_r11_h2_the_read_only_provenance_guard_scrubs_inherited_git_trace_destinations(tmp_path, monkeypatch):
+    # Hardening, its input: GIT_TRACE2_EVENT (and GIT_TRACE, GIT_TRACE2, GIT_TRACE2_PERF) name files in a disposable fixture. The guard's git
+    # child must not inherit them, so none of the files is created or written.
+    traces = {name: tmp_path / (name.lower() + ".log") for name in ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF")}
+    for name, path in traces.items():
+        monkeypatch.setenv(name, str(path))
+    done = _read_only_git("rev-parse", "HEAD")
+    assert done.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", done.stdout.strip()), (done.stdout, done.stderr)
+    assert [name for name, path in traces.items() if path.exists()] == []
+    # the guard itself uses this helper (no inherited-environment subprocess.run of git is left in it)
+    source = Path(__file__).read_text(encoding="utf-8")
+    start = re.search(r"^def test_codex_pin_was_written_by_the_promoter_and_resolver_that_ship", source, re.M).start()
+    body = source[start:source.index("\ndef ", start + 10)]
+    assert "git = _read_only_git" in body and 'subprocess.run(["git"' not in body, body[:400]
+
+
+def test_codex_pin_was_written_by_the_promoter_and_resolver_that_ship():
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r7 (Grok CoS #998 G2): the tracked pin must be the output of the promoter and
+    # resolver that ship beside it. The last commit that changed codex-pin.json must carry the same
+    # Promote-CodexPin.ps1 and resolve-codex-tier.py blobs as HEAD; a later change to either one leaves a pin no
+    # shipped promoter has written. Compared by blob, not by date, so a squash or rebase merge keeps it true.
+    git = _read_only_git
+    if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        # r9 (Grok CoS #998 G16, ACKed for r8): on hosted CI a shallow checkout would make this guard skip silently,
+        # so it fails there; a local shallow worktree still skips.
+        assert not os.environ.get("GITHUB_ACTIONS"), "the hosted containment shard must check out with fetch-depth 0"
+        pytest.skip("needs full git history (the hosted containment shard checks out with fetch-depth 0)")
+    pin_commit = git("log", "-1", "--format=%H", "--", "tools/coordination/codex-pin.json").stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{40}", pin_commit), pin_commit
+    for path in ("tools/coordination/Promote-CodexPin.ps1", "tools/coordination/resolve-codex-tier.py"):
+        at_pin = git("rev-parse", f"{pin_commit}:{path}").stdout.strip()
+        at_head = git("rev-parse", f"HEAD:{path}").stdout.strip()
+        assert at_pin and at_pin == at_head, (
+            f"{path} changed after the pin was written (pin commit {pin_commit[:8]} has blob {at_pin[:8]}, "
+            f"HEAD has {at_head[:8]}): re-run Promote-CodexPin.ps1 and commit the pin it writes")
+
+
+def test_lane_containment_egress_table_is_measured_on_the_pinned_codex():
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r7 (Grok CoS #998 G3): every pinned read-only codex lane runs the pin's build,
+    # so the egress table must be a measurement of that build, not of an older one.
+    version = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))["version"]
+    doc = (ROOT / "docs" / "lane-containment.md").read_text(encoding="utf-8")
+    start = doc.index("### Network egress under the read-only codex sandbox")
+    end = doc.find("\n### ", start + 1)
+    section = doc[start:] if end < 0 else doc[start:end]
+    assert "NOT re-measured" not in section
+    assert f"measured on codex-cli {version}," in section, section[:1200]
+    # r9 (r8 pass A8): the sentence above is not a measurement. The verdict cells must still say what the
+    # elevated and unelevated modes did: DNS resolves in the elevated sandbox (so a DNS side channel stays open),
+    # every elevated TCP/HTTP cell is BLOCKED, and the unelevated TCP 443 connect is OK.
+    rows = {}
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if line.startswith("|") and len(cells) == 4 and not set(cells[0]) <= set("-"):
+            rows[cells[0]] = cells
+    assert rows["DNS resolve"][2].startswith("OK"), rows.get("DNS resolve")
+    for probe in ("TCP 443 connect", "HTTPS GET, default client", "HTTPS GET, proxy bypassed (`curl --noproxy \"*\"`)",
+                  "HTTP GET :80, proxy bypassed"):
+        assert rows[probe][2].startswith("BLOCKED"), (probe, rows[probe])
+    assert rows["TCP 443 connect"][3].startswith("OK"), rows["TCP 443 connect"]
+
+
+def test_codex_pin_provenance_fields_are_well_formed_and_consistent_with_the_probed_models():
+    # r9 (r8 pass A8): promotionEvidence is a hub-local file CI cannot open, but its SHAPE and the gate sentences are
+    # checkable: an absolute path to a promotion.json, a DENIED write probe, and one EXEC_OK per probed model.
+    pin = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))
+    evidence = pin["promotionEvidence"]
+    assert re.fullmatch(r"[A-Za-z]:\\.+\\promotion\.json", evidence), evidence
+    assert pin["gate"]["writeProbe"].startswith("DENIED"), pin["gate"]["writeProbe"]
+    # r9 (r9 pass A7): the entries are compared whole ("; " separated), never as substrings, so
+    # model=gpt-6.2-solar cannot stand in for model=gpt-6.2-sol.
+    # (r9 re-pass A13: any positive ok count is a valid record; the promoter emits ok=<n> for n shell events.)
+    entries = pin["gate"]["execProbe"].split("; ")
+    assert len(entries) == len(pin["probedModels"]), entries
+    for model, entry in zip(pin["probedModels"], entries):
+        assert re.fullmatch(_EXEC_PROBE_RECORD + re.escape(model), entry), (model, entry)
+
+
+# r11 (r10 verdict, sol): the ONE shape of a published exec-probe record. The hosted guard above and the promoter's own output are both
+# tested against it (test_r11_a6_*), so they can no longer disagree: the promoter refuses a transcript with a rejected exec (EXEC_MIXED).
+_EXEC_PROBE_RECORD = r"EXEC_OK ok=[1-9][0-9]* rejected=0 model="
+
+
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
 # answers --version, `sandbox ... -- git ...`, `mcp list` and `exec` (an EXEC_OK transcript); the
 # sandboxed write probe's behaviour comes from MLV_FAKE_CODEX_WRITE. The promoter's positive
@@ -4607,7 +5246,7 @@ if($a[0] -eq 'sandbox'){
   }
   exit 98
 }
-if($a[0] -eq 'mcp'){[Console]::Out.Write('[]'); exit 0}
+if($a[0] -eq 'mcp'){ if($env:MLV_FAKE_CODEX_MCP_JSON){[Console]::Out.Write($env:MLV_FAKE_CODEX_MCP_JSON)}else{[Console]::Out.Write('[]')}; exit 0}
 if($a[0] -eq 'exec'){
   $nonce=[regex]::Match([Console]::In.ReadToEnd(),'PINPROBE[0-9a-f]+').Value
   Set-Content -LiteralPath $a[[array]::IndexOf($a,'-o')+1] -Value $nonce
@@ -4615,13 +5254,20 @@ if($a[0] -eq 'exec'){
     # a pinned CLI that cannot run this model: the exec is rejected, no shell command ever succeeds
     [Console]::Error.WriteLine('Failed to create unified exec process'); exit 0
   }
-  [Console]::Error.WriteLine('exec'); [Console]::Error.WriteLine(' succeeded in 5ms:'); [Console]::Out.Write("$nonce`n"); exit 0
+  # r11: a transcript with a successful shell exec AND a rejected one (the producer used to call it EXEC_OK; the hosted guard refuses it)
+  if($env:MLV_FAKE_CODEX_REJECT_TOO){ [Console]::Error.WriteLine('Failed to create unified exec process') }
+  [Console]::Error.WriteLine('exec'); [Console]::Error.WriteLine(' succeeded in 5ms:'); [Console]::Out.Write("$nonce`n")
+  # r4 (A9): a genuine shell status line, then the CLI stops answering (77 = the shim sleeps) or fails
+  if($env:MLV_FAKE_CODEX_EXEC_EXIT){ exit ([int]$env:MLV_FAKE_CODEX_EXEC_EXIT) }
+  exit 0
 }
 exit 99
 '''
 
 
-def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=()):
+def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
+             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION, sandbox="elevated",
+             evidence_arg=None):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -4631,13 +5277,17 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
         f'"{PWSH}" -NoProfile -NonInteractive -File "{fake}" %*\r\n'
         f'if errorlevel 77 if not errorlevel 78 "{PWSH}" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 120"\r\n'
         "exit /b %errorlevel%\r\n", encoding="ascii")
-    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"; pin_file = tmp_path / "codex-pin.json"
+    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
+    pin_file = pin_file or tmp_path / "codex-pin.json"
+    for name, text in (work_files or {}).items():
+        (work / name).write_text(text, encoding="utf-8")
     env = dict(os.environ); env.update(extra_env or {})
     env.update(MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE=write_mode,
                MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
-    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
-           "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work), "-EvidenceDir", str(ev),
-           "-WindowsSandbox", "elevated", "-ProbeTimeoutSec", str(probe_timeout)]
+    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(promoter or PROMOTER), "-Version", version,
+           "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work),
+           "-EvidenceDir", str(ev) if evidence_arg is None else evidence_arg,
+           "-WindowsSandbox", sandbox, "-ProbeTimeoutSec", str(probe_timeout)]
     if model:
         cmd += ["-Model", model]
     cmd += list(extra_args)
@@ -4647,12 +5297,13 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
     started = time.monotonic()
     try:
         with open(out, "wb") as f:
-            r = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+            r = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=timeout, cwd=cwd)
     finally:
-        if orphan.exists():
-            subprocess.run(["taskkill", "/F", "/PID", orphan.read_text(encoding="utf-8-sig").strip()],
-                           capture_output=True, check=False)
+        _kill_fixture_pid(orphan)
     elapsed = time.monotonic() - started
+    if not read_evidence:
+        # r4: a refusal before the evidence dir is usable (an argument refusal, or promotion.json unwritable)
+        return r.returncode, out.read_text(encoding="utf-8", errors="replace"), None, {}, pin_file, elapsed
     evidence = json.loads((ev / "promotion.json").read_text(encoding="utf-8"))
     step = {s["name"]: s for s in evidence["steps"]}
     return r.returncode, out.read_text(encoding="utf-8", errors="replace"), evidence, step, pin_file, elapsed
@@ -4735,6 +5386,390 @@ def test_codex_pin_promoter_probes_every_lane_tier_and_records_each_model(tmp_pa
         assert "model=" + m in written["gate"]["execProbe"], written["gate"]
 
 
+@pytest.mark.parametrize("prefix,separator,fraction", [
+    ("", "T", ""), ("", "T", ".5"), ("", "T", ".707255"), ("", "T", ".7072559"), ("", "T", ".000000000"), ("", "T", ".707255900"),
+    ("", "t", ".707255900"), ("", " ", ".707255900")])
+def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, prefix, separator, fraction):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1: ConvertFrom-Json made a [datetime] of some stamps, so a real pin
+    # recorded '12/04/2026 03:25:08'. Every fraction length must reach the pin as the cache wrote it.
+    # adversary A1 used to require that stamps JSON has to escape (a tab before, a quote or a backslash
+    # between date and time) be decoded; r3 (r2b pass 3 A3) narrows the stamp to RFC 3339, so those are
+    # now refused (test_codex_pin_promoter_refuses_a_catalogue_stamp_that_is_not_rfc3339).
+    stamp = prefix + time.strftime("%Y-%m-%d\x00%H:%M:%S", time.gmtime()).replace("\x00", separator) + fraction + "Z"
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["modelsFetchedAt"] == stamp
+
+
+@pytest.mark.parametrize("stamp_shape", ["\t{d}T{t}.707255900Z", '{d}"{t}.707255900Z', "{d}\\{t}.707255900Z", "{d}é{t}Z"])
+def test_codex_pin_promoter_refuses_a_catalogue_stamp_that_is_not_rfc3339(tmp_path, stamp_shape):
+    # r3 (r2b pass 3 A3): only the RFC 3339 shape both consumers re-check is a catalogue stamp.
+    stamp = stamp_shape.format(d=time.strftime("%Y-%m-%d", time.gmtime()), t=time.strftime("%H:%M:%S", time.gmtime()))
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 18, log
+    assert step["model-sol"]["outcome"].startswith("FAILED: cache-malformed:no-parseable-fetched_at"), step["model-sol"]
+    assert not pin.exists()
+
+
+def test_codex_pin_promoter_resolves_every_tier_in_one_bounded_catalogue_read(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (A4): each tier used to re-read the live cache, so a codex
+    # rewrite between two tiers let the pin pair gpt-6.2-sol with the stamp of a newer catalogue.
+    # r2b (r2 pass A1, A2, A5): r2's fix copied the cache into the evidence dir in PowerShell, which
+    # two promotions could share, which fell back to the live file when the leaf test missed, and
+    # which ran outside every timeout. Now ONE bounded resolver call reads the catalogue once and
+    # resolves every tier from it: no copy, no per-tier re-read, nothing written beside the evidence.
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 0, log
+    resolver_steps = [s for s in step.values() if any("resolve-codex-tier.py" in str(a) for a in (s.get("argv") or []))]
+    assert [s["name"] for s in resolver_steps] == ["resolve-tiers"], resolver_steps
+    argv = resolver_steps[0]["argv"]
+    # r5 pass 2 A5: the cache path travels as ONE '--cache=<path>' argument.
+    assert argv[argv.index("--tiers") + 1] == "sol,luna,astra" and "--cache=" + str(cache) in argv, argv
+    assert resolver_steps[0]["exit"] == 0 and resolver_steps[0]["timedOut"] is False, resolver_steps[0]
+    assert [step["model-" + t]["outcome"] for t in ("sol", "luna", "astra")] == [
+        "OK: gpt-6.1-sol", "OK: gpt-6-luna", "OK: gpt-6-astra"], step
+    catalogue_bytes = cache.read_bytes()
+    copies = [p.name for p in (tmp_path / "evidence").iterdir() if p.is_file() and p.read_bytes() == catalogue_bytes]
+    assert copies == [] and not (tmp_path / "evidence" / "models-cache.snapshot.json").exists(), copies
+    written = json.loads(pin.read_text(encoding="utf-8"))
+    assert written["modelsFetchedAt"] == json.loads(cache.read_text(encoding="utf-8"))["fetched_at"]
+
+
+# r5 (r4 pass A9): stamped now, since a stamp more than 7 days old is refused by the promoter too.
+_NOW_STAMP = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".123456789Z"
+
+
+@pytest.mark.parametrize("out", [
+    # a row for 'SOL' (an [ordered] map folded it into sol) carrying a luna model
+    '{"ok":true,"tiers":[{"tier":"SOL","resolvedModel":"gpt-6-luna"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    # a blank stamp
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"}],"fetchedAt":" "}',
+    # another tier's model for sol
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6-luna"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    # a second sol row overwriting the first
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"},{"tier":"sol","resolvedModel":"gpt-5-sol"}],"fetchedAt":"%s"}' % _NOW_STAMP])
+def test_codex_pin_promoter_refuses_a_tier_result_it_cannot_bind(tmp_path, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2b pass 2 A1): each requested tier must bind, case-sensitively
+    # and once, to a gpt-<version>-<tier> model of ITS tier, with a non-blank catalogue stamp.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    shutil.copyfile(PROMOTER, copy_dir / PROMOTER.name)
+    (copy_dir / "resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, promoter=copy_dir / PROMOTER.name)
+    assert code == 18, log
+    assert step["resolve-tiers"]["outcome"].startswith("FAILED"), step["resolve-tiers"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+_R3_SOL_ROW = '{"tier":"sol","resolvedModel":"gpt-6.2-sol"}'
+
+
+def _promote_with_resolver_output(tmp_path, out, tiers="sol"):
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    shutil.copyfile(PROMOTER, copy_dir / PROMOTER.name)
+    (copy_dir / "resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    return _promote(tmp_path, "deny", model=None, promoter=copy_dir / PROMOTER.name, extra_args=["-Tiers", tiers])
+
+
+@pytest.mark.parametrize("out", [
+    # A1: a member given twice, in a tier row or at the root (the first string or array won, the last ok won)
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol","resolvedModel":null}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    '{"ok":true,"tiers":[%s],"tiers":null,"fetchedAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","fetchedAt":false}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":false,"ok":true,"tiers":[%s],"fetchedAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    # A2: a culture comparison ignores U+00AD: an unrequested 'so<SHY>l' row, a 'fetched<SHY>At' member
+    '{"ok":true,"tiers":[%s,{"tier":"so\\u00adl","resolvedModel":"gpt-6.2-so\\u00adl"}],"fetchedAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":true,"tiers":[%s],"fetched\\u00adAt":"%s"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    # an unknown member in a tier row
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol","model":"gpt-5-sol"}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    # A3: a stamp the resolver can never emit, a non-string writer version
+    '{"ok":true,"tiers":[%s],"fetchedAt":"yesterday"}' % _R3_SOL_ROW,
+    # r5 (r4 pass A9): a well-formed stamp the resolver itself refuses as stale (or as too far ahead)
+    '{"ok":true,"tiers":[%s],"fetchedAt":"1900-01-01T00:00:00Z"}' % _R3_SOL_ROW,
+    '{"ok":true,"tiers":[%s],"fetchedAt":"9999-01-01T00:00:00Z"}' % _R3_SOL_ROW,
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s\\n"}' % (_R3_SOL_ROW, _NOW_STAMP),
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","clientVersion":true}' % (_R3_SOL_ROW, _NOW_STAMP),
+    # r4 pass A5: 'cache' is emitted only on failure; a success result carrying it (here an object) is refused
+    '{"ok":true,"tiers":[%s],"fetchedAt":"%s","cache":{"path":"other.json"}}' % (_R3_SOL_ROW, _NOW_STAMP)])
+def test_codex_pin_promoter_refuses_an_ambiguous_or_untyped_resolver_result(tmp_path, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A1-A3): the promoter reads the resolver result strictly --
+    # every object's member names known and unique (ordinal), ok JSON true, each tier row a requested tier by
+    # ordinal identity, fetchedAt RFC 3339 text, clientVersion a string or null -- before any exec probe.
+    code, log, ev, step, pin, _ = _promote_with_resolver_output(tmp_path, out)
+    assert code == 18, log
+    assert step["resolve-tiers"]["outcome"].startswith("FAILED"), step["resolve-tiers"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_codex_pin_promoter_accepts_the_resolvers_own_result_shape(tmp_path):
+    # r3 control for the strict reader above: the exact shape resolve-codex-tier.py --tiers prints.
+    out = '{"ok":true,"tiers":[%s],"fetchedAt":"%s","clientVersion":null}' % (_R3_SOL_ROW, _NOW_STAMP)
+    code, log, ev, step, pin, _ = _promote_with_resolver_output(tmp_path, out)
+    assert code == 0, log
+    written = json.loads(pin.read_text(encoding="utf-8"))
+    assert written["probedModels"] == ["gpt-6.2-sol"] and written["modelsFetchedAt"] == _NOW_STAMP, written
+
+
+_BOUNDED_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$CLEANUP_BUDGET_SEC = 10
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+# The child reads nothing for 4 s, so writing 4 MB to its stdin holds the caller for ~4 s after
+# Process.Start; then it reads everything and exits 0 at once.
+$run = Invoke-Bounded -Step 'slow-reader' -Exe $Py -ArgList @('-c', 'import sys,time; time.sleep(4); sys.stdin.buffer.read()') `
+    -Cwd (Split-Path -Parent $Out) -TimeoutSec 1 -StdIn ('x' * 4MB)
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ exit = $run.exit; timedOut = $run.timedOut; seconds = $run.seconds } | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_pin_promoter_bounded_step_counts_the_time_spent_before_the_exit_wait(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 A4): Invoke-Bounded started a fresh TimeoutSec wait after
+    # Process.Start and the stdin write, so a child that finished past the deadline was accepted as exit 0.
+    # The deadline now counts from before Process.Start: an overrun is timedOut with no exit code.
+    harness = tmp_path / "bounded-harness.ps1"; harness.write_text(_BOUNDED_HARNESS, encoding="utf-8")
+    out = tmp_path / "bounded.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER),
+                        "-Py", sys.executable, "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    run = json.loads(out.read_text(encoding="utf-8"))
+    # r4: the stdin write is itself under the deadline now (test_..._bounds_the_stdin_write_itself), so the
+    # step ends near its 1 s deadline instead of after the ~4 s blocked write; it is still never a late exit 0.
+    assert run["seconds"] < 4, run
+    assert run["timedOut"] is True and run["exit"] is None, run
+
+
+_BOUNDED_STDIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$CLEANUP_BUDGET_SEC = 10
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+# The child NEVER reads its stdin and stays alive 30 s, so a 4 MB stdin write can only end by the deadline.
+$run = Invoke-Bounded -Step 'never-reads' -Exe $Py -ArgList @('-c', 'import time; time.sleep(30)') `
+    -Cwd (Split-Path -Parent $Out) -TimeoutSec 2 -StdIn ('x' * 4MB)
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ exit = $run.exit; timedOut = $run.timedOut; seconds = $run.seconds } | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_pin_promoter_bounded_step_bounds_the_stdin_write_itself(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A11 sibling Promote-CodexPin.ps1:136, A10 note): the stdin
+    # write ran BEFORE any deadline applied, so a child that never read its stdin held the promoter until it
+    # exited (then the write threw). The write now shares the step's one deadline: timedOut, no exit code.
+    harness = tmp_path / "bounded-stdin-harness.ps1"; harness.write_text(_BOUNDED_STDIN_HARNESS, encoding="utf-8")
+    out = tmp_path / "bounded-stdin.json"
+    started = time.monotonic()
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER),
+                        "-Py", sys.executable, "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    elapsed = time.monotonic() - started
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    run = json.loads(out.read_text(encoding="utf-8"))
+    assert run["timedOut"] is True and run["exit"] is None, run
+    assert run["seconds"] < 8, run
+    assert elapsed < 25, elapsed
+
+
+_BOUNDED_DRAIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$CLEANUP_BUDGET_SEC = 10
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+# The child prints its answer and exits 0 at once, but a grandchild it started holds its stdout and stderr
+# open for 6 s, past the step's 2 s deadline (and inside the 10 s cleanup budget).
+$child = 'import subprocess, sys; subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"], stdout=sys.stdout, stderr=sys.stderr, close_fds=False); sys.stdout.write("answer"); sys.stdout.flush()'
+$run = Invoke-Bounded -Step 'held-pipes' -Exe $Py -ArgList @('-c', $child) -Cwd (Split-Path -Parent $Out) -TimeoutSec 2
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ exit = $run.exit; timedOut = $run.timedOut; seconds = $run.seconds; out = $run.out } | ConvertTo-Json -Compress))
+'''
+
+
+def test_codex_pin_promoter_bounded_step_drains_its_output_inside_the_one_deadline(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A1, Promote-CodexPin.ps1:175): after a child exited in time, the
+    # stream drain got a FRESH 10 s cleanup budget, so output a grandchild held open past the step deadline was
+    # accepted as an in-time exit 0. The drain now gets only what is left of the one deadline: a result that
+    # completes after it is timedOut with no exit code.
+    harness = tmp_path / "bounded-drain-harness.ps1"; harness.write_text(_BOUNDED_DRAIN_HARNESS, encoding="utf-8")
+    out = tmp_path / "bounded-drain.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER),
+                        "-Py", sys.executable, "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    run = json.loads(out.read_text(encoding="utf-8"))
+    assert run["timedOut"] is True and run["exit"] is None, run
+
+
+@pytest.mark.parametrize("tiers", ["SOL", "a" * 33, "sol,lu na", ",".join("t%d" % i for i in range(33))])
+def test_codex_pin_promoter_refuses_a_tier_list_outside_the_resolver_grammar(tmp_path, tiers):
+    # r2b pass 2 A2: the tiers travel as ONE --tiers argument, so the list is bounded (at most 32 names
+    # of [a-z0-9]{1,32}) and refused as a typed exit 18 before any resolver launch, never left to a
+    # Process.Start throw on an over-long command line.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-Tiers", tiers])
+    assert code == 18, log
+    assert step["model"]["outcome"].startswith("FAILED: bad -Tiers"), step["model"]
+    assert "resolve-tiers" not in step and not pin.exists()
+
+
+def test_codex_pin_promoter_refuses_a_relative_models_cache_typed(tmp_path):
+    # r2 pass A3 opened a relative -ModelsCache from -WorkDir. r10 (hub ruling on r9 pass 4 A2): a relative cache path
+    # is refused, exit 2, before anything is read or written; neither the caller's nor the work dir's file is read.
+    caller = tmp_path / "caller"; caller.mkdir()
+    write_codex_models_cache(caller / "models.json", ("gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
+    work_cache = tmp_path / "work-cache.json"
+    write_codex_models_cache(work_cache, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", "models.json"],
+                                           cwd=str(caller), work_files={"models.json": work_cache.read_text(encoding="utf-8")},
+                                           read_evidence=False)
+    assert code == 2 and "-ModelsCache 'models.json' cannot be resolved as a plain drive-rooted file-system path" in log, log
+    assert not pin.exists() and not (tmp_path / "evidence").exists()
+
+
+def test_codex_pin_promoter_passes_an_absolute_models_cache_whose_leaf_starts_with_a_dash(tmp_path):
+    # r5 pass 2 A5: '--cache', '-models.json' as two arguments made argparse read the file name as an option
+    # (exit 2, no JSON), so the promoter refused exit 18. The path travels as one '--cache=<path>' argument. r10: a
+    # relative '-models.json' is refused (see above), so the row passes the absolute path of a '-models.json' leaf.
+    work_cache = tmp_path / "work-cache.json"
+    write_codex_models_cache(work_cache, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None,
+                                           extra_args=["-ModelsCache:" + str(tmp_path / "work" / "-models.json")],
+                                           work_files={"-models.json": work_cache.read_text(encoding="utf-8")})
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]
+    shutil.rmtree(tmp_path / "pin-root"); shutil.rmtree(tmp_path / "work"); shutil.rmtree(tmp_path / "evidence")
+    (tmp_path / "codex-pin.json").unlink()
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache:-models.json"],
+                                           work_files={"-models.json": work_cache.read_text(encoding="utf-8")}, read_evidence=False)
+    assert code == 2 and "plain drive-rooted" in log, log
+
+
+def _r10_a2_spellings(target):
+    t = str(target)
+    return {
+        "provider": "FileSystem::" + t,
+        "provider-long": "Microsoft.PowerShell.Core\\FileSystem::" + t,
+        "verbatim": "\\\\?\\" + t,
+        "device": "\\\\.\\" + t,
+        "unc": "\\\\localhost\\" + t[0] + "$" + t[2:],
+        "drive-relative": t[:2] + t[3:],
+        "relative": target.name,
+        "stream": t + ":ads",
+        # r10 pass 5 A8: Windows file-name reserved characters, wildcards first.
+        "wildcard-q": t[:-2] + "?" + t[-1:],
+        "wildcard-star": t[:-2] + "*" + t[-1:],
+        "pipe": t[:-2] + "|" + t[-1:],
+    }
+
+
+@pytest.mark.parametrize("which", ["evidence", "pin", "cache", "pin-root"])
+@pytest.mark.parametrize("spelling", ["provider", "provider-long", "verbatim", "device", "unc", "drive-relative", "relative", "stream",
+                                      "wildcard-q", "wildcard-star", "pipe"])
+def test_r10_a2_a_path_that_is_not_plain_drive_rooted_is_refused_before_anything_is_read_or_written(tmp_path, which, spelling):
+    # r9 pass 4 A2, its input: -EvidenceDir 'FileSystem::C:\...\evidence' passed the path checks and the evidence went
+    # through the provider spelling (the guard write at Promote-CodexPin.ps1:355 used it; the directory was created
+    # before any refusal). Every path the promoter writes through or hands to the resolver is now checked as TEXT first:
+    # a provider-qualified, verbatim, device, UNC, relative, drive-relative or stream spelling is exit 2 and nothing is
+    # created, read or probed.
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    ev_real = tmp_path / "evidence"; pin_real = tmp_path / "codex-pin.json"
+    kwargs = dict(model=None, read_evidence=False, extra_args=["-ModelsCache", str(cache)])
+    if which == "evidence":
+        kwargs["evidence_arg"] = _r10_a2_spellings(ev_real)[spelling]; flag = "-EvidenceDir"
+    elif which == "pin":
+        kwargs["pin_file"] = _r10_a2_spellings(pin_real)[spelling]; flag = "-PinFile"
+    elif which == "cache":
+        kwargs["extra_args"] = ["-ModelsCache", _r10_a2_spellings(cache)[spelling]]; flag = "-ModelsCache"
+    else:
+        flag = "-PinRoot"
+    if which == "pin-root":
+        # _promote passes its own -PinRoot first; a second one is a PowerShell binding error, so this row runs the
+        # promoter with the spelling in place of the fixture's root.
+        cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
+               "-PinRoot", _r10_a2_spellings(tmp_path / "pin-root")[spelling], "-PinFile", str(pin_real),
+               "-WorkDir", str(tmp_path), "-EvidenceDir", str(ev_real), "-ModelsCache", str(cache)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        code, log = r.returncode, r.stdout + r.stderr
+    else:
+        code, log, _ev, _step, _pin, _ = _promote(tmp_path, "deny", **kwargs)
+    assert code == 2, log
+    assert f"[promote-codex-pin] REFUSED exit 2 -- {flag} '" in log and "cannot be resolved as a plain drive-rooted file-system path" in log, log
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+    assert not ev_real.exists(), "the evidence dir was created before the refusal"
+    assert not pin_real.exists(), "a pin was written"
+
+
+def test_r10_a2_control_a_plain_drive_rooted_spelling_with_forward_slashes_still_promotes(tmp_path):
+    # Control: the gate refuses spellings, not ordinary paths. A drive-rooted path written with '/' is plain.
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)],
+                                           evidence_arg=str(tmp_path / "evidence").replace("\\", "/"))
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["version"] == PIN_VERSION
+
+
+def test_codex_pin_promoter_claimed_evidence_is_never_an_empty_receipt(tmp_path):
+    # r5 pass 2 A6: the CreateNew claim published an EMPTY promotion.json, so a run that died before its first
+    # evidence write (an untyped throw) left an empty public receipt. The claim now writes the run's evidence.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "$evidence.evidenceDir = $EvidenceDir"
+    assert text.count(needle) == 1
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, needle + "; throw 'fixture: died after the claim'"), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name, read_evidence=False)
+    assert code != 0, log
+    claimed = json.loads((tmp_path / "evidence" / "promotion.json").read_text(encoding="utf-8"))
+    assert claimed["schema"] == "mlv-app/codex-pin-promotion/v1" and claimed["result"].startswith("STARTED"), claimed
+
+
+def test_codex_pin_promoter_tier_refusal_leaves_a_pin_in_the_evidence_dir_untouched(tmp_path):
+    # r2 pass A4: r2 force-copied the catalogue to <EvidenceDir>\models-cache.snapshot.json before any
+    # tier resolved, so a -PinFile of that name was overwritten by catalogue JSON on an exit-18 refusal.
+    # r4 (r2b pass 3 A7): a -PinFile anywhere inside -EvidenceDir is now refused as a bad argument (exit 2)
+    # before anything is written there, so the old pin is untouched and no tier is even resolved.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    pin_file = ev_dir / "models-cache.snapshot.json"
+    old_pin = '{"version":"0.160.1","windowsSandbox":"elevated","probedModels":["gpt-6.1-sol"]}'
+    pin_file.write_text(old_pin, encoding="utf-8")
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6.2-sol", "gpt-6-luna"))   # no astra
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)],
+                                           pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
+    assert pin_file.read_text(encoding="utf-8") == old_pin
+
+
+def test_codex_pin_promoter_refuses_a_stamp_that_is_not_unicode_text(tmp_path):
+    # r2 pass A6: a lone UTF-16 surrogate as the date/time separator. Python's json accepts it and the
+    # resolver used to answer ok:true; System.Text.Json then threw outside the typed exit-18 path.
+    # The resolver now refuses it as cache-malformed, so both consumers fail typed.
+    stamp = time.strftime("%Y-%m-%d\x00%H:%M:%SZ", time.gmtime()).replace("\x00", "\ud800")
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 18, log
+    assert step["model-sol"]["outcome"].startswith("FAILED: cache-malformed:no-parseable-fetched_at"), step["model-sol"]
+    assert not pin.exists()
+
+
 def test_codex_pin_promoter_probes_one_model_once_when_two_tiers_resolve_to_it(tmp_path):
     cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6-luna"))
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None,
@@ -4787,6 +5822,549 @@ def test_codex_pin_promoter_child_holding_the_pipes_after_timeout_fails_within_b
     assert wp["cleanupFailure"] == "stream-drain-expired" and wp["timedOut"] is True
     assert "stream-drain-expired" in ev["result"] and not pin.exists()
     assert elapsed < 60, elapsed
+
+
+_R4_OLD_PIN = '{"version":"0.160.1","windowsSandbox":"elevated","probedModels":["gpt-6.1-sol"]}'
+
+
+@pytest.mark.parametrize("leaf", ["promotion.json", "exec-probe.fake-model.stdout.txt", "write-probe/codex-pin.json"])
+def test_codex_pin_promoter_refuses_a_pin_file_inside_the_evidence_dir(tmp_path, leaf):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r4 (r2b pass 3 A7): the evidence dir is the promoter's own scratch -- it
+    # writes promotion.json, the probe transcripts and the write-probe dirs there -- so a -PinFile inside it
+    # was overwritten by evidence (exit 0 with promotion.json, the pin itself lost). It is refused, exit 2,
+    # before any step runs or anything is written there.
+    ev_dir = tmp_path / "evidence"; pin_file = ev_dir / leaf
+    pin_file.parent.mkdir(parents=True); pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
+    assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+
+
+def test_codex_pin_promoter_refuses_a_pin_file_reached_through_a_junction_to_the_evidence_dir(tmp_path):
+    # r4 pass A2: the r4 containment check compared path STRINGS, so a junction spelling of the evidence dir
+    # (alias -> evidence) passed and the evidence overwrote the pin. Containment is now physical: a marker
+    # created in the evidence dir must not be visible from the pin's directory or any of its ancestors.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir(); alias = tmp_path / "alias"
+    mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(ev_dir)], capture_output=True, text=True)
+    assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    pin_file = alias / "promotion.json"; pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
+    assert (ev_dir / "promotion.json").read_text(encoding="utf-8") == _R4_OLD_PIN
+    assert not [p.name for p in ev_dir.iterdir() if p.name.startswith(".pin-guard-")], "the marker is removed"
+
+
+@pytest.mark.parametrize("shape", ["junction-to-subdir", "junction-chain-to-subdir", "plain-subdir-of-a-junction"])
+def test_codex_pin_promoter_refuses_a_pin_file_physically_below_the_evidence_dir(tmp_path, shape):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r9 (r8 pass A2, Promote-CodexPin.ps1:357): the marker is visible from the pin's
+    # ANCESTORS, so an alias -> <evidence>\sub junction (whose own ancestors never include the evidence dir) put
+    # the pin physically inside the evidence scratch and promotion exited 0. The pin's directory is now resolved
+    # physically (every junction on the way followed) and refused, exit 2, before any probe runs.
+    ev_dir = tmp_path / "evidence"; sub = ev_dir / "sub"; sub.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    def junction(link, target):
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+        assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    junction(alias, sub)
+    if shape == "junction-chain-to-subdir":
+        outer = tmp_path / "outer"; junction(outer, alias); pin_dir = outer
+    elif shape == "plain-subdir-of-a-junction":
+        (sub / "deeper").mkdir(); pin_dir = alias / "deeper"
+    else:
+        pin_dir = alias
+    pin_file = pin_dir / "codex-pin.json"; pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
+    assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+    assert not [p.name for p in ev_dir.iterdir() if p.name.startswith(".pin-guard-")], "the marker is removed"
+
+
+def test_codex_pin_promoter_decides_a_differently_cased_pin_spelling_by_the_file_system_not_a_string_compare(tmp_path):
+    # r9 (r9 re-pass A1, Promote-CodexPin.ps1:342): the lexical containment check compared OrdinalIgnoreCase, which
+    # equates the distinct siblings evidence and Evidence of a case-sensitive directory. Only an exact-case prefix is
+    # refused lexically now; a differently cased spelling reaches the file-system marker, which applies the file
+    # system's own case rules (here, case-insensitive NTFS: the same directory, so still refused, but BY THE MARKER).
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    pin_file = Path(str(ev_dir).upper()) / "codex-pin.json"
+    pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "through another spelling of it" in log, log
+    assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
+
+
+def test_codex_pin_promoter_accepts_a_pin_file_beside_the_evidence_dir_through_a_junction(tmp_path):
+    # Control for the physical check: a junction to a directory that is NOT under the evidence dir still promotes.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    real = tmp_path / "pin-home"; real.mkdir(); alias = tmp_path / "alias"
+    mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real)], capture_output=True, text=True)
+    assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=alias / "codex-pin.json")
+    assert code == 0, log
+    assert (real / "codex-pin.json").exists()
+
+
+def test_codex_pin_promoter_claim_is_never_a_zero_byte_promotion_json_when_the_run_dies_mid_claim(tmp_path):
+    # r9 (r8 pass A3, Promote-CodexPin.ps1:374): the claim opened promotion.json with CreateNew and wrote after
+    # that, so a run killed between the open and the first write left a zero-byte public promotion.json and a
+    # retry on the same evidence dir was refused (exit 16). The STARTED evidence is now published whole: written
+    # to a temp name and moved without overwrite. The process is ended at the first statement of the claim.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "$claimBytes = "
+    assert text.count(needle) == 1, "the claim changed shape; update this seam"
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, "[System.Environment]::Exit(77); " + needle), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name, read_evidence=False)
+    assert code == 77, log
+    claimed = tmp_path / "evidence" / "promotion.json"
+    assert not claimed.exists() or claimed.stat().st_size > 0, "a killed claim left a zero-byte promotion.json"
+    # the same evidence dir is usable again by the next run
+    shutil.rmtree(tmp_path / "pin-root"); shutil.rmtree(tmp_path / "work")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    assert ev["result"].startswith("PROMOTED"), ev["result"]
+
+
+def test_codex_pin_promoter_claim_killed_after_the_temp_is_written_leaves_the_name_free(tmp_path):
+    # r9 (r8 pass A3): the other window, after the temp holds the STARTED evidence and before the move that
+    # publishes it. promotion.json does not exist yet, so the retry claims it.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "[System.IO.File]::Move($claimTemp, $claimPath, $false)"
+    assert text.count(needle) == 1, "the claim changed shape; update this seam"
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, "[System.Environment]::Exit(77); " + needle), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name, read_evidence=False)
+    assert code == 77, log
+    assert not (tmp_path / "evidence" / "promotion.json").exists()
+    shutil.rmtree(tmp_path / "pin-root"); shutil.rmtree(tmp_path / "work")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+
+
+def test_codex_pin_promoter_refuses_when_its_evidence_cannot_be_written(tmp_path):
+    # r4 (r2b pass 3 A8): an evidence write failure only printed a line and the promotion still exited 0 with
+    # a pin whose promotionEvidence named a file that was never written. The evidence is now written BEFORE
+    # the pin is published; a failure is exit 16 and no pin is written. (A directory named promotion.json
+    # makes every write of that file fail, like a file another process holds with FileShare.None.)
+    ev_dir = tmp_path / "evidence"; (ev_dir / "promotion.json").mkdir(parents=True)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", read_evidence=False)
+    assert code == 16, log
+    assert "evidence write failed" in log, log
+    assert not pin.exists(), "no pin may be published without its evidence"
+    assert not list(tmp_path.glob("codex-pin.json.tmp*")), "the staged pin is removed"
+
+
+_PIN_MOVE = "[System.IO.File]::Move($tmp, $PinFile, $true)"
+# Opens promotion.json for read with read sharing only, as a reader of the evidence would, so every later
+# write of that file fails until the promoter exits.
+_HOLD_EVIDENCE = ("$script:heldEvidence = [System.IO.File]::Open((Join-Path $evidence.evidenceDir 'promotion.json'), "
+                  "[System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)")
+
+
+def _promoter_copy_with(tmp_path, replacement):
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    assert text.count(_PIN_MOVE) == 1, "the pin publication changed shape; update this seam"
+    (copy_dir / PROMOTER.name).write_text(text.replace(_PIN_MOVE, replacement), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    return copy_dir / PROMOTER.name
+
+
+def test_codex_pin_promoter_evidence_never_says_promoted_for_a_pin_it_did_not_publish(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A3, Promote-CodexPin.ps1:604/:229): the evidence was written as
+    # PROMOTED / exitCode 0 BEFORE the move. When the move then failed and a reader held promotion.json, the
+    # REFUSED rewrite failed silently, so durable PROMOTED evidence stood beside exit 16 and the old pin. The
+    # pre-publication write now says PUBLISHING with no exit code, and a refusal whose rewrite fails says so.
+    old_pin = tmp_path / "codex-pin.json"; old_pin.write_text('{"version":"old"}', encoding="utf-8")
+    promoter = _promoter_copy_with(tmp_path, _HOLD_EVIDENCE + "; throw 'fixture: the pin destination is locked'")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=old_pin, promoter=promoter)
+    assert code == 16, log
+    assert pin.read_text(encoding="utf-8") == '{"version":"old"}', "the old pin is untouched"
+    assert "PROMOTED" not in (ev["result"] or "") and ev["exitCode"] != 0, (ev["result"], ev["exitCode"])
+    assert ev["result"].startswith("PUBLISHING") and ev["exitCode"] is None, (ev["result"], ev["exitCode"])
+    assert "evidence rewrite failed" in log, log
+
+
+def test_codex_pin_promoter_refuses_when_its_final_evidence_cannot_be_written(tmp_path):
+    # r5 (r4 pass A3 fix plan): after a successful move the evidence is rewritten as PROMOTED / exitCode 0; when
+    # that final rewrite fails the run is exit 16 naming the published pin, never a silent exit 0 whose
+    # evidence still says PUBLISHING.
+    promoter = _promoter_copy_with(tmp_path, _PIN_MOVE + "; " + _HOLD_EVIDENCE)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
+    assert code == 16, log
+    assert pin.exists(), "the pin was published before the final rewrite"
+    assert ev["result"].startswith("PUBLISHING") and ev["exitCode"] is None, (ev["result"], ev["exitCode"])
+    assert "final evidence write failed" in log and str(pin) in log, log
+
+
+def test_codex_pin_promoter_refuses_an_evidence_dir_that_already_holds_a_promotion(tmp_path):
+    # r5 (r4 pass A1): two promotions sharing an evidence dir (the same UTC second, or one -EvidenceDir): the later
+    # one's PUBLISHING write replaced the evidence a completed promotion's published pin names. promotion.json is
+    # now claimed for one run (CreateNew): a dir that already holds one is refused, exit 16, that file untouched.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    earlier = ev_dir / "promotion.json"; earlier.write_text('{"result":"PROMOTED by an earlier run"}', encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", read_evidence=False)
+    assert code == 16, log
+    assert "cannot claim" in log, log
+    assert earlier.read_text(encoding="utf-8") == '{"result":"PROMOTED by an earlier run"}'
+    assert not pin.exists()
+
+
+def test_codex_pin_promoter_never_writes_evidence_through_a_link_to_the_pin(tmp_path):
+    # r5 (r4 pass A2): evidence\promotion.json as an NTFS hard link to the live pin passed the containment checks
+    # (the two directories differ), and the PUBLISHING write truncated the shared file, replacing the active pin
+    # with a promotion receipt before the move. Such a name is refused at the claim; the pin is untouched.
+    old_pin = tmp_path / "codex-pin.json"; old_pin.write_text('{"version":"old"}', encoding="utf-8")
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    os.link(old_pin, ev_dir / "promotion.json")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=old_pin, read_evidence=False)
+    assert code == 16, log
+    assert old_pin.read_text(encoding="utf-8") == '{"version":"old"}'
+
+
+def test_codex_pin_promoter_refuses_a_sandbox_spelling_the_launcher_refuses(tmp_path):
+    # r5 (r4 pass A10): ValidateSet compares by culture and ignores U+00AD, so 'elev<SHY>ated' bound, was probed
+    # and stored in the pin, which Invoke-Lane then refuses ordinally. The promoter refuses it, exit 2, first.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", sandbox="elev­ated", read_evidence=False)
+    assert code == 2, log
+    assert "-WindowsSandbox must be exactly" in log, log
+    assert not pin.exists()
+
+
+def test_codex_pin_promoter_success_evidence_says_promoted_after_publication(tmp_path):
+    # r5 control for the two tests above: an unobstructed promotion ends with PROMOTED / exitCode 0 on disk.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    assert ev["result"].startswith("PROMOTED") and ev["exitCode"] == 0, (ev["result"], ev["exitCode"])
+    assert pin.exists()
+
+
+@pytest.mark.parametrize("exec_exit,cls", [("77", "EXEC_TIMED_OUT"), ("3", "EXEC_EXIT_NONZERO")])
+def test_codex_pin_promoter_refuses_an_exec_probe_that_did_not_finish_cleanly(tmp_path, exec_exit, cls):
+    # r4 (r2b pass 3 A9): the exec probe was classified from its transcript alone, so a CLI that printed a
+    # genuine ' succeeded in 1ms:' status line and then hung until -ExecTimeoutSec (or exited non-zero) was
+    # EXEC_OK and the pin was written. A probe must also end on its own with exit 0.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_EXEC_EXIT": exec_exit},
+                                           extra_args=["-ExecTimeoutSec", "8"], timeout=180)
+    assert code == 14, log
+    ep = step["exec-probe:fake-model"]
+    assert ep["outcome"] == "FAILED: " + cls, ep["outcome"]
+    assert ep["execOkCount"] >= 1, "the transcript did carry an ok line; the refusal is for the timeout/exit"
+    assert ep["timedOut"] is (exec_exit == "77"), ep
+    assert not pin.exists()
+
+
+@pytest.mark.parametrize("name,value", [("-ProbeTimeoutSec", "2147484"), ("-ExecTimeoutSec", "2147484"),
+                                        ("-InstallTimeoutSec", "0"), ("-ExecTimeoutSec", "-5"), ("-ProbeTimeoutSec", "86401"),
+                                        # r11 (r10 verdict, sol): an [int] parameter ROUNDED these into range before any check ran
+                                        # ('0.6' -> 1, '86400.4' -> 86400); the timeouts are whole decimal seconds or exit 2.
+                                        ("-ExecTimeoutSec", "0.6"), ("-ProbeTimeoutSec", "86400.4"), ("-InstallTimeoutSec", "1e2"),
+                                        ("-ExecTimeoutSec", "0x10"), ("-ProbeTimeoutSec", "+5"), ("-InstallTimeoutSec", "5.0"),
+                                        ("-ExecTimeoutSec", "123456789"), ("-ProbeTimeoutSec", "٣")])
+def test_codex_pin_promoter_refuses_a_timeout_outside_one_second_to_one_day(tmp_path, name, value):
+    # r4 (r2b pass 3 A10): a timeout's milliseconds overflowed Int32 (2147484 s), so the bounded wait threw
+    # an untyped error, and 0 or a negative value silently became 1 s. Each timeout is 1..86400 s, else exit 2.
+    if name == "-ProbeTimeoutSec":
+        code, log, ev, step, pin, _ = _promote(tmp_path, "deny", probe_timeout=value, read_evidence=False)
+    else:
+        code, log, ev, step, pin, _ = _promote(tmp_path, "deny", extra_args=[name, value], read_evidence=False)
+    assert code == 2, log
+    assert name in log and "1..86400" in log, log
+    assert not pin.exists() and not (tmp_path / "evidence").exists(), "refused before any step or evidence"
+
+
+def test_codex_pin_promoter_refuses_an_mcp_server_name_with_a_trailing_lf(tmp_path):
+    # r4 (`$` anchor class): the promoter's MCP name check ended in `$`, which also matches before a final LF,
+    # so 'node_repl<LF>' passed and the exec probe ran with a -c key that could not disable that server.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_JSON": '[{"name":"node_repl\\n"}]'})
+    assert code == 17, log
+    assert step["mcp-list"]["outcome"].startswith("FAILED: unusable server name"), step["mcp-list"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+@pytest.mark.parametrize("name_json", ['[{"name":"\\u212a"}]', '[{"name":"\\u0130"}]'])
+def test_codex_pin_promoter_refuses_a_non_ascii_mcp_server_name(tmp_path, name_json):
+    # r4 pass A6: -notmatch is case-insensitive, so [A-Za-z] matched U+212A and U+0130; the check is -cnotmatch.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_JSON": name_json})
+    assert code == 17, log
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_codex_pin_promoter_refuses_a_non_ascii_version(tmp_path):
+    # r4 pass A6 sibling Promote-CodexPin.ps1:258: the version check accepted a U+212A prerelease as plain semver.
+    # (Its RED is the lane's version-kelvin row: on the old code this one would reach a real npm install.)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", version="0.168.0-K", read_evidence=False)
+    assert code == 2 and "not plain semver" in log, log
+    assert not pin.exists()
+
+
+def test_codex_pin_promoter_refuses_an_unresolvable_pin_path_typed(tmp_path):
+    # r4 pass A10: the r4 full-path resolution threw a raw provider error (exit 1) for a drive that does not
+    # exist; it is a typed bad-argument refusal (exit 2) now, before anything is written.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file="QzMissing:\\pin.json", read_evidence=False)
+    assert code == 2, log
+    assert "-PinFile" in log and "cannot be resolved" in log, log
+
+
+def test_codex_pin_promoter_launches_the_resolver_exactly_once(tmp_path):
+    # r4 (r2b pass 3 A12): the one-read test above counts the RECORDED steps; this one counts real launches.
+    # A wrapper resolver beside a promoter copy appends one line per process start, then runs the real one.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    shutil.copyfile(PROMOTER, copy_dir / PROMOTER.name)
+    real = ROOT / "tools" / "coordination" / "resolve-codex-tier.py"; launches = tmp_path / "launches.txt"
+    (copy_dir / "resolve-codex-tier.py").write_text(
+        "import runpy, sys\n"
+        "with open(%r, 'a', encoding='ascii') as f:\n    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "sys.argv[0] = %r\nrunpy.run_path(%r, run_name='__main__')\n" % (str(launches), str(real), str(real)), encoding="utf-8")
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, promoter=copy_dir / PROMOTER.name,
+                                           extra_args=["-ModelsCache", str(cache)])
+    assert code == 0, log
+    lines = launches.read_text(encoding="ascii").splitlines()
+    assert lines == ["--tiers sol,luna,astra --cache=" + str(cache)], lines
+    assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"]
+
+
+def test_codex_lane_resolver_call_is_bounded_by_the_lane_deadline(fixture_tree):
+    # r4 (r2b pass 3 A11): the lane ran the tier resolver with `& python ... 2>&1`, which has no deadline, so
+    # a resolver stalled on a cache read (a UNC catalogue) held the lane far past -TimeoutSec. The call is now
+    # bounded by what is left of the lane's own budget (and never more than 30 s): a stall is a typed
+    # codex-tier-resolution-failed naming the timeout, well inside the lane budget.
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol")
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("import time\ntime.sleep(150)\n", encoding="utf-8")
+    cmd[cmd.index("-TimeoutSec") + 1] = "20"
+    started = time.monotonic()
+    r = run_lane(cmd, env, timeout=140)
+    elapsed = time.monotonic() - started
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert "timed out" in q["failure"], q["failure"]
+    assert q["resolvedModel"] == "unknown"
+    assert elapsed < 90, elapsed
+
+
+def test_codex_lane_resolver_result_must_drain_inside_the_resolver_deadline(fixture_tree):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A1, Invoke-Lane.ps1:393): after the resolver exited in time, its
+    # output drain got a FRESH 5 s, so a valid result whose pipe a grandchild held open past the resolver
+    # deadline was still accepted. With the deadline cut to 6 s, the resolver prints a valid result, leaves a
+    # grandchild holding its pipes until ~6.5 s, and exits at ~3 s: the result completes after the deadline and
+    # is refused as a typed timeout.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=lambda text: text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000"))
+    assert "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000" in (fixture_tree["root"] / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    result = json.dumps({"ok": True, "tier": "sol", "resolvedModel": "gpt-6.2-sol", "fetchedAt": stamp, "clientVersion": None})
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6.5)'], stdout=sys.stdout, stderr=sys.stderr, close_fds=False)\n"
+        "sys.stdout.write(%r)\nsys.stdout.flush()\ntime.sleep(3)\n" % result, encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), (q.get("failure"), r.stdout, r.stderr)
+    assert "timed out" in q["failure"], q["failure"]
+    assert q["resolvedModel"] == "unknown"
+
+
+def test_codex_lane_resolver_opens_a_relative_cache_from_the_powershell_location(fixture_tree, tmp_path):
+    # r5 pass 2 A4: `& python` ran in PowerShell's current location; the ProcessStartInfo route left
+    # WorkingDirectory empty, so a relative MLV_CODEX_MODELS_CACHE was opened from the host process directory.
+    operator = tmp_path / "operator"; operator.mkdir()
+    write_codex_models_cache(operator / "models.json", ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    needle = "        $tierResolution = Resolve-CodexModelTier"
+    def mutation(text):
+        assert text.count(needle) == 1
+        return text.replace(needle, "        Set-Location -LiteralPath '%s'\n" % str(operator).replace("'", "''") + needle)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    env["MLV_CODEX_MODELS_CACHE"] = "models.json"
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["resolvedModel"] == "gpt-6.2-sol", (q.get("failure"), r.stdout[-2000:], r.stderr[-2000:])
+
+
+def test_codex_lane_resolver_timeout_stops_the_resolvers_whole_tree(fixture_tree):
+    # r5 (r4 pass A19): when the resolver had exited and only its grandchild held the pipes, the drain timeout
+    # threw with no tree kill (Kill(true) needs a live parent), so the grandchild outlived the lane. The resolver
+    # now runs in its own kill-on-close job: the grandchild is gone when the lane fails, and the lane is not held.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=lambda text: text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000"))
+    pid_file = fixture_tree["root"] / "grandchild.pid"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
+        "import subprocess, sys, time\n"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=sys.stdout, stderr=sys.stderr, close_fds=False)\n"
+        "open(%r, 'w').write(str(g.pid))\n"
+        "time.sleep(1)\n" % str(pid_file), encoding="utf-8")
+    started = time.monotonic()
+    r = run_lane(cmd, env, timeout=140)
+    elapsed = time.monotonic() - started
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "timed out" in (q["failure"] or ""), (q.get("failure"), r.stdout, r.stderr)
+    pid = pid_file.read_text(encoding="ascii").strip()
+    listed = subprocess.run(["tasklist", "/FI", "PID eq " + pid, "/NH"], capture_output=True, text=True).stdout
+    assert (" " + pid + " ") not in listed, listed
+    assert elapsed < 40, elapsed
+
+
+_R10_A4_OLD_START = "        $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)\n"
+_R10_A4_NEW_START = "        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $Clock, $DeadlineMs)\n"
+
+
+def test_r10_a4_a_descendant_the_resolver_starts_at_once_is_inside_the_job_however_late_the_launcher_runs(fixture_tree):
+    # r9 pass 4 A4, its input: the resolver descendant-cleanup fixture with the launcher descheduled right after the
+    # resolver's start. Process.Start ran the resolver at once and AssignProcessToJobObject came one statement later,
+    # so a descendant started in that window was never in the job and outlived the timeout's job kill. The delay is
+    # injected right after the start statement, wherever it is (the old Process.Start, or the suspended start that
+    # assigns before the resolver runs): the descendant must be gone when the lane fails.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    def mutation(text):
+        start = _R10_A4_OLD_START if _R10_A4_OLD_START in text else _R10_A4_NEW_START
+        assert text.count(start) == 1, "the resolver start moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000").replace(start, start + "        Start-Sleep -Milliseconds 1500\n")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    pid_file = fixture_tree["root"] / "early-descendant.pid"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
+        "import subprocess, sys, time\n"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,\n"
+        "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)\n"
+        "open(%r, 'w').write(str(g.pid))\n"
+        "time.sleep(60)\n" % str(pid_file), encoding="utf-8")
+    try:
+        r = run_lane(cmd, env, timeout=140)
+        q = json.loads(receipt.read_text(encoding="utf-8"))
+        assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "timed out" in q["failure"], (q.get("failure"), r.stdout[-1500:])
+        pid = pid_file.read_text(encoding="ascii").strip()
+        listed = subprocess.run(["tasklist", "/FI", "PID eq " + pid, "/NH"], capture_output=True, text=True).stdout
+        assert (" " + pid + " ") not in listed, "a descendant the resolver started before its job assignment outlived the job kill: " + listed
+    finally:
+        _kill_fixture_pid(pid_file)
+
+
+def test_r10_a4_control_a_failed_job_assignment_stops_the_resolver_before_it_ran_and_fails_typed(fixture_tree):
+    # The hub ruling's second half: if the assignment fails, the resolver is killed and the lane fails typed. Created
+    # suspended, the resolver never executed an instruction, so its first statement (a marker write) never happens.
+    assign = "if (!AssignProcessToJobObject(job, pi.hProcess)) throw"
+    def mutation(text):
+        assert text.count(assign) == 1, "the suspended start's assignment moved; update this fixture mutation"
+        return text.replace(assign, "if (job != IntPtr.Zero) throw")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    marker = fixture_tree["root"] / "resolver-ran.txt"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("open(%r, 'w').write('ran')\n" % str(marker), encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed: interpreter invocation threw" in (q["failure"] or ""), (q.get("failure"), r.stdout[-1500:])
+    assert "AssignProcessToJobObject" in q["failure"], q["failure"]
+    time.sleep(1)
+    assert not marker.exists(), "the resolver ran although it was never in its job"
+
+
+def test_r10_a1_the_mcp_probe_starts_nothing_after_the_lane_deadline_however_late_it_is_called(fixture_tree):
+    # r9 pass 4 A1, its input: the lane budget is read with a few hundred ms left, then the launcher is descheduled
+    # before the probe call, and the mcp list answers [] at once. The old probe took a millisecond COUNT and started a
+    # fresh stopwatch, so it started 'codex mcp list' after the lane deadline and accepted its answer. Here the lane
+    # deadline is set ~0.4-1.4 s ahead just before the budget read, and the launcher sleeps 1.6 s before the call.
+    root = fixture_tree["root"]
+    budget = "        # r5 (r4 pass A6 sibling): no budget is manufactured from a spent lane; zero or less is the typed launch-budget timeout.\n"
+    call = "        $mcpDisable = Get-CodexMcpDisableArgs "
+    def mutation(text):
+        assert text.count(budget) == 1 and text.count(call) == 1, "the probe's budget read or call moved; update this fixture mutation"
+        text = text.replace(budget, "        $TimeoutSec = [int][math]::Ceiling(($sw.Elapsed.TotalMilliseconds + 400.0) / 1000.0)\n" + budget)
+        return text.replace(call, "        Start-Sleep -Milliseconds 1600\n" + call)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    r = run_lane(cmd, env)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert not (root / "mcp-args.json").exists(), "the mcp list probe started after the lane deadline"
+    assert r.returncode == 124 and "codex-mcp-list-unreadable" not in (q["failure"] or ""), (r.returncode, q.get("failure"))
+
+
+_R10_A1_SWEEP_HARNESS = r"""
+param([string]$Src, [string]$Py, [string]$Dir, [string]$PointsJson)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$tokens, [ref]$errs)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-CodexMcpDisableArgs' }, $true)
+foreach ($name in @('CODEX_MCP_DISABLED_FEATURES', 'CODEX_MCP_LIST_STREAM_CAP_CHARS')) {
+    $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq ('$' + $name) }, $true)
+    . ([scriptblock]::Create($assign.Extent.Text))
+}
+. ([scriptblock]::Create($fn.Extent.Text))
+$relative = $fn.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'TimeoutMs' }
+$hasLane = [bool]($fn.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'LaneDeadlineMs' })
+$script:ChildMs = 0; $script:Marker = ''
+function Set-CodexLaunchStartInfo { param($Psi, $Launch, $Argv)
+    $Psi.FileName = $Py
+    [void]$Psi.ArgumentList.Add('-c')
+    [void]$Psi.ArgumentList.Add("import sys, time`nm = open(r'$($script:Marker)', 'w'); m.write(repr(time.perf_counter()) + ' '); m.flush()`ntime.sleep($($script:ChildMs) / 1000.0)`nm.write(repr(time.perf_counter())); m.close()`nsys.stdout.write('[]')")
+}
+$freq = [double][System.Diagnostics.Stopwatch]::Frequency
+$results = @()
+$i = 0
+foreach ($p in (ConvertFrom-Json $PointsJson)) {
+    $i++
+    $script:ChildMs = $p.childMs; $script:Marker = Join-Path $Dir "point-$i.txt"
+    $clock = [System.Diagnostics.Stopwatch]::StartNew(); $t1 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    # The lane's deadline: a point on its clock, read where the lane reads its budget.
+    $base = $clock.Elapsed.TotalMilliseconds
+    $deadlineMs = $base + [double]$p.deadlineMs
+    # r11: the LANE's own deadline on the same clock; a point without laneMs has the probe's deadline BE the lane's (the lane budget binds).
+    $laneDeadlineMs = if ($null -ne $p.PSObject.Properties['laneMs']) { $base + [double]$p.laneMs } else { $deadlineMs }
+    $countMs = [int][math]::Max(1.0, [math]::Floor($deadlineMs - $clock.Elapsed.TotalMilliseconds))
+    Start-Sleep -Milliseconds $p.descheduleMs
+    $accepted = $false; $err = ''
+    try {
+        if ($relative) { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -TimeoutMs $countMs) }
+        elseif ($hasLane) { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -Clock $clock -DeadlineMs $deadlineMs -LaneDeadlineMs $laneDeadlineMs) }
+        else { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -Clock $clock -DeadlineMs $deadlineMs) }
+        $accepted = $true
+    } catch { $err = $_.Exception.Message }
+    Start-Sleep -Milliseconds ([int]$p.childMs + 400)
+    $marks = @(if (Test-Path -LiteralPath $script:Marker) { (Get-Content -LiteralPath $script:Marker -Raw).Trim() -split ' ' })
+    $results += [ordered]@{ deschedule = $p.descheduleMs; child = $p.childMs; accepted = $accepted; error = $err
+        deadlineSec = ($t1 + $deadlineMs * $freq / 1000.0) / $freq
+        startedSec = if ($marks.Count -ge 1) { [double]$marks[0] } else { $null }
+        answeredSec = if ($marks.Count -ge 2) { [double]$marks[1] } else { $null } }
+}
+$results | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def test_r10_a1_timing_sweep_the_mcp_probe_never_starts_or_answers_past_the_lane_deadline(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for A1. The real Get-CodexMcpDisableArgs (parsed out of Invoke-Lane.ps1) runs
+    # against a child that stamps QueryPerformanceCounter time (Python's perf_counter is QPC on Windows, the clock a
+    # Stopwatch reads) when it starts and when it answers. Swept: the launcher's deschedule between the budget read and
+    # the call, 0-1000 ms in 25 ms steps against a 300 ms deadline (41 points, child answers at once), and the child's
+    # answer time 0-800 ms in 50 ms steps against a 400 ms deadline (17 points, no deschedule). The property at every
+    # point: nothing starts once the deadline has passed (the typed launch-budget timeout), and a result is accepted
+    # only when the child answered before the deadline.
+    points = [{"descheduleMs": s, "childMs": 0, "deadlineMs": 300} for s in range(0, 1001, 25)]
+    points += [{"descheduleMs": 0, "childMs": c, "deadlineMs": 400} for c in range(0, 801, 50)]
+    harness = tmp_path / "sweep.ps1"; harness.write_text(_R10_A1_SWEEP_HARNESS, encoding="ascii")
+    lane_src = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(lane_src), "-Py", sys.executable,
+                           "-Dir", str(tmp_path), "-PointsJson", json.dumps(points)], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    rows = json.loads(done.stdout)
+    assert len(rows) == len(points) == 58
+    bad = []
+    for row, point in zip(rows, points):
+        # A child's first instruction runs after its interpreter starts, so the START instant is judged from the parent's
+        # side: once the deschedule alone has used up the deadline (Start-Sleep sleeps at least that long), nothing starts.
+        if point["descheduleMs"] >= point["deadlineMs"] and (row["startedSec"] is not None or "launch-budget-exhausted" not in row["error"]):
+            bad.append(("started-after-deadline", row))
+        if row["accepted"] and not (row["answeredSec"] is not None and row["answeredSec"] < row["deadlineSec"]):
+            bad.append(("accepted-after-deadline", row))
+        # (A refused point below the bound may have started a child that had not yet run its first instruction, so a
+        # missing start stamp there says nothing; only the points past the bound above are judged on the start.)
+    assert not bad, bad[:5]
+    # Both sides of the bound were exercised: some points answered in time and were accepted, some were refused.
+    assert any(r["accepted"] for r in rows) and any(not r["accepted"] for r in rows), rows
 
 
 def test_claude_lane_receipt_carries_a_null_codex_exe(fixture_tree):
@@ -4964,9 +6542,7 @@ def test_pre_assignment_kill_failure_is_recorded_not_swallowed(fixture_tree):
     # ownerPid is guaranteed non-null by this same packet's other remedy.
     owner_pid = containment["ownerPid"]
     assert owner_pid is not None
-    subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",
-                     f"Stop-Process -Id {int(owner_pid)} -Force -ErrorAction SilentlyContinue"],
-                    timeout=PWSH_PROBE_TIMEOUT_SEC, check=False)
+    stop_exact({"pid": owner_pid, "createdUtc": containment.get("ownerCreatedUtc")})   # r12 F8-siblings: identity-checked, pinned
 
 
 def test_pre_assignment_kill_wait_timeout_is_recorded_not_killed(fixture_tree):
@@ -5025,9 +6601,7 @@ def test_pre_assignment_kill_wait_timeout_is_recorded_not_killed(fixture_tree):
     # kill-threw test does.
     owner_pid = containment["ownerPid"]
     assert owner_pid is not None
-    subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",
-                     f"Stop-Process -Id {int(owner_pid)} -Force -ErrorAction SilentlyContinue"],
-                    timeout=PWSH_PROBE_TIMEOUT_SEC, check=False)
+    stop_exact({"pid": owner_pid, "createdUtc": containment.get("ownerCreatedUtc")})   # r12 F8-siblings: identity-checked, pinned
 
 
 def test_kill_outcome_token_set_matches_producer_constants():
@@ -5716,3 +7290,553 @@ def test_lane_runs_share_one_named_budget_that_outlasts_a_cold_first_launch():
     source = Path(__file__).read_text(encoding="utf-8")
     bare = re.findall(r"subprocess\.run\(\s*(?:cmd|_with_prompt_file\([^)]*\)),\s*env=env[^)]*timeout=(?:10|15|20|30)\b", source)
     assert bare == [], bare
+
+
+# ====================================================================================================================
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r11: the r10 verdict of sol on PR #998 (review-pr998-sol-r10). One section, F1..F8 + H2.
+# ====================================================================================================================
+PROMOTER_SOURCE = ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"
+
+
+def _mklink_junction(link, target):
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    assert made.returncode == 0, (made.stdout, made.stderr)
+
+
+def test_r11_f1_a_pin_file_that_is_a_junction_to_the_evidence_dir_is_refused_not_moved_into_it(tmp_path):
+    # r10 verdict INV-4, its input: -PinFile C:\...\alias where alias is a directory junction to -EvidenceDir. The physical parent walk
+    # started at the PARENT of alias, found nothing, and the final Move-Item treated the leaf as a container: the staged pin went INTO the
+    # evidence dir and the run reported success while -PinFile was still a directory. The pin is a FILE: an existing directory is exit 2.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir(); alias = tmp_path / "alias"
+    _mklink_junction(alias, ev_dir)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=alias, read_evidence=False)
+    assert code == 2, log
+    assert "is an existing directory" in log, log
+    assert list(ev_dir.iterdir()) == [], "nothing may be written into the evidence dir by a refused promotion"
+
+
+def test_r11_f1_a_pin_file_that_names_an_existing_plain_directory_is_refused(tmp_path):
+    folder = tmp_path / "adir"; folder.mkdir()
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=folder, read_evidence=False)
+    assert code == 2 and "is an existing directory" in log, log
+    assert list(folder.iterdir()) == []
+
+
+def _free_drive_letter():
+    for letter in "ZYXWVUTSRQPONMLKJIHGFED":
+        if not os.path.exists(letter + ":\\"):
+            return letter
+    return None
+
+
+@pytest.mark.parametrize("shape", ["inside-evidence", "outside-evidence"])
+def test_r11_f1_a_pin_on_a_subst_drive_is_judged_by_where_that_drive_really_is(tmp_path, shape):
+    # r10 verdict INV-4, its input: R: maps to <evidence>\sub and -PinFile is R:\codex-pin.json. A SUBST drive is not a link: the walk
+    # stopped at 'R:\' and never saw the evidence ancestor, so the pin sat physically inside the evidence scratch. The operating system's own
+    # final path for the pin's directory (GetFinalPathNameByHandle) resolves it. The outside shape is the control: it still promotes.
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter for SUBST on this host")
+    ev_dir = tmp_path / "evidence"; sub = ev_dir / "sub"; sub.mkdir(parents=True)
+    other = tmp_path / "pin-home"; other.mkdir()
+    target = sub if shape == "inside-evidence" else other
+    made = subprocess.run(["subst", f"{letter}:", str(target)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"subst is unavailable here: {made.stdout} {made.stderr}")
+    try:
+        code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=Path(f"{letter}:\\codex-pin.json"), read_evidence=(shape == "outside-evidence"))
+    finally:
+        subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True)
+    if shape == "inside-evidence":
+        assert code == 2 and "inside -EvidenceDir" in log, log
+        assert not (sub / "codex-pin.json").exists()
+        assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+    else:
+        assert code == 0, log
+        assert (other / "codex-pin.json").exists()
+
+
+@pytest.mark.parametrize("leaf", ["NUL.json", "nul", "Aux.txt", "com1.json", "LPT9", "CON", "prn.x.y", "conin$", "COM\u00b2.json",
+                                  "pin.json.", "pin.json "])
+def test_r11_f2_a_models_cache_naming_a_dos_device_or_a_stripped_spelling_is_refused_before_any_side_effect(tmp_path, leaf):
+    # r10 verdict INV-4, its input: -ModelsCache C:\...\NUL.json. A device name passed every lexical check and reached the resolver; Win32 also
+    # strips a trailing dot or space. exit 2 before anything is written.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", extra_args=["-ModelsCache", str(tmp_path) + "\\" + leaf], read_evidence=False)
+    assert code == 2 and "-ModelsCache" in log, log
+    assert ("reserved DOS device name" in log) or ("ends with a dot or a space" in log), log
+    assert not pin.exists() and not (tmp_path / "evidence").exists()
+
+
+@pytest.mark.parametrize("leaf", ["console.json", "nulls.json", "com10.json", "lpt.json", "aux1", "my.nul.json", ".nul"])
+def test_r11_f2_control_names_that_only_resemble_a_device_still_pass_the_path_gate(tmp_path, leaf):
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", extra_args=["-ModelsCache", str(tmp_path) + "\\" + leaf])
+    assert code == 0, log
+
+
+def test_r11_f2_a_pin_file_that_is_a_dos_device_is_refused(tmp_path):
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=tmp_path / "NUL.json", read_evidence=False)
+    assert code == 2 and "-PinFile" in log and "reserved DOS device name" in log, log
+
+
+_R11_REMAINING_HARNESS = r"""
+param([string]$Src, [string]$PairsJson)
+$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$tokens, [ref]$errs)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+if ($null -eq $fn) { throw 'Get-RemainingMs is not defined in the promoter' }
+. ([scriptblock]::Create($fn.Extent.Text))
+$inv = [cultureinfo]::InvariantCulture
+$out = foreach ($pair in (ConvertFrom-Json $PairsJson)) { Get-RemainingMs ([double]::Parse($pair[0], $inv)) ([double]::Parse($pair[1], $inv)) }
+ConvertTo-Json -Compress -InputObject @($out)
+"""
+
+
+def test_r11_f3_promoter_remaining_wait_is_the_exact_floor_of_what_is_left_on_both_sides_of_the_bound(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 (promoter) + a differential test against an exact oracle (fractions.Fraction).
+    # r10 verdict INV-2: the waits subtracted the TRUNCATED ElapsedMilliseconds, so 999.8 ms into a 1000 ms budget granted a 1 ms wait with
+    # 0.2 ms left (and the cleanup drain used the same arithmetic). Get-RemainingMs is the floor of the exact remainder, clamped to 0..Int32.
+    # Swept: every wait budget the promoter uses (1 s, 0.5 s as a cleanup-style 10 s budget scaled down, one day, 1 ms) against elapsed
+    # values from 3 ms before the bound to 3 ms after it in 0.05 ms steps, plus 200 seeded random pairs.
+    import random
+    from fractions import Fraction
+    from math import floor
+    limits = [1000.0, 10000.0, 86400000.0, 1.0, 250.0]
+    pairs = []
+    for limit in limits:
+        for step in range(-60, 61):
+            pairs.append((limit, limit - step * 0.05))
+    rng = random.Random(1129)
+    for _ in range(200):
+        limit = float(rng.choice([1, 30, 1000, 10000, 600000, 86400000]))
+        pairs.append((limit, limit - rng.uniform(-5.0, 5.0)))
+    harness = tmp_path / "remaining.ps1"; harness.write_text(_R11_REMAINING_HARNESS, encoding="ascii")
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(PROMOTER_SOURCE), "-PairsJson",
+                           json.dumps([[repr(a), repr(b)] for a, b in pairs])], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    got = json.loads(done.stdout)
+    assert len(got) == len(pairs)
+    old_disagrees = 0
+    bad = []
+    for (limit, elapsed), value in zip(pairs, got):
+        exact = Fraction(limit) - Fraction(elapsed)
+        expected = 0 if exact < 0 else min(2147483647, floor(exact))
+        if value != expected:
+            bad.append((limit, elapsed, value, expected))
+        # the r10 arithmetic: max(0, limit - truncated elapsed ms)
+        old = max(0, int(limit) - (int(elapsed) if elapsed >= 0 else -int(-elapsed)))
+        if old != expected:
+            old_disagrees += 1
+    assert not bad, bad[:5]
+    assert old_disagrees > 50, "the swept inputs must discriminate the r10 arithmetic (999.8 ms into 1000 ms)"
+    assert 0 in got and any(v > 0 for v in got), "both sides of the bound were exercised"
+
+
+def test_r11_f3_the_promoter_derives_every_wait_from_the_exact_remainder_never_from_truncated_elapsed_milliseconds():
+    code_lines = [l for l in PROMOTER_SOURCE.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+    assert [l for l in code_lines if "ElapsedMilliseconds" in l] == []
+    assert len([l for l in code_lines if "Get-RemainingMs " in l]) >= 4
+
+
+def test_r11_f6_a_transcript_with_a_successful_and_a_rejected_exec_is_refused_and_never_published(tmp_path):
+    # r10 verdict INV-7, its input: exit 0 with one ' succeeded in 5ms:' and one 'Failed to create unified exec process'. The producer
+    # published 'EXEC_OK ok=1 rejected=1' and the hosted provenance guard (rejected=0 only) then rejected its own pin.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_REJECT_TOO": "1"})
+    assert code == 14, log
+    probe = step["exec-probe:fake-model"]
+    assert probe["outcome"] == "FAILED: EXEC_MIXED", probe["outcome"]
+    assert probe["execOkCount"] >= 1 and probe["execRejectedCount"] >= 1, probe
+    assert not pin.exists()
+
+
+def test_r11_f6_every_exec_record_the_promoter_publishes_satisfies_the_hosted_provenance_guard(tmp_path):
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    record = json.loads(pin.read_text(encoding="utf-8"))["gate"]["execProbe"]
+    assert re.fullmatch(_EXEC_PROBE_RECORD + "fake-model", record), record
+
+
+@pytest.mark.parametrize("name_json", ['[{"name":7}]', '[{"name":true}]', '[{"name":["node_repl"]}]', '[{"name":null}]', '[{"name":{"a":1}}]'])
+def test_r11_f7_the_promoter_refuses_an_mcp_server_name_that_is_not_a_json_string(tmp_path, name_json):
+    # r10 verdict INV-6: [string]7, [string]$true and [string]@('node_repl') cast into names the pattern accepted.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_JSON": name_json})
+    assert code == 17, log
+    assert step["mcp-list"]["outcome"].startswith("FAILED: unusable server name"), step["mcp-list"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_r11_f7_a_scalar_probed_models_is_not_a_one_model_list(fixture_tree):
+    # r10 verdict INV-6: a pin with "probedModels": "gpt-6-sol" (a string, not an array) kept the matching executable pinned.
+    pin = {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": "gpt-6-sol"}
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, pin=pin)
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert q["codexExe"]["pinState"] == "PIN_MODEL_UNPROBED" and q["codexExe"]["probedModels"] == [], q["codexExe"]
+    assert not (fixture_tree["root"] / "via.txt").exists(), "the pinned exe must not run a model the pin never listed"
+
+
+def test_r11_f3_a_resolver_whose_job_assignment_ends_past_its_deadline_is_never_resumed(fixture_tree):
+    # r10 verdict INV-2, its input: the assignment completes after the resolver's deadline. The launcher checked the clock BEFORE the start and
+    # the resume happened inside it, so the resolver ran past its deadline. The deadline now travels into MlvSuspendedChild.Start and is read
+    # between the assignment and the resume; a child still suspended at it is terminated and never runs (the marker is never written).
+    assign = 'if (!AssignProcessToJobObject(job, pi.hProcess)) throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject");'
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    def mutation(text):
+        assert text.count(assign) == 1 and text.count(needle) == 1, "the suspended start moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 1000").replace(assign, assign + "\n      System.Threading.Thread.Sleep(1600);")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    marker = fixture_tree["root"] / "resolver-ran.txt"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("open(%r, 'w').write('ran')\n" % str(marker), encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "timed out" in q["failure"], (q.get("failure"), r.stdout[-1500:])
+    # The typed reason names WHERE the deadline was caught: before the resume. (The r10 launcher resumed the child and only then found the
+    # wait budget spent, so its failure read 'resolver timed out after ...' and the resolver had already been released to run.)
+    assert "before the suspended child was resumed" in q["failure"], q["failure"]
+    time.sleep(2)
+    assert not marker.exists(), "the resolver ran although its deadline had passed before it was resumed"
+
+
+def test_r11_a3_a_resolver_is_not_even_created_when_the_deadline_passes_during_pipe_setup(fixture_tree):
+    # Adversary A3 (pass on 93688add), its input: the launcher is descheduled during the pipe setup, after the start was entered with time
+    # left. The deadline is read again immediately before CreateProcess; nothing is created once it has passed.
+    check = 'if (clock.Elapsed.TotalMilliseconds >= deadlineMs) throw new TimeoutException("the deadline passed before the child was created");'
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    def mutation(text):
+        assert text.count(check) == 1 and text.count(needle) == 1, "the pre-create check moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 1000").replace(check, "System.Threading.Thread.Sleep(1600);\n      " + check)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    marker = fixture_tree["root"] / "resolver-ran.txt"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("open(%r, 'w').write('ran')\n" % str(marker), encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "before the child was created" in (q["failure"] or ""), (q.get("failure"), r.stdout[-1500:])
+    time.sleep(1.5)
+    assert not marker.exists()
+
+
+def test_r11_a2_the_resolver_deadline_is_read_on_the_lane_clock_with_no_second_sample(fixture_tree):
+    # Adversary A2, its input (a launcher descheduled between the two samples that the old timestamp conversion took): the start receives the
+    # lane's own Stopwatch and DeadlineMs, so there is no conversion left to go stale. Pinned structurally on the launcher text.
+    text = CANDIDATE.read_text(encoding="utf-8")
+    assert "[MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $Clock, $DeadlineMs)" in text
+    assert "resolverDeadlineTs" not in text and "deadlineTimestamp" not in text
+
+
+def test_r11_a5_a_stream_over_the_cap_observed_after_the_lane_deadline_is_the_lane_timeout(fixture_tree):
+    # Adversary A5, its input: with the lane deadline binding, the child's output crossed the cap while the launcher was descheduled past the
+    # deadline. The cap refusal used to win the race against the expiry check. The cap is mutated to 1 character and the launcher is delayed
+    # past a 2 s lane deadline after the probe started: the answer is the lane's timeout (124), never 'exceeded the ... character cap'.
+    cap = "$CODEX_MCP_LIST_STREAM_CAP_CHARS = 1048576"
+    started = "        $listProc.StandardInput.Close()\n"
+    def mutation(text):
+        assert text.count(cap) == 1 and text.count(started) == 1, "the MCP probe moved; update this fixture mutation"
+        return text.replace(cap, "$CODEX_MCP_LIST_STREAM_CAP_CHARS = 1").replace(started, started + "        Start-Sleep -Milliseconds 2600\n")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    cmd[cmd.index("-TimeoutSec") + 1] = "2"
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert r.returncode == 124 and "character cap" not in (q["failure"] or "") and "codex-mcp-list-unreadable" not in (q["failure"] or ""), (r.returncode, q.get("failure"))
+
+
+def test_r11_a4_the_initial_pin_version_probe_is_bounded_by_the_lane_budget_not_by_its_own_fifteen_seconds(fixture_tree):
+    # Adversary A4, its input: -TimeoutSec 1 and a pinned shim whose --version answers late. The check runs before the lane's stopwatch exists, so
+    # the probe got its own 15 s and a late answer pinned the CLI. It is now bounded by min(15 s, -TimeoutSec): the late answer is no answer.
+    anchor = "        if ($vProc.ExitCode -ne 0) { return $null }\n"
+    def mutation(text):
+        assert text.count(anchor) == 1, "the version probe moved; update this fixture mutation"
+        return text.replace(anchor, anchor + "        Start-Sleep -Milliseconds 1600\n")
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, extra_mutation=mutation)
+    cmd[cmd.index("-TimeoutSec") + 1] = "1"
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=120)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["codexExe"]["pinState"] != "PINNED", q["codexExe"]
+
+
+def test_r11_a1_a_pin_file_that_is_an_ancestor_of_the_evidence_dir_is_refused_before_anything_is_created(tmp_path):
+    # Adversary A1, its input: -PinFile C:\fixture\pins (absent) with -EvidenceDir C:\fixture\pins\evidence. The pin passed every check, the
+    # evidence dir then created the directory the pin names, and the staged pin was moved INTO it under its temporary name: exit 0.
+    pins = tmp_path / "pins"
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pins, evidence_arg=str(pins / "evidence"), read_evidence=False)
+    assert code == 2 and "ancestor" in log, log
+    assert not pins.exists(), "nothing may be created by a refused promotion"
+
+
+def test_r11_a1_the_pin_publication_never_moves_a_file_into_a_directory_named_by_the_pin(tmp_path):
+    # The backstop for a spelling the text compare cannot see: the publication is File.Move with overwrite, which throws for a directory
+    # destination (Move-Item moved INTO it). Here the destination is made a directory between the staging and the move.
+    pins = tmp_path / "pins-dir"
+    promoter = _promoter_copy_with(tmp_path, "New-Item -ItemType Directory -Force -Path $PinFile | Out-Null; " + _PIN_MOVE)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pins, promoter=promoter)
+    assert code == 16 and "pin write failed" in log, log
+    assert not list(pins.iterdir()), "the staged pin must not have been moved into the directory"
+
+
+_R11_CLEANUP_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+$stmt = '$cleanup = [System.Diagnostics.Stopwatch]::StartNew()'
+$text = $fn.Extent.Text.Replace($stmt, $stmt + '; Start-Sleep -Milliseconds 1300')
+if ($text -ceq $fn.Extent.Text) { throw 'the cleanup stopwatch statement moved' }
+. ([scriptblock]::Create($text))
+$CLEANUP_BUDGET_SEC = 1
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+$threw = $null; $run = $null
+try { $run = Invoke-Bounded -Step 'late-cleanup' -Exe $Py -ArgList @('-c', 'import time; time.sleep(30)') -Cwd (Split-Path -Parent $Out) -TimeoutSec 1 } catch { $threw = $_.Exception.Message }
+[System.IO.File]::WriteAllText($Out, ([ordered]@{ threw = $threw; ran = ($null -ne $run) } | ConvertTo-Json -Compress))
+'''
+
+
+def test_r11_a7_an_exit_observed_after_the_cleanup_budget_is_expiry_not_success(tmp_path):
+    # Adversary A7, its input: the promoter is suspended between the cleanup stopwatch's start and the exit wait, so the exit is observed after
+    # the 1 s budget (scaled down from 10 s). The wait is the remainder, and an exit observed at or after the budget is exit-wait-expired.
+    harness = tmp_path / "cleanup.ps1"; harness.write_text(_R11_CLEANUP_HARNESS, encoding="ascii")
+    out = tmp_path / "cleanup.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER_SOURCE), "-Py", sys.executable,
+                           "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    row = json.loads(out.read_text(encoding="utf-8"))
+    assert row["threw"] is not None and "Stop-Promotion 20" in row["threw"] and "exit-wait-expired" in row["threw"], row
+
+
+def test_r11_f3_a_resolver_result_accepted_only_after_the_deadline_is_refused(fixture_tree):
+    # r10 verdict INV-2, its input: valid resolver JSON drains in time but parsing ends after the deadline. The sleep is injected after the
+    # drain check and before the result checks; the clock is read once more as the last step before the result is returned.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    anchor = "    if (-not (Test-CodexFetchedAtStamp $stjText['fetchedAt'])) {\n"
+    def mutation(text):
+        assert text.count(needle) == 1 and text.count(anchor) == 1, "the resolver result checks moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 5000").replace(anchor, "    Start-Sleep -Milliseconds 5500\n" + anchor)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "after the deadline" in q["failure"], (q.get("failure"), r.stdout[-1500:])
+
+
+def test_r11_f3_a_version_banner_decoded_after_the_probe_deadline_is_no_answer(fixture_tree):
+    # r10 verdict INV-2, its input: a valid 'codex-cli <v>' banner, decoded after the version probe's deadline. The probe's budget is 3 s here
+    # and the injected delay (after the last deadline check, before the banner is read) is 3.5 s, so the pin must NOT read as PINNED.
+    old = "[math]::Min(15000.0, $TimeoutSec * 1000.0)"
+    anchor = "        if ($vProc.ExitCode -ne 0) { return $null }\n"
+    def mutation(text):
+        assert text.count(old) == 1 and text.count(anchor) == 1, "the version probe moved; update this fixture mutation"
+        return text.replace(old, "[math]::Min(3000.0, $TimeoutSec * 1000.0)").replace(anchor, anchor + "        Start-Sleep -Milliseconds 3500\n")
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, extra_mutation=mutation)
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    r = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=120)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["codexExe"]["pinState"] == "PIN_VERSION_MISMATCH", (q["codexExe"], r.stdout[-1200:])
+    assert not (fixture_tree["root"] / "via.txt").exists(), "a version answered after its deadline must not pin the lane"
+
+
+def test_r11_f4_the_mcp_probe_names_the_budget_that_expired_across_both_clocks_and_both_orders(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for the MCP expiry class, driven through the REAL Get-CodexMcpDisableArgs (parsed out of
+    # Invoke-Lane.ps1) with a child that answers after childMs. r10 verdict INV-1: expiry was classified from process and pipe state, so a
+    # 900 s lane whose probe ran past its own 60 s cap read as the LANE's timeout, and a 2 s lane with the probe still running read as an
+    # unreadable listing. Now: lane deadline <= probe deadline -> launch-budget-exhausted (lane timeout); probe cap earlier -> the probe's own
+    # refusal. Swept: the child's answer time 0-800 ms and the launcher's deschedule 0-800 ms (100 ms steps) against a 400 ms probe deadline,
+    # for a lane deadline equal to it (the lane binds) and 600 ms later (the probe cap binds): 36 points, both classes, both sides of the bound.
+    points = []
+    for lane_ms in (400, 1000):
+        points += [{"descheduleMs": 0, "childMs": c, "deadlineMs": 400, "laneMs": lane_ms} for c in range(0, 801, 100)]
+        points += [{"descheduleMs": s, "childMs": 0, "deadlineMs": 400, "laneMs": lane_ms} for s in range(0, 801, 100)]
+    harness = tmp_path / "sweep.ps1"; harness.write_text(_R10_A1_SWEEP_HARNESS, encoding="ascii")
+    lane_src = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(lane_src), "-Py", sys.executable,
+                           "-Dir", str(tmp_path), "-PointsJson", json.dumps(points)], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    rows = json.loads(done.stdout)
+    assert len(rows) == len(points) == 36
+    bad = []
+    for row, point in zip(rows, points):
+        if row["accepted"]:
+            if not (row["answeredSec"] is not None and row["answeredSec"] < row["deadlineSec"]):
+                bad.append(("accepted-after-deadline", row))
+            continue
+        lane_binds = point["laneMs"] <= point["deadlineMs"]
+        if lane_binds and "launch-budget-exhausted" not in row["error"]:
+            bad.append(("lane budget expired but the answer is not the lane timeout", row))
+        if not lane_binds and not ("codex-mcp-list-unreadable" in row["error"] and "probe budget" in row["error"] and "launch-budget-exhausted" not in row["error"]):
+            bad.append(("probe cap expired on a lane with time left but the answer is not the probe's own refusal", row))
+    assert not bad, bad[:5]
+    refused = [(p["laneMs"] <= p["deadlineMs"]) for r_, p in zip(rows, points) if not r_["accepted"]]
+    assert True in refused and False in refused, "both classes of expiry were exercised"
+    assert any(r_["accepted"] for r_ in rows), "the in-budget side of the bound was exercised"
+
+
+_R11_HANDLE_HARNESS = r"""
+param([string]$Src, [string]$Dir, [int]$Stage, [string]$Mode)
+$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+$text = Get-Content -LiteralPath $Src -Raw
+foreach ($m in [regex]::Matches($text, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")) {
+    foreach ($cls in @('MlvLaneJob', 'MlvSuspendedChild')) {
+        if ($m.Groups[1].Value.Contains("class $cls") -and -not ("$cls" -as [type])) { Add-Type -TypeDefinition $m.Groups[1].Value }
+    }
+}
+$job = [MlvLaneJob]::CreateKillOnClose()
+$marker = Join-Path $Dir 'child-ran.txt'
+$cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+# r11 (adversary A2): the deadline is a millisecond point on the CALLER'S OWN stopwatch, read between creation and resume on that same clock.
+$deadline = if ($Mode -eq 'past') { -1.0 } elseif ($Mode -eq 'create') { 0.0 } else { 3600000.0 }
+[MlvSuspendedChild]::CloseLog = [System.Collections.Generic.List[long]]::new()
+[MlvSuspendedChild]::FailAtStage = $Stage
+$threw = $null; $kind = $null; $child = $null
+try { $child = [MlvSuspendedChild]::Start($cmdExe, [string[]]@('/c', 'echo x>child-ran.txt'), $Dir, $job, $clock, $deadline) }
+catch { $threw = $_.Exception.GetBaseException().Message; $kind = $_.Exception.GetBaseException().GetType().Name }
+if ($null -ne $child) { [void]$child.WaitForExit(15000); $child.Dispose() }
+[MlvSuspendedChild]::FailAtStage = 0
+for ($i = 0; $i -lt 3; $i++) { [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
+Start-Sleep -Milliseconds 500
+[ordered]@{ threw = $threw; kind = $kind; closed = @([MlvSuspendedChild]::CloseLog); ran = (Test-Path -LiteralPath $marker) } | ConvertTo-Json -Compress
+"""
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_r11_f5_a_partial_suspended_child_initialisation_closes_each_native_handle_exactly_once(tmp_path, stage):
+    # r10 verdict INV-3, its input: the first stream constructor throws after child.process received pi.hProcess. The factory's finally closed
+    # pi.hProcess and the partial object's finalizer closed the same raw value again. Here the n-th adoption step throws (n = 1: the stdin writer,
+    # 2: stdout, 3: stderr); every native close the class makes is logged, and after the finalizers have run none may repeat.
+    harness = tmp_path / "handles.ps1"; harness.write_text(_R11_HANDLE_HARNESS, encoding="ascii")
+    work = tmp_path / "w"; work.mkdir()
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"),
+                           "-Dir", str(work), "-Stage", str(stage), "-Mode", "far"], capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    row = json.loads(done.stdout)
+    assert row["kind"] == "IOException" and "injected failure at adoption stage" in row["threw"], row
+    assert len(row["closed"]) == len(set(row["closed"])), ("a native handle was closed twice", row)
+    assert len(row["closed"]) >= 2, row
+
+
+def test_r11_f5_control_with_no_fault_the_child_runs_and_closes_its_process_handle_once(tmp_path):
+    harness = tmp_path / "handles.ps1"; harness.write_text(_R11_HANDLE_HARNESS, encoding="ascii")
+    work = tmp_path / "w"; work.mkdir()
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"),
+                           "-Dir", str(work), "-Stage", "0", "-Mode", "far"], capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    row = json.loads(done.stdout)
+    assert row["threw"] is None and row["ran"] is True, row
+    assert len(row["closed"]) == len(set(row["closed"])), row
+
+
+def test_r11_f3_a_child_still_suspended_at_its_deadline_is_terminated_and_never_runs(tmp_path):
+    harness = tmp_path / "handles.ps1"; harness.write_text(_R11_HANDLE_HARNESS, encoding="ascii")
+    work = tmp_path / "w"; work.mkdir()
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"),
+                           "-Dir", str(work), "-Stage", "0", "-Mode", "past"], capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    row = json.loads(done.stdout)
+    assert row["kind"] == "TimeoutException" and row["ran"] is False, row
+    assert "before the child was created" in row["threw"], row   # adversary A3: not even created once the deadline has passed
+    assert len(row["closed"]) == len(set(row["closed"])), row
+
+
+def test_r11_f8_fixture_cleanup_kills_only_its_own_process_never_a_reused_pid(tmp_path):
+    # r10 verdict INV-8, its input: the pid file names a process that exited and whose number Windows then gave to an unrelated process. The
+    # old cleanup sent taskkill /F to that number unconditionally. A pid file is written after the process it names was created, so a
+    # process created AFTER the file's last write is a reuse and is left alone; a process created before it is the fixture's own.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        reused = tmp_path / "reused.pid"; reused.write_text(str(child.pid), encoding="ascii")
+        long_ago = time.time() - 3600
+        os.utime(reused, (long_ago, long_ago))   # the file was "written" an hour BEFORE this process was created: the number was reused
+        assert _kill_fixture_pid(reused) is False
+        time.sleep(0.5)
+        assert child.poll() is None, "an unrelated process (a reused pid) was killed"
+        own = tmp_path / "own.pid"; own.write_text(str(child.pid), encoding="ascii")   # written after the process exists: its own
+        assert _kill_fixture_pid(own) is True
+        assert child.wait(timeout=20) is not None
+        # a pid that no longer exists, a missing file and an unreadable value are never killed blind
+        assert _kill_fixture_pid(own) is False
+        assert _kill_fixture_pid(tmp_path / "absent.pid") is False
+        junk = tmp_path / "junk.pid"; junk.write_text("not a pid", encoding="ascii")
+        assert _kill_fixture_pid(junk) is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+    # no fixture in this file ends a process by a bare numeric pid read from a file any more
+    import ast
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    callers = set()
+    for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(function):
+            if isinstance(node, ast.List) and any(isinstance(e, ast.Constant) and e.value == "taskkill" for e in node.elts):
+                callers.add(function.name)
+    assert callers == {"_end_pinned_process"}, f"a fixture ends a process by a bare numeric pid outside the identity-checked helper: {callers}"
+
+
+def _fixture_kill_sites():
+    """Every function in this file that ends a process by NUMBER: a taskkill argv list, or a Stop-Process -Id f-string."""
+    import ast
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    sites = set()
+    for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(function):
+            if isinstance(node, ast.List) and any(isinstance(e, ast.Constant) and e.value == "taskkill" for e in node.elts):
+                sites.add(function.name)
+            if isinstance(node, ast.JoinedStr) and any(isinstance(e, ast.Constant) and isinstance(e.value, str) and "Stop-Process" in e.value for e in node.values):
+                sites.add(function.name)
+    return sites
+
+
+def test_r12_f8_siblings_every_fixture_kill_reads_identity_and_kills_on_one_pinned_handle(tmp_path):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r12, F8-siblings (r11 OPEN, tests/coordination/test_lane_containment.py:180): r11 fixed one site of
+    # the class "identity read in one step, kill by number in a later step". Its siblings were stop_exact (identity() in one cold pwsh,
+    # Stop-Process -Id in a SECOND cold pwsh, about a second apart), _stop_pid (no identity at all), the two owner-pid cleanups of the
+    # kill-threw / kill-wait-timeout tests (no identity at all), and r11's own _kill_fixture_pid (its creation-time read closed its handle
+    # before taskkill ran). A pid freed and reused between the two steps is killed. Windows never reuses a pid while a handle to its
+    # process is open, so the one route now opens ONE handle, reads the creation time on it, and ends the process while it is still open.
+    assert _fixture_kill_sites() == {"_end_pinned_process"}, \
+        f"a fixture ends a process by number outside the one pinned-handle helper: {sorted(_fixture_kill_sites())}"
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        created = identity(child.pid)
+        assert created and created.endswith("Z"), created
+        last = int(created[-2])
+        one_tick_off = created[:-2] + str((last + 1) % 10) + "Z"
+        for wrong in (one_tick_off, None, "", "not a time", created.replace("Z", "+05:00")):
+            stop_exact({"pid": child.pid, "createdUtc": wrong})
+        time.sleep(0.5)
+        assert child.poll() is None, "a process whose creation time does not match (or cannot be read) was killed"
+        # the accept test runs on the creation time read through the pinned handle; a refusal ends nothing
+        seen = []
+        assert _end_pinned_process(child.pid, lambda ns: seen.append(ns) or False) is False
+        assert len(seen) == 1 and seen[0] == _created_ns_from_utc_text(created), (seen, created)
+        assert child.poll() is None
+        stop_exact({"pid": child.pid, "createdUtc": created})
+        assert child.wait(timeout=20) is not None
+        # (the next line is the only kill left; any process with another creation time would be refused by the same accept test)
+        # the number is free again once Popen reaped it: only a process with THAT creation time could be accepted, and none is left
+        assert _end_pinned_process(child.pid, lambda ns: ns == _created_ns_from_utc_text(created)) is False, "an exited process is never reported as killed"
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_r12_f8_siblings_utc_text_parser_matches_dotnet_round_trip_text_exactly():
+    # Differential against the exact oracle: .NET itself formats each FILETIME as identity() and the receipts do ('o' of a UTC DateTime),
+    # and the parse must give back exactly (filetime - epoch) * 100 ns, every 100 ns tick included. Seeded random points over 1970-2100 plus
+    # the edges (whole seconds, one tick, the last tick of a second, the epoch itself).
+    import random
+    rng = random.Random(20261216)
+    epoch = 116444736000000000
+    top = epoch + 130 * 365 * 86400 * 10_000_000
+    points = [epoch, epoch + 1, epoch + 9_999_999, epoch + 10_000_000, top] + [rng.randrange(epoch, top) for _ in range(300)]
+    points += [p - p % 10_000_000 for p in points[5:25]]
+    script = "@(" + ",".join(str(p) for p in points) + ") | ForEach-Object { [DateTime]::FromFileTimeUtc([int64]$_).ToString('o') }"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+                          capture_output=True, text=True, timeout=PWSH_PROBE_TIMEOUT_SEC * 2)
+    assert done.returncode == 0, done.stderr[-1500:]
+    texts = done.stdout.split()
+    assert len(texts) == len(points), (len(texts), len(points))
+    for filetime, text in zip(points, texts):
+        assert _created_ns_from_utc_text(text) == (filetime - epoch) * 100, (filetime, text)
+    # what the parser refuses (never read as some other time): offsets, local times, junk, empty, non-strings
+    for bad in ("2026-12-16T12:00:00.1234567+00:00", "2026-12-16T12:00:00.1234567", "2026-12-16T12:00:00.12345678Z", "x", "", None, 5):
+        assert _created_ns_from_utc_text(bad) is None, bad
