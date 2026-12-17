@@ -9088,6 +9088,64 @@ exit 0
                 else:
                     self.assertLessEqual(due, 1000.0 + 2.0 + 1.0, row)
 
+    def test_legset_planner_r10b_a1_a2_a_look_that_answers_not_over_is_exact_as_of_its_last_read_sweep(self) -> None:
+        """RED on 0819556b6 (adversary 0819556b A1: Over read the wall FIRST and the cap after it, so a pause between the two let Over answer false after the wall end had
+        passed (wall end 975 ms read at 950, cap read at 980); A2: LeftMs saw the wall end passed but did not latch it, so a wall stepped back before Over looked again
+        lost the wall-only end and its WallFirst). One latching look serves Over and LeftMs. Sweep on the scripted timeline (ProbeBound, no real sleeps): cap 1000 ms, wall
+        end w in 900..1100 step 25, the look's reads after t1 in 900..1100 step 25 and two further pauses p1, p2 in {0, 30, 160} (729 points): Over false means neither
+        end had passed at the look's LAST read (the timeline when it answered); WallFirst only when w < 1000; Over true whenever an end had passed at the first read.
+        Structural (a wall step cannot be scripted on this timeline): LeftMs and Over both answer through the one latching Look."""
+        cases, meta = [], []
+        for w in range(900, 1101, 25):
+            for t1 in range(900, 1101, 25):
+                for p1 in (0, 30, 160):
+                    for p2 in (0, 30, 160):
+                        cases.append({"cap": 1000, "wallEnd": w, "pauses": [0, 0, 0, t1, p1, p2]})
+                        meta.append((w, t1, p1, p2))
+        rows = self.r10_probe_bound(cases)
+        self.assertEqual(len(rows), len(cases))
+        # (one assertion over the whole sweep: a per-point subTest rendered hundreds of failure reports on the RED code and ran past the 600 s cap)
+        bad = []
+        for (w, t1, p1, p2), row in zip(meta, rows):
+            if len(row) != 4:
+                bad.append(("shape", w, t1, p1, p2, row))
+                continue
+            over, wall_first, end = bool(row[0]), bool(row[1]), int(row[3])
+            if not over and not (w > end and 1000 > end):
+                bad.append(("not-over-after-an-end", w, t1, p1, p2, row))
+            if wall_first and not w < 1000:
+                bad.append(("wall-first-claimed", w, t1, p1, p2, row))
+            if (w <= t1 or 1000 <= t1) and not over:
+                bad.append(("missed-end", w, t1, p1, p2, row))
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(cases)} points violate the bound")
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*return Look\(\) <= 0; \}")
+        self.assertRegex(bound, r"public int LeftMs\(\) \{\s*double left = Look\(\);")
+
+    def test_legset_planner_r10b_a4_a5_a_host_exporting_an_alias_is_refused_and_a_read_only_caller_function_comes_back_read_only(self) -> None:
+        """RED on 0819556b6 (adversary 0819556b A5: a host that also exported an ALIAS named Get-DvLegSetPlanHostPath passed the export check, and the qualified call
+        ran the alias; A4: the rollback restored a caller's ReadOnly function as an ordinary one). A host copy that exports such an alias: FAILED, typed, nothing
+        published. A caller's ReadOnly function overwritten by a refused publication (paused 1.5 s, cap 1 s) comes back ReadOnly."""
+        dv = self.mutated_runner([("DvLegSetPlanHost.psm1", "param([string]$HostFile = '')\n", "param([string]$HostFile = '')\nSet-Alias -Name Get-DvLegSetPlanHostPath -Value Get-Date\n"),
+                                  ("DvLegSetPlanHost.psm1", "Export-ModuleMember -Function Get-DvLegSetPlanHostPath\n",
+                                   "Export-ModuleMember -Function Get-DvLegSetPlanHostPath\nExport-ModuleMember -Alias Get-DvLegSetPlanHostPath\n")])
+        got = self.run_host_loader(dv, "-CapSec 30 -NotAfterUtc $null -DelayMs 0")
+        self.assertEqual(got.get("state"), "FAILED", got)
+        self.assertTrue(str(got.get("refusal", "")).startswith("DVE_LEGSET_UNREADABLE "), got)
+        self.assertFalse(got.get("installed"), got)
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R9_PUBLISHED, self.R9_PUBLISHED + "                if ($env:R10B_A4_PAUSE) { [Threading.Thread]::Sleep(1500) }\n")])
+        host = str(dv / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  "Set-Item -LiteralPath 'Function:\\global:Get-DvLegSetPlanHostPath' -Value { 'caller-marker' } -Options ReadOnly -Force\n$env:R10B_A4_PAUSE = '1'\n"
+                  f"$b = {self.R8_HOST_LOADER} -Path '{host}' -CapSec 1 -NotAfterUtc $null -DelayMs 0\n"
+                  "$f = Get-Item -LiteralPath 'Function:\\Get-DvLegSetPlanHostPath'\n"
+                  "[ordered]@{ b = [string]$b.state; p = [string](Get-DvLegSetPlanHostPath); o = [string]$f.Options } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertEqual((got.get("b"), got.get("p"), got.get("o")), ("TIMEOUT", "caller-marker", "ReadOnly"), proc.stdout + proc.stderr)
+
     def test_legset_planner_r10_a4_a_replacement_host_missing_exports_is_refused(self) -> None:
         """RED on 6c007f2d2 (adversary 6c007f2d A4: a second load whose bytes were '# truncated host' published an EMPTY module, reported LOADED and left the earlier host's
         exports in place for the plan). Load the genuine host, then the same path holding '# truncated host': FAILED with DVE_LEGSET_UNREADABLE naming a missing export."""
