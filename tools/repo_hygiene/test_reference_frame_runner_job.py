@@ -807,10 +807,20 @@ class GeneratorTests(_GeneratorCase):
         # git converts (unchanged to git, admitted), and the untouched LF checkout of the `-text` file (admitted).
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         dv = "tools/profiling/dual-venue"
-        for label, leaf, row, crlf, admitted in (("adversary-r10p2-A1-venue-table", "venues.json", "-text", True, False),
-                                                 ("adversary-r10p2-A1-consent", "venue-clip-consent.json", "-text", True, False),
-                                                 ("control-text-row-crlf", "venues.json", "text", True, True),
-                                                 ("control-minus-text-untouched", "venues.json", "-text", False, True)):
+        # adversary r11 pass on 93d944d4, A1 and A2, their own inputs: the legacy spelling of -text (`!text !eol -crlf`: git reads the crlf attribute when
+        # text is unspecified) with a CRLF edit, and a committed `-text !eol working-tree-encoding=UTF-16LE` row with git's own untouched UTF-16LE checkout
+        # (git re-encodes it to the UTF-8 blob, so it is unchanged to git and must be admitted).
+        for label, leaf, row, mode, admitted in (("adversary-r10p2-A1-venue-table", "venues.json", "-text", "crlf", False),
+                                                 ("adversary-r10p2-A1-consent", "venue-clip-consent.json", "-text", "crlf", False),
+                                                 ("control-text-row-crlf", "venues.json", "text", "crlf", True),
+                                                 ("control-minus-text-untouched", "venues.json", "-text", "untouched", True),
+                                                 ("adversary-r11-A1-legacy-crlf-venue-table", "venues.json", "!text !eol -crlf", "crlf", False),
+                                                 ("adversary-r11-A1-legacy-crlf-consent", "venue-clip-consent.json", "!text !eol -crlf", "crlf", False),
+                                                 ("adversary-r11-A2-utf16-venue-table", "venues.json", "-text !eol working-tree-encoding=UTF-16LE", "recheckout", True),
+                                                 ("adversary-r11-A2-utf16-consent", "venue-clip-consent.json", "-text !eol working-tree-encoding=UTF-16LE", "recheckout", True),
+                                                 # the committed attributes are now visible to the comparison, so a committed filter row is refused before any
+                                                 # hash-object runs: the configured driver (it would leave a marker) never runs
+                                                 ("r11-committed-filter-row", "venues.json", "filter=audit", "filter", False)):
             with self.subTest(label=label):
                 repo = self.tmp / f"autocrlf-edit-{label}"
                 self.clone_fixture_repo(repo, self.head)
@@ -827,12 +837,20 @@ class GeneratorTests(_GeneratorCase):
                 git("config", "core.autocrlf", "true")
                 git("config", "core.safecrlf", "false")
                 self.assertNotIn(b"\r\n", git("cat-file", "blob", f"HEAD:{dv}/{leaf}"), "premise: the committed blob is LF")
-                if crlf:
+                if mode == "crlf":
                     target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                elif mode == "recheckout":
+                    target.unlink()
+                    git("checkout", "--", f"{dv}/{leaf}")
+                    self.assertEqual(target.read_bytes()[1:2], b"\x00", "premise: git's own checkout is UTF-16LE")
                 else:
                     self.assertNotIn(b"\r\n", target.read_bytes(), "premise: the untouched -text checkout is LF")
-                differs = subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "--", f"{dv}/{leaf}"], capture_output=True, env=env).returncode
-                self.assertEqual(differs == 0, admitted, f"premise: git's own verdict on the working copy (git diff --quiet exit {differs})")
+                marker = self.tmp / f"autocrlf-edit-{label}.filter-ran"
+                if mode == "filter":
+                    git("config", "filter.audit.clean", f"touch '{marker.as_posix()}' && cat")
+                else:
+                    differs = subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "--", f"{dv}/{leaf}"], capture_output=True, env=env).returncode
+                    self.assertEqual(differs == 0, admitted, f"premise: git's own verdict on the working copy (git diff --quiet exit {differs})")
                 out = self.tmp / f"autocrlf-edit-{label}.job.ps1"
                 proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
                              "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(repo), "-OutFile", str(out)], env=env)
@@ -840,9 +858,10 @@ class GeneratorTests(_GeneratorCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
                 else:
-                    self.assertEqual(proc.returncode, REFUSED_EXIT, "adversary r10 pass-2 A1: a CRLF edit of a -text file was admitted under autocrlf=true: " + proc.stdout + proc.stderr)
+                    self.assertEqual(proc.returncode, REFUSED_EXIT, "adversary r10 pass-2 A1 / r11 A1: a CRLF edit of a -text file was admitted under autocrlf=true: " + proc.stdout + proc.stderr)
                     self.assertIn("CODE=ADMISSION_SOURCE_DIRTY", proc.stdout)
                     self.assertFalse(out.exists())
+                self.assertFalse(marker.exists(), "a committed filter driver ran during admission")
 
     def test_an_output_folder_that_cannot_be_created_is_the_typed_refusal(self) -> None:
         # adversary r10 pass A4 on d3253915, its second (deterministic) input: -OutFile '<tmp>\occupied\reference.job.ps1' where 'occupied' is an existing
