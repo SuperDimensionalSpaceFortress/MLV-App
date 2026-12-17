@@ -1529,6 +1529,173 @@ TEST(BatchWorkerPool, NoCensusBookkeepingRunsOnceTheSharedWaitIsSpent)
     ASSERT_EQ(41 * 6 * 2 * 3 * 2, points);
 }
 
+namespace {
+/* r9, adversary e59820bd A1: a census whose copy throws std::bad_alloc, the allocation libstdc++'s std::function makes for a
+ * callable over 16 bytes (trackMembers' census captures four references) */
+struct CensusWhoseCopyThrows
+{
+    bool *ran;
+    explicit CensusWhoseCopyThrows(bool *r) : ran(r) {}
+    CensusWhoseCopyThrows(const CensusWhoseCopyThrows &other) : ran(other.ran) { throw std::bad_alloc(); }
+    bool operator()() const { *ran = true; return true; }
+};
+} // namespace
+
+/* r9, adversary e59820bd A1 (the json's input, at the seam): closing the window runs a census whose setup allocation fails
+ * (std::bad_alloc while the census callable is copied into a std::function, before censusOrLost's try). Nothing reaches
+ * the kill or the shutdown: censusOrLost takes the census as it is, without a copy, and runs it. */
+TEST(BatchWorkerPool, SettingUpACensusThrowsNothingIntoAKillOrAShutdown)
+{
+    bool ran = false;
+    bool censusLost = false;
+    bool threw = false;
+    bool whole = false;
+    const CensusWhoseCopyThrows census(&ran);
+    try
+    {
+        whole = BatchWorkerPool::censusOrLost(census, censusLost);
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    ASSERT_TRUE(!threw);
+    ASSERT_TRUE(ran);
+    ASSERT_TRUE(whole);
+    ASSERT_TRUE(!censusLost);
+}
+
+/* r9, adversary e59820bd A2 (the json's input): stopAndWaitAll(3000), a whole read lists unheld encoder 9000, OpenProcess
+ * returns its handle at 2998 ms, IsProcessInJob starts at 2998 ms and answers TRUE (in the job) at 3025 ms. That check
+ * ended after the wait, so nothing joins the tree's members, the handle is closed and the pid is not decided (it stays
+ * owed). A4 (the hold sibling): the held-pid lookup starts at 2999 ms and misses at 3001 ms; no OpenProcess starts. TB-01
+ * sweep: a check starting at every ms from 2900 to 3100 in 5 ms steps, lookups of 0, 1 and 10 ms, opens of 0, 1, 10 and
+ * 25 ms and membership reads of 0, 1, 10, 25 and 50 ms: no open, no membership read and no keep starts at or after the
+ * 3000 ms deadline, the pid joins the members exactly when its membership read returned before it, and every handle
+ * opened and not kept is closed. */
+TEST(BatchWorkerPool, NoPidCheckStepRunsOnceTheSharedWaitIsSpent)
+{
+    qint64 now = 2998;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    int opens = 0;
+    int kept = 0;
+    int closed = 0;
+    void *const handle = reinterpret_cast<void *>(quintptr(0x9000));
+    const auto open = [&](quint32, unsigned long &error) -> void * { ++opens; error = 0; return handle; };
+    const auto lateMembership = [&](void *, bool &in) { now = 3025; in = true; return true; };
+    const auto close = [&](void *) { ++closed; };
+    const auto keep = [&](void *, quint32) { ++kept; };
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(9000u, [](quint32) { return false; }, open, lateMembership, close, keep, spent));
+    ASSERT_EQ(0, kept);
+    ASSERT_EQ(1, closed);
+
+    now = 2999;
+    opens = 0;
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(9000u, [&](quint32) { now = 3001; return false; }, open, lateMembership, close,
+                                          keep, spent));
+    ASSERT_EQ(0, opens);
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int lookupMs : { 0, 1, 10 })
+            for (int openMs : { 0, 1, 10, 25 })
+                for (int membershipMs : { 0, 1, 10, 25, 50 })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    int sweptOpens = 0;
+                    int sweptKept = 0;
+                    int sweptClosed = 0;
+                    const bool decided = BatchWorkerPool::holdPid(
+                        9000u,
+                        [&](quint32) { now += lookupMs; return false; },
+                        [&](quint32, unsigned long &error) -> void * {
+                            if (now >= 3000) ++lateStarts;
+                            ++sweptOpens;
+                            now += openMs;
+                            error = 0;
+                            return handle;
+                        },
+                        [&](void *, bool &in) {
+                            if (now >= 3000) ++lateStarts;
+                            now += membershipMs;
+                            in = true;
+                            return true;
+                        },
+                        [&](void *) { ++sweptClosed; },
+                        [&](void *, quint32) {
+                            if (now >= 3000) ++lateStarts;
+                            ++sweptKept;
+                        },
+                        spent);
+                    const bool inTime = start + lookupMs + openMs + membershipMs < 3000;
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(inTime, decided);
+                    ASSERT_EQ(inTime ? 1 : 0, sweptKept);
+                    ASSERT_EQ(sweptOpens - sweptKept, sweptClosed);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 3 * 4 * 5, points);
+}
+
+/* r9, adversary e59820bd A3 (the json's input): a Short read lists the first 64 of 4096 assigned pids, the next read lists
+ * all 4096 and returns at 2998 ms, nothing owed. Uniting them (the owed, then what the read listed, without repeats) asks
+ * spent() before every pid it adds, so a deadline that passes during the union stops it at the next pid; here it does not
+ * pass, and the union asks at least 4096 times before the first hold. Sibling (the final bookkeeping): owed [8000, 9000],
+ * hold(8000) decided and hold(9000) not, both in time: spent() is asked again after the last hold's own check and before
+ * owed is published as [9000]. */
+TEST(BatchWorkerPool, TheCensusAsksTheDeadlineBeforeEachUnionStepAndBeforeItPublishes)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    qint64 now = 2990;
+    int queries = 0;
+    const auto spent = [&]() { ++queries; return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    int reads = 0;
+    int queriesBeforeFirstHold = -1;
+    QVector<quint32> owed;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            assigned = 4096;
+            const quint32 n = qMin<quint32>(capacity, 4096u);
+            for (quint32 i = 0; i < n; ++i) pids << 10000u + 4u * i;
+            if (reads == 2)
+            {
+                now = 2998;
+                queries = 0;
+            }
+            return n < 4096u ? R::Short : R::Whole;
+        },
+        [&](quint32) {
+            if (reads == 2 && queriesBeforeFirstHold < 0) queriesBeforeFirstHold = queries;
+            return true;
+        },
+        spent, owed));
+    ASSERT_EQ(2, reads);
+    ASSERT_TRUE(queriesBeforeFirstHold >= 4096);
+    ASSERT_TRUE(owed.isEmpty());
+
+    now = 2990;
+    owed.clear();
+    owed << 8000u << 9000u;
+    bool lastHoldReturned = false;
+    int queriesBeforePublish = 0;
+    const QVector<quint32> both = QVector<quint32>() << 8000u << 9000u;
+    const auto watching = [&]() {
+        if (lastHoldReturned && owed == both) ++queriesBeforePublish;
+        return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0;
+    };
+    BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &, quint32 &assigned) { assigned = 0; return R::Whole; },
+        [&](quint32 pid) {
+            if (pid == 9000u) lastHoldReturned = true;
+            return pid == 8000u;
+        },
+        watching, owed);
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    ASSERT_TRUE(queriesBeforePublish >= 2);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles

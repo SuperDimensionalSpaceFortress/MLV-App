@@ -111,6 +111,18 @@ public:
      * and the tree is not gone until a later check decides it (public for tests). */
     enum class PidCheck { Held, Gone, Other, Undecided };
     static PidCheck pidCheck( bool opened, unsigned long openError, bool membershipRead, bool inJob );
+    /* r9 (adversary e59820bd A2/A4): one pid's check in a census (takeCensus's hold), its Windows calls behind seams
+     * (public for tests). isHeld: a handle to it is already held. open: OpenProcess(SYNCHRONIZE |
+     * PROCESS_QUERY_LIMITED_INFORMATION), nullptr with error set (GetLastError) when it fails. membership:
+     * IsProcessInJob, answering whether it read the membership and setting inJob. close: CloseHandle. keep: the handle and
+     * pid join the tree's members (it closes the handle itself when it throws). Answers whether the pid was decided
+     * (pidCheck). */
+    static bool holdPid( quint32 pid, const std::function<bool( quint32 pid )> &isHeld,
+                         const std::function<void*( quint32 pid, unsigned long &error )> &open,
+                         const std::function<bool( void *handle, bool &inJob )> &membership,
+                         const std::function<void( void *handle )> &close,
+                         const std::function<void( void *handle, quint32 pid )> &keep,
+                         const std::function<bool()> &spent );
     /* What is left of one child's stopAndWaitAll wait once elapsedMs of it are spent: the child's process wait and its
      * tree wait share the one waitMs (public for tests). */
     static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );

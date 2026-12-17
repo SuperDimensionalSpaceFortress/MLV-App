@@ -277,33 +277,33 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
         return whole ? CensusRead::Whole : CensusRead::Short;
     };
     const auto hold = [&child, job, &spent]( quint32 pid ) {
-        if( child.memberPids.contains( pid ) ) return true;
-        HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
-        const DWORD openError = h ? 0 : GetLastError();
-        if( h && spent() ) /* r7 (adversary 2354944c A2): no membership check once the wait is spent */
-        {
-            CloseHandle( h );
-            return false;
-        }
-        BOOL inJob = FALSE;
-        const bool membershipRead = h && IsProcessInJob( h, job, &inJob );
-        const PidCheck check = pidCheck( h != nullptr, openError, membershipRead, inJob != FALSE );
-        if( check != PidCheck::Held )
-        {
-            if( h ) CloseHandle( h );
-            return check != PidCheck::Undecided; /* Gone, or residual r2 (Other); Undecided: not whole (A3) */
-        }
-        try
-        {
-            child.members.append( h );
-        }
-        catch( ... )
-        {
-            CloseHandle( h );
-            throw;
-        }
-        child.memberPids.append( pid );
-        return true;
+        return holdPid(
+            pid, [&child]( quint32 p ) { return child.memberPids.contains( p ); },
+            []( quint32 p, unsigned long &error ) -> void * {
+                HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p );
+                error = h ? 0 : GetLastError();
+                return h;
+            },
+            [job]( void *h, bool &inJob ) {
+                BOOL in = FALSE;
+                const bool read = IsProcessInJob( static_cast<HANDLE>( h ), job, &in ) != FALSE;
+                inJob = in != FALSE;
+                return read;
+            },
+            []( void *h ) { CloseHandle( static_cast<HANDLE>( h ) ); },
+            [&child]( void *h, quint32 p ) {
+                try
+                {
+                    child.members.append( h );
+                }
+                catch( ... )
+                {
+                    CloseHandle( static_cast<HANDLE>( h ) );
+                    throw;
+                }
+                child.memberPids.append( p );
+            },
+            spent );
     };
     return censusOrLost( [&]() { return takeCensus( read, hold, spent, child.owedPids ); }, child.censusLost );
 #else
@@ -320,6 +320,33 @@ BatchWorkerPool::PidCheck BatchWorkerPool::pidCheck( bool opened, unsigned long 
     if( !opened ) return openError == 87 /* ERROR_INVALID_PARAMETER */ ? PidCheck::Gone : PidCheck::Undecided;
     if( !membershipRead ) return PidCheck::Undecided;
     return inJob ? PidCheck::Held : PidCheck::Other;
+}
+
+bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pid )> &isHeld,
+                               const std::function<void*( quint32 pid, unsigned long &error )> &open,
+                               const std::function<bool( void *handle, bool &inJob )> &membership,
+                               const std::function<void( void *handle )> &close,
+                               const std::function<void( void *handle, quint32 pid )> &keep,
+                               const std::function<bool()> &spent )
+{
+    if( isHeld( pid ) ) return true;
+    unsigned long openError = 0;
+    void *h = open( pid, openError );
+    if( h && spent() ) /* r7 (adversary 2354944c A2): no membership check once the wait is spent */
+    {
+        close( h );
+        return false;
+    }
+    bool inJob = false;
+    const bool membershipRead = h && membership( h, inJob );
+    const PidCheck check = pidCheck( h != nullptr, h ? 0 : openError, membershipRead, inJob );
+    if( check != PidCheck::Held )
+    {
+        if( h ) close( h );
+        return check != PidCheck::Undecided; /* Gone, or residual r2 (Other); Undecided: owed (takeCensus) */
+    }
+    keep( h, pid );
+    return true;
 }
 
 bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool thisWhole )
