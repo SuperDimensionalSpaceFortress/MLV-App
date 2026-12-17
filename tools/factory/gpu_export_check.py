@@ -285,6 +285,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         if hit is not None:
                             code_bits, ssss = hit
                             nbits -= code_bits
+                            acc &= (1 << nbits) - 1
                         else:
                             code_val = 0
                             ssss = -1
@@ -295,6 +296,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                                 if sym is not None:
                                     ssss = sym
                                     nbits -= blen
+                                    acc &= (1 << nbits) - 1
                                     break
                             require(ssss >= 0, 'invalid lossless JPEG DNG strip')
                         if ssss and ssss != 16:
@@ -304,6 +306,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                                 nbits += 8
                             require(nbits >= ssss, 'invalid lossless JPEG DNG strip')
                             nbits -= ssss
+                            acc &= (1 << nbits) - 1
                 require(b_pos == b_len and 0 <= nbits < 8, 'invalid lossless JPEG DNG strip')
                 if nbits:
                     pad = acc & ((1 << nbits) - 1)

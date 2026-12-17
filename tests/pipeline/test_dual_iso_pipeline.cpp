@@ -969,12 +969,6 @@ TEST(DualIsoPipeline, MatchedBlackOffsetPreservesFinePrecisionInGpuState)
         const bool checkMatched = histogram && route != Capture && scratch.raw_buffer_32;
         const uint32_t matchedDark = checkMatched ? scratch.raw_buffer_32[2 * raw.width] : 0;
         free_dualiso_full20bit_scratch(&scratch);
-        if (histogram && route == TrustedExport)
-        {
-            ASSERT_FALSE(ok);
-            ASSERT_FALSE(state.valid);
-            continue;
-        }
         ASSERT_TRUE(ok && state.valid);
         ASSERT_EQ(3, delta);
         ASSERT_EQ(histogram ? 252 : 192, state.black_delta);

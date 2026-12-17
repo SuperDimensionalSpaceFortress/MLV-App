@@ -1317,6 +1317,23 @@ Add-Content "$PSScriptRoot/calls" $Id
             lj_buf[200 + lj_cnt - 2:200 + lj_cnt] = b'\xff\xd9'
             lj_dng.write_bytes(lj_buf)
             self.assertEqual(len(read_tags(lj_dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)), 3)
+            # Non-zero-entropy real-size (3616x1134, Nf=1) strip must stay O(B), not O(B^2).
+            nz_dng = root / 'lj92_real_nonzero_1808x2268.dng'
+            nz_dht = b'\x00\x01\x01' + b'\x00' * 14 + b'\x00\x01'
+            nz_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(nz_dht)) + nz_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(lj_sof3)) + lj_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(lj_sos)) + lj_sos
+            nz_payload_len = 3616 * 1134 * 3 // 8
+            nz_cnt = len(nz_hdr) + nz_payload_len + 2
+            nz_buf = bytearray(200 + nz_cnt)
+            nz_buf[:200] = lj_buf[:200]
+            struct.pack_into('<I', nz_buf, 10 + 12 * 5 + 8, nz_cnt)
+            nz_buf[200:200 + len(nz_hdr)] = nz_hdr
+            nz_buf[200 + len(nz_hdr):200 + len(nz_hdr) + nz_payload_len] = b'\x92\x49\x24' * (3616 * 1134 // 8)
+            nz_buf[200 + nz_cnt - 2:200 + nz_cnt] = b'\xff\xd9'
+            nz_dng.write_bytes(nz_buf)
+            import time
+            t0 = time.monotonic()
+            self.assertEqual(len(read_tags(nz_dng, expected_compression=7, expected_width=1808, expected_height=2268, expected_bps=16)), 3)
+            self.assertLess(time.monotonic() - t0, 15.0)
             dup_dng = root / 'dup_width.dng'
             dup_entries = [(256, 4, 1, 1), (256, 4, 1, 1920), (257, 4, 1, 1536), (258, 3, 1, 16), (259, 3, 1, 7),
                            (273, 4, 1, 220), (279, 4, 1, big_cnt), (50718, 5, 2, 132), (50728, 5, 3, 148), (50730, 10, 1, 172)]
