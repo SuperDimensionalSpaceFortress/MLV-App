@@ -1480,8 +1480,9 @@ TEST(GpuFieldTelemetry, TheSequenceWordIsTheNewestNotesCountWithNoLock)
 
 namespace
 {
-// The text from `signature` to the end of its function (the first "\n}\n" after it); empty when absent.
-QString functionText(const QString & source, const QString & signature)
+// The text from `signature` to the end of its function (the first "\n}\n" after it); empty when absent. Unlike functionText
+// above (which asserts), a mutant that loses the signature reads as empty here.
+QString functionTextOrEmpty(const QString & source, const QString & signature)
 {
     const int at = source.indexOf(signature);
     if (at < 0) return QString();
@@ -1496,12 +1497,16 @@ QString functionText(const QString & source, const QString & signature)
 QStringList loaderLookupOrderProblems(const QString & llrawproc)
 {
     QStringList problems;
-    const QString body = functionText(llrawproc,
+    const QString body = functionTextOrEmpty(llrawproc,
         QStringLiteral("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)"));
     if (body.isEmpty()) return {QStringLiteral("loader body not found")};
-    const QString lookup = QStringLiteral("GetProcAddress(g->dll, ");
+    // r7 pass 2 (adversary 5a9584a4:A2): a lookup is a direct GetProcAddress, the resolver it goes through, or the resolving
+    // macro (LLRAWPROC_GPU_RESOLVE_TYPED, which calls llrawproc_gpu_export_resolve).
+    const QStringList lookups = {QStringLiteral("GetProcAddress(g->dll, "), QStringLiteral("llrawproc_gpu_export_resolve("),
+                                 QStringLiteral("LLRAWPROC_GPU_RESOLVE_TYPED(")};
     const QString callback = QStringLiteral(".typed(");
-    const int lastLookup = body.lastIndexOf(lookup);
+    int lastLookup = -1;
+    for (const QString & lookup : lookups) lastLookup = qMax(lastLookup, static_cast<int>(body.lastIndexOf(lookup)));
     const int firstCallback = body.indexOf(callback);
     if (lastLookup < 0) problems << QStringLiteral("no export lookup");
     if (firstCallback < 0) problems << QStringLiteral("no callback");
@@ -1543,6 +1548,12 @@ TEST(GpuFieldTelemetry, EveryLoaderLookupPrecedesTheFirstDllCallback)
                     QStringLiteral("if(sequence.typed && (g->drain_cuda_errors || g->take_cuda_error))"));
     ASSERT_TRUE(ungated != llrawproc);
     ASSERT_TRUE(loaderLookupOrderProblems(ungated).join(QStringLiteral("; ")).contains(QStringLiteral("no deadline read")));
+    // r7 pass 2 (adversary 5a9584a4:A2): the macro form of a late lookup, the adversary's input, is caught too.
+    QString lateMacro = llrawproc;
+    lateMacro.replace(lastCallback,
+                      lastCallback + QStringLiteral("        LLRAWPROC_GPU_RESOLVE_TYPED(describe, llrawproc_gpu_describe_fn, \"igpu_recon_describe\");\n"));
+    ASSERT_TRUE(lateMacro != llrawproc);
+    ASSERT_TRUE(loaderLookupOrderProblems(lateMacro).join(QStringLiteral("; ")).contains(QStringLiteral("a lookup after the first callback")));
 }
 
 // r7 pass 1 (adversary b6832e0f:A8): the real getter of the sequence word takes no lock. The runtime test above calls it
@@ -1552,21 +1563,28 @@ TEST(GpuFieldTelemetry, TheSequenceWordGetterTakesNoSlotLock)
 {
     const QString slot = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_cuda_error_slot.h"));
     const QString signature = QStringLiteral("inline const volatile unsigned long long * sequence_word()");
-    const auto locks = [&signature](const QString & source) {
-        const QString body = functionText(source, signature);
-        return body.isEmpty() || body.contains(QStringLiteral("lock")) || body.contains(QStringLiteral("mutex"));
+    const QString ret = QStringLiteral("    return reinterpret_cast<const volatile unsigned long long *>(&slot().sequence);\n");
+    // r7 pass 2 (adversary 5a9584a4:A4): the body is exactly its one return, so no statement (a lock_guard, or a helper that
+    // takes the lock indirectly) can be added to it unseen.
+    const auto locks = [&signature, &ret](const QString & source) {
+        const QString body = functionTextOrEmpty(source, signature);
+        return body != signature + QStringLiteral("\n{\n") + ret + QStringLiteral("}\n")
+            || body.contains(QStringLiteral("lock")) || body.contains(QStringLiteral("mutex"));
     };
     ASSERT_FALSE(locks(slot));
-    const QString ret = QStringLiteral("    return reinterpret_cast<const volatile unsigned long long *>(&slot().sequence);\n");
     ASSERT_EQ(1, (int)slot.count(ret));
     QString mutant = slot;
     mutant.replace(ret, QStringLiteral("    std::lock_guard<std::mutex> lock(slot().mutex);\n") + ret);
     ASSERT_TRUE(locks(mutant));
+    QString indirect = slot;   // the adversary's input: the lock taken through a helper
+    indirect.replace(signature, QStringLiteral("inline void synchronizeSequence() { std::lock_guard<std::mutex> guard(slot().mutex); }\n") + signature);
+    indirect.replace(ret, QStringLiteral("    synchronizeSequence();\n") + ret);
+    ASSERT_TRUE(locks(indirect));
     // The DLL export forwards to it and nothing else.
     const QString recon = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.cu"));
     ASSERT_EQ(std::string("const volatile unsigned long long* igpu_recon_cuda_error_sequence_word(void)\n{\n"
                           "    return igpu_cuda_error_slot::sequence_word();\n}\n"),
-              functionText(recon, QStringLiteral("const volatile unsigned long long* igpu_recon_cuda_error_sequence_word(void)")).toStdString());
+              functionTextOrEmpty(recon, QStringLiteral("const volatile unsigned long long* igpu_recon_cuda_error_sequence_word(void)")).toStdString());
 }
 
 // r6 B1/B2 wiring (sol r5 blockers): the AMaZE DLL exports the r5 drain and pending word over the
