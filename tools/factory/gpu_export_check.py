@@ -211,8 +211,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         sof_ids = []
                         for j in range(comps):
                             cid, hv, tq = hdr[pos + 8 + 3 * j:pos + 11 + 3 * j]
-                            require(1 <= (hv >> 4) <= 4 and 1 <= (hv & 0x0F) <= 4 and tq == 0,
-                                    'invalid lossless JPEG DNG strip')
+                            require(hv == 0x11 and tq == 0, 'invalid lossless JPEG DNG strip')
                             sof_ids.append(cid)
                         require(len(set(sof_ids)) == comps, 'invalid lossless JPEG DNG strip')
                     elif marker == 0xDA:

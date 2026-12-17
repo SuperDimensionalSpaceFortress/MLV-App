@@ -1388,13 +1388,14 @@ Add-Content "$PSScriptRoot/calls" $Id
             pad_dng.write_bytes(cat9_buf)
             with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
                 read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=8)
-            bad_hv_sof3 = struct.pack('>BHHBBBB', 16, 1, 1, 1, 0, 0x00, 0)
-            bad_hv_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(pad_dht)) + pad_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(bad_hv_sof3)) + bad_hv_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
-            pad_buf[200:200 + len(bad_hv_hdr)] = bad_hv_hdr
-            pad_buf[200 + len(bad_hv_hdr)] = 0x00
-            pad_dng.write_bytes(pad_buf)
-            with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
-                read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
+            for bad_hv in (0x00, 0x44):
+                bad_hv_sof3 = struct.pack('>BHHBBBB', 16, 1, 1, 1, 0, bad_hv, 0)
+                bad_hv_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(pad_dht)) + pad_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(bad_hv_sof3)) + bad_hv_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
+                pad_buf[200:200 + len(bad_hv_hdr)] = bad_hv_hdr
+                pad_buf[200 + len(bad_hv_hdr)] = 0x00
+                pad_dng.write_bytes(pad_buf)
+                with self.assertRaisesRegex(ValueError, 'invalid lossless JPEG DNG strip'):
+                    read_tags(pad_dng, expected_compression=7, expected_width=1, expected_height=1, expected_bps=16)
             all_ones_dht = b'\x00\x02' + b'\x00' * 15 + b'\x00\x01'
             all_ones_hdr = b'\xff\xd8\xff\xc4' + struct.pack('>H', 2 + len(all_ones_dht)) + all_ones_dht + b'\xff\xc3' + struct.pack('>H', 2 + len(pad_sof3)) + pad_sof3 + b'\xff\xda' + struct.pack('>H', 2 + len(pad_sos)) + pad_sos
             pad_buf[200:200 + len(all_ones_hdr)] = all_ones_hdr
