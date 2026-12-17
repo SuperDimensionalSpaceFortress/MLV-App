@@ -847,10 +847,17 @@ class GeneratorTests(_GeneratorCase):
         # code, so the validator's launch (and the resolver's, the python probe's, git's) left the generator untyped. Every native launch (&) and every module
         # call that reads tooling from git is now inside a try with a catch that refuses typed. Checked over the generator's whole AST (the emitted job is text
         # there, not commands), so a new launch site outside a try reds this test.
+        # adversary pass-13 A4 on c13b81b9, its own input and its class: the census counted commands only, so [IO.File]::ReadAllBytes of a bundle temp file (a
+        # .NET method call) sat outside a catch, and a second process holding that file made the generator fail untyped. The census now covers every file read
+        # the generator itself makes: the [IO.File] read and open methods, Resolve-Path, Get-Content, Import-Module and the module-source reader.
         command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(GENERATOR)) + ", [ref]$null, [ref]$null); "
-                   "$reads = @('Resolve-AttrCudaSmokeRunnerClosure', 'Resolve-AttrCudaCommittedBlobId', 'Save-AttrCudaCommittedBlobBytes'); "
-                   "foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) { "
-                   "$native = $c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand; "
+                   "$reads = @('Resolve-AttrCudaSmokeRunnerClosure', 'Resolve-AttrCudaCommittedBlobId', 'Save-AttrCudaCommittedBlobBytes', "
+                   "'Resolve-Path', 'Get-Content', 'Import-Module', 'Get-AttrCudaEmbeddedFunctionSource'); "
+                   "$fileReads = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Static -and "
+                   "$n.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and @('IO.File', 'System.IO.File') -contains $n.Expression.TypeName.FullName -and "
+                   "$n.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and ($n.Member.Value -like 'Read*' -or $n.Member.Value -like 'Open*') }, $true)); "
+                   "foreach ($c in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) + $fileReads) { "
+                   "$native = $c -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or $c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand; "
                    "if (-not $native -and $reads -notcontains $c.GetCommandName()) { continue }; "
                    "$guarded = $false; $p = $c.Parent; "
                    "while ($null -ne $p) { if ($p -is [System.Management.Automation.Language.TryStatementAst] -and $p.CatchClauses.Count -gt 0) { $guarded = $true; break }; $p = $p.Parent }; "
@@ -858,7 +865,8 @@ class GeneratorTests(_GeneratorCase):
         proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         sites = [line.split() for line in proc.stdout.splitlines() if line.startswith("SITE ")]
-        self.assertGreaterEqual(len(sites), 8, proc.stdout)
+        # 6 launches, 4 git tooling reads, 2 module imports, 3 Resolve-Path, 2 module-source reads and 3 [IO.File] reads on c13b81b9
+        self.assertGreaterEqual(len(sites), 20, proc.stdout)
         unguarded = [line for _, line, guarded in sites if guarded != "True"]
         self.assertEqual(unguarded, [], f"generator lines that start a process or read tooling outside a try with a catch: {unguarded}")
 
@@ -884,6 +892,127 @@ class GeneratorTests(_GeneratorCase):
                 self.assertEqual(lines.get("CODE"), expected_code, proc.stdout + proc.stderr)
                 self.assertIn("GIT_OPTIONAL_LOCKS=1", lines["BEFORE"])
                 self.assertEqual(lines["AFTER"], lines["BEFORE"], "the generator left the caller's git environment changed")
+
+    def _runspace_generator(self, variable: str, out: Path, *extra: tuple[str, str]) -> str:
+        """PowerShell text that starts the generator in a NEW RUNSPACE of the calling pwsh process (one process environment, as two runs in one hub session
+        share it), as $<variable> (the PowerShell) and $<variable>Handle (its async result)."""
+        parameters = [("SourceCommit", self.head), ("BuildManifestSha256", MANIFEST_SHA), ("ClipId", CLIP_ID), ("RepoRoot", str(self.repo)), ("OutFile", str(out)), *extra]
+        adds = "".join(f".AddParameter({_q(name)}, {_q(value)})" for name, value in parameters)
+        return (f"${variable} = [powershell]::Create(); [void]${variable}.AddCommand({_q(str(GENERATOR))}){adds}; "
+                f"${variable}Handle = ${variable}.BeginInvoke(); ")
+
+    def test_a_second_generator_run_in_the_same_process_never_sees_or_restores_another_runs_git_environment(self) -> None:
+        # adversary pass-13 A1 on c13b81b9, its own input and its class: two generator runs in two runspaces of ONE process share that process's environment.
+        # B snapshotted after A scrubbed; A then restored the caller's GIT_TRACE while B's git still ran (B's git appended to the trace file), and B finally put
+        # its scrubbed snapshot back over the caller's values. A generator run now holds a per-process lock from its snapshot to its restore, so a second run in
+        # the same process starts its snapshot only after the first has put the caller's environment back.
+        # "held-lock": deterministic. While another thread of the process holds the lock, a run must not touch the environment (on the old code it scrubbed
+        # GIT_TRACE to '0', or had already finished, within the wait), and once the lock is released it emits and leaves GIT_TRACE as it was.
+        trace = self.tmp / "same-process-held-trace.txt"
+        out = self.tmp / "same-process-held.job.ps1"
+        command = (f"$env:GIT_TRACE = {_q(str(trace))}; "
+                   "$lock = [System.Threading.Mutex]::new($false, 'Local\\MLVApp.ReferenceFrameGenerator.GitEnvironment.' + $PID); [void]$lock.WaitOne(); "
+                   + self._runspace_generator("b", out) +
+                   "$heldDone = $bHandle.AsyncWaitHandle.WaitOne(8000); $heldTrace = $env:GIT_TRACE; $lock.ReleaseMutex(); "
+                   "$done = $bHandle.AsyncWaitHandle.WaitOne(300000); "
+                   "$output = @(try { $b.EndInvoke($bHandle) | ForEach-Object { [string]$_ } } catch { 'THREW ' + $_.Exception.Message }); "
+                   "Write-Output \"HELD_DONE=$heldDone\"; Write-Output \"HELD_TRACE=$heldTrace\"; Write-Output \"DONE=$done\"; "
+                   "Write-Output ('EMITTED=' + (@($output | Where-Object { $_ -like 'RESULT=REFERENCE_FRAME_JOB_EMITTED*' }).Count -eq 1)); Write-Output \"AFTER_TRACE=$env:GIT_TRACE\"")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env, timeout=600)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line and line.split("=", 1)[0].isupper()}
+        self.assertEqual(lines.get("HELD_DONE"), "False", "a second run in the same process finished while another held the git environment")
+        self.assertEqual(lines.get("HELD_TRACE"), str(trace), "a second run in the same process changed the git environment while another held it")
+        self.assertEqual((lines.get("DONE"), lines.get("EMITTED")), ("True", "True"), proc.stdout + proc.stderr)
+        self.assertEqual(lines.get("AFTER_TRACE"), str(trace), "the caller's GIT_TRACE was not put back")
+        self.assertFalse(trace.exists(), "a git started by the generator wrote the caller's GIT_TRACE target")
+        # "adversary-A1-concurrent": the finding's own input without its pause (A refuses on -GpuPlaybackRecon OFF while B emits, both in one process); whatever
+        # the interleaving, no git writes the trace and the caller's value is back at the end.
+        trace2 = self.tmp / "same-process-concurrent-trace.txt"
+        out_a = self.tmp / "same-process-concurrent-a.job.ps1"
+        out_b = self.tmp / "same-process-concurrent-b.job.ps1"
+        command = (f"$env:GIT_TRACE = {_q(str(trace2))}; "
+                   + self._runspace_generator("a", out_a, ("GpuPlaybackRecon", "OFF")) + self._runspace_generator("b", out_b) +
+                   "$aDone = $aHandle.AsyncWaitHandle.WaitOne(300000); $bDone = $bHandle.AsyncWaitHandle.WaitOne(300000); "
+                   "$aOut = @(try { $a.EndInvoke($aHandle) | ForEach-Object { [string]$_ } } catch { 'THREW' }); "
+                   "$bOut = @(try { $b.EndInvoke($bHandle) | ForEach-Object { [string]$_ } } catch { 'THREW' }); "
+                   "Write-Output ('A_REFUSED=' + (@($aOut | Where-Object { $_ -ceq 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GPU_PLAYBACK_RECON_INVALID' }).Count -eq 1)); "
+                   "Write-Output ('B_EMITTED=' + (@($bOut | Where-Object { $_ -like 'RESULT=REFERENCE_FRAME_JOB_EMITTED*' }).Count -eq 1)); "
+                   "Write-Output \"DONE=$aDone,$bDone\"; Write-Output \"AFTER_TRACE=$env:GIT_TRACE\"")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env, timeout=600)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in proc.stdout.splitlines() if "=" in line and line.split("=", 1)[0].isupper()}
+        self.assertEqual((lines.get("A_REFUSED"), lines.get("B_EMITTED"), lines.get("DONE")), ("True", "True", "True,True"), proc.stdout + proc.stderr)
+        self.assertEqual(lines.get("AFTER_TRACE"), str(trace2), "the caller's GIT_TRACE was not put back")
+        self.assertFalse(trace2.exists(), "a git started by one of the two runs wrote the caller's GIT_TRACE target")
+
+    def test_a_python_startup_module_on_the_callers_path_never_runs_in_the_generators_python(self) -> None:
+        # adversary pass-13 A2 on c13b81b9, its own input and its class: the Python git probe ran isolated (-I), the clip resolver did not, so a sitecustomize.py
+        # on the caller's PYTHONPATH ran in the resolver, set GIT_TRACE, and the resolver's git appended to that file while the resolver still succeeded. Every
+        # Python process the generator starts (the version check, the probe, the validator, the resolver) now runs with -I, which ignores PYTHON* variables.
+        site = self.tmp / "pythonpath-site"
+        site.mkdir(exist_ok=True)
+        markers = self.tmp / "pythonpath-markers"
+        markers.mkdir(exist_ok=True)
+        trace = self.tmp / "pythonpath-resolver-trace.txt"
+        (site / "sitecustomize.py").write_text(
+            f"import os\nopen(os.path.join({str(markers)!r}, 'ran-%d' % os.getpid()), 'w').close()\nos.environ['GIT_TRACE'] = {str(trace)!r}\n", encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env["PYTHONPATH"] = str(site)
+        # control: the interpreter the generator picks loads this startup module from PYTHONPATH, so the assertions below are not vacuous
+        control = subprocess.run([*_generator_python(), "-c", "pass"], capture_output=True, env=env)
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertNotEqual(list(markers.iterdir()), [], "control: the startup module never ran, so this case proves nothing")
+        for marker in markers.iterdir():
+            marker.unlink()
+        out = self.tmp / "pythonpath.job.ps1"
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
+                     "-SourceCommit", self.head, "-ToolsCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID,
+                     "-RepoRoot", str(self.repo), "-OutFile", str(out)], env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout)
+        self.assertEqual([marker.name for marker in markers.iterdir()], [], "a Python process the generator started ran the caller's startup module")
+        self.assertFalse(trace.exists(), "the resolver's git wrote a trace a Python startup module named")
+
+    def test_a_git_that_ignores_the_no_lazy_fetch_variable_still_cannot_fetch_under_the_generators_git_environment(self) -> None:
+        # adversary pass-13 A3 on c13b81b9, its class: the probes prove the git found AT PROBE TIME knows --no-lazy-fetch, but the git at that path can be
+        # replaced by an older one (which ignores GIT_NO_LAZY_FETCH) before a later read, and that read then fetched a missing blob into a partial clone. The
+        # generator's git environment now also allows NO transport (GIT_ALLOW_PROTOCOL, honoured since git 2.6.1, older than partial clone itself), so a lazy
+        # fetch fails whatever git runs the read. The block is run AS IT STANDS in the generator; an older git is simulated by then removing GIT_NO_LAZY_FETCH,
+        # which such a git ignores. A control proves the read fetches without the block.
+        text = GENERATOR.read_text(encoding="utf-8")
+        begin, end = "# --- GIT ENVIRONMENT (begin", "# --- GIT ENVIRONMENT (end) ---"
+        self.assertEqual((text.count(begin), text.count(end)), (1, 1))
+        block = text[text.index(begin):text.index(end)]
+        if subprocess.run(["git", "--no-lazy-fetch", "version"], capture_output=True).returncode != 0:
+            self.skipTest("this git predates --no-lazy-fetch (2.44): the presence check below could fetch")
+        # the promisor side's settings come from HOME (the block removes GIT_CONFIG_GLOBAL and keeps HOME), so they hold under the block too
+        home = self.tmp / "old-git-fetch-home"
+        home.mkdir(exist_ok=True)
+        (home / ".gitconfig").write_text("[uploadpack]\n\tallowFilter = true\n\tallowAnySHA1InWant = true\n", encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env["HOME"] = str(home)
+        clone = self.tmp / "old-git-fetch-clone"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--single-branch", "--filter=blob:none", "--no-checkout", ROOT.as_uri(), str(clone)], check=True, env=env)
+        if _git("rev-parse", "HEAD", cwd=clone).decode().strip() != self.head:
+            self.skipTest("the shallow clone's HEAD is not this checkout's HEAD")
+        blob = _git("rev-parse", "HEAD:tools/gates/output-budget.json", cwd=clone).decode().strip()
+
+        def blob_present() -> bool:
+            return subprocess.run(["git", "--no-lazy-fetch", "-C", str(clone), "cat-file", "-e", blob], capture_output=True, env=env).returncode == 0
+        if blob_present():
+            self.skipTest("the clone already holds the blob: this git did not make a partial clone")
+        script = self.tmp / "old-git-fetch-read.ps1"
+        script.write_text("$ErrorActionPreference = 'Stop'\n" + block + "\n[Environment]::SetEnvironmentVariable('GIT_NO_LAZY_FETCH', [NullString]::Value)\n"
+                          f"$null = & git -C {_q(str(clone))} cat-file -p {blob} 2>&1\nexit $LASTEXITCODE\n", encoding="utf-8")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)], env=env)
+        self.assertNotEqual(proc.returncode, 0, "a read under the generator's git environment returned a blob the partial clone lacks")
+        self.assertFalse(blob_present(), "a git that ignores GIT_NO_LAZY_FETCH fetched the missing blob under the generator's git environment")
+        # control: without the block, the same read fetches, so the assertions above are not vacuous
+        control = subprocess.run(["git", "-C", str(clone), "cat-file", "-p", blob], capture_output=True, env=env)
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertTrue(blob_present(), "control: the read did not fetch without the block, so this case proves nothing")
 
     def test_an_inherited_git_repository_variable_never_redirects_what_the_generator_reads(self) -> None:
         # adversary pass-7 A5 on ecf8ffd5 (advisory, the same class as A2: the ambient git environment steering the generator's git): an inherited GIT_DIR sent
