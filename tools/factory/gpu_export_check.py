@@ -154,7 +154,10 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
                         require(seg_len >= 8, 'invalid lossless JPEG DNG strip')
                         sof_h, sof_w = struct.unpack_from('>HH', hdr, pos + 3)
                         comps = hdr[pos + 7]
-                        require(sof_w > 0 and sof_h > 0 and comps > 0, 'invalid lossless JPEG DNG strip')
+                        require(sof_w > 0 and sof_h > 0 and comps > 0
+                                and ((sof_w == img_width and sof_h * comps == img_height)
+                                     or (sof_h == img_height and sof_w * comps == img_width)),
+                                'invalid lossless JPEG DNG strip')
                         saw_sof3 = True
                     elif marker == 0xDA:
                         require(seg_len >= 6, 'invalid lossless JPEG DNG strip')
