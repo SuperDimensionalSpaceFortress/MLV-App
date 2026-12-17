@@ -766,11 +766,31 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # The tests that only set levels do not render, so they are not solo: they stay in shared shards.
         for name in (
             "RawLevelsPipeline.P7_NoRawLevelsValidateMeansNoMeasurement",
+            "RawLevelsPipeline.R10S7_AShortUncompressedExtentIsNotAMeasuredSample",
+            "RawLevelsPipeline.R17A12_RawFixOffAppliesTheOriginalPairUnclamped",
             "RawLevelsPipeline.R2A11_RawFixOffAppliesTheHeaderLikeTheGui",
+            "RawLevelsPipeline.R5G6_AMixedReceiptPairFailsTheR3A9Contract",
             "RawLevelsPipeline.R6A5_TheLiteralHeaderPairReachesTheRuntimeUnchanged",
         ):
             with self.subTest(shared=name):
                 owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertNotIn("-solo", owners[0].name)
+
+    def test_a_later_raw_levels_test_that_shares_a_prefix_with_a_solo_one_stays_shared(self) -> None:
+        # Adversary pass 1 A1 (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1): the six Look Assist tests are solo by EXACT name. A
+        # prefix match (P5_, R13B1_ ...) would send a light test added later under the same prefix to a shard of its own.
+        extra = (
+            "RawLevelsPipeline.P5_HeaderOnly",
+            "RawLevelsPipeline.P6_HeaderOnly",
+            "RawLevelsPipeline.R3A9_HeaderOnly",
+            "RawLevelsPipeline.R13B1_HeaderOnly",
+        )
+        names = sorted(set(self.test_names) | set(extra))
+        shards = plan.build_shards(names, _tests_per_shard(self.part_job), _solo_pattern(self.part_job))
+        for name in extra:
+            with self.subTest(test=name):
+                owners = [shard for shard in shards if name in shard.tests]
                 self.assertEqual(len(owners), 1)
                 self.assertNotIn("-solo", owners[0].name)
 
