@@ -404,6 +404,7 @@ public static class VenueLegSpecNative {
             // comparison stays for what has no reparse point of its own (a substituted or mapped drive letter).
             string link = LinkOnTheWay(path);
             if (link != null) { error = "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; h.Dispose(); return 1; }
+            // r11 (sol r10 B2): FinalPath answers in the root form the name was given in (a \\?\Volume{GUID}\ name keeps that root through LongPath too)
             string fin = FinalPath(h, path);
             string lex = LongPath(path);
             if (!string.Equals(fin, lex, StringComparison.OrdinalIgnoreCase)) { error = "'" + path + "' is reached through a link (a junction or symbolic link on its way: final path '" + fin + "'), which a later write by name could follow elsewhere"; h.Dispose(); return 1; }
@@ -444,10 +445,14 @@ public static class VenueLegSpecNative {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetLongPathNameW(string shortPath, StringBuilder buf, uint size);
     // r13 (adversary r12 A3): the open handle's final path (every link resolved, VOLUME_NAME_DOS), with the \\?\ (or \\?\UNC\ -> \\) prefix removed. A failure throws (fail closed).
+    // r11 (sol r10 B2): a name given through its volume's GUID root (\\?\Volume{GUID}\ or \??\Volume{GUID}\) keeps that root through LongPath, while VOLUME_NAME_DOS
+    // answered the drive letter, so an ordinary file under no link was REFUSED as reached through one. Such a name is answered in the same root form (VOLUME_NAME_GUID,
+    // 0x1), so the two compare; a link on the way still changes the final path in either form.
     static string FinalPath(SafeFileHandle h, string path) {
+        uint volumeName = Unext(path).StartsWith("Volume{", StringComparison.OrdinalIgnoreCase) ? 0x1u : 0x0u;
         StringBuilder sb = new StringBuilder(1024);
-        uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0u);
-        if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0u); }
+        uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, volumeName);
+        if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, volumeName); }
         if (n == 0 || n >= sb.Capacity) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the final path of '" + path + "'"); }
         string s = sb.ToString(0, (int)n);
         if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { return @"\\" + s.Substring(8); }
@@ -623,8 +628,14 @@ function ConvertTo-VenueLexicalFullPath {
     # r8 (adversary b3929695 A1): but that GetFullPath expanded an 8.3 name (a filesystem query, unbounded on a stalled share) before the bounded read, even with no room left.
     # GetFullPath queries only when its answer holds a '~', so each '~' is first swapped for a private-use character the path does not hold and put back after: the same
     # lexical full path (GetFullPathNameW), with no query. A path that holds every candidate character cannot be spelled that way and is FAILED, never expanded.
+    # r11 (sol r10 B1 = key3 r10 H1): the swap sees only the '~' in -Path. A path that is not fully qualified (relative, '\x', or drive-relative 'C:x') is joined inside
+    # GetFullPath to the process (or per-drive) directory, whose 8.3 name the swap cannot see and GetFullPath then expands; .NET's only reader of that directory
+    # ([Environment]::CurrentDirectory) expands it too, so no lexical join exists here. On Windows such a path is therefore refused (typed, fail closed). Every tracked
+    # caller passes a full path, and the chain refuses a stale type at start (NATIVE_TYPE_STALE).
     param([Parameter(Mandatory)][string]$Path)
+    $win = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
     if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { return [VenueLegSpecNative]::FullPath($Path) }
+    if ($win -and -not [IO.Path]::IsPathFullyQualified($Path)) { throw "STALE_TYPE_RELATIVE_PATH the path '$Path' is not fully qualified, and this process's VenueLegSpecNative (another revision, with no FullPath) cannot join it to the process directory without expanding that directory's 8.3 names (a filesystem query outside the bound); give a fully qualified path, or run in a new pwsh process" }
     if ($Path.IndexOf([char]'~') -lt 0) { return [IO.Path]::GetFullPath($Path) }
     $ph = 0xE000; while ($ph -le 0xF8FF -and $Path.IndexOf([char]$ph) -ge 0) { $ph++ }
     if ($ph -gt 0xF8FF) { throw "the path '$Path' cannot be made full without expanding its short names" }

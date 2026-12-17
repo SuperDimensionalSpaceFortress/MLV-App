@@ -1943,17 +1943,18 @@ class VenueChainRunnerTests(unittest.TestCase):
         cmd = stub + (f". '{fn_file}'; Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; $bounds = @(0..40 | ForEach-Object {{ $_ * 0.025 }}); "
                       f"$st = @(foreach ($s in $bounds) {{ [string](Read-SpecBytesWithin -Path '{short}' -BoundSec $s).state }}); "
                       f"$lex = @(foreach ($s in $bounds) {{ & (Get-Module VenueLegSpecPreflight) {{ param($q) ConvertTo-VenueLexicalFullPath $q }} '{short}' }}); "
-                      "$rel = & (Get-Module VenueLegSpecPreflight) { param($q) ConvertTo-VenueLexicalFullPath $q } 'a\\..\\b~1\\c.json'; "
-                      "$relg = [IO.Path]::Combine([Environment]::CurrentDirectory, 'b~1\\c.json'); "
-                      "ConvertTo-Json -Compress -InputObject @(@($st), @([VenueLegSpecNative]::Seen), @($lex), $rel, $relg)")
+                      "$rel = try { & (Get-Module VenueLegSpecPreflight) { param($q) ConvertTo-VenueLexicalFullPath $q } 'a\\..\\b~1\\c.json' } catch { 'THREW ' + $_.Exception.Message }; "
+                      "ConvertTo-Json -Compress -InputObject @(@($st), @([VenueLegSpecNative]::Seen), @($lex), $rel)")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=180, env=self.env())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        st, seen, lex, rel, relg = json.loads(r.stdout.strip().splitlines()[-1])
+        st, seen, lex, rel = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(len(st), 41)
         self.assertEqual(st, ["TIMEOUT"] + ["OK"] * 40, "a spent bound did not answer TIMEOUT, or a bound with room did not read")
         self.assertEqual(seen, [short] * 41, "the lease batch's read expanded the 8.3 name (a filesystem query) before its bounded read")
         self.assertEqual(lex, [short] * 41, "the module helper expanded the 8.3 name (a filesystem query) under a type with no FullPath")
-        self.assertEqual(rel.lower(), relg.lower(), "a relative path no longer resolves against the process directory")
+        # r11 (sol r10 B1): a relative path under such a type is the typed refusal (its join to the process directory would expand that directory's 8.3 names;
+        # test_child_write_identity_r11_b1_* sweeps it), never a path resolved outside the bound
+        self.assertTrue(rel.startswith("THREW ") and "STALE_TYPE_RELATIVE_PATH" in rel, rel)
 
     @requires_windows_pwsh
     def test_child_write_identity_r8_a1_the_swapped_fallback_equals_get_full_path_name_w(self) -> None:
@@ -2015,6 +2016,90 @@ class VenueChainRunnerTests(unittest.TestCase):
         if linked:
             self.assertTrue(res[len(rows)].startswith("REFUSED|"), res)
             self.assertIn("link", res[len(rows)])
+
+    @requires_windows_pwsh
+    def test_child_write_identity_r11_b1_a_path_that_is_not_fully_qualified_under_a_stale_type_expands_no_process_directory(self) -> None:
+        """sol r10 B1 (= opus key3 r10 H1; siblings: Read-VenueLegSpecBytesWithin, Read-VenueLegSpecBytesHeld, Get-VenueChainOutputRefusal, Resolve-VenueFileSystemPath and
+        Lock-VenueChainOutputName, which all take ConvertTo-VenueLexicalFullPath, and the lease batch's inlined Read-SpecBytesWithin): under a VenueLegSpecNative with no
+        FullPath, r8's '~' swap covered only the '~' in -Path. A RELATIVE path (or a drive-relative 'C:x', resolved against the per-drive directory) is joined by
+        [IO.Path]::GetFullPath to a process directory whose 8.3 name the swap cannot see, and GetFullPath then expands it (GetLongPathNameW, a filesystem query a stalled
+        share holds) before the bounded read, even at -BoundSec 0. No lexical join is available to such a type: .NET's only reader of the process directory
+        ([Environment]::CurrentDirectory) expands 8.3 names itself. So a path that is not fully qualified is refused there (typed STALE_TYPE_RELATIVE_PATH, fail closed);
+        a fully qualified path still reads as given (control).
+        TIMING SWEEP: -BoundSec from 0 to 1.0 s in 25 ms steps (41 points x 3 spellings; the stand-in read answers at once, so no real time passes): at EVERY bound no
+        relative spelling reaches the read (an expansion would have handed it the long name) and each is the typed refusal."""
+        cwd_long = self.case / "longdirectoryname-r11b1"
+        (cwd_long / "legs").mkdir(parents=True)
+        spec = cwd_long / "legs" / "spec-cwi-r11b1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-cwi-r11b1"}), encoding="utf-8")
+        import ctypes
+        buf = ctypes.create_unicode_buffer(2048)
+        short_dir = buf.value if ctypes.windll.kernel32.GetShortPathNameW(str(cwd_long), buf, 2048) else ""
+        buf2 = ctypes.create_unicode_buffer(2048)
+        short_spec = buf2.value if ctypes.windll.kernel32.GetShortPathNameW(str(spec), buf2, 2048) else ""
+        if "~" not in short_dir or "~" not in short_spec or short_dir[1:3] != ":\\":
+            self.skipTest("this volume makes no 8.3 names (or the case folder has no drive letter), so an expansion cannot be shown")
+        rels = ["legs\\spec-cwi-r11b1.json", short_dir[:2] + "legs\\spec-cwi-r11b1.json", "\\nonexistent-r11b1\\spec.json"]
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        fn_file = self.case / "r11b1-read-spec.ps1"
+        fn_file.write_text(batch[batch.index("function Read-SpecBytesWithin("):batch.index("function Get-BytesSha256(")], encoding="utf-8")
+        stub = ("Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public static System.Collections.Generic.List<string> Seen = new System.Collections.Generic.List<string>(); "
+                "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { Seen.Add(p); b = new byte[] { 123, 125 }; e = null; return t <= 0 ? 2 : 0; } }'; ")
+        listed = ", ".join("'" + p.replace("'", "''") + "'" for p in rels)
+        cmd = stub + (f". '{fn_file}'; Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; [Environment]::CurrentDirectory = '{short_dir}'; "
+                      f"$rels = @({listed}); $bounds = @(0..40 | ForEach-Object {{ $_ * 0.025 }}); "
+                      "$st = @(foreach ($s in $bounds) { foreach ($p in $rels) { $r = Read-SpecBytesWithin -Path $p -BoundSec $s; [string]$r.state + '|' + [string]$r.error } }); "
+                      "$lex = @(foreach ($p in $rels) { try { 'OK ' + (& (Get-Module VenueLegSpecPreflight) { param($q) ConvertTo-VenueLexicalFullPath $q } $p) } catch { 'THREW ' + $_.Exception.Message } }); "
+                      "$mw = @(foreach ($p in $rels) { try { $w = Read-VenueLegSpecBytesWithin -Path $p -BoundSec 0; [string]$w.state + '|' + [string]$w.error } catch { 'THREW ' + $_.Exception.Message } }); "
+                      "$seenRel = @([VenueLegSpecNative]::Seen); "
+                      f"$ctl = Read-SpecBytesWithin -Path '{short_spec}' -BoundSec 5; "
+                      "ConvertTo-Json -Compress -InputObject @(@($st), @($lex), @($mw), $seenRel.Count, @($seenRel | Select-Object -First 3), [string]$ctl.state, @([VenueLegSpecNative]::Seen | Select-Object -Last 1))")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=180, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st, lex, mw, seen_n, seen_head, ctl, ctl_seen = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(st), 41 * len(rels))
+        self.assertEqual(seen_n, 0, f"a spelling that is not fully qualified reached the read (first: {seen_head}): the process directory was resolved, and expanded, outside the bound")
+        self.assertEqual([x.split("|", 1)[0] for x in st], ["FAILED"] * len(st), st[:6])
+        self.assertTrue(all("STALE_TYPE_RELATIVE_PATH" in x for x in st), st[:6])
+        self.assertTrue(all(x.startswith("THREW ") and "STALE_TYPE_RELATIVE_PATH" in x for x in lex), lex)
+        self.assertTrue(all(x.startswith("FAILED|") and "STALE_TYPE_RELATIVE_PATH" in x for x in mw), mw)
+        self.assertEqual(ctl, "OK", "a fully qualified 8.3 spelling no longer reads under a type with no FullPath")
+        self.assertEqual(ctl_seen, [short_spec], "the fully qualified 8.3 spelling was expanded before the read")
+
+    @requires_windows_pwsh
+    def test_child_write_identity_r11_b2_a_volume_guid_spelling_of_an_ordinary_file_pins(self) -> None:
+        """sol r10 B2 (siblings: PinChecked's final-path comparison, the one place a LongPath spelling meets a FinalPath spelling; the chain's and the lease batch's probe
+        gate-log pins call it through Lock-VenueChainOutputName): an ordinary gate log given through its volume's extended GUID root (\\\\?\\Volume{GUID}\\... or the NT
+        spelling \\??\\Volume{GUID}\\...) kept that root through LongPath, while FinalPath answered the drive-letter root (VOLUME_NAME_DOS), so a file under no link was
+        REFUSED as reached through one and the probe lost its gate log. FinalPath now answers the GUID root when the name was given in it. Control: a junction on the way,
+        in the same GUID spelling, is still REFUSED."""
+        log = self.case / "gate-r11b2.log"
+        log.write_text("x", encoding="utf-8")
+        import ctypes
+        full = str(log)
+        if full[1:3] != ":\\":
+            self.skipTest("the case folder has no drive letter, so it has no volume GUID spelling to test")
+        vb = ctypes.create_unicode_buffer(128)
+        if not ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(full[:3], vb, 128):
+            self.skipTest("the case folder's drive is not a volume mount point (a subst or mapped drive)")
+        vol = vb.value
+        self.assertTrue(vol.startswith("\\\\?\\Volume{") and vol.endswith("\\"), vol)
+        buf = ctypes.create_unicode_buffer(2048)
+        short = buf.value if ctypes.windll.kernel32.GetShortPathNameW(full, buf, 2048) else ""
+        rows = [vol + full[3:], "\\??\\" + vol[4:] + full[3:]] + ([vol + short[3:]] if "~" in short else [])
+        far = self.case / "far-r11b2"
+        far.mkdir()
+        (far / "gate.log").write_text("y", encoding="utf-8")
+        junction = self.case / "jn-r11b2"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(far)], capture_output=True, text=True, timeout=60)
+        linked = [vol + str(junction / "gate.log")[3:], "\\\\?\\" + str(junction / "gate.log")] if made.returncode == 0 else []
+        listed = ", ".join("'" + p.replace("'", "''") + "'" for p in rows + linked)
+        res = self.preflight(f"$o = @(foreach ($p in @({listed})) {{ $r = Lock-VenueChainOutputName -Path $p -SpecKeys @(); if ($r.pin) {{ $r.pin.Dispose() }}; "
+                             "[string]$r.state + '|' + [string]$r.reason }); ConvertTo-Json -Compress -InputObject @($o)")
+        self.assertEqual([x.split("|", 1)[0] for x in res[:len(rows)]], ["PINNED"] * len(rows), res)
+        for x in res[len(rows):]:
+            self.assertTrue(x.startswith("REFUSED|"), res)
+            self.assertIn("link", x)
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so

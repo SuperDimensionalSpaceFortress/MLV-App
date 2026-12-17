@@ -1582,9 +1582,14 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r6 (adversary 086717ce A1 sibling): the lexical full path (no 8.3 expansion query on this caller after the bound is set); inline,
     # because this body travels alone to the worker. r6 pass 9 (adversary fcb3fa75 A2): a process that compiled another revision of the type (no FullPath) keeps r5's
     # GetFullPath instead of failing every spec read on a missing member. r8 (adversary b3929695 A1): without expanding an 8.3 name (a filesystem query outside the bound):
-    # each '~' is swapped for a private-use character the path does not hold and put back after (ConvertTo-VenueLexicalFullPath's rule, inline for the same reason)
+    # each '~' is swapped for a private-use character the path does not hold and put back after (ConvertTo-VenueLexicalFullPath's rule, inline for the same reason).
+    # r11 (sol r10 B1 = key3 r10 H1): and on Windows a path that is not fully qualified is refused there (typed, fail closed), because GetFullPath would join it to the
+    # process directory and expand THAT directory's 8.3 names, which the swap cannot see (ConvertTo-VenueLexicalFullPath's rule and reason)
     $full = try {
         if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { [VenueLegSpecNative]::FullPath($Path) }
+        elseif ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and -not [IO.Path]::IsPathFullyQualified($Path)) {
+            throw "STALE_TYPE_RELATIVE_PATH the path '$Path' is not fully qualified, and this process's VenueLegSpecNative (another revision, with no FullPath) cannot join it to the process directory without expanding that directory's 8.3 names (a filesystem query outside the bound); give a fully qualified path, or run in a new pwsh process"
+        }
         elseif ($Path.IndexOf([char]'~') -lt 0) { [IO.Path]::GetFullPath($Path) }
         else {
             $ph = 0xE000; while ($ph -le 0xF8FF -and $Path.IndexOf([char]$ph) -ge 0) { $ph++ }
