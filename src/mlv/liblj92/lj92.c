@@ -1993,6 +1993,7 @@ int writeBody(lje* self) {
             out[w++] = byte;
             if (byte == 0xff) out[w++] = 0;
         }
+        pending &= (1ULL << bits) - 1ULL;
 
         pixel++;
         scan--;
