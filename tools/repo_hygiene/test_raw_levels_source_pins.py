@@ -98,7 +98,12 @@ class RawLevelsSourcePins(unittest.TestCase):
     def test_gui_shim_calls_the_shared_resolver_with_the_shared_policy_builder(self):
         source = _read("platform", "qt", "MainWindow.cpp")
         self.assertIn("void MainWindow::resolveRawLevelsForReceipt(", source)
-        self.assertIn("rawlevels::resolveReceiptRawLevels(", source)
+        # GUI-CLIP-LOAD-IO-OFF-THREAD-1 r5 (b90e9372): the shim reaches the shared resolver through
+        # clipload::resolveWithRecording, which replays the worker's recording or reads live.
+        shim = _function_body(source, "void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )")
+        self.assertIn("clipload::resolveWithRecording(", shim)
+        self.assertIn("rawLevelsImportPolicy( forceRemeasure )", shim)
+        self.assertIn("rawlevels::resolveReceiptRawLevels(", _read("platform", "qt", "ClipLoadWorker.h"))
         self.assertIn("rawLevelsImportPolicy(", source)
         self.assertIn('"rawLevelsValidateOnImport"', source)
 
@@ -159,7 +164,11 @@ class RawLevelsSourcePins(unittest.TestCase):
         source = _read("platform", "qt", "MainWindow.cpp")
         self.assertIn("rawlevels::FrameReader", source)
         self.assertIn("rawlevels::kBudgetMs", source)
-        self.assertIn("rawlevels::resolveReceiptRawLevels(", source)
+        shim = _function_body(source, "void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )")
+        # the frame reader that waits for the renderer is the one the shim hands the resolver (via resolveWithRecording)
+        self.assertIn("rawlevels::kBudgetMs", shim)
+        self.assertIn("clipload::resolveWithRecording(", shim)
+        self.assertIn("prefetch, reader,", shim)
 
     def test_r2_a18_slider_actions_bind_the_owner_at_the_action(self):
         source = _read("platform", "qt", "MainWindow.cpp")

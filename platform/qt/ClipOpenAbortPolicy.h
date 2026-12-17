@@ -8,6 +8,12 @@
 constexpr int kClipOpenAbortedPrepBusy = 1000;
 // Refused by the backstop after the retained clip was freed: an empty object is loaded instead.
 constexpr int kClipOpenAbortedPrepBusyAfterFree = 1001;
+// GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip-open worker missed the stall deadline (a stalled share). It was abandoned before
+// any side effect, so the retained clip is still loaded; the file is not retried (each retry would stall again).
+constexpr int kClipOpenAbortedStalled = 1002;
+// GUI-CLIP-LOAD-IO-OFF-THREAD-1: asked for while another clip load waits on its worker (a FileOpen or a timer inside the
+// wait), or a load that another clip open superseded during the wait. Refused before any side effect, as a busy prep task.
+constexpr int kClipOpenAbortedLoadInFlight = 1003;
 
 // Export retries a refused open this many times, this far apart, before it reports and skips the job.
 constexpr int kExportOpenAbortMaxRetries = 5;
@@ -17,12 +23,24 @@ constexpr int kClipReopenAbortRetryDelayMs = 500;
 
 inline bool clipOpenAbortedForPrep( int openResult )
 {
-    return openResult == kClipOpenAbortedPrepBusy || openResult == kClipOpenAbortedPrepBusyAfterFree;
+    // r1 (adversary 0debdc36 A2): a stalled open is refused before any side effect too, so every caller takes the refusal
+    // path (an import removes its row without the corrupt-file delete dialog, a session keeps the clip off the active row);
+    // only export distinguishes it (reported, never retried: exportOpenFailureAction).
+    return openResult == kClipOpenAbortedPrepBusy || openResult == kClipOpenAbortedPrepBusyAfterFree
+        || openResult == kClipOpenAbortedLoadInFlight || openResult == kClipOpenAbortedStalled;
+}
+
+// r4 (adversary 7b5bdc50 A8): a refusal a later automatic retry may clear (a busy prep task, another load in flight). A
+// stalled open is never retried automatically: each retry would stall again on the same file (the open reported it).
+inline bool clipOpenAbortRetriesLater( int openResult )
+{
+    return clipOpenAbortedForPrep( openResult ) && openResult != kClipOpenAbortedStalled;
 }
 
 inline bool clipOpenAbortKeptRetainedClip( int openResult )
 {
-    return openResult == kClipOpenAbortedPrepBusy;
+    return openResult == kClipOpenAbortedPrepBusy || openResult == kClipOpenAbortedLoadInFlight
+        || openResult == kClipOpenAbortedStalled;
 }
 
 // r4: openMlv detects a corrupt file and the prep-busy guard before it frees the retained clip, so only the
@@ -166,8 +184,9 @@ inline ShowFileOpenFailurePlan showFileOpenFailurePlan( int openResult, int row,
                             && clipOpenFailureKeptRetainedClip( openResult ) && oldClipStillLoaded );
     // r7 (adversary 7fd2d2f1 A1 sibling): an open inside openMlv's event pump can have detached the sliders already;
     // the restored clip is then reopened later too, or every later edit of it is dropped.
+    // r4 (adversary 7b5bdc50 A8): never after a stalled open
     plan.retryReopenLater = ( plan.detachSliders || slidersAlreadyDetached ) && !plan.reopenOld
-                            && clipOpenAbortedForPrep( openResult );
+                            && clipOpenAbortRetriesLater( openResult );
     return plan;
 }
 
@@ -206,6 +225,8 @@ enum class ExportOpenFailureAction
 
 inline ExportOpenFailureAction exportOpenFailureAction( int openResult, int retriesSoFar )
 {
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1: a stalled open is reported, never retried (each retry would stall again)
+    if( openResult == kClipOpenAbortedStalled ) return ExportOpenFailureAction::ReportAndSkipJob;
     if( !clipOpenAbortedForPrep( openResult ) ) return ExportOpenFailureAction::SkipCorruptJob;
     if( retriesSoFar < kExportOpenAbortMaxRetries ) return ExportOpenFailureAction::RetryJob;
     return ExportOpenFailureAction::ReportAndSkipJob;

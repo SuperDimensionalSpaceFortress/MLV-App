@@ -44,6 +44,8 @@
 #include "PresentSetupSampleReader.h"
 #include "VisualCaptureSourceDifference.h"
 #include "ClipOpenAbortPolicy.h"
+#include "ClipLoadOpen.h"
+#include "ClipLoadWorker.h"
 #include "ResizeStillDrawingWait.h"
 #include "ResizePlaybackPolicy.h"
 #include "SmokeWindowToggleSchedule.h"
@@ -4045,6 +4047,17 @@ bool MainWindow::event(QEvent *event)
             if( heldOpen ) m_lookAssistPump.hold( [this, heldOpen]() { QCoreApplication::postEvent( this, heldOpen ); } );
             return true;
         }
+        // GUI-CLIP-LOAD-IO-OFF-THREAD-1 r1 (adversary 0debdc36 A1/A3) / r4 (adversary 7b5bdc50 A1/A9): a clip open is in
+        // progress (its worker wait, the install after it with its event pumps and dialogs, or the caller that still uses
+        // the session it opened into). An import or Open Session here would replace the session under that open, so the
+        // file NAME is held (on every Qt version) and replayed through this same branch from a zero timer once the
+        // outermost open has returned (replayHeldFileOpens).
+        if( clipOpenInProgress() )
+        {
+            m_clipLoadHeldFileOpens.append( fileName );
+            logInteractionEvent( QStringLiteral( "clip_load.offthread" ), QStringLiteral( "phase=file-open outcome=held" ) );
+            return true;
+        }
         if( QFile(fileName).exists() && fileName.endsWith( ".mlv", Qt::CaseInsensitive ) )
         {
             ImportBatchOutcome imports;
@@ -5477,6 +5490,9 @@ void MainWindow::recordClipOpenSourceStamp()
 // on false. The destructor joins the prep thread before calling this.
 bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
 {
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip-load worker's raw-levels recording describes the clip freed here.
+    m_clipLoadPrefetch.reset();
+    m_clipLoadPrefetchObject = nullptr;
     // r3 (adversary A2 on e7e5271e) / r4 (Dot B1, adversary A1 on 391464de): no recycled buffer outlives
     // an unload. clear(g) raises the pool's floor to g + 1, so every task admitted at or before g gives
     // its buffer back into the floor and has it freed, whatever the thread interleaving.
@@ -14064,6 +14080,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
 // active again and the caller must not show another row (ImportBatchOutcome).
 bool MainWindow::importNewMlv(QString fileName)
 {
+    // r4 (adversary 7b5bdc50 A1): FileOpen requests stay held until this import has finished with its row
+    const ClipOpenScope clipOpenScope( this );
     //File is already opened? Error!
     if( isFileInSession( fileName ) )
     {
@@ -14115,10 +14133,14 @@ bool MainWindow::importNewMlv(QString fileName)
             // r7 (adversary 7fd2d2f1 A1): also when an open inside this import's event pumps detached them already.
             if( m_slidersDetachedFromReceipt && SESSION_CLIP_COUNT > 0 ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );
             listViewSessionUpdate();
+            // GUI-CLIP-LOAD-IO-OFF-THREAD-1 r1 (A2): a stalled open was reported by the open itself, with its own reason
+            if( ret != kClipOpenAbortedStalled )
+            {
             if( !reportUnattended( tr( "%1 was not imported because playback was still preparing a frame." ).arg( fileName ), true ) )
             QMessageBox::warning( this, tr( "Import MLV" ),
                                   tr( "%1 was not imported because playback was still preparing a frame. Import it again." )
                                   .arg( QFileInfo( fileName ).fileName() ) );
+            }
             return false;
         }
         else if( !ret )
@@ -14156,6 +14178,11 @@ int MainWindow::openMlvForPreview(QString fileName)
     mlvObject_t * new_MlvObject;
     bool isMcraw = false;
 
+    // r4 (adversary 7b5bdc50 A10): inside another clip open (a timer or deferred reopen run by its worker wait or by its
+    // install's event pumps): refused before the prep guard below, which already has side effects.
+    if( clipOpenRefusedAsNested( "clip-open-preview" ) ) return kClipOpenAbortedLoadInFlight;
+    const ClipOpenScope clipOpenScope( this, true );
+
     // r2 (CoS B1): abort, before any side effect, while a prep task still borrows the
     // gradient mask or a slot buffer that setMlvProcessing / m_pRenderThread->init free.
     // r5 (adversary 80ca1417 A2): before the loader too, which can write files next to the clip.
@@ -14164,33 +14191,14 @@ int MainWindow::openMlvForPreview(QString fileName)
         return kClipOpenAbortedPrepBusy;
     }
 
-    if (QFileInfo( fileName ).isDir())
-    {
-        /* CinemaDNG folder source: a directory of per-frame .dng files. */
-#ifdef Q_OS_UNIX
-        new_MlvObject = initMlvObjectWithDngFolder( fileName.toUtf8().data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-#else
-        new_MlvObject = initMlvObjectWithDngFolder( fileName.toLatin1().data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-#endif
-    }
-    else if (fileName.endsWith( ".mcraw", Qt::CaseInsensitive))
-    {
-#ifdef Q_OS_UNIX
-        new_MlvObject = initMlvObjectWithMcrawClip( fileName.toUtf8().data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-#else
-        new_MlvObject = initMlvObjectWithMcrawClip( fileName.toLatin1().data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-#endif
-        // r3 (key3 INV-1, Dot B2): the camera-matrix / EXR reset is applied after the guards below.
-        isMcraw = true;
-    }
-    else
-    {
-#ifdef Q_OS_UNIX
-        new_MlvObject = initMlvObjectWithClip( fileName.toUtf8().data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-#else
-        new_MlvObject = initMlvObjectWithClip( fileName.toLatin1().data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-#endif
-    }
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the loader runs on a worker that owns the new object until it publishes; a refusal
+    // (stalled, another load in flight, prep busy after the wait) leaves the retained clip untouched.
+    const int loadRefusal = loadClipOffGuiThread( fileName, MLV_OPEN_PREVIEW, nullptr, "clip-open-preview",
+                                                  &new_MlvObject, &mlvErr, mlvErrMsg, nullptr );
+    if( loadRefusal ) return loadRefusal;
+    // r3 (key3 INV-1, Dot B2): the camera-matrix / EXR reset is applied after the guards below.
+    // r1 (adversary 0debdc36 A4): the format the worker actually opened, read from the object (no second filesystem call)
+    if( !mlvErr && new_MlvObject && ( new_MlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_MCRAW ) ) isMcraw = true;
 
     if( mlvErr )
     {
@@ -14217,7 +14225,7 @@ int MainWindow::openMlvForPreview(QString fileName)
         // object (as delete-clip does) and abort before setMlvProcessing.
         logInteractionEvent( QStringLiteral("playback_prep.mutation_aborted"),
                              QStringLiteral("reason=clip-open-preview stage=after-free") );
-        freeMlvObject( new_MlvObject );
+        m_clipLoader->retire( new_MlvObject, fileName );   // r8 (A9): never freed on the GUI thread
         m_pMlvObject = initMlvObject();
         m_clipLifecycleBarrier.reopen();
         m_slidersDetachedFromReceipt = true; // r4: an empty object is loaded; no receipt is sanitized against it
@@ -14395,9 +14403,190 @@ void MainWindow::on_actionFcpxmlSelectionAssistant_triggered()
     delete sd;
 }
 
-//Open MLV procedure
-int MainWindow::openMlv( QString fileName )
+// GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip open (and, with a receipt hint, that receipt's raw-levels key and sampled frame
+// reads) runs on a worker that owns the new object ALONE until it publishes it (ClipLoadWorker.h). This thread waits in a
+// bounded poll that dispatches no event (r18 D3: no timer, posted event or drop runs inside it) and never blocks in a native
+// read; at the deadline the worker is abandoned and frees its own late result. 0: *newObject is the adopted object (*mlvErr / mlvErrMsg as the loader set them, the
+// caller frees it on an error as before) and *prefetch the worker's recording. Otherwise a refusal code: nothing was
+// adopted and the retained clip is untouched.
+int MainWindow::loadClipOffGuiThread( const QString &fileName, int mlvOpenMode, const ReceiptSettings *receiptHint,
+                                      const char *reason, mlvObject_t **newObject, int *mlvErr, char *mlvErrMsg,
+                                      std::shared_ptr<const clipload::Prefetch> *prefetch )
 {
+    *newObject = nullptr;
+    if( prefetch ) prefetch->reset();
+    if( !m_clipLoader ) m_clipLoader.reset( new clipload::ClipLoader( &openClipForGui, &freeMlvObject ) );
+    const QString phase = QString::fromLatin1( reason );
+    if( m_clipLoader->inFlight() )
+    {
+        // a FileOpen or a timer inside another load's wait: refused before any side effect, never superseding that load
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ),
+                             QStringLiteral( "phase=%1 ms=0 outcome=in_flight" ).arg( phase ) );
+        return kClipOpenAbortedLoadInFlight;
+    }
+    clipload::Job job;
+    job.generation = ++m_clipLoadGeneration;
+    job.path = fileName;
+    job.openMode = mlvOpenMode;
+    if( receiptHint )
+    {
+        // copied on this thread before the wait: the worker resolves its own copy, never the session's receipt
+        job.hasReceipt = true;
+        job.receipt = *receiptHint;
+        job.policy = rawLevelsImportPolicy( false );
+    }
+    const unsigned long long loadGeneration = job.generation;
+    const unsigned long long openGeneration = m_clipOpenGeneration;
+    // r1 (adversary 0debdc36 A1): the session the load was asked for (clip count and the active row's clip object;
+    // session clips are never freed, so an object is never reused) must still be the session when it is adopted.
+    const int sessionCount = SESSION_CLIP_COUNT;
+    const int sessionActive = SESSION_CLIP_COUNT > 0 ? SESSION_ACTIVE_CLIP_ROW : -1;
+    const void *const sessionActiveClip = sessionActive >= 0 && sessionActive < SESSION_CLIP_COUNT
+                                        ? static_cast<const void *>( GET_CLIP( sessionActive ) ) : nullptr;
+    const auto sameSession = [this, sessionCount, sessionActive, sessionActiveClip]()
+    {
+        const int active = SESSION_CLIP_COUNT > 0 ? SESSION_ACTIVE_CLIP_ROW : -1;
+        const void *const activeClip = active >= 0 && active < SESSION_CLIP_COUNT
+                                     ? static_cast<const void *>( GET_CLIP( active ) ) : nullptr;
+        return SESSION_CLIP_COUNT == sessionCount && active == sessionActive && activeClip == sessionActiveClip;
+    };
+    const QString status = tr( "Opening %1 ..." ).arg( QFileInfo( fileName ).fileName() );
+    bool statusShown = false;
+    const clipload::Result loaded = m_clipLoader->load( job, clipload::clipLoadDeadlineMs(),
+        [this, loadGeneration, openGeneration, &sameSession]()
+        {
+            return loadGeneration == m_clipLoadGeneration && openGeneration == m_clipOpenGeneration && sameSession();
+        },
+        [this, &status, &statusShown]()
+        {
+            statusBar()->showMessage( status, 0 );
+            statusBar()->repaint();   // r18 (D3): the wait runs no event loop, so the status is painted here
+            statusShown = true;
+        } );
+    if( statusShown && statusBar()->currentMessage() == status ) statusBar()->clearMessage();
+    // r4 (adversary 7b5bdc50 A1/A9): FileOpen requests held during this open are replayed by name once the outermost open
+    // scope has ended (leaveClipOpenScope), never here: the install below still pumps events and owns the session.
+    const QString fields = QStringLiteral( "phase=%1 ms=%2 outcome=%3 prefetch=%4 stall=%5" )
+                               .arg( phase )
+                               .arg( loaded.elapsedMs )
+                               .arg( QString::fromLatin1( clipload::outcomeName( loaded.outcome ) ) )
+                               .arg( loaded.prefetch ? 1 : 0 )
+                               .arg( QString::fromLatin1( clipload::stallReasonName( loaded.stallReason ) ) );
+    if( loaded.outcome == clipload::Outcome::InFlight || loaded.outcome == clipload::Outcome::Superseded )
+    {
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ), fields );
+        return kClipOpenAbortedLoadInFlight;
+    }
+    if( loaded.outcome == clipload::Outcome::Stalled )
+    {
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ), fields );
+        // r4 (adversary 7b5bdc50 A8): remembered until the next successful open, so no automatic retry reopens it
+        noteClipLoadStalled( fileName );
+        // r4 (advisory A11): the message says what happened to THIS file
+        const QString message = clipload::stallMessage( QFileInfo( fileName ).fileName(), loaded.stallReason,
+                                                        clipload::clipLoadDeadlineMs() );
+        if( !reportUnattended( message, true ) )
+        QMessageBox::warning( this, tr( "MLV Error" ), message );
+        return kClipOpenAbortedStalled;
+    }
+    // r18 (D3): the wait dispatches no event, so nothing on this thread starts a playback-prep task during it. The check
+    // stays as the guard right before the install, which pumps events itself.
+    if( !playbackPrepQuiescentBeforeClipReplacement( reason ) )
+    {
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ), fields + QStringLiteral( " refused=prep_busy_after_wait" ) );
+        // r8 (adversary d6f72f9e A9): freed off this thread (its cache workers may be stalled in a read), counted until done
+        if( loaded.object ) m_clipLoader->retire( loaded.object, fileName );
+        return kClipOpenAbortedPrepBusy;
+    }
+    if( !loaded.object )
+    {
+        // the opener could not even allocate an object: nothing to adopt, the retained clip stays
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ), fields + QStringLiteral( " refused=no_object" ) );
+        return kClipOpenAbortedStalled;
+    }
+    logInteractionEvent( QStringLiteral( "clip_load.offthread" ), fields );
+    *newObject = loaded.object;
+    *mlvErr = loaded.err;
+    qstrncpy( mlvErrMsg, loaded.errMsg.toLocal8Bit().constData(), 256 );
+    if( prefetch && !loaded.err ) *prefetch = loaded.prefetch;
+    return 0;
+}
+
+// GUI-CLIP-LOAD-IO-OFF-THREAD-1 r4 (adversary 7b5bdc50 A1/A9/A10): the clip-open scope. m_clipOpenDepth counts every open
+// path still using the session it opens into (ClipOpenScope in openMlv, openMlvForPreview, importNewMlv, showFileInEditor,
+// openSession); m_clipInstallDepth only the two that replace the loaded clip.
+bool MainWindow::clipOpenInProgress() const
+{
+    return m_clipOpenDepth > 0 || ( m_clipLoader && m_clipLoader->inFlight() );
+}
+
+// A10: an open asked for while another open waits on its worker or installs its clip (a timer, or a deferred reopen that
+// runs inside that open's event pumps) is refused before any side effect.
+bool MainWindow::clipOpenRefusedAsNested( const char *reason )
+{
+    const bool waiting = m_clipLoader && m_clipLoader->inFlight();
+    if( !waiting && m_clipInstallDepth <= 0 ) return false;
+    logInteractionEvent( QStringLiteral( "clip_load.offthread" ),
+                         QStringLiteral( "phase=%1 ms=0 outcome=in_flight nested=1 waiting=%2" )
+                             .arg( QString::fromLatin1( reason ) ).arg( waiting ? 1 : 0 ) );
+    return true;
+}
+
+void MainWindow::leaveClipOpenScope( bool install )
+{
+    if( install && m_clipInstallDepth > 0 ) --m_clipInstallDepth;
+    if( m_clipOpenDepth > 0 ) --m_clipOpenDepth;
+    scheduleHeldFileOpenReplay();
+}
+
+// A1/A9: the held names are replayed only once no open is in progress, from a zero timer (the event loop, never from
+// inside the open that held them), one name per turn, each through event()'s own FileOpen branch and its gates.
+void MainWindow::scheduleHeldFileOpenReplay()
+{
+    if( clipOpenInProgress() || m_clipLoadHeldFileOpens.isEmpty() || m_clipLoadReplayScheduled ) return;
+    m_clipLoadReplayScheduled = true;
+    QTimer::singleShot( 0, this, [this]()
+    {
+        m_clipLoadReplayScheduled = false;
+        replayHeldFileOpens();
+    } );
+}
+
+void MainWindow::replayHeldFileOpens()
+{
+    // an open started since the timer was armed holds them again; its scope's end arms the next replay
+    if( clipOpenInProgress() || m_clipLoadHeldFileOpens.isEmpty() ) return;
+    const QString heldName = m_clipLoadHeldFileOpens.takeFirst();
+    logInteractionEvent( QStringLiteral( "clip_load.offthread" ),
+                         QStringLiteral( "phase=file-open outcome=replayed still_held=%1" ).arg( m_clipLoadHeldFileOpens.size() ) );
+    QFileOpenEvent heldOpen( heldName );
+    event( &heldOpen );
+    scheduleHeldFileOpenReplay();
+}
+
+// A8: a file whose open stalled is remembered until the next successful clip open, so no automatic retry reopens it.
+void MainWindow::noteClipLoadStalled( const QString &fileName )
+{
+    if( !m_clipLoadStalledFiles ) m_clipLoadStalledFiles.reset( new clipload::StalledFiles );
+    m_clipLoadStalledFiles->note( fileName, m_clipOpenGeneration );
+}
+
+bool MainWindow::clipLoadStalledSinceLastOpen( const QString &fileName ) const
+{
+    return m_clipLoadStalledFiles && m_clipLoadStalledFiles->holds( fileName, m_clipOpenGeneration );
+}
+
+//Open MLV procedure
+int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )
+{
+    // r6 (adversary 22a419ce A7): while an export runs every open is automatic (each job, the final reopen of the clip
+    // open before the export; the window is disabled). A file whose open stalled since the last successful open is not
+    // contacted again: the stall's code returns at once (already reported; never retried, clipOpenAbortRetriesLater).
+    if( m_exportInProgress && clipLoadStalledSinceLastOpen( fileName ) )
+    {
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ), QStringLiteral( "phase=auto-reopen outcome=skipped_stalled site=export" ) );
+        return kClipOpenAbortedStalled;
+    }
     //Select open mode
     int mlvOpenMode;
     if( ui->actionCreateMappFiles->isChecked() ) mlvOpenMode = MLV_OPEN_MAPP;
@@ -14407,6 +14596,12 @@ int MainWindow::openMlv( QString fileName )
     char mlvErrMsg[256] = { 0 };
 
     mlvObject_t * new_MlvObject;
+    std::shared_ptr<const clipload::Prefetch> clipLoadPrefetch;
+
+    // r4 (adversary 7b5bdc50 A10): inside another clip open (a timer or deferred reopen run by its worker wait or by its
+    // install's event pumps): refused before the prep guard below, which already has side effects.
+    if( clipOpenRefusedAsNested( "clip-open" ) ) return kClipOpenAbortedLoadInFlight;
+    const ClipOpenScope clipOpenScope( this, true );
 
     // r2 (CoS B1): abort, before any side effect, while a prep task still borrows the
     // gradient mask or a slot buffer that setMlvProcessing / m_pRenderThread->init free.
@@ -14416,31 +14611,11 @@ int MainWindow::openMlv( QString fileName )
         return kClipOpenAbortedPrepBusy;
     }
 
-    if (QFileInfo( fileName ).isDir())
-    {
-        /* CinemaDNG folder source: a directory of per-frame .dng files. */
-#ifdef Q_OS_UNIX
-        new_MlvObject = initMlvObjectWithDngFolder( fileName.toUtf8().data(), mlvOpenMode, &mlvErr, mlvErrMsg );
-#else
-        new_MlvObject = initMlvObjectWithDngFolder( fileName.toLatin1().data(), mlvOpenMode, &mlvErr, mlvErrMsg );
-#endif
-    }
-    else if (fileName.endsWith( ".mcraw", Qt::CaseInsensitive))
-    {
-#ifdef Q_OS_UNIX
-        new_MlvObject = initMlvObjectWithMcrawClip( fileName.toUtf8().data(), mlvOpenMode, &mlvErr, mlvErrMsg );
-#else
-        new_MlvObject = initMlvObjectWithMcrawClip( fileName.toLatin1().data(), mlvOpenMode, &mlvErr, mlvErrMsg );
-#endif
-    }
-    else
-    {
-#ifdef Q_OS_UNIX
-        new_MlvObject = initMlvObjectWithClip( fileName.toUtf8().data(), mlvOpenMode, &mlvErr, mlvErrMsg );
-#else
-        new_MlvObject = initMlvObjectWithClip( fileName.toLatin1().data(), mlvOpenMode, &mlvErr, mlvErrMsg );
-#endif
-    }
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the loader (and the raw-levels reads of the receipt applied next) runs on a worker
+    // that owns the new object until it publishes; a refusal leaves the retained clip untouched.
+    const int loadRefusal = loadClipOffGuiThread( fileName, mlvOpenMode, receiptHint, "clip-open",
+                                                  &new_MlvObject, &mlvErr, mlvErrMsg, &clipLoadPrefetch );
+    if( loadRefusal ) return loadRefusal;
 
     if( mlvErr )
     {
@@ -14475,7 +14650,7 @@ int MainWindow::openMlv( QString fileName )
         // object (as delete-clip does) and abort before setMlvProcessing.
         logInteractionEvent( QStringLiteral("playback_prep.mutation_aborted"),
                              QStringLiteral("reason=clip-open stage=after-free") );
-        freeMlvObject( new_MlvObject );
+        m_clipLoader->retire( new_MlvObject, fileName );   // r8 (A9): never freed on the GUI thread
         m_pMlvObject = initMlvObject();
         m_clipLifecycleBarrier.reopen();
         m_slidersDetachedFromReceipt = true; // r4: an empty object is loaded; no receipt is sanitized against it
@@ -14732,6 +14907,11 @@ int MainWindow::openMlv( QString fileName )
     recordLoadedClipReceipt( fileName );
     m_loadedClipFileName = fileName;
     markClipOpenSucceeded();
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the worker's raw-levels recording, one-shot, for the resolve that follows this open;
+    // tagged with the object it was read from and the generation that installed it.
+    m_clipLoadPrefetch = clipLoadPrefetch;
+    m_clipLoadPrefetchObject = m_pMlvObject;
+    m_clipLoadPrefetchGeneration = m_clipOpenGeneration;
     return MLV_ERR_NONE;
 }
 
@@ -18313,6 +18493,8 @@ int MainWindow::askToSaveCurrentSession()
 //Open a session file
 void MainWindow::openSession(QString fileNameSession)
 {
+    // r4 (adversary 7b5bdc50 A1): FileOpen requests stay held until this session has finished opening its rows
+    const ClipOpenScope clipOpenScope( this );
     bool skipAll = false;
     QXmlStreamReader Rxml;
     QFile file(fileNameSession);
@@ -18356,17 +18538,23 @@ void MainWindow::openSession(QString fileNameSession)
                     //qDebug() << "Clip!" << Rxml.attributes().at(0).name() << Rxml.attributes().at(0).value();
                     //A clip with no attribute names no file (fable SESSION-CLIP-NO-ATTRIBUTE-BOUNDS-1)
                     QString fileName = Rxml.attributes().size() > 0 ? Rxml.attributes().at(0).value().toString() : QString();
+                    // r16 (adversary P8-A5): a row naming a file whose open stalled since the last successful open is not
+                    // queried at all (a share that stopped answering would block the GUI in the probe). The check is
+                    // lexical, taken before the row's first pathname query and again after the relative-path rewrite; every
+                    // automatic existence probe below is skipped for a stalled row, which the r12 refusal then opens nothing for.
+                    bool stalledRow = clipLoadStalledSinceLastOpen( fileName );
                     //If file is not there, search at alternative relative path for file
-                    if( !QFile( fileName ).exists() )
+                    if( !stalledRow && !QFile( fileName ).exists() )
                     {
                         if( Rxml.attributes().size() > 1 )
                         {
                             QString relativeName = Rxml.attributes().at(1).value().toString();
                             fileName = QDir( QFileInfo( fileNameSession ).path() ).filePath( relativeName );
+                            stalledRow = clipLoadStalledSinceLastOpen( fileName );
                         }
                     }
 
-                    while( !QFile( fileName ).exists() && !skipAll )
+                    while( !stalledRow && !QFile( fileName ).exists() && !skipAll )
                     {
                         if( !skipAll )
                         {
@@ -18388,9 +18576,14 @@ void MainWindow::openSession(QString fileNameSession)
                                                                        tr("Search MLV path"),
                                                                        fileName,
                                                                        QFileInfo( fileName ).fileName() );
-                                if( QFile( fn ).exists() )
+                                // r17 (adversary pass 10 A3): the pick is checked against the stalled set BEFORE its probe,
+                                // a stalled pick is never probed, and stalledRow is re-taken when the pick becomes the row's
+                                // file (the loop and the open guard below then skip their probes, the r12 refusal applies)
+                                const bool pickStalled = !fn.isEmpty() && clipLoadStalledSinceLastOpen( fn );
+                                if( pickStalled || QFile( fn ).exists() )
                                 {
                                     fileName = fn;
+                                    stalledRow = pickStalled;
                                 }
                             }
                             /*else if( ret == 3 )
@@ -18412,7 +18605,7 @@ void MainWindow::openSession(QString fileNameSession)
                         mark = Rxml.attributes().value( "mark" ).toUShort();
                     }
 
-                    if( QFile( fileName ).exists() )
+                    if( stalledRow || QFile( fileName ).exists() )
                     {
                         //Save last file name
                         m_lastSessionFileName = fileName;
@@ -18420,7 +18613,14 @@ void MainWindow::openSession(QString fileNameSession)
                         addFileToSession( fileName );
                         //Open the file
                         int openResult;
-                        if( ui->actionFastOpen->isChecked() ) openResult = openMlvForPreview( fileName );
+                        // r12 (adversary 351d96d2 A7): a session opens each row automatically. A file whose open stalled
+                        // since the last successful open (an earlier row naming it, or a file sharing its sidecar) is not
+                        // contacted again: the stall was reported, and a retry would only stall again.
+                        if( clipLoadStalledSinceLastOpen( fileName ) )
+                            logInteractionEvent( QStringLiteral( "clip_load.offthread" ),
+                                                 QStringLiteral( "phase=auto-reopen outcome=skipped_stalled site=session" ) );
+                        if( clipLoadStalledSinceLastOpen( fileName ) ) openResult = kClipOpenAbortedStalled;
+                        else if( ui->actionFastOpen->isChecked() ) openResult = openMlvForPreview( fileName );
                         else openResult = openMlv( fileName );
                         SESSION_LAST_CLIP->setFileName( fileName );
                         SESSION_LAST_CLIP->setMark( mark );
@@ -18441,7 +18641,8 @@ void MainWindow::openSession(QString fileNameSession)
                         else if( plan.restoreLastOpened ) m_pModel->setActiveRow( lastOpenedRow );
                         // No clip opened yet: the reset sliders describe no receipt (adversary 64a60a72 A2).
                         else m_slidersDetachedFromReceipt = true;
-                        if( clipOpenAbortedForPrep( openResult ) ) prepRefusedClips.append( fileName );
+                        // r4 (adversary 7b5bdc50 A8): a stalled clip was reported by its open and is never retried
+                        if( clipOpenAbortRetriesLater( openResult ) ) prepRefusedClips.append( fileName );
                     }
                     else
                     {
@@ -25038,6 +25239,15 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
 int MainWindow::showFileInEditor(int row)
 {
     if( SESSION_CLIP_COUNT <= 0 ) return 1;
+    // r4 (adversary 7b5bdc50 A8): an open process (Open Session, an import batch) showing its last row never reopens a
+    // clip whose open stalled since the last successful open; it was reported, and a retry would only stall again.
+    if( m_inOpeningProcess && row >= 0 && row < SESSION_CLIP_COUNT && clipLoadStalledSinceLastOpen( GET_CLIP( row )->getPath() ) )
+    {
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ), QStringLiteral( "phase=show-row outcome=skipped_stalled row=%1" ).arg( row ) );
+        return 1;
+    }
+    // r4 (adversary 7b5bdc50 A1): FileOpen requests stay held until this caller has finished with the row it opened
+    const ClipOpenScope clipOpenScope( this );
 
     //Stop Playback
     ui->actionPlay->setChecked( false );
@@ -25048,7 +25258,7 @@ int MainWindow::showFileInEditor(int row)
     int oldActive = SESSION_ACTIVE_CLIP_ROW;
     SET_ACTIVE_CLIP_IDX( row );
     //Open new MLV
-    const int openResult = openMlv( GET_CLIP( row )->getPath() );
+    const int openResult = openMlv( GET_CLIP( row )->getPath(), GET_RECEIPT( row ) );
     if( openResult )
     {
         // r3 (key3 INV-2, Dot B3): the sliders still describe oldActive, so it is the active row again
@@ -25056,7 +25266,7 @@ int MainWindow::showFileInEditor(int row)
         // r6 (adversary 7354a575 A1): openMlv's error dialog runs an event loop, and a FileOpen there can load
         // another clip; the sliders then describe that clip, so they are detached before the old row is reopened.
         const bool oldClipStillLoaded = loadedClipIsRow( oldActive );
-        const ShowFileOpenFailurePlan plan = showFileOpenFailurePlan(
+        ShowFileOpenFailurePlan plan = showFileOpenFailurePlan(
             openResult, row, oldActive, selectedClipsList().size(), SESSION_CLIP_COUNT,
             oldActive >= 0 && oldActive < SESSION_CLIP_COUNT && GET_RECEIPT( oldActive )->wasNeverLoaded(),
             oldClipStillLoaded, m_slidersDetachedFromReceipt );
@@ -25069,6 +25279,14 @@ int MainWindow::showFileInEditor(int row)
         if( plan.reselectOld )
         {
             m_pSelectionModel->setCurrentIndex( m_pProxyModel->mapFromSource( m_pModel->index( oldActive, 0, QModelIndex() ) ), QItemSelectionModel::ClearAndSelect );
+        }
+        // r6 (adversary 22a419ce A7): the old row's file stalled since the last successful open: not reopened automatically
+        if( plan.reopenOld && oldActive >= 0 && oldActive < SESSION_CLIP_COUNT
+         && clipLoadStalledSinceLastOpen( GET_CLIP( oldActive )->getPath() ) )
+        {
+            logInteractionEvent( QStringLiteral( "clip_load.offthread" ),
+                                 QStringLiteral( "phase=auto-reopen outcome=skipped_stalled site=reopen-old row=%1" ).arg( oldActive ) );
+            plan.reopenOld = false;
         }
         if( plan.reopenOld ) showFileInEditor( oldActive );
         return 1;
@@ -32869,11 +33087,15 @@ void MainWindow::renameActiveClip( void )
     }
 
     //Open the clip again without rendering
-    const int reopenResult = openMlv( ACTIVE_CLIP->getPath() );
+    // r8 (adversary d6f72f9e A7): FileOpen requests stay held through the reopen AND the slider writes after it (setSliders
+    // can open a modal loop, an invalid LUT's warning); they replay once this function returns
+    const ClipOpenScope clipOpenScope( this );
+    const int reopenResult = openMlv( ACTIVE_CLIP->getPath(), ACTIVE_RECEIPT );
     m_frameChanged = false;
     // A refused reopen applies nothing to the empty object; the sliders were saved into this receipt above.
     if( !clipOpenAbortedForPrep( reopenResult ) ) setSliders( ACTIVE_RECEIPT, false );
-    if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );
+    // r4 (adversary 7b5bdc50 A8): a stalled reopen was reported and is never retried
+    if( clipOpenAbortRetriesLater( reopenResult ) ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );
 }
 
 // r4: the loaded clip now matches the receipt its opener applies next, so the sliders describe a receipt again,
@@ -32966,6 +33188,13 @@ void MainWindow::scheduleClipReopenRetry( int row, unsigned long long generation
             return;
         case DeferredClipReopen::Run:
             break;
+        }
+        // r4 (adversary 7b5bdc50 A8): the row's file stalled since the last successful open: never retried automatically
+        if( clipLoadStalledSinceLastOpen( GET_CLIP( row )->getPath() ) )
+        {
+            logInteractionEvent( QStringLiteral( "playback_prep.clip_reopen_retry_skipped" ),
+                                 QStringLiteral( "row=%1 stalled=1" ).arg( row ) );
+            return;
         }
         m_inClipReopenRetry = true;
         showFileInEditor( row );
@@ -33631,7 +33860,7 @@ void MainWindow::exportHandler( void )
         exportRunning = true;
         jobNumber++;
         //Open file and settings
-        const int openResult = openMlv( m_exportQueue.first()->fileName() );
+        const int openResult = openMlv( m_exportQueue.first()->fileName(), m_exportQueue.first() );
         if( openResult )
         {
             // r3 (key3 INV-2): a busy playback-prep task refused the open; the job is retried, then reported.
@@ -33651,6 +33880,8 @@ void MainWindow::exportHandler( void )
                 return;
             }
             case ExportOpenFailureAction::ReportAndSkipJob:
+                // GUI-CLIP-LOAD-IO-OFF-THREAD-1: a stalled open was reported by the open itself, with its own reason
+                if( openResult != kClipOpenAbortedStalled )
                 QMessageBox::warning( this, tr( "Export" ),
                                       tr( "%1 was not exported: playback was still preparing a frame." )
                                       .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() ) );
@@ -33805,7 +34036,7 @@ void MainWindow::exportHandler( void )
         //Hide Status Dialog
         m_pStatusDialog->close();
         //Open last file which was opened before export
-        const int reopenResult = openMlv( GET_RECEIPT( m_lastClipBeforeExport )->fileName() );
+        const int reopenResult = openMlv( GET_RECEIPT( m_lastClipBeforeExport )->fileName(), GET_RECEIPT( m_lastClipBeforeExport ) );
         // A refused reopen applies nothing (ReceiptSafety would validate this receipt against the job's
         // clip): the sliders still hold the last job's settings, so no receipt is saved from them.
         // r4 (adversary ddda72d6 A3): any failed reopen (prep refusal, or a locked / vanished file) leaves the job's
@@ -33818,7 +34049,8 @@ void MainWindow::exportHandler( void )
             setSliders( GET_RECEIPT( m_lastClipBeforeExport ), false );
         }
         SET_ACTIVE_CLIP_IDX( m_lastClipBeforeExport );
-        if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( m_lastClipBeforeExport );
+        // r4 (adversary 7b5bdc50 A8): a stalled reopen was reported and is never retried
+        if( clipOpenAbortRetriesLater( reopenResult ) ) retryClipReopenAfterPrepAbort( m_lastClipBeforeExport );
         //Unblock GUI
         setEnabled( true );
         //Export is ready
@@ -45814,9 +46046,29 @@ void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forc
         if( budget.elapsed() >= rawlevels::kBudgetMs ) return false;
         return uncached( frame, buf );
     };
-    const rawlevels::Resolution resolution =
-        rawlevels::resolveReceiptRawLevels( receipt, m_pMlvObject, rawLevelsImportPolicy( forceRemeasure ), reader );
-    logInteractionEvent( QStringLiteral( "raw_levels.validate" ), rawlevels::formatRawLevelsFields( resolution ) );
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip-load worker already keyed this clip and read the sampled frames on its private
+    // object (the one now loaded) for the receipt the open was for. The real resolver replays them, one-shot; from the
+    // first frame the recording lacks it reads through the live reader above and computes the key live, as today.
+    std::shared_ptr<const clipload::Prefetch> prefetch;
+    if( m_clipLoadPrefetch && !forceRemeasure && m_clipLoadPrefetchObject == static_cast<const void *>( m_pMlvObject )
+     && m_clipLoadPrefetchGeneration == m_clipOpenGeneration )
+        prefetch = m_clipLoadPrefetch;
+    m_clipLoadPrefetch.reset();
+    m_clipLoadPrefetchObject = nullptr;
+    // r1 (adversary 0debdc36 A8): a recording of files that changed since the worker read them is not replayed.
+    // r4 (adversary 7b5bdc50 A5): the pathname metadata queries run on a detached thread that owns copies of the path and
+    // chunk count; this thread waits at most kStatFingerprintWaitMs.
+    // r5 (opus key3 r4 B1): a stat that did not answer (timeout, the stat-thread cap, no thread) defers the measure for this
+    // load instead of reading the key and frames here on the share that just failed to answer; offthread= names the reason.
+    // r10 (adversary d6f72f9e A11): the frame-admission budget restarts once the stat has settled, before the resolver's
+    // first key or frame read, so the stat's wait is never charged against the live resolve's 2000 ms budget.
+    mlvObject_t *const loadedClip = m_pMlvObject;
+    const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+        receipt, loadedClip, rawLevelsImportPolicy( forceRemeasure ), prefetch, reader,
+        [loadedClip]() { return rawlevels::clipKey( loadedClip ); }, clipload::kStatFingerprintWaitMs, clipload::StatSeams(),
+        [&budget]() { budget.restart(); } );
+    logInteractionEvent( QStringLiteral( "raw_levels.validate" ),
+                         rawlevels::formatRawLevelsFields( resolved.resolution ) + QStringLiteral( " offthread=%1" ).arg( resolved.offthread ) );
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.
@@ -46009,6 +46261,9 @@ void MainWindow::on_actionHelp_triggered()
 //"one of the most important features": creating batch MAPP files
 void MainWindow::on_actionCreateAllMappFilesNow_triggered()
 {
+    // r8 (adversary d6f72f9e A7): FileOpen requests stay held until this batch has finished with the session and its row
+    // indices (the loop pumps events between rows; a replayed session open would replace the model it still indexes)
+    const ClipOpenScope clipOpenScope( this );
     //Save current clip, to get back to this clip when ready
     int lastClip = SESSION_ACTIVE_CLIP_ROW;
     bool mapp = ui->actionCreateMappFiles->isChecked();
@@ -46028,7 +46283,8 @@ void MainWindow::on_actionCreateAllMappFilesNow_triggered()
     for( int i = 0; i < SESSION_CLIP_COUNT; i++ )
     {
         qApp->processEvents();
-        showFileInEditor( i );
+        // r8 (adversary d6f72f9e A8): an automatic open never contacts a file whose open stalled since the last success
+        if( !clipLoadStalledSinceLastOpen( GET_CLIP( i )->getPath() ) ) showFileInEditor( i );
         m_pStatusDialog->ui->progressBar->setValue( 100 * i / SESSION_CLIP_COUNT );
     }
 
@@ -46037,7 +46293,10 @@ void MainWindow::on_actionCreateAllMappFilesNow_triggered()
     m_pStatusDialog->ui->pushButtonAbort->setVisible( true );
 
     //Go back to where we started
-    showFileInEditor( lastClip );
+    // r8 (adversary d6f72f9e A7/A8): only a row the live session still has, and never a file whose open stalled since the
+    // last successful open (this restore is automatic; the stall was reported)
+    if( lastClip >= 0 && lastClip < SESSION_CLIP_COUNT && !clipLoadStalledSinceLastOpen( GET_CLIP( lastClip )->getPath() ) )
+        showFileInEditor( lastClip );
     ui->actionCreateMappFiles->setChecked( mapp );
 
     //Unblock GUI

@@ -81,6 +81,9 @@ struct Verdict
 using FrameReader = std::function<bool( uint32_t frame, uint16_t *buf )>;
 /* Milliseconds from any fixed origin. */
 using Clock = std::function<double()>;
+/* GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip key the resolver records and compares (clipKey( mlvObject ) when empty). Called
+ * where the resolver needs the key before a measurement (or a stamp check) and once more after the measurement. */
+using KeyProvider = std::function<QString()>;
 
 /* 16 / 4 / 1 for 10 / 12 / 14-bit, 1 otherwise. */
 int levelScale( int bpp );
@@ -103,6 +106,11 @@ struct Policy
     /* The GUI that queued an Auto-fix (version kForcePendingVersion) honours it even with "Validate on import" off; a batch
      * run with --no-raw-levels-validate does not (r1 pass 2 A12). */
     bool honourQueuedWhenDisabled = false;
+    /* GUI-CLIP-LOAD-IO-OFF-THREAD-1 r5: the GUI's bounded check of the clip's files got no answer, so a key or frame read
+     * would block the GUI thread on the same share. Every branch that would read (a measurement or a stamp check) is
+     * deferred, writing nothing: the saved levels, source, stamp and a queued Auto-fix stay for the next open. Batch never
+     * sets it. */
+    bool deferClipIo = false;
 };
 
 /* The ONE policy builder: the GUI (QSettings rawLevelsValidateOnImport) and batch (BatchContext::rawLevelsValidate, i.e.
@@ -148,6 +156,10 @@ bool clipIsValidatable( mlvObject_t *mlvObject );
 /* The clip identity a reusable stamp must match: "<file name>|<frames>|<w>x<h>" (adversary A7: a receipt carried to
  * another clip with the same header is re-measured; a Fast Open view with fewer frames is too). */
 QString clipKey( mlvObject_t *mlvObject );
+/* GUI-CLIP-LOAD-IO-OFF-THREAD-1 r6 (adversary 22a419ce A11): the same key, asking cancelled (empty = never) before every
+ * chunk query and every sampled payload read. A cancelled key is incomplete (its payload part reads "|h!"): the caller
+ * that cancelled it discards it. */
+QString clipKey( mlvObject_t *mlvObject, const std::function<bool()> &cancelled );
 /* r17 (adversary 25011b28 A11): how many clip keys were computed since the last reset (each one reads the sampled payload
  * extents of a clip on disk); tests prove the validation opt-out reads none. */
 int clipKeyCountForTesting();
@@ -180,7 +192,8 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                                     mlvObject_t *mlvObject,
                                     const Policy &policy,
                                     const FrameReader &reader = FrameReader(),
-                                    const Clock &clock = Clock() );
+                                    const Clock &clock = Clock(),
+                                    const KeyProvider &keyProvider = KeyProvider() );
 
 /* r2 (adversary a054d98f A9): a DEFAULT receipt is a template, and RAW levels are clip-local: the levels (-1 = header) and
  * every provenance field go back to a fresh receipt's (source 0 legacy, no stamp), so another clip's hand-set / auto

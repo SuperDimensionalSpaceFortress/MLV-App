@@ -6325,7 +6325,7 @@ TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
 
     // openMlv must pass loaded fileName into initCutInOut for receipt ownership verification
     // and seek based on the normalized spinBoxCutIn value rather than an unowned ACTIVE_RECEIPT.
-    const int openEditorAt = source.indexOf( QStringLiteral( "int MainWindow::openMlv( QString fileName )" ) );
+    const int openEditorAt = source.indexOf( QStringLiteral( "int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )" ) );
     ASSERT_TRUE( openEditorAt >= 0 );
     const int openEditorEnd = source.indexOf( QStringLiteral( "recordLoadedClipReceipt( fileName );" ), openEditorAt );
     ASSERT_TRUE( openEditorEnd > openEditorAt );
