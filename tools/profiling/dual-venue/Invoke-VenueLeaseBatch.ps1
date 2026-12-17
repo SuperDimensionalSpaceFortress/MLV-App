@@ -1579,7 +1579,33 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
-    $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r6 (adversary 086717ce A1 sibling): the lexical full path (no 8.3 expansion query on this caller after the bound is set); inline,
+    # because this body travels alone to the worker. r6 pass 9 (adversary fcb3fa75 A2): a process that compiled another revision of the type (no FullPath) keeps r5's
+    # GetFullPath instead of failing every spec read on a missing member. r8 (adversary b3929695 A1): without expanding an 8.3 name (a filesystem query outside the bound):
+    # each '~' is swapped for a private-use character the path does not hold and put back after (ConvertTo-VenueLexicalFullPath's rule, inline for the same reason).
+    # r11 (sol r10 B1 = key3 r10 H1): and on Windows a path that is not fully qualified is refused there (typed, fail closed), because GetFullPath would join it to the
+    # process directory and expand THAT directory's 8.3 names, which the swap cannot see (ConvertTo-VenueLexicalFullPath's rule and reason)
+    $full = try {
+        if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $null -ne [VenueLegSpecNative].GetMethod('FullPath')) { [VenueLegSpecNative]::FullPath($Path) }
+        elseif ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and -not [IO.Path]::IsPathFullyQualified($Path)) {
+            throw "STALE_TYPE_RELATIVE_PATH the path '$Path' is not fully qualified, and this process's VenueLegSpecNative (another revision, with no FullPath) cannot join it to the process directory without expanding that directory's 8.3 names (a filesystem query outside the bound); give a fully qualified path, or run in a new pwsh process"
+        }
+        elseif ($Path.IndexOf([char]'~') -lt 0) { [IO.Path]::GetFullPath($Path) }
+        else {
+            $ph = 0xE000; while ($ph -le 0xF8FF -and $Path.IndexOf([char]$ph) -ge 0) { $ph++ }
+            if ($ph -gt 0xF8FF) { throw "the path '$Path' cannot be made full without expanding its short names" }
+            [IO.Path]::GetFullPath($Path.Replace([char]'~', [char]$ph)).Replace([char]$ph, [char]'~')
+        }
+    } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
+    # r11 (adversary 35e62355 A2): a stale type (no FullPath) may lack Quiet, so its worker's FileStream would expand a '~' AFTER its bound check (an open started after the
+    # bound); a full path holding one is respelled behind \\?\ (UNC: \\?\UNC\; \\.\: \\?\ + the same rest), which .NET never expands (VenueLegSpecPreflight.psm1
+    # ConvertTo-VenueStaleReadSpelling's rule, inline because this body travels alone to the worker). r11 (adversary aa9ffbb9 A1): for EVERY type, because a worker
+    # that imports no module cannot tell an earlier revision WITH FullPath (whose Quiet passes \\.\ through) from the current one; the current type's own Quiet gives
+    # its FileStream exactly this spelling anyway, so for it nothing changes
+    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -and $full.IndexOf([char]'~') -ge 0 -and
+        -not $full.StartsWith('\\?\', [StringComparison]::Ordinal) -and -not $full.StartsWith('\??\', [StringComparison]::Ordinal)) {
+        $full = $(if ($full.StartsWith('\\.\', [StringComparison]::Ordinal)) { '\\?\' + $full.Substring(4) } elseif ($full.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full })
+    }
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
