@@ -1134,6 +1134,39 @@ class GeneratorTests(_GeneratorCase):
         self.assertEqual(generator.read_bytes(), base_text)
         self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "the session forwarded a result its child's other code produced")
         self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
+        # adversary pass-18 A1 on 64279fce, the same input: the other code wrote the requested job before the refusal. The child now writes to a staging path
+        # the session chose, and only a verified record moves it to -OutFile.
+        self.assertFalse(out.exists(), "adversary pass-18 A1: a changed generator wrote the requested job")
+
+    def test_the_isolated_session_reads_defaults_as_the_binder_does_and_a_child_that_cannot_start_is_refused_typed(self) -> None:
+        # adversary pass-18 on 64279fce, each case its finding's own input: A2, a default keyed by an ALIAS of the generator binds and must be refused; A3, a
+        # dictionary whose Disabled value is any true value (1) binds nothing and must not be refused; A5, a child that cannot start (the caller's location
+        # removed just before Process.Start, by a line-breakpoint action on that line) is a typed refusal, never an untyped throw.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
+        start_line = next(number for number, line in enumerate(GENERATOR.read_text(encoding="utf-8").splitlines(), 1)
+                          if "[System.Diagnostics.Process]::Start($childStart)" in line)
+        gone = self.tmp / "location-removed-before-start"
+        for label, pre, invoke, code in (
+                ("adversary-pass18-A2-alias", f"Set-Alias -Name rf -Value {_q(str(GENERATOR))}; $PSDefaultParameterValues['rf:Seconds'] = 45; ", "rf", "REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS"),
+                ("adversary-pass18-A3-disabled", "$PSDefaultParameterValues['*:Seconds'] = 45; $PSDefaultParameterValues['Disabled'] = 1; ", f"& {_q(str(GENERATOR))}", ""),
+                ("adversary-pass18-A5-unstartable", f"[void][IO.Directory]::CreateDirectory({_q(str(gone))}); Set-Location -LiteralPath {_q(str(gone))}; "
+                 f"$null = Set-PSBreakpoint -Script {_q(str(GENERATOR))} -Line {start_line} -Action {{ [IO.Directory]::Delete({_q(str(gone))}) }}; ",
+                 f"& {_q(str(GENERATOR))}", "REFERENCE_FRAME_GENERATOR_CHILD_UNSTARTABLE")):
+            with self.subTest(label=label):
+                out = self.tmp / f"defaults-{label}.job.ps1"
+                command = (f"{pre}$lines = @(try {{ {invoke} {call}{_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                           "Write-Output \"CODE=$LASTEXITCODE\"; $lines")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("THREW", proc.stdout, proc.stdout + proc.stderr)
+                if code:
+                    self.assertIn(f"RESULT=REFERENCE_FRAME_JOB_REFUSED CODE={code}", proc.stdout, proc.stdout + proc.stderr)
+                    self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout)
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, proc.stdout + proc.stderr)
+                    self.assertIn("$Seconds = 30", out.read_text(encoding="utf-8"), "a disabled default reached the job")
 
     def test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command(self) -> None:
         # r7, the class of adversary pass-15 A1 and pass-16 A1/A2: any command the generator looks up in the caller's session can be the caller's function, alias
