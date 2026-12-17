@@ -1403,9 +1403,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         end was taken after Wait(0). Structural row: the cap is a Stopwatch, and both native passes re-test the bound after the wait before taking the result."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
-        self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
-        # r8 (adversary b1654656 A4): the cap is judged by BoundLeftMs on the Stopwatch's elapsed ms (elapsedMs >= capMs), read in Judge
-        self.assertIn("BoundLeftMs(capMs, sw.ElapsedMilliseconds,", bound)
+        # r11 (adversary 89165ab9 A2): the cap counts on the monotonic Stopwatch timestamp, from the bound's start, derived from the SAME reading as the monotonic end
+        self.assertIn("readonly long startTs = System.Diagnostics.Stopwatch.GetTimestamp();", bound)
+        # r8 (adversary b1654656 A4): the cap is judged by BoundLeftMs on the elapsed ms (elapsedMs >= capMs), read in Judge
+        self.assertIn("BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow,", bound)
         self.assertIn("elapsedMs >= capMs", text[text.index("public static int BoundLeftMs("):text.index("sealed class Bound {")])
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         # r6 (adversary 3c75e363 A4): the re-test also answers which end stopped the read

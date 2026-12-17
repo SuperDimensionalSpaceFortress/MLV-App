@@ -157,7 +157,7 @@ public static class VenueLegSpecNative {
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5), plus (r4 pass 6 A2)
     // an optional absolute end on the monotonic clock, fixed by the caller
     sealed class Bound {
-        readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        readonly long startTs = System.Diagnostics.Stopwatch.GetTimestamp();   // r11 (89165ab9 A2): the cap counts from here on the same clock as monoEnd
         readonly long capMs; readonly long notAfter; readonly long monoEnd;
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
@@ -189,10 +189,13 @@ public static class VenueLegSpecNative {
             // judge descheduled after an early monotonic reading answered live past the monotonic end). A bound judged over whose wall end had not passed at the
             // early wall reading re-reads the wall clock for its LABEL only (48f3d56a A5: a pause between the readings that the wall end passed is labelled the
             // wall end's); a wall end once seen is never unseen (ea5dccb5 A1).
+            // r11 (adversary 89165ab9 A2): ONE monotonic reading serves the cap and the absolute monotonic end: the cap's elapsed time is derived from the same
+            // timestamp (two readings let a judge descheduled between them judge the cap on the older one and answer OK past it)
             long wallNow = DateTime.UtcNow.Ticks;
-            long elapsedNow = sw.ElapsedMilliseconds;
             PauseBetweenJudgeSamples();
-            int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, out wall);
+            long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
+            long elapsedNow = (long)Math.Floor((monoNow - startTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
             if (left <= 0 && !wall) { wall = Past(notAfter); }
             return left;
         }
