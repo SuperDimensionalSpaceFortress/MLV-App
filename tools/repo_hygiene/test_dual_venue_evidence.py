@@ -8831,6 +8831,148 @@ exit 0
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 self.assertIn(usage + "DVE_BACKEND_INVALID ", proc.stderr, proc.stderr)
 
+    # r9 (adversary 851a3c12 A1-A7, 6bd99af6 A2 and A6): each row below is RED on 851a3c12a.
+    R9_CLOCK = "    $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+    R9_PUBLISHED = "                Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking\n"
+
+    def test_legset_planner_r9_a1_a4_the_native_read_counts_the_cap_from_the_callers_clock_start_sweep(self) -> None:
+        """RED on 851a3c12a (adversary 851a3c12 A1: the loader projected its cap onto the WALL clock and handed the native reader a relative allowance that the reader
+        counted on a fresh stopwatch, so a pause plus a wall step back carried the open past the cap; A4: the last wait slice was computed before a pause and entered
+        after it). The native reader now takes the caller's clock START (a Stopwatch timestamp) and the cap counted from it, so the bound is one fixed monotonic instant
+        whenever the reader is entered, and that cap is also a timer armed at entry that ends any wait there. Sweep: the clock already ran e ms of a 600 ms cap, e from 0
+        to 800 ms in 50 ms steps (17 points), against a host that answers after 2 s and one that answers at once: the held host is TIMEOUT, back within (600 - e) + 120 ms
+        (at once when e >= 600); the prompt host is OK while e <= 400 and TIMEOUT once e >= 600. The loader hands the reader its clock start and projects no cap onto
+        the wall."""
+        host = str(DV / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  "& (Get-Module VenueLegSpecPreflight) { Initialize-VenueLegSpecNative }\n"
+                  f"$p = '{host}'\n"
+                  "$rows = foreach ($e in 0..16) { $ms = $e * 50; foreach ($d in 2000, 0) {\n"
+                  "  $start = [Diagnostics.Stopwatch]::GetTimestamp() - [long]($ms * [Diagnostics.Stopwatch]::Frequency / 1000)\n"
+                  "  $b = $null; $er = $null; $id = $null; $t = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "  $rc = [VenueLegSpecNative]::ReadWithinFrom($p, $d, $start, [long]600, [long]0, [ref]$b, [ref]$er, [ref]$id)\n"
+                  "  [ordered]@{ e = $ms; d = $d; rc = $rc; took = $t.Elapsed.TotalMilliseconds } } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("[")]
+        rows = json.loads(lines[-1]) if lines else []
+        self.assertEqual(len(rows), 34, proc.stdout + proc.stderr)
+        for row in rows:
+            with self.subTest(e=row["e"], d=row["d"]):
+                if row["d"] == 2000 or row["e"] >= 600:
+                    self.assertEqual(row["rc"], 2, row)
+                    self.assertLess(float(row["took"]), max(0.0, 600.0 - row["e"]) + 120.0, row)
+                elif row["e"] <= 400:
+                    self.assertEqual(row["rc"], 0, row)
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = text[text.index(f"function {self.R8_HOST_LOADER} {{"):]
+        body = body[:body.index("\nfunction ", 1)]
+        code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("-StartTimestamp", code)
+        self.assertNotIn("AddMilliseconds($capMs)", code)
+
+    def test_legset_planner_r9_a2_the_loader_names_the_end_that_came_first_on_its_own_clock(self) -> None:
+        """RED on 851a3c12a (adversary 851a3c12 A2: the reserved end's place on the loader's clock came from a wall sample taken AFTER the clock started, so a pause between
+        the two moved the end earlier by the pause, and a look that then saw both ends named DEADLINE though the cap came first). The copy pauses 300 ms right after the
+        loader's clock starts; cap 1 s, the reserved end about 1.15 s after the call, host held 3 s: TIMEOUT (the cap, at 1 s on the clock, came first)."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R9_CLOCK, self.R9_CLOCK + "    if ($env:R9_A2_PAUSE) { [Threading.Thread]::Sleep(300) }\n")])
+        os.environ["R9_A2_PAUSE"] = "1"
+        try:
+            got = self.run_host_loader(dv, "-CapSec 1 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(3.15)) -DelayMs 3000")
+        finally:
+            os.environ.pop("R9_A2_PAUSE", None)
+        self.assertEqual(got.get("state"), "TIMEOUT", got)
+        self.assertTrue(str(got.get("refusal", "")).startswith("DVE_LEGSET_READ_TIMEOUT "), got)
+        self.assertFalse(got.get("installed"), got)
+
+    def test_legset_planner_r9_a3_a_publication_that_ends_past_an_end_is_taken_back(self) -> None:
+        """RED on 851a3c12a (adversary 851a3c12 A3: a GLOBAL publication that finished after an end was refused, TIMEOUT, but the published host was left in the session).
+        The copy pauses 1.5 s right after the publication; cap 1 s: TIMEOUT, and no host command is left published."""
+        dv = self.mutated_runner([("VenueLegSpecPreflight.psm1", self.R9_PUBLISHED, self.R9_PUBLISHED + "                [Threading.Thread]::Sleep(1500)\n")])
+        got = self.run_host_loader(dv, "-CapSec 1 -NotAfterUtc $null -DelayMs 0")
+        self.assertEqual(got.get("state"), "TIMEOUT", got)
+        self.assertFalse(got.get("installed"), got)
+        got = self.run_host_loader(self.mutated_runner([]), "-CapSec 30 -NotAfterUtc $null -DelayMs 0")
+        self.assertEqual((got.get("state"), got.get("installed")), ("LOADED", True), got)
+
+    def test_legset_planner_r9_a5_the_standalone_sets_loader_module_that_cannot_be_read_is_typed(self) -> None:
+        """RED on 851a3c12a (adversary 851a3c12 A5 = 6bd99af6 A2: the standalone set route's import of VenueLegSpecPreflight.psm1 threw its raw import error when that
+        file was held). Held without sharing: the set answers the typed DVE_LEGSET_UNREADABLE naming the loader module, and plans nothing."""
+        dv = self.mutated_runner([])
+        with self.held_without_sharing(dv / "VenueLegSpecPreflight.psm1"):
+            proc = run_pwsh(["-File", str(dv / "Invoke-VenueLeg.ps1"), "-LegSet", "display-matrix", "-PlanOnly", "-Backend", "cpu"], timeout=180)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn("DVE_LEGSET=", proc.stdout)
+        err = proc.stderr + proc.stdout
+        self.assertIn("DVE_LEGSET_UNREADABLE ", err, err)
+        self.assertIn("VenueLegSpecPreflight.psm1", err[err.find("DVE_LEGSET_UNREADABLE "):], err)
+
+    def test_legset_planner_r9_a6_the_planner_never_autoloads_a_host_module(self) -> None:
+        """RED on 851a3c12a (adversary 851a3c12 A6: the module-qualified host call let ordinary module auto-loading import a discoverable DvLegSetPlanHost before the
+        gate's recheck, so a stalled module open held the plan). No host is loaded; a copy whose load takes 4 s is on PSModulePath; cap 1 s: the plan answers the typed
+        DVE_LEGSET_UNREADABLE (no host loaded) within 2.5 s and no module is loaded."""
+        dv = self.mutated_runner([])
+        mods = self.tmp / "r9-a6-modules" / "DvLegSetPlanHost"
+        mods.mkdir(parents=True, exist_ok=True)
+        text = (dv / "DvLegSetPlanHost.psm1").read_text(encoding="utf-8")
+        anchor = "param([string]$HostFile = '')\n"
+        self.assertEqual(text.count(anchor), 1)
+        (mods / "DvLegSetPlanHost.psm1").write_text(text.replace(anchor, anchor + "[Threading.Thread]::Sleep(4000)\n"), encoding="utf-8")
+        modroot = str(mods.parent).replace("'", "''")
+        script = (f"$env:PSModulePath = '{modroot}' + [IO.Path]::PathSeparator + $env:PSModulePath\n"
+                  f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  f"$m = try {{ 'planned ' + @((Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -ReadCapSec 1).plan).Count }} catch {{ [string]$_.Exception.Message }}\n"
+                  "$ms = $sw.ElapsedMilliseconds; $n = (Get-DvLegSetPlanAbandonedCount)\n"
+                  "[ordered]@{ msg = $m; ms = $ms; abandoned = $n; loaded = @(Get-Module DvLegSetPlanHost).Count; ms2 = $sw.ElapsedMilliseconds } | ConvertTo-Json -Compress\n"
+                  "[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertTrue(str(got.get("msg", "")).startswith("DVE_LEGSET_UNREADABLE "), proc.stdout + proc.stderr)
+        self.assertLess(int(got.get("ms2", 99999)), 2500, got)
+        self.assertEqual(got.get("loaded"), 0, got)
+
+    def test_legset_planner_r9_a7_a_caller_clock_stopped_after_the_gate_never_freezes_the_cap(self) -> None:
+        """RED on 851a3c12a (adversary 851a3c12 A7: the gate kept the caller's MUTABLE stopwatch, so a caller that stopped it 100 ms after the gate adopted it froze the cap,
+        and the delayed reads went on to a plan long after the real 0.5 s cap). The clock is stopped 100 ms in; cap 0.5 s, each read held 2 s: DVE_LEGSET_READ_TIMEOUT
+        within 1.5 s."""
+        dv = self.mutated_runner([])
+        script = (host_preload(dv) + f"Import-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                  "Add-Type -TypeDefinition 'public static class R9ClockStopper { public static void StopAfter(System.Diagnostics.Stopwatch sw, int ms) { "
+                  "System.Threading.Tasks.Task.Delay(ms).ContinueWith(t => sw.Stop()); } }'\n"
+                  "$clk = [Diagnostics.Stopwatch]::StartNew(); [R9ClockStopper]::StopAfter($clk, 100); $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{dv / 'legsets' / 'display-matrix.json'}' -Backend cpu -NotAfterUtc $null -ReadCapSec 0.5 -CapClock $clk -ReadDelayMs 2000 -TestSeam $null; $m = 'planned' }} catch {{ $m = [string]$_.Exception.Message }}\n"
+                  "[ordered]@{ msg = $m; ms = $sw.ElapsedMilliseconds; stopped = -not $clk.IsRunning } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=180)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertTrue(got.get("stopped"), proc.stdout + proc.stderr)
+        self.assertTrue(str(got.get("msg", "")).startswith("DVE_LEGSET_READ_TIMEOUT "), got)
+        self.assertLess(int(got.get("ms", 99999)), 1500, got)
+
+    def test_legset_planner_r9_6bd99af6_a6_a_worker_step_takes_no_lock_the_waiter_could_wait_on(self) -> None:
+        """RED on 851a3c12a (adversary 6bd99af6 A6: the worker wrote the step it was starting into the SYNCHRONIZED gate table, whose setter takes the table's lock, so a
+        worker suspended inside that setter blocked every waiter write behind it). Another thread holds the table's SyncRoot; the worker's step check answers at once and
+        the gate's refusal still names that step. No worker-side gate function writes into the table."""
+        script = (f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  "& (Get-Module DualVenueRunner) { $g = New-DvLegSetPlanGate -NotAfterUtc $null -CapSec 60 -LegSetPath 'x' -Seam @{}\n"
+                  "  $holder = [powershell]::Create(); [void]$holder.AddScript('param($l) [Threading.Monitor]::Enter($l); [Threading.Thread]::Sleep(20000)').AddArgument($g.SyncRoot)\n"
+                  "  $h = $holder.BeginInvoke(); [Threading.Thread]::Sleep(1000)\n"
+                  "  $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "  Assert-DvLegSetPlanGate -Gate $g -Step 'the read of r9-step' -StepId 'set-read'\n"
+                  "  $ms = $sw.ElapsedMilliseconds; Close-DvLegSetPlanGate -Gate $g -Reason 'TIMEOUT'; $line = Get-DvLegSetPlanGateRefusal -Gate $g\n"
+                  "  [ordered]@{ ms = $ms; line = $line } | ConvertTo-Json -Compress }\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertLess(int(got.get("ms", 99999)), 1000, proc.stdout + proc.stderr)
+        self.assertIn("the read of r9-step", str(got.get("line", "")), got)
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        body = text[text.index("function Assert-DvLegSetPlanGate {"):]
+        body = body[:body.index("\nfunction ", 1)]
+        code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIsNone(re.search(r"\$Gate\['[A-Za-z]+'\]\s*=[^=]", code), "the worker's step check writes into the synchronized gate table")
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
