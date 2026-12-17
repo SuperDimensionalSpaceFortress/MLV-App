@@ -125,12 +125,13 @@ function Enter-BuildPackageLock {
         $suffix.Insert(0, [IO.Path]::GetFileName($cur))
         $cur = $parent
     }
-    if ($cur -and (Test-Path -LiteralPath $cur)) {
-        if (-not ('MLVBuildReleaseFinalPath' -as [type])) {
-            Add-Type -TypeDefinition @"
+    if (-not ('MLVBuildReleaseFinalPath' -as [type])) {
+        Add-Type -TypeDefinition @"
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 public static class MLVBuildReleaseFinalPath {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
@@ -155,9 +156,26 @@ public static class MLVBuildReleaseFinalPath {
             return s;
         } finally { CloseHandle(h); }
     }
+    public static FileStream TryOpenLockFile(string path, int timeoutMs, out bool timedOut) {
+        timedOut = false;
+        var task = Task.Run(() => File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None));
+        if (!task.Wait(Math.Max(1, timeoutMs))) {
+            timedOut = true;
+            task.ContinueWith(t => {
+                if (t.Status == TaskStatus.RanToCompletion && t.Result != null) {
+                    try { t.Result.Dispose(); } catch {}
+                } else if (t.IsFaulted) {
+                    var _ = t.Exception;
+                }
+            });
+            return null;
+        }
+        return task.GetAwaiter().GetResult();
+    }
 }
 "@
-        }
+    }
+    if ($cur -and (Test-Path -LiteralPath $cur)) {
         $final = [MLVBuildReleaseFinalPath]::Resolve($cur)
         if ($final) {
             $cur = $final.TrimEnd('\', '/')
@@ -189,30 +207,25 @@ public static class MLVBuildReleaseFinalPath {
     while ($true) {
         $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
         if ($remMs -le 0) { break }
-        $openTask = [System.Threading.Tasks.Task]::Run([Func[IO.FileStream]]{
-            [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        })
-        $completed = $false
+        $timedOut = $false
+        $candidate = $null
         try {
-            $completed = $openTask.Wait([Math]::Max(1, $remMs))
-        } catch [System.AggregateException] {
-            if ($openTask.Exception.InnerException -is [IO.IOException]) {
+            $candidate = [MLVBuildReleaseFinalPath]::TryOpenLockFile($lockPath, $remMs, [ref]$timedOut)
+        } catch [System.Management.Automation.MethodInvocationException] {
+            if ($_.Exception.InnerException -is [IO.IOException]) {
                 $remAfter = [int]($budgetMs - $sw.ElapsedMilliseconds)
                 if ($remAfter -le 0) { break }
                 Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
                 continue
             }
-            throw $openTask.Exception.InnerException
+            throw $_.Exception.InnerException
+        } catch [IO.IOException] {
+            $remAfter = [int]($budgetMs - $sw.ElapsedMilliseconds)
+            if ($remAfter -le 0) { break }
+            Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
+            continue
         }
-        if (-not $completed) {
-            $null = $openTask.ContinueWith([Action[System.Threading.Tasks.Task[IO.FileStream]]]{
-                param($t)
-                if ($t.Status -eq 'RanToCompletion' -and $null -ne $t.Result) { try { $t.Result.Dispose() } catch {} }
-                elseif ($t.IsFaulted) { $null = $t.Exception }
-            })
-            break
-        }
-        $candidate = $openTask.Result
+        if ($timedOut -or $null -eq $candidate) { break }
         if ($sw.ElapsedMilliseconds -ge $budgetMs) {
             try { $candidate.Dispose() } catch {}
             break

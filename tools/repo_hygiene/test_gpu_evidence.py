@@ -1783,9 +1783,18 @@ Add-Content "$PSScriptRoot/calls" $Id
                     gate.check_modules(pv_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), row)
 
             import unittest.mock as _mock
-            with _mock.patch.object(gate, 'publish') as mock_pub:
+            with _mock.patch.object(gate, 'publish') as mock_pub, \
+                 _mock.patch.object(gate, 'build_identity', return_value=dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)), \
+                 _mock.patch.object(gate, 'fixture'), \
+                 _mock.patch.object(gate, 'verify_export', return_value={'ok': True}):
                 adm_dir = root / 'adm' / SHA / 'ultra-magnus' / '1'
                 adm_dir.mkdir(parents=True)
-                (adm_dir / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
-                gate.decision(plan, adm_dir, read_only=True)
+                exp_plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['export'])
+                (adm_dir / 'request.json').write_text(json.dumps(exp_plan), encoding='utf-8')
+                (adm_dir / 'result.json').write_text(json.dumps(dict(exp_plan, status='measured', running=False, exe=HEX, dll=HEX)), encoding='utf-8')
+                (adm_dir / 'binding.json').write_text(json.dumps(dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX, long=dict(a=1))), encoding='utf-8')
+                (adm_dir / 'long.log').write_text('ok', encoding='utf-8')
+                self.assertEqual(gate.decision(exp_plan, adm_dir, read_only=True), ('verified', 'all requested checks passed'))
                 mock_pub.assert_not_called()
+                self.assertEqual(gate.decision(exp_plan, adm_dir, read_only=False), ('verified', 'all requested checks passed'))
+                mock_pub.assert_called_once()

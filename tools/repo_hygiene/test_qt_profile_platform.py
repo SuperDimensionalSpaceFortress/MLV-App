@@ -107,3 +107,15 @@ $manifest = @{ deploy = $deploy }
                 subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_root), str(real_root)],
                                capture_output=True, check=True)
                 self.assertEqual(os.path.realpath(junc_root / "pkg"), os.path.realpath(real_root / "pkg"))
+                lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
+                probe_ps1 = Path(tmp) / "lock_probe.ps1"
+                probe_ps1.write_text(
+                    lock_src + "\n"
+                    "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                    "if (-not $l.held) { throw 'lock not held' }\n"
+                    "Exit-BuildPackageLock -LockState $l\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["pwsh", "-NoProfile", "-File", str(probe_ps1)],
+                               env=dict(os.environ, LOCK_DEST=str(junc_root / "pkg")),
+                               capture_output=True, check=True, timeout=20)
