@@ -3578,10 +3578,14 @@ function Complete-HeavySlotCli {
         Stop-HeavySlotCli -Call $Call
         return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = $Call.why }
     }
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (advisory A2 of BACHELOR-LEASE-RENEW-MARGIN-1 r6 pass 13): the bound is measured on the monotonic clock
+    # (Get-AgentMonotonicSec), never on Get-Date: a wall step (NTP, a manual set, a DST-sensitive local time) used to stretch the wait far past
+    # TimeoutSec (step back) or kill a healthy call early (step forward). The call is killed at the first poll whose monotonic elapsed time reaches
+    # TimeoutSec, so never later than TimeoutSec plus one poll and one heartbeat.
     try {
-        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        $waitStartMono = Get-AgentMonotonicSec
         while (-not $Call.proc.WaitForExit(1000)) {
-            if ((Get-Date) -ge $deadline) {
+            if (((Get-AgentMonotonicSec) - $waitStartMono) -ge $TimeoutSec) {
                 Stop-HeavySlotCli -Call $Call
                 return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = "did not return within $TimeoutSec s" }
             }
