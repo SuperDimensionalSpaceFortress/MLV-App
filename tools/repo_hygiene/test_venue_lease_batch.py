@@ -12757,6 +12757,63 @@ class VanishedNameZoneTests(unittest.TestCase):
               f"$null = New-Item -ItemType Junction -Path '{psq(quiet)}' -Target '{psq(b)}'")
         self._assert_unresolved(self._run("identity", None, pre=self._on_first("identity", "*\\T", ps)))
 
+    # ---- r6 (adversary a4040282 A1, A2)
+
+    def _case_sensitive_sheets(self) -> Path:
+        # a -SheetCopyDir whose folder is case-sensitive (NTFS per-directory flag), holding two ordinary owned folders whose names differ only by case
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        made = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(sheets), "enable"], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest(f"no per-directory case sensitivity on this host: {made.stdout} {made.stderr}")
+        (sheets / "sheet-Review-bachelor-cpu-baseline.png").mkdir()
+        (sheets / "sheet-review-bachelor-cpu-baseline.png").mkdir()
+        self.assertEqual(len([p for p in sheets.iterdir() if p.is_dir()]), 2)
+        return sheets
+
+    def _sheets_pre(self, sheets: Path) -> str:
+        return (f"$script:SheetCopyDirPath = '{psq(sheets)}'\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:SheetCopyDirOutputLeafPatterns' }, $true).Extent.Text))\n")
+
+    def test_r6_a1_two_owned_folders_whose_names_differ_only_by_case_are_each_their_own_folder(self) -> None:
+        # r6 (adversary a4040282 A1): in a case-sensitive -SheetCopyDir, sheet-Review-...png and sheet-review-...png are two ordinary owned folders, both left in place. The
+        # walked identities were kept in a case-insensitive hashtable, so the second name's identity overwrote the first's and the first folder read as "no longer the folder
+        # that was listed": OUTPUT_ZONE_UNRESOLVED for an unrelated input. Each name is its own key (ordinal): clear. RED on a4040282.
+        sheets = self._case_sensitive_sheets()
+        self._assert_skipped(self._run("identity", None, pre=self._sheets_pre(sheets)))
+
+    def test_r6_a1_sibling_an_alias_in_the_lower_case_folder_is_the_alias_answer(self) -> None:
+        # the same two folders, the lower-case one holding a hard link of the input: the scan of each folder is listed with that folder's own identity, and the answer is the
+        # alias (a runner output), never OUTPUT_ZONE_UNRESOLVED. RED on a4040282 (the first folder's recheck threw before any alias was found).
+        sheets = self._case_sensitive_sheets()
+        os.link(self.spec, sheets / "sheet-review-bachelor-cpu-baseline.png" / "alias.json")
+        got = self._run("identity", None, pre=self._sheets_pre(sheets))
+        self.assertTrue(got["why"], got)
+        self.assertFalse(got["unresolved"], f"an alias in one of two case-variant owned folders must be the alias answer: {got}")
+
+    def test_r6_a2_an_owned_folder_deleted_with_its_nested_link_and_target_is_skipped(self) -> None:
+        # r6 (adversary a4040282 A2): a one-name input. quiet (an ordinary owned folder, which may vanish) holds retired, a junction to retired-cache. After the owned-folder
+        # identity check and right before retired-cache's identity read, retired, retired-cache and quiet are all deleted. The nested link's scope KEPT the walk's top, so a
+        # quiet deleted was a required location lost: OUTPUT_ZONE_UNRESOLVED. The walk's top may vanish as its walk allowed (only another folder there is lost): skipped.
+        # RED on a4040282.
+        (self.case / "spec-second-name.json").unlink()
+        quiet = self.run_dir / "quiet"
+        cache = self.case / "retired-cache"
+        self._junction(quiet / "retired", cache)
+        ps = (f"[IO.Directory]::Delete('{psq(quiet / 'retired')}'); [IO.Directory]::Delete('{psq(cache)}'); [IO.Directory]::Delete('{psq(quiet)}', $true)")
+        self._assert_skipped(self._run("identity", None, pre=self._on_first("identity", "*\\retired-cache", ps)))
+        self.assertFalse(quiet.exists())
+
+    def test_r6_a2_contrast_an_owned_folder_replaced_before_a_nested_link_target_check_still_refuses(self) -> None:
+        # the same, but quiet is moved aside and an EMPTY folder put at its name: the walk's top is another folder now, a location lost: OUTPUT_ZONE_UNRESOLVED (fail closed)
+        (self.case / "spec-second-name.json").unlink()
+        quiet = self.run_dir / "quiet"
+        cache = self.case / "retired-cache"
+        self._junction(quiet / "retired", cache)
+        ps = (f"[IO.Directory]::Delete('{psq(quiet / 'retired')}'); [IO.Directory]::Delete('{psq(cache)}'); "
+              f"[IO.Directory]::Move('{psq(quiet)}', '{psq(self.case / 'quiet-aside')}'); $null = [IO.Directory]::CreateDirectory('{psq(quiet)}')")
+        self._assert_unresolved(self._run("identity", None, pre=self._on_first("identity", "*\\retired-cache", ps)))
+
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
     def test_contrast_dangling_runner_owned_link_still_refuses(self) -> None:
