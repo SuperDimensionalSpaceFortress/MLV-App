@@ -383,6 +383,30 @@ class NegativeControlTests(unittest.TestCase):
                 gpm.load_session(path)
             self.assertEqual(ctx.exception.code, "BAD_EVIDENCE")
 
+    # GPU-PREVIEW-PRESENTATION-RUNTIME-1 r13 pass 1 (adversary 9d02f706 A3): a second end record after the real one,
+    # whose counters declare a processing readback, was skipped (the first end had closed the phase) and the
+    # no-readback cell was proven from the first end's zero counters
+    def test_a_record_after_the_end_record_is_refused(self):
+        late_end = {"kind": "end", "processing_readbacks": 1, "capture_readbacks": 0}
+        world = good_world()
+        n = find(world, "noreadback-s2.jsonl")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / n.name
+            path.write_text(n.text() + json.dumps(dict(late_end, seq=len(n.events) + 1)) + "\n")
+            with self.assertRaises(gpm.Refusal) as ctx:
+                gpm.load_session(path)
+            self.assertEqual(ctx.exception.code, "BAD_EVIDENCE")
+        # the same through assemble (parsed sessions): no record may follow an end, and no phase may open after one
+        for extra in (late_end, {"kind": "phase", "phase": "cold"}):
+            with self.subTest(extra=extra["kind"]):
+                world = good_world()
+                n = find(world, "noreadback-s2.jsonl")
+                n.events.append(dict(extra))
+                renumber(n)
+                rows, refusals = assemble(world)
+                self.assertTrue(any(r["code"] == "BAD_EVIDENCE" for r in refusals), refusals)
+                self.assertNotIn((2, "no-readback"), {(r["scale"], r["mode"]) for r in rows})
+
     def test_unknown_record_kind(self):
         world = good_world()
         m = find(world, "main-s1.jsonl")
@@ -638,6 +662,54 @@ class CommandLineTests(unittest.TestCase):
             (tmp / "b.bin").write_bytes(CLIP_B_BYTES + b"x")   # content no longer the consented bytes
             self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json"), FOOTAGE_TABLE), 1)
             self.assertFalse((tmp / "o.json").exists())
+
+    # GPU-PREVIEW-PRESENTATION-RUNTIME-1 r13 pass 1 (adversary 9d02f706 A7): wrong-shaped JSON (an array where an object
+    # is read) escaped main as AttributeError/TypeError with a traceback and no typed refusal
+    def test_wrong_shaped_json_is_a_typed_refusal(self):
+        import contextlib
+        import io
+
+        def first_line_array(req, ev):
+            p = ev / "noreadback-s2.jsonl"
+            lines = p.read_text().splitlines()
+            p.write_text("\n".join(["[]"] + lines[1:]) + "\n")
+
+        def record_array(req, ev):
+            p = ev / "noreadback-s2.jsonl"
+            lines = p.read_text().splitlines()
+            p.write_text("\n".join(lines[:2] + ["[1]"] + lines[2:]) + "\n")
+
+        def present_field(field, value):
+            def mutate(req, ev):
+                p = ev / "main-s2.jsonl"
+                events = [json.loads(ln) for ln in p.read_text().splitlines()]
+                at = next(i for i, e in enumerate(events) if e.get("kind") == "present")
+                events[at][field] = value
+                p.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+            return mutate
+
+        def clips_array(req, ev):
+            p = ev / "main-s2.jsonl"
+            events = [json.loads(ln) for ln in p.read_text().splitlines()]
+            events[0]["clips"] = {"A": [], "B": B}
+            p.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+
+        def binding_array(req, ev):
+            (req / "binding.json").write_text("[]")
+
+        cases = {"first line []": first_line_array, "record [1]": record_array,
+                 "digest [1]": present_field("digest", [1]), "backend []": present_field("backend", []),
+                 "clips.A []": clips_array, "binding []": binding_array}
+        for name, mutate in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as t:
+                tmp = Path(t)
+                req, ev = self.setup_request(tmp)
+                mutate(req, ev)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json"), FOOTAGE_TABLE), 1)
+                self.assertIn("REFUSED ", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
 
     def test_missing_part_never_prints_its_path(self):
         import contextlib

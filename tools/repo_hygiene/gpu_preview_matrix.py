@@ -201,10 +201,16 @@ def load_session(path: Path) -> dict:
             events.append(json.loads(ln))
         except json.JSONDecodeError as exc:
             raise Refusal("BAD_EVIDENCE", f"{path.name}:{n + 1} {exc.msg}") from None
+        # r13 pass 1 (adversary 9d02f706 A7): every record is an object
+        refuse(isinstance(events[-1], dict), "BAD_EVIDENCE", f"{path.name}:{n + 1} is not a JSON object")
     head = events[0]
     refuse(head.get("schema") == SCHEMA and head.get("kind") == "session", "BAD_EVIDENCE",
            f"{path.name} does not start with a {SCHEMA} session record")
     refuse(events[-1].get("kind") == "end", "BAD_EVIDENCE", f"{path.name} has no end record (truncated session)")
+    # r13 pass 1 (adversary 9d02f706 A3): the end record is the one terminal record; a second one (whose counters would
+    # be skipped) is refused
+    ends = sum(1 for ev in events if ev.get("kind") == "end")
+    refuse(ends == 1, "BAD_EVIDENCE", f"{path.name} has {ends} end records")
     return {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "head": head,
             "events": events[1:]}
 
@@ -238,7 +244,11 @@ def _phases(session: dict) -> list[dict]:
     last_seq, last_serial = -1, 0
     current = None
     loaded: str | None = None
+    ended = False
     for ev in session["events"]:
+        refuse(isinstance(ev, dict), "BAD_EVIDENCE", f"{session['name']} has a record that is not a JSON object")
+        # r13 pass 1 (adversary 9d02f706 A3): nothing follows the end record (no second end, no fresh phase)
+        refuse(not ended, "BAD_EVIDENCE", f"{session['name']} has a record after its end record")
         kind = ev.get("kind")
         refuse(kind in EVENT_KINDS, "BAD_EVIDENCE", f"{session['name']} unknown record kind {kind!r}")
         seq = _int(ev.get("seq"), "BAD_EVIDENCE", f"{session['name']} seq")
@@ -261,6 +271,7 @@ def _phases(session: dict) -> list[dict]:
             if current is not None:
                 current["end"] = ev
             current = None
+            ended = True
             continue
         if kind == "present":
             serial = _int(ev.get("serial"), "BAD_EVIDENCE", "serial")
@@ -518,6 +529,9 @@ def run(args, footage_table=None) -> int:
     refuse(binding_path.is_file(), "UNBOUND_BINARY", "request has no binding.json (run gpu_evidence.py --bind first)")
     binding = json.loads(binding_path.read_text(encoding="utf-8"))
     plan = json.loads((request / "request.json").read_text(encoding="utf-8"))
+    # r13 pass 1 (adversary 9d02f706 A7): both are objects
+    refuse(isinstance(binding, dict) and isinstance(plan, dict), "BAD_EVIDENCE",
+           "binding.json and request.json must each be a JSON object")
     host = plan["host"]
     refuse(host in HOSTS and binding.get("host") == host and binding.get("source") == plan["source"], "WRONG_HOST",
            "binding and request disagree")
@@ -571,6 +585,12 @@ def main(argv=None, footage_table=None) -> int:
         return 1
     except (KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
         print(f"REFUSED INPUT: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    except (AttributeError, TypeError, IndexError, ValueError) as exc:
+        # r13 pass 1 (adversary 9d02f706 A7): a wrong-shaped field the checks above did not type (an array where an
+        # object or a string is read, an unhashable value) is a typed refusal, never a traceback; the message names
+        # only the exception type, since its text can quote evidence values
+        print(f"REFUSED BAD_EVIDENCE: wrong-shaped input ({type(exc).__name__})", file=sys.stderr)
         return 1
 
 

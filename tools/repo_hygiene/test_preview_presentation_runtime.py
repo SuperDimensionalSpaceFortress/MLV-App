@@ -383,9 +383,10 @@ def _answer_wait_reasons(main: str, deadline: str) -> list[str]:
     """r13 (r12 OPEN, class PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the session end waited for the backend-info answer
     with std::future::wait_until on its steady deadline, which MinGW libstdc++ (no futex, no pthread_cond_clockwait) runs
     on the wall clock, so a clock set back 60 s held the GUI thread 60 s past the 500 ms bound. The only wait is now
-    preview_evidence::waitBackendInfoAnswer (the steady poll plus the worker's after-publication stamp), the worker
-    publishes through a release store of an atomic flag and stamps after it, and only a publication by the deadline is
-    ready. Returns what is missing; [] when it holds."""
+    preview_evidence::waitBackendInfoAnswer (the steady poll, then the read's own stamp for an answer seen late), the
+    worker writes its answer and stamp and then publishes through a release store of an atomic flag, and only an answer
+    whose read was stamped by the deadline is ready (r13 pass 1 A2: never an after-publication stamp, which refused a
+    timely read whose worker was descheduled before stamping). Returns what is missing; [] when it holds."""
     reasons = []
     finish = _strip_comments(_function_body(main, "bool MainWindow::finishPreviewEvidenceSession("))
     flat = " ".join(finish.split())
@@ -396,24 +397,23 @@ def _answer_wait_reasons(main: str, deadline: str) -> list[str]:
     calls = len(re.findall(r"\bpreview_evidence::waitBackendInfoAnswer\s*\(", finish))
     if calls != 1:
         reasons.append(f"{calls} waitBackendInfoAnswer calls in the session end")
-    if ("[&answer]() { return answer->finished.load( std::memory_order_acquire ); }, answer->published, "
-            "backendInfoDeadline )") not in flat:
-        reasons.append("the wait does not peek the acquire-loaded finished flag, with the stamp, on the session deadline")
-    for decl in ("std::atomic<bool> finished{ false };", "steady_poll::PublishStamp published;"):
-        if decl not in flat:
-            reasons.append(f"no {decl}")
+    if ("[&answer]() { return answer->finished.load( std::memory_order_acquire ); }, [&answer]() { return "
+            "std::chrono::steady_clock::time_point( std::chrono::duration_cast< std::chrono::steady_clock::duration>( "
+            "std::chrono::nanoseconds( answer->answeredAtNs ) ) ); }, backendInfoDeadline )") not in flat:
+        reasons.append("the wait does not peek the acquire-loaded finished flag, with the read's stamp, on the deadline")
+    if "std::atomic<bool> finished{ false };" not in flat:
+        reasons.append("no std::atomic<bool> finished{ false };")
+    if re.search(r"\bPublishStamp\b|stampAfterPublishing", finish):
+        reasons.append("an after-publication stamp (r13 pass 1 A2)")
     read = flat.find("answer->read = previewEvidenceReadBackendInfoInTime(")
     answered = flat.find("answer->answeredAtNs = ")
     store = flat.find("answer->finished.store( true, std::memory_order_release );")
-    stamp = flat.find("answer->published.stampAfterPublishing();")
     if store < 0:
         reasons.append("no release store of finished")
     elif not 0 <= read < answered < store:
-        reasons.append("the answer is not written before the release store")
-    if stamp < 0 or stamp < store:
-        reasons.append("the stamp is not taken right after the release store")
-    if "const bool backendInfoReady = backendInfoWait == preview_evidence::BackendInfoWait::PublishedInTime;" not in flat:
-        reasons.append("ready is not exactly a publication by the deadline")
+        reasons.append("the answer and its stamp are not written before the release store")
+    if "const bool backendInfoReady = backendInfoWait == preview_evidence::BackendInfoWait::AnsweredInTime;" not in flat:
+        reasons.append("ready is not exactly an answer stamped by the deadline")
     if "if( backendInfoStarted && !backendInfoAnswered ) llrpGpuPlaybackReconSetWedged( 1 );" not in flat:
         reasons.append("the wedge does not latch exactly an unanswered read")
     try:
@@ -427,11 +427,14 @@ def _answer_wait_reasons(main: str, deadline: str) -> list[str]:
     if hflat.count("steady_poll::waitSteadyPolled(") != 1:
         reasons.append("the helper does not make exactly one steady poll")
     poll = hflat.find("if( steady_poll::waitSteadyPolled( finished, deadline, steady_poll::kSliceMs, now, sleep ) ) "
-                      "return BackendInfoWait::PublishedInTime;")
-    stamped = hflat.find("if( published.publishedBy( deadline ) ) return BackendInfoWait::PublishedInTime;")
-    late = hflat.find("return finished() ? BackendInfoWait::AnsweredLate : BackendInfoWait::NoAnswer;")
-    if not 0 <= poll < stamped < late:
-        reasons.append("the helper is not: the poll, then the after-publication stamp, then late or none")
+                      "return BackendInfoWait::AnsweredInTime;")
+    seen = hflat.find("if( !finished() ) return BackendInfoWait::NoAnswer;")
+    stamped = hflat.find("return answeredAt() <= deadline ? BackendInfoWait::AnsweredInTime : "
+                         "BackendInfoWait::AnsweredLate;")
+    if not 0 <= poll < seen < stamped:
+        reasons.append("the helper is not: the poll, then visibility, then the read's own stamp against the deadline")
+    if re.search(r"\bPublishStamp\b|publishedBy", helper):
+        reasons.append("the helper reads an after-publication stamp (r13 pass 1 A2)")
     return reasons
 
 
@@ -1285,13 +1288,14 @@ class AppWiringContractTests(unittest.TestCase):
     # is std::future::wait_until on a steady deadline, which MinGW libstdc++ converts at entry into a system_clock one: a
     # wall clock set back 60 s during the wait held the GUI thread 60 s past the 500 ms bound.
     # tests/console/preview_evidence_answer_wait_sweep.cpp drives preview_evidence::waitBackendInfoAnswer with a fake clock
-    # over the answer time (0..1000 ms by 25 and 500 ms +-1 ns), the stamp delay, the oversleep and a 60 s wall step back;
-    # --old is the future's wait as 6c80fedd ran it.
+    # over the read's stamp (0..1000 ms by 25 and 500 ms +-1 ns), the stamp-to-publication gap, the oversleep and a 60 s
+    # wall step back; --old is the future's wait as 6c80fedd ran it, --publish-stamp the first r13 head's rule (9d02f706).
     def test_r13_the_answer_wait_follows_the_steady_clock_for_every_answer_oversleep_and_wall_step(self):
         out = self._a15_sweep(name="preview_evidence_answer_wait_sweep")
         self.assertIn("HEADER_STEADY_WAIT=1 rule=steady", out)
-        self.assertIn("WAIT_SWEEP_OK points=1620 bound_failures=0 sound_failures=0 live_failures=0 kind_failures=0", out)
+        self.assertIn("WAIT_SWEEP_OK points=2160 bound_failures=0 sound_failures=0 live_failures=0 kind_failures=0", out)
         self.assertIn("WALL_STEP_60S returned_ms=500", out)
+        self.assertIn("A2_TIMELY_LATE_WAKE accepted=1 returned_after_deadline=1", out)
 
     def test_r13_the_future_wait_is_held_by_a_wall_clock_step(self):
         out = self._a15_sweep("--old", name="preview_evidence_answer_wait_sweep")
@@ -1299,11 +1303,20 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("WALL_STEP_60S returned_ms=60500", out)
         self.assertRegex(out, r"bound_failures=[1-9]")
 
+    def test_r13_pass1_a2_an_after_publication_stamp_refuses_a_timely_read(self):
+        # adversary 9d02f706 A2: stamped 498 ms, published 499 ms, the stamp after the store delayed past the deadline,
+        # the waiter woke at 501 ms: the first r13 head called that answer late
+        out = self._a15_sweep("--publish-stamp", name="preview_evidence_answer_wait_sweep")
+        self.assertIn("HEADER_STEADY_WAIT=1 rule=publish-stamp", out)
+        self.assertIn("WAIT_SWEEP_RED", out)
+        self.assertRegex(out, r"live_failures=[1-9]")
+        self.assertIn("A2_TIMELY_LATE_WAKE accepted=0 returned_after_deadline=1", out)
+
     def test_r13_the_session_end_waits_only_through_the_swept_steady_wait(self):
         self.assertEqual([], _answer_wait_reasons(self.MAIN, self.DEADLINE))
         self.assertNotIn("#include <future>", self.MAIN)   # nothing in MainWindow.cpp waits on a future any more
         self.assertIn('#include "DetachedThread.h"', self.DEADLINE)
-        self.assertIn("#define PREVIEW_EVIDENCE_BACKEND_INFO_STEADY_WAIT 1", self.DEADLINE)
+        self.assertIn("#define PREVIEW_EVIDENCE_BACKEND_INFO_STEADY_WAIT 2", self.DEADLINE)   # 2: the read's own stamp
         for pro in (ROOT / "platform" / "qt" / "MLVApp.pro", ROOT / "tests" / "gui" / "gui_tests.pro"):
             self.assertIn("DetachedThread.h", pro.read_text(encoding="utf-8"), str(pro))
 
@@ -1312,24 +1325,28 @@ class AppWiringContractTests(unittest.TestCase):
         call = main[main.index("preview_evidence::waitBackendInfoAnswer("):]
         call = call[:call.index("backendInfoDeadline )") + len("backendInfoDeadline )")]
         store = "answer->finished.store( true, std::memory_order_release );"
-        stamp = "answer->published.stampAfterPublishing();"
-        late = "return finished() ? BackendInfoWait::AnsweredLate : BackendInfoWait::NoAnswer;"
+        stamp_line = ("answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(\n"
+                      "                std::chrono::steady_clock::now().time_since_epoch() ).count();")
+        late = "return answeredAt() <= deadline ? BackendInfoWait::AnsweredInTime : BackendInfoWait::AnsweredLate;"
+        self.assertIn(stamp_line, main)
         mutants = {
             "the future's wait": (main.replace(call, "answered.wait_until( backendInfoDeadline ) == "
                                                      "std::future_status::ready", 1), deadline),
-            "stamp before the store": (main.replace(store + "\n", "", 1).replace(stamp, stamp + "\n" + store, 1),
-                                       deadline),
+            "stamp after the store": (main.replace(stamp_line + "\n", "", 1).replace(store, store + "\n" + stamp_line, 1),
+                                      deadline),
             "relaxed store": (main.replace(store, store.replace("release", "relaxed"), 1), deadline),
             "late reads ready": (main.replace(
-                "backendInfoWait == preview_evidence::BackendInfoWait::PublishedInTime;",
+                "backendInfoWait == preview_evidence::BackendInfoWait::AnsweredInTime;",
                 "backendInfoWait != preview_evidence::BackendInfoWait::NoAnswer;", 1), deadline),
             "wedge on a late answer": (main.replace(
                 "if( backendInfoStarted && !backendInfoAnswered ) llrpGpuPlaybackReconSetWedged( 1 );",
                 "if( backendInfoStarted && !backendInfoReady ) llrpGpuPlaybackReconSetWedged( 1 );", 1), deadline),
+            "an after-publication stamp (9d02f706)": (main.replace(
+                store, store + "\n            answer->published.stampAfterPublishing();", 1), deadline),
             "helper accepts a late answer": (main, deadline.replace(
-                late, "return finished() ? BackendInfoWait::PublishedInTime : BackendInfoWait::NoAnswer;", 1)),
-            "helper skips the stamp": (main, deadline.replace(
-                "if( published.publishedBy( deadline ) ) return BackendInfoWait::PublishedInTime;", "", 1)),
+                late, "return BackendInfoWait::AnsweredInTime;", 1)),
+            "helper reads the stamp unseen": (main, deadline.replace(
+                "if( !finished() ) return BackendInfoWait::NoAnswer;", "", 1)),
             "helper waits on a future": (main, deadline.replace(late, "(void)std::future<void>().wait_until( deadline );\n"
                                                                       "    " + late, 1)),
         }

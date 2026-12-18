@@ -41,8 +41,8 @@ when the waiting thread is scheduled late and finds the answer ready.
 
 The wait reads only the steady clock. It polls the thread's answer flag and sleeps short relative spans, never
 past the deadline, so a wall clock set back during the wait does not stretch it. (A `std::future` wait did: the
-MinGW runtime turns its deadline into a wall-clock one.) An answer counts only when it was published by the
-deadline: the poll saw it in time, or the stamp the thread takes right after publishing is within the bound.
+MinGW runtime turns its deadline into a wall-clock one.) An answer counts only when it is visible when the wait
+ends and the thread's own stamp, taken when its read returned and before it published, is within the bound.
 `tests/console/preview_evidence_answer_wait_sweep.cpp` sweeps this with a fake clock.
 
 The evidence file must be its own destination. A path equal to the screenshot, window screenshot, input,

@@ -11752,9 +11752,8 @@ bool MainWindow::finishPreviewEvidenceSession()
         llrpGpuPlaybackReconBackendInfo_t info;
         int read = 0;
         std::int64_t answeredAtNs = 0;   // steady clock, stamped before the finished store (published by it)
-        // r13: published by a release store (no future: MinGW's future::wait_until runs on the wall clock), then stamped
+        // r13: published by a release store (no future: MinGW's future::wait_until runs on the wall clock)
         std::atomic<bool> finished{ false };
-        steady_poll::PublishStamp published;
         preview_evidence::BackendInfoEntryGate gate;   // r11: the worker claims each backend call; the bound revokes
     };
     const std::shared_ptr<BackendInfoAnswer> answer = std::make_shared<BackendInfoAnswer>();
@@ -11782,7 +11781,6 @@ bool MainWindow::finishPreviewEvidenceSession()
             answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch() ).count();
             answer->finished.store( true, std::memory_order_release );
-            answer->published.stampAfterPublishing();
         } );
         backendInfoStarted = true;
         // r13: a temporary's detach that threw destroyed a joinable std::thread in the unwind (std::terminate). A worker
@@ -11791,15 +11789,18 @@ bool MainWindow::finishPreviewEvidenceSession()
     }
     catch( const std::exception & ) {}
     // r13 (r12 OPEN, the class of PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the steady poll, never a future's wait_until
-    // (MinGW hands its steady deadline to the wall clock: a clock set back 60 s held this thread 60 s). Ready means
-    // published by the deadline, decided in waitBackendInfoAnswer and swept in
-    // tests/console/preview_evidence_answer_wait_sweep.cpp; a late answer is not ready, and has let the backend go.
+    // (MinGW hands its steady deadline to the wall clock: a clock set back 60 s held this thread 60 s). Ready means an
+    // answer visible when the wait ended whose read returned by the deadline (its own stamp, the r6 rule), decided in
+    // waitBackendInfoAnswer and swept in tests/console/preview_evidence_answer_wait_sweep.cpp; a late answer is not
+    // ready, and has let the backend go.
     const preview_evidence::BackendInfoWait backendInfoWait = backendInfoStarted
         ? preview_evidence::waitBackendInfoAnswer(
-              [&answer]() { return answer->finished.load( std::memory_order_acquire ); }, answer->published,
+              [&answer]() { return answer->finished.load( std::memory_order_acquire ); },
+              [&answer]() { return std::chrono::steady_clock::time_point( std::chrono::duration_cast<
+                                std::chrono::steady_clock::duration>( std::chrono::nanoseconds( answer->answeredAtNs ) ) ); },
               backendInfoDeadline )
         : preview_evidence::BackendInfoWait::NoAnswer;
-    const bool backendInfoReady = backendInfoWait == preview_evidence::BackendInfoWait::PublishedInTime;
+    const bool backendInfoReady = backendInfoWait == preview_evidence::BackendInfoWait::AnsweredInTime;
     const bool backendInfoAnswered = backendInfoWait != preview_evidence::BackendInfoWait::NoAnswer;
     // r11 (luna r10 on d44c2803): the bound passed with no answer, so the worker is shut out of the backend here, on the
     // gate it claims before every call. InBackend: it had claimed a call before this point, a read in flight (the wedge

@@ -4,7 +4,7 @@
 // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6 (adversary 8b07f68d A17): the verdict on the session-end backend-info read.
 // Standard C++ only, so tests/console/preview_evidence_deadline_sweep.cpp drives it with a fake clock.
 
-#include "DetachedThread.h"   // r13: steady_poll::waitSteadyPolled and PublishStamp (standard C++ only)
+#include "DetachedThread.h"   // r13: steady_poll::waitSteadyPolled (standard C++ only)
 
 #include <atomic>
 #include <chrono>
@@ -22,7 +22,7 @@ enum class BackendInfoVerdict
 
 // All times are steady-clock nanoseconds. startedAtNs is taken BEFORE the reader thread is created, so the gap
 // between thread creation and the wait counts against the bound. answeredAtNs is stamped by the reader thread right
-// before it fulfils its promise; it is read only when ready is true.
+// before it publishes its answer (r13: a release store of its finished flag); it is read only when ready is true.
 inline BackendInfoVerdict backendInfoVerdict( bool threadStarted, bool ready,
                                               std::int64_t startedAtNs, std::int64_t answeredAtNs,
                                               std::int64_t boundNs )
@@ -126,30 +126,34 @@ int readBackendInfoInTime( BackendInfoEntryGate &gate, std::int64_t startedAtNs,
 // pthread_cond_clockwait) converts once, at entry, into a system_clock deadline: a wall clock set back during the wait
 // held the GUI thread for the step (60 s) past the 500 ms bound. The wait is now DetachedThread.h's steady poll: it reads
 // the worker's finished flag and the steady clock only, and sleeps relative durations no longer than what is left.
-// PublishedInTime is decided here and nowhere else: the poll saw the publication by the deadline, or (a waiter that
-// overslept the deadline) the worker's stamp, taken right AFTER its release store of finished, is at or before it.
-// AnsweredLate: published, not by the deadline (its read has returned and holds no backend mutex). NoAnswer: not
-// published when the wait ended (a read may be in flight). now and sleep are test seams; the app uses the defaults.
+// The verdict is the r6 one (backendInfoVerdict): the read's OWN stamp decides, the steady time the worker took when its
+// read returned, written before its release store of finished. AnsweredInTime: the poll saw the answer by the deadline
+// (so the stamp is at or before it), or the answer is visible now and its stamp is at or before the deadline. r13 pass 1
+// (adversary 9d02f706 A2): an after-publication stamp refused a read that returned at 498 ms and was published at 499 ms
+// when its worker was descheduled before stamping and the waiter woke at 501 ms; the read's own stamp has no such gap.
+// AnsweredLate: visible, stamped after the deadline (its read has returned and holds no backend mutex). NoAnswer: not
+// visible when the wait ended (a read may be in flight). now and sleep are test seams; the app uses the defaults.
 // tests/console/preview_evidence_answer_wait_sweep.cpp drives this function with a fake clock.
-#define PREVIEW_EVIDENCE_BACKEND_INFO_STEADY_WAIT 1
+#define PREVIEW_EVIDENCE_BACKEND_INFO_STEADY_WAIT 2
 
 enum class BackendInfoWait
 {
-    PublishedInTime,
+    AnsweredInTime,
     AnsweredLate,
     NoAnswer
 };
 
-template <class Finished>
-BackendInfoWait waitBackendInfoAnswer( Finished finished, const steady_poll::PublishStamp &published,
+// answeredAt() is read only after finished() returned true (an acquire load that sees the worker's release store).
+template <class Finished, class AnsweredAt>
+BackendInfoWait waitBackendInfoAnswer( Finished finished, AnsweredAt answeredAt,
                                        std::chrono::steady_clock::time_point deadline,
                                        steady_poll::NowFn now = steady_poll::steadyNow,
                                        steady_poll::SleepFn sleep = steady_poll::relativeSleep )
 {
     if( steady_poll::waitSteadyPolled( finished, deadline, steady_poll::kSliceMs, now, sleep ) )
-        return BackendInfoWait::PublishedInTime;
-    if( published.publishedBy( deadline ) ) return BackendInfoWait::PublishedInTime;
-    return finished() ? BackendInfoWait::AnsweredLate : BackendInfoWait::NoAnswer;
+        return BackendInfoWait::AnsweredInTime;
+    if( !finished() ) return BackendInfoWait::NoAnswer;
+    return answeredAt() <= deadline ? BackendInfoWait::AnsweredInTime : BackendInfoWait::AnsweredLate;
 }
 
 } // namespace preview_evidence
