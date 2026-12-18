@@ -5984,6 +5984,10 @@ function Test-DvExportCdngProfileRecords {
         catch { $rawForm = @{}; $rawOver = @{} }
     }
     $schemaFields = @(@($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields))
+    # r10 (adversary r10 pass 3 A1): which raw member IS a schema timing is decided ORDINALLY, ignoring case only (the rule PSObject member lookup uses, so it names the
+    # member the schema loop below checked). PowerShell's -contains compares linguistically, so "raw<U+00AD>_read_ms" (a soft hyphen) matched raw_read_ms; its own
+    # value was then never checked, and its raw-text refusal was skipped as if it had been
+    $schemaFieldSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$schemaFields, [StringComparer]::OrdinalIgnoreCase)
     # the per-record schema
     $broken = [ordered]@{}
     $note = { param($field, $why, $at) $k = "$field $why"; if (-not $broken.Contains($k)) { $broken[$k] = [System.Collections.Generic.List[int]]::new() }; $broken[$k].Add($at) }
@@ -6000,7 +6004,7 @@ function Test-DvExportCdngProfileRecords {
         # (R3a: a member the schema above already refused for its value is not counted a second time for its form)
         if ($rawForm.ContainsKey($rowAt[$i])) {
             foreach ($name in $rawForm[$rowAt[$i]]) {
-                if ($schemaFields -contains $name -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
+                if ($schemaFieldSet.Contains($name) -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
                 & $note $name "is not in the writer's number form (dng.c %.6f: digits, an optional fraction, no sign, no exponent)" $i
             }
         }
@@ -6009,7 +6013,7 @@ function Test-DvExportCdngProfileRecords {
             foreach ($name in $rawOver[$rowAt[$i]]) {
                 # (r10, adversary r10 A2: every numeric *_ms member the walk read, as the number-form check above does; a writer timing outside the schema table, such as
                 # raw_read_decode_unpack_ms or frame_total_ms, was found past the ceiling and then dropped here)
-                if ($schemaFields -contains $name -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
+                if ($schemaFieldSet.Contains($name) -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
                 & $note $name "is past the $($script:ExportTimingMaxMs) ms ceiling" $i
             }
         }
