@@ -3886,6 +3886,54 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual([type(json.loads(x)).__name__ for x in got["lines"]], ["dict"], got)
         self.assertTrue(got["still"], got)
 
+    # ---------------------------------------------------------------- r11: adversary-e1b95135.json (pass 23) A1, A3-A5
+    def _r11_run_inprocess(self, defaults_ps: str, specs: list[Path], **env: str) -> subprocess.CompletedProcess:
+        # the runner run IN the caller's session (& Invoke-VenueLeaseBatch.ps1) after <defaults_ps> set the caller's $PSDefaultParameterValues
+        args, e = self.batch_cmd(specs, **env)
+        i = args.index("-File")
+        rest = " ".join(a if re.fullmatch(r"-[A-Za-z0-9]+", a) else "'" + psq(a) + "'" for a in args[i + 2:])
+        cmd = defaults_ps + "; & '" + psq(args[i + 1]) + "' " + rest + "; exit $LASTEXITCODE"
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=600, env=e)
+
+    def test_foreign_job_admit_r11_adv23_a1_a_callers_add_member_passthru_never_reaches_the_receipt_scan(self) -> None:
+        # adversary-e1b95135.json A1: the caller's $PSDefaultParameterValues['Add-Member:PassThru'] reached the runner's receipt scan, whose `$Rec | Add-Member` then EMITTED
+        # the record: a line rejected right after still answered, and a usable one came back twice (an array), whose class read LEASE_AGENT_ENDED for other-job. The runner
+        # empties the defaults for its whole script scope. The r9 case (the leg's stop under another token, this lease's genuine other-job receipt) types FOREIGN_JOB_IN_LEASE
+        r = self._r11_run_inprocess("$PSDefaultParameterValues['Add-Member:PassThru'] = $true", self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_AGENT_END="1",
+                                    FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", FAKE_LEG_STOP_SHAPE="object", FAKE_LEG_LB_TOKEN="abcdef012345")
+        b1 = self.batches()[0]
+        self.assertEqual(b1["endReason"], "FOREIGN_JOB_IN_LEASE", (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r11_adv23_a3_a_stop_reason_the_agent_never_writes_is_unusable(self) -> None:
+        # adversary-e1b95135.json A3: a leaseStop reason "de<U+00AD>moted" (or "Demoted") was a non-empty string, so the stop was usable and the switch (culture-aware, case-
+        # insensitive) typed this lease LEASE_DEMOTED over its own other-job receipt. Only the agent's exact reasons (lease-lost, lease-end, demoted) are a usable stop; any
+        # other is unusable: this lease's receipt types the end. Control: "demoted" keeps LEASE_DEMOTED.
+        cases = [("de­moted", "FOREIGN_JOB_IN_LEASE"), ("Demoted", "FOREIGN_JOB_IN_LEASE"), ("demoted", "LEASE_DEMOTED")]
+        for stop, want in cases:
+            with self.subTest(stop=stop):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS=stop, FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", FAKE_LEG_STOP_SHAPE="object")
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r11_adv23_a4_a5_rows_wrapper_rc_and_the_runtime_text(self) -> None:
+        # adversary-e1b95135.json A4: lease-ended "the batch job left without a normal end, or the wrapper exited" (written only once HasExited held) with wrapperRc
+        # "still-running" was accepted: the fixed text never used the numeric wrapperRc rule. A5: regexRuntime "00.00" (or "010.0") passed the version regex, a text
+        # [Version]::ToString never writes. Controls: the same lines with a number and with the reader's own runtime text.
+        ln = self._r6_line
+        left = "the batch job left without a normal end, or the wrapper exited"
+        stop = "the agent is stopping"
+        rows = {
+            "a4_left_still_running": (ln("lease-ended", left, wrapperRc="still-running"), None),
+            "a4_left_no_number": (ln("lease-ended", left, wrapperRc="x"), None),
+            "ok_a4_left_number": (ln("lease-ended", left, wrapperRc="1"), "LEASE_AGENT_ENDED"),
+            "a5_runtime_00_00": (ln("agent-exit", stop, regexRuntime="00.00"), None),
+            "a5_runtime_leading_zero": (ln("agent-exit", stop, regexRuntime="010.0"), None),
+            "a5_runtime_other_job": (ln("other-job", "job=foreign-render", regexRuntime="00.00"), None),
+            "ok_a5_runtime_zero_part": (ln("agent-exit", stop, regexRuntime="10.0.0"), "LEASE_AGENT_ENDED"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
         # on the corrected clock (07:10 for a return at 07:05:01). The worker's wall clock is replaced (in its own script text) by one that steps back 5 minutes in the

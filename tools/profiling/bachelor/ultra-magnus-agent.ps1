@@ -266,6 +266,10 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+# BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e1b95135.json A1 class; adversary-e4237b5d.json A4): a caller that runs the agent in its own session hands it its
+# $PSDefaultParameterValues (ConvertTo-Json:AsArray / EscapeHandling bent the receipt and the job result; Add-Member:PassThru makes a member add emit its object). Empty for
+# the agent's whole script scope; Write-LeaseBatchReceipt and Publish-JobResult also empty it in their own scope
+$PSDefaultParameterValues = @{}
 $script:HeavySlotModeExplicit = $PSBoundParameters.ContainsKey("HeavySlotMode")
 # >>> HEAVY-SLOT-FEED-NORMALIZE (VENUE-PROBE-HEAVY-SLOT-FEED-FORWARD-1 r3; tests take this block from its text between the two marker lines)
 # The agent reads its heat feed itself AND forwards it to five children (heavy-slot.py status / lease request / lease renew, the slot holder, the job's quiet probe), each of which

@@ -291,6 +291,11 @@ $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
+# BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e1b95135.json A1; the class of adversary-e4237b5d.json A4): a caller's $PSDefaultParameterValues is inherited by
+# `& script` too. Add-Member:PassThru made the receipt scan's `$Rec | Add-Member` EMIT the record before its schema check returned $null (a rejected line ended the batch,
+# and a usable one came back twice, as an array), and ConvertTo-Json:AsArray wrapped every receipt this script writes. Empty for this script's whole scope (as
+# Invoke-VenueStageChain.ps1 does); the functions below that also empty it in their own scope keep doing so
+$PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force
@@ -2310,7 +2315,10 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # r10 (adversary-eadb2531.json A2): Exit-HeavySlot's "the batch job left without a normal end, or the wrapper exited" is lease-ended only on its keep path, and
         # there only when $l.proc.HasExited (a live wrapper parks the lease instead): an exited wrapper too, so "not-needed" as well (job-not-completed's same text is the
         # no-keep path, where the wrapper may be alive: no such rule there)
-        $ok = ($relNotNeeded -and (Test-AgentWhyText $why "$endedTail|the batch job left without a normal end, or the wrapper exited")) -or
+        # r11 (adversary-e1b95135.json A4): and that fixed text, written only once HasExited held, carries the exited Process's numeric ExitCode as wrapperRc
+        # (Stop-QuietLease): with "still-running" or no number it is no writer's line ($wrcRx is '(?!)' then, as the rc group of every other exited why)
+        $ok = ($relNotNeeded -and (Test-AgentWhyText $why $endedTail)) -or
+            ($relNotNeeded -and -not [string]::Equals($wrcRx, '(?!)', [StringComparison]::Ordinal) -and (Test-AgentWhyText $why 'the batch job left without a normal end, or the wrapper exited')) -or
             ($relNotNeeded -and (Test-AgentWhyOwnGatedJob $why ' found ' "it $endedTail" $Token $Rec $Line))
     } elseif ([string]::Equals($r, 'demoted', [StringComparison]::Ordinal)) {
         $ok = (Test-AgentWhyText $why $gapTail) -or (Test-AgentWhyOwnGatedJob $why ' found ' 'a (?<double_gap>[0-9]+(?:\.[0-9])?)s gap between successful renews > (?<int_stale>120)s' $Token $Rec $Line)
@@ -2388,7 +2396,8 @@ function Test-AgentReceiptFieldsWhole($Rec, [string]$Line = '') {
     # [Environment]::Version's text), read from the line's own text: base64 that decodes to whole code units, a culture this runtime builds under that name, a version
     foreach ($k in 'whyB64', 'gateExemptJobPatternB64', 'gateStageJobPatternB64') { if ($null -eq (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line $k))) { return $false } }
     if ($null -eq (Get-AgentReceiptCulture $Rec $Line)) { return $false }
-    (Get-JsonRawStringMember $Line 'regexRuntime') -cmatch '\A[0-9]{1,9}(?:\.[0-9]{1,9}){1,3}\z'
+    # r11 (adversary-e1b95135.json A5): and the version text exactly as [Version]::ToString writes it: each part a whole number with no leading zero ("00.00" is no writer's)
+    (Get-JsonRawStringMember $Line 'regexRuntime') -cmatch '\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){1,3}\z'
 }
 
 function Test-AgentCultureAsciiCaseInvariant([Globalization.CultureInfo]$Culture) {
@@ -2652,7 +2661,7 @@ function Test-AgentLightJobId([string]$JobId, $Rec = $null, [string]$Line = '') 
     # differently (\w and U+1C89, the Unicode version; ignore-case equivalences), so a non-ASCII id or pattern is judged only when the line's regexRuntime (the agent's
     # [Environment]::Version) is this process's own (Get-AgentRegexRuntime); on another engine its class is unknown. ASCII text classifies alike on both.
     $rt = Get-JsonRawStringMember $Line 'regexRuntime'
-    if ($null -eq $rt -or $rt -cnotmatch '\A[0-9]{1,9}(?:\.[0-9]{1,9}){1,3}\z') { return $null }
+    if ($null -eq $rt -or $rt -cnotmatch '\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){1,3}\z') { return $null }   # r11 (adversary-e1b95135.json A5): no leading zero
     if (-not [string]::Equals($rt, (Get-AgentRegexRuntime), [StringComparison]::Ordinal) -and (($JobId + $ex.text + $st.text) -cmatch '[^\x00-\x7F]')) { return $null }
     # r11 (adversary-e4237b5d.json A2): and ASCII classifies alike on both engines only under a culture whose ASCII casing is the invariant one. .NET Framework folds case
     # through the culture's own casing and .NET 7+ through an invariant table with tr and az special-cased, so under tr-TR a Windows PowerShell 5.1 agent judged I-render
@@ -3882,7 +3891,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $lsv = $null
                 if (Test-JsonObject $ja) { $lsv = $ja.leaseStop }
                 $agentStop = $null
-                if ((Test-JsonObject $lsv) -and $lsv.reason -is [string] -and -not [string]::IsNullOrEmpty([string]$lsv.reason)) { $agentStop = [string]$lsv.reason }
+                # r11 (adversary-e1b95135.json A3): and the reason is one the agent writes, exactly (Get-LeaseBatchJobStop: lease-lost, lease-end, demoted; ordinal). "de<U+00AD>moted"
+                # or " " was a non-empty string, so the stop counted as usable and the switch below (culture-aware) typed it LEASE_DEMOTED / LEASE_LOST over this lease's receipt
+                if ((Test-JsonObject $lsv) -and $lsv.reason -is [string] -and (@('lease-lost', 'lease-end', 'demoted') | Where-Object { [string]::Equals($_, [string]$lsv.reason, [StringComparison]::Ordinal) })) { $agentStop = [string]$lsv.reason }
                 # r10 (adversary-eadb2531.json A1): a leaseStop that is THERE but is no usable stop (an array, a reason that is not one non-empty string) still says the agent stopped
                 # the job at a lease bound, so the leg cannot be read as on this lease: it goes the off-lease way (this lease's own receipt, else LEASE_LOST), never counted.
                 # The base enumerated a one-element array into its reason and kept the leg uncounted; r9 dropped the stop and, with slotContinuity absent, counted the leg
