@@ -2535,12 +2535,15 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # no light or stage rule); r8 had left this test on the legacy line with the published-line oracle
         modes = [True] * len(whys) + [False] * len(whys)
         whys = whys + whys
-        want = [self._r5_other_job_oracle(w, tok, p) for w, p in zip(whys, modes)]
+        # r10 (adversary-a4e9ab76.json A2): today's agent publishes its exact why (whyB64) with its patterns, and its why member is the printable form; the reader then
+        # judges the exact id, where a '?' is a character no file name has (r7 pass 15 A5)
+        want = [self._r5_other_job_oracle(w, tok, p) and (not p or "?" not in w) for w, p in zip(whys, modes)]
         self.assertGreater(sum(want), 60)
         self.assertGreater(len(want) - sum(want), 60)
         self.assertTrue(any(x != self._r5_other_job_oracle(w, tok, True) for w, x in zip(whys, want)), "the legacy half must differ from the published half somewhere")
-        lines = [json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job", "why": w,
-                             "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **(agent_published_fields() if p else {})})
+        lines = [json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job", "why": self._r9_printable_oracle(w) if p else w,
+                             "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0",
+                             **({**agent_published_fields(), "whyB64": agent_b64(w)} if p else {})})
                  for w, p in zip(whys, modes)]
         lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
         lf.write_text(json.dumps(lines), encoding="ascii")
@@ -3171,7 +3174,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         ex = lambda w: {"whyB64": self._b64(w)}  # noqa: E731
         cases = {
             "a5_exact_q": (self._r6_line("other-job", "job=foo?", **ex("job=foo?")), None),
-            "lossy_q": (self._r6_line("other-job", "job=foo?"), "FOREIGN_JOB_IN_LEASE"),
+            # r10 (adversary-a4e9ab76.json A2): a line without whyB64 is an agent that predates all the published fields (legacy); with patterns and no whyB64 it is no writer's
+            "lossy_q": (self._r6_line("other-job", "job=foo?", legacy=True), "FOREIGN_JOB_IN_LEASE"),
+            "a2_lossy_q_with_patterns": (self._r6_line("other-job", "job=foo?"), None),
             "exact_e_acute": (self._r6_line("other-job", "job=foo?", **ex("job=foo\u00e9")), "FOREIGN_JOB_IN_LEASE"),
             "a5_mode_q": (self._r6_line("mode-status", "job=foo?", **ex("job=foo?")), None),
             "a5_superseded_q": (self._r6_line("superseded", "job=a?-lbffffffffffff took a fresh lease", **ex("job=a?-lbffffffffffff took a fresh lease")), None),
@@ -3225,7 +3230,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a2_published_default_swap": (self._r6_line("other-job", "job=agent-swap-foreign"), None),
             "a2_half_exempt_only": (self._r8_without(self._r6_line("other-job", "job=mix42"), "gateStageJobPatternB64"), None),
             "a2_half_stage_only": (self._r8_without(self._r6_line("other-job", "job=mix42"), "gateExemptJobPatternB64"), None),
-            "a2_culture_without_patterns": (self._r6_line("other-job", "job=mix42", legacy=True, cultureName="en-US"), "FOREIGN_JOB_IN_LEASE"),
+            # r10 (adversary-a4e9ab76.json A2): a culture without the patterns, the exact why and the regex runtime it is published with is no writer's line
+            "a2_culture_without_patterns": (self._r6_line("other-job", "job=mix42", legacy=True, cultureName="en-US"), None),
         }
         self.assertEqual(self._r6_classes({k: v[0] for k, v in cases.items()}), {k: v[1] for k, v in cases.items()})
 
@@ -3803,6 +3809,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for k, (rc, exact) in rows.items():
             kw = {"wrapperRc": rc}
             if exact is not None:
+                # r10 (adversary-a4e9ab76.json A2): whyB64 comes with the agent's other published fields (patterns, culture, regex runtime), never alone
+                kw.update(agent_published_fields())
                 kw["whyB64"] = self._b64(exact)
             lines[k] = json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": "0123456789ab", "leaseId": "L1", "endReason": "other-job", "why": "job=caf?",
                                    "endedUtc": "2026-12-15T07:06:00.0000000Z", "releaseRc": "0", **kw})
