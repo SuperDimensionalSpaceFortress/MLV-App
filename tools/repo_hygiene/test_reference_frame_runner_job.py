@@ -880,6 +880,9 @@ class GeneratorTests(_GeneratorCase):
                                                   ("adversary-r11p2-A2-info-attributes-venue-table", "venues.json", "-text !eol filter=audit", "info-crlf", False),
                                                   ("adversary-r11p2-A2-isolated-info-attributes-consent", consent, "-text !eol", "info-crlf", False),
                                                   ("control-info-attributes-comment-only", "venues.json", "-text !eol", "info-comment", True),
+                                                  # adversary r13 pass on 2e553c1f A4, its own input: a comment-only info/attributes that starts with a
+                                                  # UTF-8 byte order mark (git skips it) was refused as if it held a row
+                                                  ("adversary-r13-A4-bom-comment-only-info-attributes", "venues.json", "-text !eol", "info-bom-comment", True),
                                                   ("adversary-r11p2-A3-missing-attributes-blob-consent", consent, "-text !eol filter=audit", "missing-blob", False)):
             with self.subTest(label=label):
                 repo = self.tmp / f"committed-attrs-{label}"
@@ -901,7 +904,11 @@ class GeneratorTests(_GeneratorCase):
                     info = info if info.is_absolute() else repo / info
                     info.parent.mkdir(parents=True, exist_ok=True)
                     local = "text eol=lf -filter" if "filter" in row else "text eol=lf"
-                    info.write_bytes(f"{dv}/{leaf} {local}\n".encode("ascii") if setup == "info-crlf" else b"# a comment only\n\n")
+                    info.write_bytes(f"{dv}/{leaf} {local}\n".encode("ascii") if setup == "info-crlf"
+                                     else b"\xef\xbb\xbf# local comments only\n\n" if setup == "info-bom-comment" else b"# a comment only\n\n")
+                    if setup == "info-bom-comment":
+                        listed = git("-c", "core.attributesFile=/dev/null", "check-attr", "-z", "--all", "--", f"{dv}/{leaf}")
+                        self.assertNotIn(b"\0eol\0", listed, "premise: git reads the BOM-led comment as a comment, not a row")
                 if setup in ("info-crlf", "missing-blob"):
                     target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
                 if setup == "missing-blob":
@@ -933,7 +940,11 @@ class GeneratorTests(_GeneratorCase):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         dv = "tools/profiling/dual-venue"
         module = ROOT / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1"
-        for label in ("adversary-r11p2-A4-head-moves-before-the-hash", "control-no-move", "adversary-r11p2-A6-head-moves-between-the-two-sources"):
+        # adversary r13 pass on 2e553c1f, A1 its own input: the same -text !eol consent and CRLF edit with no move, and a comment-only info/attributes that
+        # is rewritten to `<consent> text eol=lf` after the attribute check returns and before the hash runs (the hash read the new local row and
+        # converted the edit). A5 (advisory), its own input: -Commit names a TREE id, which was read and returned as headSha.
+        for label in ("adversary-r11p2-A4-head-moves-before-the-hash", "control-no-move", "adversary-r11p2-A6-head-moves-between-the-two-sources",
+                      "adversary-r13-A1-info-attributes-written-after-the-check", "adversary-r13-A5-commit-is-a-tree"):
             with self.subTest(label=label):
                 repo = self.tmp / f"one-revision-{label}"
                 self.clone_fixture_repo(repo, self.head)
@@ -955,7 +966,27 @@ class GeneratorTests(_GeneratorCase):
                     git("update-ref", "HEAD", commit_a)
                     table.write_bytes(table_bytes)
                     trigger, call = "cat-file blob", "Resolve-DvAdmissionSources -RepoRoot $repo"
+                    write_info = ""
+                elif label.startswith("adversary-r13-"):
+                    attributes.write_bytes(pristine + f"\n{dv}/venue-clip-consent.json -text !eol\n".encode("ascii"))
+                    git("commit", "-q", "-m", "A", "--", ".gitattributes")
+                    commit_a = commit_b = git("rev-parse", "HEAD").decode().strip()
+                    target = repo / dv / "venue-clip-consent.json"
+                    target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                    info = Path(git("rev-parse", "--git-path", "info/attributes").decode().strip())
+                    info = info if info.is_absolute() else repo / info
+                    info.parent.mkdir(parents=True, exist_ok=True)
+                    info.write_bytes(b"# a comment only\n")
+                    if label.startswith("adversary-r13-A1"):
+                        trigger, write_info = "check-attr", str(info)
+                        call = f"Get-DvCommittedFile -RepoRoot $repo -RelativePath '{dv}/venue-clip-consent.json'"
+                    else:
+                        trigger, write_info = "never", ""
+                        tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+                        call = f"Get-DvCommittedFile -RepoRoot $repo -RelativePath '{dv}/venue-clip-consent.json' -Commit '{tree}'"
+                        target.write_bytes(git("cat-file", "blob", f"HEAD:{dv}/venue-clip-consent.json"))
                 else:
+                    write_info = ""
                     attributes.write_bytes(pristine + f"\n{dv}/venue-clip-consent.json -text !eol\n".encode("ascii"))
                     git("commit", "-q", "-m", "A", "--", ".gitattributes")
                     commit_a = git("rev-parse", "HEAD").decode().strip()
@@ -969,17 +1000,23 @@ class GeneratorTests(_GeneratorCase):
                     call = f"Get-DvCommittedFile -RepoRoot $repo -RelativePath '{dv}/venue-clip-consent.json'"
                 command = (f"$repo = {_q(str(repo))}; $m = Import-Module {_q(str(module))} -Force -PassThru; "
                            f"& $m {{ $script:origGit = ${{function:Invoke-DvGit}}; $script:moved = $false; $script:moveTo = '{commit_b}'; $script:trigger = '{trigger}'; "
+                           f"$script:writeInfo = {_q(write_info)}; "
                            "function script:Invoke-DvGit { param([string]$RepoRoot, [string[]]$GitArgs, [hashtable]$Environment = @{}) "
                            "$r = if ($Environment.Count -gt 0) { & $script:origGit -RepoRoot $RepoRoot -GitArgs $GitArgs -Environment $Environment } else { & $script:origGit -RepoRoot $RepoRoot -GitArgs $GitArgs }; "
                            "$hit = if ($script:trigger -ceq 'cat-file blob') { ($GitArgs -ccontains 'cat-file') -and ($GitArgs -ccontains 'blob') } else { $GitArgs -ccontains $script:trigger }; "
-                           "if ($hit -and -not $script:moved) { $null = & git -C $RepoRoot update-ref HEAD $script:moveTo; $script:moved = $true }; $r } }; "
+                           "if ($hit -and -not $script:moved) { if ($script:writeInfo.Length -gt 0) { [IO.File]::WriteAllText($script:writeInfo, \"tools/profiling/dual-venue/venue-clip-consent.json text eol=lf`n\") } "
+                           "else { $null = & git -C $RepoRoot update-ref HEAD $script:moveTo }; $script:moved = $true }; $r } }; "
                            f"$r = {call}; $moved = & $m {{ $script:moved }}; "
                            "Write-Output \"OK=$($r.ok) REASON=$($r.reason) HEAD=$($r.headCommit) TABLE=$($r.venueTableBlobSha) MOVED=$moved\"")
                 proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual(git("rev-parse", "HEAD").decode().strip(), commit_a if label == "control-no-move" else commit_b,
                                  "premise: the seam moved HEAD (or, in the control, did not): " + proc.stdout + proc.stderr)
-                if label.startswith("adversary-r11p2-A6"):
+                if label.startswith("adversary-r13-A1"):
+                    self.assertIn(" MOVED=True", proc.stdout, "premise: the seam rewrote info/attributes after the attribute check: " + proc.stdout + proc.stderr)
+                if label.startswith("adversary-r13-A5"):
+                    self.assertIn("OK=False REASON=ADMISSION_SOURCE_NOT_COMMITTED ", proc.stdout, "adversary r13 A5: a tree id was read as the commit: " + proc.stdout + proc.stderr)
+                elif label.startswith("adversary-r11p2-A6"):
                     table_a = git("rev-parse", f"{commit_a}:{dv}/venues.json").decode().strip()
                     self.assertIn("OK=True ", proc.stdout, proc.stdout + proc.stderr)
                     self.assertIn(f" HEAD={commit_a} ", proc.stdout, "advisory r11 pass-2 A6: headCommit is not the revision both sources were read at: " + proc.stdout)
