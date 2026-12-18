@@ -1991,6 +1991,21 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 self.assertEqual(frames, sorted(set(frames)), "strictly ascending")
                 self.assertLess(max(frames), spec["playSeconds"] * fps, "inside the measured pass at the clip's native rate")
 
+    def test_r15_venues_json_gives_the_corpus_card_the_roles_of_the_look_assist_cards(self) -> None:
+        """r15 (r14 OPEN, B2): receipt validation reads a leg's role from the COMMITTED venues.json (DualVenueRunner.psm1 Get-DvVenueRole), and a card the
+        table does not name takes defaultRole (supplementary) on both venues, so r14's three Bachelor legs ran as supplementary and could supply no acceptance
+        evidence. The corpus card plays the roles of the Look Assist A/B cards: Bachelor acceptance, Ultra-Magnus supplementary. (The same-frame s2 spec it
+        copies belongs to CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1, which the table does not name; its role is not the corpus's.)"""
+        table = json.loads((DV / "venues.json").read_text(encoding="utf-8"))
+        self.assertEqual(table["defaultRole"], "supplementary")
+        self.assertIn("LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1", table["roles"], "an unnamed card takes defaultRole (supplementary) on both venues")
+        self.assertEqual(table["roles"]["LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1"], {"bachelor": "acceptance", "ultra-magnus": "supplementary"})
+        for look_card in ("PLAYBACK-LOOK-ASSIST-ONOFF-AB-1", "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1"):
+            self.assertEqual(table["roles"]["LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1"], table["roles"][look_card], look_card)
+        for rel in GRADE_CORPUS_LEGS:
+            with self.subTest(leg=rel):
+                self.assertIn(json.loads((DV / rel).read_text(encoding="utf-8"))["card"], table["roles"])
+
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
         the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and
