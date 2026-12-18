@@ -266,13 +266,13 @@ class GeneratorTests(_GeneratorCase):
                 self.refused(proc, code)
                 self.assertFalse(out.exists())
 
-    def _generate_at_committed_tools(self, clone: Path, rel: str, data: bytes, label: str) -> tuple[subprocess.CompletedProcess, Path]:
-        """Commit `data` as `rel` in `clone` and run the generator with that commit as the tooling commit (the clone's HEAD)."""
+    def _generate_at_committed_tools(self, clone: Path, rel: str, data: bytes, label: str, extra: tuple[str, ...] = ()) -> tuple[subprocess.CompletedProcess, Path]:
+        """Commit `data` as `rel` in `clone` and run the generator with that commit as the tooling commit (the clone's HEAD), plus `extra` arguments."""
         (clone / rel).write_bytes(data)
         subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-a", "-m", label], check=True)
         out = self.tmp / f"{label}.job.ps1"
         proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
-                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out)])
+                     "-SourceCommit", self.head, "-BuildManifestSha256", MANIFEST_SHA, "-ClipId", CLIP_ID, "-RepoRoot", str(clone), "-OutFile", str(out), *extra])
         return proc, out
 
     def test_a_tooling_capture_script_that_names_extra_env_only_in_a_comment_is_refused(self) -> None:
@@ -316,13 +316,24 @@ class GeneratorTests(_GeneratorCase):
                  ("other-parameter-mandatory-true", with_param("[hashtable]$Environment = $null, [Parameter(Mandatory = $true)][string]$Venue"), capture_text, True),
                  ("nested-only", gate_text.replace("function Test-GuiSmokeParentEnvironment {", "if ($false) { function Test-GuiSmokeParentEnvironment {", 1)
                   .replace("function Get-GuiSmokeRefusalReason {", "}" + newline + "function Get-GuiSmokeRefusalReason {", 1), capture_text, True),
-                 ("control-untyped", with_param("$Environment = $null"), capture_text, False),
-                 ("control-other-parameter-not-mandatory", with_param("[hashtable]$Environment = $null, [Parameter(Mandatory = $false)][string]$Venue = ''"), capture_text, False))
+                 # r15, adversary r15 pass A1 on eabe7234, its own input and its class: -Environment is judged by the capture's parameter rules, so a
+                 # validation attribute on it (which refused the job's one-entry table at binding, 227), no type, or another parameter carrying any
+                 # [Parameter()] or a default that is code are refused too
+                 ("a1-validate-script", with_param("[ValidateScript({ $_.Count -ge 2 })][hashtable]$Environment = $null"), capture_text, True),
+                 ("a1-validate-not-null-or-empty", with_param("[ValidateNotNullOrEmpty()][hashtable]$Environment = $null"), capture_text, True),
+                 ("a1-untyped", with_param("$Environment = $null"), capture_text, True),
+                 ("a1-other-parameter-attribute", with_param("[hashtable]$Environment = $null, [Parameter(Mandatory = $false)][string]$Venue = ''"), capture_text, True),
+                 ("a1-other-parameter-code-default", with_param("[hashtable]$Environment = $null, [string]$Venue = (Get-Date)"), capture_text, True),
+                 ("control-mandatory-environment", with_param("[Parameter(Mandatory)][hashtable]$Environment"), capture_text, False),
+                 ("control-other-parameter-optional", with_param("[hashtable]$Environment = $null, [ValidateSet('a', 'b')][string]$Venue = 'a'"), capture_text, False),
+                 # r15, adversary r15 pass A4 on eabe7234, its own input: an 'on' job never calls the guard, so its tooling is not held to it
+                 ("a4-on-job-renamed", gate_text.replace("Test-GuiSmokeParentEnvironment", renamed), capture_text.replace("Test-GuiSmokeParentEnvironment", renamed), False))
         for label, gate, capture, refused in cases:
             with self.subTest(label=label):
                 self.assertNotEqual((gate, capture), (gate_text, capture_text), f"{label}: mutation anchor vanished")
                 (clone / capture_rel).write_bytes(capture.encode("utf-8"))
-                proc, out = self._generate_at_committed_tools(clone, gate_rel, gate.encode("utf-8"), f"parentguard-{label}")
+                extra = ("-GpuPlaybackRecon", "on") if label.startswith("a4-on-job") else ()
+                proc, out = self._generate_at_committed_tools(clone, gate_rel, gate.encode("utf-8"), f"parentguard-{label}", extra=extra)
                 if refused:
                     self.refused(proc, "REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD")
                     self.assertFalse(out.exists())
@@ -2558,14 +2569,17 @@ class GeneratorTests(_GeneratorCase):
                      "        $scrubbedNames = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)\n"
                      "        foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {\n"
                      "            if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, "
-                     "'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {\n"
-                     "                $scrubbedNames[$inheritedName] = ''\n"
+                     "'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {\n",
+                     # r15 (r14 adversary pass A2 on d9749c9e): the scrub records each removed name's REAL value for the guard, read before the removal
+                     "                $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)\n"
                      "                [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)\n            }\n        }\n",
                      # r14 (r13 adversary pass-2 A1 on b3b1a1c5; r14 pass A1 on ec0bd66e named this seam): the names the scrub removed are judged by the verified
                      # bundle's own guard in the job's process, and a refusal is the capture's, decided before anything launches
                      "        if ($scrubbedNames.Count -gt 0) {\n"
-                     "            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'\n"
-                     "            $scrubVerdict = @(& { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames })[-1]\n",
+                     "            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'\n",
+                     # r15 (r15 adversary pass A2 on eabe7234): the guard's output is read exactly as the capture reads its own call's
+                     "            $envGate = & { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames }\n"
+                     "            if ($envGate.verdict -ne 'OK') { $captureRefusal = \"CAPTURE: REFUSED - $($envGate.message)\" }\n        }\n",
                      "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
                      "    if ($null -ne $captureRefusal) {\n",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
@@ -3670,6 +3684,22 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         # job launched the capture without the variable the capture would have refused. The job now hands the guard the real inherited values, in process.
         # The control: the same guard with the value '0' accepts, so the app runs.
         anchor = "        if (([string]$name).ToUpperInvariant() -eq $script:GuiSmokePaceModeEnvironment) {"
+        # r15, adversary r15 pass A2 on eabe7234, its own input: the pace branch writes its refusal record and then an OK record. The capture refuses
+        # (it reads its call's whole output, `$envGate.verdict -ne 'OK'`); the job read only the last record and launched without the variable.
+        two_records = (anchor + "\n            [pscustomobject]@{ verdict = 'PASS_THROUGH_REFUSED'; option = 'MLVAPP_PLAY_PACE_MODE'; "
+                       "message = 'PASS_THROUGH_REFUSED (env=MLVAPP_PLAY_PACE_MODE reason=two-records)' }\n"
+                       "            return [pscustomobject]@{ verdict = 'OK'; option = ''; message = 'OK' }\n        }\n        if ($false) {")
+        self.agent = self.tmp / "agent-scrub-value-a2-two-records"
+        (self.agent / "cache").mkdir(parents=True)
+        (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+        ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture("scrub-value-a2-two-records", more_edits=(self.guard_swap(anchor, two_records),),
+                                                                              inherited_env={"MLVAPP_PLAY_PACE_MODE": "1"})
+        captured = pub / "capture-stdout.txt"
+        said = captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"
+        with self.subTest(label="a2-two-records"):
+            self.assertEqual(ran.returncode, 44, "adversary r15 A2 on eabe7234: a refusal record followed by an OK record was admitted: " + ran.stdout + ran.stderr + said)
+            self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_PLAY_PACE_MODE reason=two-records)", said)
+            self.assertFalse(args_file.exists(), "a2-two-records: the app was launched")
         value_rule = ("        $paceValue = if ($null -ne $Environment) { [string]$Environment[$name] } else { [string][System.Environment]::GetEnvironmentVariable([string]$name) }\n"
                       "        if (([string]$name).ToUpperInvariant() -eq $script:GuiSmokePaceModeEnvironment -and $paceValue -ceq '1') {")
         for label, value, refused in (("value-one-refused", "1", True), ("control-value-zero-accepted", "0", False)):
