@@ -12070,7 +12070,7 @@ class VanishedNameZoneTests(unittest.TestCase):
     refuse. Run on the runner's own functions, lifted from its AST; the name is removed by a seam on the very read that resolves it (no sleep race)."""
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
-            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem")
+            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12099,7 +12099,8 @@ class VanishedNameZoneTests(unittest.TestCase):
         self._junction(self.run_dir / "quiet", target)
         return target
 
-    def _run(self, at: str, trigger: Path | None, remove: tuple[Path, ...] = (), deny: bool = False, dest: Path | None = None, directory: bool = False, pre: str = "") -> dict:
+    def _run(self, at: str, trigger: Path | None, remove: tuple[Path, ...] = (), deny: bool = False, dest: Path | None = None, directory: bool = False, pre: str = "",
+             skip: int = 0, must_fire: bool = True) -> dict:
         """The guard on the fixture with ONE seam armed: the first `at` read (identity | physical | list) of `trigger` first removes every path in `remove` (or, with deny, throws
         access denied without removing anything). dest: Get-WriteDestinationHit on it instead of Get-RunDirOutputRefusal on the spec."""
         names = ", ".join(f"'{n}'" for n in self.LIFT)
@@ -12119,13 +12120,14 @@ class VanishedNameZoneTests(unittest.TestCase):
                   "$null = & $realPhys $env:TEMP\n"
                   # the trigger as the guard spells it: its folder's physical path plus its own name (a listing's FullName under the physical zone root)
                   f"$t = '{psq(trigger) if trigger else ''}'; if ($t) {{ $t = Join-Path (& $realPhys (Split-Path -Parent $t)) (Split-Path -Leaf $t) }}\n"
-                  f"$script:seam = @{{ at = '{at}'; trigger = $t.TrimEnd('\\'); remove = @({rm}); deny = ${'true' if deny else 'false'}; fired = $false }}\n"
+                  f"$script:seam = @{{ at = '{at}'; trigger = $t.TrimEnd('\\'); remove = @({rm}); deny = ${'true' if deny else 'false'}; fired = $false; skip = {skip} }}\n"
                   "function Invoke-Seam([string]$At, [string]$P) {\n"
                   "    $s = $script:seam\n"
                   "    if ($s.fired -or -not $s.trigger -or $s.at -cne $At -or ([IO.Path]::GetFullPath($P).TrimEnd('\\') -ine $s.trigger)) { return }\n"
+                  "    if ($s.skip -gt 0) { $s.skip--; return }   # fire on a later read of the same name\n"
                   "    $s.fired = $true\n"
-                  "    if ($s.deny) { throw [UnauthorizedAccessException]::new(\"injected: access to '$P' is denied\") }\n"
                   "    foreach ($r in $s.remove) { $i = Get-Item -LiteralPath $r -Force; if ($i.LinkType) { [IO.Directory]::Delete($r) } elseif ($i.PSIsContainer) { [IO.Directory]::Delete($r, $true) } else { [IO.File]::Delete($r) } }\n"
+                  "    if ($s.deny) { throw [UnauthorizedAccessException]::new(\"injected: access to '$P' is denied\") }\n"
                   "}\n"
                   "function Get-PhysicalPath([string]$Path) { Invoke-Seam 'physical' $Path; & $realPhys $Path }\n"
                   "function Get-FileIdentity([string]$Path) { Invoke-Seam 'identity' $Path; & $realId $Path }\n"
@@ -12137,7 +12139,7 @@ class VanishedNameZoneTests(unittest.TestCase):
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        if trigger:
+        if trigger and must_fire:
             self.assertTrue(got["fired"], f"the seam never reached '{trigger}' at its {at} read (the name is not resolved one by one): {got}")
         return got
 
@@ -12181,6 +12183,40 @@ class VanishedNameZoneTests(unittest.TestCase):
         # accepted input before the write, so it stays OUTPUT_ZONE_UNRESOLVED (base behaviour)
         dest = self.run_dir / "batch-01.json"
         self._assert_unresolved(self._run("physical", dest, (dest,), dest=dest), dest=True)
+
+    def test_p2_a1_a_folder_destination_gone_at_its_own_listing_still_refuses(self) -> None:
+        # r1 pass 2 (adversary A1): the folder this run is about to write into is not a listed name; gone at its first listing it stays OUTPUT_ZONE_UNRESOLVED. RED on 40158238.
+        quiet = self.run_dir / "quiet"
+        self._assert_unresolved(self._run("list", quiet, (quiet,), dest=quiet, directory=True), dest=True)
+
+    def test_p2_a2_a_denied_identity_open_whose_name_is_gone_by_the_recheck_still_refuses(self) -> None:
+        # r1 pass 2 (adversary A2): gone is read off the failure itself (the census's Gone(e)): an access-denied open stays a denial though the name is gone a moment later.
+        # RED on 40158238 (the later absence alone skipped it).
+        b1 = self.run_dir / "batch-01.json"
+        self._assert_unresolved(self._run("identity", b1, (b1,), deny=True))
+        q1 = self.run_dir / "quiet" / "q1.out.txt"
+        self._assert_unresolved(self._run("identity", q1, (q1,), deny=True, dest=self.run_dir / "quiet", directory=True), dest=True)
+
+    def test_p2_a3_the_walk_meets_entries_in_the_base_order_so_an_alias_outranks_a_later_failure(self) -> None:
+        # r1 pass 2 (adversary A3): quiet\a holds a hard link of the input, quiet\z a file that will not identify. Get-ChildItem -Recurse meets a first, so the base returned the alias;
+        # a last-in-first-out walk met z first and typed OUTPUT_ZONE_UNRESOLVED. RED on 40158238.
+        (self.run_dir / "quiet" / "a").mkdir()
+        (self.run_dir / "quiet" / "z").mkdir()
+        os.link(self.spec, self.run_dir / "quiet" / "a" / "spec-alias.txt")
+        stale = self.run_dir / "quiet" / "z" / "stale.txt"
+        stale.write_text("s", encoding="utf-8")
+        got = self._run("identity", stale, deny=True, must_fire=False)
+        self.assertFalse(got["unresolved"], got)
+        self.assertIn("spec-alias.txt", got["why"])
+        dest = self._run("identity", stale, deny=True, dest=self.run_dir / "quiet", directory=True, must_fire=False)
+        self.assertEqual(dest["code"], "", dest)
+        self.assertIn("spec-alias.txt", dest["why"])
+
+    def test_p2_a4_an_owned_link_target_gone_at_the_hard_link_scan_still_refuses(self) -> None:
+        # r1 pass 2 (adversary A4): quiet is a junction; its target passes the nested walk and every identity read, then is removed just before the hard-link scan lists it. The
+        # junction stays, so it is a dangling link now: OUTPUT_ZONE_UNRESOLVED. RED on 40158238 (the scan skipped the target as vanished).
+        target = self._quiet_as_junction()
+        self._assert_unresolved(self._run("list", target, (target,), skip=1))
 
     def test_a2_a_session_default_get_childitem_file_hides_no_nested_alias(self) -> None:
         # r1 pass 1 (adversary A2): with $PSDefaultParameterValues['Get-ChildItem:File'] = $true the per-folder listing returned no folder, so quiet\sub was never descended and a
