@@ -1625,8 +1625,9 @@ function Get-InputContentRefusal {
     # before .endUtc (the stopwatch read first, so a stall between the two reads only shortens the room): a step past the end is no room (the typed refusal, no read started); a
     # step back never lengthens the stopwatch's room. A budget with no .endUtc (a fixed claim TTL, the gate's 30 s, the lease's room) keeps the stopwatch alone.
     $contentEndUtc = $(if ($null -ne $script:guardBudget -and $null -ne $script:guardBudget.PSObject.Properties['endUtc'] -and $script:guardBudget.endUtc -is [datetime]) { $script:guardBudget.endUtc.ToUniversalTime() } else { $null })
-    $contentRoom = { param([double]$AtSec = [double]::NaN)
-        $r = [double]$script:guardBudget.sec - $(if ([double]::IsNaN($AtSec)) { [double]$script:guardBudget.clock.Elapsed.TotalSeconds } else { $AtSec })
+    # r5 (hosted CI on da2db047, heavy 1/23): the stopwatch remainder keeps its pinned spelling; the UTC content end is applied to it as a second, separate cap
+    $contentRoom = {
+        $r = [double]($script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds)
         if ($null -ne $contentEndUtc) { $r = [Math]::Min([double]$r, [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }
         $r }
     foreach ($g in $script:guardedInputs) {
@@ -1644,17 +1645,20 @@ function Get-InputContentRefusal {
         }
         Set-GuardProgress $g "the $($g.kind) input $($g.path)" 'content'
         if ($g.kind -ceq 'spec') {
-            Wait-GuardReadSeam 'spec'
             # r19 (sol r18 B1, B2): the spec's bytes, read within what is left of the guard's budget, must be the bytes the export-budget preflight judged. A change is the typed
             # SPEC_CHANGED_AFTER_PREFLIGHT before the lease opens (the claim guard) and before any leg runs (the open guard); a read with no answer in the budget is SHARE_UNREACHABLE
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
             $specBound = $(if ($null -ne $script:guardBudget) { & $contentRoom } else { Get-SpecReadBoundSec })   # r4 A1: the lesser of the stopwatch and the UTC content end
-            # r4 pass 2 (adversary-ec774de0.json A2): the 2 s floor is checked again HERE, where the read is sized (after progress and the read seam, which can take the room the
+            # r4 pass 2 (adversary-ec774de0.json A2): the 2 s floor is checked again HERE, where the read is sized (after the progress step, which can take the room the
             # check above saw): a read is never started with less, with the same answer as the check above (the scalar form skips it only at the open guard)
             if ($null -ne $script:guardBudget -and -not ($specBound -ge $script:GuardReadMinSec)) {
                 if (-not $legPlanMode -and [string]$script:guardBudget.seam -ceq 'open') { continue }
                 return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "no time is left in $($script:guardBudget.what) to re-read the $($g.kind) input $($g.path); no leg runs on it" }
             }
+            # r5 (hosted CI on da2db047, heavy 5/23): the -GuardReadDelay 'spec' offline seam is the READ's own duration (as the identity and existence seams sleep inside their
+            # bounded native walk), so it runs once the read is sized, never between the floor check and the sizing: there it read as room taken before the read and refused a
+            # read sized with room. Production passes no seam and this returns at once; the progress step is still re-checked by the sizing check above.
+            Wait-GuardReadSeam 'spec'
             $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
@@ -1694,8 +1698,9 @@ function Get-InputContentRefusal {
             # the two reads (NTP, a VM resume) read as the share spent and a healthy build ended SHARE_UNREACHABLE (noAnswer false: no retry) with most of the guard left. No wall-clock read
             # sits between the two monotonic clocks now.
             $shareClock0 = $null; $shareEndSec = 0.0
-            # r4 (adversary-af437ef2.json A1): the share is the lesser of the stopwatch remainder at $shareAtSec and the UTC content end ($contentRoom), so a step past that end is no room
-            if ($null -ne $script:guardBudget) { $shareAtSec = $script:guardBudget.clock.Elapsed.TotalSeconds; $share = [Math]::Min(330.0, [double](& $contentRoom $shareAtSec)); $shareClock0 = $script:guardBudget.clock; $shareEndSec = $shareAtSec + [Math]::Max(0.0, $share) }
+            # r4 (adversary-af437ef2.json A1): the share is the lesser of the stopwatch remainder at $shareAtSec and the UTC content end, so a step past that end is no room. r5 (hosted
+            # CI on da2db047, heavy 5/23): the r26 pinned form `$share = Min(<cap>, <budget> - <one sample>)` stays as it is and the UTC end caps it in a separate statement
+            if ($null -ne $script:guardBudget) { $shareAtSec = $script:guardBudget.clock.Elapsed.TotalSeconds; $share = [Math]::Min(330.0, $script:guardBudget.sec - $shareAtSec); if ($null -ne $contentEndUtc) { $share = [Math]::Min([double]$share, [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }; $shareClock0 = $script:guardBudget.clock; $shareEndSec = $shareAtSec + [Math]::Max(0.0, $share) }
             if ($share -lt $script:GuardReadMinSec) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "no time is left in $($script:guardBudget.what) to read and hash the staged build for $short; no leg runs on it" } }
             # r5 (key3 r4 B1): no artifact hash while no claim is held (a budget with artifactsOff); the manifest itself is still re-read and compared
             $verifyArtifacts = -not ($null -ne $script:guardBudget -and $script:guardBudget.artifactsOff)
