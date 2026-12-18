@@ -156,18 +156,29 @@ $planDeadlineHit = $false
 # once the deadline cut one, no later lookup starts. -TestPathLookupDelaySec is the offline seam (a lookup that stalls; -TestPathLookupSite names the one site that stalls,
 # blank = every site); production passes neither.
 # r1 adversary (adversary-fb729403.json): A2 the bound is measured from ONE sample (the stopwatch started before it) and its end, less the 2 s reserve, is the end of the wait
-# AND of any answer acted on (-Clock/-EndSec and -EndUtc), so the worker's 1 s floor never grants more than the bound; A3 the WORKER holds both ends too and starts no path step
+# AND of any answer acted on (-Clock/-EndSec on the wait; both ends on the answer: r2 A5/A6), so the worker's 1 s floor never grants more than the bound; A3 the WORKER holds both ends too and starts no path step
 # (the seam's stall, each test, the creation, each resolution) once either has passed (a late worker is the deadline's, never FAILED); A1 the body is spliced into the worker's
 # own text (no script block built at run time); A6 every path is made absolute HERE first (ConvertTo-ChainLookupPath: lexical, no I/O), so a drive-relative 'C:fx.json' keeps
 # the caller's per-drive location, which a fresh worker runspace does not have, and no lookup depends on the worker's own location.
 $chainPathLookupHead = 'param($a) $ErrorActionPreference = ''Stop''; function Assert-LookupInTime { if ([DateTime]::UtcNow.Ticks -ge $a.endTicks -or $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec) { throw [TimeoutException]::new(''the lookup end had passed; no further path was touched'') } }; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Assert-LookupInTime; $v = @('
 $chainPathLookupTail = '); [pscustomobject]@{ ok = $true; late = $false; value = $v; error = $null } } catch [TimeoutException] { [pscustomobject]@{ ok = $false; late = $true; value = @(); error = $_.Exception.Message } } catch { [pscustomobject]@{ ok = $false; late = $false; value = @(); error = ($_.Exception.Message -replace ''\s+'', '' '') } }'
 function ConvertTo-ChainLookupPath([string]$Path) {
-    # the FileSystem path a caller's spelling names, made absolute against THIS session's locations (per drive); another provider's path is handed on as given
-    $prov = $null; $drv = $null
-    $fs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$prov, [ref]$drv) } catch { $null }
-    $(if ($fs -and $null -ne $prov -and $prov.Name -ceq 'FileSystem') { $fs } else { $Path })
+    # the FileSystem path a caller's spelling names, made absolute against THIS session's locations (per drive). r2 adversary A1 (adversary-a1f24089.json): no provider path API
+    # (one can auto-mount a drive letter the session does not hold yet and block on a dead volume): only the drives this session ALREADY holds (their root and per-drive
+    # location, kept in memory) and string joins. A drive the session does not hold, a provider-qualified or another provider's path is handed to the bounded worker as given.
+    try {
+        if ([IO.Path]::IsPathFullyQualified($Path)) { return $Path }
+        $m = [regex]::Match($Path, '^(?<d>[^\\/:]+):(?<r>(?!:).*)\z', [Text.RegularExpressions.RegexOptions]::Singleline)
+        $dr = $(if ($m.Success) { @($ExecutionContext.SessionState.Drive.GetAllForProvider('FileSystem') | Where-Object { $_.Name -eq $m.Groups['d'].Value }) | Select-Object -First 1 }
+            elseif ($Path -notmatch '::') { $ExecutionContext.SessionState.Drive.Current })
+        if ($null -eq $dr -or $dr.Provider.Name -cne 'FileSystem') { return $Path }
+        $rest = $(if ($m.Success) { $m.Groups['r'].Value } else { $Path })
+        $base = $(if ($rest -match '^[\\/]') { $dr.Root } else { [IO.Path]::Join($dr.Root, $dr.CurrentLocation) })
+        [IO.Path]::Join($base, $rest.TrimStart([char]'\', [char]'/'))
+    } catch { $Path }
 }
+# r2 adversary A7: -TestPathLookupSite binds through ValidateSet's culture-aware, case-blind compare (U+00AD binds as ''), so it is mapped back to the set member it bound as
+$pathLookupSite = @('', 'split', 'scripts', 'rundir', 'legspec') | Where-Object { [string]::Compare($TestPathLookupSite, $_, [StringComparison]::CurrentCultureIgnoreCase) -eq 0 } | Select-Object -First 1
 function Invoke-ChainPathLookup([string]$Site, [string]$Body, [hashtable]$Argument) {
     if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $null; bound = 0.0 } }
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -175,18 +186,23 @@ function Invoke-ChainPathLookup([string]$Site, [string]$Body, [hashtable]$Argume
     # (no room is no lookup, as Read-PlanSpec starts no read)
     if (-not ($bound -gt 0.0)) { $script:planDeadlineHit = $true; return [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $null; bound = $bound } }
     $endUtc = $deadline.AddSeconds(-2.0)
-    $delayMs = $(if (-not $TestPathLookupSite -or $TestPathLookupSite -eq $Site) { [int][Math]::Round($TestPathLookupDelaySec * 1000.0) } else { 0 })   # (r1 A8: the site binds case-blind, so it compares so)
+    $delayMs = $(if (-not $pathLookupSite -or $pathLookupSite -ceq $Site) { [int][Math]::Round($TestPathLookupDelaySec * 1000.0) } else { 0 })
     $a = @{ delayMs = $delayMs; endTicks = $endUtc.Ticks; clock = $clock; clockEndSec = $bound } + $Argument
-    $q = & (Get-Module VenueChain) { param($t, $a, $s, $c, $n, $e) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $n -EndIsBoundEnd -EndUtc $e } `
-        ($chainPathLookupHead + $Body + $chainPathLookupTail) $a ([Math]::Max(1.0, $bound)) $clock $bound $endUtc
+    # r2 adversary A6: the WAIT ends on the monotonic end only (-Clock/-EndSec, the bound from this one sample), the end the worker holds too, so the waiter can never see an end
+    # passed that the worker does not (a wall clock stepped past the deadline and back). The deadline itself is checked by the worker before every step and below, on the answer.
+    $q = & (Get-Module VenueChain) { param($t, $a, $s, $c, $n) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $n -EndIsBoundEnd } `
+        ($chainPathLookupHead + $Body + $chainPathLookupTail) $a ([Math]::Max(1.0, $bound)) $clock $bound
     $r = @($q.value)
     $err = [string]$q.error
     if ($q.answered -and $r.Count -eq 1 -and $null -ne $r[0].PSObject.Properties['ok']) {
-        if ($r[0].ok) { return [pscustomobject]@{ state = 'OK'; value = @($r[0].value); error = $null; bound = $bound } }
-        if (-not $r[0].late) { return [pscustomobject]@{ state = 'FAILED'; value = @(); error = [string]$r[0].error; bound = $bound } }
-        $err = [string]$r[0].error
+        # r2 adversary A5: an answer is acted on only while both ends still hold, checked here, after the helper returned it
+        $inTime = ($clock.Elapsed.TotalSeconds -lt $bound -and [DateTime]::UtcNow -lt $endUtc)
+        if ($r[0].ok -and $inTime) { return [pscustomobject]@{ state = 'OK'; value = @($r[0].value); error = $null; bound = $bound } }
+        if (-not $r[0].ok -and -not $r[0].late -and $inTime) { return [pscustomobject]@{ state = 'FAILED'; value = @(); error = [string]$r[0].error; bound = $bound } }
+        $err = $(if ($r[0].error) { [string]$r[0].error } else { 'the answer came after the lookup end' })
     }
-    if ($bound -ge $specReadCapSec -and ($deadline - [DateTime]::UtcNow).TotalSeconds -gt 2.0) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = $err; bound = $bound } }
+    # r2 adversary A3: TIMEOUT only when the lookup used its WHOLE cap on its own monotonic clock while the deadline is still further off; any other cut is the deadline's
+    if ($bound -ge $specReadCapSec -and $clock.Elapsed.TotalSeconds -ge $bound -and ($deadline - [DateTime]::UtcNow).TotalSeconds -gt 2.0) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = $err; bound = $bound } }
     $script:planDeadlineHit = $true
     [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $err; bound = $bound }
 }
@@ -197,16 +213,24 @@ function Stop-PathLookupTimeout([string]$What, [object]$Lookup) {
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
 # VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: only an entry with a comma is looked up (the lookup decided nothing for any other), through the bounded lookup. r1 adversary A5:
-# one the deadline cut short is kept WHOLE, as given: whether it is one path or a list was never decided, so it is reported as the caller spelled it (never as paths it was
-# split into, and never dropped: a file named ',' would split into nothing), and that plan runs nothing (it falls through to exit 3)
+# one the deadline cut short was never decided, so it is reported as the caller spelled it (never as paths no list would name, and never dropped: a file named ',' would split
+# into nothing) unless it has the shape of a list of files (r2: the expired-deadline plan of EFVLS r3 A9 keeps its two legs), and that plan runs nothing (exit 3)
 function Expand-PathList([string[]]$Items) {
     foreach ($i in $Items) {
         if ([string]::IsNullOrWhiteSpace($i)) { continue }
         if ($i -notlike '*,*') { $i; continue }
         $q = Invoke-ChainPathLookup 'split' 'Assert-LookupInTime; Test-Path -LiteralPath $a.p' @{ p = (ConvertTo-ChainLookupPath $i) }
         if ($q.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "'$i'" $q }
-        if ($q.state -ceq 'DEADLINE' -or ($q.state -ceq 'OK' -and [bool]@($q.value)[0])) { $i; continue }
-        $i -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        if ($q.state -ceq 'FAILED') { throw $q.error }   # (r2 adversary A4: a lookup that threw keeps its failure, as base's Test-Path did; never a "missing" answer)
+        $parts = @($i -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($q.state -ceq 'OK' -and [bool]@($q.value)[0]) { $i; continue }
+        # (an undecided entry -- the deadline cut its lookup -- is split only when it has the shape of a pwsh -File list of files: two or more parts, each with the whole entry's
+        # file extension, as 'a.json,b.json' does and 'C:\x\fx,comma.json' or ',' do not; otherwise it is kept whole. Either way that plan runs nothing.)
+        if ($q.state -ceq 'DEADLINE') {
+            $ext = [IO.Path]::GetExtension($i)
+            if ($parts.Count -lt 2 -or -not $ext -or @($parts | Where-Object { [IO.Path]::GetExtension($_) -ne $ext }).Count -gt 0) { $i; continue }
+        }
+        $parts
     }
 }
 $LegSpec = @(Expand-PathList $LegSpec)
@@ -318,7 +342,8 @@ function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecTex
 
 # The planned legs: name, spec path, backend ('' = whatever the spec lists, as Invoke-VenueLeg does with no -Backend).
 $plan = [System.Collections.Generic.List[object]]::new()
-if ($LegSet) {
+# (VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1 r2 adversary A2: once a path lookup hit the deadline, the set planner is not started: the plan is empty, and it ends DEADLINE below)
+if ($LegSet -and -not $planDeadlineHit) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     $setPath = Join-Path $here "legsets\$LegSet.json"
     $sp = try { Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
@@ -762,8 +787,11 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
     }
 }
 
+# VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1 r2 adversary A2: a plan the deadline already ended reads nothing more before its typed end: no gate log is read for the rate table
+# (no leg can wait for a window), and a plan the deadline left unread (the set planner was not started) still ends DEADLINE, exit 3, with CHAIN_RESULT
+if ($planDeadlineHit -and $plan.Count -eq 0) { $stopReason = 'DEADLINE'; $exitCode = 3; L "CHAIN_PLAN NOT_READ DEADLINE reason=deadline-before-plan legSet=$LegSet" }
 $rateTable = $null
-if ($PreferQuietWindows) {
+if ($PreferQuietWindows -and -not $planDeadlineHit) {
     $rt = Get-RateTable
     $rateTable = $rt.table
     L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
