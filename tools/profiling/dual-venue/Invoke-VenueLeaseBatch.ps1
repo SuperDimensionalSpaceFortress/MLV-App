@@ -3009,6 +3009,9 @@ function Add-Result([object]$Leg, [string]$Status, [hashtable]$Extra) {
 # r3 (opus r2b H3): the end of a run in ONE place, so no stop can skip a part of it: the legs never started are NOT_RUN, a receipt that could not be written is never an exit 0, and
 # LEASE_BATCH_RESULT is printed (and tried on batch.log). The normal end and an input-is-output refusal once a batch receipt exists both call it.
 function Write-RunSummary {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4 class sweep): the LEASE_BATCH_RESULT=<json> line is ONE object whatever a caller's
+    # $PSDefaultParameterValues says (ConvertTo-Json:AsArray wrapped it in an array; EscapeHandling changed its text): empty in this function's scope
+    $PSDefaultParameterValues = @{}
     # r5 (opus r4b B1): a hit the receipt guard saw that no later claim guard consumed (the final batch's, a deadline path's) is the run's typed stop, as that guard would have made it.
     # A stopping code already selected (3, 9, 12, ...) keeps its meaning; the suppressed receipts are in receiptPersistFailures either way.
     # r7: and a write the write guard refused (Test-RunDirWrite keeps its hit there too), including one refused below, while the summary is written

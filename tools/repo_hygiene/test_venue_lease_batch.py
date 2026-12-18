@@ -3850,9 +3850,27 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(got["cls"], ["FOREIGN_JOB_IN_LEASE", "FOREIGN_JOB_IN_LEASE"], got)
         self.assertIsInstance(json.loads(got["result"]), dict, got)
 
+    def test_foreign_job_admit_r11_adv22_a4_sweep_the_runner_writes_one_object_under_a_callers_defaults(self) -> None:
+        # adversary-e4237b5d.json A4 class sweep (siblings Invoke-VenueLeaseBatch.ps1:2945, 2948 and the LEASE_BATCH_RESULT line): the runner is a SCRIPT, so a caller that
+        # runs it in its own session (& Invoke-VenueLeaseBatch.ps1) hands it its $PSDefaultParameterValues. ConvertTo-Json:AsArray wrapped batch-01.json, each
+        # batches.jsonl line and the LEASE_BATCH_RESULT=<json> line in a JSON array. Each is one object now (Write-BatchReceipt, Write-RunSummary)
+        args, e = self.batch_cmd(self.specs[:1])
+        i = args.index("-File")
+        rest = " ".join(a if re.fullmatch(r"-[A-Za-z0-9]+", a) else "'" + psq(a) + "'" for a in args[i + 2:])
+        cmd = "$PSDefaultParameterValues['ConvertTo-Json:AsArray'] = $true; & '" + psq(args[i + 1]) + "' " + rest + "; exit $LASTEXITCODE"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=600, env=e)
+        rl = [x for x in r.stdout.splitlines() if x.startswith("LEASE_BATCH_RESULT=")]
+        self.assertEqual(len(rl), 1, (r.stdout[-2000:], r.stderr[-2000:]))
+        shapes = {"result": type(json.loads(rl[0][len("LEASE_BATCH_RESULT="):])).__name__,
+                  "jsonl": [type(json.loads(x)).__name__ for x in (self.run_dir / "batches.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()],
+                  "perBatch": type(json.loads((self.run_dir / "batch-01.json").read_text(encoding="utf-8-sig"))).__name__}
+        self.assertEqual(shapes, {"result": "dict", "jsonl": ["dict"], "perBatch": "dict"}, (shapes, r.stderr[-2000:]))
+
     def test_foreign_job_admit_r11_adv22_a4_sibling_the_lease_ledger_row_is_one_object_under_a_callers_defaults(self) -> None:
-        # adversary-e4237b5d.json A4 sibling VenueChain.psm1 Add-VenueLeaseLedger: a caller's ConvertTo-Json:AsArray default wrapped the ledger row in a JSON array. The row is
-        # now one object, and the caller's default is still in force after the call (the writer empties it in its own scope only)
+        # adversary-e4237b5d.json A4 named VenueChain.psm1 Add-VenueLeaseLedger as a sibling. It is NOT one: a script-module function does not take its caller's
+        # $PSDefaultParameterValues (the module's own session state answers the lookup), so the row was one object on e4237b5d too (this test passes there:
+        # red-8c2ff0ea-r11-2.txt in the r11 run dir). It pins that the ledger row stays one object under a caller's ConvertTo-Json:AsArray default, and that the
+        # caller's default is still in force after the call
         case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
         script = (
             f"$m = Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking -PassThru\n"

@@ -2471,8 +2471,9 @@ function Read-VenueLeaseLedger {
 function Add-VenueLeaseLedger {
     # Appends one lease to the ledger (the caller holds the venue claim).
     param([Parameter(Mandatory)][string]$Venue, [string]$ClaimDir = '', [Parameter(Mandatory)]$Row)
-    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4 sibling): one ledger row is ONE object whatever the caller's $PSDefaultParameterValues says
-    # (ConvertTo-Json:AsArray wrapped it in an array, a row the ledger reader skips): empty in this scope
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4, named sibling): one ledger row is ONE object whatever a caller's $PSDefaultParameterValues
+    # says. Imported as a module (every caller today) this function does not take its caller's defaults at all (test ..._a4_sibling_the_lease_ledger_row_is_one_object...,
+    # green on e4237b5d too); the empty table here only keeps the row one object if the module's text is ever dot-sourced into a caller's scope, where AsArray would apply
     $PSDefaultParameterValues = @{}
     $path = Get-VenueLeaseLedgerPath -Venue $Venue -ClaimDir $ClaimDir
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
