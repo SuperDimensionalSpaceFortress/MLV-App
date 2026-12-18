@@ -209,6 +209,9 @@ public:
      * made. Its room was set up before the read (takeCensus), so it allocates only where that setup failed (public for
      * tests). */
     static void handOver( QVector<quint32> &owed, const QVector<quint32> &pids );
+    /* r13 (adversary ba7e2e4d A1): takeCensus's setup step that leaves owed holding each pid once, before the read
+     * (public for tests). Answers whether it ran to the end. */
+    static bool dedupOwed( QVector<quint32> &owed, const std::function<bool()> &spent );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.

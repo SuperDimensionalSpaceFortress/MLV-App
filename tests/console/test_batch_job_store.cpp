@@ -2608,6 +2608,181 @@ TEST(BatchWorkerPool, ATreeIsNeverSettledOnceTheWaitIsSpent)
     ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>(), [&]() { return BatchWorkerPool::settleTickSpent(tickMs); }));
 }
 
+/* r13, adversary ba7e2e4d A1 (the json's input: a settle tick, owed = [7000], a query listing [9000] (assigned 1) whose
+ * append ends at 8.8 ms, the next check at 12 ms). The read ended after the tick's budget, so its pids are handed to owed.
+ * That hand-over looked each pid up in owed first, so disjoint lists cost |pids| x |owed| visits after the cut. It now
+ * appends the list as it is: no lookup starts once the wait is spent (the dedup runs before the next read, see
+ * ACensusDedupsOwedBeforeItsReadAndStopsAtTheDeadline). Property over every owed and every list of 0 to 3 pids drawn from
+ * {7000, 9000, 9004} (repeats and overlaps included): owed afterwards is exactly owed before followed by the list, and
+ * with room for the list its room and storage are unchanged (no allocation). Through takeCensus, a late read's list is
+ * handed over the same way, also when it repeats a pid already owed. */
+TEST(BatchWorkerPool, AHandOverAfterTheWaitMakesNoLookup)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    {
+        QVector<quint32> owed;
+        owed << 7000u;
+        qint64 tickMs = 8;
+        const auto late = [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+            pids << 9000u;
+            assigned = 1;
+            tickMs = 12;
+            return R::Whole;
+        };
+        const auto spent = [&]() { return BatchWorkerPool::settleTickSpent(tickMs); };
+        ASSERT_TRUE(!BatchWorkerPool::takeCensus(late, [](quint32) { return false; }, spent, owed));
+        ASSERT_TRUE(owed == QVector<quint32>() << 7000u << 9000u);
+        owed.clear();
+        owed << 9000u;
+        tickMs = 8;
+        ASSERT_TRUE(!BatchWorkerPool::takeCensus(late, [](quint32) { return false; }, spent, owed));
+        ASSERT_TRUE(owed == QVector<quint32>() << 9000u << 9000u); /* appended as it is: no lookup ran */
+    }
+    const quint32 pool[] = { 7000u, 9000u, 9004u };
+    QVector<QVector<quint32>> lists;
+    for (int len = 0; len <= 3; ++len)
+    {
+        int total = 1;
+        for (int k = 0; k < len; ++k) total *= 3;
+        for (int code = 0; code < total; ++code)
+        {
+            QVector<quint32> l;
+            for (int k = 0, c = code; k < len; ++k, c /= 3) l << pool[c % 3];
+            lists << l;
+        }
+    }
+    ASSERT_EQ(40, int(lists.size()));
+    int points = 0;
+    for (const QVector<quint32> &before : lists)
+        for (const QVector<quint32> &pids : lists)
+        {
+            QVector<quint32> owed = before;
+            owed.reserve(before.size() + pids.size());
+            const qsizetype room = owed.capacity();
+            const quint32 *data = owed.constData();
+            BatchWorkerPool::handOver(owed, pids);
+            ASSERT_TRUE(owed == before + pids);
+            ASSERT_EQ(room, owed.capacity());
+            if (room > 0) ASSERT_TRUE(data == owed.constData());
+            ++points;
+        }
+    ASSERT_EQ(40 * 40, points);
+}
+
+/* r13, adversary ba7e2e4d A1 (the class: no lookup once the wait is spent). With the hand-over a plain append, a census
+ * cut after its read may leave a pid owed twice; the next census's setup (dedupOwed, before its read) leaves owed holding
+ * each pid once. It asks spent() before each pid's lookup and between a lookup that finds a new pid and its write, so no
+ * step starts once the wait is spent, and it compacts in place: it never allocates, and a cut leaves owed as long as it
+ * was, every pid still in it. Property against an oracle (the pids in first-seen order) over every owed of 0 to 5 pids
+ * drawn from {7000, 9000, 9004} and the wait passing at the 1st to the (2n+3)th query (that is, never): once spent() has
+ * said true it is not asked again; a cut answers false with owed as long as before and holding every pid it held; a run
+ * to the end answers true with owed equal to the oracle; owed's room and storage never change. */
+TEST(BatchWorkerPool, ACensusDedupsOwedBeforeItsReadAndStopsAtTheDeadline)
+{
+    {
+        QVector<quint32> owed;
+        owed << 9000u << 9000u;
+        owed.detach();
+        ASSERT_TRUE(BatchWorkerPool::dedupOwed(owed, []() { return false; }));
+        ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    }
+    const quint32 pool[] = { 7000u, 9000u, 9004u };
+    int points = 0;
+    int expectedPoints = 0;
+    for (int len = 0; len <= 5; ++len)
+    {
+        int total = 1;
+        for (int k = 0; k < len; ++k) total *= 3;
+        expectedPoints += total * (2 * len + 3);
+        for (int code = 0; code < total; ++code)
+            for (int flipAt = 1; flipAt <= 2 * len + 3; ++flipAt)
+            {
+                QVector<quint32> before;
+                for (int k = 0, c = code; k < len; ++k, c /= 3) before << pool[c % 3];
+                QVector<quint32> oracle;
+                for (quint32 p : before)
+                    if (!oracle.contains(p)) oracle << p;
+                QVector<quint32> owed = before;
+                owed.detach();
+                const qsizetype room = owed.capacity();
+                const quint32 *data = owed.constData();
+                int queries = 0;
+                int afterTrue = 0;
+                bool flipped = false;
+                const bool ran = BatchWorkerPool::dedupOwed(owed, [&]() {
+                    if (flipped) ++afterTrue;
+                    if (++queries >= flipAt) flipped = true;
+                    return flipped;
+                });
+                ASSERT_EQ(0, afterTrue);
+                ASSERT_EQ(!flipped, ran);
+                if (ran)
+                    ASSERT_TRUE(owed == oracle);
+                else
+                {
+                    ASSERT_EQ(before.size(), owed.size());
+                    for (quint32 p : before) ASSERT_TRUE(owed.contains(p));
+                }
+                ASSERT_EQ(room, owed.capacity());
+                if (len > 0) ASSERT_TRUE(data == owed.constData());
+                ++points;
+            }
+    }
+    ASSERT_EQ(expectedPoints, points);
+}
+
+/* r13, adversary ba7e2e4d A1 (the bound; a control that holds before and after the change): with the hand-over a plain
+ * append and the dedup in the setup, censuses cut at the same step any number of times never grow owed past its distinct
+ * pids plus one read's list. Scaling pin over 1, 2, 4, 8 and 16 successive censuses, each cut at the 1st to the 40th query
+ * of spent(), owed before [], [9000] or [9000, 7000], a read listing [9000], [9000, 9004] or [9000, 9000], every hold
+ * undecided: owed's length after every census is at most the distinct pids of owed before and the list plus the list's
+ * length (the same bound at 16 censuses as at 1), every pid owed before is still owed, and once a read ran every pid it
+ * listed is owed. */
+TEST(BatchWorkerPool, ACutCensusNeverGrowsOwedPastItsDistinctPidsPlusOneList)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    int points = 0;
+    for (int flipAt = 1; flipAt <= 40; ++flipAt)
+        for (int censuses : { 1, 2, 4, 8, 16 })
+            for (int before : { 0, 1, 2 })
+                for (int listing : { 0, 1, 2 })
+                {
+                    QVector<quint32> owedBefore;
+                    if (before >= 1) owedBefore << 9000u;
+                    if (before >= 2) owedBefore << 7000u;
+                    QVector<quint32> listed;
+                    listed << 9000u;
+                    if (listing == 1) listed << 9004u;
+                    if (listing == 2) listed << 9000u;
+                    QVector<quint32> distinct;
+                    for (quint32 p : owedBefore + listed)
+                        if (!distinct.contains(p)) distinct << p;
+                    const int bound = int(distinct.size() + listed.size());
+                    QVector<quint32> owed = owedBefore;
+                    bool readRan = false;
+                    int longest = 0;
+                    for (int c = 0; c < censuses; ++c)
+                    {
+                        int queries = 0;
+                        BatchWorkerPool::takeCensus(
+                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                                readRan = true;
+                                pids << listed;
+                                assigned = quint32(listed.size());
+                                return R::Whole;
+                            },
+                            [](quint32) { return false; }, [&]() { return ++queries >= flipAt; }, owed);
+                        longest = qMax(longest, int(owed.size()));
+                    }
+                    ASSERT_TRUE(longest <= bound);
+                    for (quint32 p : owedBefore) ASSERT_TRUE(owed.contains(p));
+                    if (readRan)
+                        for (quint32 p : listed) ASSERT_TRUE(owed.contains(p));
+                    ++points;
+                }
+    ASSERT_EQ(40 * 5 * 3 * 3, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles

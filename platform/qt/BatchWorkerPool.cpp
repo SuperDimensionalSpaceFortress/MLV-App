@@ -595,6 +595,14 @@ void BatchWorkerPool::handOver( QVector<quint32> &owed, const QVector<quint32> &
         if( !owed.contains( pid ) ) owed.append( pid );
 }
 
+bool BatchWorkerPool::dedupOwed( QVector<quint32> &owed, const std::function<bool()> &spent )
+{
+    /* r13 RED seam: the old census had no such step (handOver searched owed instead) */
+    Q_UNUSED( owed );
+    Q_UNUSED( spent );
+    return true;
+}
+
 void BatchWorkerPool::closeTree( Child &child )
 {
 #ifdef Q_OS_WIN
