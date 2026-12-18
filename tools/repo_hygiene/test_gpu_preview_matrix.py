@@ -782,5 +782,229 @@ class CommandLineTests(unittest.TestCase):
             self.assertNotIn(str(tmp), err.getvalue())
 
 
+class AdversaryR14Tests(unittest.TestCase):
+    """GPU-PREVIEW-PRESENTATION-RUNTIME-1 r14: adversary 57fe0914 A6-A18, each input fed as the finding gives it."""
+
+    def cell_refused(self, world, scale, mode, binding=BINDING):
+        rows, refusals = gpm.assemble([s.parsed() for s in world], binding, "bachelor", CLIPS)
+        self.assertNotIn((scale, mode), {(r["scale"], r["mode"]) for r in rows})
+        self.assertTrue(refusals)
+        return rows, refusals
+
+    def cli(self, world, mutate=None, out_name="preview-matrix.json"):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = CommandLineTests.setup_request(None, tmp)
+            for p in ev.iterdir():
+                p.unlink()
+            for s in world:
+                (ev / s.name).write_text(s.text())
+            if mutate:
+                mutate(tmp, req, ev)
+            out = tmp / "out" / out_name
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gpm.main(CommandLineTests.argv(None, tmp, req, ev, out), FOOTAGE_TABLE)
+            text = out.read_text() if out.exists() else None
+            return rc, text, err.getvalue()
+
+    # A6: booleans and integral floats are not the schema's integers
+    def test_a6_bool_and_float_are_not_integers(self):
+        def nr_actual_true(w):
+            for p in presents(find(w, "noreadback-s1.jsonl"), "no-readback"):
+                p["actual_scale"] = True
+            return 1, "no-readback"
+
+        def nr_requested_true(w):
+            presents(find(w, "noreadback-s1.jsonl"), "no-readback")[0]["requested_scale"] = True
+            return 1, "no-readback"
+
+        def nr_painted_true(w):
+            p = presents(find(w, "noreadback-s1.jsonl"), "no-readback")[0]
+            p["serial"], p["painted_serial"] = 1, True
+            return 1, "no-readback"
+
+        def nr_width_float(w):
+            p = presents(find(w, "noreadback-s1.jsonl"), "no-readback")[0]
+            p["digest"]["width"] = float(p["digest"]["width"])
+            return 1, "no-readback"
+
+        def seek_target_float(w):
+            next(e for e in find(w, "main-s1.jsonl").events if e["kind"] == "seek")["target_frame"] = 40.0
+            return 1, "seek"
+
+        def pause_frame_float(w):
+            next(e for e in find(w, "main-s1.jsonl").events if e["kind"] == "pause")["frame"] = 21.0
+            return 1, "pause"
+
+        for mutate in (nr_actual_true, nr_requested_true, nr_painted_true, nr_width_float, seek_target_float,
+                       pause_frame_float):
+            with self.subTest(case=mutate.__name__):
+                world = good_world()
+                scale, mode = mutate(world)
+                self.cell_refused(world, scale, mode)
+
+    # A7: a duplicate key is refused, never resolved to its last occurrence
+    def test_a7_duplicate_json_keys_are_refused(self):
+        n = find(good_world(), "noreadback-s1.jsonl")
+        lines = n.text().splitlines()
+        end = json.loads(lines[-1])
+        lines[-1] = ('{"capture_readbacks":1,"capture_readbacks":0,"kind":"end","processing_readbacks":0,"seq":%d}'
+                     % end["seq"])
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "noreadback-s1.jsonl"
+            p.write_text("\n".join(lines) + "\n")
+            with self.assertRaises(gpm.Refusal) as ctx:
+                gpm.load_session(p)
+            self.assertEqual(ctx.exception.code, "BAD_EVIDENCE")
+
+        def dup_binding(tmp, req, ev):
+            body = json.dumps(dict(BINDING, archive="d" * 64))
+            (req / "binding.json").write_text(body[:-1] + ', "exe": "' + "c" * 64 + '"}')
+        rc, text, _ = self.cli(good_world(), dup_binding)
+        self.assertEqual((rc, text), (1, None))
+
+    # A8: blank binaries on both sides are unbound, not equal
+    def test_a8_blank_binaries_are_unbound(self):
+        world = good_world()
+        for s in world:
+            s.head["exe_sha256"] = s.head["dll_sha256"] = ""
+        rows, refusals = gpm.assemble([s.parsed() for s in world], dict(BINDING, exe="", dll=""), "bachelor", CLIPS)
+        self.assertEqual(rows, [])
+        self.assertTrue(refusals and all(r["code"] in ("UNBOUND_BINARY", "MISSING") for r in refusals), refusals)
+
+        def blank(tmp, req, ev):
+            (req / "binding.json").write_text(json.dumps(dict(BINDING, exe="", dll="", archive="d" * 64)))
+        rc, text, _ = self.cli(world, blank)
+        self.assertEqual(rc, 1)
+
+    # A9: the last playing presentation before Pause carries a valid digest, route and backend
+    def test_a9_pause_lead_in_is_checked(self):
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        pause_at = next(i for i, e in enumerate(m.events) if e["kind"] == "pause")
+        lead = m.events[pause_at - 1]
+        self.assertEqual((lead["kind"], lead["frame"]), ("present", 21))
+        lead["backend"] = lead["route"] = None
+        lead["digest"] = {"basis": "unavailable", "failure": "gpu_digest_draw_failed"}
+        self.cell_refused(world, 1, "pause")
+
+    # A10: a seek's request_serial is the last presentation serial before it
+    def test_a10_seek_request_serial_is_bound_to_the_last_presentation(self):
+        world = good_world()
+        next(e for e in find(world, "main-s1.jsonl").events if e["kind"] == "seek")["request_serial"] = -1
+        self.cell_refused(world, 1, "seek")
+
+    # A11: a frame number is a uint32 VIDF number, never the runtime's -1 sentinel or wider
+    def test_a11_frame_is_a_uint32(self):
+        for frame in (-1, 1 << 32):
+            with self.subTest(frame=frame):
+                world = good_world()
+                presents(find(world, "noreadback-s1.jsonl"), "no-readback")[0]["frame"] = frame
+                self.cell_refused(world, 1, "no-readback")
+
+    # A12: each readback-route presentation is a processing readback
+    def test_a12_readback_route_frames_are_counted(self):
+        world = good_world()
+        m = find(world, "main-s1.jsonl")
+        for e in m.events:
+            if e["kind"] in ("phase", "end"):
+                e["processing_readbacks"] = 0
+        self.cell_refused(world, 1, "cold")
+
+    # A13: the clip facts come from the bytes that were content-checked, not from a later reopen of the name
+    def test_a13_clip_header_is_read_from_the_verified_bytes(self):
+        from unittest import mock
+        other = header_bytes(1920, 1080, 1, 0, 1, 0, 0x9999)
+        real = gpm.verify_footage
+
+        def verify_then_swap(clip_id, parts, table=None):
+            real(clip_id, parts, table)
+            if clip_id == "M16-1243":
+                Path(parts[0]).write_bytes(other)
+
+        with mock.patch.object(gpm, "verify_footage", verify_then_swap):
+            rc, text, _ = self.cli(good_world())
+        self.assertEqual(rc, 1)
+        if text is not None:
+            self.assertNotEqual(json.loads(text)["clips"]["A"]["token"], clip_from(other, "M16-1243", "A")["token"])
+
+    # A14: the owner line is exactly 'CLIP <venue>: <clip id>' for the record's own venue and clip
+    def test_a14_owner_line_is_exact(self):
+        def rec(venue, clip, line):
+            return {"records": [{"venue": venue, "clipId": clip, "recordedBy": "owner", "ownerLine": line,
+                                 "ownerLineSha256": hashlib.sha256(line.encode()).hexdigest()}]}
+        for line in ("CLIP ultramagnus: M16-1243", "CLIP bachelor: M16-12430", "CLIP bachelor: M16-1243 and more"):
+            with self.subTest(line=line), self.assertRaises(gpm.Refusal):
+                gpm.require_consent(rec("bachelor", "M16-1243", line), "bachelor", "M16-1243")
+        gpm.require_consent(rec("bachelor", "M16-1243", "CLIP bachelor: M16-1243"), "bachelor", "M16-1243")
+        gpm.require_consent(rec("ultra-magnus", "M16-1456", "CLIP ultramagnus: M16-1456"), "ultra-magnus", "M16-1456")
+        gpm.require_consent(rec("ultra-magnus", "M16-1456", "CLIP ultra-magnus: M16-1456"), "ultra-magnus", "M16-1456")
+
+    # A15: a truncated session still yields a partial matrix (running:false, its refusal listed)
+    def test_a15_truncated_session_still_writes_the_partial_matrix(self):
+        def truncate(tmp, req, ev):
+            p = ev / "main-s2.jsonl"
+            p.write_text("\n".join(p.read_text().splitlines()[:-1]) + "\n")
+            (tmp / "out").mkdir()
+            (tmp / "out" / "preview-matrix.json").write_text('{"status": "measured", "old": true}')
+        rc, text, _ = self.cli(good_world(), truncate)
+        self.assertEqual(rc, 1)
+        doc = json.loads(text)
+        self.assertEqual((doc["status"], doc["running"], len(doc["preview"])), ("partial", False, 19))
+        self.assertNotIn("old", doc)
+        self.assertTrue(any(r.get("session") == "main-s2.jsonl" and r["code"] == "BAD_EVIDENCE"
+                            for r in doc["refusals"]))
+
+    # A16: the staging name does not grow with the destination name
+    def test_a16_staging_name_is_short(self):
+        from unittest import mock
+        seen = []
+        real = tempfile.mkstemp
+
+        def capture(*a, **kw):
+            seen.append(kw)
+            return real(*a, **kw)
+        with mock.patch.object(gpm.tempfile, "mkstemp", capture):
+            rc, _, _ = self.cli(good_world(), out_name="m" * 120 + ".json")
+        self.assertEqual(rc, 0)
+        self.assertTrue(seen)
+        for kw in seen:
+            self.assertLessEqual(len(kw.get("prefix", "")) + len(kw.get("suffix", "")) + 8, 32, kw)
+
+    # A17: assemble's own contract refuses a session with no end and a wrong-shaped field (no exception)
+    def test_a17_assemble_refuses_truncated_and_wrong_shaped_sessions(self):
+        world = good_world()
+        extra = copy.deepcopy(find(world, "main-s1.jsonl").parsed())
+        extra["name"], extra["events"] = "extra.jsonl", []
+        rows, refusals = gpm.assemble([s.parsed() for s in world] + [extra], BINDING, "bachelor", CLIPS)
+        self.assertTrue(any(r.get("session") == "extra.jsonl" for r in refusals), refusals)
+        world = good_world()
+        presents(find(world, "noreadback-s1.jsonl"), "no-readback")[0]["digest"] = [1]
+        rows, refusals = gpm.assemble([s.parsed() for s in world], BINDING, "bachelor", CLIPS)
+        self.assertTrue(any(r.get("session") == "noreadback-s1.jsonl" and r["code"] == "BAD_EVIDENCE"
+                            for r in refusals), refusals)
+
+    # A18: no path reaches the matrix, from a refusal detail or from an accepted row's reason
+    def test_a18_the_matrix_never_carries_a_path(self):
+        def basis(w):
+            presents(find(w, "main-s1.jsonl"), "cold")[0]["digest"]["basis"] = "C:/private/capture.png"
+
+        def reason(w):
+            for p in presents(find(w, "main-s1.jsonl"), "cold"):
+                p["backend"], p["route"], p["reason"] = "cpu-fallback", "cpu", "C:/private/capture.png"
+
+        for mutate in (basis, reason):
+            with self.subTest(case=mutate.__name__):
+                world = good_world()
+                mutate(world)
+                rc, text, err = self.cli(world)
+                self.assertEqual(rc, 1)
+                self.assertNotIn("private", text)
+                self.assertNotIn("private", err)
+
+
 if __name__ == "__main__":
     unittest.main()

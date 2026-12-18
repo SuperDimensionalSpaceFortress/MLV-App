@@ -97,6 +97,22 @@ Rules for every row:
   different frame identities in one process may not share a digest (an unchanged tail image).
 - **Provenance.** The session's source, exe and dll are the request's `binding.json`. The host
   is the request's host. A cell seen twice is refused, not chosen.
+- **Types.** Scales, serials, digest sizes, seek targets and frames are JSON integers. A boolean
+  or a float such as `21.0` is refused. A frame is a uint32 VIDF number, so the runtime's `-1`
+  sentinel is refused. A JSON object that repeats a key is refused, in the evidence and in
+  `binding.json` and `request.json`. Blank exe or dll values are unbound.
+- **Every presentation in the phase.** The pause row's playing lead-in is held to the same
+  backend, route, scale and digest rules as the row itself. A seek's `request_serial` is the
+  last serial presented before it. The processing readback count of a phase is at least the
+  number of its readback-route presentations.
+- **No path out.** A reason is the runtime's own words, never a path. Path-like text in a
+  refusal is redacted before it is written.
+- **Partial output.** A session file that does not load (truncated or malformed) is one refusal
+  in the partial matrix. The matrix is still written, with `running: false`.
+- **Clip facts.** The clip header is read from part 0 through one handle that also re-proves
+  that part's consented length and sha256, never from a second open of the file name.
+- **Consent line.** The owner line is exactly `CLIP <venue>: <clip id>`, or the same line with
+  the hyphens removed from the venue name.
 
 ## Invocation (on the venue, after `gpu_evidence.py --bind`)
 

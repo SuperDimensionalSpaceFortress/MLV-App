@@ -83,6 +83,50 @@ def refuse(ok: bool, code: str, message: str) -> None:
         raise Refusal(code, message)
 
 
+# r14 (adversary 57fe0914 A18): a path never reaches the matrix or stderr. Evidence strings are quoted into refusal
+# details, so every token that carries a path separator or a drive prefix is redacted where a refusal is recorded.
+_PATHLIKE = re.compile(r"\S*[/\\]\S*|\S*(?<![0-9A-Za-z])[A-Za-z]:\S*")
+
+
+def _scrub(text: str) -> str:
+    return _PATHLIKE.sub("<redacted>", text)
+
+
+def _refusal(r: Refusal, **where) -> dict:
+    return dict(where, code=r.code, detail=_scrub(str(r)))
+
+
+def _no_duplicate_keys(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    refuse(len(keys) == len(set(keys)), "BAD_EVIDENCE", "a JSON object repeats a key")
+    return dict(pairs)
+
+
+def _no_constant(name: str):
+    raise Refusal("BAD_EVIDENCE", f"non-finite JSON number {name}")
+
+
+def loads_strict(text):
+    """json.loads that refuses a repeated key (r14, adversary 57fe0914 A7: json.loads keeps the LAST occurrence, so a
+    record could carry a contradicting counter that validation never saw) and NaN/Infinity."""
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+
+
+def _is_int(value) -> bool:
+    # r14 (adversary 57fe0914 A6): True == 1 and 21.0 == 21 in Python; the schema's integers are JSON integers only
+    return type(value) is int
+
+
+def _hex64(value) -> bool:
+    return isinstance(value, str) and HEX64.fullmatch(value) is not None
+
+
+def _frame(value, what: str = "frame") -> int:
+    # r14 (adversary 57fe0914 A11): an original VIDF frame number is a uint32; -1 is the runtime's unknown-frame sentinel
+    refuse(_is_int(value) and 0 <= value <= 0xFFFFFFFF, "BAD_EVIDENCE", f"{what} is not a VIDF frame number: {value!r}")
+    return value
+
+
 # --------------------------------------------------------------------------------------------- display dimensions
 
 def _f32(value: float) -> float:
@@ -128,10 +172,37 @@ def display_dims(rawi_width: int, rawi_height: int, aspect: float) -> tuple[int,
 
 # --------------------------------------------------------------------------------------------- clip header (venue)
 
-def read_clip_header(path: Path, limit: int = 1 << 20) -> dict:
+_HEADER_LIMIT = 1 << 20
+
+
+def read_clip_header(path: Path, limit: int = _HEADER_LIMIT) -> dict:
     """Read MLVI, RAWI and RAWC from the first blocks of an .MLV. Returns the pseudonymous token and dims, never a path."""
     with open(path, "rb") as fh:
         data = fh.read(limit)
+    return parse_clip_header(data)
+
+
+def read_verified_clip_header(path: Path, expected_length: int, expected_sha256: str) -> dict:
+    """r14 (adversary 57fe0914 A13): the header is parsed from the very bytes whose length and sha256 equal the consented
+    part, read through ONE handle, so a part replaced after the content check can never supply the clip facts."""
+    digest = hashlib.sha256()
+    head = bytearray()
+    length = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+            length += len(chunk)
+            if len(head) < _HEADER_LIMIT:
+                head += chunk[:_HEADER_LIMIT - len(head)]
+    refuse(length == expected_length and digest.hexdigest() == str(expected_sha256).lower(), "FOOTAGE_NOT_VERIFIED",
+           "part 0 changed after its content check")
+    return parse_clip_header(bytes(head))
+
+
+def parse_clip_header(data: bytes) -> dict:
     refuse(len(data) >= 16 and data[:4] == b"MLVI", "BAD_CLIP", "not an MLV file")
     mlvi_size = struct.unpack_from("<I", data, 4)[0]
     refuse(16 <= mlvi_size <= len(data), "BAD_CLIP", "MLVI block size")
@@ -171,26 +242,46 @@ def committed_consent(repo: Path) -> dict:
     work = (repo / CONSENT_PATH).read_bytes()
     refuse(raw.replace(b"\r\n", b"\n") == work.replace(b"\r\n", b"\n"), "CONSENT_NOT_COMMITTED",
            "working copy of the consent registry differs from HEAD")
-    return json.loads(raw)
+    return loads_strict(raw)
+
+
+def _footage_gate():
+    gates = Path(__file__).resolve().parents[1] / "gates"
+    if str(gates) not in sys.path:
+        sys.path.insert(0, str(gates))
+    import verify_consented_footage  # noqa: E402  (protected tooling, imported by path like its peers)
+    return verify_consented_footage
 
 
 def verify_footage(clip_id: str, parts: list[Path], table=None) -> None:
     """The protected content check (tools/gates/verify_consented_footage.py) BEFORE the clip is opened: every part's
     length and sha256 against the hook's frozen OWNER_CONSENTED_FOOTAGE table. ``table`` exists for fixture tests."""
-    gates = Path(__file__).resolve().parents[1] / "gates"
-    if str(gates) not in sys.path:
-        sys.path.insert(0, str(gates))
-    from verify_consented_footage import verify  # noqa: E402  (protected tooling, imported by path like its peers)
-    result = verify(clip_id, [str(p) for p in parts], table=table)
+    result = _footage_gate().verify(clip_id, [str(p) for p in parts], table=table)
     refuse(result.ok, "FOOTAGE_NOT_VERIFIED", f"{clip_id} content check {result.status}")
+
+
+def consented_part0(clip_id: str, table=None) -> tuple[int, str]:
+    """(length, sha256) of the clip's first part in the same frozen table the content check uses."""
+    table = _footage_gate().load_consent_table() if table is None else table
+    parts = table["clips"].get(clip_id)
+    refuse(bool(parts), "FOOTAGE_NOT_VERIFIED", f"{clip_id} has no consented parts")
+    return int(parts[0][0]), str(parts[0][1])
 
 
 def require_consent(registry: dict, host: str, clip_id: str) -> None:
     refuse(clip_id in CONSENTED_CLIPS, "CLIP_NOT_APPROVED", f"{clip_id} is not one of {CONSENTED_CLIPS}")
-    for rec in registry.get("records", []):
+    # r14 (adversary 57fe0914 A14): the owner line is exactly 'CLIP <venue>: <clip id>' for the record's own venue
+    # (or that venue with its hyphens removed, the one other spelling DualVenueRunner.psm1's consent reader admits),
+    # never a substring match, which let another venue's line or a longer clip id qualify
+    spellings = {f"CLIP {v}: {clip_id}" for v in (host, host.replace("-", ""))}
+    records = registry.get("records", []) if isinstance(registry, dict) else []
+    for rec in records if isinstance(records, list) else []:
+        if not isinstance(rec, dict):
+            continue
         if rec.get("venue") == host and rec.get("clipId") == clip_id and rec.get("recordedBy") == "owner":
             line = rec.get("ownerLine", "")
-            if hashlib.sha256(line.encode("utf-8")).hexdigest() == rec.get("ownerLineSha256") and clip_id in line:
+            if (isinstance(line, str) and line in spellings
+                    and hashlib.sha256(line.encode("utf-8")).hexdigest() == rec.get("ownerLineSha256")):
                 return
     raise Refusal("CLIP_NOT_APPROVED", f"no committed per-clip owner record for {host}/{clip_id}")
 
@@ -200,14 +291,20 @@ def require_consent(registry: dict, host: str, clip_id: str) -> None:
 def load_session(path: Path) -> dict:
     # r13 pass 1 (adversary 9d02f706 A4): ONE read; the events parsed and the sha256 recorded are of the same bytes
     data = path.read_bytes()
-    lines = [ln for ln in data.decode("utf-8").splitlines() if ln.strip()]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refusal("BAD_EVIDENCE", f"{path.name} is not UTF-8") from None
+    lines = [ln for ln in text.splitlines() if ln.strip()]
     refuse(lines, "BAD_EVIDENCE", f"{path.name} is empty")
     events = []
     for n, ln in enumerate(lines):
         try:
-            events.append(json.loads(ln))
+            events.append(loads_strict(ln))
         except json.JSONDecodeError as exc:
             raise Refusal("BAD_EVIDENCE", f"{path.name}:{n + 1} {exc.msg}") from None
+        except Refusal as r:
+            raise Refusal(r.code, f"{path.name}:{n + 1} {r}") from None
         # r13 pass 1 (adversary 9d02f706 A7): every record is an object
         refuse(isinstance(events[-1], dict), "BAD_EVIDENCE", f"{path.name}:{n + 1} is not a JSON object")
     head = events[0]
@@ -227,10 +324,19 @@ def _int(value, code: str, what: str) -> int:
     return value
 
 
+def check_binding(binding) -> None:
+    # r14 (adversary 57fe0914 A8): a bound binary is a sha256; two blanks (an unresolved DLL on both sides) are unbound
+    refuse(isinstance(binding, dict) and _hex64(binding.get("exe")) and _hex64(binding.get("dll"))
+           and isinstance(binding.get("source"), str) and SHA40.fullmatch(binding["source"]) is not None,
+           "UNBOUND_BINARY", "binding exe/dll are not sha256 values or its source is not a commit")
+
+
 def check_session_identity(session: dict, binding: dict, host: str, clips: dict) -> None:
     head = session["head"]
     name = session["name"]
-    refuse(head.get("source") == binding["source"] and SHA40.fullmatch(head.get("source", "")), "UNBOUND_BINARY",
+    refuse(isinstance(head, dict), "BAD_EVIDENCE", f"{name} session record is not a JSON object")
+    check_binding(binding)
+    refuse(head.get("source") == binding["source"], "UNBOUND_BINARY",
            f"{name} source {head.get('source')!r} is not the bound request source")
     refuse(head.get("exe_sha256") == binding["exe"] and head.get("dll_sha256") == binding["dll"], "UNBOUND_BINARY",
            f"{name} binaries are not the independently bound exe/dll")
@@ -283,15 +389,29 @@ def _phases(session: dict) -> list[dict]:
         if kind == "present":
             serial = _int(ev.get("serial"), "BAD_EVIDENCE", "serial")
             refuse(serial > last_serial, "STALE_PRESENT", f"{session['name']} serial {serial} not after {last_serial}")
-            refuse(ev.get("painted_serial") == serial, "MISSED_PRESENT",
+            refuse(_is_int(ev.get("painted_serial")) and ev["painted_serial"] == serial, "MISSED_PRESENT",
                    f"{session['name']} serial {serial} painted as {ev.get('painted_serial')!r}")
-            refuse(ev.get("clip") == loaded, "CROSS_CLIP",
+            refuse(isinstance(ev.get("clip"), str) and ev.get("clip") == loaded, "CROSS_CLIP",
                    f"{session['name']} serial {serial} shows clip {ev.get('clip')!r} while {loaded!r} is loaded")
+            # r14 (adversary 57fe0914 A11, A17): the record's shape is checked here, before any rule reads it
+            _frame(ev.get("frame"))
+            refuse(isinstance(ev.get("digest"), dict), "BAD_EVIDENCE", f"{session['name']} serial {serial} digest "
+                   "is not a JSON object")
             last_serial = serial
+        if kind == "seek":
+            # r14 (adversary 57fe0914 A10): a seek records the last presentation serial before its request
+            refuse(_is_int(ev.get("request_serial")), "BAD_EVIDENCE", f"{session['name']} seek request_serial")
+            _frame(ev.get("target_frame"), "target_frame")
+            if current is not None:
+                current.setdefault("prior_serial", {})[seq] = last_serial
+        if kind == "pause":
+            _frame(ev.get("frame"), "pause frame")
         refuse(current is not None or kind in ("clip_open",), "BAD_EVIDENCE",
                f"{session['name']} {kind} at seq {seq} outside any phase")
         if current is not None:
             current["events"].append(ev)
+    # r14 (adversary 57fe0914 A17): assemble's own contract, not only the loader's, refuses a session with no end record
+    refuse(ended, "BAD_EVIDENCE", f"{session['name']} has no end record (truncated session)")
     for ph in phases:
         refuse(ph["end"] is not None, "BAD_EVIDENCE", f"{session['name']} phase {ph['mode']} never closed")
     return phases
@@ -308,20 +428,48 @@ def _presents(phase: dict) -> list[dict]:
 
 
 def _identity(p: dict) -> str:
-    return f"{p['clip']}:{_int(p.get('frame'), 'BAD_EVIDENCE', 'frame')}"
+    return f"{p['clip']}:{_frame(p.get('frame'))}"
 
 
 def _check_digest(p: dict, clip: dict) -> dict:
-    d = p.get("digest") or {}
+    d = p.get("digest")
+    refuse(isinstance(d, dict), "BAD_EVIDENCE", f"serial {p['serial']} digest is not a JSON object")
     basis = d.get("basis")
-    refuse(basis in ALLOWED_BASES, "SUBSTITUTE_IMAGE", f"serial {p['serial']} digest basis {basis!r}")
+    refuse(isinstance(basis, str) and basis in ALLOWED_BASES, "SUBSTITUTE_IMAGE",
+           f"serial {p['serial']} digest basis {basis!r}")
     sha = d.get("sha256", "")
-    refuse(isinstance(sha, str) and HEX64.fullmatch(sha) is not None and sha != "0" * 64, "BAD_DIGEST",
-           f"serial {p['serial']} digest {sha!r}")
-    refuse(d.get("width") == clip["display_width"] and d.get("height") == clip["display_height"], "BAD_ASPECT",
-           f"serial {p['serial']} digest is {d.get('width')}x{d.get('height')}, the aspect rule gives "
+    refuse(_hex64(sha) and sha != "0" * 64, "BAD_DIGEST", f"serial {p['serial']} digest {sha!r}")
+    refuse(_is_int(d.get("width")) and _is_int(d.get("height")) and d["width"] == clip["display_width"]
+           and d["height"] == clip["display_height"], "BAD_ASPECT",
+           f"serial {p['serial']} digest is {d.get('width')!r}x{d.get('height')!r}, the aspect rule gives "
            f"{clip['display_width']}x{clip['display_height']}")
     return d
+
+
+# Fallback reasons are the runtime's own words (Debayered16ReconReusePolicy.h, pipeline status tokens): letters, digits,
+# spaces and light punctuation. r14 (adversary 57fe0914 A18): never a path separator or a drive colon, so a reason
+# copied into preview[].reason can never carry a path.
+_REASON = re.compile(r"[A-Za-z0-9 _.,;'()+-]{0,200}")
+
+
+def _check_presentation(p: dict, scale: int, mode: str, clips_by_token: dict) -> dict:
+    """The per-presentation contract every presentation used by a row obeys (r14, adversary 57fe0914 A6, A9)."""
+    backend, route = p.get("backend"), p.get("route")
+    refuse(isinstance(backend, str) and backend in BACKENDS, "SILENT_FALLBACK",
+           f"{mode} s{scale} serial {p.get('serial')} backend {backend!r}")
+    refuse(isinstance(route, str) and route in ROUTES[backend], "SILENT_FALLBACK",
+           f"{mode} s{scale} {backend} serial {p.get('serial')} on route {route!r}")
+    refuse(_is_int(p.get("requested_scale")) and p["requested_scale"] == scale, "BAD_SCALE",
+           f"{mode} s{scale} serial {p.get('serial')} requested {p.get('requested_scale')!r}")
+    refuse(_is_int(p.get("actual_scale")) and p["actual_scale"] in SCALES, "BAD_SCALE",
+           f"{mode} s{scale} serial {p.get('serial')} actual {p.get('actual_scale')!r}")
+    reason = p.get("reason", "")
+    refuse(isinstance(reason, str) and _REASON.fullmatch(reason) is not None, "BAD_REASON",
+           f"{mode} s{scale} serial {p.get('serial')} reason is not a reason code")
+    clip = clips_by_token.get(p.get("clip"))
+    refuse(clip is not None, "CROSS_CLIP", f"serial {p.get('serial')} clip {p.get('clip')!r} is not consented")
+    _check_digest(p, clip)
+    return clip
 
 
 def _row_presents(mode: str, phase: dict) -> list[dict]:
@@ -337,6 +485,10 @@ def _row_presents(mode: str, phase: dict) -> list[dict]:
 def build_row(scale: int, mode: str, phase: dict, clips_by_token: dict) -> dict:
     presents = _row_presents(mode, phase)
     refuse(presents, "MISSED_PRESENT", f"{mode} s{scale} has no presentation")
+    # r14 (adversary 57fe0914 A9): every presentation of the phase obeys the per-presentation contract, the pause
+    # row's playing lead-in included: the pause rule proves the boundary from that lead-in's frame claim
+    for p in _presents(phase):
+        _check_presentation(p, scale, mode, clips_by_token)
     backend = {p.get("backend") for p in presents}
     refuse(len(backend) == 1 and backend <= set(BACKENDS), "SILENT_FALLBACK",
            f"{mode} s{scale} backends {sorted(map(str, backend))}")
@@ -383,6 +535,11 @@ def build_row(scale: int, mode: str, phase: dict, clips_by_token: dict) -> dict:
     processing = _counter(end, "processing_readbacks") - _counter(start, "processing_readbacks")
     capture = _counter(end, "capture_readbacks") - _counter(start, "capture_readbacks")
     refuse(processing >= 0 and capture >= 0, "BAD_EVIDENCE", f"{mode} s{scale} readback counters went backwards")
+    # r14 (adversary 57fe0914 A12): each presentation on the readback route is a processing readback of this phase
+    # (MainWindow.cpp notes one per readback-route presentation), so the scoped count can never be fewer
+    read_back = sum(1 for p in _presents(phase) if p.get("route") == "readback")
+    refuse(processing >= read_back, "READBACK", f"{mode} s{scale} presented {read_back} read-back frames but counted "
+           f"{processing} processing readbacks")
     if mode == "no-readback":
         refuse(processing == 0 and capture == 0, "READBACK",
                f"no-readback s{scale} processing={processing} capture={capture}")
@@ -408,7 +565,12 @@ def _mode_rules(mode: str, phase: dict, scale: int) -> None:
                 pending = e
             elif e.get("kind") == "present":
                 refuse(pending is not None, "STALE_PRESENT", f"seek s{scale} serial {e['serial']} not requested by a seek")
-                refuse(e["serial"] > _int(pending.get("request_serial"), "BAD_EVIDENCE", "request_serial")
+                # r14 (adversary 57fe0914 A10): bound to the serial _phases saw last before the request, not only below it
+                prior = phase.get("prior_serial", {}).get(pending.get("seq"))
+                refuse(_is_int(pending.get("request_serial")) and pending["request_serial"] == prior, "STALE_PRESENT",
+                       f"seek s{scale} request_serial {pending.get('request_serial')!r} is not the last presented "
+                       f"serial {prior!r}")
+                refuse(e["serial"] > pending["request_serial"]
                        and e.get("frame") == pending.get("target_frame"), "STALE_PRESENT",
                        f"seek s{scale} serial {e['serial']} frame {e.get('frame')} for target {pending.get('target_frame')}")
                 pending = None
@@ -449,6 +611,16 @@ def _mode_rules(mode: str, phase: dict, scale: int) -> None:
                f"cold s{scale} contains a seek or a clip switch")
 
 
+# r14 (adversary 57fe0914 A17): a wrong-shaped field the typed checks missed costs its session or cell as a refusal;
+# assemble's public (rows, refusals) contract never raises on evidence. The text of the exception is not kept: it can
+# quote an evidence value.
+_SHAPE_ERRORS = (AttributeError, TypeError, KeyError, IndexError, ValueError)
+
+
+def _shape_refusal(exc: BaseException, **where) -> dict:
+    return dict(where, code="BAD_EVIDENCE", detail=f"BAD_EVIDENCE: wrong-shaped evidence ({type(exc).__name__})")
+
+
 def _unchanged_tail(session: dict) -> None:
     seen: dict[str, str] = {}
     for ev in session["events"]:
@@ -468,10 +640,14 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict) -> tup
     for session in sessions:
         try:
             check_session_identity(session, binding, host, clips)
-            _unchanged_tail(session)
+            # r14 (adversary 57fe0914 A17): _phases types every record before _unchanged_tail reads a digest
             phases = _phases(session)
+            _unchanged_tail(session)
         except Refusal as r:
-            refusals.append({"session": session["name"], "code": r.code, "detail": str(r)})
+            refusals.append(_refusal(r, session=session["name"]))
+            continue
+        except _SHAPE_ERRORS as exc:
+            refusals.append(_shape_refusal(exc, session=session["name"]))
             continue
         scale = session["head"]["requested_scale"]
         for i, ph in enumerate(phases):
@@ -504,8 +680,10 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict) -> tup
             row["pid"] = session["head"]["pid"]
             rows.append(row)
         except Refusal as r:
-            refusals.append({"scale": scale, "mode": mode, "code": r.code, "detail": str(r)})
-    have = {(r["scale"], r["mode"]) for r in rows}
+            refusals.append(_refusal(r, scale=scale, mode=mode))
+        except _SHAPE_ERRORS as exc:
+            refusals.append(_shape_refusal(exc, scale=scale, mode=mode))
+    have ={(r["scale"], r["mode"]) for r in rows}
     for scale in SCALES:
         for mode in MODES:
             if (scale, mode) not in have and not any(f.get("scale") == scale and f.get("mode") == mode
@@ -534,27 +712,41 @@ def run(args, footage_table=None) -> int:
     request = args.request
     binding_path = request / "binding.json"
     refuse(binding_path.is_file(), "UNBOUND_BINARY", "request has no binding.json (run gpu_evidence.py --bind first)")
-    binding = json.loads(binding_path.read_text(encoding="utf-8"))
-    plan = json.loads((request / "request.json").read_text(encoding="utf-8"))
+    # r14 (adversary 57fe0914 A7): a repeated key in either file is refused, never resolved to its last occurrence
+    binding = loads_strict(binding_path.read_text(encoding="utf-8"))
+    plan = loads_strict((request / "request.json").read_text(encoding="utf-8"))
     # r13 pass 1 (adversary 9d02f706 A7): both are objects
     refuse(isinstance(binding, dict) and isinstance(plan, dict), "BAD_EVIDENCE",
            "binding.json and request.json must each be a JSON object")
     host = plan["host"]
-    refuse(host in HOSTS and binding.get("host") == host and binding.get("source") == plan["source"], "WRONG_HOST",
-           "binding and request disagree")
+    refuse(isinstance(host, str) and host in HOSTS and binding.get("host") == host
+           and binding.get("source") == plan["source"], "WRONG_HOST", "binding and request disagree")
+    # r14 (adversary 57fe0914 A8): the binding's own values are sha256 binaries and a commit, checked before any use
+    check_binding(binding)
     registry = committed_consent(args.repo)
     clips = {}
     for slot, clip_id, parts in args.clip:
         require_consent(registry, host, clip_id)
         refuse(slot not in clips, "BAD_EVIDENCE", f"slot {slot} given twice")
         verify_footage(clip_id, parts, footage_table)
-        clips[slot] = dict(read_clip_header(parts[0]), clip_id=clip_id, slot=slot)
+        # r14 (adversary 57fe0914 A13): the header comes from bytes re-proven against the consented part 0 through the
+        # one handle that reads them, never from a reopen of a name that may have been replaced since the check
+        length, sha = consented_part0(clip_id, footage_table)
+        clips[slot] = dict(read_verified_clip_header(parts[0], length, sha), clip_id=clip_id, slot=slot)
     refuse("A" in clips and "B" in clips and clips["A"]["clip_id"] != clips["B"]["clip_id"], "CLIP_REUSE",
            "the matrix needs two different consented clips (A and B)")
     out = args.out
     _no_approved(out)
-    sessions = [load_session(p) for p in sorted(args.evidence.glob("*.jsonl"))]
+    # r14 (adversary 57fe0914 A15): a session that does not load (truncated, malformed) is one refusal in the partial
+    # matrix like any other, not an early exit that leaves an older matrix standing at --out
+    sessions, load_refusals = [], []
+    for p in sorted(args.evidence.glob("*.jsonl")):
+        try:
+            sessions.append(load_session(p))
+        except Refusal as r:
+            load_refusals.append(_refusal(r, session=p.name))
     rows, refusals = assemble(sessions, binding, host, clips)
+    refusals = load_refusals + refusals
     complete = not refusals and len(rows) == len(SCALES) * len(MODES)
     doc = {"schema": OUTPUT_SCHEMA, "status": "measured" if complete else "partial", "running": False,
            "source": plan["source"], "host": host, "exe": binding["exe"], "dll": binding["dll"],
@@ -565,7 +757,8 @@ def run(args, footage_table=None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     # r13 pass 1 (adversary 9d02f706 A9): staged under a name this run alone created (mkstemp: O_EXCL, unique), never
     # out.with_suffix(".tmp"), which concurrent runs, outputs differing only in suffix, and an output ending in .tmp shared
-    fd, staged = tempfile.mkstemp(prefix=out.name + ".", suffix=".staging", dir=str(out.parent))
+    # r14 (adversary 57fe0914 A16): a short fixed prefix, so the staging name never outgrows a destination that fits
+    fd, staged = tempfile.mkstemp(prefix=".gpm-", suffix=".staging", dir=str(out.parent))
     tmp = Path(staged)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
@@ -592,14 +785,14 @@ def main(argv=None, footage_table=None) -> int:
     try:
         return run(args, footage_table)
     except Refusal as r:
-        print("REFUSED " + str(r), file=sys.stderr)
+        print("REFUSED " + _scrub(str(r)), file=sys.stderr)
         return 1
     except OSError as exc:
         # never echo the message: it would carry a venue-local footage path
         print(f"REFUSED INPUT: {type(exc).__name__} errno={exc.errno}", file=sys.stderr)
         return 1
     except (KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
-        print(f"REFUSED INPUT: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(_scrub(f"REFUSED INPUT: {type(exc).__name__}: {exc}"), file=sys.stderr)
         return 1
     except (AttributeError, TypeError, IndexError, ValueError) as exc:
         # r13 pass 1 (adversary 9d02f706 A7): a wrong-shaped field the checks above did not type (an array where an
