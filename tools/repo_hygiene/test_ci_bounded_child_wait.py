@@ -203,7 +203,7 @@ def _one_kill_recorded(code: str, recorded: re.Match[str]) -> bool:
             return True
         if re.search(rf"\${v}\b", text, re.I):
             kept = re.fullmatch(rf"\${v}\s*(\+?)=\s*(.+)", text, re.I | re.S)
-            if kept and (kept.group(1) == "+" or _reads(kept.group(2), recorded.group(1))):
+            if kept and (kept.group(1) == "+" or _keeps(kept.group(2).strip(), recorded.group(1))):
                 continue
             return False
         # r7 pass 2 A8: a statement in between holds no block (a branch that can leave) and no control keyword.
@@ -235,6 +235,20 @@ def _reads(text: str, name: str) -> bool:
             return True
         index += 1
     return False
+
+
+def _keeps(value: str, name: str) -> bool:
+    """r8 pass 2 (adversary 39457f73 A7): `$kill = $kill.Length` reads $kill and keeps only a count. A statement keeps the note
+    only as one double-quoted string that interpolates $name itself, outside every `$( )` (which could transform it)."""
+    if not re.fullmatch(r"\"[^\"]*\"", value):
+        return False
+    plain = value
+    while (start := plain.find("$(")) != -1:
+        close = _closing(plain, start + 1)
+        if close is None:
+            return False
+        plain = plain[:start] + plain[close + 1 :]
+    return _reads(plain, name)
 
 
 def _block_tail(text: str) -> str:
@@ -276,9 +290,13 @@ def _end_invoke_guarded(code: str, end: re.Match[str], body: str = "") -> bool:
     for mention in re.finditer(rebound, body, re.I):
         if not re.search(r"\$\{?(?:(?:script|global|local|private|variable):)?$", body[max(0, mention.start() - 12) : mention.start()], re.I):
             return False
+    # r8 pass 2 (adversary 39457f73 A6): a function called in the block re-pointed `$script:pending`. Between the `{` and the
+    # EndInvoke only `try {`, `[void]` and an assignment target may stand before the receiver, so no call runs in between.
+    between = r"\s*(?:try\s*\{\s*)?(?:\$[A-Za-z_]\w*\s*=\s*)?(?:@\(\s*)?(?:\[void\]\s*)?\$[A-Za-z_]\w*"
     for match in re.finditer(guard, code, re.I):
         close = _closing(code, match.end() - 1)
-        if close is not None and match.end() <= end.start() < close and not re.search(rebound, code[match.end() : end.start()], re.I):
+        segment = code[match.end() : end.start()]
+        if close is not None and match.end() <= end.start() < close and not re.search(rebound, segment, re.I) and re.fullmatch(between, segment):
             return True
     return False
 
@@ -328,7 +346,8 @@ _UNREAD_WAIT_SHAPES = (
     (re.compile(r"(?<![\w$.:-])(?:WaitForExit|WaitAll|WaitAny|WaitOne|EndInvoke|GetResult|ReadToEnd(?:Async)?)(?![\w-])", re.I), "a wait method named outside a call is not read as bounded"),
     (re.compile(r"(?<!\.)(?:\.(?!\.)|::)\s*(?:'|\"|\$|\()", re.I), "a member reached by a computed or quoted name is not read"),
     (re.compile(r"\.Invoke(?:Member)?\(|(?<![\w-])-MemberName(?![\w-])|(?<![\w-])(?:Invoke-Expression|iex)(?![\w-])", re.I), "a call built at run time is not read"),
-    (re.compile(r"(?<![\w-])Wait-(?:Process|Job|Event)(?![\w-])(?![^;|\n]*-Timeout\s+[0-9]+)", re.I), "a Wait- cmdlet with no -Timeout waits without a bound"),
+    # r8 pass 2 (adversary 39457f73 A4): the built-in alias wjb is Wait-Job.
+    (re.compile(r"(?<![\w-])(?:Wait-(?:Process|Job|Event)|wjb)(?![\w-])(?![^;|\n]*-Timeout\s+[0-9]+)", re.I), "a Wait- cmdlet with no -Timeout waits without a bound"),
     (re.compile(r"(?<![\w$-])-Wait(?![\w-])", re.I), "a -Wait switch waits without a bound"),
 )
 
@@ -350,8 +369,18 @@ class _Body:
             self.param_spans.append((match.end(), close))
             entries = _top_level(self.text[match.end() : close])
             bound: list[str] | None = None
-            if _ADD_SCRIPT_OPEN.search(self.text[: match.start()]) and not _ADD_BY_NAME.search(self.text):
-                call = _ADD_PARAMETERS.search(self.text, close)
+            opener = _ADD_SCRIPT_OPEN.search(self.text[: match.start()])
+            if opener and not _ADD_BY_NAME.search(self.text):
+                # r8 pass 2 (adversary 39457f73 A5): the first AddParameters after the declaration may belong to another
+                # runspace (`$unused.AddParameters(@(1))`). The values are read only from an AddParameters chained straight
+                # onto this AddScript(...), and only in a body with no free-standing AddParameters call.
+                script_close = _closing(self.text, opener.start() + len(".AddScript"))
+                chained = sum(1 for _ in re.finditer(r"\}\s*\)\s*\.AddParameters\(", self.text, re.I))
+                free = len(re.findall(r"\.AddParameters\(", self.text, re.I)) - chained
+                call = (
+                    _ADD_PARAMETERS.match(self.text, script_close + 1)
+                    if script_close is not None and free == 0 else None
+                )
                 end = _closing(self.text, call.end() - 1) if call else None
                 if call and end is not None:
                     bound = _top_level(self.text[call.end() : end])
@@ -403,9 +432,10 @@ class _Body:
             whole, part = difference.groups()
             # r8 (adversary f6977241 A5): `$true -or $e -le $t -and <wait>` ends with the comparison too, and -or and -and share
             # one precedence, so the wait ran with a negative difference. The comparison must OPEN its expression (right after
-            # `(`, `{`, `;`, an assignment's `=` or at the start of the line), so nothing before it can make the left side of
-            # -and true.
-            guard = rf"(?:^|[(;{{=])\s*\${re.escape(part)}\s+-l[et]\s+\${re.escape(whole)}\s+-and\s+[\w$.\[\]]*$"
+            # `(`, `{`, `;` or an assignment's `=`), so nothing before it can make the left side of -and true.
+            # r8 pass 2 (adversary 39457f73 A3): not the start of a line: `$true -or` on the line before continues the same
+            # expression, and only the current line is read here.
+            guard = rf"[(;{{=]\s*\${re.escape(part)}\s+-l[et]\s+\${re.escape(whole)}\s+-and\s+[\w$.\[\]]*$"
             casts = self.assignments(part)
             return (
                 bool(re.search(guard, prefix, re.I)) and bool(casts) and part.lower() not in self.params
@@ -464,7 +494,7 @@ def _ranged(entry: str, name: str) -> bool:
 
 def _strip_comment(line: str) -> str:
     """line without a trailing `# ...` comment: a `#` outside quotes that starts a token (at the start, or after a space, a tab,
-    `;`, `{`, `}`, `(` or `|`) begins a comment in PowerShell; `<#` is left alone."""
+    `;`, `{`, `}`, `(` or `|`) begins a comment in PowerShell, and an inline `<# ... #>` is cut out."""
     quote = ""
     index = 0
     while index < len(line):
@@ -476,7 +506,15 @@ def _strip_comment(line: str) -> str:
                 quote = ""
         elif char in "'\"":
             quote = char
-        elif char == "#" and (index == 0 or line[index - 1] in " \t;{}(|") and not (index and line[index - 1] == "<"):
+        elif char == "<" and line.startswith("<#", index):
+            # r8 pass 2 (adversary 39457f73 A4): an inline block comment `<# -Timeout 1 #>` is not code either; one that does
+            # not close on this line runs to its end.
+            close = line.find("#>", index + 2)
+            if close == -1:
+                return line[:index]
+            line = line[:index] + " " + line[close + 2 :]
+            continue
+        elif char == "#" and (index == 0 or line[index - 1] in " \t;{}(|"):
             return line[:index]
         index += 1
     return line
@@ -539,6 +577,17 @@ def _run_bodies(text: str) -> list[tuple[int, str]]:
     return [(line, value) for line, key, value in budget._workflow_nodes(text) if key == "run"]
 
 
+# r8 pass 2 (adversary 39457f73 A8): `run: *body` takes its body from an anchor defined under another key, and the workflow
+# reader skips an alias value, so that body was never scanned. A workflow that reuses YAML (an anchor, an alias or a merge
+# key on a YAML line) is refused instead of read.
+_YAML_REUSE = re.compile(r"^\s*(?:-\s+)?(?:(?:[\w.-]+|\"[^\"]*\"|'[^']*')\s*:\s+)?(?:[&*][\w-]+|<<\s*:)")
+
+
+def _yaml_reuse(text: str) -> list[str]:
+    """`<line n>: <line>` for each line that defines or uses a YAML anchor, an alias or a merge key."""
+    return [f"{number}: {line.strip()}" for number, line in enumerate(text.split("\n"), start=1) if _YAML_REUSE.match(line)]
+
+
 def _workflows() -> list[Path]:
     return sorted((plan.REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
 
@@ -578,6 +627,8 @@ class BoundedWaitGuardTests(unittest.TestCase):
         self.assertIn(plan.WORKFLOW_PATH.resolve(), [path.resolve() for path in workflows])
         for path in workflows:
             text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+            with self.subTest(workflow=path.name, yaml_reuse=True):
+                self.assertEqual(_yaml_reuse(text), [], f"{path.name}: a YAML anchor or alias hides a run body from the guard")
             for line, body in _run_bodies(text):
                 with self.subTest(workflow=path.name, run_line=line):
                     self.assertEqual(unbounded_waits(body), [], f"{path.name} run: body at line {line}")
@@ -878,6 +929,22 @@ class BoundedWaitGuardTests(unittest.TestCase):
             # A9: the write prints the literal text `$kill`, not its value.
             "A9 escaped write": 'try { $p.Kill($true) } catch { $kill = "kill=failed($($_.Exception.Message))" }; Write-Host "`$kill"',
             "A9 single-quoted keep": "try { $p.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.Message))\" }; $kill = 'x $kill'; Write-Host $kill",
+            # r8 pass 2 (adversary 39457f73 A3-A7), verbatim.
+            "p2 A3 -or on the line before": "$e = [long]1\n$t = 0\n$true -or\n$e -le $t -and $p.WaitForExit([int]($t - $e))",
+            "p2 A4 block comment timeout": "$j = Start-Job { Start-Sleep -Seconds 120 }\nWait-Job -Job $j <# -Timeout 1 #>",
+            "p2 A4 wjb alias": "wjb -Job $j",
+            "p2 A5 another runspace's AddParameters": (
+                "$r = [powershell]::Create().AddScript({ param($t) $h = [Threading.ManualResetEvent]::new($false); $h.WaitOne($t) })\n"
+                "$unused = [powershell]::Create().AddScript({ param($x) $x })\n[void]$unused.AddParameters(@(1))\n"
+                "[void]$r.AddParameters(@((-1)))\n$r.BeginInvoke()"
+            ),
+            "p2 A6 function re-points the handle": (
+                "$fast = [powershell]::Create().AddScript({ 1 })\n$slow = [powershell]::Create().AddScript({ Start-Sleep -Seconds 120 })\n"
+                "$pending = $fast.BeginInvoke()\nfunction Reset-Handle { $script:pending = $slow.BeginInvoke() }\n"
+                "if ($pending.AsyncWaitHandle.WaitOne(1000)) { Reset-Handle; $slow.EndInvoke($pending) }"
+            ),
+            "p2 A7 kept as a count": 'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; $kill = $kill.Length; Write-Host $kill',
+            "p2 A7 kept through a subexpression": 'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; $kill = "n=$($kill.Length)"; Write-Host $kill',
         }
         for label, body in refused.items():
             with self.subTest(label):
@@ -887,10 +954,19 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "$e = [long]1\n$t = 0\nif ($e -le $t -and $p.WaitForExit([int]($t - $e))) { }",
             'try { $p.Kill($true) } catch { $kill = "kill=failed($($_.Exception.Message))" }; Write-Host "note $kill"',
             "$p.WaitForExit(100) # the bound is the literal",
+            "Wait-Job -Job $j <# a note #> -Timeout 5",
+            'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; $kill = "BOUNDED name=$($c.Name) $kill"; Write-Host $kill',
         )
         for body in admitted:
             with self.subTest(admitted=body):
                 self.assertEqual(unbounded_waits(body + "\n"), [], body)
+        # r8 pass 2 (adversary 39457f73 A8): a run body taken from a YAML anchor is refused, not skipped.
+        aliased = (
+            "name: Fixture\non: workflow_dispatch\nenv:\n  BODY: &body |\n    $h = [Threading.ManualResetEvent]::new($false)\n"
+            "    $h.WaitOne()\njobs:\n  sample:\n    runs-on: windows-latest\n    steps:\n      - shell: pwsh\n        run: *body\n"
+        )
+        self.assertEqual(_yaml_reuse(aliased), ["4: BODY: &body |", "12: run: *body"])
+        self.assertEqual(_yaml_reuse("steps:\n  - run: |\n      & $env:QMAKE_EXE -v\n      Get-ChildItem -Include *.dll, *.exe\n"), [])
 
     def test_end_invoke_is_bounded_only_by_its_own_handle(self) -> None:
         # r7 (adversary r6 f6328e0a A4): an EndInvoke after a WaitOne on ANOTHER invocation's handle waits without a bound.
@@ -983,6 +1059,8 @@ class GuardTimeoutOracleTests(unittest.TestCase):
 # passed a negative timeout must be refused by the guard.
 _DIFFERENCE_LEADS = (
     "", "$true -or ", "$false -or ", "$true -and ", "-not ", "!", "1 -eq 1 -or ", "$null -or ", "$true -xor ", "0 -lt 1 -or ",
+    # r8 pass 2 (adversary 39457f73 A3): the disjunct on the line before, with and without a backtick continuation.
+    "$true -or\n", "$true -or `\n",
 )
 _DIFFERENCE_WRAPPERS = ("{0}", "if ({0}) {{ }}", "$r = {0}", "$r += {0}", "$r = ({0})", "$r = -not ({0})", "$r = @({0})", "while ({0}) {{ break }}", "$r = $({0})")
 _DIFFERENCE_VALUES = (("[long]1", "0"), ("[long]0", "5"))
