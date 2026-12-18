@@ -2208,6 +2208,103 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         raw3 = (self.case / "gate-a3-lock.log").read_bytes()
         self.assertEqual(raw3, b"\xef\xbb\xbfPRIOR " + b"x" * 160 + b"\r\nPROBE venue-quiet-probe-20261217T180000004Z\r\n", raw3[-80:])
 
+    @staticmethod
+    def _lift_gate_log_appender() -> str:
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        appender = [l for l in src.splitlines() if l.startswith("$script:GateLogAppender = ")]
+        assert len(appender) == 1, appender
+        return appender[0]
+
+    # r2 (adversary-7eeef4f1.json A1, introduced by 7eeef4f1): the 4-byte mark read went through a FileStream with the default 4096-byte buffer, so Read() filled the buffer, ran into
+    # another handle's byte-range lock past the mark (offset 32), threw, and the UTF-8 fallback wrote UTF-8 bytes into a UTF-16LE log (the reader then finds no PROBE record). The
+    # appender must read bytes 0..3 only: the line lands in the file's own UTF-16LE, each lock offset past the mark, and a lock OVER the mark leaves the base's UTF-8 bytes.
+    def test_encoding_preserve_1_r2_a1_a_lock_past_the_mark_keeps_the_files_encoding(self) -> None:
+        appender = self._lift_gate_log_appender()
+        line = "PROBE venue-quiet-probe-20261218T010000001Z\r\n"
+        seed = b"\xff\xfe" + ("PRIOR " + "x" * 160 + "\r\n").encode("utf-16-le")
+        # (lock offset, lock length, expected codec of the appended line): past the mark the file's own codec; over any of bytes 0..3 the base's UTF-8 (the mark cannot be read)
+        rows = [(off, 1, "utf-16-le") for off in (4, 5, 8, 32, 100, 200, len(seed) - 1)] + [(0, 1, "utf-8"), (2, 1, "utf-8"), (3, 1, "utf-8"), (0, len(seed), "utf-8")]
+        for off, ln, codec in rows:
+            with self.subTest(lock_offset=off, lock_length=ln):
+                log = self.case / f"gate-r2-a1-{off}-{ln}.log"
+                log.write_bytes(seed)
+                lp = ps_quote(log)
+                script = (
+                    "$ErrorActionPreference = 'Stop'\n" + appender + "\n"
+                    f"$h = [IO.FileStream]::new('{lp}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $h.Lock({off}, {ln})\n"
+                    f"$r = try {{ & $script:GateLogAppender '{lp}' \"{line[:-2]}`r`n\"; 'ok' }} catch {{ 'failed: ' + $_.Exception.Message }}\n"
+                    f"$h.Unlock({off}, {ln}); $h.Dispose(); $r\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.strip().splitlines()[-1], "ok", out.stdout + out.stderr)
+                raw = log.read_bytes()
+                self.assertEqual(raw, seed + line.encode(codec), f"lock at {off}+{ln}: expected the line in {codec}, got tail {raw[-100:]!r}")
+
+    # r2 (adversary-7eeef4f1.json A2, introduced by 7eeef4f1): the appender opened read/write and, when that failed, fell back to a SECOND open ([IO.File]::AppendAllText); a writer
+    # released between the two let the fallback append UTF-8 without sampling the mark, where the base's one open failed with the holder present. A race between two opens has no
+    # deterministic seam, so the window is closed by construction and pinned two ways. (1) Shape: the appender holds exactly ONE write-capable open, with AppendAllText's own
+    # parameters (FileMode.Append, FileAccess.Write, FileShare.Read), and no AppendAllText or other write route in a catch. (2) Differential: for every holder shape, held for the
+    # whole call, the appender succeeds or fails exactly when [IO.File]::AppendAllText (the base) does, on a UTF-8 BOM and on a UTF-16LE log; a failed append leaves the bytes untouched.
+    def test_encoding_preserve_1_r2_a2_one_open_with_the_bases_success_and_failure_set(self) -> None:
+        appender = self._lift_gate_log_appender()
+        self.assertNotIn("AppendAllText", appender, appender)
+        self.assertEqual(len(re.findall(r"\[IO\.FileAccess\]::(?:Write|ReadWrite)\b", appender)), 1, appender)
+        self.assertIn("[IO.FileStream]::new($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)", appender, appender)
+        self.assertNotRegex(appender, r"\[IO\.File\]::(?:Write|Append|Open|Create)", appender)
+        holders = [("none", None, None), ("r-shR", "Read", "Read"), ("r-shRW", "Read", "ReadWrite"), ("r-shW", "Read", "Write"), ("r-shRWD", "Read", "ReadWrite, Delete"),
+                   ("w-shRW", "Write", "ReadWrite"), ("w-shR", "Write", "Read"), ("rw-shRW", "ReadWrite", "ReadWrite"), ("r-shNone", "Read", "None"), ("r-shD", "Read", "Delete")]
+        seeds = {"utf8bom": (b"\xef\xbb\xbf" + "PRIOR é\r\n".encode("utf-8"), "utf-8"), "utf16le": (b"\xff\xfe" + "PRIOR é\r\n".encode("utf-16-le"), "utf-16-le")}
+        line = "PROBE venue-quiet-probe-20261218T010000002Z\r\n"
+        for sname, (seed, codec) in seeds.items():
+            for hname, acc, share in holders:
+                with self.subTest(seed=sname, holder=hname):
+                    paths = {}
+                    for who in ("base", "new"):
+                        p = self.case / f"gate-r2-a2-{sname}-{hname}-{who}.log"
+                        p.write_bytes(seed)
+                        paths[who] = ps_quote(p)
+                    hold = "" if acc is None else f"$h = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::{acc}, [IO.FileShare]'{share}')\n"
+                    free = "" if acc is None else "$h.Dispose()\n"
+                    script = (
+                        "$ErrorActionPreference = 'Stop'\n" + appender + "\n"
+                        f"$line = \"{line[:-2]}`r`n\"\n"
+                        f"$p = '{paths['base']}'\n" + hold +
+                        "$rb = try { [IO.File]::AppendAllText($p, $line); 'ok' } catch { 'failed' }\n" + free +
+                        f"$p = '{paths['new']}'\n" + hold +
+                        "$rn = try { & $script:GateLogAppender $p $line; 'ok' } catch { 'failed' }\n" + free +
+                        "ConvertTo-Json -Compress -InputObject ([ordered]@{ base = $rb; new = $rn })\n"
+                    )
+                    out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                    got = json.loads(out.stdout.strip().splitlines()[-1])
+                    self.assertEqual(got["new"], got["base"], f"the appender's success/failure differs from AppendAllText's with holder {hname}: {got}")
+                    raw = (self.case / f"gate-r2-a2-{sname}-{hname}-new.log").read_bytes()
+                    if got["new"] == "failed":
+                        self.assertEqual(raw, seed, raw[-60:])
+                    elif share is not None and "Read" not in share.split(", ") and "ReadWrite" not in share.split(", "):
+                        self.assertIn(raw, (seed + line.encode(codec), seed + line.encode("utf-8")), raw[-60:])
+                    else:
+                        self.assertEqual(raw, seed + line.encode(codec), f"holder {hname}: the line is not in the file's own encoding: {raw[-80:]!r}")
+
+    # r2 (adversary-7eeef4f1.json A4): a new or empty gate log has no mark, so the appender reads nothing (no second open): the read handle is opened only when the write handle's
+    # append position (known from the open, no further I/O) is past 0, and it is the one unbuffered handle. A skipped read and a read of zero bytes give the same bytes, so the gate
+    # is pinned by its shape, and the bytes by a new file and an empty file: each gets UTF-8 with no BOM, as the base wrote.
+    def test_encoding_preserve_1_r2_a4_a_new_or_empty_log_is_not_read(self) -> None:
+        appender = self._lift_gate_log_appender()
+        self.assertRegex(appender, r"if \(\$fs\.Position -gt 0\) \{ \$rs = \$null; try \{ \$rs = \[IO\.FileStream\]::new\(", appender)
+        self.assertRegex(appender, r"\[IO\.FileStream\]::new\(\$path, \[IO\.FileMode\]::Open, \[IO\.FileAccess\]::Read, \(\[IO\.FileShare\]::ReadWrite -bor \[IO\.FileShare\]::Delete\), 1\)", appender)
+        new_log, empty_log = self.case / "gate-r2-a4-new.log", self.case / "gate-r2-a4-empty.log"
+        empty_log.write_bytes(b"")
+        script = (
+            "$ErrorActionPreference = 'Stop'\n" + appender + "\n"
+            f"& $script:GateLogAppender '{ps_quote(new_log)}' \"PROBE é`r`n\"; & $script:GateLogAppender '{ps_quote(empty_log)}' \"PROBE é`r`n\"; 'ok'\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(new_log.read_bytes(), "PROBE é\r\n".encode("utf-8"))
+        self.assertEqual(empty_log.read_bytes(), "PROBE é\r\n".encode("utf-8"))
+
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
         # ToLocalTime), so no deadline, gate end, retry check or recheck can compare local DateTimes again

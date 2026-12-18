@@ -4564,7 +4564,7 @@ UNRESOLVED_EXECUTED_SITES = {
         ("[void]$ps.AddScript($script:GateLogAppender.ToString())",
          "BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 pass 2 (adversary-fbf2a25e.json A1): with a hard cutoff Add-GateLogLineByHardCutoff appends one gate-log line on a worker "
          "runspace it gives up on at the caller's -HardCutoffUtc/-HardCutoffTs. $script:GateLogAppender is a { } literal of this file (its only writer), which the AST scans as "
-         "code: it appends to -GateLog in the file's own BOM encoding through a FileStream (else [IO.File]::AppendAllText) (bound at startup to the run's -WorkDir or a .claude-state directory, never a venue share) and launches nothing"),
+         "code: it appends to -GateLog in the file's own BOM encoding through ONE FileStream opened as [IO.File]::AppendAllText opens it (bound at startup to the run's -WorkDir or a .claude-state directory, never a venue share) and launches nothing"),
         ("[void]$pp.AddScript($IdentityWorkerPrelude)",
          "r4 rule V: $IdentityWorkerPrelude is assigned '' at script scope (:733) and read inside Get-IdentWorker, another scope. Empty in "
          "production (and guarded by `if ($IdentityWorkerPrelude)`); only test_dual_venue_evidence.py rewrites that literal in its own "
