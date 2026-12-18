@@ -3351,6 +3351,26 @@ class CdngTotalContainmentTests(unittest.TestCase):
         self.assertGreater(past_seen, 10)
         self.assertLess(past_seen, len(cases) - 10)
 
+    def test_r10_pass3_a1_a_soft_hyphen_twin_of_a_schema_timing_is_checked_as_its_own_member(self) -> None:
+        """adversary r10 pass 3 A1 (on d97a16ff): the raw-text form and ceiling reports skipped a member when `$schemaFields -contains $name`, a LINGUISTIC compare, so
+        "raw<U+00AD>_read_ms" (a soft hyphen) matched raw_read_ms although it is another member whose own value nothing checked: 86400001, -1 and 1e309 there read PASS.
+        For every schema timing name, its soft-hyphen twin carrying each of those texts is EXPORT_RECORD_INVALID naming the twin; the plain names at 1.000000 are not."""
+        proc, got = run_pwsh_json(
+            "$m = Get-Module DualVenueRunner\n"
+            "$names = & $m { @(@($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields)) }\n"
+            "@(foreach ($n in $names) { foreach ($v in '86400001', '-1', '1e309', '1.000000') {\n"
+            "  $twin = $n.Substring(0, 3) + [char]0x00AD + $n.Substring(3)\n"
+            "  $t = '{\"schema\":\"mlvapp.export_stage_profile.v1\",\"build_id\":\"e\",\"frame_count\":1,\"frames\":[{\"clip\":\"view-0\",\"frame_index\":0,\"success\":true,' +\n"
+            "       '\"producer_frame_ms\":1.000000,\"raw_read_ms\":1.000000,\"llrawproc_dual_iso_ms\":0,\"' + $twin + '\":' + $v + '}]}'\n"
+            "  $p = $t | ConvertFrom-Json -NoEnumerate\n"
+            "  $r = & $m { param($p, $t) Test-DvExportCdngProfileRecords -Profile $p -ProfileText $t } $p $t\n"
+            "  [ordered]@{ name = $n; value = $v; named = @($r.problems | Where-Object { ([string]$_).Contains(\": $twin \") }).Count } } }) | ConvertTo-Json -Compress -Depth 3 -AsArray")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertGreater(len({c["name"] for c in got}), 20, got)
+        for case in got:
+            with self.subTest(name=case["name"], value=case["value"]):
+                self.assertEqual(case["named"] > 0, case["value"] != "1.000000", case)
+
     def test_r5_each_job_failure_is_its_own_reason_never_one_joined_string(self) -> None:
         """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (class sweep of the blanket filter fix): Get-DvProp returns a list WHOLE, so @(Get-DvProp $Playback 'jobFailures') was one element, the
         list itself, and two job failures became one reason 'a b'. Each failure is its own reason; an empty list adds none."""
