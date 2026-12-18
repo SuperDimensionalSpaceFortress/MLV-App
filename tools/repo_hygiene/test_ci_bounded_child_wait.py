@@ -589,15 +589,20 @@ foreach ($case in $cases) {
         # r3 pass 2 A1 (blocker): a stress child collected after another one could exit after its own deadline but before its
         # turn; WaitForExit(0) then returned true and the late exit counted as passed. The exit time is checked against the
         # budget too. Child exits about 1.5 s after launch, the budget is 1 s, and it is collected only after it exited.
-        # r6: StartTime is read while the stub is alive. On Linux .NET reads it from /proc/<pid>/stat, which is gone once the
-        # exited child is reaped, so a read after the exit gave $null and the subtraction threw (hosted ubuntu shard 5/7).
+        # r6: `ran` no longer reads Process.StartTime/ExitTime. On Linux .NET reads StartTime from /proc/<pid>/stat, which is
+        # gone once the exited child is reaped, so the old read gave $null and the subtraction threw (hosted ubuntu shard 5/7),
+        # and both are wall-clock times (r6 pass A6: a pause or a clock step broke them). The stub prints the system-wide
+        # monotonic Stopwatch timestamp just before it exits; the launch timestamp is taken from the runner's own launch Clock
+        # (ElapsedTicks read first, so the derived launch instant is never earlier than the real one and `ran` never overstates).
         out = run_ps(_CHILD + r"""
-$child = Start-Stub 'lateexit' "$talk; Start-Sleep -Milliseconds 1500; exit 0"
-$startedAt = $child.Process.StartTime
-if ($startedAt -isnot [datetime]) { throw 'the stub start time was not readable while it ran' }
+$child = Start-Stub 'lateexit' "$talk; Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('stub-exit-ts=' + [Diagnostics.Stopwatch]::GetTimestamp()); [Console]::Out.Flush(); exit 0"
+$elapsedTicks = $child.Clock.ElapsedTicks
+$launchTs = [Diagnostics.Stopwatch]::GetTimestamp() - $elapsedTicks
 if (-not $child.Process.WaitForExit(60000)) { throw 'the stub did not exit' }
 $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1000 -GraceMilliseconds 5000
-[pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; output = $r.Output; ran = ($child.Process.ExitTime - $startedAt).TotalMilliseconds } | ConvertTo-Json -Compress
+if (($r.Output -join "`n") -notmatch 'stub-exit-ts=(\d+)') { throw "the stub did not report its exit timestamp: $($r.Output)" }
+$ran = ([long]$Matches[1] - $launchTs) * 1000.0 / [Diagnostics.Stopwatch]::Frequency
+[pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; output = $r.Output; ran = $ran } | ConvertTo-Json -Compress
 """)
         self.assertGreater(out["ran"], 1000)
         self.assertTrue(out["timedOut"], out)
