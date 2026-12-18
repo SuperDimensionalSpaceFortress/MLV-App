@@ -2298,15 +2298,6 @@ if ($null -ne $preIdleSec) {
 
 $pending = [System.Collections.Generic.List[object]]::new()
 foreach ($p in $plan) { $pending.Add($p) }
-# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A2, the batch sibling): the file identity of every planned spec, read now (bounded, the native
-# reader), goes to every leg child in MLV_VENUE_PROTECTED_FILE_KEYS, which refuses a sheet or strip copy into any of them (Invoke-VenueLeg.ps1 Copy-LegOutputChecked); an
-# identity that cannot be read adds nothing (each leg still protects its own spec)
-$protectedKeys = [System.Collections.Generic.List[string]]::new()
-foreach ($protSpec in @($plan | ForEach-Object { [string]$_.spec } | Sort-Object -Unique)) {
-    $pr = try { Read-VenueLegSpecBytesWithin -Path $protSpec -BoundSec 10.0 -DelayMs 0 -NotAfterUtc $deadline } catch { $null }
-    if ($null -ne $pr -and $pr.state -ceq 'OK' -and $pr.identity) { $protectedKeys.Add([string]$pr.identity) }
-}
-[Environment]::SetEnvironmentVariable('MLV_VENUE_PROTECTED_FILE_KEYS', ($protectedKeys -join ';'))
 # r5 (V-01, Invoke-VenueChain's r4 rule): leg name -> the first FOREIGN_FLOOR line any probe of that leg printed, in any attempt or batch. Sticky: a leg
 # once seen contended is COOLDOWN_UNMET (uncounted) whatever a later QUIET probe reads; it never carries into the next leg.
 $legForeign = @{}

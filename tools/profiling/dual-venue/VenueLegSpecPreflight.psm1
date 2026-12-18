@@ -370,6 +370,42 @@ public static class VenueLegSpecNative {
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
     }
+
+    // VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r2 (adversary 3be107bf A1-A6): source (a NEW file this process just wrote) REPLACES the directory entry `destination`. Nothing that
+    // already exists is ever opened for writing: a hard link, symlink or junction at the name has its directory entry replaced, never its target's bytes or attributes changed.
+    // FileRenameInfoEx with REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE replaces a read-only name as Copy-Item -Force did, with no attribute cleared by
+    // name. Where that class is not supported (ERROR_INVALID_PARAMETER / ERROR_NOT_SUPPORTED: before Windows 10 1809, a non-NTFS volume) and off Windows, the replacing
+    // rename is File.Move(overwrite) (MoveFileEx REPLACE_EXISTING / rename(2)), which also never writes into an existing file. 0 = replaced, else the error code.
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, IntPtr info, uint size);
+    public static int ReplaceByRename(string source, string destination) {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
+            string target = Path.GetFullPath(destination);
+            if (!target.StartsWith(@"\\")) { target = @"\\?\" + target; } else if (!target.StartsWith(@"\\?\") && !target.StartsWith(@"\\.\")) { target = @"\\?\UNC\" + target.Substring(2); }
+            int rc;
+            // DELETE access, share read|write|delete, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT (the source is never followed)
+            using (SafeFileHandle h = CreateFileW(source, 0x00010000, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+                if (h.IsInvalid) { return Marshal.GetLastWin32Error(); }
+                byte[] name = Encoding.Unicode.GetBytes(target);
+                int handleOff = IntPtr.Size;            // after the 4-byte Flags, aligned to a pointer
+                int lenOff = handleOff + IntPtr.Size;
+                int nameOff = lenOff + 4;
+                int size = nameOff + name.Length + 2;
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try {
+                    Marshal.Copy(new byte[size], 0, buf, size);
+                    Marshal.WriteInt32(buf, 0, 0x1 | 0x2 | 0x40);
+                    Marshal.WriteInt32(buf, lenOff, name.Length);
+                    Marshal.Copy(name, 0, buf + nameOff, name.Length);
+                    if (SetFileInformationByHandle(h, 22, buf, (uint)size)) { return 0; }
+                    rc = Marshal.GetLastWin32Error();
+                } finally { Marshal.FreeHGlobal(buf); }
+            }
+            if (rc != 87 && rc != 50) { return rc; }
+        }
+        try { File.Move(source, destination, true); return 0; }
+        catch (Exception e) { return e.HResult == 0 ? 1 : e.HResult; }
+    }
 }
 '@
 }
@@ -674,6 +710,29 @@ function Lock-VenueChainOutputName {
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
+function Copy-VenueOutputByRename {
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r2 (adversary 1219c14b A3; 3be107bf A1-A6): the leg's sheet and strip copies. Copy-Item -Force opened the destination NAME and
+    # truncated whatever file it reached, so a name made a hard link (or a link) to a judged leg spec after the parent's census overwrote the judged bytes. The copy is now
+    # written to a NEW file in the destination's folder (FileMode.CreateNew: no existing file is opened) and that file then replaces the name by a rename
+    # ([VenueLegSpecNative]::ReplaceByRename). Whatever was at the name (a link to any spec of any plan, in any process) keeps its bytes and its attributes; only the name
+    # moves. No file identity has to be known, so nothing is sampled, inherited or compared. A directory at the name receives the copy inside it, as Copy-Item copies
+    # into a directory. Any failure throws (the leg's Invoke-DvCollect: a typed UNRESOLVED receipt) and removes the new file.
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
+    Initialize-VenueLegSpecNative
+    $dest = [IO.Path]::GetFullPath($Destination)
+    if ([IO.Directory]::Exists($dest)) { $dest = [IO.Path]::Combine($dest, [IO.Path]::GetFileName($Source)) }
+    $bytes = [IO.File]::ReadAllBytes($Source)
+    $tmp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($dest), ('.dvcopy-' + [guid]::NewGuid().ToString('N') + '.part'))
+    $placed = $false
+    try {
+        $fs = [IO.FileStream]::new($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+        $rc = [VenueLegSpecNative]::ReplaceByRename($tmp, $dest)
+        if ($rc -ne 0) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the new copy could not replace the name (error $rc)" }
+        $placed = $true
+    } finally { if (-not $placed) { try { [IO.File]::Delete($tmp) } catch { $null = $_ } } }
+}
+
 # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A4): no git started under this module writes a trace file. git appends its trace to the file a GIT_TRACE* variable
 # names (trace 1 is set only by the environment) and to a trace2 target from the environment OR from the system or global git config; a target naming a judged leg spec
 # had git append into the judged bytes. Every GIT_TRACE* variable is removed and the three trace2 targets are set to 0, which disables them and overrides a config target.
@@ -698,30 +757,53 @@ function Set-VenueGitTraceOff([System.Collections.IDictionary]$Environment) {
 # probe or supplementary child they start can trace into a spec they judged.
 Set-VenueGitTraceOff $null
 
-function Invoke-VenueGitCommonDir {
-    # A7 + A4: `git -C <Repo> rev-parse --path-format=absolute --git-common-dir`, the leg's own query, run with no trace target and given up on (killed with its process tree)
-    # after -TimeoutMs. The git is the one `& git` runs (the first application named git on PATH). state OK (common: its first stdout line) | FAILED (no git, or a non-zero
-    # exit: the leg then falls back to its repo root, as below) | TIMEOUT.
-    param([string]$Repo, [long]$TimeoutMs)
-    if ($TimeoutMs -le 0) { return [pscustomobject]@{ state = 'TIMEOUT'; common = '' } }
-    $exe = @(Get-Command -Name 'git' -CommandType Application -ErrorAction Ignore)
-    if ($exe.Count -eq 0) { return [pscustomobject]@{ state = 'FAILED'; common = '' } }
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $psi = [Diagnostics.ProcessStartInfo]::new([string]$exe[0].Source)
-    foreach ($a in @('-C', $Repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')) { $psi.ArgumentList.Add([string]$a) }
-    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
-    Set-VenueGitTraceOff $psi.Environment
-    $p = [Diagnostics.Process]::Start($psi)
-    try {
-        $p.StandardInput.Close()
-        $out = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
-        $left = { [int][Math]::Max(0L, [Math]::Min([long][int]::MaxValue, $TimeoutMs - $sw.ElapsedMilliseconds)) }
-        if (-not $p.WaitForExit((& $left)) -or -not $out.Wait((& $left))) { try { $p.Kill($true) } catch { }; return [pscustomobject]@{ state = 'TIMEOUT'; common = '' } }
-        if ($p.ExitCode -ne 0) { return [pscustomobject]@{ state = 'FAILED'; common = '' } }
-        [pscustomobject]@{ state = 'OK'; common = [string](([string]$out.Result -split "`r?`n")[0]) }
-    } finally { $p.Dispose() }
+function Wait-VenueSliced {
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r2 (adversary 3be107bf A8): wait until & $IsDone is true, in slices of at most -SliceMs, reading & $LeftMs (the room on BOTH
+    # clocks: the monotonic cap and the wall -NotAfterUtc) again before every slice, so a forward wall-clock step past the absolute end is seen within one slice, never only
+    # when a whole-interval wait returns. $true = done with room left, $false = the room ran out first. & $WaitMs <ms> blocks at most <ms> (it may return early when done).
+    # The three scriptblocks are the seam the timing sweep drives with a fake clock (test_venue_chain_runner.py test_poi1_r2_a8_*).
+    param([Parameter(Mandatory)][scriptblock]$IsDone, [Parameter(Mandatory)][scriptblock]$WaitMs, [Parameter(Mandatory)][scriptblock]$LeftMs, [int]$SliceMs = 100)
+    while ($true) {
+        $l = [long](& $LeftMs)
+        if ($l -le 0) { return $false }
+        if (& $IsDone) { return $true }
+        [void](& $WaitMs ([int][Math]::Min([long][Math]::Max(1, $SliceMs), $l)))
+    }
 }
+
+# r2 (adversary 3be107bf A7, A9): every discovery step that can block runs on this worker (a runspace of its own, given up on in slices by the caller): resolving the leg
+# script's repo (Resolve-Path of a UNC repo), finding git on PATH, starting it, the git itself and the receipt-root check. The git runs through DualVenueRunner.psm1's
+# Invoke-DvGit (started suspended inside a job object, killed with EVERY process it started when its bound runs out, and a process that outlives git holding stdout OR
+# stderr open is a typed failure, never an answer), bounded by the room left when it starts, with the same git `& git` runs (the first application named git on PATH).
+# Answer: 'OK|<sheets folder>' | 'UNKNOWN|' | 'TIMEOUT|'.
+$script:VenueStripDiscoveryWorker = @'
+param($Module, $Here, $LegScript, $Root, $Shares, $CapMs)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+Set-Location -LiteralPath $Here
+Import-Module $Module -DisableNameChecking
+if ([string]::IsNullOrWhiteSpace($Root)) {
+    $legFull = $(if ([IO.Path]::IsPathFullyQualified($LegScript)) { $LegScript } else { Join-Path $Here $LegScript })
+    $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($legFull))) '..\..\..') -ErrorAction Stop).Path
+    $exe = @(Get-Command -Name 'git' -CommandType Application -ErrorAction Ignore)
+    if ($exe.Count -eq 0) { return 'UNKNOWN|' }
+    # (1 s under the caller's room: the git and everything it started are killed with its job BEFORE the caller gives up, so no process outlives the caller's answer)
+    $ms = [long]$CapMs - $sw.ElapsedMilliseconds - 1000
+    if ($ms -le 0) { return 'TIMEOUT|' }
+    $git = & (Get-Module DualVenueRunner) {
+        param($Exe, $Ms, $Repo)
+        # this worker's OWN instance of the runner module (a fresh runspace): its git and its bound, set here, reach no other caller
+        $script:DvGitExecutable = $Exe
+        Set-Item -LiteralPath 'function:script:Get-DvGitTimeoutMilliseconds' -Value ([scriptblock]::Create([string][Math]::Max(1L, [long]$Ms)))
+        Invoke-DvGit -RepoRoot $Repo -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
+    } ([string]$exe[0].Source) $ms $repo
+    if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }
+    $common = ([Text.Encoding]::UTF8.GetString([byte[]]$git.bytes) -split "`r?`n")[0]
+    $mainRoot = $(if ($git.exitCode -eq 0 -and $common) { Split-Path -Parent $common } else { $repo })
+    $Root = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
+}
+$cert = [string](Test-DvLocalReceiptRoot -Path $Root -AgentShares $Shares)
+if ($cert) { 'OK|' + [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $cert) 'sheets')) } else { 'UNKNOWN|' }
+'@
 
 function Get-VenueLegDefaultStripDir {
     <#
@@ -737,7 +819,7 @@ function Get-VenueLegDefaultStripDir {
     a junctioned receipts folder moves the strip folder beside the junction's target. A root the leg refuses derives '' (the leg throws before it copies any strip).
     r11 (key3 r10 B1): no line of this help block spells a venue script's file name (see Resolve-VenueFileSystemPath above).
     VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A7): discovery is BOUNDED. It ends by -BoundSec from now (default 30 s) and never after -NotAfterUtc: the git
-    query runs with that room (Invoke-VenueGitCommonDir, killed when it runs out) and the venue table behind the receipt-root check is read by the bounded native reader, then
+    query runs with that room (r2: Invoke-DvGit on a worker, killed with its job when it runs out) and the venue table behind the receipt-root check is read by the bounded native reader, then
     handed to Test-DvLocalReceiptRoot as its agent shares (the same file and the same parse that check reads by itself). With -Detailed the answer is an object: state OK (path)
     | UNKNOWN (path '': the leg could not derive the folder, or it could not be inspected) | TIMEOUT (path '': the room ran out first), so a caller can tell its deadline
     apart from a refusal; without it, the path alone ('' for both). Every caller passes all four parameters explicitly.
@@ -765,12 +847,9 @@ function Get-VenueLegDefaultStripDir {
             # case-blind comparison certified one while the child resolved the script in the other; spellings that differ only in letter case are UNKNOWN too (fail closed)
             $psHere = (Get-Location -PSProvider FileSystem).ProviderPath
             if (-not [IO.Path]::IsPathFullyQualified($LegScript) -and -not [string]::Equals([IO.Path]::GetFullPath($psHere).TrimEnd('\'), [IO.Path]::GetFullPath([Environment]::CurrentDirectory).TrimEnd('\'), [StringComparison]::Ordinal)) { return (& $answer 'UNKNOWN' '') }
-            $legFull = $(if ([IO.Path]::IsPathFullyQualified($LegScript)) { $LegScript } else { Join-Path $psHere $LegScript })
-            $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($legFull))) '..\..\..') -ErrorAction Stop).Path
-            $git = Invoke-VenueGitCommonDir -Repo $repo -TimeoutMs (& $leftMs)
-            if ($git.state -ceq 'TIMEOUT') { return (& $answer 'TIMEOUT' '') }
-            $mainRoot = $(if ($git.state -ceq 'OK' -and $git.common) { Split-Path -Parent ([string]$git.common) } else { $repo })
-            $ReceiptRoot = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
+            # r2 (adversary 3be107bf A9): the bounded git (Invoke-DvGit) drops the repository-selecting variables the leg's bare `& git` still obeys, so with any of them set
+            # the two could answer different repos: UNKNOWN (fail closed), never the bounded git's answer for a repo the leg would not use
+            if (@([Environment]::GetEnvironmentVariables().Keys | Where-Object { [string]$_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' }).Count -gt 0) { return (& $answer 'UNKNOWN' '') }
         }
         # (the venue table Test-DvLocalReceiptRoot reads by itself: the venues file beside the module that defines it, decoded as File.ReadAllText decodes it)
         $runnerModule = [string](Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function -ErrorAction Stop).ScriptBlock.File
@@ -781,23 +860,26 @@ function Get-VenueLegDefaultStripDir {
         $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$tr.bytes), [Text.UTF8Encoding]::new($false), $true)
         $doc = try { $rdr.ReadToEnd() | ConvertFrom-Json } finally { $rdr.Dispose() }
         $shares = [string[]]@($doc.venues.PSObject.Properties | ForEach-Object { [string]$_.Value.agentShare } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        # r1 fix iteration (adversary f933a521 A3): the receipt-root check itself reads volumes, attributes and link targets synchronously (GetVolumeInformationW on a drive
-        # that stopped answering), so it runs on a worker runspace (the leg's own module, from the PowerShell location the leg resolves a relative root against) that is
-        # given up on when the room runs out; an abandoned worker is a background thread and never holds the caller's exit
+        # r1 fix iteration (adversary f933a521 A3) + r2 (adversary 3be107bf A7, A8): everything that can block (repo resolution, git, the receipt-root check) runs on ONE
+        # worker runspace ($script:VenueStripDiscoveryWorker; the leg's own module, from the PowerShell location the leg resolves a relative path against), and the caller
+        # waits for it in slices that re-read both clocks (Wait-VenueSliced), so neither a synchronous stall before the git nor a wall-clock step holds it past its room.
+        # An abandoned worker is a background thread and never holds the caller's exit; its git is killed with its job when the worker's own bound runs out.
         $worker = [powershell]::Create()
-        [void]$worker.AddScript('param($Module, $Here, $Root, $Shares) Set-Location -LiteralPath $Here; Import-Module $Module -DisableNameChecking; [string](Test-DvLocalReceiptRoot -Path $Root -AgentShares $Shares)')
-        [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($ReceiptRoot).AddArgument($shares)
+        [void]$worker.AddScript($script:VenueStripDiscoveryWorker)
+        [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($LegScript).AddArgument($ReceiptRoot).AddArgument($shares).AddArgument([long](& $leftMs))
         $async = $worker.BeginInvoke()
-        $waitMs = (& $leftMs)
-        if ($waitMs -le 0 -or -not $async.AsyncWaitHandle.WaitOne([int][Math]::Min([long][int]::MaxValue, $waitMs))) { $null = $worker.BeginStop($null, $null); return (& $answer 'TIMEOUT' '') }
-        $rrCert = try { $got = @($worker.EndInvoke($async)); if ($worker.HadErrors -or $got.Count -ne 1) { '' } else { [string]$got[0] } } catch { '' } finally { $worker.Dispose() }
+        $inTime = Wait-VenueSliced -IsDone { $async.IsCompleted } -WaitMs { param($ms) $async.AsyncWaitHandle.WaitOne($ms) } -LeftMs $leftMs
+        if (-not $inTime) { $null = $worker.BeginStop($null, $null); return (& $answer 'TIMEOUT' '') }
+        $got = try { $r = @($worker.EndInvoke($async)); if ($worker.HadErrors -or $r.Count -ne 1) { 'UNKNOWN|' } else { [string]$r[0] } } catch { 'UNKNOWN|' } finally { $worker.Dispose() }
         # an answer that arrives after the end is not used: the caller's census has no room left for it
         if ((& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
-        if (-not $rrCert) { return (& $answer 'UNKNOWN' '') }
-        & $answer 'OK' ([IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([string]$rrCert)) 'sheets')))
+        $state, $path = $got.Split('|', 2)
+        if ($state -ceq 'OK' -and $path) { return (& $answer 'OK' $path) }
+        if ($state -ceq 'TIMEOUT') { return (& $answer 'TIMEOUT' '') }
+        & $answer 'UNKNOWN' ''
     } catch { & $answer 'UNKNOWN' '' }
 }
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Copy-VenueOutputByRename, Set-VenueGitTraceOff, Wait-VenueSliced

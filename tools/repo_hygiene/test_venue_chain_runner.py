@@ -1408,31 +1408,94 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("if ($na -gt 0) { $l = [Math]::Min($l,", fn)
         self.assertNotIn("$endTicks", fn, "no wall-clock end stands for the relative cap")
 
-    def test_poi1_f933_a2_the_chain_hands_its_judged_identities_to_the_leg(self) -> None:
-        """r1 fix iteration (adversary f933a521 A2, blocker): the leg protected only its own spec. The chain now puts every judged identity of its plan in
-        MLV_VENUE_PROTECTED_FILE_KEYS, which each leg child inherits. Input: a two-spec plan; a stand-in leg records what it inherited."""
-        record = self.case / "protected-keys.txt"
-        leg = self.case / "leg-records-keys.ps1"
-        anchor = "$leaf = Split-Path -Leaf $LegSpec\n"
-        self.assertEqual(FAKE_LEG.count(anchor), 1)
-        leg.write_text(FAKE_LEG.replace(anchor, f"Add-Content -LiteralPath '{record}' -Value ([string]$env:MLV_VENUE_PROTECTED_FILE_KEYS)\n" + anchor), encoding="utf-8")
-        specs = []
-        for name in ("fx-poi1f933a2-a", "fx-poi1f933a2-b"):
-            p = self.case / f"{name}.json"
-            p.write_text(json.dumps({**VALID_SPEC, "legId": name}), encoding="utf-8")
-            specs.append(p)
-        keys = self.preflight("ConvertTo-Json -Compress -InputObject @(" + ", ".join(
-            f"[string](Read-VenueLegSpecBytesWithin -Path '{p}' -BoundSec 10.0 -DelayMs 0 -NotAfterUtc $null).identity" for p in specs) + ")")
-        sheets = self.case / "cs-poi1f933a2" / ".claude-state" / "sheets"
-        sheets.mkdir(parents=True)
-        args = self.chain_args(self.case / "lane-poi1f933a2", specs, "-NoSupplementary", "-Backend", "cpu", "-SheetCopyDir", str(sheets))
-        args[args.index("-LegScript") + 1] = str(leg)
-        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+    def test_poi1_r2_a7_a_path_lookup_that_stalls_before_git_starts_is_bounded(self) -> None:
+        """r2 (adversary 3be107bf A7, major): the steps BEFORE the bounded git wait (Resolve-Path of the repo, finding git on PATH, Process.Start) ran synchronously on the
+        caller, so a PATH whose first entry is an unreachable share held discovery for the whole SMB timeout (about 21 s here) past a 3 s bound, and the chain read it as
+        UNKNOWN (exit 2) rather than its deadline's. They run on the worker now, which the caller gives up on in slices: TIMEOUT within the bound, timed around the call.
+        (The PATH is set after the module import, as a chain's would be; its first entry is a share on a fresh TEST-NET address, because the SMB client caches a server
+        that failed to answer. An uninterruptible OS lookup still runs on in the abandoned worker; the CALLER is not held. The caller's time is asserted always; the state
+        only when the lookup stalled, which this host does for about 21 s: where it answered at once the input was not built and the row is skipped.)"""
+        import random
+        _repo, leg = self._poi1_repo("poi1r2a7")
+        unc = f"\\\\{random.choice(('192.0.2', '198.51.100', '203.0.113'))}.{random.randint(1, 254)}\\nosuch\\bin;"
+        got, _took = self.preflight_env(
+            f"$env:PATH = '{unc}' + $env:PATH; $sw = [Diagnostics.Stopwatch]::StartNew(); "
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 3.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path, [double]$sw.Elapsed.TotalSeconds)", self.env(), timeout=180)
+        self.assertLess(got[2], 5.0, f"a PATH lookup that stalls must be given up on at the 3 s bound, not waited for ({unc})")
+        if got[0] == "OK":
+            self.skipTest(f"the unreachable PATH entry {unc} answered at once on this host, so the stall was not built")
+        self.assertEqual(got[:2], ["TIMEOUT", ""])
+
+    def test_poi1_r2_a8_the_discovery_wait_sees_a_wall_clock_step_within_one_slice_sweep(self) -> None:
+        """r2 (adversary 3be107bf A8, major) -- TIMING_SWEEP: the git and worker waits took the WHOLE remaining interval at once, so a forward wall-clock step past -NotAfterUtc
+        was seen only when the relative cap ran out. Wait-VenueSliced re-reads both clocks before every slice. Driven by a FAKE clock (no real sleep): cap 0..1000 ms in 25 ms
+        steps x work durations 500/680/750 ms x slice 25/100 ms x wall step none / at 1 ms / at 300 ms (+120 s past a -NotAfterUtc 90 s out). Every point: the wait answers
+        done iff the work finished before the effective end E = min(cap, the step instant), and it never runs past the cap, nor more than one slice past a wall step (a
+        real wait does not wake on a clock step, so the next slice boundary is where it is seen). Non-vacuity: test_poi1_r2_a8_mutant_*."""
+        out = self._poi1_r2_a8_sweep(DV / "VenueLegSpecPreflight.psm1")
+        self.assertEqual(out["bad"], [], "every sweep point must stop at its effective end")
+        self.assertEqual(out["points"], 41 * 3 * 2 * 3)
+
+    def test_poi1_r2_a8_mutant_a_whole_interval_wait_fails_the_sweep(self) -> None:
+        """Non-vacuity for the A8 sweep: Wait-VenueSliced with its slice removed (one wait of the whole remaining interval, r1's shape) misses the wall-clock step."""
+        scratch = self.case / "mut-poi1r2a8"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        mod = dv / "VenueLegSpecPreflight.psm1"
+        text = mod.read_text(encoding="utf-8")
+        anchor = "[void](& $WaitMs ([int][Math]::Min([long][Math]::Max(1, $SliceMs), $l)))"
+        self.assertEqual(text.count(anchor), 1)
+        mod.write_text(text.replace(anchor, "[void](& $WaitMs ([int]$l))"), encoding="utf-8")
+        out = self._poi1_r2_a8_sweep(mod)
+        self.assertTrue(out["bad"], "the whole-interval mutant must fail at least one sweep point")
+
+    def _poi1_r2_a8_sweep(self, mod: Path) -> dict:
+        body = (
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; "
+            "foreach ($slice in @(25, 100)) { foreach ($step in @(-1, 1, 300)) { foreach ($done in @(500, 680, 750)) { for ($cap = 0; $cap -le 1000; $cap += 25) { "
+            "  $points++; $st = @{ t = 0L }; "
+            "  $wall = { if ($step -ge 0 -and $st.t -ge $step) { $st.t + 120000L } else { $st.t } }; "
+            "  $left = { [Math]::Min([long]$cap - $st.t, 90000L - (& $wall)) }; "
+            "  $isDone = { $st.t -ge $done }; "
+            "  $wait = { param($ms) $adv = [long]$ms; if ($done -gt $st.t) { $adv = [Math]::Min($adv, [long]$done - $st.t) }; "
+            "            $st.t += [Math]::Max(1L, $adv); $st.t -ge $done }; "
+            "  $ok = Wait-VenueSliced -IsDone $isDone -WaitMs $wait -LeftMs $left -SliceMs $slice; "
+            "  $end = $(if ($step -ge 0) { [Math]::Min([long]$cap, [long]$step) } else { [long]$cap }); "
+            "  $limit = $(if ($step -ge 0) { [Math]::Min([long]$cap, [long]$step + $slice) } else { [long]$cap }); "
+            "  $want = $done -lt $end; "
+            "  if ([bool]$ok -ne $want -or $st.t -gt [Math]::Max($limit, 0L)) { $bad.Add(\"slice=$slice step=$step done=$done cap=$cap ok=$ok t=$($st.t) end=$end limit=$limit\") } "
+            "} } } }; "
+            "ConvertTo-Json -Compress -Depth 3 -InputObject @{ points = $points; bad = @($bad | Select-Object -First 20) }")
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300, env=self.env())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        seen = [set(l.strip().split(";")) for l in record.read_text(encoding="utf-8").splitlines()]
-        self.assertTrue(seen, "the stand-in leg ran")
-        for got in seen:
-            self.assertTrue(set(keys) <= got, f"every judged identity reaches every leg: {keys} vs {got}")
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_poi1_r2_a9_a_git_child_that_holds_stderr_open_is_never_an_answer_and_is_killed(self) -> None:
+        """r2 (adversary 3be107bf A9, major): the discovery git waited only for stdout, so a git that printed its answer, exited 0 and left a child holding STDERR open was
+        accepted as OK (and Kill($true) on the exited parent could not reach that child). The query now runs through Invoke-DvGit (DualVenueRunner.psm1: started inside a job
+        object, every process it started killed, and a process that outlives git holding stdout or stderr is DV_GIT_PIPE_STRAGGLER): the answer is UNKNOWN, never OK, and the
+        holder is gone. Input: a git stub that prints a common dir, starts `ping -n 47` holding only stderr, and exits 0 at once."""
+        _repo, leg = self._poi1_repo("poi1r2a9")
+        bin_dir = self.case / "straggler-git-bin"
+        bin_dir.mkdir(exist_ok=True)
+        fake_common = self.case / "fake-main-poi1r2a9" / ".git"
+        (bin_dir / "git.cmd").write_text(f"@start /b ping -n 47 127.0.0.1 1>nul\r\n@echo {fake_common.as_posix()}\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        got, took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 25.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "Start-Sleep -Milliseconds 500; "
+            "$left = @(Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object { [string]$_.CommandLine -match '-n 47 127\\.0\\.0\\.1' }).Count; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path, [int]$left)", env, timeout=180)
+        self.assertEqual(got[:2], ["UNKNOWN", ""], "a git whose child still holds its stderr is never an answer")
+        self.assertEqual(got[2], 0, "the child holding the pipe is killed with the git's job")
+        self.assertLess(took, 40.0)
 
     def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
         """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""

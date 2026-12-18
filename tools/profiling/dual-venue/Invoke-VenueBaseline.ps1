@@ -83,7 +83,9 @@ Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking
 # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A4 sibling): importing the shared preflight removes every git trace and Git for Windows stream
 # redirect target (GIT_TRACE*, GIT_REDIRECT_*) from this process before its git fetch and rev-parse, so no git here (or in the chain it starts) writes into a leg spec
-Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking
+# r2 (adversary 3be107bf A10): -Force and an explicit scrub, so a session that already loaded the module (where a plain import re-ran nothing) is scrubbed on EVERY run
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+Set-VenueGitTraceOff $null
 
 $StandardLegs = @('legs\m16-1243-look.json', 'legs\m16-1243-display-fullscreen-s1.json')
 $StandardBackends = @('cuda', 'cpu')

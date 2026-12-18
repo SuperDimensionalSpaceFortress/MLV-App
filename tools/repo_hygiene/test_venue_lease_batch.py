@@ -7305,32 +7305,6 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 r = self.run_batch([spec], **{label: str(spec)})
                 self.assertEqual(spec.read_bytes(), before, f"{label}: no git trace may be appended to the spec ({r.returncode}) {r.stderr[-2000:]}")
 
-    def test_poi1_f933_a2_the_batch_hands_every_planned_spec_identity_to_the_leg(self) -> None:
-        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A2, the batch sibling): the leg protected only its own spec, so a sheet name linked to
-        ANOTHER planned spec after the batch's guards was overwritten. The batch now puts every planned spec's file identity in MLV_VENUE_PROTECTED_FILE_KEYS before any leg,
-        and each leg refuses a copy into any of them. Input: a two-spec run; a stand-in leg records what it inherited."""
-        self._fresh_run_dir()
-        record = self.case / "protected-keys.txt"
-        record.unlink(missing_ok=True)
-        anchor = "$share = $env:FAKE_SHARE\n"
-        self.assertEqual(FAKE_LEG.count(anchor), 1)
-        leg = self.case / "leg-records-keys.ps1"
-        leg.write_text(FAKE_LEG.replace(anchor, f"Add-Content -LiteralPath '{record}' -Value ([string]$env:MLV_VENUE_PROTECTED_FILE_KEYS)\n" + anchor), encoding="utf-8")
-        specs = self.specs[:2]
-        mod = DV / "VenueLegSpecPreflight.psm1"
-        got = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"Import-Module '{mod}' -DisableNameChecking; " + "; ".join(
-            f"[string](Read-VenueLegSpecBytesWithin -Path '{p}' -BoundSec 10.0 -DelayMs 0 -NotAfterUtc $null).identity" for p in specs)], capture_output=True, text=True, timeout=120)
-        keys = [k.strip() for k in got.stdout.splitlines() if k.strip()]
-        self.assertEqual(len(keys), 2, got.stdout + got.stderr)
-        args, e = self.batch_cmd(specs)
-        args[args.index("-LegScript") + 1] = str(leg)
-        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
-        self.assertTrue(record.exists(), "the stand-in leg ran. " + r.stdout[-2000:] + r.stderr[-2000:])
-        lines = [l.strip() for l in record.read_text(encoding="utf-8").splitlines()]
-        self.assertTrue(lines, "one record per leg call")
-        for line in lines:
-            self.assertTrue(set(keys) <= set(line.split(";")), f"every planned spec's identity reaches every leg: {keys} vs {line!r}")
-
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes
         self._fresh_run_dir()

@@ -112,9 +112,11 @@ if ($OfflineTestMode) {
 }
 # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A4 sibling, A3): the shared preflight the chain and the batch import. Importing it, before this leg's first git
 # (its default receipt root, below, runs before it reads its spec), removes every GIT_TRACE* target from this process and sets the trace2 targets to 0 (overriding a config
-# target), so no git this leg or its children start appends a trace to the leg spec (Set-VenueGitTraceOff; tracing never changes what git prints). It also gives the leg its
-# spec's file identity (Read-VenueLegSpecBytesWithin) and the identity-checked write its sheet and strip copies go through (Open-VenueChainOutput).
-Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking
+# target), so no git this leg or its children start appends a trace to the leg spec (Set-VenueGitTraceOff; tracing never changes what git prints). It also gives the leg the
+# write-new-then-rename copy its sheet and strips go through (Copy-VenueOutputByRename).
+# r2 (adversary 3be107bf A10): -Force and an explicit scrub, so a session that already loaded the module (where a plain import re-ran nothing) is scrubbed on EVERY run
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+Set-VenueGitTraceOff $null
 # r4 A2: the helper RETURNS the normalised full path it certified and the value used from here on is THAT one (a relative value is resolved once, against the PowerShell location)
 if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
     $SheetCopyDir = Test-DvLocalReceiptRoot -Path $SheetCopyDir
@@ -303,36 +305,12 @@ if ($null -ne $table) {
 # r10 (sol r9 item 1): a leg bound to a planned hash whose spec is missing or unreadable at launch (deleted, or a directory now sits at the path) is a typed refusal too: the anchored
 # STDOUT record below names the planned hash, so a matrix parent shows it as SPEC_UNREADABLE (a prelaunch refusal that never ran), not a NO_RECEIPT leg counted in `ran`.
 # Nothing has been generated or submitted yet. Without -ExpectSpecSha256 (a single leg) the read error is rethrown unchanged.
-# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A1): the spec's file identity is read BEFORE the read below as well as after it, and both are
-# protected, so a spec renamed aside and replaced by a byte-identical file between the two reads keeps the file whose bytes were read protected
-$specIdBefore = try { Read-VenueLegSpecBytesWithin -Path (Resolve-Path -LiteralPath $LegSpec).Path -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null } catch { $null }
 $specBytes = $null
 try { $specBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $LegSpec).Path) }
 catch {
     if (-not $ExpectSpecSha256) { throw }
     Write-Output "DVE_LEG_SPEC_UNREADABLE planned_sha256=$ExpectSpecSha256"
     throw "DVE_LEG_SPEC_UNREADABLE the leg spec '$LegSpec' could not be read after planning ($($_.Exception.Message)); nothing is generated or submitted"
-}
-function Copy-LegOutputChecked([string]$Source, [string]$Destination) {
-    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3): a sheet or strip copy into a folder the parent's census listed BEFORE this leg ran. Copy-Item -Force
-    # opened the name and truncated whatever file it reached, so a name made a hard link (or a link) to this leg's spec after the census overwrote the judged bytes. The copy
-    # now opens the destination ONCE, compares that handle's file identity with the spec's (the handle its bytes were read through), and writes only through a handle that
-    # is not the spec. A refusal throws (Invoke-DvCollect: a typed UNRESOLVED receipt) and no byte of the spec changes.
-    if (-not $legSpecIdentityBound) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the leg spec's file identity is unknown, so the copy cannot be told apart from it" }
-    $bytes = [IO.File]::ReadAllBytes($Source)
-    $keys = [string[]]@($legProtectedKeys)
-    $o = Open-VenueChainOutput -Path $Destination -SpecKeys $keys
-    # r1 fix iteration (adversary f933a521 A5): Copy-Item -Force replaced a READ-ONLY file at the name; a write open of one fails. Its identity is read first, through a handle
-    # of its own (a protected file is refused, attribute untouched), then the attribute is cleared and the name opened once more, again identity-checked before any write
-    if ($o.state -ceq 'FAILED' -and (Test-Path -LiteralPath $Destination -PathType Leaf) -and ((Get-Item -LiteralPath $Destination -Force).Attributes -band [IO.FileAttributes]::ReadOnly)) {
-        $ro = Read-VenueLegSpecBytesWithin -Path $Destination -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null
-        if ($ro.state -cne 'OK' -or -not $ro.identity) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the read-only file at the name could not be identified ($($ro.state))" }
-        if ($keys -ccontains [string]$ro.identity) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: '$Destination' is a judged leg spec (file identity $($ro.identity))" }
-        [IO.File]::SetAttributes($Destination, ((Get-Item -LiteralPath $Destination -Force).Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
-        $o = Open-VenueChainOutput -Path $Destination -SpecKeys $keys
-    }
-    if ($o.state -cne 'OPEN') { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written ($($o.state)): $($o.reason)" }
-    try { $o.stream.Write($bytes, 0, $bytes.Length); $o.stream.Flush() } finally { $o.stream.Dispose() }
 }
 if ($ExpectSpecSha256) {
     # r19 (sol r18 B1): the bytes read above are the bytes this leg runs; they must be the ones the batch's budget preflight judged (raw sha256, no line-ending normalisation)
@@ -341,20 +319,6 @@ if ($ExpectSpecSha256) {
     if ($readSpecSha -cne $ExpectSpecSha256) { Write-Output "DVE_LEG_SPEC_REFUSED planned_sha256=$ExpectSpecSha256 read_sha256=$readSpecSha" }
     if ($readSpecSha -cne $ExpectSpecSha256) { throw "DVE_LEG_SPEC_CHANGED the leg spec '$LegSpec' read as sha256 $readSpecSha, not the $ExpectSpecSha256 the lease batch's export budget preflight judged; nothing is generated or submitted" }
 }
-# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3): the file identities a sheet or strip copy must never write into (Copy-LegOutputChecked):
-# - the spec's, read with its bytes through ONE handle before and after the read above (r1 fix iteration, f933a521 A1: every identity seen is kept, so a rename between
-#   the reads leaves the file whose bytes were read protected); at least one of them must hold the very bytes read, or every copy is refused (fail closed);
-# - every judged spec of the parent's plan (r1 fix iteration, f933a521 A2): the chain and the lease batch put their judged identities in MLV_VENUE_PROTECTED_FILE_KEYS
-#   before they start a leg, so a sheet name linked to ANOTHER planned spec after their census is refused too (an inherited value can only add refusals).
-$specIdAfter = try { Read-VenueLegSpecBytesWithin -Path (Resolve-Path -LiteralPath $LegSpec).Path -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null } catch { $null }
-$legProtectedKeys = [System.Collections.Generic.List[string]]::new()
-$legSpecIdentityBound = $false
-foreach ($sr in @($specIdBefore, $specIdAfter)) {
-    if ($null -eq $sr -or $sr.state -cne 'OK' -or -not $sr.identity) { continue }
-    $legProtectedKeys.Add([string]$sr.identity)
-    if ($null -ne $sr.bytes -and [Linq.Enumerable]::SequenceEqual([byte[]]$sr.bytes, [byte[]]$specBytes)) { $legSpecIdentityBound = $true }
-}
-foreach ($pk in ([string]$env:MLV_VENUE_PROTECTED_FILE_KEYS).Split(';')) { if ($pk -cmatch '^[0-9a-f]{8}:[0-9a-f]{16}\z') { $legProtectedKeys.Add($pk) } }
 # Line endings are normalised on BOTH sides of the committed-spec lookup (Get-DvLegSpecSha256): on this VM's default checkout (autocrlf=true) the working
 # copy is CRLF and the committed blob is LF, and a raw-byte hash would refuse every committed spec as LEG_SPEC_NOT_COMMITTED (fable r1 B2).
 $legSpecSha256 = Get-DvLegSpecSha256 $specBytes
@@ -1130,7 +1094,7 @@ if ($isLook -and $artifactsShare) {
             $sheetCopy = Join-Path $SheetCopyDir "sheet-$($spec.legId)-$Venue-$Backend-$lookFlavor.png"
             Invoke-DvCollect 'copy' $sheetCopy {
                 New-Item -ItemType Directory -Force -Path $SheetCopyDir | Out-Null
-                Copy-LegOutputChecked -Source $sheetLocal -Destination $sheetCopy
+                Copy-VenueOutputByRename -Source $sheetLocal -Destination $sheetCopy
             }
         }
     } elseif (Test-Path -LiteralPath $composeShare -PathType Leaf) {
@@ -1174,7 +1138,7 @@ if ($visualRequest.applies -and $visualRequest.requested -and $artifactsShare -a
         $stripCopy = Join-Path $stripDir "strip-$($spec.legId)-$Venue-$Backend-$($SourceCommit.Substring(0, 8))-$runStamp.png"
         Invoke-DvCollect 'copy' $stripCopy {
             New-Item -ItemType Directory -Force -Path $stripDir | Out-Null
-            Copy-LegOutputChecked -Source $receipt.visual.stripPath -Destination $stripCopy
+            Copy-VenueOutputByRename -Source $receipt.visual.stripPath -Destination $stripCopy
         }
         $receipt.visual.stripCopyPath = $stripCopy
     }
@@ -1191,7 +1155,7 @@ if ($visualRequest.applies -and $visualRequest.requested -and $artifactsShare -a
                 $preStripCopy = Join-Path $stripDir "strip-$($spec.legId)-$($preDir.Name)-$Venue-$Backend-$($SourceCommit.Substring(0, 8))-$runStamp.png"
                 Invoke-DvCollect 'copy' $preStripCopy {
                     New-Item -ItemType Directory -Force -Path $stripDir | Out-Null
-                    Copy-LegOutputChecked -Source $preVisual.stripPath -Destination $preStripCopy
+                    Copy-VenueOutputByRename -Source $preVisual.stripPath -Destination $preStripCopy
                 }
                 $preVisual.stripCopyPath = $preStripCopy
             }
