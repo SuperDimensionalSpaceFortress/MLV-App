@@ -592,12 +592,15 @@ foreach ($case in $cases) {
         # r6: `ran` no longer reads Process.StartTime/ExitTime. On Linux .NET reads StartTime from /proc/<pid>/stat, which is
         # gone once the exited child is reaped, so the old read gave $null and the subtraction threw (hosted ubuntu shard 5/7),
         # and both are wall-clock times (r6 pass A6: a pause or a clock step broke them). The stub prints the system-wide
-        # monotonic Stopwatch timestamp just before it exits; the launch timestamp is taken from the runner's own launch Clock
-        # (ElapsedTicks read first, so the derived launch instant is never earlier than the real one and `ran` never overstates).
+        # monotonic Stopwatch timestamp just before it exits; the launch timestamp is the runner's own launch Clock start, read
+        # in one step from the Stopwatch (r6 pass 2 A6: deriving it from ElapsedTicks and a second GetTimestamp read made a pause
+        # between the two reads shift the launch later and fail a correct timeout). The Clock is started once (StartNew) and is
+        # still running here, so its start timestamp is the launch instant; a .NET without that field fails loudly, never flakily.
         out = run_ps(_CHILD + r"""
 $child = Start-Stub 'lateexit' "$talk; Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('stub-exit-ts=' + [Diagnostics.Stopwatch]::GetTimestamp()); [Console]::Out.Flush(); exit 0"
-$elapsedTicks = $child.Clock.ElapsedTicks
-$launchTs = [Diagnostics.Stopwatch]::GetTimestamp() - $elapsedTicks
+$startField = [Diagnostics.Stopwatch].GetField('_startTimeStamp', [Reflection.BindingFlags]'NonPublic,Instance')
+if ($null -eq $startField -or -not $child.Clock.IsRunning) { throw 'the launch Clock start timestamp is not readable' }
+$launchTs = [long]$startField.GetValue($child.Clock)
 if (-not $child.Process.WaitForExit(60000)) { throw 'the stub did not exit' }
 $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1000 -GraceMilliseconds 5000
 if (($r.Output -join "`n") -notmatch 'stub-exit-ts=(\d+)') { throw "the stub did not report its exit timestamp: $($r.Output)" }
