@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -723,49 +724,86 @@ public:
         return takeLocked( job, source );
     }
     // Worker side: the result of the job in flight. After stop() it is dropped.
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 4 on dc4fae50, A2): the result's node is made and the payload moved into it
+    // BEFORE the lock; under the mutex finish does O(1) work only (two flags, a sum, one copy of the job identity and one
+    // splice), so no GUI-thread call waits behind an allocation or a payload move. A dropped node is freed after the unlock
+    // (it is declared before the lock, so it is destroyed after it).
     void finish( Payload payload, double workerMs )
     {
+        std::list<Done> node;
+        node.emplace_back();
+        node.back().payload = std::move( payload );
+        node.back().workerMs = workerMs;
         std::lock_guard<std::mutex> lock( m_mutex );
         if( !m_inFlight ) return;
         m_inFlight = false;
         m_workerMs += workerMs;
         m_idle.notify_all();
         if( m_stopped ) return;
-        Done d;
-        d.job = m_current;
-        d.payload = std::move( payload );
-        d.workerMs = workerMs;
-        m_done.push_back( std::move( d ) );
+        node.back().job = m_current;
+        m_done.splice( m_done.end(), node );
     }
 
-    // GUI thread. Drops the queued jobs of another identity than (baseGen, epoch) unbuilt, then hands each finished result of
-    // this identity to install( job, payload ), in finish order; the others are dropped (their payload is freed here). Returns
-    // how many went to install.
-    // maxInstalls bounds the results of this identity one call hands over (adversary pass on f5075fe1, A8: a playing call installs
-    // at most that many; the rest wait for the next call, in finish order).
-    template <typename Install>
-    size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install, size_t maxInstalls = static_cast<size_t>( -1 ) )
+    // How a GUI-thread call takes the queue mutex: Wait blocks (not playing: nothing is budgeted); Try never waits (while Play is
+    // checked, adversary pass 4 on dc4fae50, A2: a busy mutex means "not now", the next call retries).
+    enum class LockMode
     {
-        std::deque<Done> done;
-        {
-            std::lock_guard<std::mutex> lock( m_mutex );
-            m_queue.erase( std::remove_if( m_queue.begin(), m_queue.end(),
-                                           [baseGen, epoch]( const Queued &q ) {
-                                               return q.job.baseGen != baseGen || q.job.epoch != epoch;
-                                           } ),
-                           m_queue.end() );
-            size_t taken = 0;
-            while( !m_done.empty() && taken < maxInstalls )
-            {
-                if( m_done.front().job.baseGen == baseGen && m_done.front().job.epoch == epoch ) ++taken;
-                done.push_back( std::move( m_done.front() ) );
-                m_done.pop_front();
-            }
-        }
+        Wait,
+        Try
+    };
+    struct AdmitAll
+    {
+        bool operator()( void ) const { return true; }
+    };
+
+    // GUI thread. Drops the queued jobs of another identity than (baseGen, epoch) unbuilt, then hands each finished result of
+    // this identity to install( job, payload ), in finish order; the others are dropped (their payload is freed outside the
+    // mutex). Returns how many went to install.
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 3 on 1eba6bf5, A1): admit() is asked BEFORE each install, and a false
+    // answer ends the call with the result still at the FRONT of the finished list, in finish order, for the next call. A
+    // playing call passes "now is before my entry deadline", so every install starts before the deadline and the call overruns
+    // it by at most the one install in progress (the count bound it replaces admitted a second 5 ms install at 6 ms).
+    // LockMode::Try: a mutex the worker holds ends the call (nothing waits); results stay for the next call.
+    template <typename Install, typename Admit = AdmitAll>
+    size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install, const Admit &admit = Admit(),
+                  LockMode mode = LockMode::Wait )
+    {
         size_t handed = 0;
-        for( Done &d : done )
+        bool queuePruned = false;
+        for( ;; )
         {
-            if( d.job.baseGen != baseGen || d.job.epoch != epoch ) continue;
+            if( !admit() ) break;
+            std::list<Done> taken; // freed at the end of this iteration, outside the mutex
+            {
+                std::unique_lock<std::mutex> lock( m_mutex, std::defer_lock );
+                if( mode == LockMode::Try )
+                {
+                    if( !lock.try_lock() ) break;
+                }
+                else
+                {
+                    lock.lock();
+                }
+                if( !queuePruned )
+                {
+                    m_queue.erase( std::remove_if( m_queue.begin(), m_queue.end(),
+                                                   [baseGen, epoch]( const Queued &q ) {
+                                                       return q.job.baseGen != baseGen || q.job.epoch != epoch;
+                                                   } ),
+                                   m_queue.end() );
+                    queuePruned = true;
+                }
+                // Results of another identity at the front go with this take (dropped below); the first of this identity ends it.
+                while( !m_done.empty() )
+                {
+                    const bool mine = m_done.front().job.baseGen == baseGen && m_done.front().job.epoch == epoch;
+                    taken.splice( taken.end(), m_done, m_done.begin() );
+                    if( mine ) break;
+                }
+            }
+            if( taken.empty() ) break;
+            Done &d = taken.back();
+            if( d.job.baseGen != baseGen || d.job.epoch != epoch ) break; // only results of another identity were left
             install( d.job, std::move( d.payload ) );
             ++handed;
         }
@@ -776,17 +814,16 @@ public:
     size_t outstanding( uint64_t baseGen, uint64_t epoch ) const
     {
         std::lock_guard<std::mutex> lock( m_mutex );
-        size_t n = 0;
-        for( const Queued &q : m_queue )
-        {
-            if( q.job.baseGen == baseGen && q.job.epoch == epoch ) ++n;
-        }
-        if( m_inFlight && m_current.baseGen == baseGen && m_current.epoch == epoch ) ++n;
-        for( const Done &d : m_done )
-        {
-            if( d.job.baseGen == baseGen && d.job.epoch == epoch ) ++n;
-        }
-        return n;
+        return outstandingLocked( baseGen, epoch );
+    }
+    // The same count without waiting (adversary pass 4 on dc4fae50, A2): false when the worker holds the mutex right now, and the
+    // caller then treats the builds as still outstanding (a playing call never waits on the worker).
+    bool tryOutstanding( uint64_t baseGen, uint64_t epoch, size_t &n ) const
+    {
+        std::unique_lock<std::mutex> lock( m_mutex, std::try_to_lock );
+        if( !lock.owns_lock() ) return false;
+        n = outstandingLocked( baseGen, epoch );
+        return true;
     }
 
     // Drops every queued job and every finished result (a lifecycle end of the cache: clip free, New Session, receipt reset).
@@ -854,6 +891,21 @@ private:
         SourcePtr source;
     };
 
+    size_t outstandingLocked( uint64_t baseGen, uint64_t epoch ) const
+    {
+        size_t n = 0;
+        for( const Queued &q : m_queue )
+        {
+            if( q.job.baseGen == baseGen && q.job.epoch == epoch ) ++n;
+        }
+        if( m_inFlight && m_current.baseGen == baseGen && m_current.epoch == epoch ) ++n;
+        for( const Done &d : m_done )
+        {
+            if( d.job.baseGen == baseGen && d.job.epoch == epoch ) ++n;
+        }
+        return n;
+    }
+
     bool takeLocked( BuildJob &job, SourcePtr &source )
     {
         if( m_stopped || m_queue.empty() ) return false;
@@ -869,7 +921,7 @@ private:
     std::condition_variable m_cv;
     std::condition_variable m_idle; // notified when the job in flight finishes (cancelAndWaitIdle)
     std::deque<Queued> m_queue;
-    std::deque<Done> m_done;
+    std::list<Done> m_done; // a list, so finish() and drain() move a node in or out by splice (O(1), no allocation)
     BuildJob m_current;
     bool m_inFlight = false;
     bool m_stopped = false;

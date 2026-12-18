@@ -2323,21 +2323,25 @@ private:
         int *liveDualIso = nullptr;
         ~DynamicGpuConfigBuildSnapshot(); // frees proc (MainWindow.cpp)
     };
-    dynamic_prewarm::AsyncBuildQueue<DynamicGpuConfigBuildSnapshot, DynamicGpuConfigBuildPayload> m_dynamicGpuConfigBuildQueue;
+    using DynamicGpuConfigBuildQueue = dynamic_prewarm::AsyncBuildQueue<DynamicGpuConfigBuildSnapshot, DynamicGpuConfigBuildPayload>;
+    DynamicGpuConfigBuildQueue m_dynamicGpuConfigBuildQueue;
     std::thread m_dynamicGpuConfigBuildThread;
     std::shared_ptr<const DynamicGpuConfigBuildSnapshot> m_dynamicGpuConfigBuildSnapshot;
     uint64_t m_dynamicGpuConfigBuildSnapshotGen = 0;
     uint64_t m_dynamicGpuConfigBuildSnapshotEpoch = 0;
     dynamic_prewarm::InstallWait m_dynamicGpuConfigInstallWait;
-    // A playing call installs at most this many finished entries (adversary pass on f5075fe1, A8); the worker finishes about one
-    // per build (~68 ms), so the next call takes the rest.
-    static constexpr size_t kDynamicGpuConfigInstallsPerPlayingCall = 2;
+    // A playing call installs a finished entry only before its entry deadline, asked before each install (r4, adversary pass 3
+    // on 1eba6bf5, A1; it replaces f5075fe1 A8's count of two); the next call takes the rest, in finish order.
+    // r4 (adversary pass 4 on dc4fae50, A1): the identity of a pass the not-playing install ended because it handed builds to the
+    // worker (0: none). The next prewarm call of that identity walks it, a continue-only Stop redraw included; cleared when used
+    // and by every abandon.
+    uint64_t m_dynamicGpuConfigRewalkDigest = 0;
     dynamic_prewarm::Tuple m_dynamicGpuConfigHeldTuple;
     uint64_t m_dynamicGpuConfigHeldGen = 0;
     bool m_dynamicGpuConfigHeldValid = false;
     int m_dynamicGpuConfigHeldServed = 0; // render misses served the held entry since the last prewarm record (telemetry)
     bool submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front );
-    void installDynamicGpuConfigBuilds( uint64_t baseGen );
+    void installDynamicGpuConfigBuilds( uint64_t baseGen, const std::function<double()> &callElapsedMs );
     void stopDynamicGpuConfigBuildWorker( void );
     // installFinished: the first lookup of a frame request (dynamicLookOverrideForFrame) installs the worker's finished entries;
     // the request's later lookups (its preview config) do not, so one request never mixes two grades (adversary pass on
@@ -2363,6 +2367,7 @@ private:
     {
         logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
         m_dynamicGpuConfigPrewarmStart.drop();
+        m_dynamicGpuConfigRewalkDigest = 0;
     }
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;

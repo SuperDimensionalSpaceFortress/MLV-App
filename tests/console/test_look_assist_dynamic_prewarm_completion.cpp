@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -958,36 +959,204 @@ TEST(LookAssistDynamic, PrewarmWorkerRenderDemandRanksABuildTheWalkQueued)
     }
 }
 
-TEST(LookAssistDynamic, PrewarmWorkerDrainInstallsAtMostTheCapPerCall)
+TEST(LookAssistDynamic, PrewarmWorkerDrainAdmitsEachInstallBeforeTheEntryDeadline)
 {
-    // Adversary pass on f5075fe1, A8: a playing call installs at most maxInstalls entries of its identity; the rest wait, in
-    // finish order, for the next call. Results of another identity are dropped and do not count against the cap.
-    AsyncFakeQueue queue;
-    const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 3 on 1eba6bf5, A1): a playing call admits an install by its entry deadline,
+    // asked BEFORE each install, not by a count: the count of two let a second 5 ms install start at 6 ms (drain entered at 1 ms).
+    // TIMING-BOUND-SWEEP on a fake clock: the drain's start offset, the install cost and the number of finished results swept
+    // (one stale result in the middle, dropped and free). Every install starts before the deadline, the call overruns it by at
+    // most one install, it stops only at the deadline or when the results run out, and the rest wait in finish order.
+    const double deadline = dynamic_prewarm::kSliceBudgetMs;
+    const double starts[] = { 0.0, 0.5, 1.0, 2.5, 4.0, 5.0, 5.9, 5.999, 6.0, 7.0 };
+    int cases = 0;
+    for( const double start : starts )
+    {
+        for( int costStep = 2; costStep <= 20; ++costStep )
+        {
+            const double cost = 0.5 * costStep; // 1.0 .. 10.0 ms
+            for( int results = 2; results <= 4; ++results )
+            {
+                AsyncFakeQueue queue;
+                const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+                dynamic_prewarm::BuildJob job;
+                job.baseGen = 3;
+                int payloadId = 0;
+                for( int i = 0; i <= results; ++i )
+                {
+                    job.tuple = distinctTuple( i );
+                    job.epoch = ( i == 1 ) ? 2 : 3; // the stale result
+                    ASSERT_TRUE( queue.submit( job, source, false ) );
+                    dynamic_prewarm::BuildJob taken;
+                    AsyncFakeQueue::SourcePtr src;
+                    ASSERT_TRUE( queue.take( taken, src ) );
+                    queue.finish( job.epoch == 3 ? payloadId++ : -1, 68.0 );
+                }
+                double now = start;
+                std::vector<double> installStarts;
+                std::vector<int> installed;
+                const auto install = [&]( const dynamic_prewarm::BuildJob &, int &&payload ) {
+                    installStarts.push_back( now );
+                    installed.push_back( payload );
+                    now += cost;
+                };
+                const auto beforeDeadline = [&now, deadline]() { return now < deadline; };
+                const size_t handed = queue.drain( 3, 3, install, beforeDeadline, AsyncFakeQueue::LockMode::Try );
+                ASSERT_EQ( installed.size(), handed );
+                for( const double s : installStarts ) ASSERT_TRUE( s < deadline );
+                if( !installStarts.empty() ) ASSERT_TRUE( now < deadline + cost );
+                else ASSERT_TRUE( now == start );
+                size_t expected = 0;
+                for( double t = start; expected < static_cast<size_t>( results ) && t < deadline; t += cost ) ++expected;
+                ASSERT_EQ( expected, handed );
+                ASSERT_EQ( static_cast<size_t>( results ) - handed, queue.outstanding( 3, 3 ) );
+                // The next call takes the rest, in finish order.
+                now = 0.0;
+                ASSERT_EQ( static_cast<size_t>( results ) - handed, queue.drain( 3, 3, install ) );
+                ASSERT_EQ( static_cast<size_t>( results ), installed.size() );
+                for( int i = 0; i < results; ++i ) ASSERT_EQ( i, installed[static_cast<size_t>( i )] );
+                ASSERT_EQ( static_cast<size_t>( 0 ), queue.outstanding( 3, 3 ) );
+                ++cases;
+            }
+        }
+    }
+    ASSERT_EQ( 10 * 19 * 3, cases );
+}
+
+namespace
+{
+
+// A payload whose move-assignment, or whose destructor, can park its thread until released: it stands for a payload move or
+// free that is slow (a big config, a processing clone). Armed one at a time.
+std::atomic<bool> g_parkNextMove( false );
+std::atomic<bool> g_parkNextDestroy( false );
+std::atomic<bool> g_parked( false );
+std::atomic<bool> g_release( false );
+constexpr int kParkingValue = 4242;
+
+void parkHere( void )
+{
+    g_parked = true;
+    while( !g_release.load() ) std::this_thread::yield();
+}
+
+struct ParkingPayload
+{
+    int value = 0;
+    ParkingPayload( void ) = default;
+    explicit ParkingPayload( int v ) : value( v ) {}
+    ParkingPayload( ParkingPayload &&other ) noexcept : value( other.value ) { other.value = 0; }
+    ParkingPayload &operator=( ParkingPayload &&other ) noexcept
+    {
+        if( other.value == kParkingValue && g_parkNextMove.exchange( false ) ) parkHere();
+        value = other.value;
+        other.value = 0;
+        return *this;
+    }
+    ~ParkingPayload()
+    {
+        if( value == kParkingValue && g_parkNextDestroy.exchange( false ) ) parkHere();
+    }
+};
+
+using ParkingQueue = dynamic_prewarm::AsyncBuildQueue<AsyncFakeSource, ParkingPayload>;
+
+bool waitFor( const std::atomic<bool> &flag, int ms )
+{
+    for( int i = 0; i < ms && !flag.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    return flag.load();
+}
+
+void resetParking( void )
+{
+    g_parkNextMove = false;
+    g_parkNextDestroy = false;
+    g_parked = false;
+    g_release = false;
+}
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmWorkerFinishMovesThePayloadOutsideTheQueueMutex)
+{
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 4 on dc4fae50, A2): finish() held the queue mutex across the payload
+    // move and the list allocation, so a GUI count (outstanding) sampled after the slice's last clock sample waited for them.
+    // The worker parks inside the payload move; the GUI count must return at once (the build is still in flight: 1).
+    resetParking();
+    ParkingQueue queue;
+    const ParkingQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    dynamic_prewarm::BuildJob job;
+    job.tuple = distinctTuple( 5 );
+    job.baseGen = 3;
+    job.epoch = 3;
+    ASSERT_TRUE( queue.submit( job, source, false ) );
+    dynamic_prewarm::BuildJob taken;
+    ParkingQueue::SourcePtr src;
+    ASSERT_TRUE( queue.take( taken, src ) );
+    g_parkNextMove = true;
+    std::thread worker( [&queue]() { queue.finish( ParkingPayload( kParkingValue ), 50.0 ); } );
+    ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+    std::atomic<bool> counted( false );
+    size_t n = 99;
+    std::thread gui( [&]() {
+        n = queue.outstanding( 3, 3 );
+        counted = true;
+    } );
+    const bool didNotWait = waitFor( counted, 500 );
+    g_release = true;
+    worker.join();
+    gui.join();
+    ASSERT_TRUE( didNotWait );
+    ASSERT_EQ( static_cast<size_t>( 1 ), n );
+    std::vector<int> installed;
+    ASSERT_EQ( static_cast<size_t>( 1 ), queue.drain( 3, 3, [&installed]( const dynamic_prewarm::BuildJob &, ParkingPayload &&p ) {
+        installed.push_back( p.value );
+        p.value = 0;
+    } ) );
+    ASSERT_EQ( kParkingValue, installed.at( 0 ) );
+    resetParking();
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerPlayingCallsNeverWaitOnTheQueueMutex)
+{
+    // r4 (pass 4 on dc4fae50, A2): while Play is checked the GUI only tries the mutex. Another holder parks inside it (a cancel
+    // freeing a slow payload); tryOutstanding answers false at once, and a Try drain installs nothing and returns at once; the
+    // result stays for the next call.
+    resetParking();
+    ParkingQueue queue;
+    const ParkingQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
     dynamic_prewarm::BuildJob job;
     job.baseGen = 3;
     job.epoch = 3;
-    for( int i = 0; i < 5; ++i )
-    {
-        job.tuple = distinctTuple( i );
-        job.epoch = ( i == 1 ) ? 2 : 3; // one stale result in the middle
-        ASSERT_TRUE( queue.submit( job, source, false ) );
-        dynamic_prewarm::BuildJob taken;
-        AsyncFakeQueue::SourcePtr src;
-        ASSERT_TRUE( queue.take( taken, src ) );
-        queue.finish( i, 68.0 );
-    }
-    std::vector<int> installed;
-    const auto install = [&installed]( const dynamic_prewarm::BuildJob &, int &&payload ) { installed.push_back( payload ); };
-    ASSERT_EQ( static_cast<size_t>( 2 ), queue.drain( 3, 3, install, 2 ) );
-    ASSERT_EQ( static_cast<size_t>( 2 ), queue.outstanding( 3, 3 ) );
-    ASSERT_EQ( static_cast<size_t>( 2 ), queue.drain( 3, 3, install, 2 ) );
-    ASSERT_EQ( static_cast<size_t>( 0 ), queue.drain( 3, 3, install, 2 ) );
-    ASSERT_EQ( static_cast<size_t>( 4 ), installed.size() );
-    ASSERT_EQ( 0, installed[0] );
-    ASSERT_EQ( 2, installed[1] );
-    ASSERT_EQ( 3, installed[2] );
-    ASSERT_EQ( 4, installed[3] );
+    job.tuple = distinctTuple( 1 );
+    ASSERT_TRUE( queue.submit( job, source, false ) );
+    dynamic_prewarm::BuildJob taken;
+    ParkingQueue::SourcePtr src;
+    ASSERT_TRUE( queue.take( taken, src ) );
+    queue.finish( ParkingPayload( kParkingValue ), 50.0 );
+    g_parkNextDestroy = true;
+    std::thread holder( [&queue]() { queue.cancel(); } ); // frees the finished result under the mutex, and parks there
+    ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+    std::atomic<bool> done( false );
+    bool known = true;
+    size_t handed = 99;
+    std::thread gui( [&]() {
+        size_t n = 0;
+        known = queue.tryOutstanding( 3, 3, n );
+        handed = queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, ParkingPayload && ) {},
+                              ParkingQueue::AdmitAll(), ParkingQueue::LockMode::Try );
+        done = true;
+    } );
+    const bool didNotWait = waitFor( done, 500 );
+    g_release = true;
+    holder.join();
+    gui.join();
+    ASSERT_TRUE( didNotWait );
+    ASSERT_FALSE( known );
+    ASSERT_EQ( static_cast<size_t>( 0 ), handed );
+    size_t n = 99;
+    ASSERT_TRUE( queue.tryOutstanding( 3, 3, n ) );
+    ASSERT_EQ( static_cast<size_t>( 0 ), n );
+    resetParking();
 }
 
 TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
