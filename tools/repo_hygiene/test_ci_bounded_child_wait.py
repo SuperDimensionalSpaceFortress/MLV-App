@@ -43,8 +43,21 @@ _TOKEN_ONLY_WAIT = re.compile(r"\.Wait(?:One)?\(\s*\[[^\]]*CancellationToken\][^
 # r7 (adversary r6 f6328e0a A4): "its own" is checked: EndInvoke($x) needs `$x.AsyncWaitHandle.WaitOne(...)) {` before it.
 _END_INVOKE = re.compile(r"\.EndInvoke\(", re.I)
 _END_INVOKE_OF = re.compile(r"\.EndInvoke\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\)", re.I)
-_GET_RESULT = re.compile(r"\.GetAwaiter\(\s*\)\.GetResult\(", re.I)
+# r8 (adversary f6977241 A7): an awaiter kept in a variable (`$a = $t.GetAwaiter()` then `$a.GetResult()`) waited unread, so
+# GetAwaiter and GetResult are refused on any receiver.
+_GET_RESULT = re.compile(r"\.(?:GetAwaiter|GetResult)\(", re.I)
 _SYNC_STREAM_READ = re.compile(r"\.Standard(?:Output|Error)\.ReadToEnd(?:Async)?\(", re.I)
+# r8 (adversary f6977241 A7): a child stream kept in a variable (`$s = $p.StandardOutput` then `$s.ReadToEnd()`) waited unread.
+# A child's stream is reached only as the runner reaches it (`.BaseStream.CopyToAsync(` into a spool, `.CurrentEncoding`), and a
+# synchronous read to the end or by line is refused on any receiver.
+_CHILD_STREAM_ELSEWHERE = re.compile(r"\.Standard(?:Output|Error)\b(?!\.BaseStream\.CopyToAsync\(|\.CurrentEncoding\b)", re.I)
+_SYNC_READ_ANY = re.compile(r"\.(?:ReadToEnd|ReadLine|ReadBlock)(?:Async)?\(", re.I)
+# r8 (adversary f6977241 A7): code built from text and run (`& ([scriptblock]::Create('$p.' + 'Wait' + 'ForExit()'))`).
+_SCRIPT_FROM_TEXT = re.compile(
+    r"\[\s*(?:System\.Management\.Automation\.)?ScriptBlock\s*\]|\.NewScriptBlock\(|\.Invoke(?:ReturnAsIs|WithContext)\("
+    r"|(?<![\w-])(?:Invoke-Command|icm)(?![\w-])",
+    re.I,
+)
 # Adversary r2 pass 1 A7: an infinite timeout (-1, [Timeout]::Infinite) is no bound, and a wait whose arguments start on a later
 # line cannot be read here, so it is refused rather than trusted.
 _INFINITE_WAIT = re.compile(r"(?:\.|::)(?:WaitForExit|Wait|WaitAll|WaitAny|WaitOne)\((?:[^()]|\([^()]*\))*?(?:(?<![\w.])-\s*1\b|Infinite)", re.I)
@@ -75,6 +88,10 @@ _PARAM_BLOCK = re.compile(r"(?<![\w-])(?:param|(?:function|filter)\s+[\w-]+)\s*\
 _ADD_SCRIPT_OPEN = re.compile(r"\.AddScript\(\s*\{\s*$", re.I)
 _ADD_PARAMETERS = re.compile(r"\.AddParameters\(\s*@\(", re.I)
 _CAST_INTEGER = re.compile(r"\[(?:int|long)\]", re.I)
+# r8 (adversary f6977241 A6): the cmdlets (and their aliases) that address a variable by a name, which may be computed.
+_VARIABLE_BY_NAME = re.compile(r"(?<![\w$.-])(?:(?:Set|New|Clear|Remove|Get)-Variable|sv|nv|clv|rv|gv|set)(?![\w-])", re.I)
+# r8 (adversary f6977241 A6): a runspace parameter bound by name or one argument at a time is not read as a positional value.
+_ADD_BY_NAME = re.compile(r"\.Add(?:Parameter|Argument)\(|\.AddParameters\(\s*@\{", re.I)
 _UNREAD_TIMEOUT = "a timeout that is not read as a bound (a decimal, a range-checked parameter or a checked variable)"
 
 RUNNER_START = "function Start-BoundedPipelineChild {"
@@ -179,16 +196,44 @@ def _one_kill_recorded(code: str, recorded: re.Match[str]) -> bool:
         text = statement.strip()
         if not text:
             continue
-        if re.fullmatch(rf"(?:Write-(?:Host|Output|Warning|Error)|throw)\s+(?:\${v}|\"[^\"]*\${v}\b[^\"]*\")", text, re.I):
+        # r8 (adversary f6977241 A9): Write-Host "`$kill" prints the literal text `$kill`, so the write (and a statement that
+        # keeps the text) must READ $v: an unescaped reference outside single quotes.
+        written = re.fullmatch(rf"(?:Write-(?:Host|Output|Warning|Error)|throw)\s+(\${v}|\"[^\"]*\")", text, re.I)
+        if written and _reads(written.group(1), recorded.group(1)):
             return True
         if re.search(rf"\${v}\b", text, re.I):
             kept = re.fullmatch(rf"\${v}\s*(\+?)=\s*(.+)", text, re.I | re.S)
-            if kept and (kept.group(1) == "+" or re.search(rf"\${v}\b", kept.group(2), re.I)):
+            if kept and (kept.group(1) == "+" or _reads(kept.group(2), recorded.group(1))):
                 continue
             return False
         # r7 pass 2 A8: a statement in between holds no block (a branch that can leave) and no control keyword.
         if "{" in text or re.search(r"\b(?:return|break|continue|exit|throw)\b", text, re.I):
             return False
+    return False
+
+
+def _reads(text: str, name: str) -> bool:
+    """r8 (adversary f6977241 A9): text reads $name: a `$name` that is not escaped by a backtick, not inside single quotes, and
+    not in a here-string (refused outright, it is not walked here)."""
+    if "@'" in text or '@"' in text:
+        return False
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "`":
+            index += 2
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = ""
+        elif char == "'" and not quote:
+            quote = "'"
+        elif char == '"':
+            quote = "" if quote == '"' else '"'
+        elif re.match(rf"\${re.escape(name)}(?![\w])", text[index:], re.I):
+            return True
+        index += 1
     return False
 
 
@@ -216,12 +261,21 @@ def _block_tail(text: str) -> str:
     return text
 
 
-def _end_invoke_guarded(code: str, end: re.Match[str]) -> bool:
+def _end_invoke_guarded(code: str, end: re.Match[str], body: str = "") -> bool:
     """r7 pass 1 A3: EndInvoke($x) sits inside the THEN block of `if ($x.AsyncWaitHandle.WaitOne(<t>)) {`.
     r7 pass 2 A5: and $x is not re-pointed at another invocation between the `{` and the EndInvoke."""
     name = re.escape(end.group(1))
     guard = rf"\bif\s*\(\s*\${name}\.AsyncWaitHandle\.WaitOne\([^()]*\)\s*\)\s*\{{"
-    rebound = rf"\${name}(?![\w])\s*[-+*/%]?=(?!=)|\[ref\]\s*\${name}(?![\w])|(?:\+\+|--)\s*\${name}(?![\w])"
+    # r8 (adversary f6977241 A8): `Set-Variable pending -Value $other` re-pointed it by name, so ANY mention of the name between
+    # the `{` and the EndInvoke (a `$` reference, a bare or quoted name, a `variable:` path) counts as a possible rebinding.
+    rebound = rf"(?<![\w-]){name}(?![\w-])"
+    # A function or another line can re-point it by name too, so a body that addresses variables by name (or spells this
+    # name other than as a `$` reference anywhere) guards no EndInvoke.
+    if _VARIABLE_BY_NAME.search(_code_only(body)) or re.search(r"variable:|PSVariable|SessionState", body, re.I):
+        return False
+    for mention in re.finditer(rebound, body, re.I):
+        if not re.search(r"\$\{?(?:(?:script|global|local|private|variable):)?$", body[max(0, mention.start() - 12) : mention.start()], re.I):
+            return False
     for match in re.finditer(guard, code, re.I):
         close = _closing(code, match.end() - 1)
         if close is not None and match.end() <= end.start() < close and not re.search(rebound, code[match.end() : end.start()], re.I):
@@ -296,7 +350,7 @@ class _Body:
             self.param_spans.append((match.end(), close))
             entries = _top_level(self.text[match.end() : close])
             bound: list[str] | None = None
-            if _ADD_SCRIPT_OPEN.search(self.text[: match.start()]):
+            if _ADD_SCRIPT_OPEN.search(self.text[: match.start()]) and not _ADD_BY_NAME.search(self.text):
                 call = _ADD_PARAMETERS.search(self.text, close)
                 end = _closing(self.text, call.end() - 1) if call else None
                 if call and end is not None:
@@ -310,7 +364,18 @@ class _Body:
     def assignments(self, name: str) -> list[tuple[str, str]] | None:
         """(operator, right-hand side) of every assignment to $name, or None if the body binds it some other way."""
         n = re.escape(name)
-        ref = rf"\$(?:\{{)?(?:(?:script|global|local|private):)?{n}(?:\}})?(?![\w])"
+        # r8 (adversary f6977241 A6): `$variable:t = -1` assigns $t through the variable drive.
+        ref = rf"\$(?:\{{)?(?:(?:script|global|local|private|variable):)?{n}(?:\}})?(?![\w])"
+        # r8 (adversary f6977241 A6): `sv t (-1)` (the Set-Variable alias) and `.AddParameter('t', (-1))` bind $t by its NAME.
+        # Any spelling of the name that is not a `$` reference (a bare word, a quoted name, a `variable:` path) is a binding the
+        # guard does not read, and a body that addresses variables by a name it computes (the *-Variable cmdlets and their
+        # aliases, PSVariable, SessionState) can bind any of them, so nothing is admitted in it.
+        for mention in re.finditer(rf"(?<![\w-]){n}(?![\w-])", self.text, re.I):
+            before = self.text[max(0, mention.start() - 12) : mention.start()]
+            if not re.search(r"\$\{?(?:(?:script|global|local|private|variable):)?$", before, re.I):
+                return None
+        if _VARIABLE_BY_NAME.search(_code_only(self.text)) or re.search(r"variable:|PSVariable|SessionState", self.text, re.I):
+            return None
         rebinds = (
             rf"{ref}\s*(?:\+\+|--)", rf"(?:\+\+|--)\s*{ref}", rf"\bforeach\s*\(\s*{ref}", rf"\[ref\]\s*{ref}",
             rf"(?:Set|New|Clear|Remove)-Variable\b[^;\n]*\b{n}\b", rf"-(?:Out|Error|Warning|Information|Pipeline)Variable\s*:?\s*{n}\b",
@@ -336,7 +401,11 @@ class _Body:
         difference = _GUARDED_DIFFERENCE.fullmatch(expr)
         if difference:
             whole, part = difference.groups()
-            guard = rf"\${re.escape(part)}\s+-l[et]\s+\${re.escape(whole)}\s+-and\s+[\w$.\[\]]*$"
+            # r8 (adversary f6977241 A5): `$true -or $e -le $t -and <wait>` ends with the comparison too, and -or and -and share
+            # one precedence, so the wait ran with a negative difference. The comparison must OPEN its expression (right after
+            # `(`, `{`, `;`, an assignment's `=` or at the start of the line), so nothing before it can make the left side of
+            # -and true.
+            guard = rf"(?:^|[(;{{=])\s*\${re.escape(part)}\s+-l[et]\s+\${re.escape(whole)}\s+-and\s+[\w$.\[\]]*$"
             casts = self.assignments(part)
             return (
                 bool(re.search(guard, prefix, re.I)) and bool(casts) and part.lower() not in self.params
@@ -393,11 +462,33 @@ def _ranged(entry: str, name: str) -> bool:
     return typed and ranged
 
 
+def _strip_comment(line: str) -> str:
+    """line without a trailing `# ...` comment: a `#` outside quotes that starts a token (at the start, or after a space, a tab,
+    `;`, `{`, `}`, `(` or `|`) begins a comment in PowerShell; `<#` is left alone."""
+    quote = ""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "`" and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t;{}(|") and not (index and line[index - 1] == "<"):
+            return line[:index]
+        index += 1
+    return line
+
+
 def unbounded_waits(body: str) -> list[str]:
     """`<line n>: <reason>` for each wait with no bound, and each swallowed Kill failure, in one `run:` body."""
     found: list[str] = []
     kills = bool(_KILL.search(body))
-    code_of = [line.strip(" \t") for line in budget._ps_lines(body)]
+    # r8 (adversary f6977241 A6, A7): a trailing comment is not code (`Wait-Job -Job $j # -Timeout 1` has no timeout, and a
+    # commented `.AddParameters(@(1))` binds nothing), so it is cut before the line is read.
+    code_of = [_strip_comment(line).strip(" \t") for line in budget._ps_lines(body)]
     parsed = _Body([code for code in code_of if not budget._is_dropped(code)])
     for number, code in enumerate(code_of, start=1):
         if budget._is_dropped(code):
@@ -410,6 +501,9 @@ def unbounded_waits(body: str) -> list[str]:
             (_TOKEN_ONLY_WAIT, "a wait on a cancellation token alone has no bound"),
             (_GET_RESULT, "GetAwaiter().GetResult() waits without a bound"),
             (_SYNC_STREAM_READ, "a child stream read to its end waits for every descendant without a bound"),
+            (_CHILD_STREAM_ELSEWHERE, "a child stream reached other than by CopyToAsync into a spool is not read as bounded"),
+            (_SYNC_READ_ANY, "a synchronous read to the end or by line waits without a bound"),
+            (_SCRIPT_FROM_TEXT, "a script block built or invoked at run time is not read"),
             (_INFINITE_WAIT, "an infinite timeout is no bound"),
             (_SPLIT_WAIT, "a wait whose arguments are on a later line is not read as bounded"),
         ):
@@ -432,7 +526,7 @@ def unbounded_waits(body: str) -> list[str]:
                 found.append(f"{number}: {_UNREAD_TIMEOUT}")
                 break
         ends = len(_END_INVOKE.findall(code))
-        if ends != sum(1 for end in _END_INVOKE_OF.finditer(code) if _end_invoke_guarded(code, end)):
+        if ends != sum(1 for end in _END_INVOKE_OF.finditer(code) if _end_invoke_guarded(code, end, parsed.text)):
             found.append(f"{number}: EndInvoke without a bounded WaitOne first waits without a bound")
         if kills and _EMPTY_CATCH.search(code):
             found.append(f"{number}: an empty catch in a body that kills a child discards the failure")
@@ -760,6 +854,44 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(admitted=body):
                 self.assertEqual(unbounded_waits(body + "\n"), [], body)
 
+    def test_r8_shapes_are_refused(self) -> None:
+        # r8 (adversary f6977241 A5-A9): each input the r7 guard admitted, verbatim from the adversary's verdict.
+        refused = {
+            # A5: a disjunct before the comparison makes the left side of -and true whatever the comparison says.
+            "A5 true -or before the guard": "$e = [long]1\n$t = 0\n$true -or $e -le $t -and $p.WaitForExit([int]($t - $e))",
+            "A5 -not before the guard": "$e = [long]1\n$t = 0\nif (-not $e -le $t -and $p.WaitForExit([int]($t - $e))) { }",
+            # A6: the Set-Variable alias, and a runspace parameter bound by name with a commented positional binding.
+            "A6 sv alias": "$t = 0\nsv t (-1)\n$p.WaitForExit($t)",
+            "A6 Set-Variable computed name": "$t = 0\nSet-Variable -Name ([char]116) -Value (-1)\n$p.WaitForExit($t)",
+            "A6 variable drive": "$t = 0\n$variable:t = -1\n$p.WaitForExit($t)",
+            "A6 AddParameter by name": "$r = [powershell]::Create().AddScript({ param($t) $p.WaitForExit($t) }).AddParameter('t', (-1)) # .AddParameters(@(1))",
+            "A6 AddArgument": "$r = [powershell]::Create().AddScript({ param($t) $p.WaitForExit($t) }).AddArgument(-1)",
+            # A7: an awaiter or a child stream kept in a variable, a timeout that is only a comment, a script built from text.
+            "A7 awaiter in a variable": "$awaiter = $task.GetAwaiter()\n$awaiter.GetResult()",
+            "A7 child stream in a variable": "$stream = $p.StandardOutput\n$stream.ReadToEnd()",
+            "A7 Wait-Job timeout in a comment": "Wait-Job -Job $j # -Timeout 1",
+            "A7 scriptblock from text": "& ([scriptblock]::Create('$p.' + 'Wait' + 'ForExit()'))",
+            "A7 ReadLine on a kept stream": "$s = $p.StandardError\nwhile ($null -ne ($l = $s.ReadLine())) { }",
+            # A8: the handle re-pointed by name inside the THEN block, or by a function that names it.
+            "A8 Set-Variable in the block": "if ($pending.AsyncWaitHandle.WaitOne(1)) { Set-Variable pending -Value $other; $slow.EndInvoke($pending) }",
+            "A8 sv in a function": "function F { sv pending $other -Scope 1 }\nif ($pending.AsyncWaitHandle.WaitOne(1)) { F; $slow.EndInvoke($pending) }",
+            # A9: the write prints the literal text `$kill`, not its value.
+            "A9 escaped write": 'try { $p.Kill($true) } catch { $kill = "kill=failed($($_.Exception.Message))" }; Write-Host "`$kill"',
+            "A9 single-quoted keep": "try { $p.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.Message))\" }; $kill = 'x $kill'; Write-Host $kill",
+        }
+        for label, body in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(unbounded_waits(body + "\n"), [], label)
+        admitted = (
+            "$e = [long]1\n$t = 0\n$late = -not ($e -le $t -and $p.WaitForExit([int]($t - $e)))",
+            "$e = [long]1\n$t = 0\nif ($e -le $t -and $p.WaitForExit([int]($t - $e))) { }",
+            'try { $p.Kill($true) } catch { $kill = "kill=failed($($_.Exception.Message))" }; Write-Host "note $kill"',
+            "$p.WaitForExit(100) # the bound is the literal",
+        )
+        for body in admitted:
+            with self.subTest(admitted=body):
+                self.assertEqual(unbounded_waits(body + "\n"), [], body)
+
     def test_end_invoke_is_bounded_only_by_its_own_handle(self) -> None:
         # r7 (adversary r6 f6328e0a A4): an EndInvoke after a WaitOne on ANOTHER invocation's handle waits without a bound.
         other = "$left = 100\nif ($r1.AsyncWaitHandle.WaitOne($left)) { [void]$r2.EndInvoke($pending2) }\n"
@@ -843,6 +975,71 @@ class GuardTimeoutOracleTests(unittest.TestCase):
             with self.subTest(admitted=expr):
                 self.assertEqual(oracle[expr], "OK")
                 self.assertIn(expr, admitted)
+
+
+# r8 (adversary f6977241 A5; FIX-ROUND-CLASS-SWEEP-1 item 4): the guarded difference `[int]($t - $e)` is admitted only after
+# `$e -le $t -and`, and what PowerShell does with the text before that comparison decides whether the wait can see a negative
+# difference. Generated condition lines are run by PowerShell with a recording WaitForExit, and every line on which PowerShell
+# passed a negative timeout must be refused by the guard.
+_DIFFERENCE_LEADS = (
+    "", "$true -or ", "$false -or ", "$true -and ", "-not ", "!", "1 -eq 1 -or ", "$null -or ", "$true -xor ", "0 -lt 1 -or ",
+)
+_DIFFERENCE_WRAPPERS = ("{0}", "if ({0}) {{ }}", "$r = {0}", "$r += {0}", "$r = ({0})", "$r = -not ({0})", "$r = @({0})", "while ({0}) {{ break }}", "$r = $({0})")
+_DIFFERENCE_VALUES = (("[long]1", "0"), ("[long]0", "5"))
+
+
+def _difference_bodies() -> list[str]:
+    bodies = []
+    for e, t in _DIFFERENCE_VALUES:
+        for op in ("-le", "-lt"):
+            for lead in _DIFFERENCE_LEADS:
+                for wrapper in _DIFFERENCE_WRAPPERS:
+                    condition = f"{lead}$e {op} $t -and $p.WaitForExit([int]($t - $e))"
+                    bodies.append(f"$e = {e}\n$t = {t}\n" + wrapper.format(condition))
+    return bodies
+
+
+_DIFFERENCE_ORACLE = r"""
+param([string]$In)
+$bodies = Get-Content -LiteralPath $In -Raw | ConvertFrom-Json
+$out = foreach ($b in $bodies) {
+  $script:seen = [Collections.Generic.List[object]]::new()
+  $p = [pscustomobject]@{}
+  $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $script:seen.Add($args[0]); $true }
+  try { $null = Invoke-Expression $b; if (@($script:seen | Where-Object { [long]$_ -lt 0 }).Count) { 'NEG' } else { 'OK' } } catch { 'ERR' }
+}
+ConvertTo-Json -Compress -InputObject @($out)
+"""
+
+
+@unittest.skipUnless(PWSH, "pwsh not on PATH")
+class GuardDifferenceOracleTests(unittest.TestCase):
+    """Differential: the guard's verdict on each generated guarded-difference line against what PowerShell passes to the wait."""
+
+    def test_every_guarded_difference_the_guard_admits_is_non_negative_in_powershell(self) -> None:
+        bodies = _difference_bodies()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "bodies.json"
+            source.write_text(json.dumps(bodies), encoding="utf-8")
+            script = Path(tmp) / "oracle.ps1"
+            script.write_text(_DIFFERENCE_ORACLE, encoding="utf-8")
+            proc = subprocess.run(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), "-In", str(source)],
+                capture_output=True, text=True, timeout=240, creationflags=_NO_WINDOW,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdicts = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(verdicts), len(bodies))
+        self.assertTrue(set(verdicts) <= {"OK", "NEG", "ERR"}, set(verdicts))
+        admitted = [body for body in bodies if unbounded_waits(body + "\n") == []]
+        wrong = [body for body, verdict in zip(bodies, verdicts) if verdict == "NEG" and body in admitted]
+        self.assertEqual(wrong, [], "the guard admitted a guarded difference PowerShell passed to the wait as negative")
+        # Not vacuous: PowerShell did pass negative differences, and the runner's own shapes are still admitted.
+        self.assertGreater(verdicts.count("NEG"), 20)
+        for body in ("$e = [long]1\n$t = 0\n$r = -not ($e -le $t -and $p.WaitForExit([int]($t - $e)))",
+                     "$e = [long]1\n$t = 0\nif ($e -le $t -and $p.WaitForExit([int]($t - $e))) { }"):
+            with self.subTest(admitted=body):
+                self.assertIn(body, admitted)
 
 
 _PRELUDE = r"""

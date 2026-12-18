@@ -844,6 +844,8 @@ class PipelinePartBudgetTests(unittest.TestCase):
         for added in (
             "AssistL$", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssistL$", "^RawLevels", "^Raw",
             "^RawLevelsPipeline\\.P5_", "(^RawLevelsPipeline\\.X$)", "", "^(Raw|Look)LevelsPipeline\\.", "Pipeline\\.P5_",
+            # r8 (adversary f6977241 A10): a case variant of the suite prefix, open or exact.
+            "^raWLevels", "^rawlevelspipeline\\.", "^RAWLEVELSPIPELINE\\.P5_HandSetLevelsSurviveReopenAndLookAssist$",
         ):
             with self.subTest(added=added):
                 self.assertNotEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + added), [], added)
@@ -918,12 +920,14 @@ def _solo_alternatives_beyond_the_six(pattern: str) -> list[str]:
             continue  # an anchor inside a name never matches
         if not anchored:
             reasons.append(f"{spelling!r}: no ^, so it matches inside any name")
+        # r8 (adversary f6977241 A10): the suite prefix is compared without case, so `^raWLevels` (a case variant of the suite
+        # that a legal test name can carry) is read as a RawLevelsPipeline prefix too.
         elif whole:
-            if literal.startswith("RawLevelsPipeline."):
+            if literal.lower().startswith("rawlevelspipeline."):
                 exact.add(literal)
                 if literal not in RAW_LEVELS_LOOK_ASSIST_SOLOS:
                     reasons.append(f"{spelling!r}: a RawLevelsPipeline name that is not one of the six")
-        elif literal.startswith("RawLevelsPipeline.") or "RawLevelsPipeline.".startswith(literal):
+        elif literal.lower().startswith("rawlevelspipeline.") or "rawlevelspipeline.".startswith(literal.lower()):
             reasons.append(f"{spelling!r}: no $, so it admits every later RawLevelsPipeline name with this prefix")
     missing = sorted(set(RAW_LEVELS_LOOK_ASSIST_SOLOS) - exact)
     if missing:
