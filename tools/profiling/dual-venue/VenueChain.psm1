@@ -3052,7 +3052,9 @@ function Get-VenueLj92StraddleBounds {
     $avg = [decimal]$AvgMs; $max = [decimal]$MaxMs; $n = [decimal]$Decodes; $d = [decimal]$Decoders
     $half = [decimal]0.0005; $scale = [decimal]1000000000
     # the domain the leg's line can carry (avg and max: 9 integer and 9 fractional digits; decodes: 9 digits; decoders: 4), where every product below fits [decimal]'s 28 digits exactly
-    $plain = { param([decimal]$x) $x -ge 0 -and $x -lt $scale -and ($x * $scale) -eq [decimal]::Truncate($x * $scale) }
+    # r4 (adversary-7474d496.json A4 sibling): and avg and max are what the app PRINTS, QString::arg(x, 0, 'f', 3) (MainWindow.cpp :38774-38775): a value finer than 0.001 is a record
+    # no run can produce, no bound (the leg's reader and the batch's line grammar refuse it the same way)
+    $plain = { param([decimal]$x) $x -ge 0 -and $x -lt $scale -and ($x * 1000) -eq [decimal]::Truncate($x * 1000) }
     if ($avg -le 0 -or -not (& $plain $avg) -or -not (& $plain $max) -or $n -le 0 -or $n -ge $scale -or $d -le 0 -or $d -gt 9999 -or $n -ne [decimal]::Truncate($n) -or $d -ne [decimal]::Truncate($d)) {
         return (& $no 'lj92-bound-input-unreadable')
     }
@@ -3144,9 +3146,25 @@ function Get-VenueHostSpeedTag {
     [pscustomobject]$t
 }
 
+function Get-VenueStdoutClaimLines {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 (adversary-7474d496.json A3, its input: a second line `DVE_LJ92_PREFETCH_MS<U+212A>=45.680 ...` or `DVE_OUTCOME<U+212A>=INVALID`): the lines of a leg
+    child's stdout that CLAIM -Key: the key at the line's start after optional blanks, in any case, not followed by an ASCII name character. The name character is matched
+    CASE-SENSITIVELY ((?-i:[A-Za-z0-9_]), DualVenueRunner.psm1 $script:DvNameChar): under ignore-case .NET folds U+212A (Kelvin sign) and U+0130 into [A-Za-z], so the batch's
+    `-match '(?![A-Za-z0-9_])'` took the Kelvin line for a longer key and hid the second claim. Culture-invariant (no tr-TR dotless-i fold). A bare key with no `=` is a claim too.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Lines, [Parameter(Mandatory)][ValidatePattern('\A[A-Z0-9_]+\z')][string]$Key)
+    $re = [regex]::new('\A\s*' + [regex]::Escape($Key) + '(?!(?-i:[A-Za-z0-9_]))', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    $claims = [Collections.Generic.List[string]]::new()
+    foreach ($l in @($Lines)) { if ($null -ne $l -and $re.IsMatch([string]$l)) { $claims.Add([string]$l) } }
+    # (each line is emitted on its own, never comma-wrapped: the batch collects them with @(...), which would see a wrapped array as ONE claim)
+    $claims.ToArray()
+}
+
 Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Get-VenueHostSpeedTag, Get-VenueLj92StraddleBounds, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Get-VenueHostSpeedTag, Get-VenueLj92StraddleBounds, Get-VenueStdoutClaimLines, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness

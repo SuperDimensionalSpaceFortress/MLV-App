@@ -667,7 +667,8 @@ def tag(lj92: str | None, refs: list[tuple[str, str]], *, cell: str = CELL, back
     return module_json(VENUE_CHAIN, f"Get-VenueHostSpeedTag -Cell {ps_str(cell)} -Backend {ps_str(backend)} -Lj92Ms {ms} -Reference {ref}{extra}")[0]
 
 
-def overlap(avg: str, session: int = 0, *, mx: str = "150.900", decodes: str = "1000", decoders: str = "4") -> str:
+def overlap(avg: str, session: int = 1, *, mx: str = "150.900", decodes: str = "1000", decoders: str = "4") -> str:
+    # (r4, adversary-7474d496.json A1: the default session is 1, the first id the app emits; it never uses 0, MainWindow.cpp:34498-34499)
     # r2 (adversary-66e6f9e7.json A2): the app's field order (MainWindow.cpp rawPrefetchFields): decoders, ..., worker_decodes, lj92 avg, lj92 max
     return (f"[2026-11-29T01:44:00Z] [INFO] [0x1a2b] playback_smoke.overlap_summary session={session} render_starts=453 raw_prefetch_decoders={decoders} raw_prefetch_admitted=1200 "
             f"raw_prefetch_lookahead_max=8 raw_prefetch_worker_decodes={decodes} raw_prefetch_worker_lj92_ms_avg={avg} raw_prefetch_worker_lj92_ms_max={mx}")
@@ -714,7 +715,8 @@ def judge(log: str, refs: list[tuple[str, str]]) -> dict:
 
 
 # r1 fix 2 (adversary-8d8a7762.json A2): the value is the MEASURED session's (Get-DvSmokeSummaryFields: the measured_session marker, else the first summary record)
-SESSION0 = "[2026-11-29T01:44:00Z] [INFO] [0x1a2b] playback_smoke.summary session=0 presented_fps=16.100\n"
+# (r4, adversary-7474d496.json A1: session 1, never 0 -- the app never emits 0, so a measured session 0 is no reading; the name is kept for the rows that use it)
+SESSION0 = "[2026-11-29T01:44:00Z] [INFO] [0x1a2b] playback_smoke.summary session=1 presented_fps=16.100\n"
 
 
 @requires_windows_pwsh
@@ -772,7 +774,7 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         # adversary-ae54ac49.json A3: a Qt location suffix that quotes a record marker, and two records joined by a bare CR
         got = lj92_avgs([
             ps_str(SESSION0 + overlap(LJ92_SLOW) + "\n"),
-            ps_str(SESSION0 + overlap("27.430") + "\n[2026-12-18T00:00:00Z] [INFO] [0x1] playback_smoke.summary session=0 (C:/build playback_smoke.overlap_summary session=0 raw_prefetch_worker_lj92_ms_avg=45.680 /platform/qt/MainWindow.cpp:100)\n"),
+            ps_str(SESSION0 + overlap("27.430") + "\n[2026-12-18T00:00:00Z] [INFO] [0x1] playback_smoke.summary session=1 (C:/build playback_smoke.overlap_summary session=1 raw_prefetch_worker_lj92_ms_avg=45.680 /platform/qt/MainWindow.cpp:100)\n"),
             "(" + ps_str(SESSION0 + overlap("27.430")) + " + \"`r\" + " + ps_str(overlap("45.680")) + ")",
         ])
         # (r2 fix 1, adversary-83bea53f.json A4: two records of the measured session, here joined by a bare CR, are ambiguous: no value, never last-wins)
@@ -806,7 +808,7 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
             "case-variant": ps_str(SESSION0 + overlap("27.430") + " RAW_PREFETCH_WORKER_LJ92_MS_AVG=45.680"),   # adversary-8d8a7762.json advisory A6
             "nbsp-joined": ps_str(SESSION0 + overlap("1").replace(" raw_prefetch_worker_lj92_ms_avg=1 ", " note=word\u00a0raw_prefetch_worker_lj92_ms_avg=45.680 ")),
             "quoted": ps_str(SESSION0 + overlap("20.000").replace("raw_prefetch_worker_lj92_ms_avg=20.000", "note='raw_prefetch_worker_lj92_ms_avg=20.000'")),
-            "mid-record": ps_str(SESSION0 + "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.frame n=1 playback_smoke.overlap_summary session=0 raw_prefetch_worker_lj92_ms_avg=45.680"),
+            "mid-record": ps_str(SESSION0 + "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.frame n=1 playback_smoke.overlap_summary session=1 raw_prefetch_worker_lj92_ms_avg=45.680"),
         }
         got = lj92_avgs(list(cases.values()))
         self.assertEqual([g["ms"] for g in got], [None] * len(cases), dict(zip(cases, got)))
@@ -928,8 +930,9 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         cases = [("27.430", "150.900", "1000", "4"), ("39.040", "1200.000", "101", "1"), ("0.001", "0.001", "2", "1"), ("999999999.999999999", "999999999.999999999", "999999999", "9999"),
                  ("0.000000001", "999999999.999999999", "999999999", "1"), ("123456789.123456789", "123456789.123456790", "999999998", "9999"),
                  ("45.680", "1200.000", "10", "4")]   # (the last: the straddle can explain every ms, so low is 0, never below it)
+        # (r4, adversary-7474d496.json A4 sibling: avg and max are drawn as the app prints them, whole thousandths over the full 9-integer-digit range; the 9-decimal rows above are refused)
         for _ in range(60):
-            n = rng.randint(2, 999999999); d = rng.randint(1, min(9999, n - 1)); avg = Fraction(rng.randint(1, 10 ** 18 - 1), 10 ** 9); mx = avg + Fraction(rng.randint(0, 10 ** 12), 10 ** 9)
+            n = rng.randint(2, 999999999); d = rng.randint(1, min(9999, n - 1)); avg = Fraction(rng.randint(1, 10 ** 12 - 1), 1000); mx = avg + Fraction(rng.randint(0, 10 ** 6), 1000)
             if mx >= 10 ** 9:
                 mx = avg
             cases.append((_dec(avg), _dec(mx), str(n), str(d)))
@@ -939,6 +942,9 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         got = bounds(cases)
         for (a, m, n, d), g in zip(cases, got):
             with self.subTest(case=(a, m, n, d)):
+                if (Fraction(a) * 1000).denominator != 1 or (Fraction(m) * 1000).denominator != 1:   # (r4 A4 sibling: finer than the app's 3 decimals is no record)
+                    self.assertEqual(g["why"], "lj92-bound-input-unreadable", g)
+                    continue
                 if int(d) > 4:   # (r3 pass 7, adversary-ba570653.json A2: the app runs at most 4 prefetch decoders, src/mlv/mlv_object.h:31)
                     self.assertEqual(g["why"], "lj92-decoders-above-the-app-cap-of-4", g)
                     continue
@@ -990,8 +996,10 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         for forbidden in ("$class =", "$counted =", "$outcome =", "$row['class']", "$row['counted']", "$row['outcome']", "Read-Venue", "Get-Content", "ReadAll", "Test-Path", "$receipt"):
             self.assertNotIn(forbidden, block)
         self.assertIn("$hsStdoutLines = @(([string]$lp.stdout) -split '\\r\\n|\\r|\\n')", block)   # (r3 pass 6 A4: stdout alone, split on CRLF / CR / LF)
-        self.assertIn("$hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_LJ92_PREFETCH_MS(?![A-Za-z0-9_])' }", block)   # (r3: any spelling, a bare marker too, is a claim)
-        self.assertIn("$hsOutcomes = @($hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_OUTCOME(?![A-Za-z0-9_])' })", block)   # (r3 A4: the stdout outcome alone)
+        # (r3: any spelling, a bare marker too, is a claim; r4, adversary-7474d496.json A3: through the one culture-free helper whose name boundary never folds U+212A)
+        self.assertIn("$hsLines = @(Get-VenueStdoutClaimLines -Lines $hsStdoutLines -Key 'DVE_LJ92_PREFETCH_MS')", block)
+        self.assertIn("$hsOutcomes = @(Get-VenueStdoutClaimLines -Lines $hsStdoutLines -Key 'DVE_OUTCOME')", block)   # (r3 A4: the stdout outcome alone)
+        self.assertNotIn("$_ -match '^\\s*DVE_", block)
         # adversary-8d8a7762.json A3: no log write of its own (a guarded write can stall); the tag rides on the LEG line the batch already writes
         self.assertNotIn("HOST_SPEED", src)
         self.assertNotIn("LogBest", block)
@@ -1192,7 +1200,8 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
                     claims += 1
                     canon = avg if (space == " " and len(tokens) == 1 and zeros[0] == "") else None
             logs.append(f"playback_smoke.measured_session id={m}\nplayback_smoke.summary session={m} presented_fps=16.100\n" + "\n".join(recs) + "\n")
-            want.append(float(canon) if claims == 1 and canon is not None else None)
+            # (r4, adversary-7474d496.json A1: a measured session 0 is no id the app emits, so it is never read, whatever its records say)
+            want.append(float(canon) if claims == 1 and canon is not None and m != 0 else None)
         got = lj92_avgs([ps_str(l) for l in logs])
         for log, g, w in zip(logs, got, want):
             with self.subTest(log=log):
@@ -1223,7 +1232,9 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
                              (avg + half) * n + Fraction(rng.randint(-2, 2), 1000)])
             mx = max(Fraction(0), min(mx, Fraction(999999999999, 1000)))
             mx = Fraction(math.floor(mx * 1000), 1000)
-            a, m = f"{float(avg):.3f}", _dec(mx).rstrip("0").rstrip(".") or "0"
+            # (r4, adversary-7474d496.json A4: printed as the app prints it, exactly three decimals; mx is a whole number of thousandths)
+            mt = int(mx * 1000)
+            a, m = f"{float(avg):.3f}", f"{mt // 1000}.{mt % 1000:03d}"
             cases.append(r3_record(a, m, str(n)))
             if mx < avg:   # (pass 6 A1: one formatter prints both, so any printed max below the printed avg is impossible, no tolerance)
                 want.append((None, "lj92-max-below-avg"))
@@ -1389,6 +1400,157 @@ class HostSlowLj92CovariateR3RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         self.assertEqual([(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [("PASS", 27.43, 0), ("PASS", 45.68, 1)], b["legs"])
+
+
+# ---- BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 (adversary-7474d496.json A1-A4) ---------------------------------------------------------------------------------------------------------------
+R4_TAIL = " diagnostic=transform (pending) session=4 (C:/build/MainWindow.cpp:7)"
+
+
+def r4_batch_claims(stdout_lines_expr: str) -> list[int]:
+    """The batch's OWN two claim statements (item 12, `$hsLines = ...` and `$hsOutcomes = ...`), cut verbatim from Invoke-VenueLeaseBatch.ps1 and run on a stdout line list."""
+    src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+    stmts = [l.strip() for l in src.splitlines() if l.strip().startswith(("$hsLines = ", "$hsOutcomes = "))]
+    assert len(stmts) == 2, stmts
+    return module_json(VENUE_CHAIN, f"$( $hsStdoutLines = @({stdout_lines_expr}); {stmts[0]}; {stmts[1]}; $hsLines.Count; $hsOutcomes.Count )")
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR4ModuleTests(unittest.TestCase):
+    """r4: A1 (a measured session the app never emits), A2 (a second session word the body cut dropped, on the summary, conform, session-line and first-marker readers), A3 (the
+    batch's claim boundary folded U+212A) and A4 (a value the app cannot print), each with its input verbatim and a property test against an exact oracle."""
+
+    def test_r4_a1_its_input_a_measured_session_0_supplies_no_reading(self) -> None:
+        # adversary-7474d496.json A1, its input verbatim: the measured session 0, derived from the log or passed as -Session '0'. MainWindow.cpp:34499 skips 0
+        log = ps_str("playback_smoke.measured_session id=0\nplayback_smoke.summary session=0 presented_fps=16.100\nplayback_smoke.overlap_summary session=0 "
+                     "raw_prefetch_worker_lj92_ms_avg=27.430 raw_prefetch_worker_lj92_ms_max=60.000 raw_prefetch_worker_decodes=1000 raw_prefetch_decoders=4\n")
+        got = module_json(DV_RUNNER, f"(Get-DvLj92PrefetchAvg -LogText ({log})), (Get-DvLj92PrefetchAvg -LogText ({log}) -Session '0')")
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "measured-session-is-no-id-the-app-emits")] * 2, got)
+
+    def test_r4_a1_property_a_measured_id_reads_iff_the_app_can_emit_it(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: generated id texts against the exact oracle (Python int): an id reads iff it is the plain decimal text of an integer in [1, 2**64 - 1]
+        rng = random.Random(20261218 + 41)
+        ids = ["0", "00", "03", "1", "3", "18446744073709551615", "18446744073709551616", "99999999999999999999", "100000000000000000000", "+3"]
+        for _ in range(30):
+            ids.append(rng.choice(["", "", "0"]) + str(rng.choice([rng.randint(0, 9), rng.randint(10, 10 ** 9), rng.randint(2 ** 63, 2 ** 64 + 5), rng.randint(10 ** 19, 10 ** 20 - 1)])))
+        logs = [ps_str(f"playback_smoke.measured_session id={s}\nplayback_smoke.summary session={s} presented_fps=16.100\n"
+                       + r3_record("27.430", "60.000", "1000", opening=f"playback_smoke.overlap_summary session={s}") + "\n") for s in ids]
+        got = module_json(DV_RUNNER, ", ".join(f"(Get-DvLj92PrefetchAvg -LogText ({l}) -Session {ps_str(s)})" for l, s in zip(logs, ids)))
+        for s, g in zip(ids, got):
+            emittable = s.isdigit() and str(int(s)) == s and 1 <= int(s) <= 2 ** 64 - 1
+            with self.subTest(session=s):
+                self.assertEqual(g["ms"], 27.43 if emittable else None, g)
+        self.assertTrue(any(s.isdigit() and str(int(s)) == s and 1 <= int(s) < 2 ** 64 for s in ids) and "0" in ids, "the generator must cover both outcomes")
+
+    def test_r4_a2_its_input_a_second_session_word_the_body_cut_dropped_refuses_the_record(self) -> None:
+        # adversary-7474d496.json A2, its input verbatim: marker id=3, and the tail ` diagnostic=transform (pending) session=4 (C:/build/MainWindow.cpp:7)` on the summary, the conform and
+        # the pace_summary record. The body cut starts at ` (pending)`, whose tail ends in a readable `:7)`, so the cut dropped `session=4` with no sentinel
+        mark = "playback_smoke.measured_session id=3\n"
+        last = "playback_smoke.summary session=3 presented_fps=99.000" + R4_TAIL + "\n"
+        conform = "playback_smoke.conform session=3 clip_fps=24.000 playback_fps=23.976 conform_active=1" + R4_TAIL + "\n"
+        pace = "playback_smoke.pace_summary session=3 pace_fps=24.000" + R4_TAIL + "\n"
+        r = module_json(DV_RUNNER, f"(Get-DvSmokeSummaryFields -LogText {ps_str(mark + last)}).fields.Count, "
+                                   f"(Get-DvPlaybackEvidence -Summary $null -EvidenceManifest $null -ResultJson $null -LogText {ps_str(mark + R3_SUM + conform)} -LogSha256 '' -ExpectedClipId 'x').conformActive, "
+                                   f"(Get-DvSmokeSessionLineRead -LogText {ps_str(mark + R3_SUM + pace)} -Marker 'pace_summary').unreadable, "
+                                   f"(Get-DvSmokeSessionLineFields -LogText {ps_str(mark + R3_SUM + pace)} -Marker 'pace_summary').Count")
+        self.assertEqual(r, [0, None, True, 0], r)
+        # controls: the same records with ONE readable Qt location, whose path names session, read as before (the r12 rule: the location is not the record's)
+        loc = " (C:/session/MainWindow.cpp:7)"
+        r = module_json(DV_RUNNER, f"(Get-DvSmokeSummaryFields -LogText {ps_str(mark + last.replace(R4_TAIL, loc))}).fields['presented_fps'], "
+                                   f"(Get-DvPlaybackEvidence -Summary $null -EvidenceManifest $null -ResultJson $null -LogText {ps_str(mark + R3_SUM + conform.replace(R4_TAIL, loc))} -LogSha256 '' -ExpectedClipId 'x').conformActive, "
+                                   f"(Get-DvSmokeSessionLineRead -LogText {ps_str(mark + R3_SUM + pace.replace(R4_TAIL, loc))} -Marker 'pace_summary').unreadable, "
+                                   f"(Get-DvSmokeSessionLineFields -LogText {ps_str(mark + R3_SUM + pace.replace(R4_TAIL, loc))} -Marker 'pace_summary')['pace_fps']")
+        self.assertEqual(r, ["99.000", 1, False, "24.000"], r)
+
+    def test_r4_a2_siblings_the_first_marker_and_the_first_summary_count_the_dropped_tail_too(self) -> None:
+        # the adversary's siblings DualVenueRunner.psm1:1217 and :1218 (the measured-session selector): a second `id=4` / `session=4` after an unquoted ` (` makes the session unreadable
+        rest = "playback_smoke.summary session=4 reason=play-stop\n"
+        firsts = ["playback_smoke.measured_session id=3 diagnostic=transform (pending) id=4 (C:/build/MainWindow.cpp:7)",
+                  "playback_smoke.measured_session id=3 diagnostic=transform (pending) session=4 (C:/build/MainWindow.cpp:7)",
+                  "playback_smoke.summary session=3" + R4_TAIL]
+        got = module_json(DV_RUNNER, ", ".join(f"$(Get-DvSmokeSummaryFields -LogText {ps_str(f + chr(10) + rest)} | ForEach-Object {{ [pscustomobject]@{{ session = $_.session; unreadable = $_.sessionUnreadable }} }})" for f in firsts))
+        self.assertEqual([(g["session"], g["unreadable"]) for g in got], [(None, True)] * 3, got)
+        controls = ["playback_smoke.measured_session id=3 (C:/id/MainWindow.cpp:1)", "playback_smoke.summary session=3 (C:/session/MainWindow.cpp:1)",
+                    "playback_smoke.measured_session id=3 (C:/id/x%1.cpp:%2)"]
+        got = module_json(DV_RUNNER, ", ".join(f"$(Get-DvSmokeSummaryFields -LogText {ps_str(f + chr(10) + rest)} | ForEach-Object {{ [pscustomobject]@{{ session = $_.session; unreadable = $_.sessionUnreadable }} }})" for f in controls))
+        self.assertEqual([(g["session"], g["unreadable"]) for g in got], [("3", False)] * 3, got)
+
+    def test_r4_a3_its_input_a_kelvin_sign_after_the_key_is_a_second_claim_in_the_batch(self) -> None:
+        # adversary-7474d496.json A3, its input verbatim: stdout DVE_OUTCOME=PASS and the genuine DVE_LJ92_PREFETCH_MS line, then `DVE_LJ92_PREFETCH_MS<U+212A>=45.680 ...` or (a separate
+        # trial) `DVE_OUTCOME<U+212A>=INVALID`. The batch's own statements count each as a second claim (no reading); an ASCII longer key is no claim (control)
+        k = "[char]0x212A"
+        base = "'DVE_OUTCOME=PASS', 'DVE_LJ92_PREFETCH_MS=27.430 max=60.000 decodes=1000 decoders=4'"
+        got = [r4_batch_claims(base + f", ('DVE_LJ92_PREFETCH_MS' + {k} + '=45.680 max=60.000 decodes=1000 decoders=4')"),
+               r4_batch_claims(base + f", ('DVE_OUTCOME' + {k} + '=INVALID')"),
+               r4_batch_claims(base + ", 'DVE_LJ92_PREFETCH_MSX=45.680', 'DVE_OUTCOMES=INVALID'")]
+        self.assertEqual(got, [[2, 1], [1, 2], [1, 1]], got)
+
+    def test_r4_a4_its_input_a_value_the_app_cannot_print_is_no_reading(self) -> None:
+        # adversary-7474d496.json A4, its input verbatim: avg 27.430000001 (the app prints 3 decimals, MainWindow.cpp :38774-38775); and its siblings: max finer than 3 decimals, fewer
+        # than 3, a leading zero, a leading-zero count. Controls: the app's own shapes read
+        bad = [r3_record("27.430000001", "60.000", "1000", decoders="4"), r3_record("27.430", "60.0000", "1000"), r3_record("27.43", "60.000", "1000"),
+               r3_record("027.430", "60.000", "1000"), r3_record("27.430", "60.000", "01000"), r3_record("27.430", "60.000", "1000", decoders="04")]
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + b + "\n") for b in bad])
+        self.assertEqual([g["ms"] for g in got], [None] * len(bad), got)
+        self.assertTrue(all(g["why"].endswith("-not-a-plain-number") for g in got), got)
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + r3_record("0.500", "0.500", "2") + "\n"), ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n")])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(0.5, ""), (27.43, "")], got)
+        # the bound helper (VenueChain.psm1 :3055 sibling) refuses a value finer than 3 decimals too
+        self.assertEqual([g["why"] for g in bounds([("27.430000001", "60.000", "1000", "4"), ("27.430", "60.000000001", "1000", "4"), ("27.430", "60.000", "1000", "4")])],
+                         ["lj92-bound-input-unreadable", "lj92-bound-input-unreadable", ""])
+
+    def test_r4_a4_property_a_value_reads_iff_it_is_the_apps_own_three_place_text_of_itself(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a number-conversion defect): generated value texts against the exact oracle (fractions.Fraction): a text reads iff it equals the
+        # QString 'f',3 text of its own exact value -- whole thousandths, three decimals, no leading zero but a lone 0
+        rng = random.Random(20261218 + 44)
+        texts = []
+        for _ in range(60):
+            whole = rng.choice(["0", str(rng.randint(1, 999)), str(rng.randint(1000, 999999999)), "0" + str(rng.randint(1, 99))])
+            frac = "".join(rng.choice("0123456789") for _ in range(rng.choice([0, 1, 2, 3, 3, 3, 4, 9])))
+            texts.append(whole + ("." + frac if frac or rng.random() < 0.2 else ""))
+
+        def printable(t: str) -> bool:
+            try:
+                v = Fraction(t)
+            except (ValueError, ZeroDivisionError):
+                return False
+            if v <= 0 or (v * 1000).denominator != 1:
+                return False
+            th = int(v * 1000)
+            return t == f"{th // 1000}.{th % 1000:03d}"
+
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + r3_record(t, t, "1000") + "\n") for t in texts])
+        for t, g in zip(texts, got):
+            with self.subTest(text=t):
+                self.assertEqual(g["ms"] is not None, printable(t), g)
+                if printable(t):
+                    self.assertEqual(Fraction(str(g["ms"])), Fraction(t), g)
+        self.assertTrue(any(printable(t) for t in texts) and not all(printable(t) for t in texts), "the generator must cover both outcomes")
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR4RunnerTests(unittest.TestCase):
+    """r4 A4 through the lease batch: a leg line whose avg the app cannot print is no reading and never joins the reference pool."""
+
+    setUp = tvlb.VenueLeaseBatchRunnerTests.setUp
+    _init_case = tvlb.VenueLeaseBatchRunnerTests._init_case
+    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd
+    batches = tvlb.VenueLeaseBatchRunnerTests.batches
+    events_raw = tvlb.VenueLeaseBatchRunnerTests.events_raw
+    _mirror_with_bad_sidecar = tvlb.VenueLeaseBatchRunnerTests._mirror_with_bad_sidecar
+    omit_backend = False
+    run_batch = UnpacedCpuStartHeatRunnerTests.run_batch
+    log = UnpacedCpuStartHeatRunnerTests.log
+    leg_lines = HostSlowLj92CovariateRunnerTests.leg_lines
+    setUpClass = classmethod(HostSlowLj92CovariateRunnerTests.setUpClass.__func__)
+    tearDownClass = classmethod(HostSlowLj92CovariateRunnerTests.tearDownClass.__func__)
+
+    def test_r4_a4_its_input_a_finer_than_printed_avg_on_a_counted_row_never_joins_the_pool(self) -> None:
+        # adversary-7474d496.json A4, its batch input: DVE_OUTCOME=PASS plus DVE_LJ92_PREFETCH_MS=27.430000001 max=60.000 decodes=1000 decoders=4 on a counted row
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},27.430000001,{LJ92_NORMAL_WINDOWED}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, 27.43, 0), (True, None, 0), (True, 31.91, 1)], b["legs"])
+        self.assertIn("no plain positive decimal", b["legs"][1]["hostSpeedReason"])
 
 
 @requires_windows_pwsh

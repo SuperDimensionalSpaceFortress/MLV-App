@@ -3414,14 +3414,16 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # alone, so `notice<CR>DVE_OUTCOME=INVALID` or `notice<CR>dve_lj92_prefetch_ms=...` is a line of its own and a claim like any other
                 $hsStdoutLines = @(([string]$lp.stdout) -split '\r\n|\r|\n')
                 # (r3 pass 7, adversary-ba570653.json A5: a bare marker with no `=` is a claim too)
-                $hsLines = @($hsStdoutLines | Where-Object { $_ -match '^\s*DVE_LJ92_PREFETCH_MS(?![A-Za-z0-9_])' })
+                # r4 (adversary-7474d496.json A3): the claim's name boundary is an ASCII name character matched case-sensitively and culture-free (VenueChain.psm1 Get-VenueStdoutClaimLines),
+                # never `-match '(?![A-Za-z0-9_])'`, which folds U+212A into [A-Za-z] and hid a `DVE_LJ92_PREFETCH_MS<U+212A>=` second claim
+                $hsLines = @(Get-VenueStdoutClaimLines -Lines $hsStdoutLines -Key 'DVE_LJ92_PREFETCH_MS')
                 $hsLine = $(if ($hsLines.Count -eq 1 -and [string]$hsLines[0] -cmatch '^DVE_LJ92_PREFETCH_MS=') { [string]$hsLines[0] } else { $null })
                 $hsMs = $null; $hsLow = $null; $hsHigh = $null; $hsUnbounded = ''
                 $hsWhy = $(if ($hsLines.Count -gt 1) { 'the leg printed more than one DVE_LJ92_PREFETCH_MS line' } elseif ($hsLines.Count -eq 1) { 'the leg printed its DVE_LJ92_PREFETCH_MS line in a non-canonical spelling' } else { 'the leg printed no DVE_LJ92_PREFETCH_MS line' })
                 if (-not (Test-DvOrdinalIn $outcome @('PASS', 'FAIL'))) { $hsLine = $null; $hsWhy = "outcome $outcome is not a measurement" }
                 # r3 (adversary-2a050564.json A4): the value is read from the child's STDOUT, so the outcome it belongs to is the child's STDOUT outcome too, never the merged-stream selector
                 # above ($outcome, the last DVE_OUTCOME over stdout + stderr, which a stderr line can set): exactly ONE DVE_OUTCOME line on stdout, PASS or FAIL, and the same as $outcome
-                $hsOutcomes = @($hsStdoutLines | Where-Object { $_ -match '^\s*DVE_OUTCOME(?![A-Za-z0-9_])' })
+                $hsOutcomes = @(Get-VenueStdoutClaimLines -Lines $hsStdoutLines -Key 'DVE_OUTCOME')
                 $hsOutcome = $(if ($hsOutcomes.Count -eq 1 -and [string]$hsOutcomes[0] -cmatch '^DVE_OUTCOME=(?<o>\S+)$') { $Matches['o'] } else { '' })
                 if ($hsLine -and -not ((Test-DvOrdinalIn $hsOutcome @('PASS', 'FAIL')) -and [string]::Equals($hsOutcome, [string]$outcome, [StringComparison]::Ordinal))) {
                     $hsLine = $null
@@ -3433,7 +3435,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # Get-VenueLj92StraddleBounds derives from them: a decode started before the session reset is in the avg, so the avg alone is never judged
                     $hsText = $hsLine.Substring('DVE_LJ92_PREFETCH_MS='.Length)
                     $hsNum = { param([string]$s) $x = [decimal]0; if ([decimal]::TryParse($s, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$x)) { $x } else { $null } }
-                    $hsM = [regex]::Match($hsText, '\A(?<avg>[0-9]{1,9}(?:\.[0-9]{1,9})?) max=(?<max>[0-9]{1,9}(?:\.[0-9]{1,9})?) decodes=(?<n>[0-9]{1,9}) decoders=(?<d>[0-9]{1,4})\z')
+                    # r4 (adversary-7474d496.json A4): avg and max as the app prints them, exactly three decimals and no leading zero but a lone 0 (QString::arg(x, 0, 'f', 3),
+                    # MainWindow.cpp :38774-38775), the counts as plain unsigned integers: `27.430000001` or `027.430` is a line no leg can print from a real record, no reading
+                    $hsM = [regex]::Match($hsText, '\A(?<avg>(?:0|[1-9][0-9]{0,8})\.[0-9]{3}) max=(?<max>(?:0|[1-9][0-9]{0,8})\.[0-9]{3}) decodes=(?<n>0|[1-9][0-9]{0,8}) decoders=(?<d>0|[1-9][0-9]{0,3})\z')
                     $hsAvg = $(if ($hsM.Success) { & $hsNum $hsM.Groups['avg'].Value })
                     if ($null -ne $hsAvg -and $hsAvg -gt 0) {
                         $hsB = Get-VenueLj92StraddleBounds -AvgMs $hsAvg -MaxMs (& $hsNum $hsM.Groups['max'].Value) -Decodes (& $hsNum $hsM.Groups['n'].Value) -Decoders (& $hsNum $hsM.Groups['d'].Value)
