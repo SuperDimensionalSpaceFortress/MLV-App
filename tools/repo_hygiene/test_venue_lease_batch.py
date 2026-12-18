@@ -8707,7 +8707,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         manifest_probe, _ = self._timed_probes(8000, 0, when=f"$p -like '*{stall_commit[:12]}*' -and [IO.File]::Exists('{psq(flag)}')")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
-                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit', 'Test-GuardReadStart', 'Select-GuardEndAnswer') { . ([scriptblock]::Create((Get-Def $n))) }\n"
                   "foreach ($v in '$script:GuardReadMinSec', '$script:GuardWorkerFunctions', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
                   "$t = Get-Def 'Set-GuardProgress'\n"
                   "$cut = 'if ($Phase -ceq ''content'') { $b = $script:guardBudget; if ($b.cutKind -ceq $Input_.kind -and $b.cutItem -eq $Input_.item) { $b.sec = $b.clock.Elapsed.TotalSeconds + $b.room } }'\n"
@@ -8781,7 +8781,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                         f"if ([IO.File]::Exists('{psq(changed)}')) {{ [IO.File]::AppendAllText($Input_.path, ' ') }} }}\n", encoding="utf-8")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
-                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit', 'Test-GuardReadStart', 'Select-GuardEndAnswer') { . ([scriptblock]::Create((Get-Def $n))) }\n"
                   "foreach ($v in '$script:GuardReadMinSec', '$script:GuardWorkerFunctions', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
                   # the manifest is put back at the content step's progress line, after the location step found it gone and before the content read
                   "$t = Get-Def 'Set-GuardProgress'\n"
@@ -8839,7 +8839,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
                   "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator',\n"
-                  "    'Test-NothingAtName', 'Get-HitRefusal', 'Get-WriteDestinationHit', 'Test-RunDirWrite', 'Register-WriteRefusal', 'Stop-InputIsOutput', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  "    'Test-NothingAtName', 'Get-HitRefusal', 'Get-WriteDestinationHit', 'Test-RunDirWrite', 'Register-WriteRefusal', 'Stop-InputIsOutput', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit', 'Test-GuardReadStart', 'Select-GuardEndAnswer') { . ([scriptblock]::Create((Get-Def $n))) }\n"
                   # adversary r5 pass 2 A1: a build read's share is capped at 330 s, under a larger budget; the cap is 6 s here (the extracted function's literal), so a share runs out in seconds
                   "$c = Get-Def 'Get-InputContentRefusal'; if (-not $c.Contains('[Math]::Min(330.0,')) { throw 'the 330 s share cap moved' }; . ([scriptblock]::Create($c.Replace('[Math]::Min(330.0,', '[Math]::Min(6.0,')))\n"
                   "$t = Get-Def 'Set-GuardProgress'\n"
@@ -9478,7 +9478,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 spec.write_text("{}", encoding="utf-8")
                 calls = Path(tmp.name) / "calls.txt"
                 script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
-                          "foreach ($fn in 'Get-InputOutputRefusal', 'Test-GuardAskRoom', 'Get-GuardUtcNow', 'Get-GuardEndHit') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
+                          "foreach ($fn in 'Get-InputOutputRefusal', 'Test-GuardAskRoom', 'Get-GuardUtcNow', 'Get-GuardEndHit', 'Test-GuardReadStart', 'Select-GuardEndAnswer') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
                           "function Set-GuardProgress { }; function Wait-GuardReadSeam { }; function Test-NothingAtName { $false }; function Get-InputContentRefusal { $null }\n"
                           f"$script:n = 0; $script:misses = {misses}\n"
                           f"function Get-RunDirOutputRefusal([string]$p) {{ $script:n++; [IO.File]::AppendAllText('{psq(calls)}', 'list '); if ($script:n -le $script:misses) {{ $script:refusalInputUnopened = $true; $script:refusalOutputUnresolved = $false; return 'cannot be resolved' }}; $script:refusalInputUnopened = $false; '' }}\n"
@@ -9493,7 +9493,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     def _p5_refusal(self, body: str) -> str:
         """Get-InputOutputRefusal, Test-GuardAskRoom and Find-AcceptedIdentityInCopyZones lifted from the runner; $body sets the stubs and the inputs. Prints NONE or HIT <kind> <code>."""
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
-                  "foreach ($fn in 'Get-InputOutputRefusal', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+                  "foreach ($fn in 'Get-InputOutputRefusal', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones', 'Get-GuardUtcNow', 'Get-GuardWaitSliceSec', 'Get-GuardEndHit', 'Test-GuardReadStart', 'Select-GuardEndAnswer') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
                   "function Set-GuardProgress { }; function Wait-GuardReadSeam { }; function Get-InputContentRefusal { $null }\n"
                   "$script:guardProgress = $null; $script:guardBudget = $null; $script:SheetZonesOnly = $false\n"
                   + body +
@@ -9549,14 +9549,15 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         (sheets / "unrelated.png").write_text("x", encoding="utf-8")
         spec = self.case / "p5a4-spec.json"
         spec.write_text("{}", encoding="utf-8")
-        body = (f"function Get-OutputZones {{ [pscustomobject]@{{ label = '-SheetCopyDir'; root = '{psq(sheets)}'; leaf = @('^sheet-fx-bachelor-cpu-cinematic\\.png\\z') }} }}\n"
+        body = (f"function Get-OutputZones {{ [pscustomobject]@{{ label = '-SheetCopyDir'; root = '{psq(sheets)}'; leaf = @('^sheet-fx-bachelor-cpu-cinematic\\.png\\z'); leafDirsDeep = $true }} }}\n"
                 "function Get-FileIdentity([string]$p) { [pscustomobject]@{ key = $(if ($p -like '*sheet-fx-*') { 'ACCEPTED' } else { 'OTHER' }); links = 1 } }\n"
                 "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; '' }\nfunction Test-NothingAtName { $false }\n"
                 "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }\n"
                 f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}'; accepted = [pscustomobject]@{{ key = 'ACCEPTED' }} }})\n")
         self.assertEqual(self._p5_refusal(body + "$script:SheetZonesOnly = $true\n"), "HIT spec")
         self.assertEqual(self._p5_refusal(body.replace("key = 'ACCEPTED' }", "key = 'NOT-HERE' }") + "$script:SheetZonesOnly = $true\n"), "NONE")
-        self.assertEqual(self._p5_refusal(body), "NONE", "the claim and receipt guards keep their own checks (the copy-zone identity scan is the post-plan pass's)")
+        # (r4 pass 8 A5: the claim and open guards now run the census too once the plan set copy names; with none set, as here, they do not)
+        self.assertEqual(self._p5_refusal(body), "NONE", "with no copy names set, the claim and receipt guards keep their own checks (test_vcsse1_r4_p8_a5 covers the set case)")
 
     def test_vcsse1_r2_p5_a2_a7_the_guard_starts_nothing_past_its_absolute_end(self) -> None:
         """r2 pass 5 A2 (introduced, blocker): a caller stalled between the room read and the worker's start launched the worker late and waited a full budget after it.
@@ -9752,7 +9753,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Get-RunDirOutputRefusal' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
                   "$a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:FirstSeenInputIds' }, $true); . ([scriptblock]::Create($a.Extent.Text))\n"
-                  "function Get-OutputZones { @() }; function Remove-TrailingSeparator([string]$p) { $p.TrimEnd('\\') }; $script:target = 'old'\n"
+                  "function Get-OutputZones { @() }; function Remove-TrailingSeparator([string]$p) { $p.TrimEnd('\\') }; $script:target = 'old'; function Test-GuardReadStart { }\n"
                   "function Get-PhysicalPath([string]$p) { 'C:\\case\\' + $script:target + '\\' + [IO.Path]::GetFileName($p) }\n"
                   "function Get-FileIdentity([string]$p) { [pscustomobject]@{ key = $(if ($p -like '*\\old\\*') { 'A' } elseif ($p -clike '*FX-A*') { 'C' } elseif ($p -like '*\\new\\*') { 'B' } else { 'DIR' }); links = 1 } }\n"
                   f"$spelled = '{psq(d / 'fx-a.json')}'; $null = Get-RunDirOutputRefusal $spelled\n"
@@ -9871,6 +9872,157 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             el = 10.0 - row["left"]
             want = el + 2.0 if row["left"] < got["min"] else 10.0
             self.assertAlmostEqual(row["end"], want, places=9, msg=row)
+
+    def _p8_census_body(self, sheets: Path, spec: Path, identity: str) -> str:
+        return (f"function Get-OutputZones {{ [pscustomobject]@{{ label = '-SheetCopyDir'; root = '{psq(sheets)}'; leaf = @('^sheet-fx-bachelor-cpu-cinematic\\.png\\z'); leafDirsDeep = $true }} }}\n"
+                f"function Get-FileIdentity([string]$p) {{ {identity} }}\n"
+                "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; '' }\nfunction Test-NothingAtName { $false }\n"
+                "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }\n"
+                f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}'; accepted = [pscustomobject]@{{ key = 'ACCEPTED' }} }})\n")
+
+    def _p8_sheets(self, name: str) -> tuple:
+        sheets = self.case / f"{name}-sheets"
+        shutil.rmtree(sheets, ignore_errors=True)
+        sheets.mkdir()
+        (sheets / "sheet-fx-bachelor-cpu-cinematic.png").write_text("x", encoding="utf-8")
+        spec = self.case / f"{name}-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        return sheets, spec
+
+    def test_vcsse1_r4_p8_a6_an_ended_budget_is_a_no_answer_hit_and_a_gone_build_stays_sticky(self) -> None:
+        """r4 (pass 8 A6, introduced major): Get-GuardEndHit's SHARE_UNREACHABLE carried no noAnswer, so a claim poll whose 30 s budget ended mid-pass was terminal instead of
+        asked again; and a manifest the pass had found gone was dropped for it. The end hit is noAnswer now, and an answered BUILD_NOT_STAGED outranks it."""
+        spec = self.case / "p8a6-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        build = self.case / "p8a6-gone.manifest.json"
+        clock = ("$script:base = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $script:c = 0\n"
+                 "function Get-GuardUtcNow { $script:c++; if ($script:c -ge 2) { $script:base.AddSeconds(5) } else { $script:base } }\n"
+                 "$script:guardBudget = [pscustomobject]@{ sec = 100.0; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::Zero }; endUtc = $script:base.AddSeconds(1) }\n"
+                 "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; '' }\n"
+                 "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }\n")
+        gone = (f"function Test-NothingAtName([string]$p) {{ $p -ceq '{psq(build)}' }}\n"
+                f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'build'; item = 0; path = '{psq(build)}' }}, [pscustomobject]@{{ kind = 'spec'; item = 1; path = '{psq(spec)}' }})\n")
+        self.assertEqual(self._p5_refusal(clock + gone), "HIT content BUILD_NOT_STAGED", "the manifest the pass found gone outranks the end hit")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($fn in 'Test-GuardAskRoom', 'Get-GuardEndHit') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
+                  "$script:now = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); function Get-GuardUtcNow { $script:now }\n"
+                  "$rows = foreach ($q in 0..16) { $el = $q / 4; $script:guardBudget = [pscustomobject]@{ sec = 2.0; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($el) }; endUtc = $null }\n"
+                  "  $h = Get-GuardEndHit ([pscustomobject]@{ kind = 'spec'; item = 1; path = 'p' }) 'the first read'; [pscustomobject]@{ el = $el; hit = ($null -ne $h); noAnswer = [bool]($h -and $h.noAnswer) } }\n"
+                  "@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 3\n")
+        for row in self._pwsh_json(script)["rows"]:
+            self.assertEqual(row["hit"], row["el"] >= 2.0, row)
+            self.assertEqual(row["noAnswer"], row["hit"], row)
+
+    def test_vcsse1_r4_p8_a8_a_copy_zone_file_gone_before_its_identity_read_is_output_zone_unresolved(self) -> None:
+        """r4 (pass 8 A8, introduced major): a plain file at an eligible sheet name, listed by the accepted-identity census and gone before its identity read, threw out of
+        the location classifier, and the worker's generic catch typed it LEG_PLAN_INVALID. It is OUTPUT_ZONE_UNRESOLVED (an output that could not be inspected)."""
+        sheets, spec = self._p8_sheets("p8a8")
+        body = self._p8_census_body(sheets, spec, "if ($p -like '*sheet-fx-*') { throw [IO.FileNotFoundException]::new('gone') }; [pscustomobject]@{ key = 'OTHER'; links = 1 }")
+        self.assertEqual(self._p5_refusal(body + "$script:SheetZonesOnly = $true\n"), "HIT output OUTPUT_ZONE_UNRESOLVED")
+
+    def test_vcsse1_r4_p8_a4_no_census_or_zone_read_starts_past_the_window(self) -> None:
+        """r4 (pass 8 A4, introduced blocker): the census enumerated a copy folder inside the window and then started identity reads past it; Get-OutputZones started its
+        resolution reads past both ends. Each read now starts only inside the window (Test-GuardReadStart): past it the pass is the no-answer end hit and the read never starts."""
+        sheets, spec = self._p8_sheets("p8a4")
+        calls = self.case / "p8a4-calls.txt"
+        calls.unlink(missing_ok=True)
+        clock = ("$script:base = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $script:listed = $false\n"
+                 "function Get-GuardUtcNow { if ($script:listed) { $script:base.AddSeconds(5) } else { $script:base } }\n"
+                 "$script:guardBudget = [pscustomobject]@{ sec = 100.0; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::Zero }; endUtc = $script:base.AddSeconds(1) }\n")
+        body = self._p8_census_body(sheets, spec, f"[IO.File]::AppendAllText('{psq(calls)}', 'id '); [pscustomobject]@{{ key = 'OTHER'; links = 1 }}")
+        # the clock passes the end once the copy folder has been listed (Get-ChildItem returned): no identity read may follow
+        body = body.replace("function Get-OutputZones {", "function Get-ChildItem { $script:listed = $true; Microsoft.PowerShell.Management\\Get-ChildItem @args }\nfunction Get-OutputZones {", 1)
+        self.assertEqual(self._p5_refusal(clock + body + "$script:SheetZonesOnly = $true\n"), "HIT content SHARE_UNREACHABLE")
+        self.assertFalse(calls.exists() and "id" in calls.read_text(encoding="utf-8"), "an identity read started past the window")
+        # Get-OutputZones: past the window it starts no resolution read (Get-PhysicalPath) and throws GUARD_END
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($n in 'Get-OutputZones', 'Remove-TrailingSeparator', 'Test-GuardReadStart', 'Test-GuardAskRoom') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $n }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+                  "function Wait-GuardReadSeam { }; $script:opened = 0; function Get-PhysicalPath([string]$p) { $script:opened++; $p }\n"
+                  "$script:now = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); function Get-GuardUtcNow { $script:now }\n"
+                  f"$RunDir = '{psq(self.case)}'; $script:ClaimDirPath = ''; $script:SheetZonesOnly = $false; $script:SheetCopyDirPath = ''; $script:DefaultStripDirPath = ''\n"
+                  "$script:guardBudget = [pscustomobject]@{ sec = 100.0; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::Zero }; endUtc = $script:now.AddSeconds(-1) }\n"
+                  "$m = ''; try { $null = @(Get-OutputZones) } catch { $m = $_.Exception.Message }\n"
+                  "@{ opened = $script:opened; message = $m } | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertEqual(got["opened"], 0, got)
+        self.assertTrue(got["message"].startswith("GUARD_END"), got)
+
+    def test_vcsse1_r4_p8_a5_the_claim_and_open_guards_census_the_accepted_identity(self) -> None:
+        """r4 (pass 8 A5, introduced blocker): base refused an accepted spec hard-linked under a sheet name at every guard (the broad pattern); head ran the accepted-identity
+        census only in the post-plan pass, so a link restored after it, with the spec path refilled by a byte-identical one-link file, reached the leg's forced copy. The claim
+        and open guards (SheetZonesOnly off) run it too once the plan set copy names; with no copy names they do not."""
+        sheets, spec = self._p8_sheets("p8a5")
+        body = self._p8_census_body(sheets, spec, "[pscustomobject]@{ key = $(if ($p -like '*sheet-fx-*') { 'ACCEPTED' } else { 'OTHER' }); links = 1 }")
+        self.assertEqual(self._p5_refusal(body + "$script:SheetCopyDirOutputLeafPatterns = @('^sheet-fx-bachelor-cpu-cinematic\\.png\\z'); $script:DefaultStripDirOutputLeafPatterns = @()\n"), "HIT spec")
+        self.assertEqual(self._p5_refusal(body + "$script:SheetCopyDirOutputLeafPatterns = @(); $script:DefaultStripDirOutputLeafPatterns = @()\n"), "NONE")
+
+    def test_vcsse1_r4_p8_a3_no_worker_starts_under_the_floor_of_the_absolute_end(self) -> None:
+        """TIMING_SWEEP (r4, pass 8 A3, introduced major): a caller stalled before New-GuardBudget started its Stopwatch passed the relative floor with 0.15 s left before
+        endUtc and started a worker. Swept: absolute room -1..6 s step 0.25 x relative room {3, 50, 120}: no worker under $script:GuardReadMinSec of absolute room."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        start = "if ($null -ne $endUtc -and ($endUtc - (Get-GuardUtcNow)).TotalSeconds -lt $script:GuardReadMinSec) {"
+        self.assertIn(start, f.split("$async = $ps.BeginInvoke()", 1)[0], "no absolute floor before the worker starts")
+        stmt = start + f.split(start, 1)[1].split("\n        }\n", 1)[0] + "\n        }"
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$v = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:GuardReadMinSec' }, $true); . ([scriptblock]::Create($v.Extent.Text))\n"
+                  "$script:now = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); function Get-GuardUtcNow { $script:now }\n"
+                  "$stmt = '" + stmt.replace("'", "''") + "'\n"
+                  "$rows = foreach ($rel in 3.0, 50.0, 120.0) { foreach ($q in -4..24) { $gb = [pscustomobject]@{ sec = $rel; what = 'the test budget'; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::Zero } }\n"
+                  "  $endUtc = $script:now.AddSeconds($q / 4); $r = . ([scriptblock]::Create($stmt)); [pscustomobject]@{ abs = $q / 4; rel = $rel; out = $(if ($r) { $r.code } else { 'LAUNCH' }) } } }\n"
+                  "@{ min = $script:GuardReadMinSec; rows = @($rows) } | ConvertTo-Json -Compress -Depth 3\n")
+        got = self._pwsh_json(script)
+        self.assertEqual(len(got["rows"]), 3 * 29)
+        for row in got["rows"]:
+            self.assertEqual(row["out"], "OUTPUT_ZONE_UNRESOLVED" if row["abs"] < got["min"] else "LAUNCH", row)
+
+    def test_vcsse1_r4_p8_a2_a_stall_before_the_wait_clock_never_moves_the_cutoff(self) -> None:
+        """TIMING_SWEEP (r4, pass 8 A2, introduced blocker): $waitSec was sampled from the budget, then $waitClock started; a stall between them moved the cutoff past the
+        budget end plus the grace (120 s budget, sampled at 2 s, stalled to 121.2 s: an answer at 121 s was taken). The cutoff is now also kept on the budget's own clock.
+        Swept on a fake budget clock: sample at t0 in {0, 2, 60} x stall 0..125 s step 2.5 x answer w on the wait clock 0..121 s step 1.0 (budget 120 s and 3 s, no room)."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        sample = f.split("$waitAtSec = $gb.clock.Elapsed.TotalSeconds", 1)
+        self.assertEqual(len(sample), 2, "no one sample of the budget's clock for the wait")
+        head = "$waitAtSec = $gb.clock.Elapsed.TotalSeconds" + sample[1].split("$waitCutSec = $waitAtSec + [double]$waitSec", 1)[0] + "$waitCutSec = $waitAtSec + [double]$waitSec"
+        self.assertLess(f.index("$waitCutSec = $waitAtSec"), f.index("$waitClock = [Diagnostics.Stopwatch]::StartNew()"), "the cutoff is sampled before the wait clock starts")
+        cut = [ln.strip() for ln in f.splitlines() if ln.strip().startswith("if ($done -and $null -ne $waitCutSec")]
+        self.assertEqual(len(cut), 1, "no budget-clock cutoff after the $done line")
+        script = ("$script:T = 0.0\n"
+                  "$head = '" + head.replace("'", "''") + "'\n$cut = '" + cut[0].replace("'", "''") + "'\n"
+                  "$hb = [scriptblock]::Create($head); $cb = [scriptblock]::Create($cut)\n"
+                  "$rows = foreach ($sec in 120.0, 3.0) { foreach ($t0 in 0.0, 2.0, 60.0) { foreach ($s2 in 0..50) { $s = $s2 * 2.5; foreach ($w2 in 0..121) { $w = [double]$w2\n"
+                  "  $gb = [pscustomobject]@{ sec = $sec; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($t0) } }; $noRoom = ($sec - $t0) -lt 2; $bound = 2; $endUtc = $null\n"
+                  "  . $hb\n"
+                  "  $gb.clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($t0 + $s + $w) }; $done = $w -le $waitSec; . $cb\n"
+                  "  if ($done) { [pscustomobject]@{ sec = $sec; t0 = $t0; s = $s; w = $w; at = $t0 + $s + $w; noRoom = $noRoom } } } } } }\n"
+                  "@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 3\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr)
+        rows = json.loads(r.stdout.strip().splitlines()[-1])["rows"]
+        self.assertTrue(rows, "no answer was ever taken")
+        for row in rows:
+            limit = (row["t0"] + 2.0) if row["noRoom"] else (row["sec"] + 0.5)
+            self.assertLessEqual(row["at"], limit + 1e-9, row)
+
+    def test_vcsse1_r4_p8_a7_every_leaf_pattern_call_spells_the_sheet_copy_switch(self) -> None:
+        """r4 (pass 8 A7, introduced major): the default strip folder's call omitted -SheetCopy, so a caller's $PSDefaultParameterValues['Get-VenueSheetStripLeafPattern:SheetCopy']
+        gave it sheet names and refused a non-output. Every call in the runner and the chain spells the switch; and the default-folder call is not affected by the ambient value."""
+        for path in (RUNNER, DV / "Invoke-VenueChain.ps1"):
+            for ln in path.read_text(encoding="utf-8").splitlines():
+                if "Get-VenueSheetStripLeafPattern -" in ln:
+                    self.assertRegex(ln, r"-SheetCopy(:|\b)", f"{path.name}: {ln.strip()}")
+        text = RUNNER.read_text(encoding="utf-8")
+        stmt = [ln for ln in text.splitlines() if ln.startswith("if ($script:DefaultStripDirPath) { $sl = Get-VenueSheetStripLeafPattern")]
+        self.assertEqual(len(stmt), 1)
+        script = (f"Import-Module '{psq(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking\n"
+                  "$PSDefaultParameterValues['Get-VenueSheetStripLeafPattern:SheetCopy'] = $true\n"
+                  "$sheetStripLegs = @([pscustomobject]@{ specText = '{\"schema\":\"mlv-app/dual-venue-leg/v1\",\"legId\":\"fx\",\"backends\":[\"cpu\"],\"visualCapture\":true}'; backend = 'cpu'; commit = 'abc1234' }); $Venue = 'bachelor'\n"
+                  "$script:DefaultStripDirPath = 'C:\\x'; $script:DefaultStripDirOutputLeafPatterns = @()\n"
+                  "$stmt = '" + stmt[0].replace("'", "''") + "'\n. ([scriptblock]::Create($stmt))\n"
+                  "@{ pats = @($script:DefaultStripDirOutputLeafPatterns | ForEach-Object { [string]$_ }) } | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertFalse(any("sheet" in p for p in got["pats"]), got)
 
     # r5 ITEM 2 (sol r4 B1; key3 r4 H-B): once Invoke-InputGuard gave up on a location read (locationUnknown), Test-OpenOutputAlias re-resolved -RunDir (Get-PhysicalPath) and read
     # its identity on the main thread, unbounded, and the claim-time refusal probed batch.log: a -RunDir that stopped answering (a UNC share, a junction whose target went away) then
@@ -12234,7 +12386,7 @@ class SheetZoneRecheckTests(unittest.TestCase):
         sheets = Path(tmp.name) / "sheets"
         sheets.mkdir()
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
-                  "foreach ($n in 'Get-OutputZones', 'Remove-TrailingSeparator') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $n }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
+                  "foreach ($n in 'Get-OutputZones', 'Remove-TrailingSeparator', 'Test-GuardReadStart', 'Test-GuardAskRoom') { $f =$ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $n }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
                   "function Wait-GuardReadSeam { }\n"
                   f"function Get-PhysicalPath([string]$p) {{ if ($p -ceq '{psq(sheets)}') {{ return $p }}; throw ('opened ' + $p) }}\n"
                   f"$RunDir = '{psq(Path(tmp.name) / 'no-such-run-dir')}'; $script:ClaimDirPath = '{psq(tmp.name)}'; $script:SheetZonesOnly = $true\n"
