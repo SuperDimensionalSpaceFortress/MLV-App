@@ -1650,6 +1650,98 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("reached through a link", got[1])
         self.assertFalse(got[2], "a refused pin left a created file behind the substituted drive")
 
+    def test_tdr4_p6_a1_the_way_is_held_before_it_is_checked_and_across_the_create(self) -> None:
+        """adversary r4 pass 6 A1 (major, on the r4 fix): the way was checked and then the name opened BY NAME, two steps, so an ancestor renamed and replaced by a junction
+        between them sent the OPEN_ALWAYS elsewhere. HoldWay now holds the name's folder before it checks the way, and PinCheckedBy keeps that hold across its create. While it is
+        held, neither the folder nor its parent can be renamed (so no junction can take an ancestor's place); disposed, they can. A junction on the way is refused with nothing held."""
+        base = self.case / "tdr4-hold"
+        real = base / "real"
+        (real / "sub").mkdir(parents=True)
+        j = base / "j"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        body = ("$h = $null; $e = $null; "
+                f"$rc = [VenueLegSpecNative]::HoldWay('{real / 'sub' / 'x.log'}', [ref]$h, [ref]$e); "
+                f"$p = try {{ [IO.Directory]::Move('{real / 'sub'}', '{real / 'sub-moved'}'); 'moved' }} catch {{ 'held' }}; "
+                f"$g = try {{ [IO.Directory]::Move('{real}', '{base / 'real-moved'}'); 'moved' }} catch {{ 'held' }}; "
+                "if ($h) { $h.Dispose() }; "
+                f"$after = try {{ [IO.Directory]::Move('{real / 'sub'}', '{real / 'sub-moved'}'); 'moved' }} catch {{ 'held' }}; "
+                "$h2 = $null; $e2 = $null; "
+                f"$rc2 = [VenueLegSpecNative]::HoldWay('{j / 'sub-moved' / 'y.log'}', [ref]$h2, [ref]$e2); $held2 = [bool]$h2; if ($h2) {{ $h2.Dispose() }}; "
+                "ConvertTo-Json -Compress -InputObject @($rc, $p, $g, $after, $rc2, $held2, [string]$e2)")
+        got = self.preflight(body)
+        self.assertEqual(got[:6], [0, "held", "held", "moved", 1, False], got)
+        self.assertIn("reached through a link", got[6])
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        pin = text[text.index("public static int PinCheckedBy("):]
+        self.assertLess(pin.index("HoldWay(path, out hold, out way)"), pin.index("h = CreateFileW(path, 0x81u"), "the way is held before the create")
+        self.assertLess(pin.index("h = CreateFileW(path, 0x81u"), pin.index("finally { hold.Dispose(); }"), "the hold is released only after the create")
+
+    def test_tdr4_p6_a2_a_native_pin_past_its_grant_creates_nothing(self) -> None:
+        """adversary r4 pass 6 A2 (major): the worker checked its grant before PinFinal, but a folder lookup inside PinFinal that answered after the caller gave up went on to the
+        mutating OPEN_ALWAYS and created the file. PinFinalBy carries the grant (a monotonic end and a UTC end) into the native call, which checks it again immediately before the
+        create: an ended grant (either clock) answers 4 with no file; an open grant pins and creates. Both workers (the chain's pin worker and the baseline copy) pass it."""
+        d = self.case / "tdr4-grant"
+        d.mkdir(parents=True)
+        body = ("$now =[Diagnostics.Stopwatch]::GetTimestamp(); $far = [Diagnostics.Stopwatch]::Frequency * 3600; "
+                "$r = @(); foreach ($c in @(@('qpc.txt', ($now - 1), [long]::MaxValue), @('utc.txt', ($now + $far), ([DateTime]::UtcNow.Ticks - 1)), @('fresh.txt', ($now + $far), [DateTime]::UtcNow.AddHours(1).Ticks))) { "
+                f"$t = Join-Path '{d}' $c[0]; $h = $null; $pp = $null; $e = $null; "
+                "$rc = [VenueLegSpecNative]::PinFinalBy($t, [string[]]@(), [long]$c[1], [long]$c[2], [ref]$h, [ref]$pp, [ref]$e); if ($h) { $h.Dispose() }; "
+                "$r += $rc; $r += (Test-Path -LiteralPath $t) }; "
+                "ConvertTo-Json -Compress -InputObject $r")
+        got = self.preflight(body)
+        self.assertEqual(got, [4, False, 4, False, 0, True])
+        chain = RUNNER.read_text(encoding="utf-8")
+        pin_script = chain[chain.index("$transcriptPinScript = {"):chain.index("function Lock-TranscriptName")]
+        self.assertIn("[VenueLegSpecNative]::PinFinalBy($P", pin_script)
+        self.assertNotIn("[VenueLegSpecNative]::PinFinal($P", pin_script)
+        baseline = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        self.assertIn("[VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd", baseline)
+        self.assertNotIn("[VenueLegSpecNative]::PinFinal($P", baseline)
+
+    def test_tdr4_p6_a6_timing_sweep_an_answer_read_inside_the_reserve_is_the_deadlines(self) -> None:
+        """adversary r4 pass 6 A6 (major): Get-TranscriptAnswerStateNow upgraded only TIMEOUT inside the 2 s reserve, so a worker that signalled inside its grant while a forward
+        UTC step left 1 s of room was admitted OK. TIMING-BOUND-SWEEP: the pure rule (Get-TranscriptAnswerStateAt) is swept over room -1..4 s in 0.125 s steps, grants
+        0.5/1/30 s against a 30 s cap, elapsed 0.025/0.5/29/31 s, answered or not. Oracle: OK iff answered, elapsed within a positive grant, and MORE than 2 s of room;
+        otherwise DEADLINE when the grant was under the cap or the room is 2 s or less, else TIMEOUT. The adversary's own input runs through the real-clock wrapper too."""
+        sim = self.case / "a6-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "foreach ($n in 'Get-TranscriptKindAnswerState', 'Get-TranscriptAnswerStateNow', 'Get-TranscriptAnswerStateAt') {\n"
+            "  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)\n"
+            "  if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+            "$deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n"
+            "$live = Get-TranscriptAnswerStateNow 30.0 30.0 $true 0.025\n"
+            "$t0 = [datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $n = 0; $bad = 0\n"
+            "if (-not (Get-Command Get-TranscriptAnswerStateAt -ErrorAction Ignore)) { \"live=$live points=0 bad=missing\"; exit 0 }\n"
+            "foreach ($B in 0.5, 1.0, 30.0) { foreach ($El in 0.025, 0.5, 29.0, 31.0) { foreach ($Ans in $true, $false) { for ($k = -8; $k -le 32; $k++) {\n"
+            "  $R = $k * 0.125; $n++\n"
+            "  $got = Get-TranscriptAnswerStateAt $B 30.0 $Ans $El $t0 $t0.AddSeconds($R)\n"
+            "  $want = $(if ($Ans -and $B -gt 0 -and $El -le $B -and $R -gt 2.0) { 'OK' } elseif ($B -lt 30.0 -or $R -le 2.0) { 'DEADLINE' } else { 'TIMEOUT' })\n"
+            "  if ($got -cne $want) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH B=$B El=$El Ans=$Ans R=$R got=$got want=$want\") } }\n"
+            "} } } }\n"
+            "\"live=$live points=$n bad=$bad\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live=DEADLINE points=984 bad=0", r.stdout, r.stdout + r.stderr)
+
+    def test_tdr4_p6_a7_a8_the_probe_rereads_the_deadline_after_its_pins_and_the_header_names_the_gate_log_rule(self) -> None:
+        """adversary r4 pass 6 A8 (major): the transcript checks and the gate pin run synchronously before the probe launch and nothing read the deadline after them, so a slow
+        share started the probe past -DeadlineUtc. The deadline is read again after the gate pin and before the launch (as the leg launch does after its pin), and past it
+        the verdict is DEADLINE deadline-at-probe with every pin released. A7 (major): the header promised a typed stop for EVERY listed name that turns non-file later, but
+        gate.log keeps the r10 rule (the probe runs with no gate log); the header now says so."""
+        chain = RUNNER.read_text(encoding="utf-8")
+        gate = chain.index("$gatePin = Lock-VenueChainOutputName -Path $gateLog")
+        launch = chain.index("$probeOut = @(& $pwshExe @qArgs")
+        between = chain[gate:launch]
+        self.assertIn("if ([DateTime]::UtcNow -ge $deadline) {", between)
+        self.assertIn("reason = 'deadline-at-probe'", between)
+        self.assertIn("if ($gatePin.pin) { $gatePin.pin.Dispose() }", between)
+        header = chain[:chain.index("param(")]
+        self.assertIn("EXCEPT gate.log", header)
+        self.assertIn("that probe runs with NO gate log", header)
+
     def test_r13_pass_a3_a_relative_leg_script_is_resolved_from_the_powershell_location(self) -> None:
         """adversary r13 pass A3 (major, on the r13 A2 helper): a relative -LegScript is the script the child runs from the POWERSHELL location, but the helper resolved it
         with GetFullPath, against the process directory that Set-Location does not move, and so derived another checkout's strip folder. It now resolves it from the

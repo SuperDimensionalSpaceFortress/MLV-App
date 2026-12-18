@@ -35,7 +35,9 @@
 #      The leg's own output goes to <RunDir>\leg-<name>.out.txt, each probe's to <RunDir>\quiet-<name>-<phase>.out.txt, probes append to <RunDir>\gate.log.
 #      VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1: each of those transcript names (and -ChainLog) must be absent or a regular file. One that is a directory, a link or a device is judged
 #      before any probe, claim or leg: `CHAIN_STOP TRANSCRIPT_PATH_REFUSED path=<p> kind=<k>`, every leg NOT_RUN TRANSCRIPT_PATH_REFUSED, exit 2, CHAIN_RESULT (stdout only when
-#      it is -ChainLog); one that turns up later is the same typed stop at its probe, before the child.
+#      it is -ChainLog); one that turns up later is the same typed stop at its probe, before the child. EXCEPT gate.log (r4, adversary r4 pass 6 A7): it is judged at the
+#      preflight like the others, but one that turns non-file later is no stop: that probe runs with NO gate log (the r10 pin rule; its verdict is on stdout, the reason
+#      `gate log not handed to the probe` on stderr).
 #   6. SUPPLEMENTARY LEGS (VENUE-UM-SUPPLEMENTARY-WHEN-BACHELOR-HELD-1; owner directive 2026-10-18: every playback chain ALSO runs its legs on ultra-magnus when that agent is idle).
 #      Only a -Venue bachelor chain, ON by default, off with -NoSupplementary. The same leg is offered on ultra-magnus (role supplementary) (a) after each Bachelor leg ran, and (b) once a leg
 #      has waited more than -SupplementaryHeldSec (1800), checked each time the wait loop comes round (queue/heat gate that returns GATE_BUSY, claim line) AND once more when a Bachelor pre-claim
@@ -400,8 +402,14 @@ function Get-TranscriptKindAnswerState([double]$BoundSec, [double]$CapSec, [bool
 }
 function Get-TranscriptAnswerStateNow([double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec) {
     # r3 (r2 pass 5 A2): the rule above read now; a wait the deadline's room (less its 2 s reserve) ended, even under a full 30 s grant (a forward UTC step), is the deadline's
-    $s = Get-TranscriptKindAnswerState $BoundSec $CapSec $Answered $ElapsedSec ([DateTime]::UtcNow) $deadline
-    if ($s -ceq 'TIMEOUT' -and ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { 'DEADLINE' } else { $s }
+    # r4 (adversary r4 pass 6 A6): and an ANSWERED wait read inside that reserve is the deadline's too (a forward UTC step during the slice the worker signalled in): the reserve
+    # ends the grant whatever the answer, so OK is never returned with 2 s or less of room
+    Get-TranscriptAnswerStateAt $BoundSec $CapSec $Answered $ElapsedSec ([DateTime]::UtcNow) $deadline
+}
+function Get-TranscriptAnswerStateAt([double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec, [datetime]$NowUtc, [datetime]$DeadlineUtc) {
+    # r4: Get-TranscriptAnswerStateNow's rule, pure (the A6 sweep drives it with a fake clock)
+    $s = Get-TranscriptKindAnswerState $BoundSec $CapSec $Answered $ElapsedSec $NowUtc $DeadlineUtc
+    if ($s -cne 'DEADLINE' -and ($DeadlineUtc - $NowUtc).TotalSeconds -le 2.0) { 'DEADLINE' } else { $s }
 }
 function Get-TranscriptWaitSliceMs([double]$BoundSec, [double]$ElapsedSec, [datetime]$NowUtc, [datetime]$DeadlineUtc) {
     # r3 (r2 pass 5 A2): the next slice of a transcript worker's wait, pure (the sweep test drives it with a fake clock): at most 50 ms, never past what is left of the grant
@@ -447,7 +455,10 @@ $transcriptPinScript = {
         return [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null }
     }
     $h = $null; $pp = $null; $e = $null
-    $rc = [VenueLegSpecNative]::PinFinal($P, [string[]]@(), [ref]$h, [ref]$pp, [ref]$e)
+    # r4 (adversary r4 pass 6 A2): the native pin carries the grant itself (the monotonic end of $G's bound, and the deadline less its 2 s reserve, where the caller gives up),
+    # so a folder lookup that answers after the caller gave up creates nothing (rc 4)
+    $qpcEnd = [long]$G.t0 + [long]([double]$G.bound * [Diagnostics.Stopwatch]::Frequency)
+    $rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $qpcEnd, ($NotAfterTicks - 2 * [TimeSpan]::TicksPerSecond), [ref]$h, [ref]$pp, [ref]$e)
     [pscustomobject]@{ rc = $rc; reason = [string]$e; pin = $h; path = $pp }
 }
 function Lock-TranscriptName([string]$Path) {
@@ -694,6 +705,15 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     if ($gatePin.state -ceq 'REFUSED' -or $gatePin.state -ceq 'FAILED') {
         Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')"
         $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
+    }
+    # r4 (adversary r4 pass 6 A8): the transcript checks and the gate pin above run synchronously, so a slow share could spend the launch room unseen and the probe started
+    # past -DeadlineUtc. The deadline is read again after them, as the leg launch reads it after its pin: past it, nothing is launched and the verdict is DEADLINE
+    # (deadline-at-probe; the supplementary caller's DEADLINE_NEAR).
+    if ([DateTime]::UtcNow -ge $deadline) {
+        if ($gatePin.pin) { $gatePin.pin.Dispose() }
+        if ($tx -and $tx.stream) { $tx.stream.Dispose() }
+        if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
+        return [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; waitedSec = $null; out = $out; reason = 'deadline-at-probe' }
     }
     try {
         $probeOut = @(& $pwshExe @qArgs 2>&1 | ForEach-Object { [string]$_ })

@@ -203,15 +203,32 @@ public static class VenueLegSpecNative {
     // renamed or replaced (each needs DELETE access, which the share mode refuses), so no spec can be linked there after the check and the child's write by name reaches this
     // checked file. 0 pinned (pin set; the caller disposes it), 1 refused (a spec, a link or a directory at the name; error names it), 3 FAILED (error).
     public static int PinChecked(string path, string[] specKeys, out SafeFileHandle pin, out string error) {
+        return PinCheckedBy(path, specKeys, long.MaxValue, long.MaxValue, out pin, out error);
+    }
+    // r4 (adversary r4 pass 6 A2): PinChecked with a grant. notAfterQpc (Stopwatch.GetTimestamp units) and notAfterUtcTicks end it. It is checked before the way is held,
+    // again immediately before the mutating OPEN_ALWAYS, and once more after it. Past either one the answer is 4 ('the grant ended'), with no file created when the end came
+    // before the open. A worker whose caller gave up therefore never creates the name after a slow folder lookup. Only an open that is itself in flight when the grant ends
+    // can still create the name; that window is one CreateFileW, and the answer is still 4.
+    public static int PinCheckedBy(string path, string[] specKeys, long notAfterQpc, long notAfterUtcTicks, out SafeFileHandle pin, out string error) {
         pin = null; error = null;
-        // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r4: the open below CREATES an absent name (OPEN_ALWAYS), so a name refused only after it for a link on the way had already left
-        // an empty file in the folder the link points at. The way is checked first (WayRefusal), and refused with nothing created; the checks after the open stay, for a
-        // link put on the way between the two.
+        if (Late(notAfterQpc, notAfterUtcTicks)) { error = "the grant ended before the pin"; return 4; }
+        // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r4: the open below CREATES an absent name (OPEN_ALWAYS). A name refused only AFTER it, for a link on the way, had therefore
+        // already left an empty file in the folder the link points at. The way is now checked first (HoldWay) and refused with nothing created.
+        // r4 (adversary r4 pass 6 A1): a check of the way and a later open by name are two steps, and an ancestor renamed and replaced by a junction between them sent the
+        // create elsewhere. HoldWay therefore HOLDS the name's folder (listing access, no delete sharing) BEFORE it checks the way, and keeps holding it across the open.
+        // While the folder is held it cannot be renamed or deleted, and neither can any folder above it (NTFS refuses either for a folder with an open handle under it), so
+        // the way checked is the way the open takes. The checks after the open stay, as a second line.
+        SafeFileHandle hold;
         string way;
-        try { way = WayRefusal(path); } catch (Exception e) { error = e.Message; return 3; }
-        if (way != null) { error = way; return 1; }
-        SafeFileHandle h = CreateFileW(path, 0x81u, 3u, IntPtr.Zero, 4u, 0x00200000u, IntPtr.Zero);
+        int hw = HoldWay(path, out hold, out way);
+        if (hw != 0) { error = way; return hw; }
+        SafeFileHandle h;
+        try {
+            if (Late(notAfterQpc, notAfterUtcTicks)) { error = "the grant ended before the pin"; return 4; }
+            h = CreateFileW(path, 0x81u, 3u, IntPtr.Zero, 4u, 0x00200000u, IntPtr.Zero);
+        } finally { hold.Dispose(); }
         if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); h.Dispose(); error = new Win32Exception(code, "cannot pin '" + path + "'").Message; return 3; }
+        if (Late(notAfterQpc, notAfterUtcTicks)) { h.Dispose(); error = "the pin answered after its grant ended"; return 4; }
         try {
             ByHandleFileInformation info;
             if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
@@ -236,20 +253,29 @@ public static class VenueLegSpecNative {
             return 0;
         } catch (Exception e) { h.Dispose(); error = e.Message; return 3; }
     }
-    // r4: the refusal PinChecked would give after its open for the WAY to `path` (a junction or symbolic link among its folders, or a folder whose final path is not its
-    // spelling: a substituted or mapped drive letter), read before anything is opened or created; null when the way is plain. An unreadable folder throws (fail closed).
-    static string WayRefusal(string path) {
-        string link = LinkOnTheWay(path);
-        if (link != null) { return "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; }
+    static bool Late(long notAfterQpc, long notAfterUtcTicks) {
+        return System.Diagnostics.Stopwatch.GetTimestamp() >= notAfterQpc || DateTime.UtcNow.Ticks >= notAfterUtcTicks;
+    }
+    // r4: HOLDS the folder of `path`, then judges the WAY to it, before anything at the name is opened or created. The folder is opened (FILE_LIST_DIRECTORY,
+    // share read+write and NOT delete, BACKUP_SEMANTICS), so while `hold` is open the folder and every folder above it cannot be renamed or deleted. The way is then
+    // refused when it is not plain: a junction or symbolic link among its folders, or a held folder whose final path is not its spelling (a substituted or mapped drive
+    // letter, or a link replaced by a plain folder after the open followed it). 0 = held (the caller disposes hold after its open), 1 = refused (error names it; nothing held),
+    // 3 = FAILED (error; nothing held). An unreadable folder fails closed.
+    public static int HoldWay(string path, out SafeFileHandle hold, out string error) {
+        hold = null; error = null;
         string dir = Path.GetDirectoryName(path);
-        if (string.IsNullOrEmpty(dir)) { return null; }
-        SafeFileHandle d = CreateFileW(dir, 0x80u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
-        if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); throw new Win32Exception(code, "cannot open the folder of '" + path + "'"); }
-        string fin;
-        try { fin = FinalPath(d, dir); } finally { d.Dispose(); }
-        string lex = LongPath(dir);
-        if (!string.Equals(fin.TrimEnd('\\'), lex.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) { return "'" + path + "' is reached through a link (a junction, symbolic link or substituted drive on its way: its folder's final path is '" + fin + "'), which a later write by name could follow elsewhere"; }
-        return null;
+        if (string.IsNullOrEmpty(dir)) { error = "'" + path + "' is not a file in a folder"; return 3; }
+        SafeFileHandle d = CreateFileW(dir, 0x1u, 3u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
+        if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); error = new Win32Exception(code, "cannot hold the folder of '" + path + "'").Message; return 3; }
+        try {
+            string link = LinkOnTheWay(path);
+            if (link != null) { d.Dispose(); error = "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; return 1; }
+            string fin = FinalPath(d, dir);
+            string lex = LongPath(dir);
+            if (!string.Equals(fin.TrimEnd('\\'), lex.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) { d.Dispose(); error = "'" + path + "' is reached through a link (a junction, symbolic link or substituted drive on its way: its folder's final path is '" + fin + "'), which a later write by name could follow elsewhere"; return 1; }
+            hold = d;
+            return 0;
+        } catch (Exception e) { d.Dispose(); error = e.Message; return 3; }
     }
     // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A1): a transcript the chain (or the baseline) writes BY NAME was admitted UNPINNED when PinChecked refused a link on
     // the way (a junctioned -RunDir), so a leaf replaced by a link after the kind check was opened through. The name is now pinned at its folder's FINAL path (every junction,
@@ -257,6 +283,10 @@ public static class VenueLegSpecNative {
     // deleted, renamed or replaced while held, and a link AT the leaf is refused) and the folders above it (a folder with an open file under it cannot be renamed or deleted).
     // The caller opens and writes pinnedPath, never the spelled name, so a junction re-pointed after the pin is never followed. 0 pinned, 1 refused, 3 FAILED (as PinChecked).
     public static int PinFinal(string path, string[] specKeys, out SafeFileHandle pin, out string pinnedPath, out string error) {
+        return PinFinalBy(path, specKeys, long.MaxValue, long.MaxValue, out pin, out pinnedPath, out error);
+    }
+    // r4 (adversary r4 pass 6 A2): PinFinal with a grant (as PinCheckedBy). A folder lookup that answers after the grant creates nothing: 4.
+    public static int PinFinalBy(string path, string[] specKeys, long notAfterQpc, long notAfterUtcTicks, out SafeFileHandle pin, out string pinnedPath, out string error) {
         pin = null; pinnedPath = null; error = null;
         string full, dir, leaf;
         try { full = Path.GetFullPath(path); dir = Path.GetDirectoryName(full); leaf = Path.GetFileName(full); } catch (Exception e) { error = e.Message; return 3; }
@@ -267,7 +297,7 @@ public static class VenueLegSpecNative {
         if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); error = new Win32Exception(code, "cannot open the folder of '" + path + "'").Message; return 3; }
         try { finalDir = FinalPath(d, dir); } catch (Exception e) { error = e.Message; return 3; } finally { d.Dispose(); }
         string target = Path.Combine(finalDir, leaf);
-        int rc = PinChecked(target, specKeys, out pin, out error);
+        int rc = PinCheckedBy(target, specKeys, notAfterQpc, notAfterUtcTicks, out pin, out error);
         if (rc == 0) { pinnedPath = target; }
         return rc;
     }

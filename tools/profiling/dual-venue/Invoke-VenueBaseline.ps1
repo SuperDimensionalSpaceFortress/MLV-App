@@ -385,10 +385,14 @@ function Invoke-BoundedChain([string]$Backend) {
     # r3 (r2 pass 5 A1 sibling): a name that was not pinned was written BY NAME (the base write), so a leaf replaced by a link between the kind check and the write was
     # written through. The pin is taken at the folder's FINAL path (VenueLegSpecPreflight.psm1 PinFinal: a junctioned -RunDir is pinned too) and only the PINNED path is
     # written; a name that cannot be pinned costs the copy (REFUSED, kind=unpinned when it is still absent or a regular file), never an unpinned write.
+    # r4 (adversary r4 pass 6 A2 sibling): the worker's native pin carries the copy's grant (taken here, before the worker starts, so it ends no later than Invoke-Bounded's
+    # own 30 s): a folder lookup that answers after the wait gave up creates nothing (rc 4, REFUSED, so it costs only the copy)
+    $copyQpcEnd = [Diagnostics.Stopwatch]::GetTimestamp() + 30 * [Diagnostics.Stopwatch]::Frequency
+    $copyUtcEnd = [DateTime]::UtcNow.AddSeconds(30).Ticks
     $tw = Invoke-Bounded {
-        param([string]$P, [string]$Text)
+        param([string]$P, [string]$Text, [long]$QpcEnd, [long]$UtcEnd)
         $h = $null; $pp = $null; $e = $null
-        $rc = [VenueLegSpecNative]::PinFinal($P, [string[]]@(), [ref]$h, [ref]$pp, [ref]$e)
+        $rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd, [ref]$h, [ref]$pp, [ref]$e)
         try {
             if ($rc -ne 0 -or -not $pp) {
                 $a = try { [IO.File]::GetAttributes($P) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
@@ -398,7 +402,7 @@ function Invoke-BoundedChain([string]$Backend) {
             [IO.File]::WriteAllText($pp, $Text)
             'WRITTEN'
         } catch { "FAILED $($_.Exception.Message)" } finally { if ($h) { $h.Dispose() } }
-    } @($tPath, $tText) 30
+    } @($tPath, $tText, $copyQpcEnd, $copyUtcEnd) 30
     if (-not $tw.ok -or [string]$tw.value -cne 'WRITTEN') {
         $why = $(if ($tw.ok) { [string]$tw.value } else { [string]$tw.error })
         try { [Console]::Error.WriteLine("chain transcript write failed for ${Backend}: $($why -replace '\s+', ' ')") } catch { }
