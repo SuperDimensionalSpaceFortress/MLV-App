@@ -356,10 +356,13 @@ $transcriptKindScript = {
     # one 'path=<p> kind=directory|link|device|unreadable' line per name that is neither absent nor a regular file
     # r3 (r2 pass 5 A2): $G is the caller's grant (synchronized: t0 = the Stopwatch timestamp the grant started at, bound = its seconds, stop = the caller gave up). No lookup
     # starts at or after -DeadlineUtc (UTC), past the grant by the MONOTONIC clock, or once the caller stopped waiting, so a worker never spends time outside its grant.
+    # r5 (adversary pass 8 A3): the LAST line is '#KIND_READ_COMPLETE' only when every name was read; a worker its grant or the deadline cut prints none, so an empty answer
+    # never stands for "every name checked" (the caller reads a missing marker as unanswered, whatever its own clock says)
     param([string[]]$Paths, [long]$NotAfterTicks = 0, [hashtable]$G = $null)
+    $cut = $false
     foreach ($p in $Paths) {
-        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { break }   # r2 pass 4 A6: no lookup starts at or after -DeadlineUtc (the caller reads DEADLINE)
-        if ($null -ne $G -and ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound)) { break }
+        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $cut = $true; break }   # r2 pass 4 A6: no lookup starts at or after -DeadlineUtc (the caller reads DEADLINE)
+        if ($null -ne $G -and ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound)) { $cut = $true; break }
         $k = ''
         try {
             $a = [IO.File]::GetAttributes($p)
@@ -367,6 +370,7 @@ $transcriptKindScript = {
         } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { } catch { $k = 'unreadable' }
         if ($k) { "path=$p kind=$k" }
     }
+    if (-not $cut) { '#KIND_READ_COMPLETE' }
 }
 function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) {
     # r1 adversary A7: the kinds are read on a worker (the worker is abandoned, never joined: a stalled -RunDir share cannot hold the chain past its deadline).
@@ -392,7 +396,10 @@ function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) 
     if ($state -cne 'OK') { $ps.Dispose(); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
     $r = [string[]]@($ps.EndInvoke($h) | ForEach-Object { [string]$_ })
     $ps.Dispose()
-    [pscustomobject]@{ state = 'OK'; lines = $r }
+    # r5 (adversary pass 8 A3): the worker's grant clock and this caller's stopwatch start apart, so the caller's OK alone does not prove the worker read every name: an answer
+    # without the completion marker is an unanswered read (the deadline's or the cap's, by the same rule), never an empty OK
+    if (@($r)[-1] -cne '#KIND_READ_COMPLETE') { return [pscustomobject]@{ state = (Get-TranscriptAnswerStateNow $bound $CapSec $false $sw.Elapsed.TotalSeconds); lines = [string[]]@() } }
+    [pscustomobject]@{ state = 'OK'; lines = [string[]]@($r | Where-Object { $_ -cne '#KIND_READ_COMPLETE' }) }
 }
 function Get-TranscriptKindAnswerState([double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec, [datetime]$NowUtc, [datetime]$DeadlineUtc) {
     # r2 (r1 pass 3 A4): the one rule for a kind answer, pure (the sweep test drives it with a fake clock). A bound <= 0 started no worker; an answer counts only when it came

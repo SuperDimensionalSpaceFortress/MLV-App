@@ -1117,7 +1117,34 @@ class VenueChainRunnerTests(unittest.TestCase):
             f"$p2 = (& $sb['transcriptPinScript'] '{target}' $far $stopped).rc; $e2 = Test-Path -LiteralPath '{target}'; "
             f"$p3 = & $sb['transcriptPinScript'] '{target}' $far $fresh; $e3 = Test-Path -LiteralPath '{target}'; if ($p3.pin) {{ $p3.pin.Dispose() }}; "
             "\"k1=$k1 k2=$k2 p1=$p1 e1=$e1 p2=$p2 e2=$e2 p3=$($p3.rc) e3=$e3\"")
-        self.assertEqual(out.splitlines()[-1], "k1=0 k2=1 p1=4 e1=False p2=4 e2=False p3=0 e3=True", out)
+        # (r5, pass 8 A3: the fresh grant's answer is its one refusal line plus the '#KIND_READ_COMPLETE' marker; the cut grant prints neither)
+        self.assertEqual(out.splitlines()[-1], "k1=0 k2=2 p1=4 e1=False p2=4 e2=False p3=0 e3=True", out)
+
+    def test_tdr5_p8_a3_a_kind_answer_without_its_completion_marker_is_never_an_empty_ok(self) -> None:
+        """r5 (adversary pass 8 on e25ce2c2, A3): the worker's grant clock (g.t0) and the caller's stopwatch start apart, so a caller suspended between them accepted the EMPTY
+        answer of a worker its grant had already cut (no name read) as OK: no refusal, and the preflight let a directory at gate.log through. The worker now ends a complete read
+        with '#KIND_READ_COMPLETE' and the caller reads an answer without it as unanswered (here the cap's TIMEOUT, which the callers refuse as kind=unanswered). The real
+        worker on an absent name is the control (OK, no line)."""
+        d = self.case / "tdr5-a3"
+        d.mkdir(parents=True)
+        (d / "gate.log").mkdir()
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "foreach ($f in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($x.Name -like 'Get-Transcript*' -or $x.Name -like 'Wait-Transcript*') }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }; "
+            "$a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$transcriptKindScript' }, $true); "
+            "$real = [scriptblock]::Create($a.Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}')); "
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) }; "
+            f"$cut = Get-TranscriptRefusalsWithin ([string[]]@('{d / 'gate.log'}')) 30.0; "
+            "$transcriptKindScript = $real; "
+            f"$seen = Get-TranscriptRefusalsWithin ([string[]]@('{d / 'gate.log'}')) 30.0; "
+            f"$ok = Get-TranscriptRefusalsWithin ([string[]]@('{d / 'absent.txt'}')) 30.0; "
+            "\"cut=$($cut.state)/$(@($cut.lines).Count) seen=$($seen.state)/$(@($seen.lines) -join '|') ok=$($ok.state)/$(@($ok.lines).Count)\"")
+        last = out.splitlines()[-1]
+        self.assertTrue(last.startswith("cut=TIMEOUT/0 "), "old: cut=OK/0, an unread name passed as checked\n" + out)
+        self.assertIn(f"seen=OK/path={d / 'gate.log'} kind=directory ", last, out)
+        self.assertTrue(last.endswith(" ok=OK/0"), out)
 
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
