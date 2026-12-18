@@ -5450,13 +5450,14 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             expr = "(Get-Command Get-Date)"
             for _ in range(size):
                 expr = f"((Get-Command Get-Date) -and {expr})"
-            body = (f"if ({expr}) {{}}\n" if size else "") + "$x = 1\n$mm = 'a'\n$null = $x.$mm\n"
+            # A member name the scan cannot fold makes the receiver test read the tree's carriers (Test-TreeNamesSessionCarrier).
+            body = (f"if ({expr}) {{}}\n" if size else "") + "$x = 1\n$null = $x.($args[0])\n"
             (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
             return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
 
         def member_chain(run_dir, size):
             (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
-            body = "$x = 1\n$mm = 'a'\n$null = $x" + ".$mm" * max(size, 1) + "\n"
+            body = "$x = 1\n$null = $x" + ".($args[0])" * max(size, 1) + "\n"
             (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
             return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
 

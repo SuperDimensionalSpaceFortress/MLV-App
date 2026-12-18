@@ -269,7 +269,10 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                textChars = 0L
                                # r16 (sol r15 pass 3 A2 = pass 4 A2, pass 4 A7): module text characters the splice definer index reads
                                # (Get-ModuleDefinitionIndex) and caller entries the splice inventory checks.
-                               spliceLookupWork = 0L }
+                               spliceLookupWork = 0L
+                               # r17 (sol r17 pass 1 A2): nodes an upward or receiver walk reads (the engine-flow, S2, carrier-flow and
+                               # member-receiver walks), each answered from a per-node memo.
+                               flowWalkWork = 0L }
 $script:childPositions = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
 function Get-ChildPosition($List, $Node) {
@@ -1940,10 +1943,18 @@ function Test-SessionCarrierCommand($Command) {
     # a dynamic module named Microsoft.PowerShell.Core (sol r12c S-08) or a function's [Alias('Get-Command')] attribute (fable r12c)
     # runs a replacement that hands back a FunctionInfo, whose .Module reaches its session state. No tracked probe needs the exception.
     if (@($names | Where-Object { @('import-module', 'ipmo') -notcontains $_ }).Count -gt 0) { return $true }
+    return (Test-ImportModuleMayEmit $Command)
+}
+
+function Test-ImportModuleMayEmit($Command) {
     # r16 (sol r16 pass 1 A4): a -PassThru whose explicit value the binder converts to false (`-PassThru:$false`, `-Pas:0`,
     # `-PassThru:([int]0)`) emits no module (Test-SwitchValueProvenFalse); `-PassThru:$null` is read as present by the binder and still is one.
+    # r17 (sol r17 pass 1 A1): -AsCustomObject emits the module's custom object whatever -PassThru says (its script methods reach the
+    # module), so Import-Module may emit when EITHER switch is present (any prefix of two or more letters) and not proven false, or a splat
+    # may hold one. Pinned against the binder by test_r17_a1_import_module_output_agrees_with_the_binder.
     return (@($Command.CommandElements | Where-Object {
-        ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName.Length -ge 2 -and 'passthru'.StartsWith($_.ParameterName.ToLowerInvariant()) -and
+        ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName.Length -ge 2 -and
+         ('passthru'.StartsWith($_.ParameterName.ToLowerInvariant()) -or 'ascustomobject'.StartsWith($_.ParameterName.ToLowerInvariant())) -and
          -not ($null -ne $_.Argument -and (Test-SwitchValueProvenFalse $_.Argument))) -or
         ($_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted) }).Count -gt 0)
 }
@@ -2068,11 +2079,48 @@ function Test-CarrierValueFlowsOn($Command) {
     if ($pipe -isnot [System.Management.Automation.Language.PipelineAst]) { return $true }
     if ((Get-ChildPosition $pipe.PipelineElements $Command) -lt $pipe.PipelineElements.Count - 1) { return $true }
     if ($pipe.Parent -is [System.Management.Automation.Language.StatementBlockAst] -or $pipe.Parent -is [System.Management.Automation.Language.NamedBlockAst]) { return $true }
-    for ($p = $pipe.Parent; $null -ne $p; $p = $p.Parent) {
-        if ($p -is [System.Management.Automation.Language.ForEachStatementAst] -and $Command.Extent.StartOffset -ge $p.Condition.Extent.StartOffset -and $Command.Extent.EndOffset -le $p.Condition.Extent.EndOffset) { return $true }
-        if ($p -is [System.Management.Automation.Language.StatementAst] -and $p -isnot [System.Management.Automation.Language.PipelineBaseAst] -and $p -isnot [System.Management.Automation.Language.CommandBaseAst]) { break }
+    # r17 (sol r17 pass 1 A2 sibling): the walk stopped at the nearest statement that is not a pipeline or a command (a foreach among them),
+    # so that statement is read from a per-node memo (Get-FlowStatementAncestor): n nested carriers cost n, not one walk per carrier.
+    $p = Get-FlowStatementAncestor $pipe.Parent
+    return ($p -is [System.Management.Automation.Language.ForEachStatementAst] -and $Command.Extent.StartOffset -ge $p.Condition.Extent.StartOffset -and
+            $Command.Extent.EndOffset -le $p.Condition.Extent.EndOffset)
+}
+
+$script:flowStatementAncestors = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-FlowStatementAncestor($Start) {
+    # r17: the nearest ancestor-or-self of $Start that is a statement other than a pipeline or a command ($null past the tree top). Every
+    # node a walk passes is memoized with the answer, so a later walk from any of them stops there.
+    $visited = [System.Collections.Generic.List[object]]::new()
+    $found = $null
+    for ($p = $Start; $null -ne $p; $p = $p.Parent) {
+        $script:scanCost.flowWalkWork++
+        $known = $null
+        if ($script:flowStatementAncestors.TryGetValue($p, [ref]$known)) { $found = $known; break }
+        $visited.Add($p)
+        if ($p -is [System.Management.Automation.Language.StatementAst] -and $p -isnot [System.Management.Automation.Language.PipelineBaseAst] -and $p -isnot [System.Management.Automation.Language.CommandBaseAst]) { $found = $p; break }
     }
-    return $false
+    foreach ($v in $visited) { $script:flowStatementAncestors[$v] = $found }
+    return $found
+}
+
+$script:memberReceiverRoots = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-MemberReceiverRoot($Start) {
+    # r17 (sol r17 pass 1 A2 sibling): the receiver a member / index chain starts at, memoized per chain node, so n unfoldable members of one
+    # chain cost n, not the n(n+1)/2 links one walk per member read.
+    $visited = [System.Collections.Generic.List[object]]::new()
+    $node = $Start
+    while ($true) {
+        $script:scanCost.flowWalkWork++
+        $known = $null
+        if ($script:memberReceiverRoots.TryGetValue($node, [ref]$known)) { $node = $known; break }
+        if ($node -is [System.Management.Automation.Language.MemberExpressionAst]) { $visited.Add($node); $node = $node.Expression; continue }
+        if ($node -is [System.Management.Automation.Language.IndexExpressionAst]) { $visited.Add($node); $node = $node.Target; continue }
+        break
+    }
+    foreach ($v in $visited) { $script:memberReceiverRoots[$v] = $node }
+    return $node
 }
 
 function Test-MemberReceiverMayBeSession($Member, $Root) {
@@ -2084,12 +2132,7 @@ function Test-MemberReceiverMayBeSession($Member, $Root) {
     # r11 adversary pass 2 (A1): in a tree that names a session root anywhere, a foreach variable, a multi-target assignment or a
     # function's result can carry it to any receiver (`foreach ($s in @($PSCmdlet)) { $s.$m... }`), so every receiver counts there.
     if (Test-TreeNamesSessionCarrier $Root) { return $true }
-    $node = $Member.Expression
-    while ($true) {
-        if ($node -is [System.Management.Automation.Language.MemberExpressionAst]) { $node = $node.Expression; continue }
-        if ($node -is [System.Management.Automation.Language.IndexExpressionAst]) { $node = $node.Target; continue }
-        break
-    }
+    $node = Get-MemberReceiverRoot $Member.Expression
     if ($node -isnot [System.Management.Automation.Language.VariableExpressionAst] -or $node.Splatted) { return $true }
     $user = $node.VariablePath.UserPath
     if ($user -match '^(?i:variable):') { return $true }
@@ -4123,8 +4166,25 @@ function Test-EngineS2($Node, $Root) {
     # Memoized per tree (r1 adversary A5): one walk however many ${function:X} reads the file holds.
     $defined = Get-DefinedFunctionNameSet $Root
     if (-not $defined.Contains((Get-BareCommandName (Get-ProviderLeaf $Matches[1])))) { return $false }
-    $node = $Node
+    # r17 (sol r17 pass 1 A2 sibling): the walk from a node depends only on the node and the tree (the recipient is read from the command the
+    # walk reaches), so every node it passes is memoized per tree and n nested ${function:X} reads cost n links, not n(n+1)/2.
+    if (-not $script:engineS2Memo.ContainsKey($Root)) { $script:engineS2Memo[$Root] = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
+    $memo = $script:engineS2Memo[$Root]
+    $visited = [System.Collections.Generic.List[object]]::new()
+    $verdict = [bool](Test-EngineS2Walk $Node $Root $defined $memo $visited)
+    foreach ($v in $visited) { $memo[$v] = $verdict }
+    return $verdict
+}
+$script:engineS2Memo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Test-EngineS2Walk($Start, $Root, $defined, $Memo, $Visited) {
+    # Test-EngineS2's walk from $Start (r17: each node it passes is added to $Visited, and a node already in $Memo answers for the rest).
+    $node = $Start
     while ($true) {
+        $script:scanCost.flowWalkWork++
+        $known = $null
+        if ($Memo.TryGetValue($node, [ref]$known)) { return [bool]$known }
+        $Visited.Add($node)
         $parent = $node.Parent
         if ($parent -is [System.Management.Automation.Language.ParenExpressionAst] -or $parent -is [System.Management.Automation.Language.ArrayLiteralAst] -or
             $parent -is [System.Management.Automation.Language.SubExpressionAst] -or $parent -is [System.Management.Automation.Language.ArrayExpressionAst]) { $node = $parent; continue }
@@ -4179,8 +4239,29 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
     # r16 (sol r15 pass 4 A4): only a redirection of the Output (or All) stream moves the value (Test-RedirectionMovesOutput); `2>$null`
     # and `2>&1` leave it where it was, so `$null = Get-Command Get-Date 2>$null` is still the S1 discard.
     if ($Node -is [System.Management.Automation.Language.CommandAst] -and (Test-RedirectionMovesOutput $Node.Redirections)) { return 'a redirection' }
-    $node = $Node
+    # r17 (sol r17 pass 1 A2): the walk from a node depends only on the node, the tree and -Read, so every node a walk passes is memoized with
+    # its answer (per tree and per -Read) and a later walk stops at the first memoized node: n nested carriers cost n links, not n(n+1)/2.
+    if (-not $script:engineFlowMemo.ContainsKey($Root)) {
+        $script:engineFlowMemo[$Root] = @{
+            read  = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+            value = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
+    }
+    $memo = $script:engineFlowMemo[$Root][$(if ($Read) { 'read' } else { 'value' })]
+    $visited = [System.Collections.Generic.List[object]]::new()
+    $shape = Get-EngineFlowWalk $Node $Root $Read.IsPresent $memo $visited
+    foreach ($v in $visited) { $memo[$v] = $shape }
+    return $shape
+}
+$script:engineFlowMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
+    # Get-EngineFlow's walk from $Start (r17: each node it passes is added to $Visited, and a node already in $Memo answers for the rest).
+    $node = $Start
     while ($true) {
+        $script:scanCost.flowWalkWork++
+        $known = $null
+        if ($Memo.TryGetValue($node, [ref]$known)) { return $known }
+        $Visited.Add($node)
         $parent = $node.Parent
         if ($null -eq $parent) { return 'the output of the script' }
         if ($parent -is [System.Management.Automation.Language.MemberExpressionAst] -and [object]::ReferenceEquals($parent.Expression, $node)) {
