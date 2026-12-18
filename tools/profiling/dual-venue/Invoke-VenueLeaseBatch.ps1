@@ -360,7 +360,8 @@ $script:guardDelaySeam = $null; $script:lastGuardSeam = $null
 if ($GuardReadDelay) {
     # r4 adversary A3: [0-9], not \d, which also matches non-ASCII decimal digits that [int] then throws on. r5: rundir delays every read of -RunDir itself, in that guard and after it
     # x<n>: only the first n reads of that kind stall (a read that was slow once, then answered); $null left means every one. Not for rundir, whose main-thread reads do not share the count
-    if ($GuardReadDelay -cnotmatch '^(claim|open):(?!rundir=[0-9]+x)(existence|identity|spec|rundir)=([0-9]{1,4})(?:x([0-9]{1,2}))?\z') { Stop-Usage "-GuardReadDelay '$GuardReadDelay' is not <claim|open>:<existence|identity|spec|rundir>=<sec>[x<n>]" }
+    # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2: 'sheet' is the post-plan sheet/strip copy-folder check's guard, before any claim)
+    if ($GuardReadDelay -cnotmatch '^(claim|open|sheet):(?!rundir=[0-9]+x)(existence|identity|spec|rundir)=([0-9]{1,4})(?:x([0-9]{1,2}))?\z') { Stop-Usage "-GuardReadDelay '$GuardReadDelay' is not <claim|open|sheet>:<existence|identity|spec|rundir>=<sec>[x<n>]" }
     $script:guardDelaySeam = [pscustomobject]@{ guard = $Matches[1]; read = $Matches[2]; ms = [int]$Matches[3] * 1000; left = $(if ($Matches[4]) { [hashtable]::Synchronized(@{ n = [int]$Matches[4] }) } else { $null }) }
 }
 $cooldownExplicit = $PSBoundParameters.ContainsKey('LeaseCooldownSec'); $budgetExplicit = $PSBoundParameters.ContainsKey('LeaseBudgetSec')
@@ -1057,6 +1058,10 @@ $script:ClaimRetryRequestMaxSec = 600
 $script:ClaimRetryGuardGraceSec = 0.5
 # the least of that last second kept for the refusal's own print after the release (Invoke-ClaimRetryRelease waits the reserve at most, and never into this)
 $script:ClaimRetryRefusalTailSec = 0.25
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (r1 adversary pass 3 A1): the post-plan sheet/strip copy-folder check's bound: the room before -DeadlineUtc less this reserve (the typed
+# refusal's own end, as the export-budget preflight keeps 2 s) and less Invoke-InputGuard's 0.5 s grace, under this cap (the preflight child's own 120 s)
+$script:SheetZoneCheckReserveSec = 2
+$script:SheetZoneCheckMaxSec = 120
 # r6: the retry's claim request on its worker (Invoke-ClaimRetryRequest; r7 moved the literal here, its one writer). The hand-off is decided once, under the lock: given up on first, or
 # granted at or after the deadline, the worker releases its own grant.
 $script:ClaimRetryRequestWorker = {
@@ -1110,7 +1115,8 @@ function Invoke-InputGuard {
         stagedBuildProbe = $stagedBuildProbe; artifactProbe = $artifactProbe; RunDir = $RunDir; Venue = $Venue; ClaimDir = $ClaimDir; here = $here; ClaimDirPath = $script:ClaimDirPath
         RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
         SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
-        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns }
+        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns
+        SheetZonesOnly = [bool]$script:SheetZonesOnly }   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2: the post-plan copy-folder check runs here too, its two zones alone)
     $ps = $null; $abandoned = $false
     try {
         $iss = [initialsessionstate]::CreateDefault()
@@ -1944,21 +1950,19 @@ if ($script:DefaultStripDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $s
 # (r1 adversary A2: the scalar and -LegPlan forms re-run only the LOCATION check the preflight ran on each input, against the two sheet/strip zones alone, typed as the preflight types
 # it: never Get-InputOutputRefusal's content re-read, which hashed a plan's staged artifacts a second time with no regard for -DeadlineUtc)
 if (-not $LegSet -and ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $script:DefaultStripDirOutputLeafPatterns.Count -gt 0)) {
+    # r2 (r1 adversary pass 3 A1, A3): the check runs on the claim guard's own bounded worker (Invoke-InputGuard: Get-InputOutputRefusal, locations only, contentOff), so a copy-zone
+    # listing that stalls is given up on inside the room left before -DeadlineUtc (less $script:SheetZoneCheckReserveSec for the typed refusal, under a 120 s cap) and refused as
+    # SHARE_UNREACHABLE, never waited for; and an input that did not open while it was listed (a save-as-rename's moment) is asked again, at most three times, as that guard asks,
+    # never refused INPUT_UNREADABLE on the first miss. Under $script:GuardReadMinSec of room no listing starts: OUTPUT_ZONE_UNRESOLVED at once.
+    $sheetZoneRoom = [Math]::Min([double]$script:SheetZoneCheckMaxSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:SheetZoneCheckReserveSec - $script:ClaimRetryGuardGraceSec)
+    if ($sheetZoneRoom -lt $script:GuardReadMinSec) {
+        Stop-InputIsOutput ([pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
+            why = "the inputs could not be checked against the sheet/strip copy folders: $([Math]::Round([Math]::Max(0.0, $sheetZoneRoom), 2)) s were left before -DeadlineUtc (less $($script:SheetZoneCheckReserveSec) s), under the $($script:GuardReadMinSec) s a listing starts with; nothing was claimed" })
+    }
     $script:SheetZonesOnly = $true
-    try {
-        foreach ($g in $script:guardedInputs) {
-            $outputRefusal = Get-RunDirOutputRefusal $g.path
-            if (-not $outputRefusal) { continue }
-            $alias = $(if ($g.kind -ceq 'plan') { 'LEG_PLAN_IS_RUN_OUTPUT' } elseif ($g.kind -ceq 'build') { 'BUILD_MANIFEST_IS_RUN_OUTPUT' } else { 'LEG_SPEC_IS_RUN_OUTPUT' })
-            $label = $(if ($g.kind -ceq 'plan') { 'the plan file' } elseif ($g.kind -ceq 'build') { 'the staged build manifest' } else { 'the leg spec' })
-            # (r1 adversary pass 2 A2: an input that no longer opens is no alias: it keeps its unresolved type, INPUT_VANISHED or INPUT_UNREADABLE, as the claim guard types it)
-            if ($script:refusalInputUnopened) {
-                $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build'); if (-not $code) { $code = 'INPUT_UNREADABLE' }
-                Stop-InputIsOutput ([pscustomobject]@{ kind = 'unresolved'; input = $g.kind; item = $g.item; code = $code; path = $g.path; why = "$label '$($g.path)' $(if ($code -ceq 'INPUT_VANISHED') { 'is gone (nothing at that name any more)' } else { 'can no longer be opened as a file' }) since it was accepted" })
-            }
-            if ($legPlanMode) { Stop-PlanRefused (Get-OutputRefusalCode $alias) $g.item "$label $outputRefusal" } else { Stop-Usage "$(Get-OutputRefusalCode $alias) $label $outputRefusal" }
-        }
-    } finally { $script:SheetZonesOnly = $false }
+    $script:guardBudget = New-GuardBudget $sheetZoneRoom "the sheet/strip copy-folder check ($([Math]::Round($sheetZoneRoom, 1)) s, the room before -DeadlineUtc less $($script:SheetZoneCheckReserveSec) s, under a $($script:SheetZoneCheckMaxSec) s cap)" 'SHARE_UNREACHABLE' $true 'sheet' $true
+    try { $sheetZoneHit = Invoke-InputGuard } finally { $script:guardBudget = $null; $script:SheetZonesOnly = $false }
+    if ($sheetZoneHit) { Stop-InputIsOutput $sheetZoneHit }
 }
 if ($LegSet) { $hit = Get-InputOutputRefusal; if ($hit) { Stop-InputIsOutput $hit } }
 # r5 (sol r4 B1, key3 H-B): -RunDir's physical path and file identity as the preflight found them, read ONCE here, before any claim. A guard that gave up on a location read

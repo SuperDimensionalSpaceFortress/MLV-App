@@ -9388,6 +9388,72 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 calls = artifact_calls.read_text(encoding="utf-8").split() if artifact_calls.exists() else []
                 self.assertEqual(calls, ["before-open", "before-open", "open"], r.stdout + r.stderr)
 
+    def test_vcsse1_r2_a1_a_stalled_post_plan_copy_folder_check_ends_before_the_deadline(self) -> None:
+        """r1 adversary pass 3 A1 (introduced): the post-plan copy-folder check listed the folders on the main thread with no bound, so a listing that stalled returned past
+        -DeadlineUtc. It runs on the guard worker now, bounded by the room before -DeadlineUtc: a 40 s stall ('sheet:identity=40') ends in the typed refusal before it."""
+        self._fresh_run_dir()
+        base = self.case / "vcsse1-r2-a1" / ".claude-state" / "dv"
+        shutil.rmtree(base.parent.parent, ignore_errors=True)
+        (base / "sheets").mkdir(parents=True)
+        deadline_sec = 30
+        t0 = time.monotonic()
+        r = self.run_plan(self.write_plan([self.item(self.specs[0], "A", self.commit_a)]), "-SheetCopyDir", str(base / "sheets"), "-GuardReadDelay", "sheet:identity=40",
+                          "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=deadline_sec)))
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, r"reason=(SHARE_UNREACHABLE|OUTPUT_ZONE_UNRESOLVED) ", r.stderr)
+        self.assertIn("sheet/strip copy", r.stderr)
+        self.assertLess(took, deadline_sec + 1.0, f"the run ended {took:.1f} s after its start, past -DeadlineUtc ({deadline_sec} s): the stalled check was waited for")
+        self.assertEqual(self.leg_calls(), [])
+
+    def test_vcsse1_r2_a1_timing_sweep_the_check_budget_ends_before_the_deadline_for_every_room(self) -> None:
+        """TIMING_SWEEP (r1 adversary pass 3 A1): the copy-folder check's budget, lifted from the runner and evaluated on a fake clock for every room before -DeadlineUtc from
+        -5 s to 200 s in 0.25 s steps: no listing starts under $script:GuardReadMinSec of budget; otherwise the worker's longest wait (budget + Invoke-InputGuard's 0.5 s
+        grace) ends at least the reserve before the deadline and never exceeds the 120 s cap plus that grace, whatever the stall (a stall longer than the wait is given up on)."""
+        rooms = [x / 4 for x in range(-20, 801)]
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($v in '$script:SheetZoneCheckReserveSec', '$script:SheetZoneCheckMaxSec', '$script:ClaimRetryGuardGraceSec', '$script:GuardReadMinSec') { $a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true); . ([scriptblock]::Create($a.Extent.Text)) }\n"
+                  "$line = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$sheetZoneRoom' }, $true).Extent.Text\n"
+                  "$now = [DateTime]::new(2026, 12, 18, 3, 0, 0, [DateTimeKind]::Utc)\n"
+                  "$out = foreach ($room in @(" + ",".join(str(x) for x in rooms) + ")) { $deadline = $now.AddSeconds($room); "
+                  "$sb = [scriptblock]::Create(($line -replace '\\[DateTime\\]::UtcNow', '$now')); . $sb; [pscustomobject]@{ room = $room; budget = $sheetZoneRoom } }\n"
+                  "@{ min = $script:GuardReadMinSec; reserve = $script:SheetZoneCheckReserveSec; cap = $script:SheetZoneCheckMaxSec; grace = $script:ClaimRetryGuardGraceSec; rows = @($out) } | ConvertTo-Json -Compress -Depth 4\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got["rows"]), len(rooms))
+        for row in got["rows"]:
+            room, budget = row["room"], row["budget"]
+            if budget < got["min"]:
+                continue   # no listing starts: the typed refusal at once
+            wait = budget + got["grace"]
+            self.assertLessEqual(wait, room - got["reserve"] + 1e-9, row)
+            self.assertLessEqual(budget, got["cap"], row)
+
+    def test_vcsse1_r2_a3_an_input_renamed_aside_only_while_it_is_listed_is_asked_again(self) -> None:
+        """r1 adversary pass 3 A3 (introduced): an input that did not open during the copy-folder listing (renamed aside, then restored) was refused INPUT_UNREADABLE at once,
+        because Get-InputUnresolvedCode answered '' for the restored file. The check now runs Get-InputOutputRefusal, which asks again (three times) and passes such an input."""
+        block = RUNNER.read_text(encoding="utf-8").split("# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the sheet/strip names this plan's legs can write", 1)[1].split("if ($LegSet) { $hit = Get-InputOutputRefusal", 1)[0]
+        self.assertIn("Invoke-InputGuard", block, "the post-plan check runs on the guard worker")
+        self.assertNotIn("Get-RunDirOutputRefusal", block, "no one-shot listing of its own")
+        tmp = tempfile.TemporaryDirectory(prefix="vcsse1-r2-a3-")
+        self.addCleanup(tmp.cleanup)
+        spec = Path(tmp.name) / "spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        calls = Path(tmp.name) / "calls.txt"
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Get-InputOutputRefusal' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+                  "function Set-GuardProgress { }; function Wait-GuardReadSeam { }; function Test-NothingAtName { $false }; function Get-InputContentRefusal { $null }\n"
+                  "$script:n = 0\n"
+                  f"function Get-RunDirOutputRefusal([string]$p) {{ $script:n++; [IO.File]::AppendAllText('{psq(calls)}', 'list '); if ($script:n -eq 1) {{ $script:refusalInputUnopened = $true; $script:refusalOutputUnresolved = $false; return 'cannot be resolved' }}; $script:refusalInputUnopened = $false; '' }}\n"
+                  "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }\n"
+                  f"$script:guardProgress = $null; $script:guardBudget = $null; $script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}' }})\n"
+                  "$h = Get-InputOutputRefusal; if ($null -eq $h) { 'NONE' } else { 'HIT ' + $h.kind + ' ' + $h.code }\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip().splitlines()[-1], "NONE", r.stdout + r.stderr)
+        self.assertEqual(calls.read_text(encoding="utf-8").split(), ["list", "list"], "the listing was asked again once the input opened")
+
     # r5 ITEM 2 (sol r4 B1; key3 r4 H-B): once Invoke-InputGuard gave up on a location read (locationUnknown), Test-OpenOutputAlias re-resolved -RunDir (Get-PhysicalPath) and read
     # its identity on the main thread, unbounded, and the claim-time refusal probed batch.log: a -RunDir that stopped answering (a UNC share, a junction whose target went away) then
     # held the run before the typed refusal and the lease close. '<guard>:rundir=<sec>' stalls every read of -RunDir in that guard and after it; GUARD_READ_DELAY_SEAM on stderr names

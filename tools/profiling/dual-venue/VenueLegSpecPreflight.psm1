@@ -711,7 +711,8 @@ function Get-VenueSheetStripLeafPattern {
     .SYNOPSIS
     VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the ONE leaf-name regex of the sheet and strip copies the planned legs CAN write into one folder, by the leg's own rules: the
     look sheet sheet-<legId>-<venue>-<backend>-<flavor>.png only on a look leg (legType 'look') and only when the folder is -SheetCopyDir (-SheetCopy); the visual strip
-    strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png only when the leg asks for its visual capture (a legType that is neither look nor export, and no
+    strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png (pre-<n> only for the self-heal pre-launches the spec asks for, Get-VenueSelfHealPreStripPattern; the
+    stamp only a real date and time, $script:VenueStripStampPattern) only when the leg asks for its visual capture (a legType that is neither look nor export, and no
     visualCapture false: the runner's Get-DvVisualCaptureRequest). legId is the spec's own (plus any id the caller plans under), matched WHOLE between the prefix and the
     venue, so one legId never claims another's names (fx never takes sheet-fx-extra-...). The venue chain and the lease batch both build their folder census from this.
     Fail closed (refuse, never widen): an entry whose spec text is missing or is not one JSON object keeps the broad '^(sheet|strip)-.+\.png\z' ('^strip-.+\.png\z'
@@ -740,6 +741,8 @@ function Get-VenueSheetStripLeafPattern {
         $optOut = ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value -and $null -ne $vrp -and -not [string]::IsNullOrWhiteSpace([string]$vrp.Value))
         # (r1 adversary pass 2 A5: a visual-capture pair the leg refuses -- a non-boolean, a reason with no opt-out, an opt-out with no reason -- keeps the rule conservative too)
         $vcOdd = ($null -ne $vcp -and $vcp.Value -isnot [bool]) -or ($null -ne $vrp -and -not $optOut) -or ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value -and -not $optOut)
+        # (r2, r1 adversary pass 3 A5: an export leg's shape refusal refuses either visual-capture field, so an export spec that carries one is a spec the leg refuses: conservative)
+        if ($lt -is [string] -and $lt -ceq 'export' -and ($null -ne $vcp -or $null -ne $vrp)) { $vcOdd = $true }
         $canSheet = $SheetCopy -and ($typeUnknown -or $vcOdd -or ($lt -is [string] -and $lt -ceq 'look'))
         $canStrip = $typeUnknown -or $vcOdd -or (([string]$lt -cnotin @('look', 'export')) -and -not $optOut)
         if (-not $canSheet -and -not $canStrip) { continue }
@@ -765,20 +768,53 @@ function Get-VenueSheetStripLeafPattern {
         }
         if ($canStrip) {
             # (r1 adversary pass 2 A3: the strip carries the first 8 characters of THIS leg's -SourceCommit, and a stamp the leg formats yyyyMMddHHmmss from the clock; an entry
-            # with no usable commit keeps any 8 hex. The pre-<n> part stays any number: the leg copies every self-heal pre-<n> folder the venue job publishes, which its spec
-            # does not bound.)
+            # with no usable commit keeps any 8 hex.)
             $cm = [string]$(if ($leg -is [System.Collections.IDictionary]) { $leg['commit'] } elseif ($leg.PSObject.Properties['commit']) { $leg.commit })
             $cmRx = $(if ($cm -match '^[0-9a-fA-F]{8}') { [regex]::Escape($cm.Substring(0, 8)) } else { '[0-9a-f]{8}' })
-            $stripAlts.Add($head + '(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $beRx + '-' + $cmRx)
+            $stripAlts.Add($head + (Get-VenueSelfHealPreStripPattern -Spec $j) + '(?:' + $venueAlt + ')-' + $beRx + '-' + $cmRx)
         }
     }
     $parts = @()
     if ($sheetAlts.Count -gt 0) { $parts += 'sheet-(?:' + ($sheetAlts -join '|') + ')' }
-    if ($stripAlts.Count -gt 0) { $parts += 'strip-(?:' + ($stripAlts -join '|') + ')-\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d' }
+    if ($stripAlts.Count -gt 0) { $parts += 'strip-(?:' + ($stripAlts -join '|') + ')-' + $script:VenueStripStampPattern }
     if ($parts.Count -eq 0) { return '' }
     '^(?:' + ($parts -join '|') + ')\.png\z'
 }
 
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (r1 adversary pass 3 A2): the strip's stamp is the leg's clock formatted yyyyMMddHHmmss, so only a real Gregorian date and time can be
+# one: each month's own last day, 29 February only in a leap year (every 4th year, not a century unless it divides by 400), and no year 0000 (DateTime has none). The
+# differential test checks this against Python's calendar for generated stamps (test_vcsse1_r2_a2_the_stamp_pattern_matches_exactly_the_real_dates).
+$script:VenueStripStampPattern = '(?:(?!0000)\d{4}(?:(?:0[13578]|1[02])(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)(?:0[1-9]|[12]\d|30)|02(?:0[1-9]|1\d|2[0-8]))' +
+    '|(?:\d\d(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)0229)(?:[01]\d|2[0-3])[0-5]\d[0-5]\d'
+
+function Get-VenueSelfHealPreStripPattern {
+    <#
+    .SYNOPSIS
+    VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (r1 adversary pass 3 A4): the optional 'pre-<n>-' part of a leg's strip name. The leg copies a strip for each self-heal\pre-<n>
+    the venue job publishes, and the job generator (bachelor\playback-attr-3-cuda-job.ps1) emits those pre-launches only for generatorArgs.automationSettingsDir plus
+    generatorArgs.gpuPreLaunches (n = 1 .. the entries after its comma split, at most 4). '' when the spec asks for none (no pre-<n> name is this leg's); 'pre-1' .. 'pre-N' when
+    it asks for N. Fail closed: a shape the generator refuses (generatorArgs not one object, an entry that is not a string or not <700|702|719|999>@<n>|none, more than 4, or
+    pre-launches with no settings folder) keeps any number, as a leg the generator refuses counts as able to write.
+    #>
+    param([Parameter(Mandatory)][AllowNull()]$Spec)
+    $any = '(?:pre-\d+-)?'
+    if ($Spec -isnot [System.Management.Automation.PSCustomObject]) { return $any }
+    $gap = $Spec.PSObject.Properties['generatorArgs']
+    if ($null -eq $gap) { return '' }
+    if ($gap.Value -isnot [System.Management.Automation.PSCustomObject]) { return $any }
+    $gpp = $gap.Value.PSObject.Properties['gpuPreLaunches']
+    if ($null -eq $gpp) { return '' }
+    $raw = $gpp.Value   # (a direct assignment: $( ) would unroll a one-entry array)
+    $rawItems = @($(if ($raw -is [System.Array]) { $raw } else { , $raw }))
+    if (@($rawItems | Where-Object { $_ -isnot [string] }).Count -gt 0) { return $any }
+    $entries = @($rawItems | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($entries.Count -eq 0) { return '' }
+    if ($entries.Count -gt 4 -or @($entries | Where-Object { $_ -cnotmatch '^((700|702|719|999)@[1-9][0-9]*|none)$' }).Count -gt 0) { return $any }
+    $asp = $gap.Value.PSObject.Properties['automationSettingsDir']
+    if ($null -eq $asp -or [string]::IsNullOrEmpty([string]$asp.Value)) { return $any }
+    '(?:pre-(?:' + ((1..$entries.Count) -join '|') + ')-)?'
+}
+
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueSheetStripLeafPattern
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueSheetStripLeafPattern, Get-VenueSelfHealPreStripPattern
