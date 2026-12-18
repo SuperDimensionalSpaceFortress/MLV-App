@@ -2492,8 +2492,9 @@ TEST(BatchWorkerPool, ACensusReadCollectsNothingOnceTheWaitIsSpent)
  * (the cut list answered Failed and takeCensus clears a Failed read), so a later tick with accounting at zero and 8004
  * signaled released the slot while 9000 ran. A pid collected before the wait passes now stays owed. Sweep: lists of 1, 2,
  * 3, 64 and 65 pids with room for 64, the wait passing at the 1st to the (count+2)th check inside the collecting, nothing
- * or [7000] owed before: every pid collected is owed afterwards, none twice, what was owed stays owed, and a tree that
- * owes a pid is not gone. */
+ * or [7000] owed before: every pid collected is owed afterwards, owed holds at most its distinct pids plus the one list
+ * (r13, adversary ba7e2e4d A1: the hand-over makes no lookup), what was owed stays owed, and a tree that owes a pid is not
+ * gone. */
 TEST(BatchWorkerPool, APidCollectedBeforeTheWaitPassesStaysOwed)
 {
     typedef BatchWorkerPool::CensusRead R;
@@ -2523,7 +2524,12 @@ TEST(BatchWorkerPool, APidCollectedBeforeTheWaitPassesStaysOwed)
                     },
                     [](quint32) { return false; }, [&]() { return flipped; }, owed);
                 for (quint32 p : collected) ASSERT_TRUE(owed.contains(p));
-                for (int i = 0; i < owed.size(); ++i) ASSERT_EQ(1, int(owed.count(owed.at(i))));
+                /* r13 (adversary ba7e2e4d A1): a late hand-over appends with no lookup, so a pid an earlier attempt left
+                 * owed may be owed twice until the next census's setup; owed holds at most its distinct pids plus one list */
+                QVector<quint32> distinct;
+                for (quint32 p : owed)
+                    if (!distinct.contains(p)) distinct << p;
+                ASSERT_TRUE(owed.size() <= distinct.size() + collected.size());
                 if (owedBefore) ASSERT_TRUE(owed.contains(7000u));
                 if (!collected.isEmpty())
                     ASSERT_TRUE(!BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
@@ -2534,12 +2540,14 @@ TEST(BatchWorkerPool, APidCollectedBeforeTheWaitPassesStaysOwed)
 
 /* r12, adversary ab7a74ac A2 (the json's input: owed = [9000]; on each settle tick the only listed pid is 9000, and the
  * Whole read listing it ends after the tick's budget). The late read's pids were handed to owed with no lookup, so after N
- * ticks 9000 was owed N+1 times and every later census sized its room and walked its union on that length. handOver now
- * owes a pid only once. Property sweep over every step a census can be cut at (the wait first seen at the 1st to the 40th
- * query of spent()), on 1 to 4 successive censuses cut at the same step, owed before [], [9000] or [9000, 7000], a read
- * listing [9000], [9000, 9004] or [9000, 9000], every hold undecided: owed never holds a pid twice; it keeps every pid it
- * owed before; and once a read ran it holds every pid that read listed. */
-TEST(BatchWorkerPool, AHandOverNeverOwesAPidTwice)
+ * ticks 9000 was owed N+1 times and every later census sized its room and walked its union on that length. r13 (adversary
+ * ba7e2e4d A1): the hand-over still appends with no lookup (nothing searches owed after the deadline), and the next
+ * census's setup removes the repeats before its read (dedupOwed), so owed no longer grows: here it is [9000, 9000] after
+ * every tick, the one owed pid plus one list. Property sweep over every step a census can be cut at (the wait first seen
+ * at the 1st to the 40th query of spent()), on 1 to 4 successive censuses cut at the same step, owed before [], [9000] or
+ * [9000, 7000], a read listing [9000], [9000, 9004] or [9000, 9000], every hold undecided: owed holds at most its distinct
+ * pids plus one list; it keeps every pid it owed before; and once a read ran it holds every pid that read listed. */
+TEST(BatchWorkerPool, ACensusCutAtTheSameStepNeverGrowsOwed)
 {
     typedef BatchWorkerPool::CensusRead R;
     {
@@ -2551,7 +2559,7 @@ TEST(BatchWorkerPool, AHandOverNeverOwesAPidTwice)
             ASSERT_TRUE(!BatchWorkerPool::takeCensus(
                 [&](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 9000u; assigned = 1; now = 12; return R::Whole; },
                 [](quint32) { return false; }, [&]() { return BatchWorkerPool::settleTickSpent(now); }, owed));
-            ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+            ASSERT_TRUE(owed == QVector<quint32>() << 9000u << 9000u);
         }
     }
     int points = 0;
@@ -2581,8 +2589,10 @@ TEST(BatchWorkerPool, AHandOverNeverOwesAPidTwice)
                             },
                             [](quint32) { return false; }, [&]() { return ++queries >= flipAt; }, owed);
                     }
-                    for (int i = 0; i < owed.size(); ++i)
-                        ASSERT_EQ(1, int(owed.count(owed.at(i))));
+                    QVector<quint32> distinct;
+                    for (quint32 p : owedBefore + listed)
+                        if (!distinct.contains(p)) distinct << p;
+                    ASSERT_TRUE(owed.size() <= distinct.size() + listed.size());
                     for (quint32 p : owedBefore) ASSERT_TRUE(owed.contains(p));
                     if (readRan)
                         for (quint32 p : listed) ASSERT_TRUE(owed.contains(p));

@@ -204,13 +204,17 @@ public:
                                   quint32 capacity, QVector<quint32> &pids, quint32 &assigned,
                                   const std::function<bool()> &spent );
     /* r12 (adversary ab7a74ac A2): takeCensus's hand-over of a read's pids to owed once the wait is spent (a late read, a
-     * union cut short or out of memory). Each pid joins owed only if owed does not already hold it, so owed never holds a
-     * pid twice and cannot grow across censuses cut short at the same step; its lookups are the ones the union would have
-     * made. Its room was set up before the read (takeCensus), so it allocates only where that setup failed (public for
-     * tests). */
+     * union cut short or out of memory). r13 (adversary ba7e2e4d A1): the list is appended as it is, with no lookup, so
+     * nothing searches owed once the wait is spent; a pid it repeats is removed by the next census's setup (dedupOwed),
+     * before its read, so owed holds at most its distinct pids plus one list and cannot grow across censuses cut short at
+     * the same step. Its room was set up before the read (takeCensus), so it allocates only where that setup failed
+     * (public for tests). */
     static void handOver( QVector<quint32> &owed, const QVector<quint32> &pids );
-    /* r13 (adversary ba7e2e4d A1): takeCensus's setup step that leaves owed holding each pid once, before the read
-     * (public for tests). Answers whether it ran to the end. */
+    /* r13 (adversary ba7e2e4d A1): takeCensus's setup step, after owed is made the census's own list and before the read:
+     * owed is compacted in place to each pid once, in first-seen order. spent() is asked before each pid's lookup and
+     * between a lookup that finds a new pid and its write, so no step starts once the wait is spent; a cut leaves owed as
+     * long as it was and holding every pid it held. It never allocates. Answers whether it ran to the end (public for
+     * tests). */
     static bool dedupOwed( QVector<quint32> &owed, const std::function<bool()> &spent );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never

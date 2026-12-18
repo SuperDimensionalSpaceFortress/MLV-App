@@ -245,6 +245,9 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
             if( spent() ) return false;
             owed.detach();
             if( spent() ) return false; /* r11 (adversary f6ae05a8 A2 sibling): no reserve after a detach that took the wait */
+            /* r13 (adversary ba7e2e4d A1): owed holds each pid once before the read, since a late hand-over appends with no
+             * lookup; a dedup cut short ends the census with every pid still owed (most, taken before it, is room enough) */
+            if( !dedupOwed( owed, spent ) || spent() ) return false;
             owed.reserve( most );
             if( spent() ) return false;
             check.reserve( most );
@@ -589,17 +592,35 @@ BatchWorkerPool::CensusRead BatchWorkerPool::listedPids( bool queried, unsigned 
 
 void BatchWorkerPool::handOver( QVector<quint32> &owed, const QVector<quint32> &pids )
 {
-    /* r12 (adversary ab7a74ac A2): a pid already owed is not owed again, so a census cut short at the same step on every
-     * tick leaves owed as long as it was */
-    for( quint32 pid : pids )
-        if( !owed.contains( pid ) ) owed.append( pid );
+    /* r13 (adversary ba7e2e4d A1): the list as it is, with no lookup, so nothing searches owed once the wait is spent. A pid
+     * it repeats is left to the next census's setup (dedupOwed, before its read), so owed still cannot grow across censuses
+     * cut short at the same step (r12, adversary ab7a74ac A2): it holds at most its distinct pids plus one list. */
+    for( quint32 pid : pids ) owed.append( pid );
 }
 
 bool BatchWorkerPool::dedupOwed( QVector<quint32> &owed, const std::function<bool()> &spent )
 {
-    /* r13 RED seam: the old census had no such step (handOver searched owed instead) */
-    Q_UNUSED( owed );
-    Q_UNUSED( spent );
+    /* r13 (adversary ba7e2e4d A1): owed compacted in place to each pid once, in first-seen order. spent() is asked before
+     * each pid's lookup and between a lookup that finds a new pid and its write, so no step starts once the wait is spent.
+     * Every pid not yet compacted is still at or past the read index, so a cut leaves owed as long as it was and holding
+     * every pid it held. owed is the census's own list (takeCensus detached it), so nothing here allocates. */
+    const qsizetype n = owed.size();
+    if( n == 0 ) return true;
+    quint32 *const ids = owed.data();
+    qsizetype w = 0;
+    for( qsizetype r = 0; r < n; ++r )
+    {
+        if( spent() ) return false;
+        const quint32 pid = ids[r];
+        bool seen = false;
+        for( qsizetype k = 0; k < w && !seen; ++k ) seen = ids[k] == pid;
+        if( seen ) continue;
+        if( spent() ) return false; /* no write after a lookup that took the wait */
+        ids[w++] = pid;
+    }
+    if( w == n ) return true;
+    if( spent() ) return false; /* nothing is recorded once the wait is spent: owed keeps every pid, as long as it was */
+    owed.resize( w ); /* a shrink of the census's own list: no allocation */
     return true;
 }
 
