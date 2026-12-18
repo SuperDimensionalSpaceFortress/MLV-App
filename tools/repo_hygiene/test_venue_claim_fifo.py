@@ -2280,29 +2280,38 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
         fn = src[src.index("function Add-GateLogLineByHardCutoff"):]
         fn = fn[:fn.index("\n}\n") + 3]
-        self.assertIn("[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)\n", fn, fn)
+        self.assertIn("[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($text)\n", fn, fn)
         self.assertNotIn("GetTimestamp", fn, fn)
+        # r3 pass 1 (adversary-42996713.json A1): the caller never WAITS for the mark read. The append asks the handle's IsCompleted (in memory) and queues the line while it is
+        # false; only a completed handle is ended (EndInvoke on a completed handle does no I/O); the one WaitOne in the function is the append's own, after its launch
+        self.assertIn("if (-not $script:GateLogMarkH.IsCompleted) { $script:GateLogQueue.Add($text); return }", fn, fn)
+        self.assertLess(fn.index("$script:GateLogMarkH.IsCompleted"), fn.index("$script:GateLogPs.EndInvoke($mh)"))
+        self.assertEqual(fn.count("WaitOne("), 1, fn)
+        self.assertLess(fn.index("$h = $ps.BeginInvoke()"), fn.index("WaitOne("))
+        self.assertNotIn("GateLogMarkH.AsyncWaitHandle", src)
         wg = src[src.index("function Write-Gate("):]
         wg = wg[:wg.index("\n}\n") + 3]
         self.assertNotIn("GateLogMark", wg, wg)
-        calls = [m.start() for m in re.finditer(r"(?m)^if \(\$GateLog -and \$null -ne \$hardCutoff\) \{ Test-GateLogMarkByHardCutoff \}$", src)]
+        calls = [m.start() for m in re.finditer(r"(?m)^if \(\$GateLog -and \$null -ne \$hardCutoff\) \{ Start-GateLogMarkRead \}$", src)]
         self.assertEqual(len(calls), 1, "the mark is read from exactly one top-level call")
         code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
-        self.assertEqual(len(re.findall(r"\bTest-GateLogMarkByHardCutoff\b", code)), 2, "one definition and one call")
+        self.assertEqual(len(re.findall(r"\bStart-GateLogMarkRead\b", code)), 2, "one definition and one call")
         startup_ask = src.index("if (Test-HardCutoffPassed) { Write-GateRefusal \"GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=startup")
         workdir = src.index("New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null")
         first_gate_line = src.index("\nwhile ($true) {\n    Wait-QueueGate 'quiet-probe'")
         self.assertLess(startup_ask, workdir)
         self.assertLess(workdir, calls[0])
         self.assertLess(calls[0], first_gate_line)
-        # the launcher is the append's bounded pattern: asked after preparing and before launching, waited for only until the cutoff, given up (and stopped) past it
-        mk = src[src.index("function Test-GateLogMarkByHardCutoff"):]
+        # the launcher reuses the gate-log runspace (no second [PowerShell]::Create), is asked after preparing and before launching, and launches without waiting
+        mk = src[src.index("function Start-GateLogMarkRead"):]
         mk = mk[:mk.index("\n}\n") + 3]
         self.assertIn(".AddArgument([long]($t0Ts + [Math]::Floor(($hardCutoff - $t0).TotalSeconds * [Diagnostics.Stopwatch]::Frequency)))", mk, mk)
-        ask, launch, wait = mk.index("if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }"), mk.index("$ps.BeginInvoke()"), mk.index("$h.AsyncWaitHandle.WaitOne(")
+        self.assertIn("if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }", mk, mk)
+        self.assertEqual(mk.count("[PowerShell]::Create()"), 1, mk)
+        self.assertNotIn("GateLogMarkPs", src, "no separate mark-read runspace")
+        ask, launch = mk.index("if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }"), mk.index("$script:GateLogMarkH = $ps.BeginInvoke()")
         self.assertLess(ask, launch)
-        self.assertLess(launch, wait)
-        self.assertIn("{ $script:GateLogGivenUp = $true; try { [void]$ps.BeginStop($null, $null) } catch { }; return }", mk, mk)
+        self.assertNotRegex(mk, r"WaitOne|EndInvoke|\.Invoke\(|Start-Sleep", mk)
 
     # r3 (A2's own input): an existing UTF-8 log and a hard cutoff, the real script beside the fake um-run: the run's gate-log I/O under a hard cutoff is the base's per line, so the
     # log ends as the seed plus each stdout line the base would have appended, in UTF-8, and the startup mark read leaves no trace (no note, no extra bytes). A UTF-8 log with a
@@ -2334,9 +2343,11 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
                 self.assertEqual(appended, printed, "the log holds exactly the base's appends of the printed lines")
                 self.assertTrue(any(l.startswith("PROBE venue-quiet-probe-") for l in appended), appended)
 
-    # r3 (A3's class at the new step): the startup mark read runs on the gate-log worker and is waited for only until the cutoff, like an append. Its own stall seam holds it from the
-    # start until 30 s past a cutoff 4 s out: the caller must return within 6 s of the cutoff, exit 3, with no probe submitted and no verdict, and the log (given up) untouched.
-    def test_encoding_preserve_1_r3_a_stalled_mark_read_never_holds_the_caller_past_the_hard_cutoff(self) -> None:
+    # r3 pass 1 (adversary-42996713.json A1, introduced by 4b0feea3: the startup mark read was WAITED for, so 20 s of read ate um-run's admission room and QUIET exit 0 became
+    # GATE_CUTOFF exit 3). The caller never waits for it now. Its stall seam holds the read 60 s while the probe answers at once under a cutoff 150 s out: the run must print the
+    # same QUIET verdict and exit 0, end long before the read would have (well under the 60 s), leave the read pending at exit without being held by it, and the log, whose read
+    # never answered, gets no line (its lines stay queued; stdout has them all).
+    def test_encoding_preserve_1_r3_a_stalled_mark_read_changes_neither_stdout_nor_the_exit(self) -> None:
         share = self.case / "share-r3-mark-stall"
         (share / "inbox").mkdir(parents=True)
         (share / "running").mkdir()
@@ -2346,22 +2357,21 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         log = work / "gate.log"
         seed = "PRIOR line\r\n".encode("utf-8")
         log.write_bytes(seed)
-        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=8)).replace(microsecond=0)
+        started = datetime.now(timezone.utc)
+        cutoff = (started + timedelta(seconds=150)).replace(microsecond=0)
         argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
                 "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
                 "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
-        env = {**os.environ, "WVQ_MARK_STALL_UNTIL": (cutoff + timedelta(seconds=30)).isoformat()}
+        env = {**os.environ, "WVQ_MARK_STALL_UNTIL": (started + timedelta(seconds=60)).isoformat()}
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        text, hung = self.run_reaped(p, 120)
+        out, err = p.communicate(timeout=120)
         ended = datetime.now(timezone.utc)
-        self.assertFalse(hung, text)
-        self.assertLess(ended, cutoff + timedelta(seconds=6), f"the startup mark read held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
-        self.assertEqual(p.returncode, 3, text)
-        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor ", text)
-        self.assertNotIn("phase=startup", text, "the run must reach the mark read (not refused at the startup ask) for this row to test it")
-        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
-        self.assertEqual(self.umrun_call_starts(root), [], text)
-        self.assertEqual(log.read_bytes(), seed, "a log whose mark read was given up gets no line")
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertRegex(out, r"(?m)^QUIET mean=", out)
+        self.assertRegex(out, r"(?m)^PROBE venue-quiet-probe-", out)
+        self.assertLess(ended, started + timedelta(seconds=45), f"the run waited for the stalled mark read: {(ended - started).total_seconds():.1f} s {out} {err}")
+        self.assertEqual(len(self.umrun_call_starts(root)), 1, out)
+        self.assertEqual(log.read_bytes(), seed, "a log whose mark read never answered gets no line")
 
     # r2 (adversary-7eeef4f1.json A4), carried to r3: a missing or empty log has no mark and answers '' (the base's append, which creates it in UTF-8), and no read fails the run.
     def test_encoding_preserve_1_r2_a4_a_new_or_empty_log_is_not_read(self) -> None:
