@@ -815,6 +815,33 @@ jobs:
       # 124 with the output read so far; an exited child whose output does not close in time, or whose pump failed, is a failure.
       # The Display parity step repeats the two functions (steps share no functions, and a new file would be missing on a PR
       # head older than it); tools/repo_hygiene/test_ci_bounded_child_wait.py keeps the copies identical and bounded.
+      #
+      # r3 (adversary r2 A1-A4): the spools are read in a runspace of their own behind a bounded wait ($ReadMilliseconds), so a
+      # stalled Open or Read cannot hold the step past its bound; any timeout or undrained note is written to the child's file,
+      # the job log and the suite log ($LogPath) BEFORE that read; a spool that cannot be read, or a read that does not finish
+      # in time, makes the result incomplete (Drained=false, which every caller refuses), because the lost text may hold the
+      # [FAIL] line an exit 1 is judged by; a launch that throws closes the spools it opened; and a stress launch failure is
+      # written to the suite log and the job log at its catch, before the waits on the children already started.
+      #
+      # Notes moved out of the run body in r3 (the body is ONE GitHub expression, capped at 21000 characters):
+      # - Exact-name shards come from the source registry. The former suite-wide shard could exceed the 300-second venue
+      #   bound and hide failures behind the timeout; exact names keep every test covered while bounding each child.
+      # - The part check: a dispatch of more or fewer jobs than the plan's parts, a repeated part or one outside 1..$partCount
+      #   would leave shards unrun. The raw part text is checked before any cast ('04' or 4.4 cast to [int] 4): it must be the
+      #   canonical number of this job's own index + 1, so the jobs carry parts 1..$partCount exactly once each.
+      # - A shard's exit 1 means named test failures, which the reviewed manifest adjudicates after all shards. Crashes and
+      #   usage errors remain unconditionally blocking. Golden comparison is deliberately not performed on partial shard
+      #   actuals; one complete producer job owns that contract.
+      # - Part 2 owns the golden-producer comparison and the AggressiveX contention leg: each is one whole process set that
+      #   must run exactly once per workflow run. Golden disposition B: one complete producer-only process owns the
+      #   fail-closed report-all comparison. The reviewable key-to-test map is checked against the committed artifact before
+      #   the filter is derived, so a key or producer cannot silently fall out of coverage.
+      # - Criterion (v): exercise the hosted-like contention that exposed the AggressiveX family under contention. Historical
+      #   contended incidence was 2/72 at 24-way load: N=107 gives about 95% point-estimate detection power, while its 95%
+      #   Clopper-Pearson lower bound (0.00338) would require N=885. Hosted CI deliberately runs a lower-cost N=24 (four
+      #   separately launched six-way batches): about 49.1% power at the point estimate and 7.8% at that lower bound. Because
+      #   six-way hosted load is a different stratum from the historical 24-way evidence and siblings in one batch may be
+      #   correlated, this leg is a blocking regression signal at disclosed power, never a 95% acceptance claim.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -824,10 +851,6 @@ jobs:
           New-Item -ItemType Directory -Force $env:MLVAPP_CRASH_FORENSICS_LOG_DIR | Out-Null
           $suiteOutput = Join-Path $env:RUNNER_TEMP "pipeline-tests-output.txt"
           New-Item -ItemType File -Force $suiteOutput | Out-Null
-          # Build deterministic exact-name shards from the source registry.
-          # The former suite-wide shard could exceed the 300-second venue bound
-          # and hide failures behind the timeout. Exact names keep every test
-          # covered while bounding each child independently.
           $testNames = @(
             foreach ($file in Get-ChildItem tests\pipeline -Filter *.cpp) {
               $text = Get-Content -LiteralPath $file.FullName -Raw
@@ -870,9 +893,6 @@ jobs:
           Write-Output ("pipeline shard plan: tests={0} shards={1}" -f $testNames.Count, $shards.Count)
           # Split the plan across the parallel parts (part assignment and seeds: the notes above this step).
           $partCount = 8
-          # A dispatch of more or fewer jobs than the plan's parts, a repeated part or one outside 1..$partCount would leave shards
-          # unrun. The raw part text is checked before any cast ('04' or 4.4 cast to [int] 4): it must be the canonical number of
-          # this job's own index + 1, so the jobs carry parts 1..$partCount exactly once each.
           $partText = '${{ matrix.part }}'
           if ($partText -cnotmatch '^[1-9][0-9]*\z' -or $partText -cne [string](1 + [int]'${{ strategy.job-index }}') -or [int]'${{ strategy.job-total }}' -ne $partCount -or [int]$partText -gt $partCount) { throw "the part matrix dispatched ${{ strategy.job-total }} jobs and job ${{ strategy.job-index }} carries part '$partText', but the shard plan runs parts 1..$partCount, one per job in order" }
           $part = [int]$partText
@@ -922,10 +942,13 @@ jobs:
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
-            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
-            $process = [System.Diagnostics.Process]::new()
-            $process.StartInfo = $psi
-            if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
+            $sinks = @()
+            try {
+              foreach ($stream in 'stdout', 'stderr') { $sinks += [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) }
+              $process = [System.Diagnostics.Process]::new()
+              $process.StartInfo = $psi
+              if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
+            } catch { foreach ($sink in $sinks) { $sink.Dispose() }; throw }
             return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
@@ -933,6 +956,9 @@ jobs:
               $Child,
               [ValidateRange(0, 3600000)]
               [int]$GraceMilliseconds = 15000,
+              [ValidateRange(0, 3600000)]
+              [int]$ReadMilliseconds = 15000,
+              [string]$LogPath = '',
               [ValidateRange(0, 3600000)]
               [int]$WaitMilliseconds = 240000
             )
@@ -947,16 +973,25 @@ jobs:
             $drained = $false
             try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
             $drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0
-            if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
-            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [System.IO.File]::Open("$($Child.OutputPath).$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Child.Encoding.GetString($bytes) } catch { $note += " $stream=unreadable($($_.Exception.GetBaseException().Message))" } finally { if ($file) { $file.Dispose() } } })
-            if ($note) { $combined += "`n$($note.Trim())`n" }
+            if (@($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }
+            if (-not $drained) { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
+            $note = $note.Trim()
+            if ($note) { Write-Host $note; Set-Content -Path $Child.OutputPath -Value $note -Encoding utf8; if ($LogPath) { Add-Content -Path $LogPath -Value $note } }
+            $reader = [powershell]::Create().AddScript({ param($Path, $Encoding) foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [System.IO.File]::Open("$Path.$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); @{ Text = $Encoding.GetString($bytes) } } catch { @{ Fault = "$stream=unreadable($($_.Exception.GetBaseException().Message))" } } finally { if ($file) { $file.Dispose() } } } }).AddArgument($Child.OutputPath).AddArgument($Child.Encoding)
+            $pending = $reader.BeginInvoke()
+            $parts = @(@{ Fault = "spool=read-timeout(readMs=$ReadMilliseconds)" })
+            if ($pending.AsyncWaitHandle.WaitOne($ReadMilliseconds)) { try { $parts = @($reader.EndInvoke($pending)) } catch { $parts = @(@{ Fault = "spool=read-failed($($_.Exception.GetBaseException().Message))" }) } finally { $reader.Dispose() } }
+            $faults = @($parts | Where-Object { $null -eq $_.Text } | ForEach-Object { $_.Fault })
+            if ($faults.Count -ne 0 -or $parts.Count -ne 2) { $drained = $false; $note = "$note $($faults -join ' ')".Trim() }
+            $combined = -join @($parts | ForEach-Object { $_.Text })
+            if ($note) { $combined += "`n$note`n" }
             Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8
             return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }
           }
           foreach ($shard in $myShards) {
             $shardOutput = Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $shard.Name)
             Add-Content -Path $suiteOutput -Value ("===== SHARD {0} FILTER {1} =====" -f $shard.Name, $shard.Filter)
-            $shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @("--gtest_filter=$($shard.Filter)") -OutputPath $shardOutput)
+            $shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @("--gtest_filter=$($shard.Filter)") -OutputPath $shardOutput) -LogPath $suiteOutput
             Add-Content -Path $suiteOutput -Value ("===== SHARD {0} FILTER {1} EXIT {2} =====" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)
             Add-Content -Path $suiteOutput -Value $shardResult.Output
             Write-Output ("===== SHARD {0} FILTER {1} EXIT {2} =====" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)
@@ -967,25 +1002,14 @@ jobs:
               throw "pipeline_tests shard $($shard.Name) exceeded 240 seconds (exit 124; output retained)"
             }
             if (-not $shardResult.Drained) {
-              throw "pipeline_tests shard $($shard.Name) exited but its output did not close within the grace bound (output retained)"
+              throw "pipeline_tests shard $($shard.Name) exited but its output is incomplete (output retained)"
             }
-            # Exit 1 means named test failures, which the reviewed manifest
-            # adjudicates after all shards. Crashes and usage errors remain
-            # unconditionally blocking. Golden comparison is deliberately not
-            # performed on partial shard actuals; one complete producer job below
-            # owns that contract.
             if ($shardExit -notin @(0, 1)) {
               throw "pipeline_tests shard $($shard.Name) failed outside the expected-failure contract (exit $shardExit)"
             }
           }
 
-          # Part 2 owns the golden-producer comparison and the AggressiveX contention leg:
-          # each is one whole process set that must run exactly once per workflow run.
           if ($part -eq 2) {
-            # Golden disposition B: one complete producer-only process owns the
-            # fail-closed report-all comparison. The reviewable key-to-test map is
-            # checked against the committed artifact before the filter is derived,
-            # so a key or producer cannot silently fall out of coverage.
             $goldenKeyToProducer = [ordered]@{
               'tiny_dual_iso.debayer.amaze.cpu.frame0' = 'BackendParametricDebayerShell.CpuRenderDebayerAmazeProducesStableHash'
               'tiny_dual_iso.debayer.bilinear.cpu.frame0' = 'BackendParametricDebayerShell.CpuRenderDebayerBilinearProducesStableHash'
@@ -1022,7 +1046,7 @@ jobs:
               '--check-golden',
               '--hash-output', $goldenActualOutput,
               "--gtest_filter=$goldenProducerFilter"
-            ) -OutputPath $goldenOutput)
+            ) -OutputPath $goldenOutput) -LogPath $suiteOutput
             Add-Content -Path $suiteOutput -Value ("===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====" -f $goldenProducerFilter, $goldenResult.ExitCode)
             Add-Content -Path $suiteOutput -Value $goldenResult.Output
             Write-Output ("===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====" -f $goldenProducerFilter, $goldenResult.ExitCode)
@@ -1031,7 +1055,7 @@ jobs:
               throw 'pipeline golden producer job exceeded 240 seconds (exit 124; output retained)'
             }
             if (-not $goldenResult.Drained) {
-              throw 'pipeline golden producer job exited but its output did not close within the grace bound (output retained)'
+              throw 'pipeline golden producer job exited but its output is incomplete (output retained)'
             }
             switch ($goldenResult.ExitCode) {
               0 { }
@@ -1041,16 +1065,6 @@ jobs:
               default { throw "pipeline golden producer job failed outside the golden contract (exit $($goldenResult.ExitCode))" }
             }
 
-            # Criterion (v): exercise the hosted-like contention that exposed the
-            # AggressiveX family under contention. Historical contended incidence
-            # was 2/72 at 24-way load: N=107 gives about 95% point-estimate
-            # detection power, while its 95% Clopper-Pearson lower bound (0.00338)
-            # would require N=885. Hosted CI deliberately runs a lower-cost N=24
-            # (four separately launched six-way batches): about 49.1% power at the
-            # point estimate and 7.8% at that lower bound. Because six-way hosted
-            # load is a different stratum from the historical 24-way evidence and
-            # siblings in one batch may be correlated, this leg is a blocking
-            # regression signal at disclosed power, never a 95% acceptance claim.
             $stressFilter = 'ProcessingFilters.AggressiveX*'
             $stressBatchCount = 4
             $stressBatchSize = 6
@@ -1065,10 +1079,10 @@ jobs:
               for ($run = 1; $run -le $stressBatchSize; $run++) {
                 $attempt = (($batch - 1) * $stressBatchSize) + $run
                 $name = "stress-b{0:D2}-r{1:D2}-a{2:D3}" -f $batch, $run, $attempt
-                try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @("--gtest_filter=$stressFilter") -OutputPath (Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $name)) } catch { $batchFailures += "$($name):start-failed($($_.Exception.GetBaseException().Message))"; break }
+                try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @("--gtest_filter=$stressFilter") -OutputPath (Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $name)) } catch { $batchFailures += "$($name):start-failed($($_.Exception.GetBaseException().Message))"; Add-Content -Path $suiteOutput -Value "STRESS-START-FAILED $($batchFailures[-1])"; Write-Output "STRESS-START-FAILED $($batchFailures[-1])"; break }
               }
               foreach ($stress in $stressProcesses) {
-                $stressResult = Wait-BoundedPipelineChild -Child $stress
+                $stressResult = Wait-BoundedPipelineChild -Child $stress -LogPath $suiteOutput
                 $stressOutput = $stressResult.Output
                 $stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { "$($stressResult.ExitCode)-undrained" })
                 Add-Content -Path $suiteOutput -Value ("===== STRESS {0} FILTER {1} EXIT {2} =====" -f $stress.Name, $stressFilter, $stressExit)
@@ -1127,10 +1141,13 @@ jobs:
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
-            $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
-            $process = [System.Diagnostics.Process]::new()
-            $process.StartInfo = $psi
-            if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
+            $sinks = @()
+            try {
+              foreach ($stream in 'stdout', 'stderr') { $sinks += [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) }
+              $process = [System.Diagnostics.Process]::new()
+              $process.StartInfo = $psi
+              if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
+            } catch { foreach ($sink in $sinks) { $sink.Dispose() }; throw }
             return [pscustomobject]@{ Name = $Name; Process = $process; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
@@ -1138,6 +1155,9 @@ jobs:
               $Child,
               [ValidateRange(0, 3600000)]
               [int]$GraceMilliseconds = 15000,
+              [ValidateRange(0, 3600000)]
+              [int]$ReadMilliseconds = 15000,
+              [string]$LogPath = '',
               [ValidateRange(0, 3600000)]
               [int]$WaitMilliseconds = 240000
             )
@@ -1152,9 +1172,18 @@ jobs:
             $drained = $false
             try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
             $drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0
-            if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
-            $combined = -join @(foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [System.IO.File]::Open("$($Child.OutputPath).$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Child.Encoding.GetString($bytes) } catch { $note += " $stream=unreadable($($_.Exception.GetBaseException().Message))" } finally { if ($file) { $file.Dispose() } } })
-            if ($note) { $combined += "`n$($note.Trim())`n" }
+            if (@($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }
+            if (-not $drained) { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
+            $note = $note.Trim()
+            if ($note) { Write-Host $note; Set-Content -Path $Child.OutputPath -Value $note -Encoding utf8; if ($LogPath) { Add-Content -Path $LogPath -Value $note } }
+            $reader = [powershell]::Create().AddScript({ param($Path, $Encoding) foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [System.IO.File]::Open("$Path.$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); @{ Text = $Encoding.GetString($bytes) } } catch { @{ Fault = "$stream=unreadable($($_.Exception.GetBaseException().Message))" } } finally { if ($file) { $file.Dispose() } } } }).AddArgument($Child.OutputPath).AddArgument($Child.Encoding)
+            $pending = $reader.BeginInvoke()
+            $parts = @(@{ Fault = "spool=read-timeout(readMs=$ReadMilliseconds)" })
+            if ($pending.AsyncWaitHandle.WaitOne($ReadMilliseconds)) { try { $parts = @($reader.EndInvoke($pending)) } catch { $parts = @(@{ Fault = "spool=read-failed($($_.Exception.GetBaseException().Message))" }) } finally { $reader.Dispose() } }
+            $faults = @($parts | Where-Object { $null -eq $_.Text } | ForEach-Object { $_.Fault })
+            if ($faults.Count -ne 0 -or $parts.Count -ne 2) { $drained = $false; $note = "$note $($faults -join ' ')".Trim() }
+            $combined = -join @($parts | ForEach-Object { $_.Text })
+            if ($note) { $combined += "`n$note`n" }
             Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8
             return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }
           }
@@ -1162,7 +1191,7 @@ jobs:
           $combined = $parityResult.Output
           Write-Output $combined
           if ($parityResult.TimedOut) { throw "display parity run exceeded 900 seconds (exit 124; output retained)" }
-          if (-not $parityResult.Drained) { throw "display parity run exited but its output did not close within the grace bound (output retained)" }
+          if (-not $parityResult.Drained) { throw "display parity run exited but its output is incomplete (output retained)" }
           if ($parityResult.ExitCode -ne 0) { throw "display parity run failed (exit $($parityResult.ExitCode))" }
           if ($combined -match '\[SKIP\]') { throw "display parity: a test SKIPPED; the parity claim is not proven" }
           $summary = [regex]::Match($combined, '\[SUMMARY\] tests=(\d+) assertions=\d+ skipped=(\d+) failed=(\d+)')
