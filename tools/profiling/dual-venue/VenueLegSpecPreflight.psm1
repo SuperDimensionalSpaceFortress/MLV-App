@@ -716,11 +716,12 @@ function Get-VenueSheetStripLeafPattern {
     venue, so one legId never claims another's names (fx never takes sheet-fx-extra-...). The venue chain and the lease batch both build their folder census from this.
     Fail closed (refuse, never widen): an entry whose spec text is missing or is not one JSON object keeps the broad '^(sheet|strip)-.+\.png\z' ('^strip-.+\.png\z'
     without -SheetCopy); a legType or visualCapture the leg would refuse counts as able to write; a backend or flavor that cannot be read is any. '' when no planned leg
-    can write into the folder. Each entry: specText (string), backend ('' = the spec's first listed, as the leg resolves it), ids (extra plan ids, optional).
+    can write into the folder. Each entry: specText (string), backend ('' = the spec's first listed, as the leg resolves it), ids (extra plan ids, optional), venues
+    (optional: the entry's own venues instead of -Venues).
     #>
     param([object[]]$Legs = @(), [Parameter(Mandatory)][string[]]$Venues, [switch]$SheetCopy)
     $broad = $(if ($SheetCopy) { '^(sheet|strip)-.+\.png\z' } else { '^strip-.+\.png\z' })
-    $venueAlt = (@($Venues) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
+    $allVenueAlt = (@($Venues) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
     $sheetAlts = [System.Collections.Generic.List[string]]::new()
     $stripAlts = [System.Collections.Generic.List[string]]::new()
     foreach ($leg in @($Legs)) {
@@ -729,7 +730,8 @@ function Get-VenueSheetStripLeafPattern {
         try { $t = [string]$leg.specText; if ($t) { $j = $t.TrimStart([char]0xFEFF) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } } catch { $j = $null }
         if ($j -isnot [System.Management.Automation.PSCustomObject]) { return $broad }
         $ltp = $j.PSObject.Properties['legType']
-        $lt = $(if ($null -ne $ltp) { $ltp.Value } else { $null })
+        $lt = $null
+        if ($null -ne $ltp) { $lt = $ltp.Value }   # (a direct assignment: $( ) would unroll ["look"] to 'look')
         $typeUnknown = ($null -ne $lt -and $lt -isnot [string])
         $vcp = $j.PSObject.Properties['visualCapture']
         $optOut = ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value)
@@ -742,6 +744,9 @@ function Get-VenueSheetStripLeafPattern {
         if ([string]::IsNullOrWhiteSpace($be)) { $bp = $j.PSObject.Properties['backends']; $be = $(if ($null -ne $bp) { [string]@($bp.Value)[0] } else { '' }) }
         $beRx = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) })
         $head = '(?:' + ($ids -join '|') + ')-'
+        # (an entry may name its OWN venues, for a caller whose supplementary venue is per entry; else -Venues)
+        $ev = @($(if ($leg.PSObject.Properties['venues']) { @($leg.venues) | Where-Object { $_ } }))
+        $venueAlt = $(if ($ev.Count -gt 0) { ($ev | ForEach-Object { [regex]::Escape([string]$_) }) -join '|' } else { $allVenueAlt })
         if ($canSheet) {
             # the leg's flavor: [string]$spec.look.lookFlavor, 'classic' when blank; a look block that is not one object (the leg refuses it) is any flavor
             $flRx = '.+'

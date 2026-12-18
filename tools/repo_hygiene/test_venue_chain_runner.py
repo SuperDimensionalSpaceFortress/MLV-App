@@ -1673,6 +1673,29 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_vcsse1_the_leaf_rule_fails_closed_and_follows_the_legs_own_names(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: Get-VenueSheetStripLeafPattern on its own: an unreadable spec keeps the broad pattern (refuse, never widen), an export leg and
+        an opted-out speed leg write nothing, a legType the leg would refuse counts as able to write both, and an entry's own venues replace -Venues."""
+        def pat(entries: list, sheet: bool = True, venues: str = "@('bachelor')") -> str:
+            legs = ", ".join("[pscustomobject]@{ specText = '" + t.replace("'", "''") + "'; backend = '" + b + "'" + (f"; venues = @('{v}')" if v else "") + " }" for t, b, v in entries)
+            res = self.preflight(f"@{{ p = [string](Get-VenueSheetStripLeafPattern -Legs @({legs}) -Venues {venues}{' -SheetCopy' if sheet else ''}) }} | ConvertTo-Json -Compress")
+            return res["p"]
+        speed, look = json.dumps(VALID_SPEC), json.dumps(LOOK_SPEC)
+        self.assertEqual(pat([("not json", "", "")]), r"^(sheet|strip)-.+\.png\z")
+        self.assertEqual(pat([("not json", "", "")], sheet=False), r"^strip-.+\.png\z")
+        self.assertEqual(pat([(speed, "", ""), ("", "", "")]), r"^(sheet|strip)-.+\.png\z", "one unread entry keeps the broad pattern for the folder")
+        self.assertEqual(pat([(json.dumps({**VALID_SPEC, "legType": "export"}), "", "")]), "")
+        self.assertEqual(pat([(json.dumps({**VALID_SPEC, "visualCapture": False, "visualCaptureOptOutReason": "x"}), "", "")]), "")
+        self.assertEqual(pat([(look, "", "")], sheet=False), "", "a look leg copies no strip, and no sheet without -SheetCopyDir")
+        def hits(p: str, leaf: str) -> bool:   # (.NET \z is Python's \Z)
+            return bool(re.match(p.replace(r"\z", r"\Z"), leaf, re.I))
+        odd = pat([(json.dumps({**VALID_SPEC, "legType": ["look"]}), "cpu", "")])
+        for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"):
+            self.assertTrue(hits(odd, leaf), leaf)
+        own = pat([(speed, "cpu", "ultra-magnus")])
+        self.assertTrue(hits(own, "strip-fx-ultra-magnus-cpu-a669e33e-20261204121530.png"))
+        self.assertFalse(hits(own, "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"))
+
     def test_vcsse1_the_chain_and_the_batch_build_the_census_from_one_rule(self) -> None:
         """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: one predicate (VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern) names the sheet/strip outputs for both runners."""
         self.assertIn("Get-VenueSheetStripLeafPattern", RUNNER.read_text(encoding="utf-8"))
