@@ -5401,7 +5401,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     # PR 704 r6 (sol r5b B1 = Dot A1 = adversary dc9b06a6 OPEN A1; card LEASE-BATCH-ZONE-UNRESOLVED-LABEL-1; catalogue RPF-06): an OUTPUT the guard could not inspect at the final receipt write
     # (a dangling runner-owned link in -RunDir, a link that will not resolve, a zone that will not list, an output that will not identify) was caught as "the input cannot be resolved" and
     # labelled an input alias: both writable receipts suppressed, stop LEG_*_IS_RUN_OUTPUT, though no input aliased an output. It is OUTPUT_ZONE_UNRESOLVED now, exit 2, the receipts written.
-    _RPF06_ZONE_LIST = "            foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {\n"
+    # (VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r4, adversary af5c3aff A1: the zone root is listed while held, Get-HeldListing)
+    _RPF06_ZONE_LIST = "            foreach ($c in @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {\n"
     _RPF06_SCAN_ID = "                    if ($ci -and $ci.key -ceq $id.key)"
     _RPF06_RESOLVE = "[VenueLeaseBatchFinalPath]::Resolve([IO.Path]::GetFullPath($Path))"
 
