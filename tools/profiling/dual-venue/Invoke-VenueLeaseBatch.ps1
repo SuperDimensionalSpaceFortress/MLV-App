@@ -880,8 +880,12 @@ function Invoke-ClaimRetryRequest {
     # so a throw after the worker started neither hands a grant to nobody nor disposes a running worker (Dispose() would wait for it). A2: the late cutoff is the deadline, no parameter.
     # The first request of a run is master's inline call, untouched; so are Invoke-VenueChain.ps1's two callers. A worker that threw rethrows here (the caller's REQUEST_THREW).
     # .OUTPUTS Request-VenueClaim's object, or { granted = $false; state = REQUEST_NO_ROOM | REQUEST_NO_ANSWER | REQUEST_LATE_GRANT; why; broken = @(); claim = $null }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 (#1000 r4 class sweep of pass-6 A5): the room and the wait read -DeadlineUtc through VenueChain's Get-VenueUtcLeftSec (one wall-clock
+    # read, fail closed), and the wait is SLICED as Invoke-VenueBoundedRead's -EndUtc wait is (VenueChain.psm1, VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1): both ends re-read before every
+    # slice, so a wall-clock step across -DeadlineUtc less the reserve ends the wait within one slice. ONE WaitOne sized from the room at the start held the batch for the rest of it.
     param([Parameter(Mandatory)][DateTime]$DeadlineUtc, [Parameter(Mandatory)][hashtable]$RequestArgs)
-    $room = ($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds
+    $chain = Get-Module VenueChain
+    $room = & $chain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $DeadlineUtc
     if ($room -lt $script:ClaimRetryRequestMinSec) {
         return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ROOM'; broken = @(); claim = $null
             why = "no claim request was made: $([Math]::Round([Math]::Max(0.0, $room), 2)) s were left before -DeadlineUtc, under the $($script:ClaimRetryRequestMinSec) s a retry's request starts with" }
@@ -889,13 +893,18 @@ function Invoke-ClaimRetryRequest {
     $timeoutSec = [Math]::Min([double]($room - $script:ClaimRetryRequestReserveSec), [double]$script:ClaimRetryRequestMaxSec)
     $boundWhat = $(if ($timeoutSec -lt $room - $script:ClaimRetryRequestReserveSec) { "the most a retry's request is waited for" } else { "the time left before -DeadlineUtc less $($script:ClaimRetryRequestReserveSec) s" })
     $state = [hashtable]::Synchronized(@{ lock = [object]::new(); decided = $false; abandoned = $false; late = $false; result = $null; error = $null; release = $null })
-    $ps = $null; $started = $false; $ended = $false; $decided = $false
+    $ps = $null; $started = $false; $ended = $false; $decided = $false; $utcCut = $false
     try {
         $ps = [powershell]::Create()
         [void]$ps.AddScript($script:ClaimRetryRequestWorker.ToString())
         [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); request = $RequestArgs; lateAfterUtc = $DeadlineUtc; state = $state })
         $async = $ps.BeginInvoke(); $started = $true
-        $ended = $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($timeoutSec))
+        $waitClock = [Diagnostics.Stopwatch]::StartNew(); $waitEndUtc = $DeadlineUtc.AddSeconds(-$script:ClaimRetryRequestReserveSec); $slice = & $chain { $script:VenueUtcWaitSliceSec }
+        while ($true) {
+            $left = [Math]::Min([double]($timeoutSec - $waitClock.Elapsed.TotalSeconds), [double](& $chain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $waitEndUtc))
+            if (-not ($left -gt 0)) { $utcCut = $waitClock.Elapsed.TotalSeconds -lt $timeoutSec; $ended = $async.AsyncWaitHandle.WaitOne(0); break }   # an end already passed still looks once, as Invoke-VenueBoundedRead does
+            if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $slice)))) { $ended = $true; break }
+        }
     } finally {
         if ($started) {
             [Threading.Monitor]::Enter($state.lock)
@@ -907,7 +916,7 @@ function Invoke-ClaimRetryRequest {
     }
     if (-not $decided) {
         return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ANSWER'; broken = @(); claim = $null
-            why = "the claim request did not answer in $([Math]::Round($timeoutSec, 2)) s, $boundWhat; it was given up on, and a claim it may still be granted is released by it, never used" }
+            why = "the claim request did not answer in $([Math]::Round($timeoutSec, 2)) s, $boundWhat$(if ($utcCut) { " (the wall clock reached -DeadlineUtc less $($script:ClaimRetryRequestReserveSec) s first)" }); it was given up on, and a claim it may still be granted is released by it, never used" }
     }
     if ($state.late) {
         return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = @(); claim = $null
@@ -982,9 +991,12 @@ function Invoke-ClaimRetryRelease([DateTime]$DeadlineUtc, [string]$Nonce) {
                 why = "the release of a claim granted on a retry $Why, so nothing more is written into -RunDir (it may be on that share)" } }
         }
     }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 (#1000 r4 class sweep of pass-6 A5): the room and the wait read -DeadlineUtc through VenueChain's Get-VenueUtcLeftSec, and the wait is
+    # sliced (Invoke-ClaimRetryRequest's rule), so a wall-clock step across -DeadlineUtc less the tail ends it within one slice, never the rest of a WaitOne sized at the start.
     $answered = $false; $why = 'ended before it answered'
     try {
-        $sec = [Math]::Min([double](($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds - $script:ClaimRetryRefusalTailSec), [double]$script:ClaimRetryRequestReserveSec)
+        $chain = Get-Module VenueChain
+        $sec = [Math]::Min([double]((& $chain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $DeadlineUtc) - $script:ClaimRetryRefusalTailSec), [double]$script:ClaimRetryRequestReserveSec)
         if ($sec -le 0) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; $why = 'had no time left before -DeadlineUtc'; return "NO_ROOM (no time was left before -DeadlineUtc to release it; the claim still names this process, so it is broken as dead-pid once the process exits)" }
         $ps = $null; $abandoned = $false
         try {
@@ -992,7 +1004,13 @@ function Invoke-ClaimRetryRelease([DateTime]$DeadlineUtc, [string]$Nonce) {
             [void]$ps.AddScript($script:ClaimRetryReleaseWorker.ToString())
             [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); venue = $Venue; nonce = $Nonce; claimDir = $ClaimDir })
             $async = $ps.BeginInvoke()
-            if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($sec))) {
+            $waitClock = [Diagnostics.Stopwatch]::StartNew(); $waitEndUtc = $DeadlineUtc.AddSeconds(-$script:ClaimRetryRefusalTailSec); $slice = & $chain { $script:VenueUtcWaitSliceSec }; $done = $false
+            while ($true) {
+                $left = [Math]::Min([double]($sec - $waitClock.Elapsed.TotalSeconds), [double](& $chain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $waitEndUtc))
+                if (-not ($left -gt 0)) { $done = $async.AsyncWaitHandle.WaitOne(0); break }
+                if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $slice)))) { $done = $true; break }
+            }
+            if (-not $done) {
                 # a worker still running is a live thread the host would wait for at exit: counted, asked to stop, never joined or disposed (Dispose() would wait for it)
                 $abandoned = $true
                 & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
@@ -1112,7 +1130,21 @@ function Invoke-InputGuard {
         [void]$ps.AddScript($script:GuardWorker.ToString())
         [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); runnerModule = $(if ($legPlanMode) { Join-Path $here 'DualVenueRunner.psm1' } else { '' }); preflightModule = $(if ($legPlanMode) { Join-Path $here 'VenueLegSpecPreflight.psm1' } else { '' }); vars = $vars })
         $async = $ps.BeginInvoke()
-        if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))) {
+        # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 (#1000 r4 class sweep of pass-6 A5): a budget cut to the run's deadline (a claim granted on a retry) carries that end as an instant
+        # (.endUtc), and the wait is sliced as Invoke-ClaimRetryRequest's: the budget re-read on its own monotonic clock and endUtc + 0.5 s through Get-VenueUtcLeftSec before every
+        # slice, so a wall-clock step across it ends the guard within one slice. A budget with no such end (a fixed claim TTL, the gate's 30 s, the lease's room) waits as before.
+        $gbEnd = $(if ($null -ne $gb.PSObject.Properties['endUtc'] -and $gb.endUtc -is [datetime]) { $gb.endUtc.AddSeconds(0.5) } else { $null })
+        $done = $false
+        if ($null -eq $gbEnd) { $done = $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound)) }
+        else {
+            $chain = Get-Module VenueChain; $waitClock = [Diagnostics.Stopwatch]::StartNew(); $slice = & $chain { $script:VenueUtcWaitSliceSec }
+            while ($true) {
+                $left = [Math]::Min([double]($bound - $waitClock.Elapsed.TotalSeconds), [double](& $chain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $gbEnd))
+                if (-not ($left -gt 0)) { $done = $async.AsyncWaitHandle.WaitOne(0); break }
+                if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $slice)))) { $done = $true; break }
+            }
+        }
+        if (-not $done) {
             $abandoned = $true
             & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
             try { [void]$ps.BeginStop($null, $null) } catch { }
@@ -1372,7 +1404,8 @@ function New-GuardBudget([double]$Sec, [string]$What, [string]$Code, [bool]$Cont
     # r4: ONE absolute deadline for every read of the guard (Invoke-InputGuard bounds them all by it). $Seam names the guard for -GuardReadDelay (claim | gate | open).
     # r5 (key3 r4 B1, Dot 6457724432): $ArtifactsOff: the specs and the manifests are re-read but no cached artifact is hashed -- a batch that holds no claim reads nothing more than
     # master's wait did from the venue's share; the artifacts are hashed again once the claim is held.
-    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1: endUtc, the budget's end as an instant when it was cut to -DeadlineUtc (set by the claim loop on a retry's grant; Invoke-InputGuard's wait ends there too)
+    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff; endUtc = $null }
 }
 
 function Get-InputContentRefusal {
@@ -2688,6 +2721,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         elseif ($retryGrantNoRoom) { $hit = $unfinishedHit; $hit.why = "$($hit.why) ($retryGrantNoRoom) $(Get-ClaimWaitUnfinishedText $unfinished $noAnswers)" } else {
             $script:guardBudget = $(if ($req.granted) { New-GuardBudget $claimGuardSec $claimGuardWhat 'SHARE_UNREACHABLE' $false 'claim' }
                 else { New-GuardBudget $script:ClaimWaitGuardSec "the claim wait (no claim held: locations, specs and manifests only, $($script:ClaimWaitGuardSec) s)" 'SHARE_UNREACHABLE' $false 'claim' $true })
+            # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1: a claim granted on a retry ends at the run's deadline at the latest (r3 above), so its guard carries that end as an instant too
+            # (-DeadlineUtc less the same grace and reserve the cut keeps): Invoke-InputGuard's wait then ends at it on the wall clock, whichever way the clock steps after the cut
+            if ($req.granted -and $grantedOnRetry) { $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue $deadline.AddSeconds(-$script:ClaimRetryGuardGraceSec - $script:ClaimRetryRequestReserveSec) -Force }
             # r4 (key3 H3): this runs before the batch try below, so a throw here once the claim is granted releases the claim and ends typed (exit 2), never an exit 1 with the claim held to its TTL
             try { $hit = Invoke-InputGuard }
             catch {
