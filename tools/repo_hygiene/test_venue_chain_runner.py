@@ -952,6 +952,28 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-SheetCopyDir", " ")
         self.assert_transcript_refused(r, rd, leaf, 1)
 
+    def test_tdr2_p5_a5_a_claim_release_that_throws_never_costs_the_typed_under_claim_stop(self) -> None:
+        """r2 pass 5 A5: the under-claim transcript refusal is a typed stop, but the claim release in the leg's finally threw (a claim file it cannot delete), past the stop:
+        exit 1, no CHAIN_RESULT. Under a transcript stop the release is reported on its line (RELEASE_FAILED) and the typed stop and CHAIN_RESULT stand. The throwing release
+        is injected into the copied module."""
+        runner = self.mutated_runner("$legWhy = Get-TranscriptPathRefusal $out", "$legWhy = Get-TranscriptPathRefusal $out", count=1)
+        mod = runner.parent / "VenueChain.psm1"
+        anchor = "    param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Nonce, [string]$ClaimDir = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5)\n"
+        mtext = mod.read_text(encoding="utf-8")
+        self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+        mod.write_text(mtext.replace(anchor, anchor + "    throw 'injected: the claim file cannot be deleted'\n"), encoding="utf-8")
+        rd = self.case / "lane-tdr2-p5-a5"
+        rd.mkdir(parents=True)
+        leaf = "quiet-01-fx-a-spec-under-claim.out.txt"
+        wrap = self.case / "late-dir-quiet-p5.ps1"
+        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap, runner=runner)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual((res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), ("TRANSCRIPT_PATH_REFUSED", "TRANSCRIPT_PATH_REFUSED", "under-claim"), res)
+        self.assertIn("RELEASE_FAILED", r.stdout)
+
     def test_tdr2_a4_timing_sweep_a_kind_answer_counts_only_within_its_bound_and_before_the_deadline(self) -> None:
         """r1 pass 3 A4 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker's bound was sampled BEFORE the worker started and a finished worker's answer was used however late the
         caller read it. The one rule (Get-TranscriptKindAnswerState, pure) is swept with a fake clock against an exact oracle: the room before the deadline from -5 s to +40 s

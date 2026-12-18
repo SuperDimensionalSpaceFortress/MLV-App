@@ -809,6 +809,11 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         $sArgs += @('-ExpectSpecSha256', [string]$Leg.specSha256)   # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1: the supplementary child runs the planned bytes or nothing
         if ($SheetCopyDir) { $sArgs += @('-SheetCopyDir', $SheetCopyDir) }
         L "LEG $($Leg.name) SUPPLEMENTARY_RUN venue=$suppVenue role=supplementary trigger=$Trigger quietVerdict=$($sq.verdict) quietMean=$(Format-Mean $sq.mean) capSec=$capSec umManifestSha256=$($built.sha256) spec=$($Leg.spec) backend=$(if ($Leg.backend) { $Leg.backend } else { 'spec' })"
+        # r2 pass 5 A4: the cap is read again IMMEDIATELY before the launch (the RUN line above may have used the room): the child never gets more than what is left
+        if ($TestSupplementaryCapSec -eq 0) {
+            $capSec = [Math]::Min($capSec, [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
+            if ($capSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$capSec at the launch" $false; return }
+        }
         $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec
         # R2-RESIDUE-2 r1 (adversary A2 on 36c22ed2): started=$false means the process listing before the launch used the whole allowance and NOTHING was launched: no client was killed and no job exists, so
         # no unresolved-job guard is armed; the offer is skipped like a deadline too near
@@ -973,7 +978,9 @@ foreach ($leg in $plan) {
                 }
                 continue
             }
-            Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting'
+            # (r2 pass 5 A5: under a transcript refusal the ticket's close is best effort, so a ticket it cannot delete never pre-empts the typed stop below)
+            if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { try { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting' } catch { Write-ChainDiag "ticket close failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" } }
+            else { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting' }
             if ($re.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN USAGE phase=under-claim"; break }
             if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = $re.reason; phase = 'under-claim' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; break }
             if ($re.verdict -in @('GATE_UNREADABLE', 'HOST_MISMATCH')) { $stopReason = $re.verdict; $exitCode = $(if ($re.verdict -ceq 'GATE_UNREADABLE') { 4 } else { 5 }); Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN $($re.verdict) phase=under-claim"; break }
@@ -1000,8 +1007,6 @@ foreach ($leg in $plan) {
             $legPin = $null
             if (-not $legWhy) { $legPin = Lock-TranscriptName $out; $legWhy = $legPin.refusal }
             if ($legWhy) { $stopReason = 'TRANSCRIPT_PATH_REFUSED'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = $legWhy; phase = 'leg-launch' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; break }
-            # r2 pass 4 A5: the bounded kind read and pin may have used the room: a leg never launches at or after -DeadlineUtc (the claim is released by the finally)
-            if ([DateTime]::UtcNow -ge $deadline) { if ($legPin -and $legPin.pin) { $legPin.pin.Dispose() }; $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-leg-launch' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-leg-launch"; break }
             $lArgs =@('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $Venue, '-LegSpec', $leg.spec, '-SourceCommit', $SourceCommit, '-BuildManifestSha256', $BuildManifestSha256)
             if ($leg.backend) { $lArgs += @('-Backend', $leg.backend) }
             # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3) + DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): the leg runs the bytes the planner
@@ -1014,6 +1019,9 @@ foreach ($leg in $plan) {
             # would be published as THIS child's observed spec hash. The file is only the operator's copy of the capture. The typed refusal is classified from the child's STDOUT only,
             # as the supplementary route does (a whole line on stderr is not the child's refusal record).
             try {
+            # r2 pass 4 A5 / pass 5 A4: the bounded kind read, the pin and the RUN line may have used the room: the deadline is read IMMEDIATELY before the launch, and a leg
+            # never launches at or after -DeadlineUtc (the pin by the finally below, the claim by the outer finally)
+            if ([DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-leg-launch' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-leg-launch"; break }
             $legCaptured = @(& $pwshExe @lArgs 2>&1)
             $legCode = $LASTEXITCODE
             $legLines = @($legCaptured | ForEach-Object { [string]$_ })
@@ -1101,7 +1109,14 @@ foreach ($leg in $plan) {
             }
             $ran = $true
         } finally {
-            if (-not $released) { L "CLAIM_RELEASED leg=$($leg.name) result=$(Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir)" }
+            if (-not $released) {
+                # r2 pass 5 A5: under a transcript stop, a release that throws (a claim file it cannot delete) is reported on the line, never thrown past the typed stop and
+                # CHAIN_RESULT; every other path keeps the base behaviour
+                if ($stopReason -ceq 'TRANSCRIPT_PATH_REFUSED') {
+                    $relResult = try { Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir } catch { "RELEASE_FAILED error=$($_.Exception.Message -replace '\s+', '_')" }
+                    L "CLAIM_RELEASED leg=$($leg.name) result=$relResult"
+                } else { L "CLAIM_RELEASED leg=$($leg.name) result=$(Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir)" }
+            }
         }
         if (-not $ran) { break }
     }

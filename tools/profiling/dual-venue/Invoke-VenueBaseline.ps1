@@ -100,12 +100,13 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     $code = [int]$ExitCodes[$Reason]
     Out-Line "BASELINE_EXIT code=$code reason=$Reason detail=$Detail"
     $r = [ordered]@{ schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; exitCode = $code; reason = $Reason; detail = $Detail; startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o') }
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A7): the "one result line" of this refusal is on STDOUT too, as the run's own BASELINE_RESULT is, so a refusal whose
+    # baseline-result.json cannot be written (a directory at that name, a RunDir not made yet) still hands its caller the typed result. (r2 pass 5 A6: printed BEFORE the file
+    # is written, so storage that stalls the file write never delays the typed result on stdout.)
+    Out-Line ('BASELINE_RESULT=' + ($r | ConvertTo-Json -Compress -Depth 6))
     if ($script:RunDirResolved -and (Test-Path -LiteralPath $script:RunDirResolved -PathType Container)) {
         try { [IO.File]::WriteAllText((Join-Path $script:RunDirResolved 'baseline-result.json'), ($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
     }
-    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A7): the "one result line" of this refusal is on STDOUT too, as the run's own BASELINE_RESULT is, so a refusal whose
-    # baseline-result.json cannot be written (a directory at that name, a RunDir not made yet) still hands its caller the typed result
-    Out-Line ('BASELINE_RESULT=' + ($r | ConvertTo-Json -Compress -Depth 6))
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r2 (adversary A2 sibling): a by-name read given up on is a live foreground thread the host would wait for at exit; end now.
     Complete-VenueProcess -ExitCode $code
     exit $code
