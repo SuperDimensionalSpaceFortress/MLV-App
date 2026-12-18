@@ -1626,10 +1626,17 @@ function Get-InputContentRefusal {
     # step back never lengthens the stopwatch's room. A budget with no .endUtc (a fixed claim TTL, the gate's 30 s, the lease's room) keeps the stopwatch alone.
     $contentEndUtc = $(if ($null -ne $script:guardBudget -and $null -ne $script:guardBudget.PSObject.Properties['endUtc'] -and $script:guardBudget.endUtc -is [datetime]) { $script:guardBudget.endUtc.ToUniversalTime() } else { $null })
     # r5 (hosted CI on da2db047, heavy 1/23): the stopwatch remainder keeps its pinned spelling; the UTC content end is applied to it as a second, separate cap
-    $contentRoom = {
+    # r6 (adversary-72ee3e2d.json A3): the stopwatch was sampled BEFORE the wall-clock lookup and its remainder used as it was, so a stall between the two reads left the room
+    # stale (a 1 s pause there read 2.5 s with 1.5 s left, and a read started under the 2 s floor). Both ends are now placed on the stopwatch (the UTC end at the stopwatch sample
+    # taken before the lookup plus the UTC remainder: never later than the true end) and the room is what is left of the nearer end at a stopwatch sample taken AFTER the lookup.
+    # .at is that last sample, the instant the room is true at (the spec read is charged the time since it).
+    $contentRoomAt = {
         $r = [double]($script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds)
-        if ($null -ne $contentEndUtc) { $r = [Math]::Min([double]$r, [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }
-        $r }
+        $endSec = [double]$script:guardBudget.sec
+        if ($null -ne $contentEndUtc) { $endSec = [Math]::Min([double]$endSec, ([double]$script:guardBudget.sec - $r) + [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }
+        $at = [double]$script:guardBudget.clock.Elapsed.TotalSeconds
+        [pscustomobject]@{ room = [double]($endSec - $at); at = $at } }
+    $contentRoom = { (& $contentRoomAt).room }
     foreach ($g in $script:guardedInputs) {
         if (-not $legPlanMode -and $g.kind -cne 'spec') { continue }
         # r4 adversary A1 (pass 1), A2 (pass 2): under 2 s left of the budget no content read STARTS, checked before EACH spec and build read (a spec read comes before the builds,
@@ -1650,8 +1657,9 @@ function Get-InputContentRefusal {
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
             # r5 pass 12 (adversary-4ee212ab.json A2): the stopwatch instant the read is sized at, sampled BEFORE the room (so the time charged to the read below is never less
             # than what really passed since the room was read)
-            $specSizedSec = $(if ($null -ne $script:guardBudget) { [double]$script:guardBudget.clock.Elapsed.TotalSeconds } else { 0.0 })
-            $specBound = $(if ($null -ne $script:guardBudget) { & $contentRoom } else { Get-SpecReadBoundSec })   # r4 A1: the lesser of the stopwatch and the UTC content end
+            # r6 (adversary-72ee3e2d.json A3): the room and the instant it is true at come from ONE joint sample ($contentRoomAt: the stopwatch read after the wall-clock lookup)
+            $specSizedSec = 0.0; $specBound = $null
+            if ($null -ne $script:guardBudget) { $sz = & $contentRoomAt; $specSizedSec = [double]$sz.at; $specBound = [double]$sz.room } else { $specBound = Get-SpecReadBoundSec }   # r4 A1: the lesser of the stopwatch and the UTC content end
             # r4 pass 2 (adversary-ec774de0.json A2): the 2 s floor is checked again HERE, where the read is sized (after the progress step, which can take the room the
             # check above saw): a read is never started with less, with the same answer as the check above (the scalar form skips it only at the open guard)
             if ($null -ne $script:guardBudget -and -not ($specBound -ge $script:GuardReadMinSec)) {
@@ -1665,19 +1673,29 @@ function Get-InputContentRefusal {
             # r5 pass 12 (adversary-4ee212ab.json A2): the read's own clock starts only at the call below, so it is handed what is LEFT of the allowance sized above (the time
             # since $specSizedSec, the seam's simulated duration or a real suspension, comes out of it), never the whole allowance again: the read ends where the sizing put its
             # end, and a spent remainder goes over as it is (Get-LegSpecRefusal and Read-SpecBytesWithin read a bound under 0 as no time, never as a default; r4 A3)
+            # r6 (adversary-72ee3e2d.json A2): the reader's own clock starts at its entry, so an answer it returns can lie past the end sized here (a stall between this line
+            # and its clock start is not charged to it). The end the sizing fixed ($specEndSec on the guard's stopwatch, and the budget's UTC content end) is checked again once
+            # the read returns: an answer after either end is not taken (the typed no-room refusal, as a read that never started; nothing is read again on it)
+            $specEndSec = $(if ($null -ne $script:guardBudget) { [double]$specSizedSec + [double]$specBound } else { [double]::PositiveInfinity })
             if ($null -ne $script:guardBudget) { $specBound = [double]$specBound - ([double]$script:guardBudget.clock.Elapsed.TotalSeconds - $specSizedSec) }
-            $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
+            $specLate = { ($null -ne $script:guardBudget) -and (([double]$script:guardBudget.clock.Elapsed.TotalSeconds -gt $specEndSec) -or ($null -ne $contentEndUtc -and [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds -le 0.0)) }
+            $lateHit = $(if ($null -ne $script:guardBudget) { [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the leg spec $($g.path) answered after the end $($script:guardBudget.what) sized for its read, so the answer is not taken; no leg runs on it" } })
+            $noAnswerHit =[pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
                 # changed in the wait into one the leg would throw on is LEG_SPEC_INVALID (or BAD_BACKEND) as on master; only a spec that is still runnable but is not the judged bytes
                 # is SPEC_CHANGED_AFTER_PREFLIGHT. Both come from ONE bounded read (Get-LegSpecRefusal answers '' with the sha256 of the bytes it judged), so no second read can differ.
                 $sr = @(Get-LegSpecRefusal $g.path $g.backend $specBound)
                 if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { return $noAnswerHit }
+                if (& $specLate) { return $lateHit }   # r6 A2: an answer after the sized end is not taken, whatever it says
                 if ($sr[0]) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$sr[0]; why = [string]$sr[1] } }
                 if ($g.specSha256 -and [string]$sr[2] -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $($sr[2]), judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
             } elseif ($g.specSha256) {
                 $specRead = Read-SpecBytesWithin $g.path $specBound
                 if ($specRead.state -ceq 'TIMEOUT') { return $noAnswerHit }
+                # r6 A2: an answer after the sized end is not taken; at the open guard the scalar form skips it as it skips a read it had no room for (the leg's own
+                # -ExpectSpecSha256 still binds the bytes it runs)
+                if (& $specLate) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }
                 if ($specRead.state -cne 'OK') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_READ_FAILED'; why = "the leg spec $($g.path) could not be read again after the preflight ($($specRead.error -replace '\s+', ' ')), so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" } }
                 $nowSha = Get-BytesSha256 $specRead.bytes
                 if ($nowSha -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $nowSha, judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
@@ -1707,7 +1725,10 @@ function Get-InputContentRefusal {
             $shareClock0 = $null; $shareEndSec = 0.0
             # r4 (adversary-af437ef2.json A1): the share is the lesser of the stopwatch remainder at $shareAtSec and the UTC content end, so a step past that end is no room. r5 (hosted
             # CI on da2db047, heavy 5/23): the r26 pinned form `$share = Min(<cap>, <budget> - <one sample>)` stays as it is and the UTC end caps it in a separate statement
-            if ($null -ne $script:guardBudget) { $shareAtSec = $script:guardBudget.clock.Elapsed.TotalSeconds; $share = [Math]::Min(330.0, $script:guardBudget.sec - $shareAtSec); if ($null -ne $contentEndUtc) { $share = [Math]::Min([double]$share, [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }; $shareClock0 = $script:guardBudget.clock; $shareEndSec = $shareAtSec + [Math]::Max(0.0, $share) }
+            if ($null -ne $script:guardBudget) { $shareAtSec = $script:guardBudget.clock.Elapsed.TotalSeconds; $share = [Math]::Min(330.0, $script:guardBudget.sec - $shareAtSec); if ($null -ne $contentEndUtc) { $share = [Math]::Min([double]$share, [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }; $shareClock0 = $script:guardBudget.clock; $shareEndSec = $shareAtSec + [Math]::Max(0.0, $share)
+                # r6 (adversary-72ee3e2d.json A3): the share's end is placed from the sample before the wall-clock lookup (never later than the true end), and the share the floor
+                # below checks and the read is handed is what is left of that end at a stopwatch sample taken AFTER the lookup: a stall between the two is charged, never room
+                $share = [double]$shareEndSec - [double]$script:guardBudget.clock.Elapsed.TotalSeconds }
             if ($share -lt $script:GuardReadMinSec) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "no time is left in $($script:guardBudget.what) to read and hash the staged build for $short; no leg runs on it" } }
             # r5 (key3 r4 B1): no artifact hash while no claim is held (a budget with artifactsOff); the manifest itself is still re-read and compared
             $verifyArtifacts = -not ($null -ne $script:guardBudget -and $script:guardBudget.artifactsOff)
@@ -1723,6 +1744,9 @@ function Get-InputContentRefusal {
             # is a no-room hit like the two above (noRoom: its refusal reads no input again). The share's own remainder, measured from before the call, never the budget's (pass 2 A1: the
             # share is capped at 330 s, so a 1000 s budget still had 671 s when the share ran out). An artifact read that ERRORED with room left stays an answered failure.
             $noRoomHash = (-not $gaveUp) -and [bool]$st.artifactsUnhashed -and ($share - $shareClock.Elapsed.TotalSeconds) -lt $script:GuardReadMinSec
+            # r6 (adversary-72ee3e2d.json A1): VenueChain bounds the manifest read and the hash on the guard's stopwatch only, so a wall clock stepped past the budget's UTC content
+            # end after the sizing still returned an answer, and it was taken. An answer the guard holds once that end has passed is not taken (the typed no-room refusal)
+            if (-not $gaveUp -and $null -ne $contentEndUtc -and [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds -le 0.0) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the staged build for $short answered after the end of $($script:guardBudget.what), so the answer is not taken; no leg runs on it" } }
             if ($st.state -ceq 'UNREACHABLE') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; locationUnknown = $gaveUp; noAnswer = $gaveUp; noRoom = $noRoomHash; readAbandoned = $gaveUp; why = "the staged build manifest for $short could not be read after the claim wait (or the open) within $within at $($st.path): $($st.error -replace '\s+', ' '); its digest cannot be re-validated, so no leg runs on it$(if ($gaveUp) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })" } }
             if ($st.state -cne 'STAGED' -and $st.state -cne 'NOT_STAGED') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; why = "the staged build manifest for $short read as '$($st.state)' after the claim wait; only STAGED with the validated digest opens a lease" } }
             if ($st.state -ceq 'NOT_STAGED') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'BUILD_NOT_STAGED'; why = "no staged build manifest for $short at $($st.path) any more; the runner stages and builds nothing" } }
