@@ -924,6 +924,15 @@ function ConvertFrom-VenueLegSpecText {
     $Text | & $script:VenueCmdletConvertFromJson -ErrorAction Stop
 }
 
+function Test-VenueSupplementaryRoom {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r12 (adversary pass 26 A4 on 7979cc29): the offer's admission floor as one rule. Invoke-VenueChain.ps1's run-time offer skips
+    # DEADLINE_NEAR when [int][Math]::Floor((deadline - now).TotalSeconds) -lt 60; this is its negation, so the census (which judges offers only when this holds at plan
+    # time) never lists an ultra-magnus output that no offer of the invocation can reach. Pure: reads only its two arguments.
+    param([Parameter(Mandatory)][datetime]$DeadlineUtc, [Parameter(Mandatory)][datetime]$NowUtc)
+    # (no [int] cast: a far deadline must not overflow here, before CHAIN_START; for every value an [int] holds the two agree)
+    return ([Math]::Floor(($DeadlineUtc - $NowUtc).TotalSeconds) -ge 60)
+}
+
 function Get-VenueSupplementarySpecSkip {
     <#
     .SYNOPSIS
@@ -959,6 +968,10 @@ function Get-VenueSupplementarySpecSkip {
     # own function, DualVenueRunner.psm1 Test-DvLegSpecBackend (one function, never a copy), so the offer and the binding can never disagree.
     # No backend to judge (no -Backend and no listed one) is no block for any backend, as before.
     if (-not $b) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    # r12 (adversary pass 26 A2 on 7979cc29): with no -Backend the leg runs the spec's FIRST member verbatim (Invoke-VenueLeg.ps1) and writes it into its receipt, while the
+    # job's summary names the canonical backend; the receipt validator compares the two ordinally (BACKEND_MISMATCH), so a derived member that is not exactly 'cuda' or
+    # 'cpu' (backends ["CPU"]) can never yield a valid receipt and is never offered. An explicit -Backend is the chain's canonical spelling already.
+    if (-not $Backend -and [Array]::IndexOf([string[]]@('cuda', 'cpu'), [string]$b) -lt 0) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     # r8 (pass 16 advisory A5): membership is judged for every backend, never only when the spec lists a truthy member: the `$backends.Count -gt 0` gate dropped falsy

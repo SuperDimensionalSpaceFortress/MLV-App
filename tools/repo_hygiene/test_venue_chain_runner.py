@@ -4379,12 +4379,18 @@ $out | ConvertTo-Json -Compress -Depth 3
         join = ("function global:Get-P25Join { param([Parameter(Position = 0)]$Path, [Parameter(Position = 1)]$ChildPath) "
                 f"if ([string]$ChildPath -ceq 'VenueChain.psm1' -and [string]$Path -ieq '{DV}') {{ $global:p20n++; '{mirror}' }} "
                 "else { [IO.Path]::Combine([string]$Path, [string]$ChildPath) } }")
+        # r12 (adversary pass 26 A3 on 7979cc29): an Import-Module alias whose wrapper runs the real cmdlet (-Global, the import flags kept) and substitutes the mirror only
+        # for the runner's own VenueChain.psm1; every other import is forwarded unchanged
+        imp = ("function global:Get-P25Join { param([Parameter(Position = 0)]$Name, [switch]$Force, [switch]$DisableNameChecking, [string[]]$Function) "
+               f"$n = [string]$Name; if ($n -ieq '{DV / 'VenueChain.psm1'}') {{ $global:p20n++; $n = '{mirror}' }} "
+               "$a = @{ Name = $n; Global = $true; Force = $Force; DisableNameChecking = $DisableNameChecking }; if ($Function) { $a.Function = $Function }; "
+               "Microsoft.PowerShell.Core\\Import-Module @a }")
         control = None
-        for i, alias in enumerate(("", "Join-Path", "Microsoft.PowerShell.Management\\Join-Path")):
+        for i, (alias, fn) in enumerate((("", ""), ("Join-Path", join), ("Microsoft.PowerShell.Management\\Join-Path", join), ("Import-Module", imp))):
             with self.subTest(alias=alias or "none"):
                 for f in (self.leg_log, self.quiet_log):
                     f.unlink(missing_ok=True)
-                prelude = f"{join}\nSet-Alias -Name '{alias}' -Value Get-P25Join -Scope Global\n" if alias else ""
+                prelude = f"{fn}\nSet-Alias -Name '{alias}' -Value Get-P25Join -Scope Global\n" if alias else ""
                 r = self._p20_inproc(RUNNER, [self.specs[0]], prelude, "-Backend", "cpu", rd=self.case / f"lane-P25A2-{i}")
                 out = r.stdout[-3000:] + r.stderr[-3000:]
                 self.assertNotIn("VENUE_HELPER_MISSING", r.stdout + r.stderr)
@@ -4395,6 +4401,55 @@ $out | ConvertTo-Json -Compress -Depth 3
                     self.assertIn(("sp-a.json", "ultra-magnus"), got[0], out)
                     control = got
                 self.assertEqual(got, control, out)
+
+    def test_r12_p26_a2_a_derived_backend_the_receipt_cannot_bind_is_never_offered(self) -> None:
+        """r12 (adversary pass 26 A2 on 7979cc29): with no -Backend the leg runs the spec's first member verbatim and the receipt validator compares it ordinally with the
+        job summary's canonical backend, so backends ["CPU"] (criteria under "CPU") can never yield a valid receipt; the offer derived CPU and called it eligible. A derived
+        member that is not exactly 'cuda' or 'cpu' is BACKEND_NOT_IN_SPEC. Controls: ["cpu"] and ["cuda", "cpu"] derive a canonical member and are offered; an explicit
+        -Backend cpu (the chain's canonical spelling) keeps its rule."""
+        def spec(backends: list, key: str) -> dict:
+            return {**SUPP_SPEC_BASE, "legId": "p26a2", "backends": backends, "criteria": {"acceptance": {key: []}, "supplementary": {key: []}}}
+        rows = [(spec(["CPU"], "CPU"), "''"), (spec(["Cpu"], "Cpu"), "''"), (spec(["c­pu"], "c­pu"), "''"),
+                (spec(["cpu"], "cpu"), "''"), (spec(["cuda", "cpu"], "cuda"), "''"), (spec(["CPU"], "cpu"), "'cpu'")]
+        self.assertEqual(self._skip_many(rows), ["BACKEND_NOT_IN_SPEC", "BACKEND_NOT_IN_SPEC", "BACKEND_NOT_IN_SPEC", "NONE", "NONE", "BACKEND_NOT_IN_SPEC"])
+
+    def test_r12_p26_a4_the_census_judges_no_offer_the_admission_floor_already_refuses(self) -> None:
+        """r12 (adversary pass 26 A4 on 7979cc29): the census judged offers whenever the plan read finished, also when the deadline already left less than the offer's 60 s
+        admission floor, so an eligible spec at ultra-magnus's claim path was refused LEG_SPEC_IS_CHAIN_OUTPUT (exit 2) by an invocation that could never claim ultra-magnus.
+        (1) TIMING SWEEP: Test-VenueSupplementaryRoom (the census gate) against the run-time floor rule (skip when floor(remaining s) < 60), over remaining time from -5 s to
+        125 s in 0.25 s steps plus the points either side of 60 s, with an exact oracle (fractions.Fraction); a fake clock (-NowUtc), never a sleep.
+        (2) The run-time floor in Invoke-VenueChain.ps1 is still that rule, so the two cannot drift apart.
+        (3) The adversary's input: the eligible spec at <ClaimDir>\\ultra-magnus.claim.json with -DeadlineUtc 45 s ahead is no chain output (no LEG_SPEC_IS_CHAIN_OUTPUT, the
+        spec intact, no ultra-magnus start); the control 600 s ahead still refuses it as an output (an offer can claim there)."""
+        steps = [Fraction(k, 4) for k in range(-20, 501)] + [Fraction(59999, 1000), Fraction(60), Fraction(600001, 10000), Fraction(5999999, 100000), Fraction(61)]
+        now = "[datetime]::SpecifyKind([datetime]'2026-12-18T00:00:00', 'Utc')"
+        lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking", f"$n = {now}", "$m = Get-Module VenueChain"]
+        for s in steps:
+            ticks = s * 10_000_000
+            self.assertEqual(ticks.denominator, 1)
+            lines.append(f"[string](& $m {{ param($d, $t) Test-VenueSupplementaryRoom -DeadlineUtc $d -NowUtc $t }} $n.AddTicks({int(ticks)}) $n)")
+        got = self._pwsh_script("p26a4-sweep.ps1", "\n".join(lines) + "\n", timeout=300)
+        want = [str((s.numerator // s.denominator) >= 60) for s in steps]
+        self.assertEqual(list(zip(steps, got)), list(zip(steps, want)))
+        self.assertEqual(sum(1 for w in want if w == "True") > 0 and sum(1 for w in want if w == "False") > 0, True)
+        chain = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' \"remainingSec=$remainSec\" $false; return }", chain)
+        self.assertIn("$remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)", chain)
+        for i, (ahead, output) in enumerate(((45, False), (600, True))):
+            with self.subTest(deadline_ahead=ahead):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                self.claims.mkdir(parents=True, exist_ok=True)
+                at_claim = self.claims / "ultra-magnus.claim.json"
+                spec_text = self.specs[0].read_text(encoding="utf-8")
+                at_claim.write_text(spec_text, encoding="utf-8")
+                args = self.chain_args(self.case / f"lane-P26A4-{i}", [at_claim], "-Backend", "cpu", "-SupplementaryHeldSec", "0")
+                args[args.index("-DeadlineUtc") + 1] = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=ahead))
+                r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual("LEG_SPEC_IS_CHAIN_OUTPUT" in (r.stdout + r.stderr), output, r.stdout[-3000:] + r.stderr[-3000:])
+                self.assertEqual(at_claim.read_text(encoding="utf-8"), spec_text)
+                self.assertNotIn("ultra-magnus", [v for _, v, _ in self.starts()])
+                at_claim.unlink(missing_ok=True)
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

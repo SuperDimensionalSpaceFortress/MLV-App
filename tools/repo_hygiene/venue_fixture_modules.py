@@ -16,8 +16,9 @@ import shutil
 from pathlib import Path
 
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r12 (adversary pass 25 A2): an import may also build its path with [IO.Path]::Combine($here, 'X.psm1') (Invoke-VenueChain.ps1's
-# VenueChain.psm1 import, so a caller's Join-Path alias never chooses the module the chain proves)
-_SIBLING_IMPORT = re.compile(r"^\s*Import-Module\s+\((?:Join-Path\s+\$(?:PSScriptRoot|here)\s+|\[IO\.Path\]::Combine\(\$(?:PSScriptRoot|here),\s*)'([^']+\.psm1)'\)",
+# VenueChain.psm1 import, so a caller's Join-Path alias never chooses the module the chain proves), and run Import-Module as a CmdletInfo object held in a variable named
+# *ImportModule (`& $vcImportModule (...)`, pass 26 A3: nor an Import-Module alias)
+_SIBLING_IMPORT = re.compile(r"^\s*(?:Import-Module|&\s+\$[A-Za-z]*ImportModule)\s+\((?:Join-Path\s+\$(?:PSScriptRoot|here)\s+|\[IO\.Path\]::Combine\(\$(?:PSScriptRoot|here),\s*)'([^']+\.psm1)'\)",
                              re.MULTILINE)
 # a module of a NEIGHBOURING folder, by a relative path that climbs one level: '..\<folder>\<name>.psm1' (imported or read as text)
 _CROSS_TREE_MODULE = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'(\.\.\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+\.psm1)'")

@@ -236,14 +236,17 @@ if ($null -ne $dTable) {
 $PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 # (r12 adversary pass 25 A2 on e05110b3: the module whose helper is proved below is imported from the SAME path the proof combines, never through Join-Path by name: a
-# caller's alias of it loaded a mirror, the proof refused it and every eligible offer read VENUE_HELPER_MISSING)
-Import-Module ([IO.Path]::Combine($here, 'VenueChain.psm1')) -Force -DisableNameChecking
+# caller's alias of it loaded a mirror, the proof refused it and every eligible offer read VENUE_HELPER_MISSING. r12 pass 26 A3 on 7979cc29: nor through Import-Module by
+# name, which a caller's alias answered the same way; it is a CmdletInfo object invoked as an object)
+$vcImportModule = [System.Management.Automation.CmdletInfo]::new('Import-Module', [Microsoft.PowerShell.Commands.ImportModuleCommand])
+& $vcImportModule ([IO.Path]::Combine($here, 'VenueChain.psm1')) -Force -DisableNameChecking
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r9 (adversary pass 19 A1 on 487a4515): the offer helper is the function object of THIS import (the loaded VenueChain module whose file is
 # the one just imported), read from that module's own function drive (functions only, never an alias), and every offer decision calls that object: a caller's global alias
 # of the name outranks every function in command lookup, so by name it answered the census and the launch separately (eligible, ineligible, eligible). $null when no such
 # function was brought (a sibling from another revision): each decision then throws VENUE_HELPER_MISSING, which the census reads as "never offered" (r10 pass 21 A2) and
 # the run-time offer as one typed SUPPLEMENTARY_ERROR skip. (The fixtures derive a runner's sibling modules from the import line above, venue_fixture_modules.py, which reads its [IO.Path]::Combine form too.)
 $suppSkipCommand = $null
+$suppRoomCommand = $null
 # (r12 adversary pass 24 A1/A2 on 5ac93861: the path is [IO.Path]::Combine and Get-Module is a CmdletInfo object invoked as an object, never a command name a caller can
 # alias: a qualified name such as 'Microsoft.PowerShell.Core\Get-Module' is aliasable too)
 $vcPath = [IO.Path]::Combine($here, 'VenueChain.psm1')
@@ -254,6 +257,9 @@ foreach ($vcM in @($vcLoaded)) {
         # name was captured from a sibling without the helper; only a function OF this module object is accepted)
         $vcFn = & $vcM { ${function:Get-VenueSupplementarySpecSkip} }
         if ($null -ne $vcFn -and [object]::ReferenceEquals($vcFn.Module, $vcM)) { $suppSkipCommand = $vcFn }
+        # (r12 pass 26 A4: the offer's admission-floor rule, the same proved-object read)
+        $vcFn = & $vcM { ${function:Test-VenueSupplementaryRoom} }
+        if ($null -ne $vcFn -and [object]::ReferenceEquals($vcFn.Module, $vcM)) { $suppRoomCommand = $vcFn }
     }
 }
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueLeaseBatch.ps1 (bounded read, the leg's refusals, the output identity guard)
@@ -495,7 +501,12 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 # table, so the table and every offer site read the same value.
 $suppEnabled = ($Venue -ceq 'bachelor') -and -not $NoSupplementary
 $suppDecision = @{}
-$suppJudge = ($suppEnabled -and -not $planDeadlineHit)
+# r12 (adversary pass 26 A4 on 7979cc29): nor when the deadline already leaves less than the offer's admission floor (Invoke-SupplementaryCore: DEADLINE_NEAR under 60 s).
+# Time only runs down, so no offer of this invocation can reach the ultra-magnus claim; the table stays empty and the census lists no ultra-magnus output, where a spec at
+# ultra-magnus's claim path was refused LEG_SPEC_IS_CHAIN_OUTPUT. The floor is the module's one rule (Test-VenueSupplementaryRoom), read as the proved object above; a
+# sibling without it judges as before (its decisions throw VENUE_HELPER_MISSING anyway).
+$suppRoom = ($null -eq $suppRoomCommand -or [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
+$suppJudge = ($suppEnabled -and -not $planDeadlineHit -and $suppRoom)
 foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
     $sdD = @{ why = ''; err = $null; eligible = $true }
     try {
