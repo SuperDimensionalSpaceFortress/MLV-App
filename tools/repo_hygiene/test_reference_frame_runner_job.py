@@ -290,6 +290,46 @@ class GeneratorTests(_GeneratorCase):
         self.refused(proc, "REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE")
         self.assertFalse(out.exists())
 
+    def test_a_tooling_commit_whose_gate_script_lacks_the_guard_the_job_calls_is_refused(self) -> None:
+        # r15, adversary r14 pass A3 on ec0bd66e, its own input and its class: the job dot-sources the bundle's gui-smoke-length-gate.ps1 and calls
+        # Test-GuiSmokeParentEnvironment -Environment <the scrubbed names> in its own process. A tooling commit that renamed the guard (its declaration and the
+        # capture's two calls) was admitted, and the job failed at captureSetup (227) on a venue, losing the capture's own acceptance or exit 44. Every form
+        # the job's call cannot bind to is refused at generation, typed, with no job written; the controls (an untyped -Environment, another parameter
+        # explicitly not mandatory) are still admitted.
+        clone = self.tmp / "parentguard-repo"
+        self.clone_fixture_repo(clone, self.head)
+        gate_rel, capture_rel = "tools/profiling/gui-smoke-length-gate.ps1", "tools/profiling/capture-reference-frame.ps1"
+        gate_text = (clone / gate_rel).read_bytes().decode("utf-8")
+        capture_text = (clone / capture_rel).read_bytes().decode("utf-8")
+        declaration = "    param([hashtable]$Environment = $null)\n"
+        self.assertEqual(gate_text.count(declaration.replace("\n", "\r\n")) + gate_text.count(declaration), 1, "guard declaration anchor vanished")
+        newline = "\r\n" if declaration.replace("\n", "\r\n") in gate_text else "\n"
+        anchor = declaration.replace("\n", newline)
+
+        def with_param(replacement: str) -> str:
+            return gate_text.replace(anchor, "    param(" + replacement + ")" + newline)
+        renamed = "Test-CaptureParentEnvironment"
+        cases = (("adversary-renamed", gate_text.replace("Test-GuiSmokeParentEnvironment", renamed), capture_text.replace("Test-GuiSmokeParentEnvironment", renamed), True),
+                 ("parameter-renamed", with_param("[hashtable]$Table = $null"), capture_text.replace("-Environment $ExtraEnv", "-Table $ExtraEnv"), True),
+                 ("parameter-wrong-type", with_param("[string[]]$Environment = $null"), capture_text, True),
+                 ("other-parameter-mandatory", with_param("[hashtable]$Environment = $null, [Parameter(Mandatory)][string]$Venue"), capture_text, True),
+                 ("other-parameter-mandatory-true", with_param("[hashtable]$Environment = $null, [Parameter(Mandatory = $true)][string]$Venue"), capture_text, True),
+                 ("nested-only", gate_text.replace("function Test-GuiSmokeParentEnvironment {", "if ($false) { function Test-GuiSmokeParentEnvironment {", 1)
+                  .replace("function Get-GuiSmokeRefusalReason {", "}" + newline + "function Get-GuiSmokeRefusalReason {", 1), capture_text, True),
+                 ("control-untyped", with_param("$Environment = $null"), capture_text, False),
+                 ("control-other-parameter-not-mandatory", with_param("[hashtable]$Environment = $null, [Parameter(Mandatory = $false)][string]$Venue = ''"), capture_text, False))
+        for label, gate, capture, refused in cases:
+            with self.subTest(label=label):
+                self.assertNotEqual((gate, capture), (gate_text, capture_text), f"{label}: mutation anchor vanished")
+                (clone / capture_rel).write_bytes(capture.encode("utf-8"))
+                proc, out = self._generate_at_committed_tools(clone, gate_rel, gate.encode("utf-8"), f"parentguard-{label}")
+                if refused:
+                    self.refused(proc, "REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD")
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, f"{label}: a guard the job's call binds to was refused: " + proc.stdout + proc.stderr)
+                    self.assertTrue(out.exists())
+
     @staticmethod
     def _spec_text(pristine: str, mutate, raw: dict[str, str] | None = None) -> bytes:
         """The committed spec with `mutate(spec, profile, clip)` applied, then each sentinel JSON fragment in `raw` swapped for raw text (a
@@ -3614,6 +3654,43 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                     env = self.probed_env(probe)
                     self.assertEqual([key for key in env if key.upper().startswith(("MLVAPP_UNUSED_", "MLVAPP_LABEL_"))], [], f"{label}: a scrubbed name reached the app")
 
+    def guard_swap(self, anchor: str, replacement: str) -> tuple[str, str]:
+        """capture_swap for the bundle's gui-smoke-length-gate.ps1 (the guard the off job dot-sources): the stand-in for a tooling commit whose guard differs."""
+        committed = _git("show", f"{self.head}:{CLOSURE[1]}")
+        text = committed.decode("utf-8")
+        self.assertEqual(text.count(anchor), 1, f"guard mutation anchor vanished: {anchor}")
+        mutated = text.replace(anchor, replacement).encode("utf-8")
+        old = f"sha256 = '{hashlib.sha256(committed).hexdigest()}'; base64 = '{base64.b64encode(committed).decode('ascii')}'"
+        new = f"sha256 = '{hashlib.sha256(mutated).hexdigest()}'; base64 = '{base64.b64encode(mutated).decode('ascii')}'"
+        return old, new
+
+    def test_the_scrub_guard_judges_the_inherited_values_not_empty_stand_ins(self) -> None:
+        # r15, adversary r14 pass A2 on d9749c9e, its own input: a pinned guard whose pace rule judges the VALUE (it refuses MLVAPP_PLAY_PACE_MODE only when it
+        # is exactly '1', reading $Environment[$name] when it is handed a table) returned OK, because the job handed it '' for every scrubbed name, and the
+        # job launched the capture without the variable the capture would have refused. The job now hands the guard the real inherited values, in process.
+        # The control: the same guard with the value '0' accepts, so the app runs.
+        anchor = "        if (([string]$name).ToUpperInvariant() -eq $script:GuiSmokePaceModeEnvironment) {"
+        value_rule = ("        $paceValue = if ($null -ne $Environment) { [string]$Environment[$name] } else { [string][System.Environment]::GetEnvironmentVariable([string]$name) }\n"
+                      "        if (([string]$name).ToUpperInvariant() -eq $script:GuiSmokePaceModeEnvironment -and $paceValue -ceq '1') {")
+        for label, value, refused in (("value-one-refused", "1", True), ("control-value-zero-accepted", "0", False)):
+            with self.subTest(label=label):
+                self.agent = self.tmp / f"agent-scrub-value-{label}"
+                (self.agent / "cache").mkdir(parents=True)
+                (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+                probe = self.tmp / f"scrub-value-{label}-env.txt"
+                ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"scrub-value-{label}", more_edits=(self.guard_swap(anchor, value_rule),),
+                                                                                      env_probe=probe, inherited_env={"MLVAPP_PLAY_PACE_MODE": value})
+                captured = pub / "capture-stdout.txt"
+                said = captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"
+                if refused:
+                    self.assertEqual(ran.returncode, 44, "adversary r14 A2 on d9749c9e: the guard was handed an empty value and the job ran a request the pinned "
+                                     "capture refuses: " + ran.stdout + ran.stderr + said)
+                    self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_PLAY_PACE_MODE", said)
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertEqual(ran.returncode, 0, f"{label}: a value the pinned guard accepts stopped the capture: " + ran.stdout + ran.stderr + said)
+                    self.assertNotIn("MLVAPP_PLAY_PACE_MODE", self.probed_env(probe), f"{label}: the scrubbed name reached the app")
+
     def test_every_value_the_job_records_reaches_the_capture_whatever_the_capture_scripts_defaults(self) -> None:
         # adversary A2 on cc0944cb, its own inputs: the job OMITTED -DisableLookAssist when the profile said false and -PresentedFrames when it was -1 (auto), so a
         # capture script's default ([switch]$DisableLookAssist = $true, [int]$PresentedFrames = 0) decided what the app ran while result.json recorded the job's
@@ -4392,6 +4469,88 @@ class GateSpecReaderDifferentialTests(unittest.TestCase):
         # every clip case (9 depths x arrays and objects) is canonical; a root key the job does not know is refused by the canonical validator, so the
         # root cases pin only that the reader never crashes on them
         self.assertGreaterEqual(accepted, 18, "the oracle admitted too few of the depth inputs for the comparison to mean anything")
+
+    @staticmethod
+    def spelled_strings(seed: int, count: int) -> list[tuple[str, str]]:
+        """`count` seeded pairs (JSON spelling, a second spelling of the SAME string): 1-4 atoms, each a lone high or low surrogate, a surrogate pair, a BMP
+        letter, an ASCII letter, a quote or a backslash, and each atom written as a \\u escape (either hex case) or raw (never raw for a lone surrogate, which
+        UTF-8 cannot carry). The second spelling re-draws every escape choice, so the two decode to the same string by construction."""
+        import random
+        rng = random.Random(seed)
+
+        def atoms() -> list[str]:
+            kinds = [lambda: chr(rng.randrange(0xD800, 0xDC00)), lambda: chr(rng.randrange(0xDC00, 0xE000)),
+                     lambda: chr(0x1F600 + rng.randrange(0, 64)), lambda: chr(rng.choice((0x00E9, 0x03A9, 0x4E2D, 0x2019))),
+                     lambda: rng.choice("aAzZ_"), lambda: rng.choice('"\\')]
+            return [rng.choice(kinds)() for _ in range(rng.randrange(1, 5))]
+
+        def spell(parts: list[str]) -> str:
+            out = []
+            for ch in parts:
+                units = [ch] if ord(ch) < 0x10000 else [chr(0xD800 + ((ord(ch) - 0x10000) >> 10)), chr(0xDC00 + ((ord(ch) - 0x10000) & 0x3FF))]
+                lone = len(units) == 1 and 0xD800 <= ord(ch) < 0xE000
+                if lone or rng.random() < 0.5:
+                    out.append("".join(("\\u%04X" if rng.random() < 0.5 else "\\u%04x") % ord(u) for u in units))
+                elif ch == '"':
+                    out.append('\\"')
+                elif ch == "\\":
+                    out.append("\\\\")
+                else:
+                    out.append(ch)
+            return "".join(out)
+        pairs = []
+        for _ in range(count):
+            parts = atoms()
+            pairs.append((spell(parts), spell(parts)))
+        return pairs
+
+    def test_the_reader_agrees_with_the_canonical_loader_on_every_member_name_and_string_spelling(self) -> None:
+        # r15, adversary r14 pass A1 on d9749c9e, its own input and its class (FIX-ROUND-CLASS-SWEEP-1 item 4: a differential over generated inputs against the
+        # canonical loader as the exact oracle): {"\uD800":null} as the selected clip's evidenceStatus is canonical (Python strings hold a lone surrogate), and
+        # System.Text.Json fails on a lone surrogate wherever it decodes the name, so the reader refused the spec as REFERENCE_FRAME_GATE_SPEC_INVALID. Seeded
+        # member names and string values, each spelled with lone surrogates, pairs, escapes and raw text: one member; the same name twice in two spellings (an
+        # exact duplicate, which load_json refuses); two different names; the name beside an ASCII case variant (free-form, canonical); a string value; and the
+        # selected profile's id spelled with escapes or with a surrogate appended. The reader accepts exactly when the oracle does, with the oracle's values.
+        def evidence(raw_value: str):
+            return self.render(lambda spec, profile, clip: clip.__setitem__("evidenceStatus", "__RAW__"), {'"evidenceStatus": "__RAW__"': '"evidenceStatus": ' + raw_value})
+        cases: list[tuple[str, bytes]] = [("adversary-d9749c9e-A1", evidence('{"\\uD800":null}'))]
+        for index, (first, again) in enumerate(self.spelled_strings(20261218, 40)):
+            other = self.spelled_strings(7000 + index, 1)[0][0]
+            cases += [(f"name-{index}", evidence('{"' + first + '":null}')),
+                      (f"name-dup-{index}", evidence('{"' + first + '":null,"' + again + '":1}')),
+                      (f"name-two-{index}", evidence('{"' + first + '":null,"' + other + '":1}')),
+                      (f"name-case-{index}", evidence('{"' + first + 'a":null,"' + again + 'A":1}')),
+                      (f"value-{index}", evidence('"' + first + '"'))]
+        for index, (first, _again) in enumerate(self.spelled_strings(20261219, 8)):
+            escaped_id = "".join(("\\u%04x" % ord(ch)) if ch in "wbl_d" else ch for ch in self.PROFILE)
+            cases += [(f"profile-id-escaped-{index}", self.render(lambda spec, profile, clip: profile.__setitem__("id", "__RAW__"), {'"id": "__RAW__"': f'"id": "{escaped_id}"'})),
+                      (f"profile-id-plus-{index}", self.render(lambda spec, profile, clip: profile.__setitem__("id", "__RAW__"), {'"id": "__RAW__"': f'"id": "{self.PROFILE}{first}"'}))]
+
+            # siblings of the class: the id of a profile or clip row that is NOT selected is read by the selector too (each row's id is compared)
+            def other_row_id(table: str):
+                def mutate(spec, profile, clip):
+                    selected = profile if table == "profiles" else clip
+                    next(row for row in spec[table] if row is not selected)["id"] = "__RAW__"
+                return mutate
+            cases += [(f"other-profile-id-{index}", self.render(other_row_id("profiles"), {'"id": "__RAW__"': f'"id": "{first}"'})),
+                      (f"other-clip-id-{index}", self.render(other_row_id("clips"), {'"id": "__RAW__"': f'"id": "{first}"'}))]
+        payloads = [{"b64": base64.b64encode(data).decode("ascii"), "profile": self.PROFILE, "clip": CLIP_ID} for _, data in cases]
+        results = _run_generator_functions(self.tmp, "Test-ReferenceFrameOrdinalMember,Read-ReferenceFrameGateSpec", "Read-ReferenceFrameGateSpec", payloads)
+        self.assertEqual(len(results), len(cases))
+        accepted = refused = 0
+        for index, ((label, data), got) in enumerate(zip(cases, results)):
+            expected = self.oracle(data, 20000 + index)
+            with self.subTest(case=label):
+                if expected is None:
+                    self.assertFalse(got["ok"], f"the canonical loader refuses this input and the reader admitted it: {got}")
+                    refused += 1
+                else:
+                    self.assertTrue(got["ok"], f"adversary r14 A1 on d9749c9e: the canonical loader admits this spelling and the reader refused it: {got}")
+                    self.assertEqual({k: got[k] for k in expected}, expected)
+                    accepted += 1
+        # both sides of the oracle are exercised: the duplicates are refused, the rest admitted
+        self.assertGreater(accepted, 100)
+        self.assertGreater(refused, 30)
 
     def test_the_blob_proof_is_git_s_own_object_id_over_the_bytes_read(self) -> None:
         # adversary A3 on cc0944cb (FIX-ROUND-CLASS-SWEEP-1 item 4): the proof that the bytes in memory ARE the committed blob is git's object id, so it is checked
