@@ -11107,6 +11107,8 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         """PowerShell that runs the REAL strip-copy and self-heal block of Invoke-VenueLeg.ps1 (its own text, from `$stripDir = $(if` through the self-heal loop) with stub captures."""
         return (
             f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+            # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r2: the leg imports the shared preflight too, whose Copy-VenueOutputByRename writes every strip copy
+            f"Import-Module '{psq(DV / 'VenueLegSpecPreflight.psm1')}' -Force -DisableNameChecking\n"
             f"$legText = [IO.File]::ReadAllText('{psq(DV / 'Invoke-VenueLeg.ps1')}')\n"
             "$a = $legText.IndexOf('    $stripDir = $(if')\n"
             "$e = $(if ($a -ge 0) { $legText.IndexOf('Write-Output \"DVE_VISUAL_$($preDir.Name)', $a) } else { -1 })\n"
