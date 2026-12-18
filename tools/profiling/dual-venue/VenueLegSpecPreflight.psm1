@@ -76,7 +76,9 @@ function Get-VenueLegSetPlanHostTopLevelRefusal {
         $true
     }
     foreach ($s in @($ast.EndBlock.Statements)) {
-        if ($s -is [Management.Automation.Language.FunctionDefinitionAst]) { continue }
+        # (r11 fix 1, adversary bea4fc37 A1: a definition whose name carries a scope or drive prefix, function global:X, defines X OUTSIDE the module while it is
+        # built, where no rollback takes it back: refused, so a definition is always the module's own)
+        if ($s -is [Management.Automation.Language.FunctionDefinitionAst] -and -not ([string]$s.Name).Contains(':')) { continue }
         if ($s -is [Management.Automation.Language.AssignmentStatementAst] -and $s.Operator -eq [Management.Automation.Language.TokenKind]::Equals -and
             $s.Left -is [Management.Automation.Language.VariableExpressionAst] -and $s.Left.VariablePath.IsScript) {
             $bad = $s.Right.Find($notAValue, $true)
@@ -94,9 +96,11 @@ function Add-VenueLegSetPlanHostRunnerCopies {
     # copy ahead of the global table, and a caller's global function of a host command's name, defined after the load, no longer hides the loaded host. A copy runs
     # the host's own script block, so it stays the host module's function (ModuleName DvLegSetPlanHost). Only the functions are set there: the module itself is not
     # imported into the runner, which would make it a nested module, gone from the top-level module table this loader reads.
+    # (r11 fix 1, adversary bea4fc37 A2: ONLY the planner's eight host commands are ever copied, each only when the host exports it, so no host can replace one of the
+    # runner's own commands)
     param([Parameter(Mandatory)]$Runner, [Parameter(Mandatory)]$HostModule)
     $script:VenueLegSetPlanHostRunner = $Runner
-    & $Runner { param($gHostModule) foreach ($gHostFn in @($gHostModule.ExportedFunctions.Keys)) { Microsoft.PowerShell.Management\Set-Item -LiteralPath ('Function:\script:' + $gHostFn) -Value $gHostModule.ExportedFunctions[$gHostFn].ScriptBlock -Force -ErrorAction Stop } } $HostModule
+    & $Runner { param($gHostModule, $gNames) foreach ($gHostFn in @($gNames)) { if ($gHostModule.ExportedFunctions.ContainsKey($gHostFn)) { Microsoft.PowerShell.Management\Set-Item -LiteralPath ('Function:\script:' + $gHostFn) -Value $gHostModule.ExportedFunctions[$gHostFn].ScriptBlock -Force -ErrorAction Stop } } } $HostModule @($script:VenueLegSetPlanHostCommands)
 }
 
 function Remove-VenueLegSetPlanHostRunnerCopies {
@@ -697,6 +701,10 @@ function Import-VenueLegSetPlanHostWithin {
                 # module published over the earlier host left that host's commands in place for the plan, and this load answered LOADED
                 $hostLacks = @(@($script:VenueLegSetPlanHostCommands) | Where-Object { -not $mod.ExportedFunctions.ContainsKey($_) })
                 if ($hostLacks.Count -gt 0) { throw "the module does not export $($hostLacks -join ', ')" }
+                # r11 fix 1 (adversary bea4fc37 A2): and EXACTLY those: a further function (Test-DvLegSetPlanHostImported, say) would be copied into the runner's own
+                # scope and replace the runner's own command of that name
+                $hostMore = @(@($mod.ExportedFunctions.Keys) | Where-Object { @($script:VenueLegSetPlanHostCommands) -notcontains $_ })
+                if ($hostMore.Count -gt 0) { throw "the module exports functions the planner does not call ($($hostMore -join ', '))" }
                 # r10 fix 1 (adversary 0819556b A5, A4 alias variant): the host exports FUNCTIONS only. An alias it exports wins a module-qualified call over the function
                 # of that name (so the checked function was not the command the planner ran) and is left behind by Remove-Module on a rollback.
                 $hostExtra = @(@($mod.ExportedAliases.Keys) + @($mod.ExportedCmdlets.Keys) + @($mod.ExportedVariables.Keys) | Where-Object { $_ })
