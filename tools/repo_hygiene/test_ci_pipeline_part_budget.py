@@ -834,6 +834,86 @@ class PipelinePartBudgetTests(unittest.TestCase):
                     mutated = solo_pattern + "|^" + variant.replace(".", "\\.") + "$"
                     self.assertEqual(_one_letter_case_variants_made_solo(mutated), [variant])
 
+    def test_the_solo_pattern_admits_no_raw_levels_name_but_the_six(self) -> None:
+        # r7 (adversary r7 pass 6c2618d7 A8; f6328e0a A5): the neighbour list above is a list of names a later card COULD add,
+        # so a rule shaped for a name not on it (`|AssistL$` for a later `...LookAssistL`) passed. The pattern's shape allows only
+        # literals, `\.`, groups, `|`, `^` and `$`, so every name it admits is spelled out here and checked instead: each
+        # alternative starts with `^`, and the only RawLevelsPipeline names it can admit are the six, each by its exact name.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern), [])
+        for added in (
+            "AssistL$", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssistL$", "^RawLevels", "^Raw",
+            "^RawLevelsPipeline\\.P5_", "(^RawLevelsPipeline\\.X$)", "", "^(Raw|Look)LevelsPipeline\\.", "Pipeline\\.P5_",
+        ):
+            with self.subTest(added=added):
+                self.assertNotEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + added), [], added)
+        for kept in ("^OtherClass\\.", "^RawLevelsPipelineX\\.", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssist$"):
+            with self.subTest(kept=kept):
+                self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + kept), [], kept)
+        # One of the six dropped is caught too: the six are solo, each by its exact name.
+        dropped = solo_pattern.replace("P5_HandSetLevelsSurviveReopenAndLookAssist|", "", 1)
+        self.assertNotEqual(dropped, solo_pattern)
+        self.assertNotEqual(_solo_alternatives_beyond_the_six(dropped), [])
+
+
+def _solo_spellings(pattern: str) -> list[str]:
+    """Every string the solo pattern spells, `^` and `$` kept as characters (its shape: literals, `\\.`, groups, `|`, `^`, `$`)."""
+
+    def alternation(index: int) -> tuple[list[str], int]:
+        options, index = sequence(index)
+        while index < len(pattern) and pattern[index] == "|":
+            more, index = sequence(index + 1)
+            options += more
+        return options, index
+
+    def sequence(index: int) -> tuple[list[str], int]:
+        spelled = [""]
+        while index < len(pattern) and pattern[index] not in "|)":
+            if pattern[index] == "(":
+                inner, index = alternation(index + 1)
+                if index >= len(pattern) or pattern[index] != ")":
+                    raise ValueError("unbalanced group in the solo pattern")
+                index += 1
+                spelled = [head + tail for head in spelled for tail in inner]
+            elif pattern[index] == "\\":
+                spelled = [head + pattern[index + 1] for head in spelled]
+                index += 2
+            else:
+                spelled = [head + pattern[index] for head in spelled]
+                index += 1
+        return spelled, index
+
+    spelled, end = alternation(0)
+    if end != len(pattern):
+        raise ValueError("unbalanced group in the solo pattern")
+    return spelled
+
+
+def _solo_alternatives_beyond_the_six(pattern: str) -> list[str]:
+    """Why the solo pattern could admit a RawLevelsPipeline name other than the six, or miss one of them; [] if it cannot."""
+    reasons: list[str] = []
+    exact: set[str] = set()
+    for spelling in _solo_spellings(pattern):
+        body = spelling.lstrip("^")
+        anchored = body != spelling
+        literal = body.rstrip("$")
+        whole = literal != body
+        if "^" in literal or "$" in literal:
+            continue  # an anchor inside a name never matches
+        if not anchored:
+            reasons.append(f"{spelling!r}: no ^, so it matches inside any name")
+        elif whole:
+            if literal.startswith("RawLevelsPipeline."):
+                exact.add(literal)
+                if literal not in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+                    reasons.append(f"{spelling!r}: a RawLevelsPipeline name that is not one of the six")
+        elif literal.startswith("RawLevelsPipeline.") or "RawLevelsPipeline.".startswith(literal):
+            reasons.append(f"{spelling!r}: no $, so it admits every later RawLevelsPipeline name with this prefix")
+    missing = sorted(set(RAW_LEVELS_LOOK_ASSIST_SOLOS) - exact)
+    if missing:
+        reasons.append(f"not solo by exact name: {missing}")
+    return reasons
+
 
 def _one_letter_case_variants_made_solo(solo_pattern: str) -> list[str]:
     """Each spelling of the six solo names with ONE letter's case swapped that `solo_pattern` matches (as `-cmatch` does)."""

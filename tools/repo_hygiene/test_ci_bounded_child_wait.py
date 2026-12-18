@@ -71,7 +71,8 @@ _VARIABLE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _GUARDED_DIFFERENCE = re.compile(r"\[int\]\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+-\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*\)", re.I)
 _MAX_WITH_DECIMAL_FLOOR = re.compile(r"(?:\[int\])?\[Math\]::Max\(", re.I)
 _RANGE_FLOOR = re.compile(r"\[ValidateRange\(\s*[0-9]+\s*,\s*[0-9]+\s*\)\]", re.I)
-_PARAM_BLOCK = re.compile(r"(?<![\w-])param\s*\(", re.I)
+# r7 pass 1 A1: `function F([int]$x)` and `filter F(...)` declare parameters too (a new variable that shadows a ranged one).
+_PARAM_BLOCK = re.compile(r"(?<![\w-])(?:param|(?:function|filter)\s+[\w-]+)\s*\(", re.I)
 _ADD_SCRIPT_OPEN = re.compile(r"\.AddScript\(\s*\{\s*$", re.I)
 _ADD_PARAMETERS = re.compile(r"\.AddParameters\(\s*@\(", re.I)
 _CAST_INTEGER = re.compile(r"\[(?:int|long)\]", re.I)
@@ -133,6 +134,95 @@ def _top_level(text: str, stops: str = ",") -> list[str]:
     return parts
 
 
+def _statement(text: str) -> str:
+    """The first statement of text: up to a top-level `;`, `|` or line break, or the bracket that closes an outer block."""
+    depth = 0
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "`" and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                return text[:index]
+            depth -= 1
+        elif depth == 0 and char in ";|\n":
+            return text[:index]
+        index += 1
+    return text
+
+
+def _kill_recorded(code: str) -> bool:
+    """r7 pass 1 A4: the Kill's catch only assigns the exception's text to $v, and the statements after it in the same block
+    keep $v (an assignment that reads $v, or +=) until Write-Host/-Output/-Warning/-Error or throw writes it, with no
+    return, break, continue, exit or throw before that and no branch around the write."""
+    recorded = _RECORDED_KILL.search(code)
+    if not recorded:
+        return False
+    v = re.escape(recorded.group(1))
+    catch_open = code.index("} catch {", recorded.start()) + len("} catch ")
+    catch_close = _closing(code, catch_open)
+    if catch_close is None or not re.fullmatch(rf"\s*\${v}\s*\+?=\s*\"[^\"]*\"\s*", code[catch_open + 1 : catch_close], re.I):
+        return False
+    tail = code[catch_close + 1 :]
+    for statement in _top_level(_block_tail(tail), ";"):
+        text = statement.strip()
+        if not text:
+            continue
+        if re.fullmatch(rf"(?:Write-(?:Host|Output|Warning|Error)|throw)\s+(?:\${v}|\"[^\"]*\${v}\b[^\"]*\")", text, re.I):
+            return True
+        if re.search(rf"\${v}\b", text, re.I):
+            kept = re.fullmatch(rf"\${v}\s*(\+?)=\s*(.+)", text, re.I | re.S)
+            if kept and (kept.group(1) == "+" or re.search(rf"\${v}\b", kept.group(2), re.I)):
+                continue
+            return False
+        if re.match(r"(?:return|break|continue|exit|throw)\b", text, re.I):
+            return False
+    return False
+
+
+def _block_tail(text: str) -> str:
+    """text up to the bracket that closes the block it sits in (quotes and inner brackets skipped)."""
+    depth = 0
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "`" and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                return text[:index]
+            depth -= 1
+        index += 1
+    return text
+
+
+def _end_invoke_guarded(code: str, end: re.Match[str]) -> bool:
+    """r7 pass 1 A3: EndInvoke($x) sits inside the THEN block of `if ($x.AsyncWaitHandle.WaitOne(<t>)) {`."""
+    guard = rf"\bif\s*\(\s*\${re.escape(end.group(1))}\.AsyncWaitHandle\.WaitOne\([^()]*\)\s*\)\s*\{{"
+    for match in re.finditer(guard, code, re.I):
+        close = _closing(code, match.end() - 1)
+        if close is not None and match.end() <= end.start() < close:
+            return True
+    return False
+
+
 class _Body:
     """The code of one `run:` body, read once: its lines, the joined text and every declared parameter."""
 
@@ -141,10 +231,13 @@ class _Body:
         self.text = "\n".join(lines)
         # name (lower case) -> [(declaration, the positional AddParameters value bound to it, or None)]
         self.params: dict[str, list[tuple[str, str | None]]] = {}
+        # (start, end) of every parameter list: a default there is read with its declaration, not as an assignment.
+        self.param_spans: list[tuple[int, int]] = []
         for match in _PARAM_BLOCK.finditer(self.text):
             close = _closing(self.text, match.end() - 1)
             if close is None:
                 continue
+            self.param_spans.append((match.end(), close))
             entries = _top_level(self.text[match.end() : close])
             bound: list[str] | None = None
             if _ADD_SCRIPT_OPEN.search(self.text[: match.start()]):
@@ -171,8 +264,9 @@ class _Body:
             return None
         found: list[tuple[str, str]] = []
         for match in re.finditer(rf"{ref}\s*([-+*/%]?)=(?!=)", self.text, re.I):
-            rest = self.text[match.end() :]
-            found.append((match.group(1), _top_level(rest.split("\n", 1)[0], ";}|")[0]))
+            if any(start <= match.start() < end for start, end in self.param_spans):
+                continue
+            found.append((match.group(1), _statement(self.text[match.end() :])))
         return found
 
     def admitted(self, expr: str, prefix: str = "", seen: frozenset[str] = frozenset()) -> bool:
@@ -203,11 +297,20 @@ class _Body:
         if key in seen:
             return False
         seen = seen | {key}
-        declared = self.params.get(key)
-        if declared:
-            return all(_RANGE_FLOOR.search(entry) or (value is not None and self.admitted(value, "", seen)) for entry, value in declared)
         assigned = self.assignments(name)
-        return bool(assigned) and all(op == "" and self.admitted(value, "", seen) for op, value in assigned)
+        if assigned is None or not all(op == "" and self.admitted(value, "", seen) for op, value in assigned):
+            return False  # r7 pass 1 A1: an assignment in a child scope makes a new variable that no range checks
+        declared = self.params.get(key)
+        if not declared:
+            return bool(assigned)
+        for entry, value in declared:
+            # r7 pass 1 A1: PowerShell does not validate a default, so the default must be admitted on its own.
+            default = re.search(rf"\${re.escape(name)}\s*=(.*)$", entry, re.I | re.S)
+            if default and not self.admitted(default.group(1), "", seen):
+                return False
+            if not (_RANGE_FLOOR.search(entry) or (value is not None and self.admitted(value, "", seen))):
+                return False
+        return True
 
 
 def unbounded_waits(body: str) -> list[str]:
@@ -219,15 +322,7 @@ def unbounded_waits(body: str) -> list[str]:
     for number, code in enumerate(code_of, start=1):
         if budget._is_dropped(code):
             continue
-        for call in _WAIT_CALL.finditer(code):
-            close = _closing(code, call.end() - 1)
-            if close is None:
-                continue  # read by _SPLIT_WAIT (arguments on a later line) or refused below as unbalanced
-            arguments = _top_level(code[call.end() : close])
-            timeout = 1 if call.group(1).lower() in ("waitall", "waitany") else 0
-            if len(arguments) > timeout and arguments[timeout].strip() and not parsed.admitted(arguments[timeout], code[: call.start()]):
-                found.append(f"{number}: {_UNREAD_TIMEOUT}")
-                break
+        line_start = len(found)
         for pattern, reason in (
             (_PARAMETERLESS_WAIT, "WaitForExit() has no bound"),
             (_PARAMETERLESS_TASK_WAIT, "Wait() has no bound"),
@@ -240,20 +335,24 @@ def unbounded_waits(body: str) -> list[str]:
         ):
             if pattern.search(code):
                 found.append(f"{number}: {reason}")
+        for call in _WAIT_CALL.finditer(code):
+            close = _closing(code, call.end() - 1)
+            timeout = 1 if call.group(1).lower() in ("waitall", "waitany") else 0
+            arguments = _top_level(code[call.end() : close]) if close is not None else []
+            if close is None or len(arguments) <= timeout or not arguments[timeout].strip():
+                # r7 pass 1 A2: arguments continued on a later line (a backtick), or WaitAll with one nested argument.
+                if len(found) == line_start:
+                    found.append(f"{number}: {_UNREAD_TIMEOUT}")
+                break
+            if not parsed.admitted(arguments[timeout], code[: call.start()]):
+                found.append(f"{number}: {_UNREAD_TIMEOUT}")
+                break
         ends = len(_END_INVOKE.findall(code))
-        own = [
-            end for end in _END_INVOKE_OF.finditer(code)
-            if re.search(rf"\${re.escape(end.group(1))}\.AsyncWaitHandle\.WaitOne\([^()]*\)\) \{{", code[: end.start()], re.I)
-        ]
-        if ends != len(own):
+        if ends != sum(1 for end in _END_INVOKE_OF.finditer(code) if _end_invoke_guarded(code, end)):
             found.append(f"{number}: EndInvoke without a bounded WaitOne first waits without a bound")
         if kills and _EMPTY_CATCH.search(code):
             found.append(f"{number}: an empty catch in a body that kills a child discards the failure")
-        recorded = _RECORDED_KILL.search(code)
-        written = recorded and re.search(
-            rf"(?:Write-(?:Host|Output|Warning|Error)|throw)\s+(?:\"[^\"]*)?\${re.escape(recorded.group(1))}\b", parsed.text, re.I
-        )
-        if _KILL.search(code) and not written:
+        if _KILL.search(code) and not _kill_recorded(code):
             found.append(f"{number}: a Kill whose failure is not recorded")
     return found
 
@@ -510,6 +609,40 @@ class BoundedWaitGuardTests(unittest.TestCase):
         )
         for body in bounded:
             with self.subTest(body=body):
+                self.assertEqual(unbounded_waits(body + "\n"), [], body)
+
+    def test_r7_pass_1_shapes_are_refused(self) -> None:
+        # r7 pass 1 (adversary 6c2618d7 A1-A4): each input the r7 guard first admitted.
+        refused = {
+            # A1: PowerShell does not validate a parameter's default, and a parameter of the same name in another function (or
+            # a plain variable in a child scope) is a different variable with no range.
+            "A1 default outside the range": "param([ValidateRange(0, 10)][int]$ms = -1)\n$p.WaitForExit($ms)",
+            "A1 function parameter of the same name": "param([ValidateRange(0,10)][int]$ms=5)\nfunction Invoke-Bad([int]$ms) { $p.WaitForExit($ms) }\nInvoke-Bad -ms (- (1))",
+            "A1 child-scope assignment": "param([ValidateRange(0, 10)][int]$ms = 5)\nfunction F { $ms = -1; $p.WaitForExit($ms) }",
+            "A1 filter parameter": "param([ValidateRange(0, 10)][int]$ms = 5)\nfilter F([int]$ms) { $p.WaitForExit($ms) }",
+            # A2: a timeout continued on the next line, and WaitAll with one nested argument.
+            "A2 backtick continuation": "$p.WaitForExit([int]`\n  (- (1)))",
+            "A2 WaitAll with one nested argument": "[Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@([Threading.Tasks.TaskCompletionSource[int]]::new().Task))",
+            # A3: EndInvoke in the else branch runs exactly when the bounded wait said the invocation is NOT done.
+            "A3 EndInvoke in the else branch": "$left = 1\nif ($pending.AsyncWaitHandle.WaitOne($left)) { } else { $reader.EndInvoke($pending) }",
+            "A3 EndInvoke after the if": "$left = 1\nif ($pending.AsyncWaitHandle.WaitOne($left)) { $ok = 1 }; $reader.EndInvoke($pending)",
+            "A3 negated wait": "$left = 1\nif (-not $pending.AsyncWaitHandle.WaitOne($left)) { $reader.EndInvoke($pending) }",
+            # A4: the note is erased before it is written, or written only on a branch that never runs.
+            "A4 note erased before the write": 'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; $kill = ""; Write-Host $kill',
+            "A4 write under if ($false)": 'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; if ($false) { Write-Host $kill }',
+            "A4 note erased inside the catch": 'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)"; $kill = "" }; Write-Host $kill',
+            "A4 return before the write": 'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; return; Write-Host $kill',
+        }
+        for label, body in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(unbounded_waits(body + "\n"), [], label)
+        admitted = (
+            'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; $kill = "TIMEOUT $kill"; Write-Host $kill',
+            "$left = 1\nif ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $f = 1 } }",
+            "param([ValidateRange(0, 10)][int]$ms = 5)\n$p.WaitForExit($ms)",
+        )
+        for body in admitted:
+            with self.subTest(admitted=body):
                 self.assertEqual(unbounded_waits(body + "\n"), [], body)
 
     def test_end_invoke_is_bounded_only_by_its_own_handle(self) -> None:
