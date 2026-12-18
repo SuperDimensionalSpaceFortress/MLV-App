@@ -2984,7 +2984,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             whys.append((r, w))
         # r10 (adversary-eadb2531.json A4): these are lines of today's agent (published fields), which writes its mode end as "mode-status" only
         want = [None if (r.startswith("mode-") and r != "mode-status") else self._r6_reason_oracle(r, w, tok) for r, w in whys]
-        self.assertGreater(sum(1 for x in want if x is not None), 80)
+        # (the floor was 80; the case-changed mode spellings no longer count as positives on these lines: 69 of 900 at seed 110606)
+        self.assertGreater(sum(1 for x in want if x is not None), 60)
         self.assertGreater(sum(1 for x in want if x is None), 150)
         got = self._r6_classes({f"c{i}": self._r6_line(r, w) for i, (r, w) in enumerate(whys)})
         bad = [(r, w, got[f"c{i}"], x) for i, ((r, w), x) in enumerate(zip(whys, want)) if got[f"c{i}"] != x]
