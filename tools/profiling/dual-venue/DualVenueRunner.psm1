@@ -634,12 +634,13 @@ function Get-DvCommittedFile {
     # ONE REVISION FOR EVERY READ (r13, adversary r11 pass-2 A4 on 15fb5be1: the filter check and the hash each named HEAD, so a HEAD moved between them
     # checked the filter under one commit's attributes and hashed under another's). HEAD is resolved once, and the blob, the attribute layers, the
     # attribute verdicts, the hash and the last commit all name that commit id.
-    if ([string]::IsNullOrEmpty($Commit)) {
-        $head = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD^{commit}')
-        if ($head.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
-        $headSha = ([Text.Encoding]::ASCII.GetString($head.bytes)).Trim()
-    } else { $headSha = $Commit }
+    # A given -Commit must itself name a commit (r13, adversary r13 pass A5 on 2e553c1f: a tree id was read and returned as headSha).
+    if (-not [string]::IsNullOrEmpty($Commit) -and $Commit -cnotmatch '^[0-9a-f]{40}$') { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
+    $head = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', $(if ([string]::IsNullOrEmpty($Commit)) { 'HEAD^{commit}' } else { "$Commit^{commit}" }))
+    if ($head.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
+    $headSha = ([Text.Encoding]::ASCII.GetString($head.bytes)).Trim()
     if ($headSha -cnotmatch '^[0-9a-f]{40}$') { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
+    if (-not [string]::IsNullOrEmpty($Commit) -and -not [string]::Equals($headSha, $Commit, [StringComparison]::Ordinal)) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
     $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', "${headSha}:$RelativePath")
     if ($blob.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
     $blobSha = ([Text.Encoding]::ASCII.GetString($blob.bytes)).Trim()
@@ -675,14 +676,25 @@ function Get-DvCommittedFile {
     $infoPath = [Text.UTF8Encoding]::new($false).GetString($infoPathRead.bytes).TrimEnd("`r", "`n")
     if ([string]::IsNullOrEmpty($infoPath)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     if (-not [IO.Path]::IsPathRooted($infoPath)) { $infoPath = Join-Path $RepoRoot $infoPath }
-    try {
-        if ([IO.File]::Exists($infoPath)) {
-            foreach ($infoLine in [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($infoPath)).Split("`n")) {
+    # $true when info/attributes is absent or holds no row. git skips a leading UTF-8 byte order mark and reads a line whose first non-blank character is
+    # '#' as a comment (r13, adversary r13 pass A4 on 2e553c1f: a BOM-led comment-only file was refused). It is read BEFORE the attribute verdict and again
+    # AFTER the hash (adversary r13 pass A1 on 2e553c1f: a row written between the two was read by the hash), so a row present at either read refuses.
+    # Boundary: a writer that adds a row and removes it again between the two reads, faster than the hash runs, is the repository's own git directory
+    # changing under the reader, the same class as its config (the generator's header: the repository itself, read as it is).
+    $infoHasNoRow = {
+        try {
+            if ([IO.Directory]::Exists($infoPath)) { return $false }
+            if (-not [IO.File]::Exists($infoPath)) { return $true }
+            $infoText = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($infoPath))
+            if ($infoText.Length -gt 0 -and $infoText[0] -eq [char]0xFEFF) { $infoText = $infoText.Substring(1) }
+            foreach ($infoLine in $infoText.Split("`n")) {
                 $infoRow = $infoLine.Trim()
-                if ($infoRow.Length -gt 0 -and -not $infoRow.StartsWith('#', [StringComparison]::Ordinal)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+                if ($infoRow.Length -gt 0 -and -not $infoRow.StartsWith('#', [StringComparison]::Ordinal)) { return $false }
             }
-        } elseif ([IO.Directory]::Exists($infoPath)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
-    } catch { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+            return $true
+        } catch { return $false }
+    }
+    if (-not (& $infoHasNoRow)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     $attrArgs = @('-c', 'core.attributesFile=/dev/null', "--attr-source=$headSha")
     $attrEnv = @{ GIT_ATTR_NOSYSTEM = '1' }
     # NO FILTER ATTRIBUTE AT ALL (r13, adversary r11 pass-2 A1 on 15fb5be1: a committed literal `filter=unset` or `filter=unspecified` printed like git's
@@ -698,6 +710,7 @@ function Get-DvCommittedFile {
     }
     $work = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs ($attrArgs + @('hash-object', "--path=$RelativePath", '--', $workFile)) -Environment $attrEnv
     if ($work.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($work.bytes)).Trim() -cne $blobSha) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    if (-not (& $infoHasNoRow)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     $content = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', 'blob', $blobSha)
     if ($content.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
     $last = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('log', '-1', '--format=%H', $headSha, '--', $RelativePath)
