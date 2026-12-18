@@ -201,6 +201,11 @@ function L([string]$Message) {
     if ($script:chainLogSafe) {
         $w = Write-VenueChainOutput -Path $script:chainLogFs -Text ($line + [Environment]::NewLine) -Append -SpecKeys $script:chainSpecKeys
         if ($w.state -ceq 'REFUSED') { $script:chainLogSafe = $false; Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): the chain log is not written from here on" }
+        elseif ($w.state -cne 'WRITTEN' -and ($script:transcriptRefusal -or $script:stopReason -ceq 'TRANSCRIPT_PATH_REFUSED')) {
+            # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r1 (pass 2 A3): once a transcript refusal is decided, a chain log that cannot be written (read-only, held) never costs the typed
+            # stop or CHAIN_RESULT: the log stops and stdout goes on
+            $script:chainLogSafe = $false; Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
+        }
         elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
     }
     Write-Output $line
@@ -431,7 +436,8 @@ function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$BoundSec) {
     $ps = [powershell]::Create()
     [void]$ps.AddScript($script:transcriptKindScript.ToString()).AddArgument([string[]]$Paths)
     $h = $ps.BeginInvoke()
-    if (-not $h.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Max(0.0, $BoundSec)))) { [void]$ps.BeginStop($null, $null); return $null }
+    # (r1 pass 2 A2: an abandoned worker is counted in VenueAbandonedReads, as the baseline's and the lease batch's are, so Complete-VenueProcess ends the process at once)
+    if (-not $h.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Max(0.0, $BoundSec)))) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return $null }
     $r = [string[]]@($ps.EndInvoke($h) | ForEach-Object { [string]$_ })
     $ps.Dispose()
     , $r
@@ -452,12 +458,16 @@ if (-not $planDeadlineHit) {
     $tPaths = @($tNames | ForEach-Object { Join-Path $RunDir $_ }) + @($(if ($chainLogSafe) { $chainLogFs }))
     $tBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $tRefused = Get-TranscriptRefusalsWithin $tPaths $tBound
+    # (r1 pass 2 A4: an answer that came at or after -DeadlineUtc is the deadline's, never a refusal: the fall-through, exit 3)
+    if ($null -ne $tRefused -and [DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true; $tRefused = @() }
     if ($null -eq $tRefused) {
         # no answer: the deadline's own (the fall-through, exit 3) when it bounded the wait, else fail closed
         if ($tBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true; $tRefused = @() }
         else { $chainLogSafe = $false; $tRefused = @("path=$RunDir kind=unreadable (the transcript names did not answer within 30 s)") }
     }
-    if ($chainLogSafe -and @($tRefused | Where-Object { $_.StartsWith("path=$chainLogFs kind=", [StringComparison]::Ordinal) }).Count -gt 0) { $chainLogSafe = $false }
+    # (r1 pass 2 A7: the -ChainLog line is matched whole, never by prefix: a -RunDir spelled '<log> kind=x' named another path)
+    $clLines = @('directory', 'link', 'device', 'unreadable' | ForEach-Object { "path=$chainLogFs kind=$_" })
+    if ($chainLogSafe -and @($tRefused | Where-Object { $clLines -ccontains $_ }).Count -gt 0) { $chainLogSafe = $false }
     $transcriptRefusal = @($tRefused) -join ', '
 }
 
@@ -1001,6 +1011,7 @@ $resultLine = 'CHAIN_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 6)
 if ($chainLogSafe) {   # (r1 adversary A2: never into a -ChainLog the identity guard did not clear; r2 adversary A1: and only through the identity-checked writer)
     $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys
     if ($w.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): CHAIN_RESULT goes to stdout only" }
+    elseif ($w.state -cne 'WRITTEN' -and ($transcriptRefusal -or $stopReason -ceq 'TRANSCRIPT_PATH_REFUSED')) { Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): CHAIN_RESULT goes to stdout only" }   # r1 pass 2 A3
     elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
 }
 Write-Output $resultLine

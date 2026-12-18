@@ -23,6 +23,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -788,6 +789,29 @@ class VenueChainRunnerTests(unittest.TestCase):
             prior.write_text("PROBE venue-quiet-probe-20261317T120000000Z bachelor samples=5 mean=5% state=QUIET\n", encoding="utf-8")
             r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", str(prior))
             self.assert_transcript_refused(r, rd, "chain.log", 1)
+        with self.subTest("read-only-chain-log-and-a-transcript-directory"):
+            # r1 pass 2 A3: a regular read-only chain.log is no refusal of its own, but its CHAIN_START append threw before the transcript refusal was published
+            self.setUp()
+            rd = self.case / "lane-tdr1-chainlog-ro"
+            (rd / "quiet-01-fx-a-spec-pre-claim.out.txt").mkdir(parents=True)
+            log = rd / "chain.log"
+            log.write_text("", encoding="utf-8")
+            os.chmod(log, stat.S_IREAD)
+            try:
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
+            finally:
+                os.chmod(log, stat.S_IREAD | stat.S_IWRITE)
+            self.assert_transcript_refused(r, rd, "quiet-01-fx-a-spec-pre-claim.out.txt", 1)
+        with self.subTest("chain-log-named-like-a-refusal-prefix"):
+            # r1 pass 2 A7: the -ChainLog line was matched by prefix, so -RunDir '<log> kind=lab' with a gate.log directory switched off a valid -ChainLog '<log>'
+            self.setUp()
+            log = self.case / "run"
+            log.write_text("", encoding="utf-8")
+            rd = self.case / "run kind=lab"
+            (rd / "gate.log").mkdir(parents=True)
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-ChainLog", str(log))
+            self.assert_transcript_refused(r, rd, "gate.log", 1)
+            self.assertEqual(chain_result(log.read_text(encoding="utf-8"))["stopReason"], "TRANSCRIPT_PATH_REFUSED", "the valid chain log lost the run record")
         with self.subTest("link-to-another-file"):
             # r1 adversary A2: the header's rule is absent or a regular file; a -ChainLog link to a file that is no spec was exempted and appended through
             self.setUp()
