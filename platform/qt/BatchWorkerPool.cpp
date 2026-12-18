@@ -574,10 +574,12 @@ BatchWorkerPool::CensusRead BatchWorkerPool::listedPids( bool queried, unsigned 
 {
     if( !queried && error != 234 /* ERROR_MORE_DATA */ ) return CensusRead::Failed;
     /* r12 (adversary ab7a74ac A1): spent() before each append and once before the first, so a query that ended after the
-     * wait collects nothing, and no append starts once the wait is spent (takeCensus drops a Failed read's pids) */
+     * wait collects nothing, and no append starts once the wait is spent. r12 (adversary b321b1b4 A2): what it collected
+     * before is never dropped: that list answers Short (not whole), and takeCensus hands its pids to owed; only a list
+     * cut before its first append answers Failed (it holds nothing to drop) */
     for( quint32 i = 0;; ++i )
     {
-        if( spent() ) return CensusRead::Failed;
+        if( spent() ) return i == 0 ? CensusRead::Failed : CensusRead::Short;
         if( i == count || i == capacity ) break;
         pids.append( static_cast<quint32>( ids[i] ) );
     }

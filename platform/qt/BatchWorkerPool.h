@@ -196,9 +196,10 @@ public:
     /* r12 (adversary ab7a74ac A1): what the Windows census read collects once its JobObjectBasicProcessIdList query has
      * returned. queried: the query succeeded (the list is whole); else error is its GetLastError() (ERROR_MORE_DATA: the
      * list is short). count and ids are the list (NumberOfProcessIdsInList, ProcessIdList), assignedNow its
-     * NumberOfAssignedProcesses. At most capacity pids are appended to pids, and spent() is asked before each append: a
-     * query that ended after the wait collects nothing, and a list cut short answers Failed (takeCensus then drops what
-     * it holds), so no append starts once the wait is spent (public for tests). */
+     * NumberOfAssignedProcesses. At most capacity pids are appended to pids, and spent() is asked before each append and
+     * once after the last: a query that ended after the wait collects nothing (Failed), and no append starts once the wait
+     * is spent. r12 (adversary b321b1b4 A2): a list cut after its first append answers Short and keeps what it collected,
+     * which takeCensus then hands to owed, so a collected pid is never dropped (public for tests). */
     static CensusRead listedPids( bool queried, unsigned long error, quint32 count, const quintptr *ids, quint32 assignedNow,
                                   quint32 capacity, QVector<quint32> &pids, quint32 &assigned,
                                   const std::function<bool()> &spent );
