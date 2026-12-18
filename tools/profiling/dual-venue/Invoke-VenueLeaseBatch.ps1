@@ -1838,7 +1838,10 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # r19 (sol r18 B2 sibling :1340): the read is bounded (Read-SpecBytesWithin), by what is left before -DeadlineUtc or by the caller's guard budget; no answer in it is the typed
     # SPEC_READ_TIMEOUT, never a read that holds the batch past its deadline. A read that threw stays what it was (not a JSON object).
     # r20: the read's result is $specRead, never $rd (rd is the rmdir alias the owner-footage route census refuses as a delete primitive, test_dual_venue_owner_footage_gate.py)
-    $specRead = Read-SpecBytesWithin $Path $(if ($BoundSec -ge 0) { $BoundSec } else { Get-SpecReadBoundSec })
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r4 (adversary-3e8539b4.json A3): "no bound given" is whether the caller passed one, never its sign. A guard whose budget was spent
+    # between its floor check and this read passes a NEGATIVE remainder, and reading that as "none" handed the read Get-SpecReadBoundSec (the 120 s cap in the guard worker, which
+    # has no -DeadlineUtc in scope). A bound that was passed is used as it is: Read-SpecBytesWithin starts no read on one at or under 0 (TIMEOUT at once, SPEC_READ_TIMEOUT here).
+    $specRead = Read-SpecBytesWithin $Path $(if ($PSBoundParameters.ContainsKey('BoundSec')) { $BoundSec } else { Get-SpecReadBoundSec })
     if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
     if ($specRead.state -cne 'OK') { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }   # a read that threw stays what it was (not a JSON object)
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the judging moved to VenueLegSpecPreflight.psm1 (Get-VenueLegSpecRefusal), the ONE predicate Invoke-VenueChain.ps1 and this script's scalar
