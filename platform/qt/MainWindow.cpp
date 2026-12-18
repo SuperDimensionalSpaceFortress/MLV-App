@@ -11652,22 +11652,23 @@ static QString previewEvidenceClipHeaderRefusal( const QString &clipPath, int di
 // detached thread (never on the GUI thread, which waits for nothing). It tries the backend mutex only while
 // backendInfoWorkerMayTry admits the instant against the session's own start (startedAtNs, taken before the worker
 // existed), so a worker first scheduled after its allowance or the bound never enters the backend, whose mutex taking
-// runs the queued deferred releases. 1 with info filled, 0 with it zeroed. The loop is the one
-// tests/console/preview_evidence_worker_start_sweep.cpp drives with a fake clock.
-static int previewEvidenceReadBackendInfoInTime( llrpGpuPlaybackReconBackendInfo_t *info, std::int64_t startedAtNs,
+// runs the queued deferred releases. 1 with info filled, 0 with it zeroed. r11 (luna r10 on d44c2803): that guard alone
+// was a check-then-act (passed at 499 ms, descheduled, called at 501 ms); each call is now also claimed on the entry gate
+// the session end revokes at its bound, so a worker the session end gave up on never enters the backend. The loop is
+// preview_evidence::readBackendInfoInTime (PreviewEvidenceDeadline.h), which tests/console/preview_evidence_worker_pause_sweep.cpp
+// drives with a fake clock and a pause at each step (preview_evidence_worker_start_sweep.cpp sweeps its bound check).
+static int previewEvidenceReadBackendInfoInTime( llrpGpuPlaybackReconBackendInfo_t *info,
+                                                 preview_evidence::BackendInfoEntryGate &gate, std::int64_t startedAtNs,
                                                  std::int64_t mutexWaitNs, std::int64_t boundNs )
 {
     memset( info, 0, sizeof( *info ) );
-    for( ;; )
-    {
-        const std::int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch() ).count();
-        if( !preview_evidence::backendInfoWorkerMayTry( nowNs, startedAtNs, mutexWaitNs, boundNs ) )
-            return 0;   // no backend work after the allowance or the bound
-        if( llrpGpuPlaybackReconGetBackendInfoWithin( info, 0 ) ) return 1;   // the mutex was free: taken at once
-        if( llrpGpuPlaybackReconWedged() ) return 0;
-        std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-    }
+    return preview_evidence::readBackendInfoInTime(
+        gate, startedAtNs, mutexWaitNs, boundNs,
+        []() { return static_cast<std::int64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch() ).count() ); },
+        [info]() { return llrpGpuPlaybackReconGetBackendInfoWithin( info, 0 ) != 0; },   // the mutex only if free
+        []() { return llrpGpuPlaybackReconWedged() != 0; },
+        []() { std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) ); } );
 }
 
 bool MainWindow::finishPreviewEvidenceSession()
@@ -11752,6 +11753,7 @@ bool MainWindow::finishPreviewEvidenceSession()
         int read = 0;
         std::int64_t answeredAtNs = 0;   // steady clock, stamped before set_value (published by it)
         std::promise<void> done;
+        preview_evidence::BackendInfoEntryGate gate;   // r11: the worker claims each backend call; the bound revokes
     };
     const std::shared_ptr<BackendInfoAnswer> answer = std::make_shared<BackendInfoAnswer>();
     memset( &answer->info, 0, sizeof( answer->info ) );
@@ -11774,7 +11776,7 @@ bool MainWindow::finishPreviewEvidenceSession()
     try
     {
         std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {
-            answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, backendInfoStartedAtNs,
+            answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, backendInfoStartedAtNs,
                                                                  backendInfoMutexWaitNs, backendInfoBoundNs );
             answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch() ).count();
@@ -11785,6 +11787,11 @@ bool MainWindow::finishPreviewEvidenceSession()
     catch( const std::exception & ) {}
     const bool backendInfoReady = backendInfoStarted
         && answered.wait_until( backendInfoDeadline ) == std::future_status::ready;
+    // r11 (luna r10 on d44c2803): the bound passed with no answer, so the worker is shut out of the backend here, on the
+    // gate it claims before every call. InBackend: it had claimed a call before this point, a read in flight (the wedge
+    // below covers it); NotEntered: it makes no backend call from now on, however late it is scheduled.
+    const preview_evidence::BackendInfoEntry backendInfoEntry = ( backendInfoStarted && !backendInfoReady )
+        ? answer->gate.revoke() : preview_evidence::BackendInfoEntry::NotEntered;
     const preview_evidence::BackendInfoVerdict backendInfoVerdict = preview_evidence::backendInfoVerdict(
         backendInfoStarted, backendInfoReady,
         std::chrono::duration_cast<std::chrono::nanoseconds>( backendInfoStartedAt.time_since_epoch() ).count(),
@@ -11799,7 +11806,10 @@ bool MainWindow::finishPreviewEvidenceSession()
         writer.abandon( backendInfoStarted
             ? QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN bound_ms=%1 (%2)" )
                   .arg( backendInfoBoundMs )
-                  .arg( backendInfoReady ? QStringLiteral( "answered after the bound" ) : QStringLiteral( "no answer in time" ) )
+                  .arg( backendInfoReady ? QStringLiteral( "answered after the bound" )
+                        : backendInfoEntry == preview_evidence::BackendInfoEntry::InBackend
+                        ? QStringLiteral( "no answer in time; a read that entered within the bound is in flight" )
+                        : QStringLiteral( "no answer in time; the worker is shut out of the backend" ) )
             : QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_THREAD_FAILED" ) );
         qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
         return false;

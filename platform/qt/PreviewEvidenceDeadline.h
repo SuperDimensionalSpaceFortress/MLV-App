@@ -4,6 +4,7 @@
 // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6 (adversary 8b07f68d A17): the verdict on the session-end backend-info read.
 // Standard C++ only, so tests/console/preview_evidence_deadline_sweep.cpp drives it with a fake clock.
 
+#include <atomic>
 #include <cstdint>
 
 namespace preview_evidence
@@ -42,6 +43,79 @@ inline bool backendInfoWorkerMayTry( std::int64_t nowNs, std::int64_t startedAtN
     if( nowNs < startedAtNs ) return false;
     const std::int64_t elapsedNs = nowNs - startedAtNs;
     return elapsedNs < mutexWaitNs && elapsedNs < boundNs;
+}
+
+// r11 (luna r10 on d44c2803, A15 remained): backendInfoWorkerMayTry alone is a check-then-act. A worker could pass it at
+// 499 ms, be descheduled, and call the backend at 501 ms, after the session end had already given up at 500 ms; the
+// backend's first trylock skips every check and runs the queued deferred releases. The entry gate makes the worker's
+// entry and the session end's give-up one serialized decision: the worker CLAIMS the gate right before each backend call
+// (after the bound check), and the session end REVOKES it when its bound passes with no answer. Whichever comes first
+// wins, on one atomic. After a revoke the worker never calls the backend again; a revoke that finds a claim reports
+// InBackend, a read that entered within the bound and is still running (the session end latches the wedge for it, as it
+// has since r2). tests/console/preview_evidence_worker_pause_sweep.cpp drives readBackendInfoInTime with a fake clock and
+// a pause injected at every point of the loop.
+#define PREVIEW_EVIDENCE_BACKEND_INFO_ENTRY_GATE 1
+
+enum class BackendInfoEntry
+{
+    NotEntered,   // no claim was held: the worker has not entered the backend and never will
+    InBackend     // the worker claimed its entry before this revoke: its read is in flight
+};
+
+class BackendInfoEntryGate
+{
+public:
+    // The worker, right before a backend call: true when it may make the call, false once the session end revoked.
+    bool claim() noexcept
+    {
+        int expected = kOpen;
+        return m_state.compare_exchange_strong( expected, kClaimed, std::memory_order_acq_rel );
+    }
+    // The worker, after the backend call returned. A revoke that came while it held the claim keeps the gate shut.
+    void release() noexcept
+    {
+        int expected = kClaimed;
+        if( !m_state.compare_exchange_strong( expected, kOpen, std::memory_order_acq_rel ) )
+            m_state.store( kRevoked, std::memory_order_release );
+    }
+    // The session end, when its bound passed with no answer. From here on the worker makes no backend call.
+    BackendInfoEntry revoke() noexcept
+    {
+        int seen = m_state.load( std::memory_order_acquire );
+        for( ;; )
+        {
+            if( seen == kRevoked ) return BackendInfoEntry::NotEntered;   // shut already, no claim inside
+            if( seen == kRevokedWhileClaimed ) return BackendInfoEntry::InBackend;
+            const int next = seen == kClaimed ? kRevokedWhileClaimed : kRevoked;
+            if( m_state.compare_exchange_weak( seen, next, std::memory_order_acq_rel ) )
+                return seen == kClaimed ? BackendInfoEntry::InBackend : BackendInfoEntry::NotEntered;
+        }
+    }
+
+private:
+    enum { kOpen = 0, kClaimed = 1, kRevoked = 2, kRevokedWhileClaimed = 3 };
+    std::atomic<int> m_state{ kOpen };
+};
+
+// The session-end backend-info worker's loop (finishPreviewEvidenceSession's detached thread). Each iteration: the bound
+// check, then the claim, then one backend call that takes the mutex only if it is free (tryBackend), then the release.
+// 1 when tryBackend answered, 0 otherwise. now() is steady-clock ns; tick() is the wait before the next try.
+template <class Now, class TryBackend, class Wedged, class Tick>
+int readBackendInfoInTime( BackendInfoEntryGate &gate, std::int64_t startedAtNs, std::int64_t mutexWaitNs,
+                           std::int64_t boundNs, Now now, TryBackend tryBackend, Wedged wedged, Tick tick )
+{
+    for( ;; )
+    {
+        if( !backendInfoWorkerMayTry( now(), startedAtNs, mutexWaitNs, boundNs ) )
+            return 0;   // no backend work after the allowance or the bound
+        if( !gate.claim() )
+            return 0;   // the session end gave up first: never enters the backend
+        const bool answered = tryBackend();
+        gate.release();
+        if( answered ) return 1;
+        if( wedged() ) return 0;
+        tick();
+    }
 }
 
 } // namespace preview_evidence
