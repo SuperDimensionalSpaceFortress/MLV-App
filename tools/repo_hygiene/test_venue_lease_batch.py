@@ -8644,7 +8644,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   ". ([scriptblock]::Create($t.Substring(0, $t.LastIndexOf('}')) + \"`n$cut`n}\"))\n"
                   "function Get-RunDirOutputRefusal { param($p) '' }\n"
                   "function Get-InputUnresolvedCode { param($p, [switch]$SkipRead) '' }\n"
-                  "function Get-LegSpecRefusal { param($p, $b) @('', '') }\n"
+                  # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r5: cut kind 'specread' cuts the room INSIDE the spec read (the read used it), so the NEXT read's own check is the exit;
+                  # a cut at the spec's progress line is now refused at that read's sizing (adversary-ec774de0.json A2), which is no longer the "next read" exit this row names
+                  "function Get-LegSpecRefusal { param($p, $b) $x = $script:guardBudget; if ($x.cutKind -ceq 'specread') { $x.sec = $x.clock.Elapsed.TotalSeconds + $x.room }; @('', '') }\n"
                   f"$here = '{psq(RUNNER.parent)}'; Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking\n"
                   f"$legPlanMode = $true; $AgentShare = '{psq(self.share)}'; $RunDir = 'r'; $Venue = 'bachelor'; $ClaimDir = 'c'; $artifactProbe = $null; $script:guardDelaySeam = $null; $script:claimWait = $null\n"
                   f"$stagedBuildProbe = [scriptblock]::Create([IO.File]::ReadAllText('{psq(manifest_probe)}'))\n"
@@ -8675,7 +8677,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # the claim loop refuses on that poll. Each exit has a row, its control next to it: the same exit with the manifest back answers nothing, stays noAnswer and is read again (INV-1).
         # The no-room exit before a read also has the real-process row above. The build read's own room check has no read before it to delay, so only a cut room reaches it, and the A/B read
         # given up on (sol's two-build form) is here because a real run of it costs two whole 30 s passes.
-        rows = {"no_room_next_read": ("@($spec, $a)", "'spec'", 1, 1, 0), "no_room_build_read": ("@($b1, $a)", "'build'", 2, 1, 0), "manifest_read_given_up": ("@($b1, $a)", "'build'", 1, 2.5, 1)}
+        rows = {"no_room_next_read": ("@($spec, $a)", "'specread'", 1, 1, 0),"no_room_build_read": ("@($b1, $a)", "'build'", 2, 1, 0), "manifest_read_given_up": ("@($b1, $a)", "'build'", 1, 2.5, 1)}
         passes = ",\n".join(f"[pscustomobject]@{{ site = '{site}'; gone = ${'true' if gone else 'false'}; inputs = {inputs}; kind = {kind}; item = {item}; room = {room}; stall = {'$true' if stall else '$false'} }}"
                             for site, (inputs, kind, item, room, stall) in rows.items() for gone in (True, False))
         got = {(d["site"], d["gone"]): d for d in self._guard_passes_in_memory(passes, self.commit_b)}
@@ -9676,21 +9678,24 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # budget leaves a NEGATIVE bound, and Get-LegSpecRefusal read any bound under 0 as "none given" and took Get-SpecReadBoundSec: in the guard worker (no -DeadlineUtc in its
         # scope) the 120 s cap. Swept: the remainder at the floor check r0 {2.0, 2.2, 3.0} s x the pause {0 .. 10} s on a virtual clock (no real sleep). The bound handed to the read
         # must be the guard's own remainder (at most max(0, r0 - pause)), never the 120 s default. The no-bound preflight call keeps its default (120 s, or -DeadlineUtc less 2 s).
+        # r5 (hosted CI on da2db047, heavy 5/23): the pause is the progress step, the one production step between the floor check and the sizing. The -GuardReadDelay 'spec' seam
+        # is the READ's own duration (as the identity and existence seams are, inside the bounded native walk), so it runs after the read is sized: swept as readPause {0, 3} s, it
+        # never takes the room the read was sized with (a 3 s read sized with 2.2 s still starts; the next read's own check is what refuses).
         names = "'Get-InputContentRefusal', 'Get-LegSpecRefusal', 'Get-SpecReadBoundSec'"
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   f"foreach ($n in {names}) {{ . ([scriptblock]::Create($ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true).Extent.Text)) }}\n"
-                  "$global:vt = 0.0; $global:pause = 0.0; $global:bounds = [Collections.Generic.List[double]]::new()\n"
+                  "$global:vt = 0.0; $global:pause = 0.0; $global:readPause = 0.0; $global:bounds = [Collections.Generic.List[double]]::new()\n"
                   "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
-                  "function Set-GuardProgress { param($g, $what, $kind) }\n"
-                  "function Wait-GuardReadSeam { param($k) $global:vt += $global:pause }\n"
+                  "function Set-GuardProgress { param($g, $what, $kind) $global:vt += $global:pause }\n"
+                  "function Wait-GuardReadSeam { param($k) $global:vt += $global:readPause }\n"
                   "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) $global:bounds.Add([double]$BoundSec); [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null } }\n"
                   "$legPlanMode = $true; $script:GuardReadMinSec = 2.0\n"
                   "$script:guardedInputs = @([pscustomobject]@{ kind = 'spec'; item = 0; path = 'C:\\nowhere\\leg.json'; backend = 'cpu'; specSha256 = ('0' * 64) })\n"
-                  "$rows = foreach ($r0 in @(2.0, 2.2, 3.0)) { foreach ($p in @(0.0, 0.5, 1.9, 2.0, 2.1, 2.3, 3.0, 10.0)) {\n"
-                  "    $global:vt = 30.0 - $r0; $global:pause = $p; $global:bounds.Clear()\n"
+                  "$rows = foreach ($r0 in @(2.0, 2.2, 3.0)) { foreach ($p in @(0.0, 0.5, 1.9, 2.0, 2.1, 2.3, 3.0, 10.0)) { foreach ($q in @(0.0, 3.0)) {\n"
+                  "    $global:vt = 30.0 - $r0; $global:pause = $p; $global:readPause = $q; $global:bounds.Clear()\n"
                   "    $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = 'claim'; code = 'SHARE_UNREACHABLE'; what = 'the test budget' }\n"
                   "    $hit = Get-InputContentRefusal\n"
-                  "    [pscustomobject]@{ r0 = $r0; pause = $p; bounds = @($global:bounds); code = [string]$hit.code; noRoom = [bool]$hit.noRoom } } }\n"
+                  "    [pscustomobject]@{ r0 = $r0; pause = $p; readPause = $q; bounds = @($global:bounds); code = [string]$hit.code; noRoom = [bool]$hit.noRoom } } } }\n"
                   # r4 pass 2: Get-LegSpecRefusal called directly with a spent (or zero) bound hands it to the read as it is, never the default
                   "$direct = foreach ($b in @(-5.0, -0.1, 0.0)) { $global:bounds.Clear(); $null = Get-LegSpecRefusal 'C:\\nowhere\\leg.json' 'cpu' $b; [pscustomobject]@{ given = $b; bounds = @($global:bounds) } }\n"
                   # the preflight's own call (no bound given) keeps its default: the 120 s cap with no -DeadlineUtc, -DeadlineUtc less 2 s with one
@@ -9698,7 +9703,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "$deadline = [DateTime]::UtcNow.AddSeconds(50); $global:bounds.Clear(); $null = Get-LegSpecRefusal 'C:\\nowhere\\leg.json' 'cpu'; $withDl = @($global:bounds)\n"
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows); direct = @($direct); noDl = $noDl; withDl = $withDl })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
         d = self._run_ps_json(script)
-        self.assertEqual(len(d["rows"]), 24, d)
+        self.assertEqual(len(d["rows"]), 48, d)
         eps = 1e-6
         for r in d["rows"]:
             left = r["r0"] - r["pause"]
