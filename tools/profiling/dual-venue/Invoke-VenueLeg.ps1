@@ -198,13 +198,14 @@ if ($null -ne $setPlan) {
         $childReceiptSha = ''
         foreach ($childLine in $childStdout) { if ($childLine -cmatch '^DVE_RECEIPT_SHA256=(?<s>[0-9A-Fa-f]{64})$') { $childReceiptSha = $Matches['s'] } }
         $legReceipt = $null
+        $legReceiptText = ''   # r18 (adversary pass 13 A2): the decoded TEXT too, so the matrix reader sees a member the parse dropped
         if ($receiptPath -and (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
             # r6 (adversary-de8e3799.json A4): read the receipt bytes ONCE; the figures come from them and the host-load read is bound to their sha256
-            try { $legReceiptBytes = [IO.File]::ReadAllBytes($receiptPath); $legReceiptSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($legReceiptBytes)); $legReceipt = [IO.StreamReader]::new([IO.MemoryStream]::new($legReceiptBytes), [Text.UTF8Encoding]::new($false), $true).ReadToEnd().TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { $legReceipt = $null; $legReceiptSha = '' }
+            try { $legReceiptBytes = [IO.File]::ReadAllBytes($receiptPath); $legReceiptSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($legReceiptBytes)); $legReceiptText = [IO.StreamReader]::new([IO.MemoryStream]::new($legReceiptBytes), [Text.UTF8Encoding]::new($false), $true).ReadToEnd().TrimStart([char]0xFEFF); $legReceipt = $legReceiptText | ConvertFrom-Json } catch { $legReceipt = $null; $legReceiptSha = ''; $legReceiptText = '' }
             # (a receipt that is not the bytes the child wrote binds no host load: the read below gets '' and is unknown)
             # adversary-b3d61554.json A5: bytes that are not the ones the child published are not this leg's receipt at all (as the baseline refuses them in Get-RowFigures): no figures and no
             # outcome are taken from them, so the row reads as a leg with no receipt, never the replacement's PASS and presented fps
-            if (-not [string]::Equals($legReceiptSha, $childReceiptSha, [StringComparison]::OrdinalIgnoreCase)) { $legReceiptSha = ''; $legReceipt = $null }
+            if (-not [string]::Equals($legReceiptSha, $childReceiptSha, [StringComparison]::OrdinalIgnoreCase)) { $legReceiptSha = ''; $legReceipt = $null; $legReceiptText = '' }
         }
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r3 (sol r2 B1): the leg's host-load standing, from its own hash-bound smoke result (the reader the lease batch and the chain
         # use); a provisional or unknown leg is printed as REFERENCE_PROVISIONAL, its row carries hostLoadState / hostLoadProvisional, and it is never measured.
@@ -222,7 +223,7 @@ if ($null -ne $setPlan) {
             $boundSha = Get-DvProp (Get-DvProp $legReceipt 'evidence') 'resultJsonSha256'
             Get-VenueLegHostLoad -ReceiptPath $receiptPath -ExpectResultJsonSha256 $(if ($boundSha -is [string]) { $boundSha } elseif ($null -eq $boundSha) { '' } else { 'not-a-sha' }) -PlannedLegType $plannedLegType -ExpectReceiptSha256 $legReceiptSha
         } else { $null })
-        $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $legReceipt -HostLoad $legHostLoad
+        $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $legReceipt -HostLoad $legHostLoad -ReceiptText $legReceiptText
         if ($null -ne $legReceipt) {
             $hlRefusal = Get-VenueReferenceHostLoadRefusal -LegId $(if ($row.receiptId) { [string]$row.receiptId } else { [string]$entry.legId }) -Standing $legHostLoad
             if ($hlRefusal) { Write-Output $hlRefusal; if (-not $row.note) { $row.note = "$hlRefusal (not a measurement)" } }

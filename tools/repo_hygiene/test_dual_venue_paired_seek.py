@@ -2270,6 +2270,139 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
             self.assertFalse(vrows[("v-two-look-casings", "obj")]["parsed"])
             self.assertIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", vrows[("v-two-look-casings", "dict")]["reasons"], "two casings of look in a dictionary receipt fail closed")
 
+    @requires_windows_pwsh
+    def test_r18_p13_a1_a_look_that_is_not_one_object_is_never_a_speed_cell_and_never_a_valid_receipt(self) -> None:
+        """r18 (adversary pass 13 A1): the M16-1456 corpus look wrapped in a one-element JSON array planned cpu-fullscreen-s2 (execution preflight refuses it), and
+        a receipt whose look is [{pairedSeek: {...}}] published 24.0 fps, because the predicate found no pairedSeek member on an array. A look that is not ONE
+        object (an array, a string, a number) fails closed in the planner, the matrix reader and the validator; a null look and an object look read as before."""
+        import hashlib as _hashlib
+        import shutil
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        corpus = json.loads((DV / "legs" / "m16-1456-grade-corpus-look-seek.json").read_text(encoding="utf-8"))
+        variants = {"look-array": dict(corpus, legId="m16-1456-grade-corpus-look-array", look=[corpus["look"]]),
+                    "look-array-no-paired": dict(corpus, legId="m16-1456-grade-corpus-look-array-plain", look=[{"lookFlavor": "cinematic"}]),
+                    "look-string": dict(corpus, legId="m16-1456-grade-corpus-look-string", look="cinematic")}
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p13-") as tmp:
+            root = Path(tmp) / "dual-venue"
+            shutil.copytree(DV, root)
+            for name, spec in variants.items():
+                (root / "legs" / f"{spec['legId']}.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                (root / "legsets" / f"p13-{name}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": f"p13-{name}", "card": spec["card"],
+                                                                             "clipId": spec["clipId"], "legs": [f"legs/{spec['legId']}.json"]}), encoding="utf-8")
+            ev = Path(tmp) / "ev"
+            (ev / "logs").mkdir(parents=True)
+            log = "playback_smoke.summary session=1 presented_fps=24.00 avg_render_work_ms=28.5\n"
+            (ev / "logs" / "smoke-run.log").write_text(log, encoding="utf-8", newline="")
+            sha = _hashlib.sha256(log.encode("utf-8")).hexdigest()
+            base = {"outcome": "PASS", "receiptId": "r", "legId": "m16-1456-grade-corpus-look-seek", "evidence": {"localEvidenceDir": str(ev), "logSha256": sha}}
+            rows = {"array-paired": dict(base, look=[{"pairedSeek": {"count": 6, "files": []}}]), "array-empty": dict(base, look=[]),
+                    "string": dict(base, look="cinematic"), "control-null": dict(base, look=None), "control-object": dict(base, look={"pairedSeek": None})}
+            vbase = {"outcome": "PASS", "admission": {"mode": "offline-test"}}
+            valid = {"v-array": dict(vbase, look=[{"pairedSeek": {"count": 0, "files": []}}]), "v-string": dict(vbase, look="x"),
+                     "v-control-null": dict(vbase, look=None), "v-control-object": dict(vbase, look={"pairedSeek": None})}
+            cases_path = Path(tmp) / "p13.json"
+            cases_path.write_text(json.dumps({"rows": {k: json.dumps(v) for k, v in rows.items()}, "valid": {k: json.dumps(v) for k, v in valid.items()}}), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                f"Import-Module '{root / 'DualVenueRunner.psm1'}' -Force\n"
+                f"$plans = foreach ($f in Get-ChildItem -LiteralPath '{root / 'legsets'}' -Filter 'p13-*.json' | Sort-Object Name) {{\n"
+                "  try { $p = Get-DvLegSetPlan -LegSetPath $f.FullName; [ordered]@{ set = $f.BaseName; planned = @($p.plan).Count; why = '' } }\n"
+                "  catch { [ordered]@{ set = $f.BaseName; planned = 0; why = $_.Exception.Message } } }\n"
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P13 | ConvertFrom-Json -AsHashtable\n"
+                "$entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'cpu-fullscreen-s2'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 2; legId = 'm16-1456-grade-corpus-look-seek' }\n"
+                "$hl = [pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true }\n"
+                "$rows = foreach ($k in $all['rows'].Keys) { foreach ($form in 'dict', 'obj') {\n"
+                "  $t = [string]$all['rows'][$k]; $rc = $(if ($form -eq 'dict') { , ($t | ConvertFrom-Json -AsHashtable) } else { , ($t | ConvertFrom-Json) })\n"
+                "  $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -HostLoad $hl\n"
+                "  [ordered]@{ case = $k; form = $form; presentedFps = $row.presentedFps; measured = (Test-DvMatrixRowMeasured -Row $row); note = [string]$row.note } } }\n"
+                "$vrows = foreach ($k in $all['valid'].Keys) { foreach ($form in 'dict', 'obj') {\n"
+                "  $t = [string]$all['valid'][$k]; $rc = $(if ($form -eq 'dict') { , ($t | ConvertFrom-Json -AsHashtable) } else { , ($t | ConvertFrom-Json) })\n"
+                "  $v = Test-DvReceiptValid -Receipt $rc -AllowOfflineTestMode\n"
+                "  [ordered]@{ case = $k; form = $form; reasons = (@($v.reasons) -join ' | ') } } }\n"
+                "[ordered]@{ plans = @($plans); rows = @($rows); valid = @($vrows) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_P13=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        plans = {r["set"][len("p13-"):]: r for r in got["plans"]}
+        self.assertEqual(sorted(plans), sorted(variants))
+        for name in variants:
+            with self.subTest(plan=name):
+                self.assertEqual(plans[name]["planned"], 0, f"{name}: a look leg whose look is not one object is never a matrix speed cell")
+                self.assertIn("paired-seek", plans[name]["why"])
+        by = {(r["case"], r["form"]): r for r in got["rows"]}
+        for case in ("array-paired", "array-empty", "string"):
+            for form in ("dict", "obj"):
+                with self.subTest(row=case, form=form):
+                    self.assertIsNone(by[(case, form)]["presentedFps"], f"{case} ({form}): a look that is not one object never publishes a rate")
+                    self.assertFalse(by[(case, form)]["measured"])
+                    self.assertIn("paired-seek", by[(case, form)]["note"])
+        for case in ("control-null", "control-object"):
+            for form in ("dict", "obj"):
+                self.assertEqual(by[(case, form)]["presentedFps"], 24.0, f"{case} ({form}): {by[(case, form)]['note']}")
+                self.assertTrue(by[(case, form)]["measured"], (case, form))
+        vby = {(r["case"], r["form"]): r for r in got["valid"]}
+        for case in ("v-array", "v-string"):
+            for form in ("dict", "obj"):
+                self.assertIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", vby[(case, form)]["reasons"], f"{case} ({form}): a look that is not one object fails closed")
+        for case in ("v-control-null", "v-control-object"):
+            for form in ("dict", "obj"):
+                self.assertNotIn("PAIRED_SEEK_", vby[(case, form)]["reasons"], (case, form))
+
+    @requires_windows_pwsh
+    def test_r18_p13_a2_a_paired_seek_member_the_receipt_text_names_twice_fails_closed(self) -> None:
+        """r18 (adversary pass 13 A2): ConvertFrom-Json keeps only the LAST of two same-name members, so "pairedSeek": null written before (or after) a
+        pairedSeek block left the validator ADVISORY and, null last, let the matrix reader count 24.0 fps. The TEXT shows both: a receipt text naming look,
+        look.pairedSeek or look.pairedSeekFrames more than once is PAIRED_SEEK_MEMBER_AMBIGUOUS in the validator and never a measured matrix cell, and the
+        leg runner and the baseline pass the receipt text to the matrix reader. A text with each member once reads as before (the control)."""
+        import hashlib as _hashlib
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        leg_src = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        base_src = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        self.assertIn("Get-DvMatrixRow -PlanEntry $entry -Receipt $legReceipt -HostLoad $legHostLoad -ReceiptText $legReceiptText", leg_src)
+        self.assertIn("Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -ReceiptText $rcText", base_src)
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p13-a2-") as tmp:
+            ev = Path(tmp) / "ev"
+            (ev / "logs").mkdir(parents=True)
+            log = "playback_smoke.summary session=1 presented_fps=24.00 avg_render_work_ms=28.5\n"
+            (ev / "logs" / "smoke-run.log").write_text(log, encoding="utf-8", newline="")
+            sha = _hashlib.sha256(log.encode("utf-8")).hexdigest()
+            head = json.dumps({"outcome": "PASS", "receiptId": "r", "legId": "m16-1456-grade-corpus-look-seek", "evidence": {"localEvidenceDir": str(ev), "logSha256": sha}})[:-1]
+            block = '{"count": 6, "files": []}'
+            rows = {"null-last": head + ', "look": {"pairedSeek": ' + block + ', "pairedSeek": null}}',
+                    "null-first": head + ', "look": {"pairedSeek": null, "pairedSeek": ' + block + '}}',
+                    "two-looks": head + ', "look": {"pairedSeek": ' + block + '}, "look": {"pairedSeek": null}}',
+                    "two-frame-lists": head + ', "look": {"pairedSeekFrames": [1], "pairedSeekFrames": null, "pairedSeek": null}}',
+                    "control-once": head + ', "look": {"pairedSeek": null}}'}
+            vhead = '{"outcome": "PASS", "admission": {"mode": "offline-test"}'
+            valid = {"v-null-first": vhead + ', "look": {"pairedSeek": null, "pairedSeek": {"count": 0, "files": []}}}',
+                     "v-null-last": vhead + ', "look": {"pairedSeek": {"count": 0, "files": []}, "pairedSeek": null}}',
+                     "v-control-once": vhead + ', "look": {"pairedSeek": null}}'}
+            cases_path = Path(tmp) / "p13a2.json"
+            cases_path.write_text(json.dumps({"rows": rows, "valid": valid}), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P13 | ConvertFrom-Json -AsHashtable\n"
+                "$entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'cpu-fullscreen-s2'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 2; legId = 'm16-1456-grade-corpus-look-seek' }\n"
+                "$hl = [pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true }\n"
+                "$rows = foreach ($k in $all['rows'].Keys) { $t = [string]$all['rows'][$k]; $rc = $t | ConvertFrom-Json -AsHashtable\n"
+                "  $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -HostLoad $hl -ReceiptText $t\n"
+                "  [ordered]@{ case = $k; presentedFps = $row.presentedFps; measured = (Test-DvMatrixRowMeasured -Row $row); note = [string]$row.note } }\n"
+                "$vrows = foreach ($k in $all['valid'].Keys) { $t = [string]$all['valid'][$k]; $rc = $t | ConvertFrom-Json -AsHashtable\n"
+                "  $v = Test-DvReceiptValid -Receipt $rc -AllowOfflineTestMode -ReceiptText $t\n"
+                "  [ordered]@{ case = $k; reasons = (@($v.reasons) -join ' | ') } }\n"
+                "[ordered]@{ rows = @($rows); valid = @($vrows) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_P13=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        by = {r["case"]: r for r in got["rows"]}
+        for case in ("null-last", "null-first", "two-looks", "two-frame-lists"):
+            with self.subTest(row=case):
+                self.assertIsNone(by[case]["presentedFps"], f"{case}: a paired-seek member named twice in the text never publishes a rate")
+                self.assertFalse(by[case]["measured"])
+                self.assertIn("paired-seek", by[case]["note"])
+        self.assertEqual(by["control-once"]["presentedFps"], 24.0, by["control-once"]["note"])
+        self.assertTrue(by["control-once"]["measured"])
+        vby = {r["case"]: r for r in got["valid"]}
+        for case in ("v-null-first", "v-null-last"):
+            self.assertIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", vby[case]["reasons"], f"{case}: the text names look.pairedSeek twice")
+        self.assertNotIn("PAIRED_SEEK_", vby["v-control-once"]["reasons"])
+
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
         the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and

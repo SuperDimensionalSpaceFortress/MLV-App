@@ -403,7 +403,7 @@ function Get-RowFigures([string]$ReceiptPath, $Leg, [string]$Backend, [object]$P
     if (-not (Test-DvOrdinalIn $outcomeText @('PASS', 'FAIL'))) { $f.noFigure = "RECEIPT_OUTCOME_$outcomeText"; return $f }
     $m =Get-DvProp $rc 'metrics'; $pb = Get-DvProp $rc 'playback'; $pm = Get-DvProp $m 'presentMonStats'
     $entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = $Leg.legId; backend = $Backend; displayMode = [string](Get-DvProp (Get-DvProp $rc 'display') 'requestedMode'); scaleFactor = Get-DvProp (Get-DvProp $rc 'scale') 'requestedScale' }
-    $row = try { Get-DvMatrixRow -PlanEntry $entry -Receipt $rc } catch { $null }
+    $row = try { Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -ReceiptText $rcText } catch { $null }   # the TEXT too (r18, adversary pass 13 A2)
     $f.outcome = [string](Get-DvProp $rc 'outcome')
     $f.fps = [ordered]@{
         presentedFps = $(if ($row) { $row.presentedFps } else { $null }); timelineFpsAfterFirstPresent = $(if ($row) { $row.timelineFpsAfterFirstPresent } else { $null })

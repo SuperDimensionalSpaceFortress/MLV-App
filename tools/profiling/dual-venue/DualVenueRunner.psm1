@@ -2970,6 +2970,13 @@ function Test-DvVisualTwinName {
     ([string]$Name).IndexOf('-visual-', [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
+function Test-DvIsLookObject {
+    # r18 (adversary pass 13 A1): is this value ONE JSON object -- a dictionary (ConvertFrom-Json -AsHashtable, Hashtable, OrderedDictionary) or a
+    # PSCustomObject (ConvertFrom-Json)? An array, a string, a number or a Boolean is not.
+    param([AllowNull()]$Value)
+    ($Value -is [System.Collections.IDictionary]) -or ($Value -is [System.Management.Automation.PSCustomObject])
+}
+
 function Test-DvPairedSeekLook {
     <#
     .SYNOPSIS
@@ -2987,6 +2994,9 @@ function Test-DvPairedSeekLook {
     #>
     param([AllowNull()]$Look)
     if ($null -eq $Look) { return $false }
+    # r18 (adversary pass 13 A1): a look that is not ONE object (a JSON array wrapping a look block, a string, a number) is no look block any reader
+    # resolves, and execution preflight refuses it; the member walk below found no pairedSeek on an array, so it fails closed here (paired).
+    if (-not (Test-DvIsLookObject $Look)) { return $true }
     if (@(Get-DvObjectMembersNamed $Look 'pairedSeekFrames').Count -gt 0) { return $true }
     foreach ($member in @(Get-DvObjectMembersNamed $Look 'pairedSeek')) {
         $paired = $member.Value
@@ -3439,7 +3449,9 @@ function Get-DvMatrixRow {
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r3 (sol r2 B1): -HostLoad is the leg's host-load standing (VenueChain.psm1 Get-VenueLegHostLoad, read by the caller from the leg's
     # hash-bound smoke result). The row carries hostLoadState and hostLoadProvisional; no standing reads 'unknown' / provisional, and a provisional row is never
     # a measurement (Test-DvMatrixRowMeasured), whatever its outcome and rates.
-    param([Parameter(Mandatory)]$PlanEntry, $Receipt, $HostLoad = $null)
+    # -ReceiptText (r18, adversary pass 13 A2): the text the receipt was parsed from; a paired-still member it names twice (or text the strict reader cannot
+    # inspect) is never a measured cell. A caller that omits it gets the parsed object's answer alone.
+    param([Parameter(Mandatory)]$PlanEntry, $Receipt, $HostLoad = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
     $row = [ordered]@{
         seq = $PlanEntry.seq; repeat = $PlanEntry.repeat; cellId = $PlanEntry.cellId; backend = $PlanEntry.backend
         requestedDisplay = $PlanEntry.displayMode; observedDisplay = 'UNKNOWN'; requestedScale = $PlanEntry.scaleFactor; effectiveScale = 'UNKNOWN'
@@ -3477,6 +3489,11 @@ function Get-DvMatrixRow {
         if (Test-DvPairedSeekLook $lookMember.Value) {
             $row.note = 'a paired-seek still leg (in-pass partner stills grabbed during Play: capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
         }
+    }
+    # r18 (adversary pass 13 A2): the parse kept only the last of two same-name members, so "pairedSeek": null after a block read as no paired leg
+    $textPaired = Get-DvReceiptTextPairedSeekFacts -ReceiptText $ReceiptText
+    if ($textPaired.duplicate -or $textPaired.unreadable) {
+        $row.note = 'the receipt text names look or a paired-seek member twice, or cannot be read strictly: an ambiguous paired-seek receipt is never a measured speed cell'; return [pscustomobject]$row
     }
     $display = Get-DvProp $Receipt 'display'
     if ($null -ne $display) {
@@ -7276,6 +7293,12 @@ function Test-DvReceiptValid {
     $receiptLooks = @(Get-DvObjectMembersNamed $Receipt 'look')
     $pairedMembers = @(foreach ($lookMember in $receiptLooks) { Get-DvObjectMembersNamed $lookMember.Value 'pairedSeek' })
     if ($receiptLooks.Count -gt 1 -or $pairedMembers.Count -gt 1) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt names look, or look.pairedSeek, in more than one letter case, so no one paired block is the receipt''s') }
+    # r18 (adversary pass 13 A1 sibling): the writer writes look as null or ONE object; a look that is anything else (an array wrapping a block, a string)
+    # hides any pairedSeek member from the read above, so it fails closed
+    if (@($receiptLooks | Where-Object { $null -ne $_.Value -and -not (Test-DvIsLookObject $_.Value) }).Count -gt 0) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt look is not one object (an array or a scalar), so no one paired block is the receipt''s') }
+    # r18 (adversary pass 13 A2): ConvertFrom-Json keeps only the LAST of two same-name members, so a look, look.pairedSeek or look.pairedSeekFrames the
+    # TEXT names twice ("pairedSeek": null beside a block) is visible only there; it fails closed whichever occurrence the parse kept
+    if ((Get-DvReceiptTextPairedSeekFacts -ReceiptText $ReceiptText).duplicate) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt text names look, look.pairedSeek or look.pairedSeekFrames more than once; ConvertFrom-Json keeps only the last, so no one paired block is the receipt''s') }
     $pairedSeek = $null
     if ($pairedMembers.Count -ge 1) { $pairedSeek = $pairedMembers[0].Value }
     # r8 (adversary r7 A1 / A2, Dot on #721 16:25:15Z): the paired-still CONTRACT -- how many stills, and which frames when listed -- is read from the
@@ -9317,6 +9340,39 @@ function Get-DvReceiptTextDisplayPathFacts {
         # SAME check decides `unreadable` here. The member walk above skips such a name (it is neither `venue` nor `displayPath`), so carries / duplicate stay as they were.
         $facts.unreadable = -not (Test-DvJsonTextReadable -Element $root)
     } catch { $facts = $unreadableFacts }
+    finally { $doc.Dispose() }
+    $facts
+}
+
+function Get-DvReceiptTextPairedSeekFacts {
+    <#
+    .SYNOPSIS
+    LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r18 (adversary pass 13 A2): what the receipt TEXT says about `look` and its paired-still members, read with
+    System.Text.Json (which, unlike ConvertFrom-Json, keeps both of two same-name members). Returns [pscustomobject]@{ parsed; unreadable; duplicate }:
+      parsed     -- the text is strict JSON with an object root and the walk completed;
+      unreadable -- non-empty text that is not strict JSON with an object root (System.Text.Json default options), so a duplicate cannot be ruled out;
+      duplicate  -- `look` appears more than once at the root, or one look object names pairedSeek or pairedSeekFrames more than once (any letter case,
+                    Test-DvMemberNameIs).
+    Empty text is neither: a caller that supplies no text keeps the parsed object's answer.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$ReceiptText)
+    $facts = [pscustomobject]@{ parsed = $false; unreadable = $false; duplicate = $false }
+    if ([string]::IsNullOrEmpty($ReceiptText)) { return $facts }
+    $doc = $null
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($ReceiptText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { $facts.unreadable = $true; return $facts }
+    try {
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { $facts.unreadable = $true; return $facts }
+        $looks = @(Get-DvJsonMembersNamed -Element $root -Name 'look' -SkipUnreadable)
+        $duplicate = ($looks.Count -gt 1)
+        foreach ($l in $looks) {
+            if ($l.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+            foreach ($member in 'pairedSeek', 'pairedSeekFrames') {
+                if (@(Get-DvJsonMembersNamed -Element $l.Value -Name $member -SkipUnreadable).Count -gt 1) { $duplicate = $true }
+            }
+        }
+        $facts.parsed = $true; $facts.duplicate = $duplicate
+    } catch { $facts.parsed = $false; $facts.unreadable = $true }
     finally { $doc.Dispose() }
     $facts
 }
