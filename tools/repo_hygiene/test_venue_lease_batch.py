@@ -9087,7 +9087,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         d = self._run_ps_json(script)
         self.assertLess(d["sec"], 4.0, f"the retry's claim request kept waiting after the wall clock passed -DeadlineUtc: {d}")
         self.assertEqual((d["granted"], d["state"], d["abandoned"]), (False, "REQUEST_NO_ANSWER", 1), d)
-        self.assertIn("(the wall clock reached -DeadlineUtc less 1 s first)", d["why"], d)
+        self.assertIn("(the wall clock reached -DeadlineUtc less 1 s first, ", d["why"], d)
 
     def test_deadline_sliced_wait_retry_release_ends_at_a_wall_clock_step_past_the_deadline(self) -> None:
         # Invoke-ClaimRetryRelease lifted from the runner, a claim share that never answers, 30 s to -DeadlineUtc (so the bound is the whole 1 s reserve). Stepped before the call: no release
@@ -9144,6 +9144,79 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         d = self._sliced_guard(4, None, 0.0)
         self.assertGreaterEqual(d["sec"], 3.5, f"a wall-clock step cut a guard budget that has no deadline end: {d}")
         self.assertEqual((d["code"], d["readAbandoned"], d["abandoned"]), ("SHARE_UNREACHABLE", True, 1), d)
+
+    # r1 adversary (adversary-fd0d03f7.json) A1/A2/A3. The UTC step is driven by a process env var (MLV_TEST_STEP: '1' = stepped now; 'N<k>' = stepped from the k-th wall-clock read on),
+    # so a worker in its own runspace can step the clock right before it answers (A2), and a setup stall comes from a slow Get-Item / Join-Path that the setup calls (A3).
+    STEP_SEAM = ("$env:MLV_TEST_STEP = ''; $global:utcReads = 0\n"
+                 "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $global:utcReads++; $s = [string]$env:MLV_TEST_STEP\n"
+                 "    $on = ($s -ceq '1') -or ($s -clike 'N*' -and $global:utcReads -ge [int]$s.Substring(1)); [DateTime]::UtcNow.AddSeconds($(if ($on) { 3600 } else { 0 })) } }\n")
+
+    def _lift(self, names: tuple[str, ...], stub: Path, extra: str = "") -> str:
+        return (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                "foreach ($n in @(" + ", ".join(f"'{n}'" for n in names) + ")) { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                f"$here = '{psq(stub)}'; $Venue = 'bachelor'; $ClaimDir = 'c'; $legPlanMode = $false; $script:claimWait = $null; $script:guardDelaySeam = $null\n" + self.STEP_SEAM + extra)
+
+    def test_deadline_sliced_wait_adv_a1_an_end_passed_during_the_setup_starts_no_worker(self) -> None:
+        # A1: the wall clock steps past the end between the room check and BeginInvoke (from the 2nd wall-clock read on: the 1st is the room). No request, release or guard read is started,
+        # and each ends typed (REQUEST_NO_ROOM, NO_ROOM, a fail-closed guard refusal). On fd0d03f7 the worker was started and then given up on. ~2 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-a1-", dir=self.case))
+        mark = psq(stub) + "\\started.log"
+        (stub / "VenueChain.psm1").write_text(
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [IO.File]::AppendAllText('" + mark + "', \"request`n\"); [Threading.Thread]::Sleep(600000) }\n"
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [IO.File]::AppendAllText('" + mark + "', \"release`n\"); [Threading.Thread]::Sleep(600000) }\n", encoding="utf-8")
+        script = (self._lift(("Invoke-ClaimRetryRequest", "Invoke-ClaimRetryRelease", "New-GuardBudget", "Invoke-InputGuard", "Get-GuardTimingText"), stub,
+                             "$script:GuardReadMinSec = 2; $script:GuardWorkerFunctions = @(); $script:GuardWorker = [scriptblock]::Create(\"param(`$A) [IO.File]::AppendAllText('" + mark + "', 'guard'); [Threading.Thread]::Sleep(600000)\")\n")
+                  + "$env:MLV_TEST_STEP = 'N2'; $global:utcReads = 0; $r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(30)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
+                  "$script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
+                  "$env:MLV_TEST_STEP = 'N2'; $global:utcReads = 0; $rel = [string](Invoke-ClaimRetryRelease ([DateTime]::UtcNow.AddSeconds(30)) 'a1-n')\n"
+                  "$script:guardBudget = New-GuardBudget 10 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(10)) -Force\n"
+                  "$env:MLV_TEST_STEP = 'N1'; $global:utcReads = 0; $h = Invoke-InputGuard\n"
+                  "[Threading.Thread]::Sleep(500)\n"
+                  f"[Console]::Out.WriteLine(([pscustomobject]@{{ request = $r.state; release = $rel; guard = $h.code; guardAbandoned = [bool]$h.readAbandoned; guardUnknown = [bool]$h.locationUnknown; started = @(if (Test-Path '{mark}') {{ [IO.File]::ReadAllText('{mark}') }}) }} | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertEqual(d["started"], [], f"a worker was started after the end passed during its setup: {d}")
+        self.assertEqual(d["request"], "REQUEST_NO_ROOM", d)
+        self.assertTrue(d["release"].startswith("NO_ROOM "), d)
+        self.assertEqual((d["guard"], d["guardAbandoned"], d["guardUnknown"]), ("SHARE_UNREACHABLE", False, True), d)
+
+    def test_deadline_sliced_wait_adv_a2_an_answer_seen_after_the_end_is_not_taken(self) -> None:
+        # A2: the worker steps the wall clock past the end and THEN answers (RELEASED; a clean guard pass), so its answer is seen after the end. It is not acted on: the release is given up on
+        # (the write suppression on) and the guard is the fail-closed refusal. On fd0d03f7 the signaled slice was taken as an answer. ~2 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-a2-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text(
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [Threading.Thread]::Sleep(300); [Environment]::SetEnvironmentVariable('MLV_TEST_STEP', '1'); 'RELEASED' }\n", encoding="utf-8")
+        script = (self._lift(("Invoke-ClaimRetryRelease", "New-GuardBudget", "Invoke-InputGuard", "Get-GuardTimingText"), stub,
+                             "$script:GuardReadMinSec = 2; $script:GuardWorkerFunctions = @(); $script:GuardWorker = { param($A) [Threading.Thread]::Sleep(300); [Environment]::SetEnvironmentVariable('MLV_TEST_STEP', '1'); [pscustomobject]@{ hit = $null; abandoned = 0 } }\n")
+                  + "$script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
+                  "$rel = [string](Invoke-ClaimRetryRelease ([DateTime]::UtcNow.AddSeconds(30)) 'a2-n'); $aliased = [bool]$script:RunOutputAliased\n"
+                  "$env:MLV_TEST_STEP = ''; $script:guardBudget = New-GuardBudget 10 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(10)) -Force\n"
+                  "$h = Invoke-InputGuard\n"
+                  "[Console]::Out.WriteLine(([pscustomobject]@{ release = $rel; aliased = $aliased; guardHit = ($null -ne $h); guard = $(if ($h) { $h.code }) } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertTrue(d["release"].startswith("NO_ANSWER "), f"a release answer seen after the end was taken: {d}")
+        self.assertTrue(d["aliased"], d)
+        self.assertEqual((d["guardHit"], d["guard"]), (True, "SHARE_UNREACHABLE"), f"a guard answer seen after its deadline end was acted on: {d}")
+
+    def test_deadline_sliced_wait_adv_a3_the_setup_is_spent_from_the_bound(self) -> None:
+        # A3: the worker's setup stalls 3 s (a slow Get-Item in the guard's function entries; a slow Join-Path in the request's argument). The guard's 4 s budget (deadline end 60 s out)
+        # and the request's 2 s cap (deadline 60 s out) are counted from where they were sized, so neither is granted again after the stall. On fd0d03f7 the guard took ~7.5 s, the request ~5 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-a3-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text("function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [Threading.Thread]::Sleep(600000) }\n", encoding="utf-8")
+        script = (self._lift(("Invoke-ClaimRetryRequest", "New-GuardBudget", "Invoke-InputGuard", "Get-GuardTimingText"), stub,
+                             "$script:GuardReadMinSec = 2; $script:GuardWorkerFunctions = @('Get-GuardTimingText'); $script:GuardWorker = { param($A) [Threading.Thread]::Sleep(600000) }; $script:ClaimRetryRequestMaxSec = 2\n"
+                             "function Get-Item { [Threading.Thread]::Sleep(3000); Microsoft.PowerShell.Management\\Get-Item @args }\n")
+                  + "$script:guardBudget = New-GuardBudget 4 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(60)) -Force\n"
+                  "$sw = [Diagnostics.Stopwatch]::StartNew(); $h = Invoke-InputGuard; $guardSec = $sw.Elapsed.TotalSeconds\n"
+                  "function Join-Path { [Threading.Thread]::Sleep(3000); Microsoft.PowerShell.Management\\Join-Path @args }\n"
+                  "$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }; $reqSec = $sw.Elapsed.TotalSeconds\n"
+                  "[Console]::Out.WriteLine(([pscustomobject]@{ guardSec = $guardSec; guard = $h.code; reqSec = $reqSec; request = $r.state } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertLess(d["guardSec"], 6.0, f"the guard's setup was granted on top of its bound: {d}")
+        self.assertEqual(d["guard"], "SHARE_UNREACHABLE", d)
+        self.assertLess(d["reqSec"], 4.0, f"the request's setup was granted on top of its cap: {d}")
+        self.assertIn(d["request"], ("REQUEST_NO_ROOM", "REQUEST_NO_ANSWER"), d)
 
     def test_deadline_sliced_wait_retry_grant_guard_budget_carries_the_deadline_end(self) -> None:
         # the wiring: the claim loop itself (in memory), a retry granted at once; the guard it runs is handed a budget whose endUtc is -DeadlineUtc less the grace and the reserve
