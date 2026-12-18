@@ -2416,6 +2416,9 @@ function Test-AgentWhyText($Text, [string]$Pattern) {
     if ($val.ContainsKey('min') -and ($val['min'] -lt 30 -or $val['min'] -gt 2700)) { return $false }
     if ($val.ContainsKey('rem') -and $val.ContainsKey('guard') -and -not ($val['rem'] -le $val['guard'])) { return $false }
     if (($val.ContainsKey('pid') -and $val['pid'] -le 0) -or ($val.ContainsKey('until') -and $val['until'] -le 0)) { return $false }
+    # r9 (adversary-da922c67.json A2): the pre-launch renew's timeout is the agent's -LeaseRenewTimeoutSec, [ValidateRange(1, 30)], and the active flag's slot is the
+    # digits heavy-slot.py's active line carries (never negative)
+    if (($val.ContainsKey('timeout') -and ($val['timeout'] -lt 1 -or $val['timeout'] -gt 30)) -or ($val.ContainsKey('slot') -and $val['slot'] -lt 0)) { return $false }
     $true
 }
 
@@ -2476,6 +2479,9 @@ function ConvertFrom-AgentB64Text($Text) {
     if ($Text -isnot [string] -or $Text -cnotmatch '\A(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\z') { return $null }
     try { $b = [Convert]::FromBase64String($Text) } catch { return $null }
     if ($b.Length % 2 -ne 0) { return $null }
+    # r9 (adversary-da922c67.json A3): and the ONE spelling [Convert]::ToBase64String writes for those bytes: the decoder drops the unused bits of the last group, so
+    # "...6QAB==" decoded as "...6QAA==" does; a text the writer cannot produce is no evidence
+    if (-not [string]::Equals([Convert]::ToBase64String($b), $Text, [StringComparison]::Ordinal)) { return $null }
     [Text.Encoding]::Unicode.GetString($b)
 }
 
@@ -3759,20 +3765,29 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $jaLb = $(if ($jr.state -ceq 'FOUND') { (Get-AdmissionLeaseBatch $jr.result).value } else { $null })   # r5 pass 3: from the result ($ja above is unrolled)
                 $jobLease = $(if ($null -ne $jaLb) { [string]$jaLb.leaseId } else { $null })
                 # r12 (adversary r11 A2): the lease id is compared ORDINALLY (-ceq is case-sensitive but culture-aware: a soft hyphen made another lease the batch's own); blank is no lease
-                $onLease = ($null -ne $jobLease -and -not [string]::IsNullOrWhiteSpace([string]$b.leaseId) -and [string]::Equals($jobLease, [string]$b.leaseId, [StringComparison]::Ordinal) -and [string]$ja.slotContinuity -cne 'lost')
+                # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9 (adversary-da922c67.json A4): and the leaseBatch is THIS batch's: its token too (one JSON string, ordinal), as the
+                # agent writes both (Get-LeaseBatchAdmission); a block naming this lease id under another token is no admission on this batch's lease
+                $jobLeaseOwn = ($null -ne $jobLease -and -not [string]::IsNullOrWhiteSpace([string]$b.leaseId) -and [string]::Equals($jobLease, [string]$b.leaseId, [StringComparison]::Ordinal) -and
+                    $jaLb.token -is [string] -and [string]::Equals([string]$jaLb.token, [string]$token, [StringComparison]::Ordinal))
+                $onLease = ($jobLeaseOwn -and [string]$ja.slotContinuity -cne 'lost')
                 if ($onLease) { $e2 = Get-LeaseEndUtc $jr.result; if ($null -ne $e2 -and $e2 -lt $leaseEnd) { $leaseEnd = $e2; $b.leaseEndUtc = $leaseEnd.ToString('o') } }
                 # CAPS e: the longest gap between the lease's successful renews up to this leg's end (the agent's own measure). Over -RenewGapMaxSec heavy-slot.py
                 # demoted the lease, so this leg and every later one did not have it exclusively: never counted, and the batch ends.
                 $gap = $(if ($null -ne $ja -and $null -ne $ja.leaseRenew -and $null -ne $ja.leaseRenew.okMaxGapSec) { [double]$ja.leaseRenew.okMaxGapSec } else { $null })
                 if ($null -ne $gap -and ($null -eq $b.renewOkMaxGapSec -or $gap -gt $b.renewOkMaxGapSec)) { $b.renewOkMaxGapSec = $gap }
                 # r3: the agent's own bound (lease-batch r3) stopped the job at its lease's end, on a demoted lease or a lost one: typed as such, never counted.
-                $agentStop = $(if ($null -ne $ja -and $null -ne $ja.leaseStop) { [string]$ja.leaseStop.reason } else { $null })
+                # r9 (adversary-da922c67.json A4): ONE leaseStop object whose reason is one JSON string (member access on an array enumerated [{reason: demoted}] into "demoted")
+                # (assigned directly, never through $(...), which unrolls a one-element array into its element; Test-JsonObject: a PSCustomObject or a dictionary)
+                $lsv = $null
+                if (Test-JsonObject $ja) { $lsv = $ja.leaseStop }
+                $agentStop = $null
+                if ((Test-JsonObject $lsv) -and $lsv.reason -is [string]) { $agentStop = [string]$lsv.reason }
                 # r4 (adversary r4 A2 sibling): the idle record is kept, so the batch end below types it through Set-BatchLeaseIdleEnded (the clamp and the log line too)
                 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: any agent end of the batch lease (Get-LeaseAgentEndClass): idle, other-job (FOREIGN_JOB_IN_LEASE) or another (LEASE_AGENT_ENDED)
                 # r5 (adversary-dcf55b69.json A1): a leaseStop is the stop of the lease the leg's JOB held. It says how THIS batch's lease ended only when that is this batch's
                 # lease (ordinal, as $onLease): a stop of a fresh lease the leg took after the agent ended this one (another job's end, then the leg's own lease demoted) says
                 # nothing of it, so this lease's own receipt is read and, when it is evidence, types the end (FOREIGN_JOB_IN_LEASE, LEASE_AGENT_ENDED, LEASE_IDLE_ENDED)
-                $stopOnBatchLease = ($agentStop -and $null -ne $jobLease -and -not [string]::IsNullOrWhiteSpace([string]$b.leaseId) -and [string]::Equals($jobLease, [string]$b.leaseId, [StringComparison]::Ordinal))
+                $stopOnBatchLease = ($agentStop -and $jobLeaseOwn)
                 $legIe = $(if (-not $stopOnBatchLease -and -not $onLease) { Get-LeaseAgentEnd $token ([string]$b.leaseId) } else { $null })
                 # r6 (adversary-18da6038.json A1): the stop types THIS lease only when it is a stop of this lease ($stopOnBatchLease). A stop of another lease with no usable receipt of
                 # this one (absent, unreadable, no evidence) is no news of how this lease ended: the leg ran off it, the base off-lease class (LEASE_LOST, the branch below). The
