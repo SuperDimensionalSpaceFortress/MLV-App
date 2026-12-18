@@ -230,6 +230,26 @@ public static class VenueLegSpecNative {
             return 0;
         } catch (Exception e) { h.Dispose(); error = e.Message; return 3; }
     }
+    // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A1): a transcript the chain (or the baseline) writes BY NAME was admitted UNPINNED when PinChecked refused a link on
+    // the way (a junctioned -RunDir), so a leaf replaced by a link after the kind check was opened through. The name is now pinned at its folder's FINAL path (every junction,
+    // symbolic link and substituted drive on the way resolved by the folder's own handle): PinChecked then finds no link on the way, the pin holds the leaf (it cannot be
+    // deleted, renamed or replaced while held, and a link AT the leaf is refused) and the folders above it (a folder with an open file under it cannot be renamed or deleted).
+    // The caller opens and writes pinnedPath, never the spelled name, so a junction re-pointed after the pin is never followed. 0 pinned, 1 refused, 3 FAILED (as PinChecked).
+    public static int PinFinal(string path, string[] specKeys, out SafeFileHandle pin, out string pinnedPath, out string error) {
+        pin = null; pinnedPath = null; error = null;
+        string full, dir, leaf;
+        try { full = Path.GetFullPath(path); dir = Path.GetDirectoryName(full); leaf = Path.GetFileName(full); } catch (Exception e) { error = e.Message; return 3; }
+        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(leaf)) { error = "'" + path + "' is not a file in a folder"; return 3; }
+        string finalDir;
+        // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, BACKUP_SEMANTICS (a folder opens), links on the way FOLLOWED: the folder the name really lands in
+        SafeFileHandle d = CreateFileW(dir, 0x80u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
+        if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); error = new Win32Exception(code, "cannot open the folder of '" + path + "'").Message; return 3; }
+        try { finalDir = FinalPath(d, dir); } catch (Exception e) { error = e.Message; return 3; } finally { d.Dispose(); }
+        string target = Path.Combine(finalDir, leaf);
+        int rc = PinChecked(target, specKeys, out pin, out error);
+        if (rc == 0) { pinnedPath = target; }
+        return rc;
+    }
     // writes text (UTF-8, no BOM) at the end of a stream OpenChecked returned; 0 written, 3 FAILED (error). The caller disposes the stream.
     public static int WriteOpen(FileStream fs, string text, out string error) {
         error = null;

@@ -1004,6 +1004,121 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn(f"points={len(cases)} bad=0", out, out)
         self.assertGreater(len(cases), 20000)
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 adversary pass 5, adversary-c2d38568.json A1-A3)
+    def test_tdr3_a1_a_junctioned_run_dir_is_pinned_at_its_final_path_so_a_leaf_link_is_never_written_through(self) -> None:
+        """r2 pass 5 A1: under a junctioned -RunDir the pin refused the link on the way and the leg transcript was admitted UNPINNED, so a leaf replaced by a link (to an
+        operator file) after the check was written THROUGH by name. The pin is taken at the folder's FINAL path now and the transcript is written there: the leaf cannot be
+        replaced while pinned, the run is the base run, and the operator file keeps its bytes. The replacement is injected right after the pin."""
+        probe = self.case / "symlink-probe"
+        try:
+            os.symlink(self.case / "nothing", probe)
+            probe.unlink()
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        real = self.case / "real-run"
+        real.mkdir(parents=True)
+        j = self.case / "run-junction"
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            self.skipTest(f"no junction: {mk.stdout}{mk.stderr}")
+        operator = self.case / "operator.txt"
+        operator.write_text("keep", encoding="utf-8")
+        anchor = "            if (-not $legWhy) { $legPin = Lock-TranscriptName $out; $legWhy = $legPin.refusal }\n"
+        inject = anchor + (f"            try {{ Remove-Item -LiteralPath $out -Force -ErrorAction Stop }} catch {{ }}\n"
+                           f"            try {{ New-Item -ItemType SymbolicLink -Path $out -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }}\n")
+        runner = self.mutated_runner(anchor, inject, count=1)
+        r = self.run_chain(j, self.specs[:1], "-NoSupplementary", runner=runner)
+        self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the leg transcript was written through a link at its leaf\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"], r.stdout)
+        t = real / "leg-01-fx-a-spec.out.txt"
+        self.assertFalse(t.is_symlink(), "the leaf was replaced while it was pinned")
+        self.assertTrue(t.is_file() and t.stat().st_size > 0, "the leg transcript was not written at the pinned path")
+
+    def test_tdr3_a3_a_transcript_check_the_deadline_cut_is_the_deadline_stop_never_a_refusal(self) -> None:
+        """r2 pass 5 A3: a kind read or pin cut by -DeadlineUtc became kind=unanswered and the chain reported TRANSCRIPT_PATH_REFUSED (exit 2) instead of the deadline's stop
+        (exit 3). The deadline is moved to just ahead of each check (the startup chain-log pin, the pre-claim probe's check, the leg's check): each is the DEADLINE stop now,
+        every leg NOT_RUN DEADLINE, no leg child, and the claim released."""
+        cases = (("chain-log-pin", "            $script:chainLogPin = Lock-TranscriptName $chainLogFs\n", "            $deadline = [DateTime]::UtcNow.AddMilliseconds(500)\n", None),
+                 ("pre-claim-probe", "    $why = Get-TranscriptPathRefusal $out\n", "    $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n", "deadline-at-probe"),
+                 ("leg-launch", "            $legWhy = Get-TranscriptPathRefusal $out\n", "            $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n", "deadline-at-leg-launch"))
+        for name, anchor, move, reason in cases:
+            with self.subTest(name):
+                self.setUp()
+                runner = self.mutated_runner(anchor, move + anchor, count=1)
+                rd = self.case / f"lane-tdr3-a3-{name}"
+                rd.mkdir(parents=True)
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertNotIn("TRANSCRIPT_PATH_REFUSED", r.stdout, r.stdout)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["stopReason"], [l["verdict"] for l in res["legs"]]), ("DEADLINE", ["DEADLINE"]), res)
+                if reason:
+                    self.assertEqual(res["legs"][0].get("reason"), reason, res)
+                self.assertEqual(self.leg_calls(), [], "a leg child launched")
+                self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
+    def test_tdr3_a2_timing_sweep_the_sliced_wait_ends_within_one_slice_of_its_grant_or_the_deadline(self) -> None:
+        """r2 pass 5 A2 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the kind and pin waits were ONE WaitOne of a grant sampled before the wait, so a caller descheduled before it,
+        or a forward UTC step during it, waited past the deadline. The sliced wait (Wait-TranscriptAnswer over Get-TranscriptWaitSliceMs, the production loop with its clock and
+        wait as seams) is swept with a fake clock: grant 0.5-5 s, room before the deadline -1 to 8 s, the worker's answer at 0-8 s or never, a caller delay of 0, 0.3 or 6 s
+        before the wait, and no UTC step, +3 s at 0.5 s or +60 s at 2 s. Oracle: the end E is the first instant the grant or the room less its 2 s reserve runs out; an
+        answer before E (with the caller in time) is taken, none after E plus one 50 ms slice is, and the wait never runs more than one slice past E."""
+        sim = self.case / "slice-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "foreach ($n in 'Get-TranscriptWaitSliceMs', 'Wait-TranscriptAnswer') {\n"
+            "  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)\n"
+            "  if (-not $f) { throw \"$n not in the runner\" }; . ([scriptblock]::Create($f.Extent.Text)) }\n"
+            "$t0 = [datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $n = 0; $bad = 0\n"
+            "foreach ($B in 0.5, 1.0, 3.0, 5.0) { foreach ($R in -1.0, 1.0, 2.5, 4.0, 6.0, 8.0) { foreach ($A in 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 1e9) {\n"
+            "foreach ($D in 0.0, 0.3, 6.0) { foreach ($sj in @(@(1e9, 0.0), @(0.5, 3.0), @(2.0, 60.0))) {\n"
+            "  $S = $sj[0]; $J = $sj[1]; $n++\n"
+            "  $st = @{ m = $D }\n"
+            "  $wall = { param($m) $m + $(if ($m -ge $S) { $J } else { 0.0 }) }.GetNewClosure()\n"
+            "  $waitSb = { param([int]$Ms) $dt = $Ms / 1000.0; if ($A -le $st.m + $dt) { $st.m = [Math]::Max($st.m, $A); return $true }; $st.m += $dt; $false }.GetNewClosure()\n"
+            "  $elSb = { $st.m }.GetNewClosure()\n"
+            "  $nowSb = { $t0.AddSeconds((& $wall $st.m)) }.GetNewClosure()\n"
+            "  $got = Wait-TranscriptAnswer $waitSb $elSb $nowSb $B $t0.AddSeconds($R)\n"
+            "  $E2 = $(if ($R - 2.0 -lt $S) { $R - 2.0 } elseif ($S + $J -ge $R - 2.0) { $S } else { $R - 2.0 - $J })\n"
+            "  $E = [Math]::Max(0.0, [Math]::Min($B, $E2))\n"
+            "  $why = ''\n"
+            "  if ($A -le $E - 0.06 -and $D -lt $E - 0.06 -and -not $got) { $why = 'an answer inside the grant was not taken' }\n"
+            "  if ($got -and $A -gt $E + 0.051) { $why = 'an answer after the end was taken' }\n"
+            "  if ($st.m -gt [Math]::Max($D, $E + 0.05) + 1e-6) { $why = \"the wait ran past the end (returned at $($st.m))\" }\n"
+            "  if ($why) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH B=$B R=$R A=$A D=$D S=$S J=$J E=$E got=$got m=$($st.m): $why\") } }\n"
+            "} } } } }\n"
+            "\"points=$n bad=$bad\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("points=2160 bad=0", r.stdout, r.stdout + r.stderr)
+
+    def test_tdr3_a2_a_worker_past_its_grant_starts_no_lookup_and_no_pin(self) -> None:
+        """r2 pass 5 A2: the kind worker checked only UTC between lookups and the pin worker had no check of its own before its mutating OPEN_ALWAYS, so a worker started late
+        (or still running after its caller gave up) spent time outside its grant and created the file. Both workers now check the grant by the monotonic clock and the
+        caller's stop flag first: past it, the kind worker reads nothing and the pin worker answers rc 4 and creates nothing. A fresh grant is the control."""
+        d = self.case / "tdr3-worker"
+        d.mkdir(parents=True)
+        (d / "a-dir").mkdir()
+        target = d / "pinned.txt"
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "$sb = @{}; foreach ($v in 'transcriptKindScript', 'transcriptPinScript') { $a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $v) }, $true); "
+            "if (-not $a) { throw \"$v not in the runner\" }; $sb[$v] = [scriptblock]::Create($a.Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}')) }; "
+            "$freq = [Diagnostics.Stopwatch]::Frequency; $far = [DateTime]::UtcNow.AddHours(1).Ticks; "
+            "$past = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp() - 100 * $freq; bound = 1.0; stop = $false }); "
+            "$stopped = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp(); bound = 30.0; stop = $true }); "
+            "$fresh = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp(); bound = 30.0; stop = $false }); "
+            f"$k1 = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a-dir'}')) $far $past).Count; "
+            f"$k2 = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a-dir'}')) $far $fresh).Count; "
+            f"$p1 = (& $sb['transcriptPinScript'] '{target}' $far $past).rc; $e1 = Test-Path -LiteralPath '{target}'; "
+            f"$p2 = (& $sb['transcriptPinScript'] '{target}' $far $stopped).rc; $e2 = Test-Path -LiteralPath '{target}'; "
+            f"$p3 = & $sb['transcriptPinScript'] '{target}' $far $fresh; $e3 = Test-Path -LiteralPath '{target}'; if ($p3.pin) {{ $p3.pin.Dispose() }}; "
+            "\"k1=$k1 k2=$k2 p1=$p1 e1=$e1 p2=$p2 e2=$e2 p3=$($p3.rc) e3=$e3\"")
+        self.assertEqual(out.splitlines()[-1], "k1=0 k2=1 p1=4 e1=False p2=4 e2=False p3=0 e3=True", out)
+
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
         FileShare.Read during the probe made the second open fail and threw the observed verdict away. The handle is now held across the probe, as the base's redirect held it."""
@@ -2888,6 +3003,25 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched after a kind read that never answered")
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
         self.assertLess(took, 200, "the chain waited on the stalled read")
+
+    def test_tdr3_a3_a_supplementary_transcript_check_the_deadline_cut_is_deadline_near_never_a_final_refusal(self) -> None:
+        """r2 pass 5 A3 (supplementary callers): a supplementary transcript check (the ultra-magnus probe's, the supplementary leg's) cut by -DeadlineUtc was one FINAL
+        TRANSCRIPT_PATH_REFUSED skip (kind=unanswered), while every other deadline-limited step of the offer is DEADLINE_NEAR. The deadline is moved to just ahead of each
+        check: DEADLINE_NEAR now, and no supplementary leg launched."""
+        cases = (("probe", "    $why = Get-TranscriptPathRefusal $out\n", "    if ($Phase -like 'um-suppl-*') { $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500) }\n"),
+                 ("leg", "        $sWhy = Get-TranscriptPathRefusal $sOut\n", "        $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n"))
+        for name, anchor, move in cases:
+            with self.subTest(name):
+                self.setUp()
+                runner = self.mutated_runner(anchor, move + anchor, count=1)
+                rd = self.case / f"lane-tdr3-a3-supp-{name}"
+                r = self.run_chain(rd, [self.specs[0]], runner=runner)
+                res = chain_result(r.stdout)
+                self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+                self.assertTrue(res["supplementary"], res)
+                self.assertEqual({(s["status"], s["reason"]) for s in res["supplementary"]}, {("SKIPPED", "DEADLINE_NEAR")}, res)
+                self.assertNotIn("kind=unanswered", r.stdout, r.stdout)
+                self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched")
 
     def test_tdr2_p4_a3_a_supplementary_refusal_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
         """r2 pass 4 A3: a supplementary transcript refusal is no chain stop, so a chain log that failed at the final CHAIN_RESULT append threw: exit 1, no CHAIN_RESULT. Once

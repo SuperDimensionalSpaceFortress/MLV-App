@@ -112,18 +112,25 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     exit $code
 }
 
-function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
+function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [datetime]$NotAfterUtc = [datetime]::MaxValue) {
     # Run $Script on a worker thread and give up after $Sec seconds: a UNC path of a host that is down can block a Test-Path for minutes. A worker still stuck when we give
     # up is abandoned (BeginStop, no wait), never joined: the process exits soon after.
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A2 sibling): ONE WaitOne($Sec) slept through a UTC step and spent a caller's delay outside the grant. The wait is sliced
+    # (50 ms) and, before every slice, what is left of $Sec (monotonic, from the worker's start) and of the room before -NotAfterUtc (UTC, read again) is recomputed.
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
-    $answered = $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($Sec))
+    $answered = $false
+    while ($true) {
+        $left = [Math]::Min($Sec - $sw.Elapsed.TotalSeconds, $(if ($NotAfterUtc -eq [datetime]::MaxValue) { [double]::MaxValue } else { ($NotAfterUtc - [DateTime]::UtcNow).TotalSeconds }))
+        if ($left -le 0) { break }
+        if ($async.AsyncWaitHandle.WaitOne([int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling($left * 1000.0))))) { $answered = $true; break }
+    }
     # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when it came within $Sec by a clock started with the worker; a caller that woke
     # past that (descheduled) finds a finished worker whose late answer is refused as the cap's, as an unanswered one is
-    if ($answered -and $sw.Elapsed.TotalSeconds -gt $Sec) { $ps.Dispose(); return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "answered after the $Sec s cap" } }
+    if ($answered -and ($sw.Elapsed.TotalSeconds -gt $Sec -or ($NotAfterUtc -ne [datetime]::MaxValue -and [DateTime]::UtcNow -ge $NotAfterUtc))) { $ps.Dispose(); return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "answered after the $Sec s cap or -NotAfterUtc" } }
     if (-not $answered) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
         # r2 (A2 sibling): counted, so Complete-VenueProcess ends the process at exit instead of waiting for this worker
@@ -291,15 +298,17 @@ $script:RunDirResolved = $RunDir
 # deadline is too)
 $tkSec = [int][Math]::Min(30.0, [Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
 if ($tkSec -lt 1) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out before the chain transcript names were judged; no chain is started" }
+# r3 (r2 pass 5 A2 sibling): the wait ends at the deadline too (-NotAfterUtc, read again every slice), and the worker starts no lookup at or after it
 $tkRead = Invoke-Bounded {
-    param([string]$Dir, [string[]]$Backends)
+    param([string]$Dir, [string[]]$Backends, [long]$NotAfterTicks)
     @(foreach ($b in $Backends) {
+        if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { 'path=<deadline> kind=unanswered'; break }
         $tp = Join-Path $Dir "chain-$b.out.txt"
         $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
         $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
         if ($tk) { "path=$tp kind=$tk" }
     }) -join "`n"
-} @($RunDir, [string[]]$StandardBackends) $tkSec
+} @($RunDir, [string[]]$StandardBackends, [long]$deadline.Ticks) $tkSec $deadline
 if ([DateTime]::UtcNow -ge $deadline) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out while the chain transcript names were judged; no chain is started" }
 if (-not $tkRead.ok) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names did not answer within $tkSec s: $($tkRead.error -replace '\s+', ' '); no chain is started)" }
 $tkFirst = @(([string]$tkRead.value) -split "`n" | Where-Object { $_ }) | Select-Object -First 1
@@ -373,17 +382,20 @@ function Invoke-BoundedChain([string]$Backend) {
     # (Invoke-Bounded, 30 s), so storage that stalls the copy never holds the result read below.
     $tPath = Join-Path $RunDir "chain-$Backend.out.txt"
     $tText = $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })
+    # r3 (r2 pass 5 A1 sibling): a name that was not pinned was written BY NAME (the base write), so a leaf replaced by a link between the kind check and the write was
+    # written through. The pin is taken at the folder's FINAL path (VenueLegSpecPreflight.psm1 PinFinal: a junctioned -RunDir is pinned too) and only the PINNED path is
+    # written; a name that cannot be pinned costs the copy (REFUSED, kind=unpinned when it is still absent or a regular file), never an unpinned write.
     $tw = Invoke-Bounded {
         param([string]$P, [string]$Text)
-        $h = $null; $e = $null
-        $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($P), [string[]]@(), [ref]$h, [ref]$e)
+        $h = $null; $pp = $null; $e = $null
+        $rc = [VenueLegSpecNative]::PinFinal($P, [string[]]@(), [ref]$h, [ref]$pp, [ref]$e)
         try {
-            if ($rc -ne 0) {
+            if ($rc -ne 0 -or -not $pp) {
                 $a = try { [IO.File]::GetAttributes($P) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
                 $k = $(if ($null -eq $a) { '' } elseif ($a -is [string]) { $a } elseif ($a -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($a -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($a -band [IO.FileAttributes]::Device) { 'device' } else { '' })
-                if ($k) { return "REFUSED path=$P kind=$k" }
+                return "REFUSED path=$P kind=$(if ($k) { $k } else { 'unpinned' }) ($($e -replace '\s+', ' '))"
             }
-            [IO.File]::WriteAllText($P, $Text)
+            [IO.File]::WriteAllText($pp, $Text)
             'WRITTEN'
         } catch { "FAILED $($_.Exception.Message)" } finally { if ($h) { $h.Dispose() } }
     } @($tPath, $tText) 30

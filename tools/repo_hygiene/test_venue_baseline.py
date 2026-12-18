@@ -311,6 +311,59 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
         self.assertEqual(len(self.chain_calls()), 2, "the cpu chain did not run")
 
+    def test_tdr3_a1_a_junctioned_run_dir_copy_is_pinned_at_its_final_path_and_never_written_through_a_leaf_link(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A1, this script's sibling): under a junctioned -RunDir the copy's pin refused the link on the way and the copy was
+        written BY NAME, unpinned, so a leaf replaced by a link (to an operator file) between the kind check and the write was written through. The pin is taken at the
+        folder's FINAL path now and only that path is written. The link is injected right before the write (a mutated copy of the script beside the original)."""
+        probe = self.case / "symlink-probe"
+        try:
+            os.symlink(self.case / "nothing", probe)
+            probe.unlink()
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        real = self.case / "real-run"
+        real.mkdir(parents=True)
+        if self.run_dir.exists():
+            shutil.rmtree(self.run_dir)
+        self.run_dir.parent.mkdir(parents=True, exist_ok=True)
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(self.run_dir), str(real)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            self.skipTest(f"no junction: {mk.stdout}{mk.stderr}")
+        operator = self.case / "operator.txt"
+        operator.write_text("keep", encoding="utf-8")
+        text = BASELINE.read_text(encoding="utf-8")
+        anchors = re.findall(r"(?m)^[ \t]*\[IO\.File\]::WriteAllText\(\$(?:P|pp), \$Text\)\r?\n", text)
+        self.assertEqual(len(anchors), 1, "mutation anchor changed")
+        # (a refused pin had already CREATED the leaf through the junction, OPEN_ALWAYS: the race removes it and puts the link there, as pass 5 A1 describes)
+        inject = (f"            try {{ Remove-Item -LiteralPath $P -Force -ErrorAction Stop }} catch {{ }}\n"
+                  f"            try {{ New-Item -ItemType SymbolicLink -Path $P -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }}\n")
+        mut = DV / f"Invoke-VenueBaseline.mut-tdr3-{os.getpid()}.ps1"
+        mut.write_text(text.replace(anchors[0], inject + anchors[0]), encoding="utf-8")
+        self.addCleanup(lambda: mut.unlink(missing_ok=True))
+        a = self.args()
+        a[a.index(str(BASELINE))] = str(mut)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=240, env=self.env(FAKE_CHAIN_MODE="ok", FAKE_VALIDATOR_MODE="advisory", FAKE_RECEIPT_OUTCOME="PASS"), stdin=subprocess.DEVNULL)
+        self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the transcript copy was written through a link at its leaf\n" + p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+        for b in ("cuda", "cpu"):
+            t = real / f"chain-{b}.out.txt"
+            self.assertFalse(t.is_symlink(), f"{b}: the leaf was replaced while it was pinned")
+            self.assertTrue(t.is_file(), f"{b}: the copy was not written at the pinned path\n" + p.stdout + p.stderr)
+
+    def test_tdr3_a2_invoke_bounded_ends_at_its_not_after_time_in_slices(self) -> None:
+        """r2 pass 5 A2 (this script's sibling): Invoke-Bounded waited ONE WaitOne of its whole grant, sampled before the wait, and its transcript-kind preflight had no deadline
+        of its own. It takes -NotAfterUtc now and slices the wait, so a worker that hangs past it is given up within a slice of that instant (a 30 s grant, a 1 s end)."""
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{BASELINE}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-Bounded' }, $true); . ([scriptblock]::Create($f.Extent.Text)); "
+            "$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Invoke-Bounded { Start-Sleep -Seconds 20; 'late' } @() 30 ([DateTime]::UtcNow.AddSeconds(1)); "
+            "$t = $sw.Elapsed.TotalSeconds; $c = Invoke-Bounded { 'fast' } @() 30 ([DateTime]::UtcNow.AddSeconds(10)); "
+            "\"timedOut=$($r.timedOut) under3=$($t -lt 3.0) over09=$($t -ge 0.9) control=$($c.ok):$($c.value)\""],
+            capture_output=True, text=True, timeout=120)
+        self.assertIn("timedOut=True under3=True over09=True control=True:fast", out.stdout, out.stdout + out.stderr)
+
     def test_tdr1_r1_a10_a_chain_transcript_directory_made_during_the_run_costs_only_the_copy(self) -> None:
         """r1 adversary A10: the transcript was written by a throwing WriteAllText after the chain ran, so a directory made at chain-cuda.out.txt while the cuda chain ran threw
         away that chain's rows, the cpu chain and BASELINE_RESULT. The copy is best-effort now (one stderr line); the result is read from the captured stdout."""

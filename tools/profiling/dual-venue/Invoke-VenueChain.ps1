@@ -352,9 +352,12 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 # exit 2, and the CHAIN_RESULT line. A name made after this check is the same typed stop at the probe's open (Invoke-QuietProbe).
 $transcriptKindScript = {
     # one 'path=<p> kind=directory|link|device|unreadable' line per name that is neither absent nor a regular file
-    param([string[]]$Paths, [long]$NotAfterTicks = 0)
+    # r3 (r2 pass 5 A2): $G is the caller's grant (synchronized: t0 = the Stopwatch timestamp the grant started at, bound = its seconds, stop = the caller gave up). No lookup
+    # starts at or after -DeadlineUtc (UTC), past the grant by the MONOTONIC clock, or once the caller stopped waiting, so a worker never spends time outside its grant.
+    param([string[]]$Paths, [long]$NotAfterTicks = 0, [hashtable]$G = $null)
     foreach ($p in $Paths) {
         if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { break }   # r2 pass 4 A6: no lookup starts at or after -DeadlineUtc (the caller reads DEADLINE)
+        if ($null -ne $G -and ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound)) { break }
         $k = ''
         try {
             $a = [IO.File]::GetAttributes($p)
@@ -371,17 +374,19 @@ function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) 
     # nor a regular file) | DEADLINE (the deadline bounded the read, or it had passed) | TIMEOUT (the full -CapSec ran out first).
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $CapSec
     if ($bound -le 0) { return [pscustomobject]@{ state = (Get-TranscriptKindAnswerState $bound $CapSec $false 0.0 ([DateTime]::UtcNow) $deadline); lines = [string[]]@() } }
+    $g = [hashtable]::Synchronized(@{ t0 = [long]0; bound = [double]0; stop = $false })
     $ps = [powershell]::Create()
-    [void]$ps.AddScript($script:transcriptKindScript.ToString()).AddArgument([string[]]$Paths).AddArgument([long]$deadline.Ticks)
+    [void]$ps.AddScript($script:transcriptKindScript.ToString()).AddArgument([string[]]$Paths).AddArgument([long]$deadline.Ticks).AddArgument($g)
     # (r2 pass 4 A6: the grant is taken again AFTER the runspace is made, immediately before it starts, so setup time is never granted twice)
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $CapSec
     if ($bound -le 0) { $ps.Dispose(); return [pscustomobject]@{ state = (Get-TranscriptKindAnswerState $bound $CapSec $false 0.0 ([DateTime]::UtcNow) $deadline); lines = [string[]]@() } }
+    $g.bound = $bound; $g.t0 = [Diagnostics.Stopwatch]::GetTimestamp()
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $h = $ps.BeginInvoke()
-    $answered = $h.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))
-    $state = Get-TranscriptKindAnswerState $bound $CapSec $answered $sw.Elapsed.TotalSeconds ([DateTime]::UtcNow) $deadline
+    $answered = Wait-TranscriptWorker $h $sw $bound
+    $state = Get-TranscriptAnswerStateNow $bound $CapSec $answered $sw.Elapsed.TotalSeconds
     # (r1 pass 2 A2: an abandoned worker is counted in VenueAbandonedReads, as the baseline's and the lease batch's are, so Complete-VenueProcess ends the process at once)
-    if (-not $answered) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
+    if (-not $answered) { $g.stop = $true; & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
     if ($state -cne 'OK') { $ps.Dispose(); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
     $r = [string[]]@($ps.EndInvoke($h) | ForEach-Object { [string]$_ })
     $ps.Dispose()
@@ -393,12 +398,57 @@ function Get-TranscriptKindAnswerState([double]$BoundSec, [double]$CapSec, [bool
     if ($BoundSec -gt 0 -and $Answered -and $ElapsedSec -le $BoundSec -and $NowUtc -lt $DeadlineUtc) { return 'OK' }
     if ($BoundSec -lt $CapSec -or $NowUtc -ge $DeadlineUtc) { 'DEADLINE' } else { 'TIMEOUT' }
 }
+function Get-TranscriptAnswerStateNow([double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec) {
+    # r3 (r2 pass 5 A2): the rule above read now; a wait the deadline's room (less its 2 s reserve) ended, even under a full 30 s grant (a forward UTC step), is the deadline's
+    $s = Get-TranscriptKindAnswerState $BoundSec $CapSec $Answered $ElapsedSec ([DateTime]::UtcNow) $deadline
+    if ($s -ceq 'TIMEOUT' -and ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { 'DEADLINE' } else { $s }
+}
+function Get-TranscriptWaitSliceMs([double]$BoundSec, [double]$ElapsedSec, [datetime]$NowUtc, [datetime]$DeadlineUtc) {
+    # r3 (r2 pass 5 A2): the next slice of a transcript worker's wait, pure (the sweep test drives it with a fake clock): at most 50 ms, never past what is left of the grant
+    # (monotonic elapsed) nor of the room before -DeadlineUtc less its 2 s reserve (the wall clock, read again for EVERY slice, so a caller descheduled before the wait or a
+    # forward UTC step during it is seen within one slice). 0 = stop waiting.
+    $left = [Math]::Min($BoundSec - $ElapsedSec, ($DeadlineUtc - $NowUtc).TotalSeconds - 2.0)
+    if ($left -le 0) { return 0 }
+    [int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling($left * 1000.0)))
+}
+function Wait-TranscriptAnswer([scriptblock]$WaitSlice, [scriptblock]$ElapsedSec, [scriptblock]$NowUtc, [double]$BoundSec, [datetime]$DeadlineUtc) {
+    # r3 (r2 pass 5 A2): ONE WaitOne of a grant sampled before the wait slept through a delay before it and a UTC step during it. The wait is sliced (Get-TranscriptWaitSliceMs)
+    # and its room recomputed before every slice; $true = the worker answered within a slice of its grant. The three seams are the clock and the wait (a fake in the sweep test).
+    while ($true) {
+        $ms = Get-TranscriptWaitSliceMs $BoundSec ([double](& $ElapsedSec)) ([datetime](& $NowUtc)) $DeadlineUtc
+        if ($ms -le 0) { return $false }
+        if ([bool](& $WaitSlice $ms)) { return $true }
+    }
+}
+function Wait-TranscriptWorker([IAsyncResult]$Handle, [Diagnostics.Stopwatch]$Sw, [double]$BoundSec) {
+    $wh = $Handle.AsyncWaitHandle
+    $waitSb = { param([int]$Ms) $wh.WaitOne($Ms) }.GetNewClosure()
+    $elapsedSb = { $Sw.Elapsed.TotalSeconds }.GetNewClosure()
+    Wait-TranscriptAnswer $waitSb $elapsedSb { [DateTime]::UtcNow } $BoundSec $deadline
+}
+# r3 (r2 pass 5 A3): a kind read or a pin that the DEADLINE cut short is not a transcript refusal: it is this one token (no 'path=' prefix, so no refusal text can equal it), and
+# each caller routes it to the deadline's own stop: the plan's fall-through (exit 3, every leg NOT_RUN DEADLINE), a run-time DEADLINE stop, or the supplementary DEADLINE_NEAR.
+$TranscriptDeadline = 'DEADLINE'
 function Get-TranscriptPathRefusal([string]$Path) {
     # r2 (r1 pass 3 A6): a run-time kind read (a probe's, the leg's, the supplementary leg's) is the same bounded worker, so a stalled -RunDir share never holds the chain past its
     # deadline nor spends the launch room unseen. A name whose kind did not answer is refused (fail closed): '' only for a name proven absent or a regular file.
+    # r3 (r2 pass 5 A3): a read the deadline cut is $TranscriptDeadline, never the refusal kind=unanswered.
     $tk = Get-TranscriptRefusalsWithin ([string[]]@($Path)) 30.0
     if ($tk.state -ceq 'OK') { return [string](@($tk.lines) -join ', ') }
-    "path=$Path kind=unanswered (its kind did not answer $(if ($tk.state -ceq 'DEADLINE') { 'before -DeadlineUtc' } else { 'within 30 s' }))"
+    if ($tk.state -ceq 'DEADLINE') { return $script:TranscriptDeadline }
+    "path=$Path kind=unanswered (its kind did not answer within 30 s)"
+}
+# r3 (r2 pass 5 A2): the pin's worker. $G is its grant (as the kind worker's): it checks the deadline, its monotonic grant and the caller's stop flag BEFORE the mutating
+# OPEN_ALWAYS (a worker started late never creates the file past its grant) and answers rc 4 then. r3 (r2 pass 5 A1): the pin is taken at the folder's FINAL path
+# (VenueLegSpecPreflight.psm1 PinFinal), so a junctioned -RunDir is pinned too; the caller writes that pinned path.
+$transcriptPinScript = {
+    param([string]$P, [long]$NotAfterTicks, [hashtable]$G)
+    if (([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) -or $G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound) {
+        return [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null }
+    }
+    $h = $null; $pp = $null; $e = $null
+    $rc = [VenueLegSpecNative]::PinFinal($P, [string[]]@(), [ref]$h, [ref]$pp, [ref]$e)
+    [pscustomobject]@{ rc = $rc; reason = [string]$e; pin = $h; path = $pp }
 }
 function Lock-TranscriptName([string]$Path) {
     # r2 (r1 pass 3 A2): the kind check and the open are two steps, so a name replaced by a link between them (a link to an operator file) was opened THROUGH the link and its
@@ -411,23 +461,40 @@ function Lock-TranscriptName([string]$Path) {
     # r2 pass 4 A1: a pin that is not PINNED is classified by the NAME's own kind (the bounded kind read), never by matching its message text, which quotes the caller's path.
     # r2 pass 4 A9: a name that is still a regular file (or absent) after a pin that failed (another handle that shares no read) or met a link on the way (a junctioned
     # -RunDir) keeps the base behaviour: no pin, and the open or write itself decides.
-    if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return @{ refusal = ''; pin = $null } }
+    # r3 (r2 pass 5 A1): that base behaviour was the hole: the unpinned name was opened BY NAME later and followed a leaf replaced by a link meanwhile. The pin is taken at the
+    # folder's FINAL path now (PinFinal), so a junctioned -RunDir is pinned and runs as before, and the caller opens and writes the returned `path` (the pinned one). A name
+    # that still cannot be pinned (another handle that shares no read, a denied ACL) is refused, kind=unpinned (fail closed), never admitted unpinned.
+    # r3 (r2 pass 5 A2, A3): the wait is sliced (Wait-TranscriptWorker), the worker checks its own grant before the OPEN_ALWAYS, and a pin the deadline cut is
+    # $TranscriptDeadline (the caller's deadline stop), never kind=unanswered. Returns @{ refusal = '' | $TranscriptDeadline | 'path=<p> kind=<k> ...'; pin; path }.
+    if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return @{ refusal = ''; pin = $null; path = $Path } }
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    if ($bound -le 0) { return @{ refusal = "path=$Path kind=unanswered (no room before -DeadlineUtc for its pin)"; pin = $null } }
+    if ($bound -le 0) { return @{ refusal = $script:TranscriptDeadline; pin = $null; path = $Path } }
+    $g = [hashtable]::Synchronized(@{ t0 = [long]0; bound = [double]0; stop = $false })
     $ps = [powershell]::Create()
-    [void]$ps.AddScript('param([string]$P) $h = $null; $e = $null; $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($P), [string[]]@(), [ref]$h, [ref]$e); [pscustomobject]@{ rc = $rc; reason = [string]$e; pin = $h }').AddArgument($Path)
+    [void]$ps.AddScript($script:transcriptPinScript.ToString()).AddArgument($Path).AddArgument([long]$deadline.Ticks).AddArgument($g)
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0   # (pass 4 A6: taken again after the runspace is made, immediately before it starts)
-    if ($bound -le 0) { $ps.Dispose(); return @{ refusal = "path=$Path kind=unanswered (no room before -DeadlineUtc for its pin)"; pin = $null } }
+    if ($bound -le 0) { $ps.Dispose(); return @{ refusal = $script:TranscriptDeadline; pin = $null; path = $Path } }
+    $g.bound = $bound; $g.t0 = [Diagnostics.Stopwatch]::GetTimestamp()
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $h = $ps.BeginInvoke()
-    $answered = $h.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))
-    $state = Get-TranscriptKindAnswerState $bound 30.0 $answered $sw.Elapsed.TotalSeconds ([DateTime]::UtcNow) $deadline
-    if (-not $answered) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return @{ refusal = "path=$Path kind=unanswered (its pin did not answer $(if ($state -ceq 'DEADLINE') { 'before -DeadlineUtc' } else { 'within 30 s' }))"; pin = $null } }
-    $r = try { @($ps.EndInvoke($h))[0] } catch { [pscustomobject]@{ rc = 3; reason = $_.Exception.Message; pin = $null } } finally { $ps.Dispose() }
-    if ($state -cne 'OK') { if ($r.pin) { $r.pin.Dispose() }; return @{ refusal = "path=$Path kind=unanswered (its pin answered after $(if ($state -ceq 'DEADLINE') { '-DeadlineUtc' } else { 'the 30 s cap' }))"; pin = $null } }
-    if ($r.rc -eq 0 -and $r.pin) { return @{ refusal = ''; pin = $r.pin } }
+    $answered = Wait-TranscriptWorker $h $sw $bound
+    $state = Get-TranscriptAnswerStateNow $bound 30.0 $answered $sw.Elapsed.TotalSeconds
+    if (-not $answered) {
+        $g.stop = $true; & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null)
+        return @{ refusal = $(if ($state -ceq 'DEADLINE') { $script:TranscriptDeadline } else { "path=$Path kind=unanswered (its pin did not answer within 30 s)" }); pin = $null; path = $Path }
+    }
+    $r = try { @($ps.EndInvoke($h))[0] } catch { [pscustomobject]@{ rc = 3; reason = $_.Exception.Message; pin = $null; path = $null } } finally { $ps.Dispose() }
+    if ($state -cne 'OK' -or $r.rc -eq 4) {
+        if ($r.pin) { $r.pin.Dispose() }
+        $cut = ($state -ceq 'DEADLINE' -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)
+        return @{ refusal = $(if ($cut) { $script:TranscriptDeadline } else { "path=$Path kind=unanswered (its pin answered after the 30 s cap)" }); pin = $null; path = $Path }
+    }
+    if ($r.rc -eq 0 -and $r.pin -and $r.path) { return @{ refusal = ''; pin = $r.pin; path = [string]$r.path } }
     if ($r.pin) { $r.pin.Dispose() }
-    @{ refusal = (Get-TranscriptPathRefusal $Path); pin = $null }   # '' = still absent or a regular file: as before (no pin)
+    # (r2 pass 4 A1: classified by the NAME's own kind, never by the pin's message text; a deadline-cut read is the deadline's)
+    $kind = Get-TranscriptPathRefusal $Path
+    if ($kind) { return @{ refusal = $kind; pin = $null; path = $Path } }
+    @{ refusal = "path=$Path kind=unpinned (it could not be pinned: $($r.reason -replace '\s+', ' '); a write by name could follow a link made later)"; pin = $null; path = $Path }
 }
 $transcriptRefusal = ''; $chainLogRefused = $false; $script:transcriptRefusalSeen = $false
 if (-not $planDeadlineHit) {
@@ -537,7 +604,10 @@ if (-not $planDeadlineHit) {
             # r2 (r1 pass 3 A2 sibling): every chain log line is an append BY NAME, so a -ChainLog replaced by a link to another file after the preflight was appended through.
             # The name is pinned for the whole run (Lock-TranscriptName; released at process exit). A link or directory found here is the same typed refusal, stdout only.
             $script:chainLogPin = Lock-TranscriptName $chainLogFs
-            if ($script:chainLogPin.refusal) { $chainLogSafe = $false; $transcriptRefusal = @(@($transcriptRefusal) + @($script:chainLogPin.refusal) | Where-Object { $_ }) -join ', ' }
+            # r3 (r2 pass 5 A3): a pin the deadline cut is the deadline's fall-through (exit 3, every leg NOT_RUN DEADLINE, stdout only), never a transcript refusal
+            if ($script:chainLogPin.refusal -ceq $TranscriptDeadline) { $chainLogSafe = $false; $planDeadlineHit = $true }
+            elseif ($script:chainLogPin.refusal) { $chainLogSafe = $false; $transcriptRefusal = @(@($transcriptRefusal) + @($script:chainLogPin.refusal) | Where-Object { $_ }) -join ', ' }
+            else { $chainLogFs = $script:chainLogPin.path }   # r3 (r2 pass 5 A1): every append goes to the PINNED path (the folder's final path), never through a link on the way
         }
     }
     } catch [System.OperationCanceledException] {
@@ -600,15 +670,18 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     # BEFORE the open too: the open follows a link, so a link made after the preflight truncated its target and the probe ran.)
     # r2 (r1 pass 3 A2): and the name is PINNED (Lock-TranscriptName) between that check and the open, and held across the probe, so a link put at the name after the check
     # is never opened through (its target is never truncated); a link or directory found by the pin is the same typed refusal. (r1 pass 3 A6: the kind read is bounded.)
+    # r3 (r2 pass 5 A1): the transcript is opened at the PINNED path (the folder's final path), never by the spelled name through a link on the way. r3 (r2 pass 5 A3): a kind
+    # read or pin the deadline cut is the verdict DEADLINE (the caller's deadline stop; the supplementary caller's DEADLINE_NEAR), never TRANSCRIPT_PATH_REFUSED.
     $why = Get-TranscriptPathRefusal $out
     $tPin = $null
     if (-not $why) { $tPin = Lock-TranscriptName $out; $why = $tPin.refusal }
-    $tx = $(if ($why) { $null } else { Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys })
+    $tx = $(if ($why) { $null } else { Open-VenueChainOutput -Path $(if ($tPin -and $tPin.path) { [string]$tPin.path } else { $out }) -SpecKeys $script:chainSpecKeys })
     if ($tx -and $tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
     elseif (-not $tx -or $tx.state -cne 'OPEN') {
         if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
-        $script:transcriptRefusalSeen = $true   # r2 pass 4 A3
         if (-not $why) { $why = Get-TranscriptPathRefusal $out }
+        if ($why -ceq $script:TranscriptDeadline) { return [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; waitedSec = $null; out = $out; reason = 'deadline-at-probe' } }
+        $script:transcriptRefusalSeen = $true   # r2 pass 4 A3
         return [pscustomobject]@{ verdict = 'TRANSCRIPT_PATH_REFUSED'; code = 'none'; mean = $null; waitedSec = $null; out = $out
             reason = $(if ($why) { $why } else { "path=$out kind=unopenable error=$($tx.reason -replace '\s+', '_')" }) }
     }
@@ -790,16 +863,25 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
             try { L $sqLine } catch { Write-ChainDiag "$sqLine (chain log write failed: $($_.Exception.Message -replace '\s+', ' '))" }
             Write-SuppSkip $Leg $Trigger 'TRANSCRIPT_PATH_REFUSED' "$($sq.reason)" $true; return
         }
+        # r3 (r2 pass 5 A3): the probe's transcript check was cut by the deadline: the deadline's own skip (DEADLINE_NEAR, retried), never a final transcript skip
+        if ($sq.verdict -ceq 'DEADLINE') {
+            try { L $sqLine } catch { Write-ChainDiag "$sqLine (chain log write failed: $($_.Exception.Message -replace '\s+', ' '))" }
+            Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "the ultra-magnus probe's transcript check was cut by -DeadlineUtc" $false; return
+        }
         L $sqLine
         if ($sq.verdict -cnotin @('QUIET', 'COOLDOWN_UNMET')) { Write-SuppSkip $Leg $Trigger 'UM_NOT_QUIET' "verdict=$($sq.verdict) mean=$(Format-Mean $sq.mean)$(if ($sq.reason) { " reason=$($sq.reason)" })" $false; return }
         # r1 adversary A8: the supplementary leg's transcript name is judged again just before the child, as the primary leg's. r2 (r1 pass 3 A6): judged BEFORE the launch room is
         # read, by the bounded worker, so the time the kind read takes is never handed to the child as cap; (r1 pass 3 A2) and the name is then PINNED across the child and its
         # transcript write, so it cannot become a link to another file between the check and the write.
         $sOut = Join-Path $RunDir "leg-$($Leg.name)-ultra-magnus-supplementary.out.txt"
+        # r3 (r2 pass 5 A3): a check or pin the deadline cut is DEADLINE_NEAR (not final), never a final transcript skip; r3 (A1): the transcript goes to the pinned path
         $sWhy = Get-TranscriptPathRefusal $sOut
+        if ($sWhy -ceq $TranscriptDeadline) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "the supplementary transcript check was cut by -DeadlineUtc" $false; return }
         if ($sWhy) { Write-SuppSkip $Leg $Trigger 'TRANSCRIPT_PATH_REFUSED' $sWhy $true; return }
         $sPin = Lock-TranscriptName $sOut
+        if ($sPin.refusal -ceq $TranscriptDeadline) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "the supplementary transcript pin was cut by -DeadlineUtc" $false; return }
         if ($sPin.refusal) { Write-SuppSkip $Leg $Trigger 'TRANSCRIPT_PATH_REFUSED' $sPin.refusal $true; return }
+        $sOutPinned = $(if ($sPin.path) { [string]$sPin.path } else { $sOut })
         try {
         $capSec = [Math]::Min($SupplementaryMaxSec, [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
         if ($TestSupplementaryCapSec -gt 0) { $capSec = $TestSupplementaryCapSec }   # offline test seam only (header): production passes none
@@ -826,7 +908,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         }
         # DV-PLANNED-SPEC-HASH-BIND-R9-R2-RESIDUE-1 (adversary pass 2 A1): the transcript copy is best-effort (as the primary leg's is): a write that fails (a directory squatting on the path) must not pre-empt
         # the typed refusal read from the child's stdout below, nor turn a timeout/failure into SUPPLEMENTARY_ERROR; the armed remote-job guard above and the receipt/refusal reads do not depend on it
-        try { Write-ChainFile $sOut ($sr.stdout + $(if ($sr.stderr) { "`n--- stderr ---`n$($sr.stderr)" } else { '' })) } catch { Write-ChainDiag "supplementary transcript write failed for $($Leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
+        try { Write-ChainFile $sOutPinned ($sr.stdout + $(if ($sr.stderr) { "`n--- stderr ---`n$($sr.stderr)" } else { '' })) } catch { Write-ChainDiag "supplementary transcript write failed for $($Leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
         } finally { if ($sPin.pin) { $sPin.pin.Dispose() } }   # r2 (r1 pass 3 A2): the name's pin is held across the child and the transcript write
         $sLines = @($sr.stdout -split "`r?`n")
         $so = $sLines | Where-Object { $_ -match '^DVE_OUTCOME=(\S+)' } | Select-Object -Last 1
@@ -921,9 +1003,11 @@ foreach ($leg in $plan) {
         # r2 (r1 pass 3 A1): a returned transcript refusal is the chain's stop BEFORE its first event line, so a chain log that cannot take that line falls back to stdout (L)
         # and never throws the typed stop and CHAIN_RESULT away
         if ($pre.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $pre.verdict; $exitCode = 2 }
+        elseif ($pre.verdict -ceq 'DEADLINE') { $stopReason = 'DEADLINE'; $exitCode = 3 }   # r3 (r2 pass 5 A3): the probe's transcript check was cut by the deadline: its stop, exit 3
         L "QUIET leg=$($leg.name) phase=pre-claim exit=$($pre.code) verdict=$($pre.verdict) mean=$(Format-Mean $pre.mean) waitedSec=$($pre.waitedSec)$(if ($pre.reason) { " reason=$($pre.reason)" }) (no claim held)"
         if ($pre.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'wait-venuequiet-usage' }; L "LEG $($leg.name) NOT_RUN USAGE reason=wait-venuequiet-usage"; break }
         if ($pre.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $pre.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $pre.verdict; reason = $pre.reason; phase = 'pre-claim' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $($pre.reason) phase=pre-claim"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($pre.reason) phase=pre-claim"; break }
+        if ($pre.verdict -ceq 'DEADLINE') { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-probe'; phase = 'pre-claim' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-probe phase=pre-claim"; break }
         if ($pre.verdict -in @('GATE_UNREADABLE', 'HOST_MISMATCH')) { $stopReason = $pre.verdict; $exitCode = $(if ($pre.verdict -ceq 'GATE_UNREADABLE') { 4 } else { 5 }); Add-Result $leg 'NOT_RUN' @{ verdict = $pre.verdict; reason = 'phase=pre-claim' }; L "LEG $($leg.name) NOT_RUN $($pre.verdict) phase=pre-claim"; break }
         if ($pre.verdict -ceq 'VENUE_DRIVER_SCRIPT_MISSING') { Stop-DriverScriptMissing $leg $pre.reason 'pre-claim'; break }
         if ($pre.verdict -ceq 'VENUE_QUIET_UNKNOWN') {
@@ -968,6 +1052,7 @@ foreach ($leg in $plan) {
             $re = Invoke-QuietProbe $leg.name 'under-claim' 0
             if ($re.foreignFloor) { $legReFF = $true; $legReFFLine = $re.foreignFloorLine }
             if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2 }   # r2 (r1 pass 3 A1): the stop state first, as the pre-claim probe's
+            elseif ($re.verdict -ceq 'DEADLINE') { $stopReason = 'DEADLINE'; $exitCode = 3 }   # r3 (r2 pass 5 A3)
             L "QUIET leg=$($leg.name) phase=under-claim exit=$($re.code) verdict=$($re.verdict) mean=$(Format-Mean $re.mean)$(if ($re.reason) { " reason=$($re.reason)" })"
             if ($re.verdict -ceq 'GATE_BUSY') {
                 L "CLAIM_RELEASED leg=$($leg.name) result=$(Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir) reason=gate-busy-under-claim (back to waiting)"; $released = $true
@@ -983,6 +1068,7 @@ foreach ($leg in $plan) {
             else { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting' }
             if ($re.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN USAGE phase=under-claim"; break }
             if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = $re.reason; phase = 'under-claim' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; break }
+            if ($re.verdict -ceq 'DEADLINE') { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-probe'; phase = 'under-claim' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-probe phase=under-claim"; break }
             if ($re.verdict -in @('GATE_UNREADABLE', 'HOST_MISMATCH')) { $stopReason = $re.verdict; $exitCode = $(if ($re.verdict -ceq 'GATE_UNREADABLE') { 4 } else { 5 }); Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN $($re.verdict) phase=under-claim"; break }
             if ($re.verdict -ceq 'VENUE_DRIVER_SCRIPT_MISSING') { Stop-DriverScriptMissing $leg $re.reason 'under-claim'; break }
             $legMissing = Get-VenueDriverScriptMissing -Path @($LegScript)
@@ -1006,6 +1092,9 @@ foreach ($leg in $plan) {
             $legWhy = Get-TranscriptPathRefusal $out
             $legPin = $null
             if (-not $legWhy) { $legPin = Lock-TranscriptName $out; $legWhy = $legPin.refusal }
+            # r3 (r2 pass 5 A3): a check or pin the deadline cut is the deadline's stop (exit 3), never TRANSCRIPT_PATH_REFUSED; r3 (A1): the transcript goes to the pinned path
+            if ($legWhy -ceq $TranscriptDeadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-leg-launch' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-leg-launch"; break }
+            $legOutPinned = $(if ($legPin -and $legPin.path) { [string]$legPin.path } else { $out })
             if ($legWhy) { $stopReason = 'TRANSCRIPT_PATH_REFUSED'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = $legWhy; phase = 'leg-launch' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; break }
             $lArgs =@('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $Venue, '-LegSpec', $leg.spec, '-SourceCommit', $SourceCommit, '-BuildManifestSha256', $BuildManifestSha256)
             if ($leg.backend) { $lArgs += @('-Backend', $leg.backend) }
@@ -1027,7 +1116,7 @@ foreach ($leg in $plan) {
             $legLines = @($legCaptured | ForEach-Object { [string]$_ })
             $legStdoutLines = @($legCaptured | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
             # (r2, adversary pass 1 A2: the operator's copy is written best-effort; a write failure never costs the refusal, exit 7, CHAIN_RESULT or the next leg)
-            try { Write-ChainFile $out (($legLines | ForEach-Object { $_ + [Environment]::NewLine }) -join '') } catch { Write-ChainDiag "leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
+            try { Write-ChainFile $legOutPinned (($legLines | ForEach-Object { $_ + [Environment]::NewLine }) -join '') } catch { Write-ChainDiag "leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" }
             } finally { if ($legPin -and $legPin.pin) { $legPin.pin.Dispose() } }
             # (r2, adversary pass 1 A1: outcome, receipt and detail are the child's STDOUT records too; a DVE_ line on its stderr is no result of the leg)
             $o = $legStdoutLines | Where-Object { $_ -match '^DVE_OUTCOME=(\S+)' } | Select-Object -Last 1
