@@ -424,7 +424,7 @@ function Get-TranscriptWaitSliceMs([double]$BoundSec, [double]$ElapsedSec, [date
     # r3 (r2 pass 5 A2): the next slice of a transcript worker's wait, pure (the sweep test drives it with a fake clock): at most 50 ms, never past what is left of the grant
     # (monotonic elapsed) nor of the room before -DeadlineUtc less its 2 s reserve (the wall clock, read again for EVERY slice, so a caller descheduled before the wait or a
     # forward UTC step during it is seen within one slice). 0 = stop waiting.
-    $left = [Math]::Min($BoundSec - $ElapsedSec, ($DeadlineUtc - $NowUtc).TotalSeconds - 2.0)
+    $left = [Math]::Min([double]($BoundSec - $ElapsedSec), ($DeadlineUtc - $NowUtc).TotalSeconds - 2.0)   # r7 (hosted CI, the r10 Min/Max lint): a double first operand, never the Int32 overload
     if ($left -le 0) { return 0 }
     [int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling($left * 1000.0)))
 }
@@ -611,7 +611,10 @@ if (-not $planDeadlineHit) {
     if ($og.state -cne 'OK' -and $transcriptRefusal) {
         # r2 (r1 pass 3 A3): a transcript refusal is already decided, so nothing is written in -RunDir: the census that cannot clear the outputs (a transcript directory it cannot
         # list, a spec inside one, its bound run out) keeps the chain log OFF, and the typed TRANSCRIPT_PATH_REFUSED stop, its LEG lines and CHAIN_RESULT go to stdout
-        Write-ChainDiag "the output census did not clear ($($og.state): $($og.reason -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
+        # r7 (hosted CI on c799638d, test_r1_adv_a3): a census that REFUSED found a leg spec AT a chain output (a probe transcript linked to the spec): the line keeps that code,
+        # LEG_SPEC_IS_CHAIN_OUTPUT, as the census' own usage refusal prints it, so the operator sees which spec it was while the typed transcript stop stands
+        $ogCode = $(if ($og.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' } else { '' })
+        Write-ChainDiag "$($ogCode)the output census did not clear ($($og.state): $($og.reason -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
     } elseif ($og.state -ceq 'TIMEOUT') {
         if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
         else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }
@@ -843,10 +846,13 @@ $ticketProbeStaleSec = Get-VenueTicketProbeStaleSec -QuietMaxWaitSec $QuietMaxWa
 
 function Close-LegTicket([string]$LegName, [string]$Event, [string]$Why) {
     if ($null -eq $script:ticket) { return }
-    $r = Remove-VenueTicket -Ticket $script:ticket
-    L "$Event leg=$LegName ticket=$($script:ticket.name) result=$r reason=$Why keeps=$($script:ticketKeeps)/$TicketKeepMax"
+    # r7 (r6 pass 11 A4): the ticket is forgotten BEFORE its delete, so a delete that throws (its DELETE denied) is never tried again by a later close: the final 'leg-given-up'
+    # close retried it outside any catch and threw past an already decided typed stop and CHAIN_RESULT. A ticket left on disk is a dead holder's, reaped once it is stale.
+    $t = $script:ticket; $k = $script:ticketKeeps
     $script:ticket = $null
     $script:ticketKeeps = 0
+    $r = Remove-VenueTicket -Ticket $t
+    L "$Event leg=$LegName ticket=$($t.name) result=$r reason=$Why keeps=$k/$TicketKeepMax"
 }
 
 # SUPPLEMENTARY LEGS (header item 6). Everything below is best-effort and OUTSIDE the chain's verdicts: its results go to $suppResults only (never $results, $exitCode, $stopReason or the
@@ -1313,7 +1319,10 @@ foreach ($leg in $plan) {
         }
         if (-not $ran) { break }
     }
-    Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-given-up'
+    # r7 (r6 pass 11 A4 sibling): a pre-claim transcript refusal can stop the chain with a ticket KEPT across a GATE_BUSY under the claim; under a transcript stop this close is
+    # best effort as the leg-starting one is (r2 pass 5 A5), so a ticket it cannot delete never costs the typed stop or CHAIN_RESULT. Every other path keeps the base behaviour.
+    if ($stopReason -ceq 'TRANSCRIPT_PATH_REFUSED') { try { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-given-up' } catch { Write-ChainDiag "ticket close failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" } }
+    else { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-given-up' }
     if ($ran) { Invoke-Supplementary $leg 'after-leg' }   # the Bachelor leg is done and its claim released; the cooldown below is unchanged and still runs in full
     if ($ran -and $legIndex -lt $plan.Count -and $null -eq $stopReason -and $CooldownSec -gt 0) {
         L "COOLDOWN ${CooldownSec} s (no claim held)"

@@ -659,14 +659,23 @@ class VenueChainRunnerTests(unittest.TestCase):
         log = rd / "chain.log"
         relink.write_text(
             f"$m = '{self.case / 'relinked.txt'}'\n"
-            f"if (-not (Test-Path -LiteralPath $m)) {{ [IO.File]::Delete('{log}'); New-Item -ItemType HardLink -Path '{log}' -Target '{spec}' | Out-Null; [IO.File]::WriteAllText($m, '1') }}\n"
+            f"if (-not (Test-Path -LiteralPath $m)) {{ $o = try {{ [IO.File]::Delete('{log}'); New-Item -ItemType HardLink -Path '{log}' -Target '{spec}' -ErrorAction Stop | Out-Null; 'LINKED' }} catch {{ 'BLOCKED ' + $_.Exception.Message }}; [IO.File]::WriteAllText($m, $o) }}\n"
             f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
         r = self.run_chain(rd, [spec], "-NoSupplementary", quiet=relink)
-        self.assertTrue((self.case / "relinked.txt").exists(), "the fixture never relinked chain.log")
+        self.assertTrue((self.case / "relinked.txt").exists(), "the fixture never tried to relink chain.log")
         self.assertEqual(spec.read_bytes(), before, "a chain-log append wrote into the judged spec through a link made after the guard\n" + r.stdout + r.stderr)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
         self.assertIn("CHAIN_RESULT=", r.stdout)
+        # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r7 (hosted CI on c799638d): -ChainLog is PINNED for the whole run now (Lock-TranscriptName: held without delete sharing), so the
+        # relink after the guard cannot happen at all: the name cannot be deleted or replaced. Either way the spec is untouched; when the relink did land (no pin: a non-Windows
+        # host) the identity-checked writer refuses it on the handle (LEG_SPEC_IS_CHAIN_OUTPUT), and when the pin held it the log is the chain's own and carries CHAIN_RESULT.
+        outcome = (self.case / "relinked.txt").read_text(encoding="utf-8")
+        if outcome.startswith("LINKED"):
+            self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+        else:
+            self.assertTrue(outcome.startswith("BLOCKED"), outcome)
+            self.assertEqual(os.stat(spec).st_nlink, 1, "the spec gained a hard link: chain.log was relinked under the pin")
+            self.assertIn("CHAIN_RESULT=", log.read_text(encoding="utf-8"), "the pinned chain log is the chain's own and ends with CHAIN_RESULT")
 
     # ---------------------------------------------------------------- r6 (Grok G4: base-parity regressions A9, A10)
     def test_r6_g4_a9_an_existing_chainlog_is_appended_in_its_own_encoding(self) -> None:
@@ -973,6 +982,45 @@ class VenueChainRunnerTests(unittest.TestCase):
         res = chain_result(r.stdout)
         self.assertEqual((res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), ("TRANSCRIPT_PATH_REFUSED", "TRANSCRIPT_PATH_REFUSED", "under-claim"), res)
         self.assertIn("RELEASE_FAILED", r.stdout)
+
+    def test_r7_p11_a4_a_ticket_delete_that_throws_never_costs_the_typed_stop_or_the_chain_result(self) -> None:
+        """r7 (r6 pass 11 A4): under a transcript stop the leg-starting ticket close caught a delete that threw, but Close-LegTicket threw before it forgot the ticket, so the
+        final 'leg-given-up' close retried the same ticket outside any catch and threw past the typed stop: exit 1, no CHAIN_RESULT. The sibling: a ticket KEPT across a
+        GATE_BUSY under the claim, then a pre-claim transcript refusal, reached that unguarded final close with the ticket still held. The ticket is forgotten before its delete
+        now, and the final close is best effort under a transcript stop: exit 2, the typed stop and CHAIN_RESULT stand in both. The throwing delete is injected into the copied
+        module's Remove-VenueTicket (the ticket's DELETE denied)."""
+        runner = self.mutated_runner("$legWhy = Get-TranscriptPathRefusal $out", "$legWhy = Get-TranscriptPathRefusal $out", count=1)
+        mod = runner.parent / "VenueChain.psm1"
+        anchor = "    param([Parameter(Mandatory)]$Ticket)\n    $nonce = [string]$Ticket.nonce\n"
+        mtext = mod.read_text(encoding="utf-8")
+        self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+        mod.write_text(mtext.replace(anchor, anchor + "    throw 'injected: the ticket file cannot be deleted'\n"), encoding="utf-8")
+        cases = (
+            # (name, quiet modes, the leaf made a directory, the quiet call (0-based) whose wrapper makes it, the refusing phase)
+            ("under-claim", "QUIET", "quiet-01-fx-a-spec-under-claim.out.txt", 0, "under-claim"),
+            ("kept-then-pre-claim", "QUIET,BUSY,QUIET", "quiet-01-fx-a-spec-pre-claim.out.txt", 1, "pre-claim"),
+        )
+        for name, modes, leaf, at_call, phase in cases:
+            with self.subTest(name):
+                self.setUp()
+                rd = self.case / f"lane-r7-p11-a4-{name}"
+                rd.mkdir(parents=True)
+                count = rd / "fake-quiet-count.txt"
+                wrap = self.case / f"late-dir-quiet-r7-a4-{name}.ps1"
+                wrap.write_text(
+                    f"$n = $(if (Test-Path -LiteralPath '{count}') {{ [int](Get-Content -LiteralPath '{count}') }} else {{ 0 }})\n"
+                    f"if ($n -eq {at_call}) {{ Remove-Item -LiteralPath '{rd / leaf}' -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null }}\n"
+                    f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap, runner=runner, env=self.env(FAKE_QUIET_MODES=modes))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                seen = r.stdout + r.stderr + ((rd / "chain.log").read_text(encoding="utf-8") if (rd / "chain.log").exists() else "")   # the events on stdout, stderr and the chain log
+                self.assertIn("TICKET_TAKEN", seen, "the case never held a ticket, so it proves nothing about the ticket's close")
+                if name == "kept-then-pre-claim":
+                    self.assertIn("TICKET_KEPT", seen, "the sibling needs the ticket KEPT across the GATE_BUSY under the claim, then the pre-claim refusal")
+                res = chain_result(r.stdout)
+                self.assertEqual((res["exitCode"], res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), (2, "TRANSCRIPT_PATH_REFUSED", "TRANSCRIPT_PATH_REFUSED", phase), res)
+                self.assertIn("injected: the ticket file cannot be deleted", r.stderr, "the failed close is reported, not silent")
+                self.assertEqual(self.leg_calls(), [], "a leg child launched")
 
     def test_tdr2_a4_timing_sweep_a_kind_answer_counts_only_within_its_bound_and_before_the_deadline(self) -> None:
         """r1 pass 3 A4 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker's bound was sampled BEFORE the worker started and a finished worker's answer was used however late the
@@ -3814,9 +3862,13 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # AFTER the client timed out and BEFORE the identity was kept.
     def run_timeout_with_unwritable_output(self, name: str, **env_extra: str) -> tuple:
         rd = self.case / name
-        (rd / "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt").mkdir(parents=True)
-        r = self.run_chain(rd, self.specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "3", env=self.hang_env(**env_extra))
+        # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r7 (hosted CI on c799638d): a directory squatting on the transcript name is now the plan preflight's typed refusal (before any probe,
+        # claim or leg), and the name is pinned across the child, so it can no longer make the write fail. The write failure after the timeout is injected at the transcript
+        # copy itself (it throws); the contract under test is unchanged: the unresolved-job guard is armed BEFORE that fallible step.
+        runner = self.mutated_runner("        try { Write-ChainFile $sOutPinned (", "        try { throw 'injected: the supplementary transcript write failed'; Write-ChainFile $sOutPinned (", 1)
+        r = self.run_chain(rd, self.specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "3", env=self.hang_env(**env_extra), runner=runner)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("supplementary transcript write failed for 01-sp-a-spec: injected", r.stderr, "the injected write failure never happened")
         return rd, chain_result(r.stdout)["supplementary"], "\n".join(self.chain_log(rd))
 
     def test_v01_timeout_then_unwritable_output_keeps_the_job_identity_and_refuses_the_next_leg_until_finished(self) -> None:

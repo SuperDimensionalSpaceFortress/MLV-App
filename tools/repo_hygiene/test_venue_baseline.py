@@ -360,7 +360,9 @@ class VenueBaselineTests(unittest.TestCase):
             probe.unlink()
         except OSError as e:
             self.skipTest(f"this host cannot make a file symlink: {e}")
-        real = self.case / "real-run"
+        # r7 (hosted CI on c799638d): the junction's target is under the case's own .claude-state, so its FINAL path still passes the -RunDir rule (a LOCAL path under a
+        # .claude-state directory); outside it the run was a USAGE refusal on a host whose TEMP is not under .claude-state (it passed only where TEMP is)
+        real = self.state / "real-run"
         real.mkdir(parents=True)
         if self.run_dir.exists():
             shutil.rmtree(self.run_dir)
