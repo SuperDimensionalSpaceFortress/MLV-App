@@ -821,8 +821,9 @@ function Stop-VenueDiscoveryGit {
     [Threading.Monitor]::Enter($Kill)
     try {
         $Kill['stopped'] = $true
-        if ($Kill['job'] -ne [IntPtr]::Zero) { $n = $Kill['native']; [void]$n::TerminateJobObject($Kill['job'], [uint32]1); [void]$n::CloseHandle($Kill['job']); $Kill['job'] = [IntPtr]::Zero }
+        # r4 fix iteration (adversary 22f3ecc5 A2): the git's own Process is killed (its tree) whatever the job terminate returned, and before the job handle is closed
         if ($null -ne $Kill['proc']) { try { $Kill['proc'].Kill($true) } catch { $null = $_ } }
+        if ($Kill['job'] -ne [IntPtr]::Zero) { $n = $Kill['native']; [void]$n::TerminateJobObject($Kill['job'], [uint32]1); [void]$n::CloseHandle($Kill['job']); $Kill['job'] = [IntPtr]::Zero }
     } finally { [Threading.Monitor]::Exit($Kill) }
 }
 
@@ -885,12 +886,15 @@ function Get-VenueLegDefaultStripDir {
         # An abandoned worker is a background thread and never holds the caller's exit; its git is killed with its job when the worker's own bound runs out.
         # r3 (adversary 1e878d90 A10): the venue table's bytes (read by the bounded native reader above) are decoded and parsed ON THE WORKER, inside the bound, never on
         # the caller's thread (where an ambient ConvertFrom-Json default or a large table could stall it); and no worker starts with its room already gone.
-        $room = [long](& $leftMs)
-        if ($room -le 0) { return (& $answer 'TIMEOUT' '') }
         # r4 (adversary 1e878d90 A3): the caller's kill handle (see Stop-VenueDiscoveryGit), released in the finally below on every path
+        # r4 fix iteration (adversary 22f3ecc5 A1): made BEFORE the room is read for the last time (a cold Get-DvJobNative costs ~45 ms), so no worker starts on a stale room
+        # r4 fix iteration (adversary 22f3ecc5 A2): on Windows a kill job that could not be created is UNKNOWN (fail closed): a discovery git is never started uncontained
         $native = & (Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function).Module { Get-DvJobNative }
         $kill = @{ stopped = $false; job = [IntPtr]::Zero; native = $native; proc = $null }
         if ($null -ne $native) { $kill['job'] = $native::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero) }
+        if ($IsWindows -and $kill['job'] -eq [IntPtr]::Zero) { return (& $answer 'UNKNOWN' '') }
+        $room = [long](& $leftMs)
+        if ($room -le 0) { return (& $answer 'TIMEOUT' '') }
         $worker = [powershell]::Create()
         [void]$worker.AddScript(@'
 param($Module, $Here, $LegScript, $Root, $TableBytes, $CapMs, $Kill)
@@ -904,7 +908,9 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
     if ($exe.Count -eq 0) { return 'UNKNOWN|' }
     # (1 s under the caller's room: the git and everything it started are killed with its job BEFORE the caller gives up, so no process outlives the caller's answer)
     # r2 (adversary 1e878d90 A3): halved, because Invoke-DvGit may drain a straggler's pipes for up to its bound again after git exits, then kills the job
-    $ms = [long](([long]$CapMs - $sw.ElapsedMilliseconds - 1000) / 2)
+    # r4 fix iteration (adversary 22f3ecc5 A3): once the git is in the CALLER's kill job (Windows), the caller terminates it the moment it answers, so the git gets the whole
+    # room; the halved bound with its 1 s margin (r2) refused a healthy git that answered inside the room. Without a kill job (off Windows) the r2 bound stays.
+    $ms = $(if ($Kill['job'] -ne [IntPtr]::Zero) { [long]$CapMs - $sw.ElapsedMilliseconds } else { [long](([long]$CapMs - $sw.ElapsedMilliseconds - 1000) / 2) })
     if ($ms -le 0) { return 'TIMEOUT|' }
     $git = & (Get-Module DualVenueRunner) {
         param($Exe, $Ms, $Repo, $VenueDiscoveryKill)

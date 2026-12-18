@@ -1538,17 +1538,22 @@ class VenueChainRunnerTests(unittest.TestCase):
     def _poi1_r4_a3_wall_step(self, mod: Path, name: str, ping_n: int) -> list:
         """Adversary 1e878d90 A3's input: -BoundSec 30, -NotAfterUtc 90 s out, a git (git.cmd -> `ping -n <ping_n>`) that stalls inside Invoke-DvGit's WaitForExit, and the
         wall clock stepped +120 s at t=1 s (through the module's wall-clock seam: a real step needs elevation). Returns [state, caller seconds, stub pings left 0.5 s after]."""
+        # r4 fix iteration (adversary 22f3ecc5 A8): the stub pings a loopback address drawn at random for this run (127.a.b.c), so the count and the cleanup below match
+        # only the process this fixture started, never an independent `ping -n <n> 127.0.0.1` of the same user
+        import random
+        addr = f"127.{random.randint(1, 254)}.{random.randint(1, 254)}.{random.randint(2, 254)}"
         _repo, leg = self._poi1_repo(name)
         bin_dir = self.case / f"wallstep-git-bin-{name}"
         bin_dir.mkdir(exist_ok=True)
-        (bin_dir / "git.cmd").write_text(f"@ping -n {ping_n} 127.0.0.1 >nul\r\n@exit /b 0\r\n", encoding="ascii")
+        (bin_dir / "git.cmd").write_text(f"@ping -n {ping_n} {addr} >nul\r\n@exit /b 0\r\n", encoding="ascii")
+        rx = f"-n {ping_n} " + addr.replace(".", "\\.") + "$"
         script = (f"$ErrorActionPreference='Stop'; $m = Import-Module '{mod}' -DisableNameChecking -PassThru; "
                   f"$env:PATH = '{bin_dir}' + [IO.Path]::PathSeparator + $env:PATH; "
                   "& $m { $script:FakeT0 = [DateTime]::UtcNow.Ticks; $script:VenueDiscoveryUtcTicks = { $n = [DateTime]::UtcNow.Ticks; if ($n - $script:FakeT0 -ge 10000000L) { $n + 1200000000L } else { $n } } }; "
                   f"$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 30.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(90)) -Detailed; "
                   "$took = $sw.Elapsed.TotalSeconds; Start-Sleep -Milliseconds 500; "
-                  f"$left = @(Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ [string]$_.CommandLine -match '-n {ping_n} 127\\.0\\.0\\.1' }}).Count; "
-                  f"Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ [string]$_.CommandLine -match '-n {ping_n} 127\\.0\\.0\\.1' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore }}; "
+                  f"$left = @(Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ ([string]$_.CommandLine).Trim() -match '{rx}' }}).Count; "
+                  f"Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ ([string]$_.CommandLine).Trim() -match '{rx}' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore }}; "
                   "ConvertTo-Json -Compress -InputObject @([string]$r.state, [double]$took, [int]$left)")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180, env=self.env())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1600,6 +1605,47 @@ class VenueChainRunnerTests(unittest.TestCase):
             "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
         self.assertEqual(got[0], "OK", "a healthy git.cmd shim is started (through the command interpreter) and answers")
         self.assertEqual(os.path.normcase(got[1]), os.path.normcase(str(fake_common.parent / ".claude-state" / "dual-venue" / "sheets")))
+
+    def test_poi1_r4_fix_a3_a_healthy_git_that_answers_inside_the_room_is_used(self) -> None:
+        """r4 fix iteration (adversary 22f3ecc5 A3, major): the worker gave its git (room - 1 s) / 2, so a healthy git that answered inside the discovery room but after that
+        halved bound was killed and read as TIMEOUT (the chain then exits 3 with time left). Inside the caller's kill job the git now gets the whole room. Input: a git.cmd
+        that answers a common dir after about 4 s, with an 8 s bound (r2's bound: 3.5 s). The answer is OK with the derived folder. RED 22f3ecc5: TIMEOUT."""
+        _repo, leg = self._poi1_repo("poi1r4fa3")
+        bin_dir = self.case / "slow-git-bin-poi1r4fa3"
+        bin_dir.mkdir(exist_ok=True)
+        fake_common = self.case / "fake-main-poi1r4fa3" / ".git"
+        (bin_dir / "git.cmd").write_text(f"@ping -n 5 127.0.0.1 >nul\r\n@echo {fake_common.as_posix()}\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        got, _took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 8.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
+        self.assertEqual(got[0], "OK", f"a git that answers inside the room is used: {got}")
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(str(fake_common.parent / ".claude-state" / "dual-venue" / "sheets")))
+
+    def test_poi1_r4_a5_pin_the_common_dir_is_decoded_as_the_legs_bare_git_output_is_here(self) -> None:
+        """r4 (adversary 22f3ecc5 A5, blocker, still OPEN): the claim is that the leg's bare `& git` output is decoded with [Console]::OutputEncoding (CP437 on the
+        adversary's host) while the worker decodes UTF-8, so non-UTF-8 bytes of a common dir name two folders. PIN for this host only: a git.cmd that `type`s the raw bytes
+        C:\\...\\Caf\\x82\\.git; the derived folder equals the one the leg's own bare `& git` names in the same process. (Measured in r4: in a process with no console the
+        bare git here decodes these bytes as UTF-8 while [Console]::OutputEncoding reads back as CP1252, so decoding with [Console]::OutputEncoding, the fix the finding
+        suggests, made the two DIFFER; the decoder PowerShell uses is environment-dependent, and A5 stays open for a console host.)"""
+        _repo, leg = self._poi1_repo("poi1r4fa5")
+        bin_dir = self.case / "cp437-git-bin-poi1r4fa5"
+        bin_dir.mkdir(exist_ok=True)
+        base = str(self.case / "cp437-main").replace("\\", "/")
+        raw = base.encode("ascii") + b"/Caf\x82/.git\r\n"
+        (bin_dir / "answer.bin").write_bytes(raw)
+        (bin_dir / "git.cmd").write_text(f"@type \"{bin_dir / 'answer.bin'}\"\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        # (Setting [Console]::OutputEncoding does not hold in a process with no console, where it reads back as the ANSI code page: so the row compares with what the
+        # leg's OWN bare `& git` decodes in the same process, which is the invariant, and checks that this reading is not the UTF-8 one, which makes the row non-vacuous.)
+        got, _took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 20.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "$bare = [string](@(& git rev-parse --path-format=absolute --git-common-dir)[0]); "
+            "$want = [IO.Path]::GetFullPath((Join-Path (Join-Path (Join-Path (Join-Path (Split-Path -Parent $bare) '.claude-state') 'dual-venue') 'sheets') '.')); "
+            f"$utf8 = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('{bin_dir / 'answer.bin'}')).TrimEnd(); "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path, [string]$want, [string]$bare, [string]$utf8)", env, timeout=180)
+        self.assertEqual(got[0], "OK", got)
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(got[2].rstrip("\\.")), "the folder is the one the leg's bare git names (the native-output decoder)")
 
     def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
         """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""

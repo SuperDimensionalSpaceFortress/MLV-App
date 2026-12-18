@@ -360,7 +360,7 @@ if (-not $planDeadlineHit) {
     # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A7): discovery is bounded by the census's own room (30 s cap, the 2 s reserve, -DeadlineUtc); a discovery the
     # deadline cut short is the deadline's (the fall-through, exit 3: the census below then has no room either), one that used its whole cap is refused as UNKNOWN below
     $dsBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    $ds = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot '' -BoundSec $dsBound -NotAfterUtc $deadline.AddSeconds(-2.0) -Detailed:$true } else { [pscustomobject]@{ state = 'OK'; path = '' } })
+    $ds = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot '' -BoundSec $dsBound -NotAfterUtc ([DateTime]::new([Math]::Max(0L, $deadline.ToUniversalTime().Ticks - 20000000L), [DateTimeKind]::Utc)) -Detailed:$true } else { [pscustomobject]@{ state = 'OK'; path = '' } })
     $defaultStripDir = [string]$ds.path
     if ($ds.state -ceq 'TIMEOUT' -and ($dsBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)) { $planDeadlineHit = $true }
     # r13 (adversary r12 A2): '' is UNKNOWN, not "no folder": the helper returns it for a root the leg refuses AND for one it could not inspect (a venues.json held open, any
