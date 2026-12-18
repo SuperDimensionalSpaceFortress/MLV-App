@@ -3179,8 +3179,9 @@ function Get-DvCpuReducedReconRead {
     recon fed, the app's own `playback_smoke.cpu_dualiso_recon_scale_summary session=<n> reduced_recon_frames=<k>` (MainWindow.cpp; counted only when the recon
     scale was > 1 AND the process stage consumed the reduced recon). Read from the HASHED run log only, never from summary.json or any other lane-writable file.
     Returns { value = [int64] or $null; reason = $null or why it is not readable }. FAIL CLOSED: every one of these is $null with a reason, never a number:
-    no readable measured session (-Session, the summarySession Get-DvSmokeSummaryFields picks); no record of it (a record counts only where its body STARTS with
-    the marker and names session=<n> right after it, so another session's record, the gpu twin or a mention inside another record is no record); a record that
+    no readable measured session (-Session, the summarySession Get-DvSmokeSummaryFields picks); no record of it (a record is one whose body STARTS with the
+    marker, so the gpu twin or a mention inside another record is none; a record is skipped only when it reads cleanly as ANOTHER session's whole record,
+    and every other one, `session=03` or a malformed shape included, is the measured session's and must read whole: fix iteration 2); a record that
     lost its tail (LOCATION_UNREADABLE); a record that declares session more than once (`session=` or a quote-masked `session=`, quoted or quote-glued
     included), or names reduced_recon_frames other than exactly once (a quoted or
     quote-masked mention counts, an identical repeat too), or whose cut location text names it; a value that is not a plain decimal of 1-18 digits; and records
@@ -3195,22 +3196,40 @@ function Get-DvCpuReducedReconRead {
     # the raw lines and the record bodies split by the ONE record-break rule, index for index ($script:DvLogLineBreak)
     $raw = $LogText -split $script:DvLogLineBreak
     $bodies = Get-DvLogRecordBodies -LogText $LogText
-    $pattern = $script:DvRecordStart + [regex]::Escape($marker) + ' session=' + [regex]::Escape($Session) + '(\s|$)'
+    # r1 fix iteration 2 (probes of the r1 re-pass on ebfa0f3d, which ended on a provider error: `session=03`, a doubled space, a record that lost its tail, a
+    # `session=4` in the text cut as the location, `"session"=4`): INVERTED, as the r14 session-mention rule is. Every record whose body STARTS with the marker
+    # is the measured session's unless it reads cleanly as ANOTHER session's whole record (`<marker> session=<n>` with n a canonical decimal that is not the
+    # measured session, its tail readable, one session declaration in the body and none in the cut text). Anything else that starts with the marker is
+    # unreadable, never skipped: before, a malformed record of the measured session holding reduced_recon_frames=0 was passed over and another record's 412 read.
+    $startsMarker = $script:DvRecordStart + [regex]::Escape($marker) + '(?!' + $script:DvNameChar + ')'
+    $whole = $script:DvRecordStart + [regex]::Escape($marker) + ' session=(?<s>[0-9]+)(\s|$)'
+    # r1 fix iteration 1 (adversary A1 on b83e82e9, its input: fallback_reason_last="session=4"): a session declaration is the WORD session bounded by any
+    # non-name character and followed by `=` or the quote mask (U+001A, what ConvertTo-DvQuoteMaskedBody makes of a quoted `=`), so a quoted or quote-glued
+    # `session=4` counts; before, `(?<!\S)session=` saw neither. Fix iteration 2: a quote between the word and `=` (`"session"=4`) counts too. The word alone in
+    # free text ("no session latched", session_reason) is no declaration.
+    $declaration = '(?<!' + $script:DvNameChar + ')session(?=["'']?[=\x1A])'
+    $canon = { param([string]$x) $t = $x.TrimStart([char]'0'); $(if ($t -eq '') { '0' } else { $t }) }
     $mention = '(?<!' + $script:DvNameChar + ')' + $key + '(?!' + $script:DvNameChar + ')'
     $values = [System.Collections.Generic.List[int64]]::new()
     for ($i = 0; $i -lt $bodies.Count; $i++) {
         $body = $bodies[$i]
-        if (-not [regex]::IsMatch($body, $pattern, $script:DvCi)) { continue }
+        if (-not [regex]::IsMatch($body, $startsMarker, $script:DvCi)) { continue }
         $line = $i + 1
-        if ($body.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { return (& $no "the measured session's $marker record (log line $line) lost its tail to an unreadable location, so $key may be cut from it") }
-        # r1 fix iteration 1 (adversary A1 on b83e82e9, its input: fallback_reason_last="session=4"): a session declaration is the WORD session bounded by any
-        # non-name character and followed by `=` or the quote mask (U+001A, what ConvertTo-DvQuoteMaskedBody makes of a quoted `=`), so a quoted or quote-glued
-        # `session=4` counts; before, `(?<!\S)session=` saw neither. The word alone in free text ("no session latched") is no declaration.
-        $sessions = [regex]::Matches($body, '(?<!' + $script:DvNameChar + ')session(?=[=\x1A])', $script:DvCi).Count
-        if ($sessions -ne 1) { return (& $no "the measured session's $marker record (log line $line) names session more than once, so which session it is cannot be read") }
+        $cut = Get-DvLogRecordDiscardedText -Line $raw[$i]
+        $sessions = [regex]::Matches($body, $declaration, $script:DvCi).Count
+        $cutSessions = [regex]::Matches($cut, $declaration, $script:DvCi).Count
+        $w = [regex]::Match($body, $whole, $script:DvCi)
+        $tailLost = $body.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)
+        $s = $(if ($w.Success) { $w.Groups['s'].Value } else { '' })
+        # another session's whole, readable record: not this session's evidence
+        if (-not $tailLost -and $sessions -eq 1 -and $cutSessions -eq 0 -and $w.Success -and $s -cmatch '^(0|[1-9][0-9]*)\z' -and (& $canon $s) -cne (& $canon $Session)) { continue }
+        if ($tailLost) { return (& $no "a $marker record (log line $line) lost its tail to an unreadable location, so its session and $key may be cut from it") }
+        if ($sessions -gt 1 -or $cutSessions -gt 0) { return (& $no "a $marker record (log line $line) names session more than once (or in the text cut as its location), so which session it is cannot be read") }
+        if (-not $w.Success) { return (& $no "a $marker record (log line $line) is not a whole '$marker session=<n>' record, so it may be the measured session's and cannot be read") }
+        if (-not [string]::Equals($s, $Session, [StringComparison]::Ordinal)) { return (& $no "a $marker record (log line $line) names session=$s, the measured session $Session in another spelling, so it cannot be read") }
         $named = [regex]::Matches($body, $mention, $script:DvCi).Count
         if ($named -ne 1) { return (& $no "the measured session's $marker record (log line $line) names $key $named time(s), not exactly once") }
-        if ([regex]::IsMatch((Get-DvLogRecordDiscardedText -Line $raw[$i]), $mention, $script:DvCi)) { return (& $no "the measured session's $marker record (log line $line) names $key in the text cut as its location, so a second reading cannot be ruled out") }
+        if ([regex]::IsMatch($cut, $mention, $script:DvCi)) { return (& $no "the measured session's $marker record (log line $line) names $key in the text cut as its location, so a second reading cannot be ruled out") }
         $read = ConvertFrom-DvRecordKeyValues -Record $body
         $text = $(if ($read.fields.ContainsKey($key)) { [string]$read.fields[$key] } else { '' })
         if ($text -cnotmatch '^[0-9]{1,18}\z') { return (& $no "the measured session's $marker record (log line $line) carries $key='$text', which is not a plain decimal") }

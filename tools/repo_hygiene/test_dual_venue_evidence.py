@@ -25876,6 +25876,16 @@ class CpuReducedReconFramesCriterionTests(unittest.TestCase):
             "session named again inside a quote": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="session=4"')), "names session more than once"),
             "session glued to a quote": (self.log(cpu_recon_line("412", tail=' note="x"session=4')), "names session more than once"),
             "session named again, any case": (self.log(cpu_recon_line("412", tail=" SESSION=3")), "names session more than once"),
+            # r1 fix iteration 2 (the probes of the r1 re-pass on ebfa0f3d): a malformed record beside a good one is never skipped
+            "session in the cut location text": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="reduced (session=4)"')
+                                                          + " (C:/build/platform/qt/MainWindow.cpp:39445)"), "names session more than once"),
+            "a quote between session and =": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="session"=4')), "names session more than once"),
+            "session=4 in the location path": (self.log(cpu_recon_line("412", tail=" (C:/build/session=4/MainWindow.cpp:39445)")), "names session more than once"),
+            "a zero-padded alias beside it": (self.log(cpu_recon_line("412"), cpu_recon_line("0", session="03")), "in another spelling"),
+            "a zero-padded alias alone": (self.log(cpu_recon_line("412", session="03")), "in another spelling"),
+            "a doubled space beside it": (self.log(cpu_recon_line("412"), cpu_recon_line("0").replace(" session=", "  session=")), "is not a whole"),
+            "a lost tail beside it": (self.log(cpu_recon_line("412"), "playback_smoke.cpu_dualiso_recon_scale_summary (C:/build/session=3/MainWindow.cpp"), "lost its tail"),
+            "another session's record naming this one": (self.log(cpu_recon_line("412"), cpu_recon_line("0", session="2", tail=' note="session=3"')), "names session more than once"),
             "records disagree": (self.log(cpu_recon_line("412"), cpu_recon_line("0")), "disagree"),
             "no measured session": ("\n".join([self.HEAD[0], "playback_smoke.measured_session id=3x", cpu_recon_line("412"), self.SUMMARY]) + "\n", "no readable measured session"),
         }
