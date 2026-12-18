@@ -3371,6 +3371,80 @@ class CdngTotalContainmentTests(unittest.TestCase):
             with self.subTest(name=case["name"], value=case["value"]):
                 self.assertEqual(case["named"] > 0, case["value"] != "1.000000", case)
 
+    # r11 (adversary r10 pass 4 A5): the raw texts the writer never prints (an exponent, a sign, an upper-case E) and one in the writer's form whose EXACT value is past
+    # the 24 h ceiling while its [double] is on it; each parses to a number ConvertFrom-Json reads as an ordinary timing
+    R11_REFUSED_RAW_TEXTS = ("6e1", "60E0", "0.6e2", "-0", "4e1", "86400000.000000001")
+    R11_REFUSED_RAW_MEMBERS = ("llrawproc_ms", "producer_frame_ms", "llrawproc_other_ms", "llrawproc_dual_iso_ms", "raw_read_ms", "llrawproc_total_ms")
+
+    @staticmethod
+    def r11_member_text(profile: str, member: str, text: str) -> str:
+        out, n = re.subn(rf'"{member}": [0-9.eE+-]+', f'"{member}": {text}', profile)
+        assert n > 0, member
+        return out
+
+    def test_r11_adv_a5_a_timing_refused_for_its_raw_text_is_judged_exactly_as_a_refused_value_never_measured(self) -> None:
+        """adversary r10 pass 4 A5 (on 016453a6): a timing the raw-text walk refuses (llrawproc_ms 6e1) was EXPORT_RECORD_INVALID and STILL fed the measurement as 60 ms,
+        which added EXPORT_STAGE_SUM_MISMATCH and published a stage row from it. Differential against an exact oracle, over every (member, raw text) pair generated
+        above: the SAME member holding a JSON string, which the record schema refuses for its value, is the reference. The two must derive the same metrics, the same
+        stage table and the same problems apart from the EXPORT_RECORD_INVALID wording, and the raw form must be refused naming the member."""
+        base = cdng_total_profile(set_rows={"llrawproc_total_ms": 40.0})
+        cases, keys = [], []
+        for member in self.R11_REFUSED_RAW_MEMBERS:
+            for text in self.R11_REFUSED_RAW_TEXTS:
+                cases.append(cdng_case(profile=self.r11_member_text(base, member, text), criteria=[]))
+                cases.append(cdng_case(profile=self.r11_member_text(base, member, json.dumps(text)), criteria=[]))
+                keys.append((member, text))
+        # control: the writer's own form of 60 ms in llrawproc_ms IS a measurement, and it is past its 40 ms of children on every frame
+        cases.append(cdng_case(profile=self.r11_member_text(base, "llrawproc_ms", "60.000000"), criteria=[]))
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), 2 * len(keys) + 1)
+        self.assertTrue(any(p.startswith(SUM_MISMATCH) for p in got[-1]["problems"]), got[-1]["problems"])
+        for k, (member, text) in enumerate(keys):
+            raw, oracle = got[2 * k], got[2 * k + 1]
+            with self.subTest(member=member, text=text):
+                self.assertTrue(any(p.startswith(RECORD_INVALID) and f": {member} " in p for p in raw["problems"]), raw["problems"])
+                self.assertEqual([p for p in raw["problems"] if not p.startswith(RECORD_INVALID)], [p for p in oracle["problems"] if not p.startswith(RECORD_INVALID)])
+                self.assertEqual(raw["stages"], oracle["stages"])
+                self.assertEqual(raw["metrics"], oracle["metrics"])
+                self.assertEqual(raw["outcome"], "INVALID")
+
+    def test_r11_adv_a2_a_prores_leg_publishing_an_export_profile_is_held_to_the_strict_reader(self) -> None:
+        """adversary r10 pass 4 A2 (on 016453a6): the strict refusal of export-profile.json ran only on the CDNG route, so a ProRes leg that published
+        {"frames":[],"frames":[]} kept PASS. Every published JSON document is held to the strict reader whatever the format; a well-formed one changes nothing."""
+        cases = [prores_case(), prores_case(profile='{"frames":[],"frames":[]}'), prores_case(profile='{"frames":[]}'),
+                 prores_case(profile='{"memo":"\\uD800"}'), prores_case(profile='{"frames":[],}')]
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        control, twice, plain, lone, comma = got
+        self.assertEqual(control["outcome"], "PASS", control["detail"])
+        self.assertEqual((plain["outcome"], plain["problems"], plain["metrics"]), (control["outcome"], control["problems"], control["metrics"]))
+        for label, g, why in (("twice", twice, "names a member twice"), ("lone", lone, "holds a string that is not Unicode text"), ("comma", comma, "is not strict JSON")):
+            with self.subTest(case=label):
+                self.assertEqual(g["outcome"], "INVALID", g["detail"])
+                self.assertTrue(any(p.startswith(f"{RECORD_INVALID}: export-profile.json {why}") for p in g["problems"]), g["problems"])
+
+    def test_r11_adv_a3_the_strict_reader_decodes_every_string_and_member_name(self) -> None:
+        """adversary r10 pass 4 A3 (on 016453a6): ConvertFrom-DvStrictJsonBytes walked member names and containers but never decoded a string VALUE, so a lone
+        surrogate escape passed and ConvertFrom-Json read it as U+FFFD. Every string value and every member name, at any depth, is now decoded; a surrogate PAIR
+        (one real character) is still read. On the CDNG route the profile and the manifest each refuse it with their own typed reason."""
+        docs = ['{"a":"\\uD800"}', '{"\\uD800":1}', '{"a":[{"b":"x\\uDC00"}]}', '{"a":"\\uD83D\\uDE00"}', '{"a":"plain"}']
+        proc, got = run_pwsh_json(
+            "$m = Get-Module DualVenueRunner\n"
+            "$docs = $env:DVE_DOCS | ConvertFrom-Json\n"
+            "@(foreach ($d in $docs) { $null -ne (& $m { param($t) ConvertFrom-DvStrictJsonBytes ([Text.UTF8Encoding]::new($false).GetBytes($t)) } $d) }) | ConvertTo-Json -Compress -AsArray",
+            DVE_DOCS=json.dumps(docs))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, [False, False, False, True, True])
+        lone = '{"memo":"\\uD800",'
+        proc, got = evidence_cases([cdng_case(criteria=[]), cdng_case(profile=lone + cdng_profile(30)[1:], criteria=[]),
+                                    cdng_case(manifest=lone + output_manifest(30)[1:], criteria=[])])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        control, prof, man = got
+        self.assertEqual(control["outcome"], "PASS", control["detail"])
+        self.assertTrue(any(p.startswith(f"{RECORD_INVALID}: export-profile.json holds a string that is not Unicode text") for p in prof["problems"]), prof["problems"])
+        self.assertTrue(any(p.startswith("EXPORT_OUTPUT_MISMATCH: output-manifest.json holds a string that is not Unicode text") for p in man["problems"]), man["problems"])
+
     def test_r5_each_job_failure_is_its_own_reason_never_one_joined_string(self) -> None:
         """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (class sweep of the blanket filter fix): Get-DvProp returns a list WHOLE, so @(Get-DvProp $Playback 'jobFailures') was one element, the
         list itself, and two job failures became one reason 'a b'. Each failure is its own reason; an empty list adds none."""
@@ -3989,6 +4063,72 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
         got = self.validate(r, spec, evidence_dir=str(work))
         self.assertEqual(got["status"], "INVALID", got)
         self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON", got["reasons"])
+
+    def test_r11_adv_a1_a_document_refused_as_not_utf8_supplies_nothing_and_its_reason_is_kept_whatever_the_outcome(self) -> None:
+        """adversary r10 pass 4 A1 (on 016453a6): a JSON document refused because its bytes are not UTF-8 was still READ from its replaced text. The writer took the
+        profile's frame count and stage table from it, and when the export outcome was already INVALID (a manifest count mismatch) it dropped the UTF-8 reason. The
+        validator read the replaced summary text too, adding EXPORT_SUMMARY_MISMATCH reasons from bytes it had refused. A refused document now supplies nothing, and
+        its reason stays whatever the outcome is."""
+        spec = self.export_spec(maxframes=30)
+        reason = "EVIDENCE_UNPARSABLE: export/export-profile.json is not UTF-8 text, so it is not read"
+        for label, count_edit in (("profile-only", None), ("profile-and-manifest-count", (b'"count": 30,', b'"count": 29,'))):
+            with self.subTest(at="write", case=label):
+                self.write_export_artifacts(30)
+                self.r10_bytes_edit(self.artifacts / "export-profile.json", b'"raw_input_state": "x"', b'"raw_input_state": "\xff"')
+                if count_edit:
+                    self.r10_bytes_edit(self.artifacts / "output-manifest.json", *count_edit)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(reason, receipt["outcomeDetail"])
+                self.assertIsNone(receipt["metrics"]["profileFramesSucceeded"], receipt["metrics"])
+                self.assertIsNone(receipt["export"]["stages"], receipt["export"]["stages"])
+        # the validator: a summary whose bytes are not UTF-8 AND whose replaced text names another venue gives the UTF-8 reason only (nothing is read from it)
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        work = self.tmp / "ev-r11-a1"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+        self.r10_bytes_edit(work / "export" / "summary.json", b'"venue": "bachelor"', b'"venue": "ultra-magnus"')
+        raw = self.r10_bytes_edit(work / "export" / "summary.json", b"{", b'{"memo": "\xff", ')
+        r = json.loads(json.dumps(receipt))
+        r["export"]["files"]["summary.json"] = hashlib.sha256(raw).hexdigest()
+        if r["evidence"].get("summaryJsonSha256"):
+            r["evidence"]["summaryJsonSha256"] = r["export"]["files"]["summary.json"]
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json is not UTF-8 text, so it is not read", got["reasons"])
+        self.assertEqual([x for x in got["reasons"] if x.startswith("EXPORT_SUMMARY_MISMATCH") or x.startswith("EVIDENCE_ABSENT")], [], got["reasons"])
+
+    def test_r11_adv_a3_a_summary_holding_a_lone_surrogate_escape_is_refused_at_write_and_at_verify(self) -> None:
+        """adversary r10 pass 4 A3 (on 016453a6): "\\uD800" is valid UTF-8 ASCII, System.Text.Json parses it, and the strict walk never decoded a string value, so
+        ConvertFrom-Json read it as U+FFFD and the summary bound PASS / VERIFIED_OFFLINE_TEST. Both now refuse it with one reason."""
+        spec = self.export_spec(maxframes=30)
+        lone = b'{"memo": "\\uD800", '
+        why = "EVIDENCE_UNPARSABLE: export/summary.json holds a string that is not Unicode text (a lone UTF-16 surrogate escape)"
+        self.write_export_artifacts(30)
+        self.r10_bytes_edit(self.artifacts / "summary.json", b"{", lone)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn(why, receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        work = self.tmp / "ev-r11-a3"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+        raw = self.r10_bytes_edit(work / "export" / "summary.json", b"{", lone)
+        r = json.loads(json.dumps(receipt))
+        r["export"]["files"]["summary.json"] = hashlib.sha256(raw).hexdigest()
+        if r["evidence"].get("summaryJsonSha256"):
+            r["evidence"]["summaryJsonSha256"] = r["export"]["files"]["summary.json"]
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertTrue(any(x.startswith(why) for x in got["reasons"]), got["reasons"])
 
     def test_a_summary_observed_on_another_venue_is_invalid_at_write_and_at_verify(self) -> None:
         """adversary r2 A4 (on c3768da1): summary.venue is the host the job MEASURED on (Get-AttrCudaMeasurementVenue); only summary.declaredVenue was compared, so

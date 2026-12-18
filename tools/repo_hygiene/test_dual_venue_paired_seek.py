@@ -1879,6 +1879,8 @@ $specBytes = [IO.File]::ReadAllBytes($env:DVE_SPEC_PATH)
         $script:dvSeamFired++
         $t = $script:dvSeamTarget
         if ($env:DVE_SEAM_ACTION -ceq 'lock') { $script:dvSeamHold = [IO.File]::Open($t, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
+        # (r11, adversary r10 pass 4 A4: 'file' renames the directory away and puts a zero-byte ordinary FILE at its path, before the listing runs)
+        elseif ($env:DVE_SEAM_ACTION -ceq 'file') { [IO.Directory]::Move($t, $t + '.gone'); [IO.File]::WriteAllBytes($t, [byte[]]@()) }
         elseif ([IO.Directory]::Exists($t)) { [IO.Directory]::Move($t, $t + '.gone') }
         else { [IO.File]::Move($t, $t + '.gone') }
     }
@@ -2112,6 +2114,23 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
                 status, text, fired = self.r10_seam(receipt, f"b2-mut-list-{i}", rel, "Continue", module=mutant / "DualVenueRunner.psm1")
                 self.assertEqual(fired, 1)
                 self.assertNotEqual(status, "INCOMPLETE", text)
+
+    def test_r11_adv_a4_a_listed_dir_replaced_by_a_file_after_its_existence_check_is_a_typed_incomplete_under_stop_and_continue(self) -> None:
+        # adversary r10 pass 4 A4 (on 016453a6): Get-ChildItem -LiteralPath of an ordinary FILE returns that file and does not throw, so a listed directory renamed
+        # away and replaced by a zero-byte file of the same name after its Test-Path was read as an unlisted child (contact-sheet\raw) or a paired-still mismatch
+        # (paired-seek\contact-sheet\raw): INVALID, and the writer routed the leg INVALID instead of UNRESOLVED. The listing now refuses a path that is not a
+        # directory when it enumerates: INCOMPLETE EVIDENCE_UNREADABLE naming the directory, under either preference.
+        receipt = self.passing_receipt("unreadable-dir-replaced")
+        for i, rel in enumerate(self.R10_LISTED_DIRS):
+            for eap in ("Stop", "Continue"):
+                with self.subTest(dir=rel, eap=eap):
+                    work = self.tmp / f"r11-a4-{i}-{eap}"
+                    if work.exists():
+                        shutil.rmtree(work)
+                    shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+                    status, text, fired = validator_seam_row(work, receipt, self.spec, work / "ev", "after-exists", "file", work / "ev" / rel, eap=eap)
+                    self.assertEqual(fired, 1, f"the seam never saw Test-Path find {rel}: {status} {text}")
+                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (IOException)"))
 
 
 if __name__ == "__main__":
