@@ -7840,3 +7840,248 @@ def test_r12_f8_siblings_utc_text_parser_matches_dotnet_round_trip_text_exactly(
     # what the parser refuses (never read as some other time): offsets, local times, junk, empty, non-strings
     for bad in ("2026-12-16T12:00:00.1234567+00:00", "2026-12-16T12:00:00.1234567", "2026-12-16T12:00:00.12345678Z", "x", "", None, 5):
         assert _created_ns_from_utc_text(bad) is None, bad
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r13: the four introduced majors the r12 adversary pass left OPEN (adversary-3e6552f5.json A1-A4).
+
+_R13_ANCESTOR_HARNESS = r"""
+param([string]$Promoter, [string]$Cases, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-PinTextAncestor' }, $true)
+if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
+$loop = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.ForEachStatementAst] -and $n.Variable.VariablePath.UserPath -ceq 'created' }, $true)
+if ($null -eq $loop) { throw 'the -PinFile ancestor loop moved' }
+$if = $loop.Body.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true)
+$cond = [scriptblock]::Create($if.Clauses[0].Item1.Extent.Text)
+$rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) {
+    $created = @('-EvidenceDir', [string]$case.created); $PinFile = [string]$case.pin
+    [bool](. $cond)
+})
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
+"""
+
+
+def _r13_exact_case_ancestor(created, pin):
+    # The oracle: -PinFile is the created directory or a path-segment ancestor of it, compared EXACTLY (case included). A differently
+    # cased spelling is the file system's question (Test-PinBecameDirectory), never a string compare's.
+    return created == pin or created.startswith(pin.rstrip("\\/") + "\\")
+
+
+def test_r13_a1_the_text_ancestor_refusal_is_exact_case_against_an_oracle(tmp_path):
+    # Adversary A1 (r12 pass, Promote-CodexPin.ps1:428): the compare was OrdinalIgnoreCase, so on a case-sensitive C:\cs the distinct
+    # sibling -PinFile C:\cs\Pin was refused as an ancestor of -PinRoot C:\cs\pin\install. The refusal condition is parsed out of the
+    # promoter and evaluated on the adversary's input plus 400 seeded paths whose segments differ in case, against the exact oracle.
+    import random
+    rng = random.Random(20261218)
+    segs = ["pin", "Pin", "PIN", "pins", "cs", "Cs", "evidence", "Evidence", "install", "a", "A"]
+    cases = [("C:\\cs\\pin\\install", "C:\\cs\\Pin"), ("C:\\evidence\\r12", "C:\\cs\\Pin"), ("C:\\cs\\pin\\install", "C:\\cs\\pin"),
+             ("C:\\cs\\Pin", "C:\\cs\\Pin"), ("C:\\cs\\pin", "C:\\cs\\Pin"), ("C:\\cs\\Pins\\x", "C:\\cs\\Pin")]
+    for _ in range(400):
+        pin = "C:\\" + "\\".join(rng.choice(segs) for _ in range(rng.randint(1, 3)))
+        base = pin if rng.random() < 0.5 else "".join(c.swapcase() if rng.random() < 0.3 else c for c in pin)
+        tail = "\\".join(rng.choice(segs) for _ in range(rng.randint(0, 2)))
+        cases.append((base + ("\\" + tail if tail else ""), pin))
+    case_only = [c for c in cases if not _r13_exact_case_ancestor(*c) and _r13_exact_case_ancestor(c[0].lower(), c[1].lower())]
+    assert len(case_only) > 50, len(case_only)  # the class the old compare got wrong is well represented
+    harness = tmp_path / "ancestor.ps1"; harness.write_text(_R13_ANCESTOR_HARNESS, encoding="ascii")
+    cases_file = tmp_path / "cases.json"; cases_file.write_text(json.dumps([{"created": c, "pin": p} for c, p in cases]), encoding="utf-8")
+    out = tmp_path / "ancestor.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER_SOURCE),
+                           "-Cases", str(cases_file), "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    rows = json.loads(out.read_text(encoding="utf-8"))
+    assert len(rows) == len(cases)
+    wrong = [(c, p, got) for (c, p), got in zip(cases, rows) if got != _r13_exact_case_ancestor(c, p)]
+    assert not wrong, wrong[:10]
+
+
+def test_r13_a1_a_differently_cased_ancestor_spelling_is_refused_by_the_file_system_before_any_probe(tmp_path):
+    # The physical half of A1 on case-INSENSITIVE NTFS (this host cannot make a case-sensitive directory): -PinFile PINS names the same
+    # directory as pins, so creating pins\evidence turns the pin into a directory. The file system refuses it, exit 2, before any probe.
+    pins = tmp_path / "PINS"
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pins, evidence_arg=str(tmp_path / "pins" / "evidence"), read_evidence=False)
+    assert code == 2 and "made -PinFile" in log, log
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] PROMOTED" not in log, log
+    assert pins.is_dir() and [p.name for p in pins.iterdir()] == ["evidence"], "nothing but the evidence dir may be there"
+
+
+_R13_CLEANUP_SWEEP_HARNESS = r"""
+param([string]$Promoter, [string]$Points, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
+$text = $fn.Extent.Text
+$clock = '$cleanup = [System.Diagnostics.Stopwatch]::StartNew()'
+$exitWait = '$exited = $p.WaitForExit((Get-RemainingMs $budgetMs $cleanup.Elapsed.TotalMilliseconds))'
+$drain = 'try { $drained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $leftMs) } catch { $drained = $true }'
+foreach ($needle in @($clock, $exitWait, $drain)) {
+    if ([regex]::Matches($text, [regex]::Escape($needle)).Count -ne 1) { throw "the cleanup statement moved: $needle" }
+}
+# The fake cleanup clock reads 0 ms until the exit wait returns, T1 from then (the instant the exit is observed) and T2 once the
+# drain's WaitAll has returned (the instant the drain is observed): a promoter descheduled for any span between them.
+$text = $text.Replace($clock, '$cleanup = $global:FakeCleanupClock').Replace($exitWait, $exitWait + '; $global:FakeMs = $global:T1').Replace($drain, $drain + '; $global:FakeMs = $global:T2')
+. ([scriptblock]::Create($text))
+$global:FakeCleanupClock = [pscustomobject]@{}
+$global:FakeCleanupClock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([int64]([double]$global:FakeMs * 10000.0)) }
+$CLEANUP_BUDGET_SEC = 10
+function Add-Step { }
+function Stop-Promotion([int]$Code, [string]$Why) { throw "Stop-Promotion $Code $Why" }
+$rows = @(foreach ($pt in (Get-Content -LiteralPath $Points -Raw | ConvertFrom-Json)) {
+    $global:FakeMs = 0.0; $global:T1 = [double]$pt.t1; $global:T2 = [double]$pt.t2
+    $threw = $null
+    try { [void](Invoke-Bounded -Step 'sweep' -Exe $env:ComSpec -ArgList @('/d', '/c', 'exit 0') -Cwd (Split-Path -Parent $Out) -TimeoutSec 30) }
+    catch { $threw = $_.Exception.Message }
+    [ordered]@{ t1 = $pt.t1; t2 = $pt.t2; threw = $threw }
+})
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
+"""
+
+
+def test_r13_a2_timing_sweep_a_cleanup_observed_at_or_after_its_budget_is_exit_20(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for adversary A2 (r12 pass, Promote-CodexPin.ps1:242): the drain's WaitAll on tasks already
+    # complete returned true with no time left, and nothing read the clock after it, so a promoter descheduled past the 10 s cleanup budget
+    # between the exit check and the drain returned success. The real Invoke-Bounded runs on a fake cleanup clock; swept: the instant the
+    # exit is observed (T1) and the instant the drain is observed (T2 >= T1), each over 0-12500 ms with points on both sides of the 10000 ms
+    # budget (9975, 9999, 9999.5, 10000, 10000.5, 10025). The property: T1 at or past the budget is exit-wait-expired, else T2 at or past
+    # it is stream-drain-expired (both Stop-Promotion 20), else the run returns.
+    vals = [0.0, 2500.0, 5000.0, 7500.0, 9000.0, 9975.0, 9999.0, 9999.5, 10000.0, 10000.5, 10025.0, 12500.0]
+    points = [{"t1": a, "t2": b} for a in vals for b in vals if b >= a]
+    harness = tmp_path / "sweep.ps1"; harness.write_text(_R13_CLEANUP_SWEEP_HARNESS, encoding="ascii")
+    pts = tmp_path / "points.json"; pts.write_text(json.dumps(points), encoding="utf-8")
+    out = tmp_path / "sweep.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER_SOURCE),
+                           "-Points", str(pts), "-Out", str(out)], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    rows = json.loads(out.read_text(encoding="utf-8"))
+    assert len(rows) == len(points) == 78
+    wrong = []
+    for row in rows:
+        want = "exit-wait-expired" if row["t1"] >= 10000.0 else "stream-drain-expired" if row["t2"] >= 10000.0 else None
+        ok = row["threw"] is None if want is None else (row["threw"] or "").startswith("Stop-Promotion 20 ") and want in row["threw"]
+        if not ok:
+            wrong.append((row["t1"], row["t2"], want, row["threw"]))
+    assert not wrong, wrong[:10]
+
+
+@pytest.mark.parametrize("output,exit_code", [('[{"name":"node_repl"}]', "1"), ('[{"name":"a.b"}]', "0")], ids=["exit-nonzero", "unsafe-name"])
+def test_r13_a3_an_unreadable_listing_observed_after_the_lane_deadline_is_the_lane_timeout(fixture_tree, output, exit_code):
+    # Adversary A3 (r12 pass, Invoke-Lane.ps1:685), its input: both EOFs and the exit are seen inside the lane's budget, then the launcher is
+    # descheduled past the lane deadline before the post-processing. The listing's failure (a non-zero exit, an unusable name) was raised
+    # outside the deadline precedence and the lane ended 127 for a lane whose time had run out. It is the lane's timeout, 124.
+    seam = "        $listErrText = $pipes[1].Text.ToString()\n"
+    def mutation(text):
+        assert text.count(seam) == 1, "the MCP probe moved; update this fixture mutation"
+        return text.replace(seam, seam + "        Start-Sleep -Milliseconds ([int][math]::Max(0.0, [math]::Ceiling($DeadlineMs - $Clock.Elapsed.TotalMilliseconds)) + 300)\n")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    cmd[cmd.index("-TimeoutSec") + 1] = "8"
+    listing = fixture_tree["root"] / "mcp-list.json"; listing.write_text(output, encoding="utf-8")
+    env["MLV_FIXTURE_MCP_LIST_OUTPUT"] = str(listing); env["MLV_FIXTURE_MCP_LIST_EXIT"] = exit_code
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert (fixture_tree["root"] / "mcp-args.json").exists(), "the probe must have run (the seam is after its loop)"
+    assert r.returncode == 124 and "codex-mcp-list-unreadable" not in (q["failure"] or ""), (r.returncode, q.get("failure"))
+    assert not (fixture_tree["root"] / "args.json").exists(), "the codex exec lane must never start"
+
+
+_R13_MCP_POST_SWEEP_HARNESS = r"""
+param([string]$Src, [string]$Py, [string]$Dir, [string]$PointsJson)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-CodexMcpDisableArgs' }, $true)
+foreach ($name in @('CODEX_MCP_DISABLED_FEATURES', 'CODEX_MCP_LIST_STREAM_CAP_CHARS')) {
+    $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq ('$' + $name) }, $true)
+    . ([scriptblock]::Create($assign.Extent.Text))
+}
+$text = $fn.Extent.Text
+$clockParam = '[Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Clock'
+$seam = '$listErrText = $pipes[1].Text.ToString()'
+foreach ($needle in @($clockParam, $seam)) {
+    if ([regex]::Matches($text, [regex]::Escape($needle)).Count -ne 1) { throw "the MCP probe moved: $needle" }
+}
+# The fake lane clock reads 0 ms while the probe runs and its loop sees the exit and both EOFs; the seam then moves it to the point's T,
+# the instant the launcher resumes after being descheduled, before the post-processing (exit code, parse, root shape, names).
+$text = $text.Replace($clockParam, '[Parameter(Mandatory = $true)]$Clock').Replace($seam, $seam + '; $global:FakeMs = $global:T')
+. ([scriptblock]::Create($text))
+$clock = [pscustomobject]@{}
+$clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([int64]([double]$global:FakeMs * 10000.0)) }
+$script:Listing = ''; $script:ListExit = 0
+function Set-CodexLaunchStartInfo { param($Psi, $Launch, $Argv)
+    $Psi.FileName = $Py
+    [void]$Psi.ArgumentList.Add('-c')
+    [void]$Psi.ArgumentList.Add("import sys`nsys.stdout.write(open(r'$($script:Listing)', encoding='utf-8').read())`nsys.stdout.flush()`nsys.exit($($script:ListExit))")
+}
+$results = @()
+$i = 0
+foreach ($p in (ConvertFrom-Json $PointsJson)) {
+    $i++
+    $script:Listing = Join-Path $Dir "listing-$i.json"
+    [System.IO.File]::WriteAllText($script:Listing, [string]$p.listing)
+    $script:ListExit = [int]$p.exit
+    $global:FakeMs = 0.0; $global:T = [double]$p.t
+    $kind = 'accepted'; $err = ''
+    try { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -Clock $clock -DeadlineMs ([double]$p.deadlineMs) -LaneDeadlineMs ([double]$p.laneMs)) }
+    catch { $err = $_.Exception.Message; $kind = if ($_.Exception -is [TimeoutException]) { 'timeout' } else { 'error' } }
+    $results += [ordered]@{ i = $i; kind = $kind; error = $err }
+}
+$results | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def test_r13_a3_timing_sweep_every_mcp_post_processing_failure_past_the_deadline_is_the_expired_budget(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for adversary A3 and its siblings (:690 unparseable, :693 not an array, :706 unusable name). The
+    # real Get-CodexMcpDisableArgs runs on a fake lane clock; swept: the instant the launcher resumes before the post-processing, T over
+    # 0-7500 ms with points on both sides of a 5000 ms deadline (4975, 4999, 4999.5, 5000, 5000.5, 5025), for each listing shape, with the
+    # lane's budget binding (lane deadline = 5000) and with the probe's own cap binding (lane deadline 900000). The property: T at or past
+    # the deadline is the lane's typed timeout or the probe-budget refusal (whichever budget binds), never the shape's own error; before
+    # it, the shape's own error (or the accepted list).
+    shapes = [("exit-nonzero", '[{"name":"node_repl"}]', 1, "exited 1"), ("unparseable", "not json", 0, "unparseable"),
+              ("not-an-array", '{"name":"node_repl"}', 0, "did not return a JSON array"), ("unsafe-name", '[{"name":"a.b"}]', 0, "without a usable name"),
+              ("valid", '[{"name":"node_repl"}]', 0, None)]
+    ts = [0.0, 2500.0, 4975.0, 4999.0, 4999.5, 5000.0, 5000.5, 5025.0, 7500.0]
+    points = [{"shape": s, "listing": listing, "exit": code, "want": want, "t": t, "deadlineMs": 5000.0, "laneMs": lane}
+              for s, listing, code, want in shapes for t in ts for lane in (5000.0, 900000.0)]
+    harness = tmp_path / "sweep.ps1"; harness.write_text(_R13_MCP_POST_SWEEP_HARNESS, encoding="ascii")
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(CANDIDATE), "-Py", sys.executable,
+                           "-Dir", str(tmp_path), "-PointsJson", json.dumps(points)], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    rows = json.loads(done.stdout)
+    assert len(rows) == len(points) == 90
+    wrong = []
+    for p, row in zip(points, rows):
+        if p["t"] >= p["deadlineMs"]:
+            ok = row["kind"] == "timeout" if p["laneMs"] <= p["deadlineMs"] else (row["kind"] == "error" and "did not complete within" in row["error"])
+        elif p["want"] is None:
+            ok = row["kind"] == "accepted"
+        else:
+            ok = row["kind"] == "error" and p["want"] in row["error"] and row["error"].startswith("codex-mcp-list-unreadable:")
+        if not ok:
+            wrong.append((p["shape"], p["t"], p["laneMs"], row["kind"], row["error"][:160]))
+    assert not wrong, wrong[:10]
+
+
+def test_r13_a4_a_pin_path_link_retargeted_into_the_evidence_dir_after_the_checks_is_never_exit_0(tmp_path):
+    # Adversary A4 (r12 pass, Promote-CodexPin.ps1:908), its input: -PinFile alias\promotion.json with alias a junction to pin-home, which
+    # passes every containment check; the alias is then retargeted to the evidence dir (here at the claim, after the marker is removed).
+    # The staged pin, the publication and the evidence writes all landed on ONE file and the last evidence write replaced the pin: exit 0
+    # with no pin at -PinFile. The pin is now read back after the publication and after the final evidence write: exit 16.
+    real = tmp_path / "pin-home"; real.mkdir(); alias = tmp_path / "alias"
+    mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real)], capture_output=True, text=True)
+    assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "$claimPath = Join-Path $EvidenceDir 'promotion.json'"
+    assert text.count(needle) == 1, "the claim moved; update this seam"
+    retarget = ("[System.IO.Directory]::Delete([System.IO.Path]::GetDirectoryName($PinFile)); "
+                "New-Item -ItemType Junction -Path ([System.IO.Path]::GetDirectoryName($PinFile)) -Target $EvidenceDir | Out-Null\n")
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, retarget + needle), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=alias / "promotion.json", promoter=copy_dir / PROMOTER.name,
+                                           read_evidence=False)
+    assert os.path.realpath(alias) == os.path.realpath(tmp_path / "evidence"), "the seam did not retarget the alias"
+    assert code == 16 and "does not hold the published pin" in log, log
+    assert "[promote-codex-pin] PROMOTED" not in log, log
+    assert json.loads((tmp_path / "evidence" / "promotion.json").read_text(encoding="utf-8"))["exitCode"] == 16

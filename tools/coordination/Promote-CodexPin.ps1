@@ -240,6 +240,10 @@ function Invoke-Bounded {
     if ($exited) {
         $leftMs = Get-RemainingMs $budgetMs $cleanup.Elapsed.TotalMilliseconds
         try { $drained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $leftMs) } catch { $drained = $true }
+        # r13 (r12 pass A2): the clock is read once more after the drain. WaitAll on tasks already complete returns true at once, even with
+        # no time left, so a promoter descheduled past the budget between the exit check and the drain finished cleanup late and returned
+        # success; a drain OBSERVED at or after the budget is stream-drain-expired (exit 20), like the exit check above.
+        if ($drained -and $cleanup.Elapsed.TotalMilliseconds -ge $budgetMs) { $drained = $false }
     }
     $failure = if (-not $exited) { 'exit-wait-expired' } elseif (-not $drained) { 'stream-drain-expired' } else { $null }
     $run = [pscustomobject]@{
@@ -424,12 +428,23 @@ if ($PinFile.Equals($evidenceFull, [System.StringComparison]::Ordinal) -or
 # pin was moved INTO it and the run exited 0. Refused here, before anything is created; the publication below is a file move that
 # can never treat the destination as a container, which backs this up for a spelling this text compare cannot see.
 $pinRootFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinRoot)).TrimEnd('\', '/')
+# r13 (r12 pass A1): an EXACT-case compare, like the inside-the-evidence check above. OrdinalIgnoreCase equated the distinct siblings
+# Pin and pin of a case-sensitive directory and refused a -PinFile that is no ancestor of anything. A differently cased spelling of a
+# real ancestor is caught by the file system itself: Test-PinBecameDirectory right after each directory this script creates.
+function Test-PinTextAncestor([string]$Created, [string]$Pin) {
+    return $Created.Equals($Pin, [System.StringComparison]::Ordinal) -or
+        $Created.StartsWith($Pin.TrimEnd('\', '/') + '\', [System.StringComparison]::Ordinal)
+}
+function Test-PinBecameDirectory { return (Test-Path -LiteralPath $PinFile -PathType Container) }
 foreach ($created in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull))) {
-    if ($created[1].Equals($PinFile, [System.StringComparison]::OrdinalIgnoreCase) -or $created[1].StartsWith($PinFile.TrimEnd('\', '/') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (Test-PinTextAncestor $created[1] $PinFile) {
         Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is -PinRoot/-EvidenceDir itself or an ancestor of $($created[0]) '$($created[1])' (creating it would turn the pin file into a directory)"; exit 2
     }
 }
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
+if (Test-PinBecameDirectory) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- creating -EvidenceDir '$EvidenceDir' made -PinFile '$PinFile' a directory (the file system reads the pin as an ancestor of the evidence dir under another spelling); no pin written"; exit 2
+}
 $EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir).Path
 # r4 pass A2: the string check above misses another SPELLING of the same directory (a junction, symlink or
 # 8.3 alias). Containment is checked physically: a uniquely named marker created in the evidence dir must not
@@ -567,7 +582,11 @@ if ([string]::Equals((Get-ExeVersion), $Version, [System.StringComparison]::Ordi
     Add-Step 'install' "SKIPPED: $exe already reports $Version"
 } else {
     New-Item -ItemType Directory -Force -Path $prefix | Out-Null
-    $npm = (Get-Command -Name 'npm.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (Test-PinBecameDirectory) {
+        Add-Step 'install' 'FAILED: -PinFile became a directory'
+        Stop-Promotion 2 "creating the install prefix '$prefix' made -PinFile '$PinFile' a directory (the file system reads the pin as an ancestor of -PinRoot under another spelling); no pin written"
+    }
+    $npm =(Get-Command -Name 'npm.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
     if ($null -eq $npm) { Add-Step 'install' 'FAILED: npm.cmd not found'; Stop-Promotion 10 'npm.cmd not found on PATH' }
     $ir = Invoke-Bounded -Step 'install' -Exe $npm.Source -Cwd $prefix -TimeoutSec $installTimeoutSeconds -ArgList @(
         'install', '--prefix', $prefix, '--no-save', '--no-fund', '--no-audit', '--loglevel=error', "@openai/codex@$Version")
@@ -910,10 +929,21 @@ try {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
 }
+# r13 (r12 pass A4): exit 0 means -PinFile HOLDS the published pin, so that is read back rather than assumed. Every check on the pin's
+# location ran before the probes; a link on its path retargeted after them (alias -> the evidence dir) sent the staged pin, the
+# publication and the evidence writes to ONE file, and the last evidence write replaced the pin. Read back after the move and again
+# after the final evidence write; a mismatch is exit 16.
+function Test-PinPublished {
+    try { $published = [System.IO.File]::ReadAllBytes($PinFile) } catch { return $false }
+    return [System.Linq.Enumerable]::SequenceEqual([byte[]]$published, [byte[]]$pinBytes)
+}
+$pinRedirected = "-PinFile '$PinFile' does not hold the published pin (its path now leads into -EvidenceDir or elsewhere: a link on it was retargeted during the run)"
+if (-not (Test-PinPublished)) { Stop-Promotion 16 "$pinRedirected after the publication" }
 $evidence.result = $promotedText; $evidence.exitCode = 0
 if (-not (Write-Evidence)) {
     Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
     exit 16
 }
+if (-not (Test-PinPublished)) { Stop-Promotion 16 "$pinRedirected after the final evidence write" }
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

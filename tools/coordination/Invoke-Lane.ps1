@@ -681,31 +681,40 @@ function Get-CodexMcpDisableArgs {
         if ($_.Exception.Message -like 'codex-mcp-list-unreadable:*' -or $_.Exception.Message -like 'codex-shim-*' -or $_.Exception.Message -like 'codex-args-too-long:*') { throw }
         throw "codex-mcp-list-unreadable: could not run 'codex mcp list --json': $($_.Exception.Message)"
     }
-    if ($listExit -ne 0) {
-        throw "codex-mcp-list-unreadable: 'codex mcp list --json' exited $listExit`: $listErrText $listText"
-    }
-    try {
-        $listed = ConvertFrom-Json -InputObject $listText -NoEnumerate
-    } catch {
-        throw "codex-mcp-list-unreadable: unparseable 'codex mcp list --json' output: $listText"
-    }
-    if ($listed -isnot [array]) {
-        throw "codex-mcp-list-unreadable: 'codex mcp list --json' did not return a JSON array: $listText"
-    }
+    # r13 (r12 pass A3): the post-processing below (exit code, parse, root shape, names) is inside the same deadline precedence as the
+    # loop above. A failure it raises at or after the deadline is the expired budget's classification (lane expiry: exit 124), never an
+    # unreadable listing: the launcher descheduled after the loop's last check used to report 127 for a lane whose time had run out.
     $names = @()
-    foreach ($server in $listed) {
-        $nameProp = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
-        # r11 (r10 verdict, sol): the name must BE a JSON string. [string]7, [string]$true and [string]@('node_repl') cast a number, a
-        # boolean and a one-element array into names that passed the pattern below, so a malformed inventory was accepted.
-        $name = if ($null -ne $nameProp -and $nameProp.Value -is [string]) { $nameProp.Value } else { '' }
-        # A name outside [A-Za-z0-9_-] cannot be addressed as a bare dotted -c key, so it could
-        # not be disabled -- refuse rather than launch with that server still live. r4: \A...\z, since `$`
-        # also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a case-insensitive
-        # match lets U+212A KELVIN SIGN and U+0130 pass as [A-Za-z] (r4 pass A6).
-        if ($name -cnotmatch '\A[A-Za-z0-9_-]+\z') {
-            throw "codex-mcp-list-unreadable: MCP server entry without a usable name: $($server | ConvertTo-Json -Compress -Depth 3)"
+    try {
+        if ($listExit -ne 0) {
+            throw "codex-mcp-list-unreadable: 'codex mcp list --json' exited $listExit`: $listErrText $listText"
         }
-        $names += $name
+        try {
+            $listed = ConvertFrom-Json -InputObject $listText -NoEnumerate
+        } catch {
+            throw "codex-mcp-list-unreadable: unparseable 'codex mcp list --json' output: $listText"
+        }
+        if ($listed -isnot [array]) {
+            throw "codex-mcp-list-unreadable: 'codex mcp list --json' did not return a JSON array: $listText"
+        }
+        foreach ($server in $listed) {
+            $nameProp = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
+            # r11 (r10 verdict, sol): the name must BE a JSON string. [string]7, [string]$true and [string]@('node_repl') cast a number, a
+            # boolean and a one-element array into names that passed the pattern below, so a malformed inventory was accepted.
+            $name = if ($null -ne $nameProp -and $nameProp.Value -is [string]) { $nameProp.Value } else { '' }
+            # A name outside [A-Za-z0-9_-] cannot be addressed as a bare dotted -c key, so it could
+            # not be disabled -- refuse rather than launch with that server still live. r4: \A...\z, since `$`
+            # also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a case-insensitive
+            # match lets U+212A KELVIN SIGN and U+0130 pass as [A-Za-z] (r4 pass A6).
+            if ($name -cnotmatch '\A[A-Za-z0-9_-]+\z') {
+                throw "codex-mcp-list-unreadable: MCP server entry without a usable name: $($server | ConvertTo-Json -Compress -Depth 3)"
+            }
+            $names += $name
+        }
+    } catch {
+        if ($_.Exception -is [TimeoutException]) { throw }
+        if ($DeadlineMs -le $Clock.Elapsed.TotalMilliseconds) { Stop-McpProbeExpired $null }
+        throw
     }
     $serverArgs = @()
     foreach ($n in $names) { $serverArgs += @('-c', "mcp_servers.$n.enabled=false") }
