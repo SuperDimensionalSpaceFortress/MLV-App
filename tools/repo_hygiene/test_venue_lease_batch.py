@@ -12701,6 +12701,62 @@ class VanishedNameZoneTests(unittest.TestCase):
         self._quiet_as_junction()
         self._assert_skipped(self._run("identity", None, pre="Set-StrictMode -Version 2.0\n"))
 
+    # ---- r5 pass 2 (adversary 9b86919c A1, A2)
+
+    def _swap_around_hold(self, nth: int, tag: str) -> tuple[str, str]:
+        # a `pre` and `post`: at the nth held listing of run\quiet, an EMPTY folder is swapped in at quiet's name right before the hold and the original put back right after
+        # the listing closes (the hold itself cannot be raced: the swap is around it)
+        quiet = self.run_dir / "quiet"
+        decoy = self.case / f"empty-{tag}"
+        decoy.mkdir()
+        orig, back = self.case / f"orig8-{tag}", self.case / f"back8-{tag}"
+        pre = ("$script:holdN = 0; $script:swapped8 = $false; $hl8 = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               f"    $mine = $false; if ($Path.TrimEnd('\\') -like '*\\run\\quiet') {{ $script:holdN++; if ($script:holdN -eq {nth}) {{ [IO.Directory]::Move('{psq(quiet)}', '{psq(orig)}'); "
+               f"[IO.Directory]::Move('{psq(decoy)}', '{psq(quiet)}'); $mine = $true; $script:swapped8 = $true }} }}\n"
+               f"    try {{ & $hl8 @PSBoundParameters }} finally {{ if ($mine) {{ [IO.Directory]::Move('{psq(quiet)}', '{psq(back)}'); [IO.Directory]::Move('{psq(orig)}', '{psq(quiet)}') }} }} }}\n")
+        post = "$out | Add-Member holdN $script:holdN; $out | Add-Member swapped8 $script:swapped8\n"
+        return pre, post
+
+    def test_r5_p2_a1_an_empty_folder_swapped_in_around_a_walk_top_listing_hides_no_alias(self) -> None:
+        # r5 pass 2 (adversary 9b86919c A1): quiet holds probe.json, a hard link of the input. Around the walk's first (top) listing of quiet an empty folder stands at its name:
+        # the top's hold was given no identity, so the empty folder was listed and nothing was found: the folder destination guard permitted the write, and the hard-link scan
+        # came back clear. The top is listed only while it is still the folder resolved (destination) or identified (owned folder): refused. RED on 9b86919c.
+        os.link(self.spec, self.run_dir / "quiet" / "probe.json")
+        pre, post = self._swap_around_hold(1, "dest")
+        dest = self._run("identity", None, dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
+        self.assertTrue(dest["swapped8"], dest)
+        self.assertTrue(dest["why"], f"an empty folder swapped in for the destination's listing let a write into a folder holding an alias: {dest}")
+        pre, post = self._swap_around_hold(2, "scan")   # listing 1 is the nested-link walk, 2 the hard-link scan
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["swapped8"], got)
+        self.assertTrue(got["why"], f"an empty folder swapped in for the scan's listing hid the alias: {got}")
+
+    def test_r5_p2_a1_sibling_an_empty_folder_swapped_in_around_the_link_walk_hides_no_nested_link(self) -> None:
+        # the same swap at the nested-link walk (listing 1), a one-name input and quiet\sub\j a junction to the input's folder: the link was never found: clear. RED on 9b86919c.
+        (self.case / "spec-second-name.json").unlink()
+        self._junction(self.run_dir / "quiet" / "sub" / "j", self.case)
+        pre, post = self._swap_around_hold(1, "walk")
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["swapped8"], got)
+        self.assertTrue(got["why"], f"an empty folder swapped in for the link walk hid a junction to the input's folder: {got}")
+
+    def test_r5_p2_a2_a_walk_top_retargeted_before_a_nested_link_target_check_is_a_lost_location(self) -> None:
+        # r5 pass 2 (adversary 9b86919c A2): a one-name input. quiet is a junction to A; A\sub\j a junction to T; B\sub\j a junction to the input's folder. Right before T's
+        # identity read, A\sub\j and T are removed and quiet repointed to B. The nested link's scope had lost the walk's top (quiet -> A), so the link was dropped and B never
+        # inspected: clear. The walk's top as listed is kept: quiet now reaches another folder, a location lost. RED on 9b86919c.
+        (self.case / "spec-second-name.json").unlink()
+        a = self._quiet_as_junction()
+        t = self.case / "T"
+        self._junction(a / "sub" / "j", t)
+        b = self.case / "B"
+        (b / "sub").mkdir(parents=True)
+        self._junction(b / "sub" / "j", self.case)
+        quiet = self.run_dir / "quiet"
+        ps = (f"[IO.Directory]::Delete('{psq(a / 'sub' / 'j')}'); [IO.Directory]::Delete('{psq(t)}'); [IO.Directory]::Delete('{psq(quiet)}'); "
+              f"$null = New-Item -ItemType Junction -Path '{psq(quiet)}' -Target '{psq(b)}'")
+        self._assert_unresolved(self._run("identity", None, pre=self._on_first("identity", "*\\T", ps)))
+
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
     def test_contrast_dangling_runner_owned_link_still_refuses(self) -> None:

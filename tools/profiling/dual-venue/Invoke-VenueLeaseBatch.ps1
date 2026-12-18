@@ -723,22 +723,29 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $owned = $true } }
                 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a link entry listed and gone before its resolve names nothing (skipped); one still there that will not resolve throws
                 # (r5, adversary d3cff52a A4: every link record carries nested and listedIn, so no StrictMode read of either throws)
-                if ($owned) { $phys = Get-ListedPhysicalPath $c.FullName (New-ListedScope -Keep $zoneAt); if ($phys) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $phys; nested = $false; entry = $c.FullName; listedIn = $null } } }
+                if ($owned) { $phys = Get-ListedPhysicalPath $c.FullName (New-ListedScope -Keep $zoneAt); if ($phys) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $phys; nested = $false; entry = $c.FullName; listedIn = $null; walkTop = $null } } }
             }
             # r12 pass 2 (adversary r12 A1'): and a link BELOW an owned directory (quiet\x.job.ps1 -> a spec, or a junction in it) writes through just the same, whatever the target's link count:
             # anything under an owned directory is a runner output, so every reparse point found there is listed with its physical target. A link that cannot be resolved points at nothing.
+            $walkKeys = @{}
             foreach ($d in $z.dirs) {
                 $dp = Join-Path $z.root $d
                 $top = @($linked | Where-Object { $_.isDir -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) })
                 if ($top.Count -gt 0) { $dp = $top[0].physical }
                 if (-not (Test-Path -LiteralPath $dp -PathType Container)) { continue }
+                # r5 pass 2 (adversary 9b86919c A1 sibling): the owned folder's identity is read BEFORE its walk, which lists it only while it is still that folder (an empty
+                # folder swapped in for the listing hid every link in the original); the identity read below must then find the same folder. Gone at this read: names nothing.
+                $pre = Get-ListedIdentity $dp $(if ($top.Count -gt 0) { New-ListedScope -Keep $zoneAt -Top $dp -Entry $top[0].entry } else { New-ListedScope -Keep $zoneAt })
+                if (-not $pre) { continue }
+                $walkKeys[$d] = $pre.key
                 # (r1 pass 2, adversary A4: reached through a link's target, the folder may vanish only with its link entry: an entry still there with no target is a dangling link,
                 # refused; r2, adversary f5b181d4 A3: entry and target both gone name nothing, skipped. The zone root must stay, f5b181d4 A2)
-                $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($top.Count -eq 0) -Entry $(if ($top.Count -gt 0) { $top[0].entry } else { '' })
+                $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($top.Count -eq 0) -Entry $(if ($top.Count -gt 0) { $top[0].entry } else { '' }) -TopKey ([string]$pre.key)
                 foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -Recurse -Scope $walk | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {   # (VANISHED-NAME-ZONE-1: a folder gone mid-walk is skipped)
                     $target = $(try { Get-PhysicalPath $c.FullName } catch { $null })
-                    # r5 (adversary d3cff52a A2): listedIn, the record of the folder the link's entry was listed from, so its target's gone check holds that very folder
-                    if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true; entry = $c.FullName; listedIn = $c.listedScope.folder } }
+                    # r5 (adversary d3cff52a A2): listedIn, the record of the folder the link's entry was listed from, so its target's gone check holds that very folder.
+                    # r5 pass 2 (adversary 9b86919c A2): walkTop, the walk's top as listed (through its link entry when it is a link's target), which that check must still find there
+                    if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true; entry = $c.FullName; listedIn = $c.listedScope.folder; walkTop = $c.listedScope.topAnchor } }
                 }
             }
             $z.linked = $linked
@@ -748,9 +755,13 @@ function Get-RunDirOutputRefusal([string]$Path) {
             if ((Get-FileIdentity $z.root).key -cne $z.rootId) { throw "the output zone '$($z.root)' is no longer the folder that was listed" }
             # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: an owned directory seen present and gone at its identity names nothing (skipped); a link whose target will not identify is refused
             # unless the link entry itself is gone too (then it names nothing): a link that is still there with no target is a dangling link (fail closed)
-            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp (New-ListedScope -Keep $zoneAt); if ($oid) { $z.ownedIds[$d] = $oid.key } } }
-            # r5 (adversary d3cff52a A2): a nested link's scope names the folder its entry was listed from (held, and still that folder or nothing), not only the zone root
-            foreach ($l in $z.linked) { $lid = Get-ListedIdentity $l.physical (New-ListedScope -Keep $zoneAt -Top $l.physical -Entry $l.entry -Folder $l.listedIn);$l | Add-Member -NotePropertyName id -NotePropertyValue $(if ($lid) { $lid.key } else { $null }) }
+            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp (New-ListedScope -Keep $zoneAt); if ($oid) {
+                # (r5 pass 2, adversary 9b86919c A1 sibling: the folder walked above, or nothing; another folder at its name now is a location lost)
+                if ($walkKeys.ContainsKey($d) -and $oid.key -cne [string]$walkKeys[$d]) { throw "the owned folder '$dp' is no longer the folder that was listed" }
+                $z.ownedIds[$d] = $oid.key } } }
+            # r5 (adversary d3cff52a A2): a nested link's scope names the folder its entry was listed from (held, and still that folder or nothing), not only the zone root.
+            # r5 pass 2 (adversary 9b86919c A2): and the walk's top as listed is kept: a top retargeted (its link entry now reaching another folder) is a location lost
+            foreach ($l in $z.linked) { $lid = Get-ListedIdentity $l.physical (New-ListedScope -Keep @($zoneAt, $l.walkTop) -Top $l.physical -Entry $l.entry -Folder $l.listedIn);$l | Add-Member -NotePropertyName id -NotePropertyValue $(if ($lid) { $lid.key } else { $null }) }
             $z.linked = @($z.linked | Where-Object { $_.id })
         }
         # r10 (adversary r10 A1): and a HARD link is a second name for the same file, with its own final path, so the paths differ while the file is the one the runner writes. Compare file
@@ -777,7 +788,9 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) })
                     if ($lk.Count -gt 0) { $dp = $lk[0].physical }
                     # (pass 2 A4; r2 A2, A3: the zone root stays, and a link's target vanishes only with its entry)
-                    $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($lk.Count -eq 0) -Entry $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' })
+                    # (r5 pass 2, adversary 9b86919c A1 sibling: listed only while it is still the folder identified above, the link's target or the owned folder)
+                    $tk = $(if ($lk.Count -gt 0) { [string]$lk[0].id } elseif ($z.ownedIds.ContainsKey($d)) { [string]$z.ownedIds[$d] } else { '' })
+                    $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($lk.Count -eq 0) -Entry $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' }) -TopKey $tk
                     # (r3, adversary 7bec4817 A2-A4: each file's scope is the one its listing gave it, naming every folder it was listed from by identity)
                     if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -Scope $walk)) { $scan.Add([pscustomobject]@{ item = $c; scope = $c.listedScope }) } }
                 }
@@ -969,10 +982,11 @@ function Test-ListedGoneHeld([string]$Name, $Scope) {
     $Scope.mayVanish -and $ts -ceq 'gone'
 }
 
-function New-ListedScope([object[]]$Keep = @(), [string]$Top = '', [bool]$MayVanish = $false, [string]$Entry = '', $TopAnchor = $null, $Folder = $null) {
+function New-ListedScope([object[]]$Keep = @(), [string]$Top = '', [bool]$MayVanish = $false, [string]$Entry = '', $TopAnchor = $null, $Folder = $null, [string]$TopKey = '') {
     # r2 pass 3 (adversary 3c2c703d A5): the one shape of a Test-ListedGone scope, every field present (a hashtable or object missing one threw PropertyNotFoundStrict under a
     # caller's Set-StrictMode, and the guard read that as OUTPUT_ZONE_UNRESOLVED). r3: topAnchor, the walk's top as listed; folder, the folder record a name was listed from.
-    [pscustomobject]@{ keep = @($Keep | Where-Object { $null -ne $_ }); top = $Top; mayVanish = $MayVanish; entry = $Entry; topAnchor = $TopAnchor; folder = $Folder }
+    # r5 pass 2 (adversary 9b86919c A1): topKey, the identity the walk's top folder was resolved with: Get-ListedChildItem lists the top only while it is held AND still that folder
+    [pscustomobject]@{ keep = @($Keep | Where-Object { $null -ne $_ }); top = $Top; mayVanish = $MayVanish; entry = $Entry; topAnchor = $TopAnchor; folder = $Folder; topKey = $TopKey }
 }
 
 function New-ListedAnchor([string]$Name, [string]$Phys = '', [string]$Key = '', $Parent = $null, [bool]$IsTop = $false) {
@@ -1039,14 +1053,16 @@ function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recur
     # r3 (adversary 7bec4817 A2-A4): each folder's identity is read BEFORE it is listed, and every entry returned carries .listedScope: the caller's keep anchors, the top as
     # listed (through its link entry when it is a link's target) and the record of the folder it came from (each record naming its parent up to the top). A name gone at its
     # read is then skipped only while each of those folders is still the one listed, or nothing. A folder swapped in before its listing is listed itself (its names are read).
-    $keep = @(); $mayVanish = $false; $entry = ''
-    if ($Scope) { $keep = @($Scope.keep); $mayVanish = [bool]$Scope.mayVanish; $entry = [string]$Scope.entry }
+    $keep = @(); $mayVanish = $false; $entry = ''; $topKey = ''
+    if ($Scope) { $keep = @($Scope.keep); $mayVanish = [bool]$Scope.mayVanish; $entry = [string]$Scope.entry; $topKey = [string]$(if ($Scope.PSObject.Properties['topKey']) { $Scope.topKey } else { '' }) }
     $topAnchor = $null
     $dirs = [System.Collections.Generic.Stack[object]]::new(); $dirs.Push([pscustomobject]@{ path = $LiteralPath; parent = $null })
     while ($dirs.Count -gt 0) {
         $d = $dirs.Pop()
         # r4 (adversary af5c3aff A1): the identity and the listing come from ONE held folder (Get-HeldListing), so no folder can be swapped in for the listing and restored after
-        try { $held = Get-HeldListing $d.path; $k = $held.key; $items = @($held.items) } catch {
+        # r5 pass 2 (adversary 9b86919c A1): the top is listed only while it is still the folder its caller resolved (topKey): an empty folder swapped in for that listing and
+        # restored after it is another folder, which throws (not a gone name)
+        try { $held = Get-HeldListing $d.path -Key $(if ($null -eq $d.parent) { $topKey } else { '' }); $k = $held.key; $items = @($held.items) } catch {
             if (-not (Test-ListedGone $_ $d.path (New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $topAnchor -Folder $d.parent))) { throw }
             continue
         }
@@ -1524,7 +1540,8 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
         # r2 (f5b181d4 A1): RANKED, not raced: a file that will not identify is kept, and an input found under another name anywhere in the folder outranks it.
         $dirFail = $null; $items = @()
         # r2 pass 3 (adversary 3c2c703d A2, A5): the destination's anchor is the folder resolved above ($phys, $di): a folder swapped in at the same name is a lost destination
-        $walk = New-ListedScope -Keep (New-ListedAnchor -Name $Path -Phys $phys -Key ([string]$di.key)) -Top $Path
+        # (r5 pass 2, adversary 9b86919c A1: and the walk lists it only while it is still that folder, -TopKey)
+        $walk = New-ListedScope -Keep (New-ListedAnchor -Name $Path -Phys $phys -Key ([string]$di.key)) -Top $Path -TopKey ([string]$di.key)
         try { $items = @(Get-ListedChildItem -LiteralPath $Path -File -Recurse -Scope $walk) } catch { $dirFail = $_ }
         foreach ($c in $items) {
             $ci = $(try { Get-ListedIdentity $c.FullName $c.listedScope } catch { if (-not $dirFail) { $dirFail = $_ }; $null })   # (r3 A4: the scope its listing gave it)
