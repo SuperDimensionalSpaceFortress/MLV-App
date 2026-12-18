@@ -4032,8 +4032,10 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
                 (td / name / "Fixture.psm1").write_text(f"function Probe {{\n    Write-Output {value}\n}}\n", encoding="utf-8")
             self.make_junction(td / "Link", td / "B")
             try:
-                script = self.scanner_function_script(["Read-ModuleFile"]) + (
-                    f"function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {{ return '{td / 'A' / 'Fixture.psm1'}' }}\n"
+                # r13 (sol r12 pass 3 A5): the stub reports A's stamp as the real resolver does, so Read-ModuleFile's held-file check holds.
+                script = self.scanner_function_script(["Read-ModuleFile", "Get-FileStamp"]) + (
+                    f"function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Stamp = $null) {{ $p = '{td / 'A' / 'Fixture.psm1'}'; "
+                    "if ($Stamp -is [ref]) { $i = Get-Item -LiteralPath $p; $Stamp.Value = Get-FileStamp $i.CreationTimeUtc $i.LastWriteTimeUtc $i.Length }; return $p }\n"
                     f"$read = Read-ModuleFile '{td / 'Link' / 'Fixture.psm1'}'\n"
                     "@{ physical = $read.physical; text = $read.text } | ConvertTo-Json -Compress\n")
                 out = SplicedBodyScanR10SoundnessTests.run_probe(self, script, "attr3-r12-p13a8p-")

@@ -509,12 +509,15 @@ function Test-RouteTailUnproven([string]$Leaf, [string[]]$Names) {
     return ($Leaf -eq '' -or $Leaf -match '[*?\[\]$(\\/]' -or (Test-ShadowedName $Leaf $Names))
 }
 
-function Get-UnwrappedOperand($Ast, [ref]$PassedCast) {
+function Get-UnwrappedOperand($Ast, [ref]$PassedCast, [switch]$KeepArray) {
     # The expression inside any parentheses, one-expression sub-expression or @( ), single-statement pipeline and [string] cast
     # around it; the node itself when it is none of those (or holds more than one statement). @('x') binds a string parameter as
     # 'x'; more elements, or none, are not one value. $PassedCast (optional) is set when a cast sat on the way in.
+    # r13 (sol r12 pass 3 A4; pass 2 A5): -KeepArray stops at @( ): it is always an object[], which a [scriptblock] parameter or store
+    # refuses (CannotConvertArgument), so a script block inside it is not a literal block for the callers that ask for one.
     while ($true) {
         if ($Ast -is [System.Management.Automation.Language.ParenExpressionAst]) { $Ast = $Ast.Pipeline; continue }
+        if ($KeepArray -and $Ast -is [System.Management.Automation.Language.ArrayExpressionAst]) { break }
         if ($Ast -is [System.Management.Automation.Language.SubExpressionAst] -or $Ast -is [System.Management.Automation.Language.ArrayExpressionAst]) {
             if ($Ast.SubExpression.Statements.Count -ne 1) { break }
             $Ast = $Ast.SubExpression.Statements[0]; continue
@@ -740,7 +743,7 @@ function Get-ShadowKind($Node, [string[]]$Names) {
 
 function Get-ModuleFunctionNames([string]$Path) {
     $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Path).Path, [ref]$tokens, [ref]$errors)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Path).ProviderPath, [ref]$tokens, [ref]$errors)
     Get-AstFunctionNames $ast
 }
 
@@ -1184,6 +1187,12 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
         # r12 (sol r12 pass 2 A6): a switch named twice (-NoNewScope -NoNewScope, -Verbose -vb) is ParameterAlreadyBound, like a repeated value.
         if ($parameter.SwitchParameter) {
             if ($switchesNamed.Contains($parameter.Name) -or $result.named.ContainsKey($parameter.Name)) { $result.problem = "-$($parameter.Name) is repeated"; return $result }
+            # r13 (sol r12 pass 3 A4; pass 2 A5): an explicit value (-NoNewScope:'bad') is converted by the binder, which refuses a string
+            # (CannotConvertArgument); only the literal $true or $false is a value the scan can read, so any other is a binding problem.
+            if ($null -ne $value -and -not ($value -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $value.Splatted -and
+                                            @('true', 'false') -contains $value.VariablePath.UserPath.ToLowerInvariant())) {
+                $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result
+            }
             $switchesNamed.Add($parameter.Name); continue
         }
         if ($null -eq $value) {
@@ -1298,11 +1307,8 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
                                         $x -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $x -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -or
                                         $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
     if ($TopLevelOnly) {
-        $nodes = @($nodes | Where-Object {
-            $inside = $false
-            for ($p = $_.Parent; $null -ne $p; $p = $p.Parent) { $script:scanCost.treeWalkWork++; if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inside = $true; break } }
-            -not $inside
-        })
+        # r13 (sol r12 pass 3 A7 sibling): each node's answer through the memoized walk, so n nested blocks cost n links, not n(n+1)/2.
+        $nodes = @($nodes | Where-Object { -not (Test-InsideFunctionDefinition $_) })
     }
     $addAlias = {
         param([string]$AliasName, [string]$Target)
@@ -1357,7 +1363,7 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
             }
             elseif ($user -match '^(?i:function):(.*)$') {
                 $leaf = Get-ProviderLeaf $Matches[1]
-                $value = Get-UnwrappedOperand $n.Right
+                $value = Get-UnwrappedOperand $n.Right -KeepArray
                 if ($value -is [System.Management.Automation.Language.VariableExpressionAst] -and $value.VariablePath.UserPath -match '^(?i:function):(.*)$') { & $addAlias $leaf (Get-ProviderLeaf $Matches[1]) }
                 elseif ($value -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $problems.Add("``$($left.Extent.Text) = ...`` with a body that is not a script block in the source") }
             }
@@ -1432,7 +1438,7 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
                 & $addAlias $leaf $target
             }
             else {
-                $value = Get-UnwrappedOperand $bound.named['Value']
+                $value = Get-UnwrappedOperand $bound.named['Value'] -KeepArray
                 if ($null -eq $value -or $value -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { continue }
                 if ($value -is [System.Management.Automation.Language.VariableExpressionAst] -and $value.VariablePath.UserPath -match '^(?i:function):(.*)$' -and $null -ne $leaf) { & $addAlias $leaf (Get-ProviderLeaf $Matches[1]) }
                 else { $problems.Add("$cmdlet on the function: drive with a body that is not a script block in the source") }
@@ -1453,8 +1459,8 @@ function Get-AliasContext($Root, [switch]$Imported) {
     # cached per tree. -Imported (a splice source) starts from the aliases the -ModulePath modules' top-level code defines. A target
     # no command answers to -- not a session command, a function the tree or a -ModulePath module defines, or another alias -- is a
     # problem: the scan cannot say what the alias runs.
-    $top = $Root
-    while ($null -ne $top.Parent) { $script:scanCost.treeWalkWork++; $top = $top.Parent }
+    # r13 (sol r12 pass 3 A7): through the memoized walk (Get-TreeTop), not a full parent-chain walk per caller.
+    $top = Get-TreeTop $Root
     if ($script:aliasContexts.ContainsKey($top)) { return $script:aliasContexts[$top] }
     # A -ModulePath module's tree is always read with the imported aliases, whoever asks first (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 A4: a
     # template's prefix or S4 check may now reach a module before the splice-source loop does).
@@ -2108,10 +2114,66 @@ $script:s4Void = $null
 $script:prefixPeelLimit = 64
 $script:prefixPeelOverflow = $false
 
+$script:treeTopMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:insideFunctionMemo = [System.Collections.Generic.Dictionary[object, bool]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
 function Get-TreeTop($Ast) {
-    $top = $Ast
-    while ($null -ne $top.Parent) { $script:scanCost.treeWalkWork++; $top = $top.Parent }
+    # r13 (sol r12 pass 3 A7): the walk up stops at the first ancestor whose top is already known, and every node it passed is filed
+    # under that top, so each parent link of a tree is read once: n commands nested n blocks deep cost n links, not n(n+1)/2.
+    $node = $Ast
+    $walked = $null
+    $top = $null
+    while ($true) {
+        if ($script:treeTopMemo.TryGetValue($node, [ref]$top)) { break }
+        if ($null -eq $node.Parent) { $top = $node; break }
+        if ($null -eq $walked) { $walked = [System.Collections.Generic.List[object]]::new() }
+        $walked.Add($node)
+        $script:scanCost.treeWalkWork++
+        $node = $node.Parent
+    }
+    if ($null -ne $walked) { foreach ($passed in $walked) { $script:treeTopMemo[$passed] = $top } }
     return $top
+}
+
+$script:enclosingParameterMemo = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+
+function Test-EnclosingParameter($Ast, [string]$Name) {
+    # r13 (sol r12 pass 3 A7 sibling): true when a script block or function that encloses $Ast declares a parameter named $Name. Memoized
+    # per name: memo[x] says whether x or one of its ancestors declares it, so the walk stops at the first answered ancestor (or at a
+    # declaring scope) and files its answer under every node it passed: n uses nested n blocks deep cost n links, not n(n+1)/2.
+    if (-not $script:enclosingParameterMemo.ContainsKey($Name)) {
+        $script:enclosingParameterMemo[$Name] = [System.Collections.Generic.Dictionary[object, bool]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+    }
+    $memo = $script:enclosingParameterMemo[$Name]
+    $walked = [System.Collections.Generic.List[object]]::new()
+    $answer = $false
+    for ($scope = $Ast.Parent; $null -ne $scope; $scope = $scope.Parent) {
+        if ($memo.TryGetValue($scope, [ref]$answer)) { break }
+        $script:scanCost.treeWalkWork++
+        $walked.Add($scope)
+        $parameters = @()
+        if ($scope -is [System.Management.Automation.Language.ScriptBlockAst] -and $null -ne $scope.ParamBlock) { $parameters += @($scope.ParamBlock.Parameters) }
+        if ($scope -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $null -ne $scope.Parameters) { $parameters += @($scope.Parameters) }
+        if (@($parameters | Where-Object { (Get-VariableName $_.Name).name -ieq $Name }).Count -gt 0) { $answer = $true; break }
+    }
+    foreach ($passed in $walked) { $memo[$passed] = $answer }
+    return $answer
+}
+
+function Test-InsideFunctionDefinition($Ast) {
+    # r13 (sol r12 pass 3 A7 sibling): true when a function definition encloses $Ast (strictly). Memoized as Get-TreeTop is: the walk
+    # stops at the first ancestor already answered, or at a function definition, and files its answer under every node it passed.
+    $walked = [System.Collections.Generic.List[object]]::new()
+    $answer = $false
+    for ($p = $Ast.Parent; $null -ne $p; $p = $p.Parent) {
+        if ($script:insideFunctionMemo.TryGetValue($p, [ref]$answer)) { break }
+        $script:scanCost.treeWalkWork++
+        if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $answer = $true; break }
+        $walked.Add($p)
+    }
+    # A node passed on the way is inside a function exactly when the answer is true (the definition, or the answered ancestor, encloses it).
+    foreach ($passed in $walked) { $script:insideFunctionMemo[$passed] = $answer }
+    return $answer
 }
 
 function Get-TreeImportPrefixes($Top, $Map, $Wildcard) {
@@ -2676,6 +2738,40 @@ function Get-OtherBindingIndex($Root) {
     return $index
 }
 
+function Get-RoutePatternFiling([string]$Tail) {
+    # How the census files one variable name pattern (a variable: tail, or a variable command's -Name / -Include value): @{ exact } (a
+    # plain name), @{ prefix; suffix } (a literal head and/or tail), @{ infix } (its literal runs), or $null (general: every name reads it).
+    # Filing only narrows the candidates a name reads; the route itself still compares the real pattern.
+    # r13 (sol r12 pass 3 A1): every key is printable ASCII, matched CASE-SENSITIVELY (-cmatch): a case-insensitive [A-Za-z] admits
+    # U+212A KELVIN SIGN, which PowerShell's -like folds to k while the ordinal-ignore-case buckets never equal it to 'k'.
+    if ($Tail -cnotmatch '^[!-~]+$') { return $null }
+    # r12 (sol r12 pass 1 A3): a character class ('z[0-9]') matches exactly ONE character, as '?' does, so for filing a tail whose classes
+    # are all well formed (one or more characters, no bracket inside) reads as the same tail with each class turned into '?'.
+    # r12 pass 2 A1: and only a class PowerShell's own matcher accepts ('z[z-a]', a reversed range, it rejects; the route proof then reads
+    # the pattern as one that may match any name, so it stays general).
+    $shape = $Tail
+    $classValid = $false
+    if ($Tail -match '[\[\]]') { try { [void][System.Management.Automation.WildcardPattern]::new($Tail, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch(''); $classValid = $true } catch { $classValid = $false } }
+    if ($classValid -and $Tail -match '^(?:[^\[\]]|\[[^\[\]]+\])*$' -and $Tail -notmatch '[`$(\\/]') { $shape = $Tail -replace '\[[^\[\]]+\]', '?' }
+    # r5 (pass 7 A9): a tail with no wildcard ('*', '?', '[', ']', '`') and none of the characters Test-VariableTailReaches reads as
+    # computed ('$', '(', '\', '/') is a plain -like equality ('unrelated-00' included).
+    if ($Tail -notmatch '[*?\[\]`$(\\/]') { return @{ exact = $Tail } }
+    if ($shape -match '[\[\]`$(\\/]') { return $null }
+    # r8 (sol r7 P9-A5): only '*' and '?' after a literal head: filed under the head (byPrefix). r12 pass 14 A3: its literal tail, when it
+    # ends with one, is the other key it may be filed under (the one the fewer patterns share).
+    if ($shape -match '^([^*?]+)[*?]') {
+        $head = $Matches[1]
+        $tailRun = if ($shape -match '[*?]([^*?]+)$') { $Matches[1] } else { $null }
+        return @{ prefix = $head; suffix = $tailRun }
+    }
+    # r10 (sol r9 pass 10 A3): a leading wildcard and a literal tail run: filed under the run (bySuffix).
+    if ($shape -match '[*?]([^*?]+)$') { return @{ prefix = $null; suffix = $Matches[1] } }
+    # r11 (sol r10 pass 11 A7, pass 12 A4; pass 13 A5): wildcards at both ends: filed under one of its literal runs (byInfix), the one the
+    # fewest patterns share. A pattern with no literal character at all ('*', '*?*') stays general.
+    if ($shape -match '[^*?]') { return @{ infix = @($shape -split '[*?]' | Where-Object { $_ } | Sort-Object -Unique) } }
+    return $null
+}
+
 function Test-RouteCensus($Root) {
     # r1 pass 2 A7: ONE walk per tree answering "could any node here be a Get-VariableRouteBinding route for SOME name?" (a conservative
     # superset of its return points, -SkipEscape). When none could, every name's route is '' without a per-name walk.
@@ -2714,13 +2810,11 @@ function Get-RouteCandidates($Root) {
     $tailShare = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($n in @($Root.FindAll({ param($x) $true }, $true))) {
         $candidate = $false
-        $bucketKeys = $null
-        $prefixKey = $null
-        $suffixKey = $null
-        $infixKey = $null
+        # r13 (sol r12 pass 3 A2): the filings of a candidate (Get-RoutePatternFiling, one per name pattern it can bind), or $null: general.
+        $filings = $null
         if ($n -is [System.Management.Automation.Language.CommandAst]) {
             $names = @(Get-ResolvedCommandNames $n)
-            if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) { $candidate = $true; $bucketKeys = Get-ConstantVariableCommandNames $n $names }
+            if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) { $candidate = $true; $filings = Get-ConstantVariableCommandNames $n $names }
             if (-not $candidate) {
                 $own = @(foreach ($resolved in $names) { Get-VariableParameterSpellings $resolved })
                 if (@($n.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and (Test-VariableParameterElement $n $_ $own) }).Count -gt 0) { $candidate = $true }
@@ -2746,40 +2840,9 @@ function Get-RouteCandidates($Root) {
             # exactly the name it spells: the node is filed under that name, and n quoted 'variable:unrelated<i>' strings no longer sit in
             # the general list every carrier's proof reads.
             if ($candidate -and $script:sessionMemberNames -inotcontains ([string]$n.Value).Trim() -and ([string]$n.Value) -match $script:variableRoute) {
-                $tail = Get-ProviderLeaf $Matches[1]
-                # r12 (sol r12 pass 1 A3): a character class ('variable:z[0-9]') matches exactly ONE character, as '?' does, so for filing a
-                # tail whose classes are all well formed (one or more characters, no bracket inside) reads as the same tail with each class
-                # turned into '?': 'z[0-9]' is filed under its head 'z', not in the general list every name reads. Filing only narrows the
-                # candidates a name reads; the route itself still compares the real pattern. A malformed class stays general.
-                $shape = $tail
-                # r12 pass 2 A1: and only a class PowerShell's own matcher accepts ('z[z-a]', a reversed range, it rejects; the route proof
-                # then reads the pattern as one that may match any name, so it stays general).
-                $classValid = $false
-                if ($tail -match '[\[\]]') { try { [void][System.Management.Automation.WildcardPattern]::new($tail, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch(''); $classValid = $true } catch { $classValid = $false } }
-                if ($classValid -and $tail -match '^(?:[^\[\]]|\[[^\[\]]+\])*$' -and $tail -notmatch '[`$(\\/]') { $shape = $tail -replace '\[[^\[\]]+\]', '?' }
-                # r5 (pass 7 A9): any printable-ASCII tail with no wildcard ('*', '?', '[', ']', '`') and none of the characters
-                # Test-VariableTailReaches reads as computed ('$', '(', '\', '/') is a plain -like equality ('unrelated-00' included).
-                if ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[*?\[\]`$(\\/]') { $bucketKeys = @($tail) }
-                # r8 (sol r7 P9-A5): a tail of printable ASCII whose only wildcards are '*' and '?' (no class, escape or computed part) after a
-                # literal head matches exactly the names that start with that head, so it is filed under the head (byPrefix) and a name reads
-                # it only when the name starts with the head. A tail that starts with a wildcard has no head and stays general.
-                elseif ($shape -cmatch '^[!-~]+$' -and $shape -notmatch '[\[\]`$(\\/]' -and $shape -match '^([^*?]+)[*?]') {
-                    $prefixKey = $Matches[1]
-                    # r12 pass 14 A3: its literal tail, when it ends with one, is the other key it may be filed under.
-                    if ($shape -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
-                }
-                # r10 (sol r9 pass 10 A3): a tail that STARTS with a wildcard but ends with a literal run ('variable:*z0001') matches exactly
-                # names that end with that run (a '?' only narrows it), so it is filed under the run (bySuffix) and a name reads it only
-                # when the name ends with it. Only a pattern with neither a literal head nor a literal tail ('*z*', '*') stays general.
-                elseif ($shape -cmatch '^[!-~]+$' -and $shape -notmatch '[\[\]`$(\\/]' -and $shape -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
-                # r11 (sol r10 pass 11 A7, pass 12 A4): a tail with wildcards at both ends ('variable:*z0001*') still holds literal runs, and
-                # it matches only names that CONTAIN each of them, so it is filed under one run (byInfix) and a name reads it only when the
-                # name contains that run (one Aho-Corasick walk of the name, Get-RouteBucketNodes). pass 13 A5: the run is the one the
-                # FEWEST patterns share (filed after the walk, below), so n patterns '*commonpart*bad<i>*' are filed under their own
-                # 'bad<i>', not all under 'commonpart'. Only a pattern with no literal character at all ('*', '*?*') stays general.
-                elseif ($shape -cmatch '^[!-~]+$' -and $shape -notmatch '[\[\]`$(\\/]' -and $shape -match '[^*?]') {
-                    $infixKey = @($shape -split '[*?]' | Where-Object { $_ } | Sort-Object -Unique)
-                }
+                # r13 (sol r12 pass 3 A2): the filing rules live in Get-RoutePatternFiling, shared with the variable commands' names.
+                $filing = Get-RoutePatternFiling (Get-ProviderLeaf $Matches[1])
+                $filings = if ($null -ne $filing) { @($filing) } else { $null }
             }
         }
         elseif ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) {
@@ -2799,23 +2862,27 @@ function Get-RouteCandidates($Root) {
         if (-not $candidate) { continue }
         $census.order[$n] = $census.nodes.Count
         $census.nodes.Add($n)
-        if ($null -ne $prefixKey -or $null -ne $suffixKey) {
-            $affixPending.Add(@($n, $prefixKey, $suffixKey))
+        if ($null -eq $filings) { $census.general.Add($n); continue }
+        # r13 (sol r12 pass 3 A2): a node with several name patterns (Get-Variable -Name 'z*', 'q0*') is filed under each; a name that reads
+        # two of its buckets meets it twice, and the merge (Get-RouteBucketNodes) keeps it once.
+        foreach ($filing in $filings) {
             $script:scanCost.routeChars++
-            if ($null -ne $prefixKey) { $headShare[$prefixKey] = 1 + $(if ($headShare.ContainsKey($prefixKey)) { $headShare[$prefixKey] } else { 0 }) }
-            if ($null -ne $suffixKey) { $tailShare[$suffixKey] = 1 + $(if ($tailShare.ContainsKey($suffixKey)) { $tailShare[$suffixKey] } else { 0 }) }
-            continue
-        }
-        if ($null -ne $infixKey) {
-            $infixPending.Add(@($n, $infixKey))
-            foreach ($segment in $infixKey) { $script:scanCost.routeChars++; $infixShare[$segment] = 1 + $(if ($infixShare.ContainsKey($segment)) { $infixShare[$segment] } else { 0 }) }
-            continue
-        }
-        if ($null -eq $bucketKeys) { $census.general.Add($n); continue }
-        foreach ($key in $bucketKeys) {
-            if (-not $census.byName.ContainsKey($key)) { $census.byName[$key] = [System.Collections.Generic.List[object]]::new() }
-            $bucket = $census.byName[$key]
-            if ($bucket.Count -eq 0 -or -not [object]::ReferenceEquals($bucket[$bucket.Count - 1], $n)) { $bucket.Add($n) }
+            if ($filing.ContainsKey('exact')) {
+                $key = [string]$filing.exact
+                if (-not $census.byName.ContainsKey($key)) { $census.byName[$key] = [System.Collections.Generic.List[object]]::new() }
+                $bucket = $census.byName[$key]
+                if ($bucket.Count -eq 0 -or -not [object]::ReferenceEquals($bucket[$bucket.Count - 1], $n)) { $bucket.Add($n) }
+            }
+            elseif ($filing.ContainsKey('infix')) {
+                $infixPending.Add(@($n, $filing.infix))
+                foreach ($segment in $filing.infix) { $script:scanCost.routeChars++; $infixShare[$segment] = 1 + $(if ($infixShare.ContainsKey($segment)) { $infixShare[$segment] } else { 0 }) }
+            }
+            else {
+                $prefixKey = $filing.prefix; $suffixKey = $filing.suffix
+                $affixPending.Add(@($n, $prefixKey, $suffixKey))
+                if ($null -ne $prefixKey) { $headShare[$prefixKey] = 1 + $(if ($headShare.ContainsKey($prefixKey)) { $headShare[$prefixKey] } else { 0 }) }
+                if ($null -ne $suffixKey) { $tailShare[$suffixKey] = 1 + $(if ($tailShare.ContainsKey($suffixKey)) { $tailShare[$suffixKey] } else { 0 }) }
+            }
         }
     }
     # r12 pass 14 A3: each head or tail pattern is filed, in tree order, under its head (byPrefix) or its tail (bySuffix); one with both goes
@@ -2830,14 +2897,16 @@ function Get-RouteCandidates($Root) {
                 $census.bySuffix[$tailRun] = [System.Collections.Generic.List[object]]::new()
                 Add-RouteTrieBucket $census.tailTrie $tailRun $census.bySuffix[$tailRun] $true
             }
-            $census.bySuffix[$tailRun].Add($node)
+            $tailBucket = $census.bySuffix[$tailRun]
+            if ($tailBucket.Count -eq 0 -or -not [object]::ReferenceEquals($tailBucket[$tailBucket.Count - 1], $node)) { $tailBucket.Add($node) }
             continue
         }
         if (-not $census.byPrefix.ContainsKey($head)) {
             $census.byPrefix[$head] = [System.Collections.Generic.List[object]]::new()
             Add-RouteTrieBucket $census.headTrie $head $census.byPrefix[$head] $false
         }
-        $census.byPrefix[$head].Add($node)
+        $headBucket = $census.byPrefix[$head]
+        if ($headBucket.Count -eq 0 -or -not [object]::ReferenceEquals($headBucket[$headBucket.Count - 1], $node)) { $headBucket.Add($node) }
         if ($head.Length -gt $census.maxPrefix) { $census.maxPrefix = $head.Length }
     }
     # r11 pass 13 A5: each infix pattern is filed, in tree order, under the literal run the fewest patterns share (ties: the longest run).
@@ -2851,7 +2920,8 @@ function Get-RouteCandidates($Root) {
             $census.byInfix[$best] = [System.Collections.Generic.List[object]]::new()
             Add-RouteTrieBucket $census.infixTrie $best $census.byInfix[$best] $false
         }
-        $census.byInfix[$best].Add($pending[0])
+        $infixBucket = $census.byInfix[$best]
+        if ($infixBucket.Count -eq 0 -or -not [object]::ReferenceEquals($infixBucket[$infixBucket.Count - 1], $pending[0])) { $infixBucket.Add($pending[0]) }
     }
     Complete-RouteInfixAutomaton $census.infixTrie
     return $census
@@ -2904,17 +2974,23 @@ function Get-ConstantVariableCommandNames($Command, $Names) {
     foreach ($argument in (Get-AliasNameArguments $Command 'Set-Variable')) { $arguments.Add($argument) }
     foreach ($argument in (Get-NamedArguments $Command @('Include') 'Get-Variable')) { if ($null -ne $argument) { $arguments.Add($argument) } }
     if ($arguments.Count -eq 0) { return $null }
-    $keys = [System.Collections.Generic.List[string]]::new()
+    # r13 (sol r12 pass 3 A1, A2; pass 2 A2): each name is filed by Get-RoutePatternFiling, as a variable: tail is: a plain ASCII name
+    # under itself, matched case-sensitively (a Kelvin sign is not 'K', so 'K0001' with U+212A stays general and reaches $k0001 as -like
+    # does); a wildcard name under its literal head, tail or infix run, where the per-name cap of Get-RouteBucketNodes bounds it (n
+    # `Get-Variable -Name 'z*'` no longer sit in the uncapped general list every carrier reads). Any other name keeps the node general.
+    $filings = [System.Collections.Generic.List[object]]::new()
     foreach ($argument in $arguments) {
         foreach ($operand in @(Expand-Operands $argument)) {
             $constant = Get-ConstantString $operand
             if ($null -eq $constant) { return $null }
+            # The same scope cut as the route proof's (Get-VariableRouteBinding), so the filed pattern is the one it compares.
             $bare = $constant -replace '^[A-Za-z]+:', ''
-            if ($bare -notmatch '^[A-Za-z0-9_]+$') { return $null }
-            $keys.Add($bare)
+            $filing = Get-RoutePatternFiling $bare
+            if ($null -eq $filing) { return $null }
+            $filings.Add($filing)
         }
     }
-    return , $keys
+    return , $filings
 }
 
 function Get-EngineVariableRoute($Root, [string]$Name) {
@@ -3176,6 +3252,10 @@ function Get-FormatLengthBound([string]$Format, $Arguments) {
                 # r11 (sol r10 pass 11 A3): a BigInteger (or any number) whose OWN text is long gains one separator per three digits
                 # under N or a custom ',' and two digits under P, so the allowance grows with its text: up to its length again.
                 if ($argument.kind -eq 'number') { $width += [long]([string]$argument.value).Length }
+                # r13 (sol r12 pass 3 A3; pass 2 A4): the binary specifier (B, b) prints log2(10), about 3.33, characters per decimal digit
+                # plus a two's-complement sign digit: '{0:B}' -f 1e1300n is 4320 characters from 1301 digits. Four per character of the
+                # number's own text bounds it (a fixed-width integer's 64 bits are inside the 512 above).
+                if ($argument.kind -eq 'number' -and $m.Groups[3].Value -cmatch '[Bb]') { $width += 4 * [long]([string]$argument.value).Length }
             }
             if ($m.Groups[2].Success) {
                 $alignment = 0L
@@ -3311,7 +3391,7 @@ function Get-TypedScriptBlockStoreProblem($Top, [string]$Name, [string]$TypeName
     foreach ($assignment in @(Get-AssignmentsTo $Top $Name)) {
         $script:scanCost.typedStoreWork++
         $castOnTheWay = $false
-        $stored = Get-UnwrappedOperand $assignment.Right ([ref]$castOnTheWay)
+        $stored = Get-UnwrappedOperand $assignment.Right ([ref]$castOnTheWay) -KeepArray
         if ($assignment.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or $castOnTheWay -or
             $stored -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
             return "runtime code (a value stored in the [$TypeName] variable $Text that is not a script block literal)"
@@ -3374,13 +3454,13 @@ function Get-EngineRuntimeSite($Node, $Root) {
                 # r5 (pass 7 A6): a [string] cast on the way (`Start-Job ([string]{.\Fixture.ps1})`) makes the block TEXT, which binds as a
                 # -FilePath or is converted back to code at run time: only a block with no cast on the way is a literal.
                 $blockCast = $false
-                if ((Get-UnwrappedOperand $block ([ref]$blockCast)) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $blockCast) {
+                if ((Get-UnwrappedOperand $block ([ref]$blockCast) -KeepArray) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $blockCast) {
                     return "runtime code ($label with a script block or file path that is not a script block literal)"
                 }
                 if ($setNamed.ContainsKey('ScriptBlock')) { $sawLiteralBlock = $true }
                 # r2 pass 4 A13: -InitializationScript runs too; anything but a literal block there is runtime code.
                 $initCast = $false
-                if ($setNamed.ContainsKey('InitializationScript') -and ((Get-UnwrappedOperand $setNamed['InitializationScript'] ([ref]$initCast)) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $initCast)) {
+                if ($setNamed.ContainsKey('InitializationScript') -and ((Get-UnwrappedOperand $setNamed['InitializationScript'] ([ref]$initCast) -KeepArray) -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $initCast)) {
                     return "runtime code ($label with an -InitializationScript that is not a script block literal)"
                 }
             }
@@ -3467,9 +3547,7 @@ function Get-S4Void {
     }
     foreach ($moduleAst in $asts) {
         foreach ($assignment in @(Get-AssignmentsTo $moduleAst 'AttrCudaModulePath')) {
-            for ($p = $assignment.Parent; $null -ne $p; $p = $p.Parent) {
-                if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $script:s4Void = "a -ModulePath module function assigns AttrCudaModulePath (line $($assignment.Extent.StartLineNumber))"; return $script:s4Void }
-            }
+            if (Test-InsideFunctionDefinition $assignment) { $script:s4Void = "a -ModulePath module function assigns AttrCudaModulePath (line $($assignment.Extent.StartLineNumber))"; return $script:s4Void }
         }
         # r1 pass 2 A2: a foreach variable, a data section, a multi-target assignment or [ref] binds it as an assignment does.
         $otherTags = $null
@@ -3922,12 +4000,8 @@ function Test-Provable($Ast, $Root, $Visiting) {
         # parameter of a nested function binds only inside it, so it counts when it encloses THIS use (r9 adversary A4: `function Mutate
         # { param([string]$d) New-Item -Path $d }` writes wherever the caller says, whatever the outer `$d = Join-Path $Work 'ok'` holds).
         if (@(Get-OtherBindings $Root $v.name | Where-Object { $_ -ne 'unbound' }).Count -gt 0 -or (Get-VariableRoute $Root $v.name)) { return $false }
-        for ($scope = $Ast.Parent; $null -ne $scope; $scope = $scope.Parent) {
-            $parameters = @()
-            if ($scope -is [System.Management.Automation.Language.ScriptBlockAst] -and $null -ne $scope.ParamBlock) { $parameters += @($scope.ParamBlock.Parameters) }
-            if ($scope -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $null -ne $scope.Parameters) { $parameters += @($scope.Parameters) }
-            if (@($parameters | Where-Object { (Get-VariableName $_.Name).name -ieq $v.name }).Count -gt 0) { return $false }
-        }
+        # r13 (sol r12 pass 3 A7 sibling): through the memoized walk (Test-EnclosingParameter), not a full parent-chain walk per use.
+        if (Test-EnclosingParameter $Ast $v.name) { return $false }
         if ($v.name -ceq 'Work') { return $true }   # R5 separately proves $Work's single canonical assignment
         if (-not $Visiting.Add($v.name.ToLowerInvariant())) { return $false }
         try {
@@ -4197,7 +4271,10 @@ $moduleFunctions = [string[]]@()
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path.TrimEnd('\') + '\'
 
 function Get-RepoRelativePath([string]$Path) {
-    $full = (Resolve-Path -LiteralPath $Path).Path
+    # r13 (sol r12 pass 3 A6 sibling): the label of a '\\?\' or '\\.\' spelling is the label of its Win32 spelling.
+    $full = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $win32 = ConvertFrom-DevicePathSpelling $full
+    if ($null -ne $win32) { $full = $win32 }
     if ($full.StartsWith($repoRoot, [StringComparison]::OrdinalIgnoreCase)) { $full = $full.Substring($repoRoot.Length) }
     return ($full -replace '\\', '/')
 }
@@ -4216,16 +4293,42 @@ function Select-ModuleKeysByFullPath($Keys, $FullPaths, [string]$Path) {
     return @($Keys | Where-Object { [string]::Equals([string]$FullPaths[$_], $Path, [StringComparison]::Ordinal) })
 }
 
-function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {
+function ConvertFrom-DevicePathSpelling([string]$Full) {
+    # r13 (sol r12 pass 3 A6): the Win32 spelling of a device path ('\\?\C:\x', '\\.\C:\x', '\\?\UNC\server\share\x'), $Full itself when
+    # it is not one, or $null when it names no drive or share path. Under '\\?\' nothing is normalized, so a '.' or '..' step, a
+    # component ending with a dot or a space, or a '/' is a different name from its Win32 spelling: such a path has no identity.
+    if ($Full -notmatch '^[\\/]{2}[?.][\\/]') { return $Full }
+    $rest = $Full.Substring(4)
+    if ($Full[2] -eq '?') {
+        if ($rest.Contains('/')) { return $null }
+        if (@($rest.Split('\') | Where-Object { $_ -eq '.' -or $_ -eq '..' -or $_ -match '[. ]$' }).Count -gt 0) { return $null }
+    }
+    if ($rest -cmatch '^[A-Za-z]:(\\|$)') { return $rest }
+    if ($rest -match '^(?i:UNC)[\\/](.+)$') { return '\\' + $Matches[1] }
+    return $null
+}
+
+function Get-FileStamp([datetime]$Created, [datetime]$Written, [long]$Length) {
+    # r13 (sol r12 pass 3 A5): what a file is when its identity is resolved: creation and last-write times (UTC ticks) and length.
+    return "$($Created.Ticks)|$($Written.Ticks)|$Length"
+}
+
+function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Stamp = $null) {
+    # r13 (sol r12 pass 3 A5): $Stamp, a [ref] when given, receives Get-FileStamp of the file the path resolves to, read in the same
+    # Get-Item that resolved its last component, so a reader can prove the file it opens later is that file.
     # r10 (sol r9 pass 10 A1, A8): the full path of the FILE $Path opens, spelled as the file system stores each component, or $null when
     # no file answers to it. A component spelled exactly as a directory entry is that entry (on any file system); otherwise the file system
     # opened it ignoring case, and a directory where it opens can hold only one entry equal to it ignoring case, so that entry is the one.
     # A component the enumeration cannot match (an 8.3 short name) is kept as given: two spellings through it stay two modules (refused as
     # ambiguous, never merged).
     try { $full = [IO.Path]::GetFullPath($Path) } catch { return $null }
+    # r13 (sol r12 pass 3 A6): '\\?\C:\x' and '\\.\C:\x' are C:\x, so one file has one identity whatever device spelling names it.
+    $win32 = ConvertFrom-DevicePathSpelling $full
+    if ($null -eq $win32) { return $null }
+    if ($win32 -cne $full) { try { $full = [IO.Path]::GetFullPath($win32) } catch { return $null } }
     if (-not [IO.File]::Exists($full)) { return $null }
     $root = [IO.Path]::GetPathRoot($full)
-    if ($root -match '^[A-Za-z]:\\$') { $root = $root.ToUpperInvariant() }
+    if ($root -cmatch '^[A-Za-z]:\\$') { $root = $root.ToUpperInvariant() }
     $current = $root
     $options = [IO.EnumerationOptions]::new()
     $options.MatchCasing = [IO.MatchCasing]::CaseInsensitive
@@ -4258,7 +4361,11 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {
             try { $target = $item.ResolveLinkTarget($false) } catch { $target = $null }
             if ($null -eq $target) { return $null }
             $rest = @($components | Select-Object -Skip ($index + 1))
-            return (Get-PhysicalPath ([IO.Path]::Combine([string[]](@($target.FullName) + $rest))) ($Hops + 1))
+            return (Get-PhysicalPath ([IO.Path]::Combine([string[]](@($target.FullName) + $rest))) ($Hops + 1) $Stamp)
+        }
+        if ($index -eq $components.Count - 1 -and $Stamp -is [ref]) {
+            if ($item -isnot [IO.FileInfo]) { return $null }
+            $Stamp.Value = Get-FileStamp $item.CreationTimeUtc $item.LastWriteTimeUtc $item.Length
         }
     }
     return $current
@@ -4270,10 +4377,28 @@ function Read-ModuleFile([string]$Path) {
     # again: a junction on the spelled path retargeted between the two reads would hand one file's identity another file's body.
     # r12 (sol r12 pass 1 A1): a path no file answers to through at most 32 links has NO identity, and is never read through its spelling
     # instead: physical and text are both $null, and the caller reports the module as unreadable (fail closed).
-    $full = (Resolve-Path -LiteralPath $Path).Path
-    $physical = Get-PhysicalPath $full
-    if ($null -eq $physical) { return [pscustomobject]@{ physical = $null; text = $null } }
-    return [pscustomobject]@{ physical = $physical; text = [IO.File]::ReadAllText($physical) }
+    # r13 (sol r12 pass 3 A6): the file-system path (ProviderPath), never the provider-qualified one that a '\\?\' spelling makes of .Path.
+    $full = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $none = [pscustomobject]@{ physical = $null; text = $null }
+    $stamp = $null
+    $physical = Get-PhysicalPath $full 0 ([ref]$stamp)
+    if ($null -eq $physical -or $null -eq $stamp) { return $none }
+    # r13 (sol r12 pass 3 A5): the file is opened ONCE and held with no write or delete sharing while it is checked and read, so it cannot
+    # be replaced under the read. The held file must be the one the identity was resolved to (the same creation and last-write times and
+    # length as Get-PhysicalPath saw), and the spelled path must still resolve to the same physical path; otherwise the module was replaced
+    # or retargeted between resolution and read, and it has no identity (the caller ends the run nonzero).
+    $stream = $null
+    try {
+        $stream = [IO.FileStream]::new($physical, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $handle = $stream.SafeFileHandle
+        $held = Get-FileStamp ([IO.File]::GetCreationTimeUtc($handle)) ([IO.File]::GetLastWriteTimeUtc($handle)) $stream.Length
+        if ($held -cne $stamp) { return $none }
+        if ((Get-PhysicalPath $full) -cne $physical) { return $none }
+        $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false), $true)
+        $text = $reader.ReadToEnd()
+        return [pscustomobject]@{ physical = $physical; text = $text }
+    } catch { return $none }
+    finally { if ($null -ne $stream) { $stream.Dispose() } }
 }
 
 $moduleTexts = New-ModuleMap
@@ -4291,7 +4416,7 @@ foreach ($modulePath in $ModulePath) {
     # reported like a module that does not parse, so the run cannot pass on it.
     # r12 pass 2 A7: it ends the run nonzero with no verdict, as a module that vanishes before its read always did; a JSON verdict that
     # exits 0 would let a caller that reads only the exit code pass on it.
-    if ($null -eq $physical) { throw "the -ModulePath '$modulePath' crosses more than 32 links, steps through a link with '..', or reaches no file, so the scan cannot read the module it names" }
+    if ($null -eq $physical) { throw "the -ModulePath '$modulePath' crosses more than 32 links, steps through a link with '..', reaches no file, or changed between resolution and read, so the scan cannot read the module it names" }
     if (-not $modulePhysicalPaths.Add($physical)) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
     # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full
@@ -4528,8 +4653,7 @@ function Get-ModuleReplacementForName([string]$ModuleKey, $ModuleAst, [string]$N
     if ($script:moduleReplacementByName.ContainsKey($cacheKey)) { return $script:moduleReplacementByName[$cacheKey] }
     $first = @(Get-ShadowingDefinitions $ModuleAst @($Name) | Where-Object {
         if ($_.Ast -is [System.Management.Automation.Language.FunctionDefinitionAst] -and (Get-BareCommandName $_.Ast.Name) -eq 'get-attrcudaembeddedfunctionsource') { return $false }
-        for ($p = $_.Ast.Parent; $null -ne $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $false } }
-        return $true } | Select-Object -First 1)
+        return (-not (Test-InsideFunctionDefinition $_.Ast)) } | Select-Object -First 1)
     $answer = if ($first.Count -gt 0) { $first[0] } else { $null }
     $script:moduleReplacementByName[$cacheKey] = $answer
     return $answer
@@ -4538,9 +4662,9 @@ function Get-ModuleReplacementForName([string]$ModuleKey, $ModuleAst, [string]$N
 function Get-SpliceCallSites([string]$Path) {
     # Every Get-AttrCudaEmbeddedFunctionSource call in the file, with the literal function names it asks for.
     $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Path).Path, [ref]$tokens, [ref]$errors)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Path).ProviderPath, [ref]$tokens, [ref]$errors)
     $source = Get-RepoRelativePath $Path
-    $sourceDir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).Path
+    $sourceDir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).ProviderPath
     foreach ($err in @($errors)) {
         Add-SpliceFinding $source $err.Extent.StartLineNumber '' $err.Message 'splice source does not parse; its splice call sites cannot be enumerated'
     }
