@@ -962,7 +962,9 @@ function Invoke-ClaimRetryRequest {
     }
     # r2 (adversary-061458d7.json A3): the claim is said to be released only on an answer that leaves no claim of this nonce (Get-ClaimReleaseWording); the worker's own release may
     # not have answered yet when this is read
-    if ($state.late) {
+    # r4 pass 2 (adversary-ec774de0.json A3): the worker marks late from abandoned alone, so since the cutoff is published at the cut a worker that then decided NO grant (its gate's
+    # REQUEST_NO_ROOM, a denial, a throw) is late too. Only a real grant is a late GRANT with a release under way; any other late answer falls through to the given-up answer below.
+    if ($state.late -and $null -ne $state.result -and $state.result.granted) {
         return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = @(); claim = $null
             why = "the claim request was granted at or after -DeadlineUtc, and is never used: $(Get-ClaimReleaseWording ([string]$state.release) 'the request''s worker')" }
     }
@@ -1647,6 +1649,12 @@ function Get-InputContentRefusal {
             # SPEC_CHANGED_AFTER_PREFLIGHT before the lease opens (the claim guard) and before any leg runs (the open guard); a read with no answer in the budget is SHARE_UNREACHABLE
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
             $specBound = $(if ($null -ne $script:guardBudget) { & $contentRoom } else { Get-SpecReadBoundSec })   # r4 A1: the lesser of the stopwatch and the UTC content end
+            # r4 pass 2 (adversary-ec774de0.json A2): the 2 s floor is checked again HERE, where the read is sized (after progress and the read seam, which can take the room the
+            # check above saw): a read is never started with less, with the same answer as the check above (the scalar form skips it only at the open guard)
+            if ($null -ne $script:guardBudget -and -not ($specBound -ge $script:GuardReadMinSec)) {
+                if (-not $legPlanMode -and [string]$script:guardBudget.seam -ceq 'open') { continue }
+                return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "no time is left in $($script:guardBudget.what) to re-read the $($g.kind) input $($g.path); no leg runs on it" }
+            }
             $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
@@ -1827,6 +1835,9 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
+    # r4 pass 2 (adversary-ec774de0.json A1): a guard worker (no -DeadlineUtc in its scope) whose budget was cut to the run's deadline hands that budget's UTC content end (.endUtc)
+    # over as the absolute end: no read starts at or after it and no answer is taken after it, whatever the wall clock did after the bound was sized
+    if ($script:deadline -isnot [datetime] -and $null -ne $script:guardBudget -and $null -ne $script:guardBudget.PSObject.Properties['endUtc'] -and $script:guardBudget.endUtc -is [datetime]) { $notAfterTicks = [long]$script:guardBudget.endUtc.ToUniversalTime().Ticks }
     $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
