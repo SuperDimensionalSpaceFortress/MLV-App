@@ -973,10 +973,11 @@ function Get-VenueSupplementarySpecSkip {
     # 'cpu' (backends ["CPU"]) can never yield a valid receipt and is never offered.
     # r13 (adversary pass 27 A2 on d37fe89a): whatever its source. An explicit -Backend is not always the chain's canonical spelling: the -LegSet planner hands each entry
     # the spec's own member (-Backend CPU for ["CPU"]) when no -Backend was given, and the receipt validator refuses that spelling exactly as it refuses a derived one.
-    # r13 (adversary pass 27 A1 on acaa53cd): "exactly" is the VALIDATOR's comparison, -ceq (DualVenueRunner.psm1 BACKEND_MISMATCH `$derivedBackend -cne $backend`, the
-    # summary's `-cne $backend`, the export leg's `-cne 'cpu'`), which is case-sensitive but ignores U+00AD, U+200D and NUL: an ordinal test refused "c<U+00AD>pu", whose
-    # receipt binds and which base offered. Same operator, same operands, so the offer and the binding cannot disagree.
-    if (-not ([string]$b -ceq 'cuda' -or [string]$b -ceq 'cpu')) { return 'BACKEND_NOT_IN_SPEC' }
+    # "Exactly" is ORDINAL, byte for byte (r13 pass 28 A1/A3 on 800dc433, which reversed pass 27 A1's -ceq): the receipt's BACKEND_MISMATCH test (-ceq) ignores U+00AD,
+    # U+200D and NUL, but the leg grades `$spec.criteria.$role.$Backend` with the RAW spelling (Invoke-VenueLeg.ps1) while the validator re-grades the block of the
+    # derived cuda/cpu (DualVenueRunner.psm1 `$criteria = ... $derivedBackend`), so "c<U+00AD>pu" grades one block on the leg and another in the validator
+    # (OUTCOME_NOT_DERIVED), and "c<NUL>pu" cannot even name the leg's job file. Only a byte-exact cuda or cpu reads the same block on both sides.
+    if ([Array]::IndexOf([string[]]@('cuda', 'cpu'), [string]$b) -lt 0) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     # r8 (pass 16 advisory A5): membership is judged for every backend, never only when the spec lists a truthy member: the `$backends.Count -gt 0` gate dropped falsy
