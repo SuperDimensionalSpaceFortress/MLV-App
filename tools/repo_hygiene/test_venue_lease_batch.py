@@ -9876,7 +9876,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "    $global:vt = 30.0 - $r0; $global:vt0 = $global:vt; $global:U = $U; $global:P = $P; $global:D = $D; $global:answer = $answer\n"
                   "    $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = $seam; code = 'TEST_NO_ROOM'; what = 'the test budget'; endUtc = $global:utcBase.AddSeconds($global:vt0 + $U) }\n"
                   "    $hit = Get-InputContentRefusal\n"
-                  "    [pscustomobject]@{ route = $route; r0 = $r0; U = $U; P = $P; D = $D; reads = @($global:reads); code = $(if ($hit) { [string]$hit.code } else { '' }); noRoom = [bool]$(if ($hit) { $hit.noRoom }) } }\n"
+                  "    [pscustomobject]@{ route = $route; r0 = $r0; U = $U; P = $P; D = $D; vtEnd = [double]$global:vt; reads = @($global:reads); code = $(if ($hit) { [string]$hit.code } else { '' }); noRoom = [bool]$(if ($hit) { $hit.noRoom }) } }\n"
                   + body +
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 5 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
         return self._run_ps_json(script)
@@ -9960,6 +9960,41 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertEqual(r["code"], "", f"the scalar form at the open guard did not skip a read whose bound was spent (it skips a read it has no room for): {r}")
             else:
                 self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a spent spec bound was taken as a read given up on, not the typed no-room refusal: {r}")
+
+    def test_deadline_sliced_wait_r6p15_a2_the_late_check_samples_the_stopwatch_after_its_wall_clock_lookup_sweep(self) -> None:
+        # r6 pass 15 (adversary-590381e3.json A2): the late check read the stopwatch, THEN the wall clock, so a stall before the lookup (P = 0.3 s, as at every lookup here) let
+        # an answer whose stopwatch sample was 0.1 s before the end be taken 0.2 s after it. Swept: route {plan spec, scalar spec, staged build} x the read's duration D
+        # {8.0, 9.0, 9.2, 9.35, 9.5, 12.0} s of a 10 s stopwatch allowance, the UTC end far (18 points). The answer is taken iff the guard is still inside the end when it returns.
+        body = "$rows = foreach ($rt in @('spec-plan', 'spec-scalar', 'build')) { foreach ($dd in @(8.0, 9.0, 9.2, 9.35, 9.5, 12.0)) { Invoke-Row $rt 10.0 1000.0 0.3 $dd $true } }\n"
+        d = self._r6_guard_clock_script(body)
+        self.assertEqual(len(d["rows"]), 18, d)
+        for r in d["rows"]:
+            self.assertEqual(len(r["reads"]), 1, f"the read did not start: {r}")
+            if r["code"] == "":
+                self.assertLessEqual(r["vtEnd"], 30.0 + 1e-6, f"an answer was taken after the stopwatch end (the stopwatch was sampled before the wall-clock lookup's stall): {r}")
+            else:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), r)
+            if r["D"] <= 9.0:
+                self.assertEqual(r["code"], "", f"an answer well inside the end was not taken: {r}")
+
+    def test_deadline_sliced_wait_r6p15_a4_a_spec_bound_under_one_native_millisecond_is_no_room_sweep(self) -> None:
+        # r6 pass 15 (adversary-590381e3.json A4): the native reader floors the bound to whole milliseconds and starts nothing at 0 ms, so a bound in (0, 1 ms) is as spent as
+        # one at or under 0; it was taken as a read given up on. Swept: route {scalar open, scalar claim, plan claim} x a bound left of {1.5, 0.5, 0.1} ms (9 points).
+        body = ("function Wait-GuardReadSeam { param($k) $global:vt += $global:Q }\n"
+                "$rows = foreach ($rs in @(@('spec-scalar', 'open'), @('spec-scalar', 'claim'), @('spec-plan', 'claim'))) { foreach ($q in @(2.7485, 2.7495, 2.7499)) {\n"
+                "    $global:Q = $q; $o = Invoke-Row $rs[0] 2.75 1000.0 0.0 0.0 $false $rs[1]; $o | Add-Member -NotePropertyName seam -NotePropertyValue $rs[1]; $o | Add-Member -NotePropertyName Q -NotePropertyValue $q; $o } }\n")
+        d = self._r6_guard_clock_script(body)
+        self.assertEqual(len(d["rows"]), 9, d)
+        for r in d["rows"]:
+            self.assertEqual(len(r["reads"]), 1, r)
+            b = r["reads"][0]["b"]
+            self.assertGreater(b, 0.0, r)
+            if b >= 0.001:
+                self.assertEqual(r["code"], "SHARE_UNREACHABLE", f"a TIMEOUT with a whole millisecond left is a read given up on: {r}")
+            elif r["route"] == "spec-scalar" and r["seam"] == "open":
+                self.assertEqual(r["code"], "", f"the scalar open guard did not skip a bound the native reader floors to 0 ms: {r}")
+            else:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a bound the native reader floors to 0 ms was taken as a read given up on: {r}")
 
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
