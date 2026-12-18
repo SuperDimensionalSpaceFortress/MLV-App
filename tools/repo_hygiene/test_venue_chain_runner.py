@@ -2917,6 +2917,103 @@ class VenueChainRunnerTests(unittest.TestCase):
             out = pwsh_text(f"$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{f}', [ref]$t, [ref]$e); $e.Count")
             self.assertEqual(out, "0", f.name)
 
+    # ---------------------------------------------------------------- r6 (r5 pass 9 A1): a child is launched only under the chain's own live claim
+    # The kind reads and pins this card added run UNDER the claim and the chain renews none, so a short -ClaimTtlSec can expire while they run and another chain then
+    # takes the venue. The stand-in probe below plays that: on the under-claim call (MaxWaitSec 0) it replaces the claim file with another chain's LIVE claim (this test
+    # process, its real start time, a far expiry), which is what the claim file holds after a second chain broke the expired claim and took its own.
+    CLAIM_SWAP_QUIET = r"""
+param([string]$Venue, [string]$WorkDir, [string]$GateLog, [double]$ThresholdPercent = 20, [int]$MaxWaitSec = 1800, [int]$RecheckSec = 90, [int]$MaxAdmissionWaitSec = 0)
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+if ($env:FAKE_QUIET_LOG) { Add-Content -LiteralPath $env:FAKE_QUIET_LOG -Value ("{0} maxWait={1}" -f [DateTime]::UtcNow.Ticks, $MaxWaitSec) }
+if ($MaxWaitSec -eq 0 -and $env:FAKE_SWAP_CLAIM_TEXT) { [IO.File]::WriteAllText($env:FAKE_CLAIM_PATH, $env:FAKE_SWAP_CLAIM_TEXT) }
+"QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0
+"""
+
+    def foreign_live_claim_text(self) -> str:
+        me = os.getpid()
+        return json.dumps({"schema": "mlv-app/venue-claim/v1", "venue": "bachelor", "ownerPid": me, "ownerCreatedUtc": process_start_iso(me), "host": os.environ.get("COMPUTERNAME", ""),
+                           "runDir": "C:\\elsewhere\\lane-SECOND-CHAIN", "purpose": "second chain", "claimedUtc": utc_iso(datetime.now(timezone.utc)),
+                           "expiresUtc": utc_iso(datetime.now(timezone.utc) + timedelta(hours=1)), "nonce": "second-chain-nonce"})
+
+    def run_claim_swap_chain(self, swap: bool) -> tuple[subprocess.CompletedProcess, Path, str]:
+        quiet = self.case / "claim-swap-quiet.ps1"
+        quiet.write_text(self.CLAIM_SWAP_QUIET, encoding="utf-8")
+        foreign = self.foreign_live_claim_text() if swap else ""
+        rd = self.case / "run"
+        r = self.run_chain(rd, self.specs[:1], "-NoTicket", "-NoSupplementary", quiet=quiet, deadline_sec=40, env=self.env(FAKE_SWAP_CLAIM_TEXT=foreign))
+        return r, rd, foreign
+
+    def test_r6_p9_a1_a_claim_taken_over_during_the_under_claim_work_launches_no_leg(self) -> None:
+        r, rd, foreign = self.run_claim_swap_chain(swap=True)
+        starts = [c for c in self.leg_calls() if c.startswith("START")]
+        self.assertEqual(starts, [], "the leg was launched under another chain's claim:\n" + r.stdout + r.stderr)
+        log = "\n".join(self.chain_log(rd))
+        self.assertRegex(log, r"CLAIM_LOST leg=01-fx-a-spec phase=leg-launch reason=not-ours state=LIVE nonce=\S+ holderNonce=second-chain-nonce")
+        self.assertEqual(self.claim_path.read_text(encoding="utf-8"), foreign, "the second chain's live claim was touched")
+        res = chain_result(r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)   # back in the line behind the second chain's claim until the deadline: NOT_RUN DEADLINE claim-held
+        self.assertEqual([l["status"] for l in res["legs"]], ["NOT_RUN"])
+
+    def test_r6_p9_a1_control_the_same_chain_with_its_claim_intact_runs_the_leg(self) -> None:
+        r, rd, _ = self.run_claim_swap_chain(swap=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len([c for c in self.leg_calls() if c.startswith("START")]), 1)
+        self.assertNotIn("CLAIM_LOST", "\n".join(self.chain_log(rd)))
+
+    CLAIM_LOSS_SWEEP = r"""
+param([string]$Runner, [string]$Module, [string]$ClaimDir, [string]$Cmp)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$t, [ref]$e)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ChainClaimLoss' }, $true)
+if (-not $fn) { 'NO_FUNCTION'; exit 3 }
+$text = $fn.Extent.Text
+if ($Cmp) { $text = $text.Replace('if ($now -ge $exp)', $Cmp) }
+. ([scriptblock]::Create($text))
+New-Item -ItemType Directory -Force -Path $ClaimDir | Out-Null
+$path = Join-Path $ClaimDir 'bachelor.claim.json'
+$created = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+$exp = [DateTime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+$mine = [pscustomobject]@{ nonce = 'mine'; expiresUtc = $exp.ToString('o') }
+function Put([string]$Nonce, [DateTime]$Expires) {
+    $j = [ordered]@{ schema = 'mlv-app/venue-claim/v1'; venue = 'bachelor'; ownerPid = $PID; ownerCreatedUtc = $created; host = $env:COMPUTERNAME; runDir = 'x'; purpose = 'sweep'
+        claimedUtc = $exp.AddHours(-1).ToString('o'); expiresUtc = $Expires.ToString('o'); nonce = $Nonce }
+    [IO.File]::WriteAllText($path, ($j | ConvertTo-Json -Compress))
+}
+$points = 0; $bad = 0
+foreach ($holder in 'ours', 'foreign', 'absent') {
+    for ($k = -40; $k -le 40; $k++) {   # the check instant swept across the claim's expiry, 250 ms steps (-10 s .. +10 s)
+        $now = $exp.AddMilliseconds(250 * $k)
+        switch ($holder) { 'ours' { Put 'mine' $exp } 'foreign' { Put 'other' $exp.AddHours(1) } 'absent' { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } }
+        $got = Get-ChainClaimLoss $mine 'bachelor' $now
+        $want = $(if ($now -ge $exp) { 'reason=expired ' } elseif ($holder -ceq 'ours') { '' } else { 'reason=not-ours ' })
+        $points++
+        $ok = $(if ($want) { ([string]$got).StartsWith($want) } else { [string]$got -ceq '' })
+        if (-not $ok) { $bad++; "BAD holder=$holder k=$k got=[$got] want=[$want]" }
+    }
+}
+"points=$points bad=$bad"
+"""
+
+    def test_r6_p9_a1_timing_sweep_a_claim_counts_as_held_only_before_its_expiry_and_only_with_its_nonce(self) -> None:
+        """TIMING-BOUND-SWEEP (r6, r5 pass 9 A1): the check instant is swept across the claim's expiry (-10 s .. +10 s, 250 ms steps) on a fake clock, against a claim file
+        that holds this claim, another chain's live claim, or nothing. Held iff the instant is before the expiry AND the file holds this nonce, and a loss at or past the
+        expiry is named expired. A mutant that moves the expiry comparison (-gt) is caught at the boundary point (there the claim is lost only through the claim file's own
+        staleness, under another reason)."""
+        sweep = self.case / "claim-loss-sweep.ps1"
+        sweep.write_text(self.CLAIM_LOSS_SWEEP, encoding="utf-8")
+        def run(cmp: str, claims: Path) -> subprocess.CompletedProcess:
+            return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sweep), "-Runner", str(RUNNER), "-Module", str(MODULE), "-ClaimDir", str(claims), "-Cmp", cmp],
+                                  capture_output=True, text=True, timeout=300)
+        r = run("", self.case / "claims-sweep")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("points=243 bad=0", r.stdout, r.stdout + r.stderr)
+        m = run("if ($now -gt $exp)", self.case / "claims-sweep-mut")
+        self.assertEqual(m.returncode, 0, m.stdout + m.stderr)
+        self.assertIn("BAD holder=ours k=0 ", m.stdout, "the sweep does not see a claim counted as held at its own expiry")
+        self.assertNotIn("bad=0", m.stdout)
+
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------
 # VENUE-UM-SUPPLEMENTARY-WHEN-BACHELOR-HELD-1: a Bachelor chain also offers each leg on ultra-magnus as a SUPPLEMENTARY run. Offline like the class above: the
@@ -2929,7 +3026,9 @@ $runDir = Split-Path -Parent $WorkDir
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 if ($env:FAKE_QUIET_LOG) { Add-Content -LiteralPath $env:FAKE_QUIET_LOG -Value ("{0} venue={1} maxWait={2} adm={3}" -f [DateTime]::UtcNow.Ticks, $Venue, $MaxWaitSec, $MaxAdmissionWaitSec) }
 if ($Venue -eq 'ultra-magnus') { $mode = $(if ($env:FAKE_UM_QUIET_MODE) { $env:FAKE_UM_QUIET_MODE } else { 'QUIET' }) }
-else {
+# r6 (r5 pass 9 A1): FAKE_UM_SWAP_CLAIM_PATH/TEXT replace the ultra-magnus claim during its probe (another chain took the venue after this chain's claim was lost)
+if ($Venue -eq 'ultra-magnus' -and $env:FAKE_UM_SWAP_CLAIM_PATH) { [IO.File]::WriteAllText($env:FAKE_UM_SWAP_CLAIM_PATH, $env:FAKE_UM_SWAP_CLAIM_TEXT) }
+if ($Venue -ne 'ultra-magnus') {
     $countFile = Join-Path $runDir 'fake-quiet-count.txt'
     $n = $(if (Test-Path -LiteralPath $countFile) { [int](Get-Content -LiteralPath $countFile) } else { 0 })
     Set-Content -LiteralPath $countFile -Value ($n + 1)
@@ -3269,6 +3368,23 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertEqual((s[0]["status"], s[0]["reason"]), ("SKIPPED", "UM_NOT_QUIET"))
                 self.assertIn(reason_part, s[0]["detail"])
                 self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+
+    def test_r6_p9_a1_an_ultra_magnus_claim_taken_over_during_its_probe_launches_no_supplementary_leg(self) -> None:
+        # r6 (r5 pass 9 A1, sibling :926): the supplementary leg is launched only under this chain's own live ultra-magnus claim
+        um_claim = self.claims / "ultra-magnus.claim.json"
+        foreign = json.dumps({"schema": "mlv-app/venue-claim/v1", "venue": "ultra-magnus", "ownerPid": os.getpid(), "ownerCreatedUtc": process_start_iso(os.getpid()),
+                              "host": os.environ.get("COMPUTERNAME", ""), "runDir": "C:\\elsewhere\\lane-UM-SECOND", "purpose": "second chain",
+                              "claimedUtc": utc_iso(datetime.now(timezone.utc)), "expiresUtc": utc_iso(datetime.now(timezone.utc) + timedelta(hours=1)), "nonce": "um-second-nonce"})
+        rd = self.case / "lane-UM-CLAIM-LOST"
+        r = self.run_chain(rd, self.specs[:1], env=self.env(FAKE_UM_SWAP_CLAIM_PATH=str(um_claim), FAKE_UM_SWAP_CLAIM_TEXT=foreign))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], "the supplementary leg was launched under another chain's ultra-magnus claim")
+        res = chain_result(r.stdout)
+        self.assertEqual([l["status"] for l in res["legs"]], ["RAN"])
+        s = res["supplementary"]
+        self.assertEqual([(x["status"], x["reason"]) for x in s], [("SKIPPED", "CLAIM_LOST")])
+        self.assertRegex(s[0]["detail"], r"^phase=leg-launch reason=not-ours state=LIVE nonce=\S+ holderNonce=um-second-nonce$")
+        self.assertEqual(um_claim.read_text(encoding="utf-8"), foreign, "the second chain's live ultra-magnus claim was touched")
 
     # ---------------------------------------------------------------- Dot 180e287f P2: a UM waiter that queues AFTER the idle check and BEFORE the claim
     IDLE_LINE = "    if (-not $idle.idle) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' \"holder $($idle.holder) liveTickets=$($idle.liveTickets)\" $false; return }\n"

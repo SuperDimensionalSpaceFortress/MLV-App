@@ -10,6 +10,8 @@
 #      read-only) -> take the claim (while another chain's LIVE claim stands, wait unclaimed and poll) -> re-probe ONCE under the claim (-MaxWaitSec 0)
 #      -> run the leg -> release -> cooldown unclaimed. Nothing here scans processes or lane prompts: a waiting chain is never a venue user, and the only
 #      thing that blocks a chain is a LIVE claim. (A GATE_BUSY re-probe under the claim releases it and goes back to waiting.)
+#      VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r6: the claim is read again right before each child launched under it (the re-probe, the leg, and the supplementary probe and leg); one
+#      past its expiry or no longer holding this chain's nonce launches nothing: `CLAIM_LOST leg=<n> phase=under-claim|leg-launch reason=...` and the leg goes back to waiting.
 #   2b. FIFO (VENUE-CLAIM-FIFO-1). The claim wait is a LINE, not a polling race: a chain that passed its quiet probe takes a TICKET (VenueChain.psm1 header) and
 #      only the oldest LIVE ticket may try the claim; the others log CLAIM_HELD state=QUEUED with the whole line (position, pid, run dir, age). A ticket whose
 #      owner is dead or silent for 3 x -ClaimPollSec is removed by the next waiter (TICKET_STALE_REMOVED); while its owner sits in a quiet probe the window is that
@@ -47,7 +49,7 @@
 #      cache (the chain stages and builds nothing); the venue's claim taken (one shot, never waited on) and, UNDER it before any work, still no live ticket (else YIELDED_TO_TICKET:
 #      released at once, so a waiter that queued meanwhile is served first); one quiet probe (-MaxWaitSec 0) QUIET or COOLDOWN_UNMET. Anything else is one typed
 #      `SUPPLEMENTARY_SKIPPED leg=<n> trigger=<t> reason=<R>` line (NO_SUPPLEMENTARY_CRITERIA, BACKEND_NOT_IN_SPEC, SPEC_UNREADABLE, SPEC_CHANGED_AFTER_PLAN, SPEC_READ_TIMEOUT, CHAIN_STOPPED, DEADLINE_NEAR, UM_BUSY, YIELDED_TO_TICKET, UM_NOT_QUIET,
-#      UM_SHARE_UNREACHABLE, UM_SHARE_UNKNOWN, UM_REMOTE_JOB_UNRESOLVED, BUILD_NOT_STAGED, TRANSCRIPT_PATH_REFUSED, SUPPLEMENTARY_ERROR) and the chain goes on. A run writes `LEG <n> SUPPLEMENTARY_RUN` then SUPPLEMENTARY_RAN | SUPPLEMENTARY_FAILED |
+#      UM_SHARE_UNREACHABLE, UM_SHARE_UNKNOWN, UM_REMOTE_JOB_UNRESOLVED, BUILD_NOT_STAGED, TRANSCRIPT_PATH_REFUSED, CLAIM_LOST, SUPPLEMENTARY_ERROR) and the chain goes on. A run writes `LEG <n> SUPPLEMENTARY_RUN` then SUPPLEMENTARY_RAN | SUPPLEMENTARY_FAILED |
 #      SUPPLEMENTARY_TIMEOUT, each with `venue=ultra-magnus role=supplementary`, its own receipt (Invoke-VenueLeg) and leg-<n>-ultra-magnus-supplementary.out.txt. It is a bounded child
 #      (-SupplementaryMaxSec, 1800, and never past the chain deadline). A supplementary result lives ONLY in CHAIN_RESULT's `supplementary` list: it is never in `legs`, never in ran / failed /
 #      notRun, never moves exitCode, the streak rule or a verdict, and an exception in it is a typed skip, never a chain failure. The ultra-magnus build is hashed from ITS cache.
@@ -664,9 +666,31 @@ function Get-UnhealthyDetailKey([string]$Detail) {
     ([regex]::Replace($Detail, '[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?', '#')).Trim()
 }
 
-function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [string]$ProbeVenue = '', [int]$AdmissionWaitSec = 0) {
+function Get-ChainClaimLoss([object]$Claim, [string]$OnVenue, [object]$NowUtc = $null) {
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r6 (r5 pass 9 A1): the bounded kind reads and name pins this card added run UNDER a claim, and the chain renews no claim, so a short
+    # -ClaimTtlSec (or a slow share) could let the claim expire while they ran, and a second chain could then break it and take the venue. Immediately before a child is
+    # launched under a claim (the under-claim probe, the leg, the supplementary probe and the supplementary leg) the claim is checked again. '' when it is still THIS claim:
+    # before its own expiry, and the claim file LIVE and holding its nonce. Otherwise the reason it was lost (fail closed: a file that cannot be read is no proof of holding).
+    $e = $Claim.expiresUtc
+    $exp = $null
+    if ($e -is [DateTime]) { $exp = $e.ToUniversalTime() }
+    else { $o = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse([string]$e, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$o)) { $exp = $o.UtcDateTime } }
+    if ($null -eq $exp) { return "reason=expiry-unreadable nonce=$($Claim.nonce)" }
+    # -NowUtc: the offline sweep's fake clock only (the expiry and the claim file's own staleness are read at that instant); production passes none
+    $now = $(if ($null -eq $NowUtc) { [DateTime]::UtcNow } else { ([DateTime]$NowUtc).ToUniversalTime() })
+    if ($now -ge $exp) { return "reason=expired expiresUtc=$($Claim.expiresUtc) nonce=$($Claim.nonce)" }
+    $seen = $null
+    try { $seen = Get-VenueClaim -Venue $OnVenue -ClaimDir $ClaimDir -NowUtc $now } catch { return "reason=unreadable error=$($_.Exception.Message -replace '\s+', '_') nonce=$($Claim.nonce)" }
+    $holder = $(if ($seen.claim) { [string]$seen.claim.nonce } else { '' })
+    if ($seen.state -cne 'LIVE' -or $holder -cne [string]$Claim.nonce) { return "reason=not-ours state=$($seen.state) nonce=$($Claim.nonce) holderNonce=$(if ($holder) { $holder } else { 'none' })" }
+    ''
+}
+
+function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [string]$ProbeVenue = '', [int]$AdmissionWaitSec = 0, [object]$UnderClaim = $null) {
     # One Wait-VenueQuiet run. verdict: QUIET | COOLDOWN_UNMET | GATE_BUSY | GATE_UNREADABLE | HOST_MISMATCH | USAGE | VENUE_QUIET_UNKNOWN (not measured).
     # -ProbeVenue / -AdmissionWaitSec are used only by the supplementary (ultra-magnus) probe; the chain's own probes pass neither.
+    # r6 (r5 pass 9 A1): -UnderClaim is the claim a probe runs under (the under-claim and supplementary probes): it is checked after the transcript checks and pins, right
+    # before the launch, and a claim no longer held is verdict CLAIM_LOST (reason=...), with no probe launched.
     $pv = $(if ($ProbeVenue) { $ProbeVenue } else { $Venue })
     $ProbeAdmissionWaitSec = $(if ($AdmissionWaitSec -gt 0) { $AdmissionWaitSec } else { $ProbeAdmissionWaitSec })   # a LOCAL shadow: the script's own value is untouched
     $out = Join-Path $RunDir "quiet-$Name-$Phase.out.txt"
@@ -721,6 +745,14 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
         if ($tx -and $tx.stream) { $tx.stream.Dispose() }
         if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
         return [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; waitedSec = $null; out = $out; reason = 'deadline-at-probe' }
+    }
+    # r6 (r5 pass 9 A1): the same checks and pins may have outlived the claim this probe runs under: it is read again here, and a probe is never launched under a lost claim
+    $claimLoss = $(if ($null -ne $UnderClaim) { Get-ChainClaimLoss $UnderClaim $pv } else { '' })
+    if ($claimLoss) {
+        if ($gatePin.pin) { $gatePin.pin.Dispose() }
+        if ($tx -and $tx.stream) { $tx.stream.Dispose() }
+        if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
+        return [pscustomobject]@{ verdict = 'CLAIM_LOST'; code = 'none'; mean = $null; waitedSec = $null; out = $out; reason = $claimLoss }
     }
     try {
         $probeOut = @(& $pwshExe @qArgs 2>&1 | ForEach-Object { [string]$_ })
@@ -881,7 +913,9 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         $own = Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir -OwnNonce $req.claim.nonce
         if (-not $own.idle) { Write-SuppSkip $Leg $Trigger 'YIELDED_TO_TICKET' "liveTickets=$($own.liveTickets) claimState=$($own.claimState) (queued after the idle check)" $false; return }
         if ($script:ticket) { $pf = [string](Update-VenueTicket -Ticket $script:ticket -Phase 'supplementary' -StaleAfterSec ($suppProbeStaleSec + $SupplementaryMaxSec)); if ($pf -cne 'OK') { try { L "TICKET_PHASE_$pf ticket=$($script:ticket.name) phase=supplementary (the phase and its longer lifetime did not land; the probe goes on)" } catch { $null = $_ } } }   # r7 A15: a log line that cannot be written never stops the probe
-        $sq = Invoke-QuietProbe $Leg.name "um-suppl-$Trigger" 0 $suppVenue $suppProbeAdmissionSec
+        $sq = Invoke-QuietProbe $Leg.name "um-suppl-$Trigger" 0 $suppVenue $suppProbeAdmissionSec -UnderClaim $req.claim
+        # r6 (r5 pass 9 A1): the ultra-magnus claim was lost before its probe launched: nothing ran under it, so the offer is skipped (not final; the finally releases only this nonce)
+        if ($sq.verdict -ceq 'CLAIM_LOST') { Write-SuppSkip $Leg $Trigger 'CLAIM_LOST' "phase=probe $($sq.reason)" $false; return }
         # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1: the ultra-magnus probe's transcript name turned into a directory (or another non-file) after the preflight: no probe ran, and that
         # is its own final skip, never UM_NOT_QUIET (ultra-magnus was not measured busy). r2 (r1 pass 3 A1): settled BEFORE the event line, which is best effort here, so a chain
         # log that cannot take it never turns the typed skip into SUPPLEMENTARY_ERROR.
@@ -923,6 +957,9 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
             $capSec = [Math]::Min($capSec, [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
             if ($capSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$capSec at the launch" $false; return }
         }
+        # r6 (r5 pass 9 A1): the supplementary leg runs only under this chain's live ultra-magnus claim (the kind read and pin above may have outlived it)
+        $sClaimLoss = Get-ChainClaimLoss $req.claim $suppVenue
+        if ($sClaimLoss) { Write-SuppSkip $Leg $Trigger 'CLAIM_LOST' "phase=leg-launch $sClaimLoss" $false; return }
         $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec
         # R2-RESIDUE-2 r1 (adversary A2 on 36c22ed2): started=$false means the process listing before the launch used the whole allowance and NOTHING was launched: no client was killed and no job exists, so
         # no unresolved-job guard is armed; the offer is skipped like a deadline too near
@@ -1076,7 +1113,14 @@ foreach ($leg in $plan) {
         try {
             # (d) ONE re-probe under the claim: the measurement nearest the leg is the one its line carries
             if ($ticket) { $pf = [string](Update-VenueTicket -Ticket $ticket -Phase 'probing' -StaleAfterSec $ticketProbeStaleSec); if ($pf -cne 'OK') { try { L "TICKET_PHASE_$pf ticket=$($ticket.name) phase=probing leg=$($leg.name) (the phase and its longer lifetime did not land; the probe goes on)" } catch { $null = $_ } } }   # r7 A15: a log line that cannot be written never stops the probe
-            $re = Invoke-QuietProbe $leg.name 'under-claim' 0
+            $re = Invoke-QuietProbe $leg.name 'under-claim' 0 -UnderClaim $claim
+            if ($re.verdict -ceq 'CLAIM_LOST') {
+                # r6 (r5 pass 9 A1): the claim was lost before the probe launched (expired, or another chain holds the venue now): no probe ran, and the leg goes back to the line
+                # for a claim of its own. The ticket is given up (a new one queues at the back); the finally below releases only a claim still holding this nonce.
+                L "CLAIM_LOST leg=$($leg.name) phase=under-claim $($re.reason) (no probe launched; back to waiting)"
+                Close-LegTicket $leg.name 'TICKET_DROPPED' 'claim-lost-under-claim'
+                continue
+            }
             if ($re.foreignFloor) { $legReFF = $true; $legReFFLine = $re.foreignFloorLine }
             if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2 }   # r2 (r1 pass 3 A1): the stop state first, as the pre-claim probe's
             elseif ($re.verdict -ceq 'DEADLINE') { $stopReason = 'DEADLINE'; $exitCode = 3 }   # r3 (r2 pass 5 A3)
@@ -1138,6 +1182,10 @@ foreach ($leg in $plan) {
             # r2 pass 4 A5 / pass 5 A4: the bounded kind read, the pin and the RUN line may have used the room: the deadline is read IMMEDIATELY before the launch, and a leg
             # never launches at or after -DeadlineUtc (the pin by the finally below, the claim by the outer finally)
             if ([DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-leg-launch' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-leg-launch"; break }
+            # r6 (r5 pass 9 A1): and the claim is read again there too: the leg runs only under THIS chain's live claim. A lost one launches nothing and goes back to the line (the
+            # pin by the finally below, a claim still holding this nonce released by the outer finally)
+            $legClaimLoss = Get-ChainClaimLoss $claim $Venue
+            if ($legClaimLoss) { L "CLAIM_LOST leg=$($leg.name) phase=leg-launch $legClaimLoss (the leg was not launched; back to waiting)"; continue }
             $legCaptured = @(& $pwshExe @lArgs 2>&1)
             $legCode = $LASTEXITCODE
             $legLines = @($legCaptured | ForEach-Object { [string]$_ })
