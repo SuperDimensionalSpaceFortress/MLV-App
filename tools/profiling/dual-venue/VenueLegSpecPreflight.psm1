@@ -64,6 +64,12 @@ public static class VenueLegSpecNative {
     // r6 (adversary 3c75e363 A4): byWall answers WHICH end stopped a TIMEOUT (2): true when the absolute WALL-CLOCK end had passed when the bound expired, so a caller labels a
     // read the wall clock stopped (a forward step after it sampled its room) by that end, never by the room it sampled before the read.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, long monoEndTimestamp, out byte[] bytes, out string error, out string identity, out bool byWall) {
+        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, monoEndTimestamp, out bytes, out error, out identity, out byWall, "");
+    }
+    // VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r13 (adversary 2d0dc447 A6): noFollowRoot (Windows; "" = none) opens the file the way the leg holds its generator
+    // contract (OpenNoFollow: every component from the volume's root down opened WITHOUT following a link, a reparse point refused), so a contract file the leg would
+    // refuse (DVE_GENERATOR_CHANGED: a file or folder reached through a link) is a FAILED read here, before any probe, claim or lease, never a leg refusal after them.
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, long monoEndTimestamp, out byte[] bytes, out string error, out string identity, out bool byWall, string noFollowRoot) {
         bytes = null; error = null; identity = null; byWall = false;
         // r11 (adversary 48f3d56a A5; ed221746 A2): ONE judgement of both clocks at entry by BoundLeftMs, the wall clock read first and the monotonic clock LAST (as
         // Bound.Judge). The entry judged the wall end alone first, so a caller descheduled before its monotonic check (the wall end passed meanwhile) returned TIMEOUT
@@ -86,7 +92,14 @@ public static class VenueLegSpecNative {
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
-            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            List<IDisposable> held = new List<IDisposable>();   // r13 (2d0dc447 A6): every handle the open took (the no-follow open holds each folder), released after the read
+            try {
+            FileStream fs;
+            if (!string.IsNullOrEmpty(noFollowRoot) && RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
+                string bad = OpenNoFollow(path, noFollowRoot, held, out fs);
+                if (bad.Length > 0) { throw new IOException("'" + bad + "' is a link (a reparse point), or not the kind of entry expected, on the way to '" + path + "'; the leg opens its generator contract without following links and refuses it"); }
+            } else { fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); held.Add(fs); }
+            {
                 System.Threading.Interlocked.Increment(ref TestSpecOpens);
                 b.Check("the open answered after the bound");   // r4 pass 7 A3: an open that returned late starts no identity query
                 // r4 (hosted ubuntu shards on a5eb9774/90f63156, test_dual_venue_paired_seek.BatchPreflightParityTests): the identity is a kernel32 query, so off Windows (the
@@ -104,6 +117,7 @@ public static class VenueLegSpecNative {
                 b.Check("the read answered after its bound");
                 return new object[] { ms.ToArray(), key };
             }
+            } finally { foreach (IDisposable d in held) { d.Dispose(); } }
         });
         try { if (!b.WaitFor(t)) { byWall = b.ByWall; return 2; } }
         catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { byWall = b.ByWall; return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
@@ -251,7 +265,9 @@ public static class VenueLegSpecNative {
                 if (left > 0 && leftLate > 0 && !wallSeenOnce) { return Math.Min(left, leftLate); }
                 if (left > 0 && wallSeenOnce) { wall = true; return 0; }   // A3: only the wall end, seen spent by an earlier reading of this judgement, is spent
                 long labelMono = left > 0 ? monoLate : monoNow;   // spent only at monoLate (an end passed inside the bracket): labelled at that reading
-                long wallEst = left > 0 ? wall2 : wall1 + (wall2 - wall1) / 2;
+                // r13 (adversary 46688500 A2): never below the FIRST wall reading (read before the monotonic one): a step back between the two wall readings put the
+                // midpoint before an expiry wall1 had already seen, and the cap was named first although the wall end was seen passed while the cap was live
+                long wallEst = left > 0 ? wallNow : Math.Max(wall1, wall1 + (wall2 - wall1) / 2);
                 if (wallSeenOnce && seenAttempt < attempt) { wallEst = Math.Max(wallEst, seenWall + (long)Math.Floor((labelMono - seenMono) * (double)TimeSpan.TicksPerSecond / freq)); }
                 wall = FirstEndIsWall(wall || wallLate || wallSeenOnce, capMs, startTs, notAfter, wallEst, monoEnd, labelMono, freq);
                 return 0;
@@ -675,14 +691,16 @@ function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
     # r4 (adversary pass 6 A2): -MonoEndTimestamp (a [Diagnostics.Stopwatch]::GetTimestamp() instant, 0 = none) is the caller's monotonic end, fixed when it sampled its room
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0)
+    # r13 (adversary 2d0dc447 A6): -NoFollowRoot ('' = none; Windows) opens the file as the leg holds its generator contract (no link followed from the volume's root
+    # down, a reparse point refused: FAILED), judged below that root as Lock-VenueGeneratorContract judges it
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '')
     Initialize-VenueLegSpecNative
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
     $byWall = $false
-    $rc = $script:VenueLegSpecNativeType::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id, [ref]$byWall)
+    $rc = $script:VenueLegSpecNativeType::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), $MonoEndTimestamp, [ref]$b, [ref]$e, [ref]$id, [ref]$byWall, [string]$NoFollowRoot)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     # r6 (adversary 3c75e363 A4): byDeadline, on a TIMEOUT: the absolute wall-clock end (-NotAfterUtc) had passed when the read's bound expired (the end that stopped it)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; byDeadline = ($rc -eq 2 -and [bool]$byWall) }
@@ -775,6 +793,8 @@ $script:VenueConsentResolverPath = Join-Path $PSScriptRoot '..\..\gates\resolve_
 $script:VenueConsentVerifierPath = Join-Path $PSScriptRoot '..\..\gates\verify_consented_footage.py'
 $script:VenueConsentTablePath = Join-Path $PSScriptRoot '..\..\hooks\mlv-never-authorized.py'
 $script:VenueTablePath = Join-Path $PSScriptRoot 'venues.json'
+# r13 (adversary 2d0dc447 A6): the checkout's root, as Invoke-VenueLeg.ps1 passes it to Lock-VenueGeneratorContract (-RepoRoot, three folders above this one)
+$script:VenueRepoRootFull = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')).TrimEnd('\', '/')
 # the contract of each kind, in DIGEST order (Get-VenueGeneratorContractDigest): the generator, the time-budget module, the length gate, then the hashed-only dependents.
 # The smoke runner is read for playback (its declaration is judged) but is not in the digest: the generator reads it from git at -SourceCommit, not from this file.
 $script:VenueGeneratorContractKeys = @{
@@ -1034,10 +1054,15 @@ function Get-VenueGeneratorContractSet {
         # (each wall reading mapped from the elapsed reading taken before it, so neither ends later than its wall reading allows). A forward step between the first
         # wall reading and $el (the caller paused there) was judged on the stale wall reading and granted a parse, a decode or a lift step after the wall end.
         if ($null -ne $dl) { $wall2 = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow }); $dlEnd = [Math]::Min($dlEnd, $el + ($dl - $wall2).TotalSeconds - 2.0) }
+        # r13 (adversary 46688500 A1): the elapsed clock is read once more AFTER that second wall reading ($elLate), and expiry and what is left are judged on it: a
+        # caller paused inside the second wall reading was judged on the stale $el and granted a step (a read, a parse, the digest) after its cap
+        $elLate = $(if ($null -eq $dl) { $el } elseif ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
         $byDl = ($dlEnd -le $capEnd)
         # r7 (51bb0120 A3): a room that ran out stays out, labelled by the limit that ended it; a live one is re-judged and becomes the room granted
-        if ($el -ge $granted.elEnd) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
-        $left = $end - $el
+        # r13 (adversary 46688500 A4): ...unless THIS judgement's wall readings put the deadline's end at or before the granted end (a forward step seen while the cap
+        # was still live): the deadline then passed first, and the stop is the deadline's (a tie is the wall's, as the reader's label)
+        if ($elLate -ge $granted.elEnd) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl -or ($dlEnd -le $granted.elEnd) } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
+        $left = $end - $elLate
         # the read's monotonic end, from the timestamp taken before $el0 (so never later than the room)
         $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $end - $el0) * [Diagnostics.Stopwatch]::Frequency) })
         if ($MonoEndTimestamp -gt 0 -and $monoEnd -gt $MonoEndTimestamp) { $monoEnd = $MonoEndTimestamp }
@@ -1066,7 +1091,12 @@ function Get-VenueGeneratorContractSet {
         # r3 pass 5 A3 / r4 pass 6 A2: the read gets the room as its bound, the caller's own end (less the reserve) as its wall-clock end, and the instant the room ends on the
         # MONOTONIC clock as its monotonic end, so a read the scheduler opens after the room ran out is refused at the open, and a wall-clock step expires no healthy read early.
         $loaded = $true
-        $readOut = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $r.left -NotAfterUtc $readNotAfter -MonoEndTimestamp $r.monoEnd
+        # r13 (adversary 2d0dc447 A6): a file of the leg's contract (every key but the smoke runner, which the generator reads from git) is opened as the leg holds it,
+        # without following a link from the volume's root down, judged below the checkout's root (or the file's own folder outside it, as Lock-VenueGeneratorContract):
+        # a contract path through a link the leg would refuse (DVE_GENERATOR_CHANGED) is GENERATOR_UNREADABLE here, before any probe, claim or lease
+        $noFollow = ''
+        if ($k -cne 'smokeRunner') { $fullP = [IO.Path]::GetFullPath($p); $noFollow = $(if ($fullP.StartsWith($script:VenueRepoRootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { $script:VenueRepoRootFull } else { [IO.Path]::GetDirectoryName($fullP) }) }
+        $readOut = Read-VenueLegSpecBytesWithin -Path $p -BoundSec $r.left -NotAfterUtc $readNotAfter -MonoEndTimestamp $r.monoEnd -NoFollowRoot $noFollow
         # r4 (adversary pass 7 A4): a read that timed out is classified by the limit that BOUNDED it (the room sampled before it), never by a resample after it: a wall clock
         # stepped back during a deadline-bound read would otherwise relabel it the cap's (chain exit 2 instead of the deadline's 3)
         # r6 (adversary 3c75e363 A4): ...and by the wall-clock end when THAT is what stopped it (the reader says so): a wall clock stepped forward past the caller's end
