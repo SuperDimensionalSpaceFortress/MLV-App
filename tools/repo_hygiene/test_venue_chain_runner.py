@@ -928,6 +928,30 @@ class VenueChainRunnerTests(unittest.TestCase):
                 res = self.assert_transcript_refused(r, rd, leaf, 1, kind="link")
                 self.assertEqual(res["legs"][0].get("phase"), phase, res)
 
+    def test_tdr2_p4_a1_a_junctioned_run_dir_whose_path_quotes_a_pin_message_runs_normally(self) -> None:
+        """r2 pass 4 A1: a pin that was not taken was classified by matching its message text, which quotes the caller's path, so a -RunDir junction under a folder named
+        '... is a directory' made every regular transcript a false kind=directory refusal. It is classified by the name's own kind now: the run is the base run."""
+        outer = self.case / "operator is a directory"
+        real = self.case / "real-run"
+        outer.mkdir(parents=True)
+        real.mkdir()
+        j = outer / "run"
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            self.skipTest(f"no junction: {mk.stdout}{mk.stderr}")
+        r = self.run_chain(j, self.specs[:1], "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"], r.stdout)
+
+    def test_tdr2_p4_a8_a_census_usage_refusal_under_a_transcript_refusal_still_publishes_the_chain_result(self) -> None:
+        """r2 pass 4 A8: with a transcript refusal decided, a usage refusal INSIDE the output census (here a -SheetCopyDir that is only white space) exited with no
+        CHAIN_RESULT. It only keeps the chain log off now: the typed stop and CHAIN_RESULT publish on stdout."""
+        rd = self.case / "lane-tdr2-p4-a8"
+        leaf = "quiet-01-fx-a-spec-pre-claim.out.txt"
+        (rd / leaf).mkdir(parents=True)
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-SheetCopyDir", " ")
+        self.assert_transcript_refused(r, rd, leaf, 1)
+
     def test_tdr2_a4_timing_sweep_a_kind_answer_counts_only_within_its_bound_and_before_the_deadline(self) -> None:
         """r1 pass 3 A4 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker's bound was sampled BEFORE the worker started and a finished worker's answer was used however late the
         caller read it. The one rule (Get-TranscriptKindAnswerState, pure) is swept with a fake clock against an exact oracle: the room before the deadline from -5 s to +40 s
@@ -2842,6 +2866,27 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched after a kind read that never answered")
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
         self.assertLess(took, 200, "the chain waited on the stalled read")
+
+    def test_tdr2_p4_a3_a_supplementary_refusal_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
+        """r2 pass 4 A3: a supplementary transcript refusal is no chain stop, so a chain log that failed at the final CHAIN_RESULT append threw: exit 1, no CHAIN_RESULT. Once
+        any transcript refusal is seen, a failing chain log falls back to stdout. The failure is injected at that one append."""
+        anchor = "    $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys\n"
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count(anchor), 1, "mutation anchor changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(anchor, anchor + "    $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held' }\n"), encoding="utf-8")
+        rd = self.case / "lane-tdr2-p4-a3"
+        leaf = "quiet-01-sp-a-spec-um-suppl-after-leg.out.txt"
+        wrap = self.case / "late-dir-quiet-p4.ps1"
+        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        args = [str(wrap) if a == str(self.fake_quiet) else a for a in self.chain_args(rd, [self.specs[0]], runner=d / RUNNER.name)]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+        self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "TRANSCRIPT_PATH_REFUSED")], res)
 
     # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A4)
     def test_efvls_r3_a5_supplementary_eligibility_is_judged_from_the_planned_bytes(self) -> None:

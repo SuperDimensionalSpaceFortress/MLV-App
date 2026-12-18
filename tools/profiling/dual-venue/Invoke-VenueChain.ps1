@@ -139,7 +139,12 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 # compile starts here and DualVenueRunner.psm1 is held, so the child starts suspended in its job and its lease-end kill is proved by the job, long before the first leg
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 
-function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
+function Stop-Usage([string]$Message) {
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (pass 4 A8): inside the output census with a transcript refusal already decided, a census usage refusal (a blank -SheetCopyDir, an
+    # underivable strip folder, a legId that is no plain leaf) only keeps the chain log off: the typed TRANSCRIPT_PATH_REFUSED stop and CHAIN_RESULT still publish on stdout
+    if ($script:censusUnderRefusal) { throw [System.OperationCanceledException]::new("CHAIN_USAGE $Message") }
+    [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2
+}
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
@@ -201,7 +206,7 @@ function L([string]$Message) {
     if ($script:chainLogSafe) {
         $w = Write-VenueChainOutput -Path $script:chainLogFs -Text ($line + [Environment]::NewLine) -Append -SpecKeys $script:chainSpecKeys
         if ($w.state -ceq 'REFUSED') { $script:chainLogSafe = $false; Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): the chain log is not written from here on" }
-        elseif ($w.state -cne 'WRITTEN' -and ($script:transcriptRefusal -or $script:stopReason -ceq 'TRANSCRIPT_PATH_REFUSED')) {
+        elseif ($w.state -cne 'WRITTEN' -and ($script:transcriptRefusal -or $script:transcriptRefusalSeen -or $script:stopReason -ceq 'TRANSCRIPT_PATH_REFUSED')) {   # (r2 pass 4 A3: a supplementary refusal too)
             # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r1 (pass 2 A3): once a transcript refusal is decided, a chain log that cannot be written (read-only, held) never costs the typed
             # stop or CHAIN_RESULT: the log stops and stdout goes on
             $script:chainLogSafe = $false; Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
@@ -347,8 +352,9 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 # exit 2, and the CHAIN_RESULT line. A name made after this check is the same typed stop at the probe's open (Invoke-QuietProbe).
 $transcriptKindScript = {
     # one 'path=<p> kind=directory|link|device|unreadable' line per name that is neither absent nor a regular file
-    param([string[]]$Paths)
+    param([string[]]$Paths, [long]$NotAfterTicks = 0)
     foreach ($p in $Paths) {
+        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { break }   # r2 pass 4 A6: no lookup starts at or after -DeadlineUtc (the caller reads DEADLINE)
         $k = ''
         try {
             $a = [IO.File]::GetAttributes($p)
@@ -366,7 +372,10 @@ function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) 
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $CapSec
     if ($bound -le 0) { return [pscustomobject]@{ state = (Get-TranscriptKindAnswerState $bound $CapSec $false 0.0 ([DateTime]::UtcNow) $deadline); lines = [string[]]@() } }
     $ps = [powershell]::Create()
-    [void]$ps.AddScript($script:transcriptKindScript.ToString()).AddArgument([string[]]$Paths)
+    [void]$ps.AddScript($script:transcriptKindScript.ToString()).AddArgument([string[]]$Paths).AddArgument([long]$deadline.Ticks)
+    # (r2 pass 4 A6: the grant is taken again AFTER the runspace is made, immediately before it starts, so setup time is never granted twice)
+    $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $CapSec
+    if ($bound -le 0) { $ps.Dispose(); return [pscustomobject]@{ state = (Get-TranscriptKindAnswerState $bound $CapSec $false 0.0 ([DateTime]::UtcNow) $deadline); lines = [string[]]@() } }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $h = $ps.BeginInvoke()
     $answered = $h.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))
@@ -397,14 +406,30 @@ function Lock-TranscriptName([string]$Path) {
     # absent, and held without delete sharing, so it cannot be deleted, renamed or replaced while the pin is held), and the transcript is opened and written only under it.
     # Returns @{ refusal = '' | 'path=<p> kind=<k>'; pin }. A link or a directory AT the name is refused; one on the way to it (a junctioned -RunDir) keeps the base behaviour
     # (no pin; the open follows it, as it always did). A name that cannot be pinned at all (a denied ACL) is refused: its open would fail the same way.
-    $p = Lock-VenueChainOutputName -Path $Path
-    if ($p.state -ceq 'PINNED') { return @{ refusal = ''; pin = $p.pin } }
-    if ($p.state -ceq 'REFUSED' -and $p.reason -like '*is a link (reparse point)*') { return @{ refusal = "path=$Path kind=link"; pin = $null } }
-    if ($p.state -ceq 'REFUSED' -and $p.reason -like '*is a directory*') { return @{ refusal = "path=$Path kind=directory"; pin = $null } }
-    if ($p.state -ceq 'FAILED') { return @{ refusal = "path=$Path kind=unopenable error=$($p.reason -replace '\s+', '_')"; pin = $null } }
-    @{ refusal = ''; pin = $null }   # NOPIN, or a link on the way: as before
+    # r2 pass 4 A5: the pin's native open runs on a bounded worker too (the same bound and answer rule as the kind read): a share that stalls on it never holds the chain past
+    # its deadline; an unanswered pin is the typed refusal kind=unanswered (a pin that answers after the worker was abandoned is released by the process exit).
+    # r2 pass 4 A1: a pin that is not PINNED is classified by the NAME's own kind (the bounded kind read), never by matching its message text, which quotes the caller's path.
+    # r2 pass 4 A9: a name that is still a regular file (or absent) after a pin that failed (another handle that shares no read) or met a link on the way (a junctioned
+    # -RunDir) keeps the base behaviour: no pin, and the open or write itself decides.
+    if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return @{ refusal = ''; pin = $null } }
+    $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+    if ($bound -le 0) { return @{ refusal = "path=$Path kind=unanswered (no room before -DeadlineUtc for its pin)"; pin = $null } }
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript('param([string]$P) $h = $null; $e = $null; $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($P), [string[]]@(), [ref]$h, [ref]$e); [pscustomobject]@{ rc = $rc; reason = [string]$e; pin = $h }').AddArgument($Path)
+    $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0   # (pass 4 A6: taken again after the runspace is made, immediately before it starts)
+    if ($bound -le 0) { $ps.Dispose(); return @{ refusal = "path=$Path kind=unanswered (no room before -DeadlineUtc for its pin)"; pin = $null } }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $h = $ps.BeginInvoke()
+    $answered = $h.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))
+    $state = Get-TranscriptKindAnswerState $bound 30.0 $answered $sw.Elapsed.TotalSeconds ([DateTime]::UtcNow) $deadline
+    if (-not $answered) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return @{ refusal = "path=$Path kind=unanswered (its pin did not answer $(if ($state -ceq 'DEADLINE') { 'before -DeadlineUtc' } else { 'within 30 s' }))"; pin = $null } }
+    $r = try { @($ps.EndInvoke($h))[0] } catch { [pscustomobject]@{ rc = 3; reason = $_.Exception.Message; pin = $null } } finally { $ps.Dispose() }
+    if ($state -cne 'OK') { if ($r.pin) { $r.pin.Dispose() }; return @{ refusal = "path=$Path kind=unanswered (its pin answered after $(if ($state -ceq 'DEADLINE') { '-DeadlineUtc' } else { 'the 30 s cap' }))"; pin = $null } }
+    if ($r.rc -eq 0 -and $r.pin) { return @{ refusal = ''; pin = $r.pin } }
+    if ($r.pin) { $r.pin.Dispose() }
+    @{ refusal = (Get-TranscriptPathRefusal $Path); pin = $null }   # '' = still absent or a regular file: as before (no pin)
 }
-$transcriptRefusal = ''; $chainLogRefused = $false
+$transcriptRefusal = ''; $chainLogRefused = $false; $script:transcriptRefusalSeen = $false
 if (-not $planDeadlineHit) {
     # r2 (r1 pass 3 A3): this runs BEFORE the identity census below, which walks a directory at a transcript name: an unlistable one (or one holding a spec) ended the run in a
     # LEG_SPEC_IS_CHAIN_OUTPUT usage refusal with no CHAIN_RESULT. With a refusal decided here, a census that cannot clear the outputs only keeps the chain log off.
@@ -435,7 +460,9 @@ if (-not $planDeadlineHit) {
 
 $chainLogSafe = $false
 if (-not $planDeadlineHit) {
-    $guardSpecs = [System.Collections.Generic.List[string]]::new()
+    $script:censusUnderRefusal = [bool]$transcriptRefusal
+    try {
+    $guardSpecs =[System.Collections.Generic.List[string]]::new()
     $guardSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($pe in $plan) { if ($guardSeen.Add([string]$pe.spec)) { $guardSpecs.Add([string]$pe.spec) } }
     # ($chainLogFs: resolved by the transcript kind preflight above, which runs first since r2)
@@ -513,6 +540,10 @@ if (-not $planDeadlineHit) {
             if ($script:chainLogPin.refusal) { $chainLogSafe = $false; $transcriptRefusal = @(@($transcriptRefusal) + @($script:chainLogPin.refusal) | Where-Object { $_ }) -join ', ' }
         }
     }
+    } catch [System.OperationCanceledException] {
+        $chainLogSafe = $false
+        Write-ChainDiag "the output census refused ($($_.Exception.Message -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
+    } finally { $script:censusUnderRefusal = $false }
 }
 
 function Get-LegSpecRefusalLine([string[]]$StdoutLines, [object]$Leg) {
@@ -576,6 +607,7 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     if ($tx -and $tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
     elseif (-not $tx -or $tx.state -cne 'OPEN') {
         if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
+        $script:transcriptRefusalSeen = $true   # r2 pass 4 A3
         if (-not $why) { $why = Get-TranscriptPathRefusal $out }
         return [pscustomobject]@{ verdict = 'TRANSCRIPT_PATH_REFUSED'; code = 'none'; mean = $null; waitedSec = $null; out = $out
             reason = $(if ($why) { $why } else { "path=$out kind=unopenable error=$($tx.reason -replace '\s+', '_')" }) }
@@ -680,6 +712,7 @@ function Add-SuppResult([object]$Leg, [string]$Trigger, [string]$Status, [hashta
 function Format-RemoteJobIds($Ids) { $v = @($Ids | ForEach-Object { if ($_) { $_ } else { 'UNUSABLE' } }); if ($v.Count -gt 0) { $v -join ',' } else { 'UNKNOWN' } }
 
 function Write-SuppSkip([object]$Leg, [string]$Trigger, [string]$Reason, [string]$Detail, [bool]$Final) {
+    if ($Reason -ceq 'TRANSCRIPT_PATH_REFUSED') { $script:transcriptRefusalSeen = $true }   # r2 pass 4 A3: a chain log that fails from here on falls back to stdout, CHAIN_RESULT included
     Add-SuppResult $Leg $Trigger 'SKIPPED' @{ reason = $Reason; detail = $Detail }
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r1 adversary A10): the offer's state is settled BEFORE the log line, and the line is best effort, so a -ChainLog that cannot be written
     # never adds a second (SUPPLEMENTARY_ERROR) row for the same offer nor escapes the wrapper
@@ -825,7 +858,9 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     } finally {
         # r2 (r1 pass 3 A1 sibling): the claim is released first and the line is best effort, so a chain log that cannot take it never adds a SUPPLEMENTARY_ERROR row for an offer
         # whose own row is already settled (a TRANSCRIPT_PATH_REFUSED skip)
-        $relLine = "SUPPLEMENTARY_CLAIM_RELEASED leg=$($Leg.name) venue=$suppVenue result=$(Release-VenueClaim -Venue $suppVenue -Nonce $req.claim.nonce -ClaimDir $ClaimDir)"
+        # (r2 pass 4 A4: a release that throws (a claim file it cannot delete) is reported on the line, never a second SUPPLEMENTARY_ERROR row for a settled offer)
+        $relResult = try { Release-VenueClaim -Venue $suppVenue -Nonce $req.claim.nonce -ClaimDir $ClaimDir } catch { "RELEASE_FAILED error=$($_.Exception.Message -replace '\s+', '_')" }
+        $relLine = "SUPPLEMENTARY_CLAIM_RELEASED leg=$($Leg.name) venue=$suppVenue result=$relResult"
         try { L $relLine } catch { Write-ChainDiag "$relLine (chain log write failed: $($_.Exception.Message -replace '\s+', ' '))" }
     }
 }
@@ -965,6 +1000,8 @@ foreach ($leg in $plan) {
             $legPin = $null
             if (-not $legWhy) { $legPin = Lock-TranscriptName $out; $legWhy = $legPin.refusal }
             if ($legWhy) { $stopReason = 'TRANSCRIPT_PATH_REFUSED'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = $legWhy; phase = 'leg-launch' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; break }
+            # r2 pass 4 A5: the bounded kind read and pin may have used the room: a leg never launches at or after -DeadlineUtc (the claim is released by the finally)
+            if ([DateTime]::UtcNow -ge $deadline) { if ($legPin -and $legPin.pin) { $legPin.pin.Dispose() }; $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-leg-launch' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-leg-launch"; break }
             $lArgs =@('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $Venue, '-LegSpec', $leg.spec, '-SourceCommit', $SourceCommit, '-BuildManifestSha256', $BuildManifestSha256)
             if ($leg.backend) { $lArgs += @('-Backend', $leg.backend) }
             # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3) + DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): the leg runs the bytes the planner
@@ -1087,7 +1124,7 @@ $resultLine = 'CHAIN_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 6)
 if ($chainLogSafe) {   # (r1 adversary A2: never into a -ChainLog the identity guard did not clear; r2 adversary A1: and only through the identity-checked writer)
     $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys
     if ($w.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): CHAIN_RESULT goes to stdout only" }
-    elseif ($w.state -cne 'WRITTEN' -and ($transcriptRefusal -or $stopReason -ceq 'TRANSCRIPT_PATH_REFUSED')) { Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): CHAIN_RESULT goes to stdout only" }   # r1 pass 2 A3
+    elseif ($w.state -cne 'WRITTEN' -and ($transcriptRefusal -or $script:transcriptRefusalSeen -or $stopReason -ceq 'TRANSCRIPT_PATH_REFUSED')) { Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): CHAIN_RESULT goes to stdout only" }   # r1 pass 2 A3
     elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
 }
 Write-Output $resultLine

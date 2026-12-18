@@ -286,7 +286,10 @@ $script:RunDirResolved = $RunDir
 # chain, hub-load sample or venue read (a -Fetch git child of the planning step above may already have run): absent or a regular file only. One made later costs only the copy.
 # r2 (r1 pass 3 A6 sibling): the kinds are read on the bounded worker (Invoke-Bounded: what is left before the deadline, 30 s cap), so a -RunDir share that stalls here never
 # holds the run unseen; a read that did not answer is the same typed refusal (kind=unanswered), never a guess.
-$tkSec = [int][Math]::Max(1.0, [Math]::Min(30.0, [Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
+# (r2 pass 4 A7: the grant is the whole seconds LEFT before the deadline, 30 s cap, never a floor of 1 s: no room is the cap's own stop, and an answer read at or after the
+# deadline is too)
+$tkSec = [int][Math]::Min(30.0, [Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
+if ($tkSec -lt 1) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out before the chain transcript names were judged; no chain is started" }
 $tkRead = Invoke-Bounded {
     param([string]$Dir, [string[]]$Backends)
     @(foreach ($b in $Backends) {
@@ -296,6 +299,7 @@ $tkRead = Invoke-Bounded {
         if ($tk) { "path=$tp kind=$tk" }
     }) -join "`n"
 } @($RunDir, [string[]]$StandardBackends) $tkSec
+if ([DateTime]::UtcNow -ge $deadline) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out while the chain transcript names were judged; no chain is started" }
 if (-not $tkRead.ok) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names did not answer within $tkSec s: $($tkRead.error -replace '\s+', ' '); no chain is started)" }
 $tkFirst = @(([string]$tkRead.value) -split "`n" | Where-Object { $_ }) | Select-Object -First 1
 if ($tkFirst) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED $tkFirst (a chain transcript name in -RunDir is not a regular file; no chain is started)" }
@@ -363,15 +367,29 @@ function Invoke-BoundedChain([string]$Backend) {
     # directory (or a read-only file) after the preflight never costs this chain's rows, the earlier chain's rows or BASELINE_RESULT
     # r2 (r1 pass 3 A2 sibling): the name is PINNED for the write (Lock-VenueChainOutputName: opened as itself, never followed, held without delete sharing), so a link put at
     # chain-<backend>.out.txt during the chain is refused and never written through (its target keeps its bytes); a link on the way to it (a junctioned -RunDir) keeps the base write
+    # r2 pass 4 A1: a pin that is not taken is classified by the NAME's own kind (its attributes), never by its message text (which quotes the caller's path); a name still
+    # absent or a regular file (a link on the way, another handle sharing no read) keeps the base write. r2 pass 4 A5: the pin and the write run on the bounded worker
+    # (Invoke-Bounded, 30 s), so storage that stalls the copy never holds the result read below.
     $tPath = Join-Path $RunDir "chain-$Backend.out.txt"
-    $tPin = try { Lock-VenueChainOutputName -Path $tPath } catch { [pscustomobject]@{ state = 'FAILED'; reason = $_.Exception.Message; pin = $null } }
-    $tLinkOnTheWay = ($tPin.state -ceq 'REFUSED' -and $tPin.reason -like '*is reached through a link*')
-    try {
-        if ($tPin.state -ceq 'PINNED' -or $tPin.state -ceq 'NOPIN' -or $tLinkOnTheWay) { [IO.File]::WriteAllText($tPath, $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })) }
-        else { throw "the name is not a regular file it can write: $($tPin.reason)" }
+    $tText = $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })
+    $tw = Invoke-Bounded {
+        param([string]$P, [string]$Text)
+        $h = $null; $e = $null
+        $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($P), [string[]]@(), [ref]$h, [ref]$e)
+        try {
+            if ($rc -ne 0) {
+                $a = try { [IO.File]::GetAttributes($P) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
+                $k = $(if ($null -eq $a) { '' } elseif ($a -is [string]) { $a } elseif ($a -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($a -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($a -band [IO.FileAttributes]::Device) { 'device' } else { '' })
+                if ($k) { return "REFUSED path=$P kind=$k" }
+            }
+            [IO.File]::WriteAllText($P, $Text)
+            'WRITTEN'
+        } catch { "FAILED $($_.Exception.Message)" } finally { if ($h) { $h.Dispose() } }
+    } @($tPath, $tText) 30
+    if (-not $tw.ok -or [string]$tw.value -cne 'WRITTEN') {
+        $why = $(if ($tw.ok) { [string]$tw.value } else { [string]$tw.error })
+        try { [Console]::Error.WriteLine("chain transcript write failed for ${Backend}: $($why -replace '\s+', ' ')") } catch { }
     }
-    catch { try { [Console]::Error.WriteLine("chain transcript write failed for ${Backend}: $($_.Exception.Message -replace '\s+', ' ')") } catch { } }
-    finally { if ($tPin.pin) { $tPin.pin.Dispose() } }
     $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
     $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
     [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err
