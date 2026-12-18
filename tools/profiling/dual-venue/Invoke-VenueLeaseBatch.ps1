@@ -1685,7 +1685,8 @@ function Get-InputContentRefusal {
                 $eNow = [double]$script:guardBudget.clock.Elapsed.TotalSeconds
                 ($uLeft -le 0.0) -or ($eNow -gt $specEndSec) }
             # r6 pass 15 (adversary-590381e3.json A4): the native reader floors its bound to whole milliseconds and starts nothing at 0 ms, so a bound under 1 ms is spent too
-            $specSpent = { ($null -ne $script:guardBudget) -and -not ([Math]::Floor([double]$specBound * 1000.0) -ge 1.0) }
+            # (whole milliseconds >= 1 exactly when bound * 1000 >= 1; NaN compares false, so it is spent too; the guard rounds no room, r7 sol r6 B1)
+            $specSpent = { ($null -ne $script:guardBudget) -and -not (([double]$specBound * 1000.0) -ge 1.0) }
             $lateHit = $(if ($null -ne $script:guardBudget) { [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the leg spec $($g.path) had no time left of what $($script:guardBudget.what) sized for its read, or answered after that end, so no answer is taken; no leg runs on it" } })
             $noAnswerHit =[pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode) {
