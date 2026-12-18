@@ -4118,7 +4118,8 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
         the scanner may not read it as a bound script block literal. Siblings: Get-Item -Force -Force, Get-Item -Verbose -vb (one common
         switch by name and alias). The binder is probed directly (Get-BoundOperands) against the cmdlets PowerShell itself binds."""
         # r14: Get-BoundOperands reads a switch value (Test-SwitchValueConvertible) and a number value (Get-SignedNumber) through helpers.
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber"]) + (
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+                                               "Get-ArgumentBindingProblem"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('nonewscope', 'Invoke-Command -NoNewScope -NoNewScope -ScriptBlock { 7 }', 'Invoke-Command'),\n"
@@ -4345,7 +4346,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r13-p16a4-")
         # r14 (sol r13 pass 3 A6): the switch-value rule lives in Test-SwitchValueConvertible, which Get-BoundOperands calls.
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber"]) + (
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+                                               "Get-ArgumentBindingProblem"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('string', \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:'bad'\"), @('variable', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$x'),\n"
@@ -4885,7 +4887,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r15-p3a1-")
         # POSITIONAL-NUMBER (carried OPEN): a positional value is converted and validated for the slot it binds, as a named one is.
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber"]) + (
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+                                               "Get-ArgumentBindingProblem"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('pos-negative', 'Start-Sleep (- 1)'), @('pos-quoted-negative', \"Start-Sleep '-1'\"), @('pos-word', \"Start-Sleep 'x'\"),\n"
@@ -4927,9 +4930,20 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             return build
         every = ("routeNodes", "prefixSteps", "reduceVisits", "constantVisits", "prefixIndexWork", "aliasWork", "moduleNameWork",
                  "sessionChainWork", "routeChars", "literalWork", "typedStoreWork", "positionWork", "treeWalkWork")
+        # Sibling input classes (the same eager operand walks, fixed by class): nested alias-command operands (Test-RouteOperand read every
+        # string under each operand) and nested item-write operands (the variable-route census joined every string under each operand).
+        def alias_chain(run_dir, size):
+            expr = "'Get-Date'"
+            for k in range(size):
+                expr = f"(Set-Alias -Name a{k:04d} -Value {expr} -PassThru).Definition"
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (run_dir / "src.ps1").write_text(f"$null = {expr}\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
         self.assert_linear({
             "p3-a5-get-item-chain": (chain("Get-Item"), every),
             "p3-a5-get-content-chain": (chain("Get-Content"), every),
+            "p3-a5-remove-item-chain": (chain("Remove-Item"), every),
+            "p3-a5-set-alias-chain": (alias_chain, every),
         })
 
 

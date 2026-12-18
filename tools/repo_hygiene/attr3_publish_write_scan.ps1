@@ -632,12 +632,14 @@ function Test-BuiltFromLiteralsOnly($Ast) {
     # True when nothing in the expression is decided at run time: no variable (other than $true / $false / $null), no command and
     # no sub-expression holding one. Its value is fixed by the source text, so a scan that cannot read that value fails closed;
     # an operand that DOES hold a variable or a command is a run-time-built value, a declared limit of this scan.
-    foreach ($n in @($Ast.FindAll({ param($x) $script:scanCost.literalWork++; $x -is [System.Management.Automation.Language.VariableExpressionAst] -or $x -is [System.Management.Automation.Language.CommandAst] -or
-                                           $x -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $x -is [System.Management.Automation.Language.UsingExpressionAst] }, $true))) {
-        if ($n -is [System.Management.Automation.Language.VariableExpressionAst] -and @('true', 'false', 'null') -contains $n.VariablePath.UserPath.ToLowerInvariant()) { continue }
-        return $false
-    }
-    return $true
+    # r15 (sol r14 pass 3 A5): Find stops at the FIRST node that is not a literal, so an operand that holds a command (a nested
+    # `(Get-Item -LiteralPath E).FullName` chain) costs the walk down to that command, not its whole subtree; n nested item reads each
+    # re-walked every inner one (counts 36799 / 143599 / 567199 at n, 2n, 4n).
+    $hit = $Ast.Find({ param($x) $script:scanCost.literalWork++
+                       ($x -is [System.Management.Automation.Language.VariableExpressionAst] -and @('true', 'false', 'null') -notcontains $x.VariablePath.UserPath.ToLowerInvariant()) -or
+                       $x -is [System.Management.Automation.Language.CommandAst] -or $x -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+                       $x -is [System.Management.Automation.Language.UsingExpressionAst] }, $true)
+    return ($null -eq $hit)
 }
 
 $script:itemCommands = @('set-item', 'si', 'new-item', 'ni', 'clear-item', 'cli', 'remove-item', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir',
@@ -1238,11 +1240,9 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
         }
         # r14 (sol r14 pass 1 A4): a number (signed or not: -OutBuffer:(+ 2147483648L), -OutBuffer:2147483648L) is converted to the
         # parameter's type by the binder, which refuses one the type cannot hold (CannotConvertArgument): a binding problem.
-        $number = Get-SignedNumber $value
-        if ($null -ne $number -and $null -ne $parameter.ParameterType) {
-            try { [void][System.Management.Automation.LanguagePrimitives]::ConvertTo($number.value, $parameter.ParameterType, [cultureinfo]::InvariantCulture) }
-            catch { $result.problem = "-$($parameter.Name) has a value its type ($($parameter.ParameterType.Name)) cannot hold ($($value.Extent.Text))"; return $result }
-        }
+        # r15 (sol r14 pass 3 A1 = pass 2 A1): and then validated (Get-ArgumentBindingProblem), quoted constants included.
+        $valueProblem = Get-ArgumentBindingProblem $parameter $value
+        if ($valueProblem) { $result.problem = $valueProblem; return $result }
         if ($result.named.ContainsKey($parameter.Name)) { $result.problem = "-$($parameter.Name) is repeated"; return $result }
         $result.named[$parameter.Name] = $value
     }
@@ -1257,8 +1257,14 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
             if ($positional.Count -le $setSlots.Count) {
                 $setNamed = @{}
                 foreach ($k in @($result.named.Keys)) { $setNamed[$k] = $result.named[$k] }
-                for ($k = 0; $k -lt $positional.Count; $k++) { $setNamed[$setSlots[$k].Name] = $positional[$k] }
-                $fitting.Add($setNamed)
+                # r15 (POSITIONAL-NUMBER, sol r14 pass 3 A1 sibling): a positional value the slot's type or validation refuses means the
+                # binder cannot choose this set.
+                $slotsBind = $true
+                for ($k = 0; $k -lt $positional.Count; $k++) {
+                    if (Get-ArgumentBindingProblem $setSlots[$k] $positional[$k]) { $slotsBind = $false; break }
+                    $setNamed[$setSlots[$k].Name] = $positional[$k]
+                }
+                if ($slotsBind) { $fitting.Add($setNamed) }
             }
         }
     }
@@ -1270,8 +1276,45 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
     if ($null -eq $chosen) { $result.problem = "no parameter set of $Cmdlet holds every parameter it names"; return $result }
     $slots = @($chosen.Parameters | Where-Object { $_.Position -ge 0 -and -not $result.named.ContainsKey($_.Name) } | Sort-Object Position)
     if ($positional.Count -gt $slots.Count) { $result.problem = "it passes more positional values than $Cmdlet takes"; return $result }
-    for ($k = 0; $k -lt $positional.Count; $k++) { $result.named[$slots[$k].Name] = $positional[$k] }
+    for ($k = 0; $k -lt $positional.Count; $k++) {
+        # r15 (POSITIONAL-NUMBER): a positional value is converted and validated for its slot, as a named one is.
+        $slotProblem = Get-ArgumentBindingProblem $slots[$k] $positional[$k]
+        if ($slotProblem) { $result.problem = $slotProblem; return $result }
+        $result.named[$slots[$k].Name] = $positional[$k]
+    }
     return $result
+}
+
+function Get-ArgumentBindingProblem($Parameter, $Value) {
+    # r15 (sol r14 pass 3 A1 = pass 2 A1): '' when the binder accepts the constant $Value for $Parameter, otherwise the reason. The binder
+    # converts a value to the parameter's type and then runs the parameter's validation attributes (OutBuffer is [ValidateRange(0,
+    # 2147483647)], so -OutBuffer:(- 1) converts to an Int32 and is still refused). Read for a number under any signs and parentheses
+    # (Get-SignedNumber) and for a quoted constant ('-1', '2147483648', 'x'); any other value is not read here (''). The parameter's
+    # argument transformations run first, in order, as the binder runs them (a transformation that throws is a binding problem).
+    if ($null -eq $Parameter -or $null -eq $Parameter.ParameterType -or $null -eq $Value) { return '' }
+    $number = Get-SignedNumber $Value
+    $node = Get-GroupedOperand $Value
+    $raw = $null
+    if ($null -ne $number) { $raw = $number.value }
+    elseif ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $raw = [string]$node.Value }
+    else { return '' }
+    $label = "-$($Parameter.Name) has a value"
+    $attributes = @($Parameter.Attributes)
+    foreach ($transform in @($attributes | Where-Object { $_ -is [System.Management.Automation.ArgumentTransformationAttribute] })) {
+        try { $raw = $transform.Transform($ExecutionContext, $raw) }
+        catch { return "$label its argument transformation refuses ($($Value.Extent.Text))" }
+    }
+    $converted = $null
+    try { $converted = [System.Management.Automation.LanguagePrimitives]::ConvertTo($raw, $Parameter.ParameterType, [cultureinfo]::InvariantCulture) }
+    catch { return "$label its type ($($Parameter.ParameterType.Name)) cannot hold ($($Value.Extent.Text))" }
+    $validators = [System.Collections.ObjectModel.Collection[Attribute]]::new()
+    foreach ($attribute in $attributes) { if ($attribute -is [System.Management.Automation.ValidateArgumentsAttribute]) { $validators.Add($attribute) } }
+    if ($validators.Count -eq 0) { return '' }
+    # A PSVariable runs its validation attributes on the value it is created with (and on every later one), as the binder runs the
+    # parameter's; the constructor throws when one refuses it.
+    try { [void][System.Management.Automation.PSVariable]::new('attr3BindingProbe', $converted, [System.Management.Automation.ScopedItemOptions]::None, $validators) }
+    catch { return "$label its validation refuses ($($Value.Extent.Text))" }
+    return ''
 }
 
 function Get-SingleConstant($Ast) {
@@ -1289,13 +1332,83 @@ function Test-RouteOperand($Ast, [string]$Pattern, [string]$Fragment) {
     foreach ($operand in @(Expand-Operands $Ast)) {
         $constant = Get-ConstantString $operand
         if ($null -ne $constant) { if ($constant -match $Pattern) { return $true }; continue }
-        foreach ($s in @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $x -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true))) {
-            if (([string]$s.Value) -match $Pattern) { return $true }
+        # r15 (sol r14 pass 3 A5 siblings :1292, :1295): whether a string inside the operand matches is read from the tree's index of the
+        # nodes that hold such a string (Test-SubtreeHoldsMatchingString, one walk per tree and pattern), not by walking the operand, so
+        # nested operands are not re-walked per command; the fragments are read only from an operand built from literals (no command
+        # inside it, so no other command's operand overlaps it).
+        if (Test-SubtreeHoldsMatchingString $operand $Pattern) { return $true }
+        if (Test-BuiltFromLiteralsOnly $operand) {
+            $fragments = -join @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
+            if ($fragments -match "(?i)$Fragment") { return $true }
         }
-        $fragments = -join @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
-        if ((Test-BuiltFromLiteralsOnly $operand) -and $fragments -match "(?i)$Fragment") { return $true }
     }
     return $false
+}
+
+$script:matchingStringHolders = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:variableFragmentIndex = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Join-VariableFragmentSummary($Left, $Right) {
+    # The summary of the text of $Left followed by $Right: whether it holds 'variable' (any case), and its first and last 7 characters
+    # (a match across the seam needs at most 7 characters from each side).
+    $seam = $Left.tail + $Right.head
+    $head = if ($Left.head.Length -ge 7) { $Left.head } else { $joined = $Left.head + $Right.head; $joined.Substring(0, [Math]::Min(7, $joined.Length)) }
+    $tail = if ($Right.tail.Length -ge 7) { $Right.tail } else { $seam.Substring([Math]::Max(0, $seam.Length - 7)) }
+    return @{ hit = ($Left.hit -or $Right.hit -or $seam -match '(?i)variable'); head = $head; tail = $tail }
+}
+
+function Test-FragmentsSpellVariable($Ast) {
+    # r15 (sol r14 pass 3 A5 sibling): true when the string constants under $Ast, joined in tree order, hold 'variable'. The summaries of
+    # every node of $Ast's tree are built once, children before parents (the reverse of FindAll's pre-order), from the tree's child index
+    # (Get-AstChildren), so each node is summarized once however many operands ask.
+    $top = Get-TreeTop $Ast
+    $index = $null
+    if (-not $script:variableFragmentIndex.TryGetValue($top, [ref]$index)) {
+        $index = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        $order = @($top.FindAll({ param($x) $true }, $true))
+        for ($k = $order.Count - 1; $k -ge 0; $k--) {
+            $node = $order[$k]
+            $script:scanCost.literalWork++
+            if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $text = [string]$node.Value
+                $summary = @{ hit = ($text -match '(?i)variable'); head = $text.Substring(0, [Math]::Min(7, $text.Length)); tail = $text.Substring([Math]::Max(0, $text.Length - 7)) }
+            }
+            else {
+                $summary = @{ hit = $false; head = ''; tail = '' }
+                foreach ($child in (Get-AstChildren $node)) {
+                    $part = $null
+                    if ($index.TryGetValue($child, [ref]$part)) { $summary = Join-VariableFragmentSummary $summary $part }
+                }
+            }
+            $index[$node] = $summary
+        }
+        $script:variableFragmentIndex[$top] = $index
+    }
+    $found = $null
+    if (-not $index.TryGetValue($Ast, [ref]$found)) { return $false }
+    return [bool]$found.hit
+}
+
+function Test-SubtreeHoldsMatchingString($Ast, [string]$Pattern) {
+    # r15 (sol r14 pass 3 A5 sibling): true when $Ast, or any node under it, is a string (constant or expandable) whose value matches $Pattern.
+    # Per tree top and pattern, every matching string marks itself and its ancestors once (a walk stops at a node already marked), so the
+    # index costs one walk of the tree plus one mark per node, and each question is one set lookup.
+    $top = Get-TreeTop $Ast
+    $byPattern = $null
+    if (-not $script:matchingStringHolders.TryGetValue($top, [ref]$byPattern)) {
+        $byPattern = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        $script:matchingStringHolders[$top] = $byPattern
+    }
+    $holders = $null
+    if (-not $byPattern.TryGetValue($Pattern, [ref]$holders)) {
+        $holders = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        foreach ($s in @($top.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $x -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true))) {
+            if (([string]$s.Value) -notmatch $Pattern) { continue }
+            for ($node = $s; $null -ne $node -and $holders.Add($node); $node = $node.Parent) { $script:scanCost.literalWork++ }
+        }
+        $byPattern[$Pattern] = $holders
+    }
+    return $holders.Contains($Ast)
 }
 
 function Get-RouteLeafName([string]$Value, [string]$Pattern) {
@@ -2055,8 +2168,12 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
                             $unreadable = $true
                             # Fixed by the source text but unreadable here: it fails closed when its literal fragments, put together, can
                             # spell the drive or the variable's name ('vari' + 'able:x', ('PSScript', 'Root') -join '').
-                            $fragments = -join @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
-                            if ((Test-BuiltFromLiteralsOnly $operand) -and ($fragments -match '(?i)variable' -or $fragments.IndexOf($Name, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $fixedButUnread = $true }
+                            # r15 (sol r14 pass 3 A5 sibling :2058): the fragments are read only from an operand built from literals, which holds
+                            # no command, so a nested operand chain is not re-walked per command.
+                            if (Test-BuiltFromLiteralsOnly $operand) {
+                                $fragments = -join @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
+                                if ($fragments -match '(?i)variable' -or $fragments.IndexOf($Name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $fixedButUnread = $true }
+                            }
                             continue
                         }
                         if ($constant -match $script:variableRoute) { $routed = $true }
@@ -2203,6 +2320,10 @@ function Get-NamedBlockFunctionDefinitions($Top) {
     $index = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($definition in @($Top.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Parent -is [System.Management.Automation.Language.NamedBlockAst] }, $true))) {
         $script:scanCost.treeWalkWork++
+        # r15 (sol r14 pass 3 A2): a `function private:X` is visible only in the scope that defines it, so a call in a nested function (or
+        # script block) runs the session command X instead. Visibility is not proven from the text here, so a private definition is never
+        # an S2 recipient (fail closed, also for a call in its own scope).
+        if ($definition.Name -match '^(?i)private:') { continue }
         $key = Get-BareCommandName $definition.Name
         if (-not $index.ContainsKey($key)) { $index[$key] = [System.Collections.Generic.List[object]]::new() }
         $index[$key].Add($definition)
@@ -2987,7 +3108,10 @@ function Get-RouteCandidates($Root) {
                     foreach ($operand in @(Expand-Operands $operandRoot)) {
                         $constant = Get-ConstantString $operand
                         if ($null -ne $constant -and $constant -match $script:variableRoute) { $candidate = $true; break }
-                        if ($isItem -and $null -eq $constant -and (-join @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })) -match '(?i)variable') { $candidate = $true; break }
+                        # r15 (sol r14 pass 3 A5 sibling): the same answer as joining every string constant under the operand and matching
+                        # 'variable', read from the tree's bottom-up fragment index (Test-FragmentsSpellVariable), so nested item commands do not
+                        # each re-walk the operands inside them.
+                        if ($isItem -and $null -eq $constant -and (Test-FragmentsSpellVariable $operand)) { $candidate = $true; break }
                     }
                     if ($candidate) { break }
                 }
@@ -4999,6 +5123,29 @@ function Get-SpliceCallSites([string]$Path) {
         if ($commandName.Substring($commandName.LastIndexOf('\') + 1) -ieq 'Get-AttrCudaEmbeddedFunctionSource') { return $true }
         return (@(Get-ResolvedCommandNames $n) -contains 'get-attrcudaembeddedfunctionsource')
     }, $true)
+    # r15 (sol r14 pass 3 A6, blocker): a call by `&` or `.` whose command name has no literal value never reached the list above, so a file
+    # whose only extractor call is `& (('Get-AttrCuda','EmbeddedFunctionSource') -join '') -Name 'Probe'` had no call site and no finding.
+    # Such a call is a finding when its name reduces to a string that runs the extractor (`$c = 'Get-AttrCuda' + '...'; & $c`, through the
+    # file's aliases and -Prefix values), when that string's -Prefix peel is unreadable, or when the name is built only from literals the
+    # scan cannot read (it may spell the extractor). A name that holds a run-time value (a parameter, a command result) is the declared limit.
+    foreach ($unnamed in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown -and
+                                                    $n.CommandElements.Count -gt 0 -and $null -eq (Get-LiteralCommandName $n) }, $true))) {
+        $element = $unnamed.CommandElements[0]
+        $reducedName = Get-VerifiedReduction $element (Get-TreeTop $unnamed)
+        $why = ''
+        if ($null -ne $reducedName -and $reducedName.kind -eq 'string') {
+            $script:prefixPeelOverflow = $false
+            $runsAs = @(Resolve-NameThroughContext $unnamed $reducedName.value)
+            $bareReduced = $reducedName.value.Substring($reducedName.value.LastIndexOf('\') + 1)
+            if ($script:prefixPeelOverflow) { $script:prefixPeelOverflow = $false; $why = "its command name ($($reducedName.value)) is one the -Prefix values peel into more than $($script:prefixPeelLimit) names" }
+            elseif ($bareReduced -ieq 'Get-AttrCudaEmbeddedFunctionSource' -or $runsAs -contains 'get-attrcudaembeddedfunctionsource') { $why = "its command name is built at run time ($($reducedName.value)) and runs the extractor" }
+        }
+        elseif ($null -eq $reducedName -and (Test-BuiltFromLiteralsOnly $element)) { $why = 'its command name is built from literals the scan cannot read, so it may be the extractor' }
+        if (-not $why) { continue }
+        $unnamedText = ($unnamed.Extent.Text -replace '\s+', ' ')
+        if ($unnamedText.Length -gt 160) { $unnamedText = $unnamedText.Substring(0, 160) }
+        Add-SpliceFinding $source $unnamed.Extent.StartLineNumber '' $unnamedText "a call the scan cannot read by name may be an extractor call: $why, so the module and the bodies it reads cannot be bound" 'unproven-binding'
+    }
     foreach ($call in $extractorCalls) {
         $text = ($call.Extent.Text -replace '\s+', ' ')
         if ($text.Length -gt 160) { $text = $text.Substring(0, 160) }
