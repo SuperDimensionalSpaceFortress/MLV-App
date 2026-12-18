@@ -8960,6 +8960,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   ". ([scriptblock]::Create($f.Extent.Text.Replace($anchor, 'lateAfterUtc = [DateTime]::UtcNow.AddDays(-1)')))\n"
                   "$w = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-ClaimReleaseWording' }, $true); if ($w) { . ([scriptblock]::Create($w.Extent.Text)) }\n"
                   "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetryRequest*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  # r3 (adversary-bfb454a9.json A1, A4): and the joint clock sample Invoke-ClaimRetryRequest reads both its ends through ($script:ClaimRetryClockPair, its skew and tries)
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetryClock*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
                   "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
                   f"$here = '{psq(stub)}'\n"
                   "$r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(30)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
