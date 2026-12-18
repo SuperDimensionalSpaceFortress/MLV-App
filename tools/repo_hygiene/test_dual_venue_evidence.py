@@ -7228,7 +7228,8 @@ exit 0
 
     # The lease batch, -LegSet: a COPY of the batch whose planner call is followed by the fixture's swap (the race the preflight must survive), and whose plan stage ends
     # the run by printing the hash each leg child would be bound to (the leg's -ExpectSpecSha256: SpecBudgetSha256), so no claim, lease or venue is involved.
-    BATCH_PLAN_ANCHOR = '    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { \'\' }) } catch { Stop-Usage $_.Exception.Message }\n'
+    BATCH_PLAN_ANCHOR = ('    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { \'\' }) -NotAfterUtc $deadline } catch { Stop-Usage $_.Exception.Message }'
+                         "   # (r6 pass 10 A5: the planner's reads stop at -DeadlineUtc)\n")
     BATCH_SWAP = ("    if ($env:DVT_SWAP_TO) { if ($env:DVT_SWAP_MODE -eq 'touch') { [IO.File]::SetLastWriteTimeUtc($env:DVT_SWAP_TO, [DateTime]::UtcNow.AddMinutes(7)) } "
                   "else { [IO.File]::Copy($env:DVT_SWAP_FROM, $env:DVT_SWAP_TO, $true) } }   # TEST FIXTURE: the bytes change after the planner read them\n")
     BATCH_STOP_ANCHOR = "# r11 (sol r10 blocker 2): every generated output name is checked HERE"
@@ -7277,9 +7278,10 @@ exit 0
     BATCH_DUP_PLAN = ("    if ($env:DVT_DUP_TWIN) { $w = @($sp.plan | Where-Object { [IO.Path]::GetFileName([string]$_.specPath) -ceq 'm16-1457-native-windowed-s1.json' })[0]; "
                       "$e1 = $w.PSObject.Copy(); $e1.seq = 1; $e2 = $w.PSObject.Copy(); $e2.seq = 2; "
                       "$e2.specSha256 = (Get-FileHash -LiteralPath $env:DVT_DUP_TWIN -Algorithm SHA256).Hash.ToLowerInvariant(); $sp = [pscustomobject]@{ plan = @($e1, $e2) } }   # TEST FIXTURE\n")
-    BATCH_LOOP_ANCHOR = "    foreach ($e in $sp.plan) {\n        $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath)"
+    # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6: the loop's first line records the planner's judged file identity, Add-JudgedInputId; the swap still lands before every preflight read)
+    BATCH_LOOP_ANCHOR = "    foreach ($e in $sp.plan) {\n        Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)"
     BATCH_LOOP_SWAP = ("    foreach ($e in $sp.plan) {\n        if ($env:DVT_DUP_TWIN -and $e.seq -eq 2) { [IO.File]::Copy($env:DVT_DUP_TWIN, [string]$e.specPath, $true) }   # TEST FIXTURE\n"
-                       "        $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath)")
+                       "        Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)")
 
     def test_planned_hash_bind_r2_a1_batch_a_path_named_twice_whose_bytes_change_between_its_preflights_is_refused_before_any_claim(self) -> None:
         dv = self.mutated_runner([("Invoke-VenueLeaseBatch.ps1", self.BATCH_PLAN_ANCHOR, self.BATCH_PLAN_ANCHOR + self.BATCH_DUP_PLAN),
