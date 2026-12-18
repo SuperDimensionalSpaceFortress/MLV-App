@@ -4841,9 +4841,10 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                 else:
                     counts.append(total - empty)
         print(f"SCALING r14c-a5-global-census-receivers: counts at n, 2n, 4n = {counts}")
-        self.assertGreater(counts[0], 0, counts)
-        self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, counts)
-        self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, counts)
+        # The fix answers every receiver from the tree's cached prefix problem with no node walk at all (counts may be 0), so the pin is an
+        # absolute linear bound: at most 8 route-node visits per receiver at each size (the RED counts were 39300 / 153600 / 607200).
+        for size, count in zip((ENGINE_COUNT_N, 2 * ENGINE_COUNT_N, 4 * ENGINE_COUNT_N), counts):
+            self.assertLessEqual(count, 8 * size, counts)
 
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):

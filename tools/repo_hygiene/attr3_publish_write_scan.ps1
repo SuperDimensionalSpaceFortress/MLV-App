@@ -2008,6 +2008,11 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
     # r10 (sol r9, catalogue S-06): an alias the source defines and the scan cannot resolve may run any command, so it may bind $Name.
     $aliasContext = Get-AliasContext $Root
     if ($aliasContext.problem) { return "an alias the scan cannot resolve ($($aliasContext.problem)), which may run a command that binds $Name" }
+    # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 E5: an Import-Module whose -Prefix the scan cannot read may rename any command into a variable cmdlet.
+    # r14 (sol r14 pass 2 A5): read FIRST (once per tree, cached), like the alias problem: it answers every name, so a tree whose census is
+    # global for it no longer walks every node for each of n names before reaching it.
+    $earlyPrefixes = Get-CommandPrefixes $Root
+    if ($earlyPrefixes.problem) { return "an Import-Module that $($earlyPrefixes.problem) may rename a command into one that binds $Name" }
     $commandNodes = if ($null -ne $Nodes) { @($Nodes | Where-Object { $_ -is [System.Management.Automation.Language.CommandAst] }) } else { @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)) }
     # r14 (sol r14 pass 1 A2): the name patterns this proof compares, counted across ALL its nodes: past $script:routeInfixLimit the route
     # is unreadable (fail closed), so a direct proof (root, defaults) over 65 one-pattern commands is bounded as the engine census is.
@@ -2094,9 +2099,6 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             $patternCount = 0
             foreach ($argument in $nameArguments) { $patternCount += @(Expand-Operands $argument).Count }
             if ($patternCount -gt $script:routeInfixLimit) { return "$commandName with more than $($script:routeInfixLimit) name patterns (it may reach $Name)" }
-            # r14 (sol r14 pass 1 A2): and across commands: past the cap in all, the route is unreadable (fail closed).
-            $compared += $patternCount
-            if ($compared -gt $script:routeInfixLimit) { return "more than $($script:routeInfixLimit) variable name patterns (they may reach $Name)" }
             foreach ($argument in $nameArguments) {
                 foreach ($operand in @(Expand-Operands $argument)) {
                     # r13 pass 1 A4: each name pattern compared is charged, not only the command that lists it.
@@ -2104,6 +2106,14 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
                     $constant = Get-ConstantString $operand
                     if ($null -eq $constant) { return "$commandName with a variable name the scan cannot read as a string constant" }
                     $bare = $constant -replace '^[A-Za-z]+:', ''
+                    # r14 (sol r14 pass 1 A2): and across commands, past the cap in all the route is unreadable (fail closed). Counted as
+                    # the census buckets count for this name (Test-PatternMayReachName): a pattern the census cannot file, or a filed one
+                    # whose head, tail or infix run $Name has; an exact name is never counted (regress-8058cc50 p5a2: n exact
+                    # `Set-Variable -Name unrelated<i>` made the root and defaults proofs fail closed).
+                    if (Test-PatternMayReachName $bare $Name) {
+                        $compared++
+                        if ($compared -gt $script:routeInfixLimit) { return "more than $($script:routeInfixLimit) variable name patterns (they may reach $Name)" }
+                    }
                     if (Test-NameMatchesPattern $Name $bare) { return "$commandName naming $Name" }
                 }
             }
@@ -2143,9 +2153,6 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             if ($n.TypeName.FullName -match '(?i)(^|\.)(psvariable|SessionState|SessionStateProxy|PSVariableIntrinsics)$') { return "the session-state API ([$($n.TypeName.FullName)])" }
         }
     }
-    # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 E5: an Import-Module whose -Prefix the scan cannot read may rename any command into a variable cmdlet.
-    $prefixes = Get-CommandPrefixes $Root
-    if ($prefixes.problem) { return "an Import-Module that $($prefixes.problem) may rename a command into one that binds $Name" }
     # E3: an engine value that escapes its containment anywhere in this tree is a route this scan cannot follow (checked last, so every
     # route above keeps its own reason).
     if (-not $SkipEscape) {
@@ -2859,6 +2866,18 @@ function Get-OtherBindingIndex($Root) {
     }
     $script:otherBindingIndexes[$Root] = $index
     return $index
+}
+
+function Test-PatternMayReachName([string]$Pattern, [string]$Name) {
+    # r14 (sol r14 pass 1 A2): true when the census would make $Name read $Pattern (Get-RoutePatternFiling): it cannot be filed (general),
+    # or it is filed under a head $Name starts with, a tail $Name ends with, or an infix run $Name contains (a superset of the one key the
+    # census picks). An exact name is false: the census files it under that name and the per-name cap never counts it.
+    $filing = Get-RoutePatternFiling $Pattern
+    if ($null -eq $filing) { return $true }
+    if ($filing.ContainsKey('exact') -or $filing.ContainsKey('wide')) { return $false }
+    if ($filing.ContainsKey('infix')) { return (@($filing.infix | Where-Object { $Name.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) }
+    return (($null -ne $filing.prefix -and $Name.StartsWith($filing.prefix, [StringComparison]::OrdinalIgnoreCase)) -or
+            ($null -ne $filing.suffix -and $Name.EndsWith($filing.suffix, [StringComparison]::OrdinalIgnoreCase)))
 }
 
 function Get-RoutePatternFiling([string]$Tail) {
@@ -3917,8 +3936,14 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
                     $inertTail = @($next.CommandElements | Select-Object -Skip 1 | Where-Object {
                         if ($_ -is [System.Management.Automation.Language.CommandParameterAst]) {
                             (Test-VariableParameterElement $next $_ @()) -or ($null -ne $_.Argument -and $null -eq (Get-ConstantString $_.Argument) -and
-                                                                             -not ($outNullBound.switchElements.Contains($_) -and (Test-SwitchValueConvertible $_.Argument)))
-                        } else { $null -eq (Get-ConstantString $_) } }).Count -eq 0
+                                                                             -not ($outNullBound.switchElements.Contains($_) -and (Test-SwitchValueConvertible $_.Argument)) -and
+                                                                             $null -eq (Get-SignedNumber $_.Argument))
+                        } else { $null -eq (Get-ConstantString $_) -and $null -eq (Get-SignedNumber $_) } }).Count -eq 0
+                    # r14 (sol r14 pass 2 A2): a number on a VALUE parameter (`-OutBuffer:(+ 1)`, `-ob:(+ 1)`, `-OutBuffer (+ 1)`) is inert too:
+                    # Get-BoundOperands has already converted it to the parameter's type (a value the type cannot hold is a binding problem).
+                    # r14 (sol r14 pass 2 A3): an Out-Null given -InputObject (named, or bound by position) has no parameter left for the
+                    # pipeline value (InputObjectNotBound), so it receives and discards nothing: no discard.
+                    if ($outNullBound.named.ContainsKey('InputObject')) { $inertTail = $false }
                 }
                 if ($i + 1 -eq $elements.Count - 1 -and $next -is [System.Management.Automation.Language.CommandAst] -and $inertTail -and
                     $next.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown -and (Test-StockOutNull $next $Root)) { return '' }
@@ -4507,13 +4532,14 @@ function ConvertFrom-DevicePathSpelling([string]$Full) {
 
 function ConvertFrom-LoopbackAdminShare([string]$Full) {
     # r14 (sol r13 pass 2 A5): the drive spelling of a path on THIS host's administrative share of a drive ('\\localhost\C$\x',
-    # '\\127.0.0.1\c$\x', '\\<this computer's name>\C$\x' are 'C:\x': the share X$ is the root of drive X), or $Full itself otherwise.
+    # '\\127.0.0.1\c$\x' are 'C:\x': the share X$ is the root of drive X), or $Full itself otherwise.
     # Any other server (another host, an address or name the scan does not know as this host) keeps its UNC spelling: two spellings of
     # one file the scan cannot prove one stay two modules (refused, never merged).
     if ($Full -notmatch '^\\\\([^\\]+)\\([A-Za-z])\$(\\.*)?$') { return $Full }
     $server = $Matches[1]; $drive = $Matches[2].ToUpperInvariant(); $rest = $Matches[3]
+    # r14 (sol r14 pass 3 A4): never $env:COMPUTERNAME: an environment variable a caller can set to a peer's name, whose C$ share is the
+    # PEER's drive. Only the loopback names map.
     $loopback = @('localhost', '127.0.0.1')
-    if (-not [string]::IsNullOrEmpty($env:COMPUTERNAME)) { $loopback += $env:COMPUTERNAME }
     if (@($loopback | Where-Object { [string]::Equals($_, $server, [StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) { return $Full }
     return ($drive + ':' + $(if ([string]::IsNullOrEmpty($rest)) { '\' } else { $rest }))
 }
