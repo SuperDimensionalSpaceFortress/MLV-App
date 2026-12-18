@@ -1679,20 +1679,23 @@ function Get-InputContentRefusal {
             $specEndSec = $(if ($null -ne $script:guardBudget) { [double]$specSizedSec + [double]$specBound } else { [double]::PositiveInfinity })
             if ($null -ne $script:guardBudget) { $specBound = [double]$specBound - ([double]$script:guardBudget.clock.Elapsed.TotalSeconds - $specSizedSec) }
             $specLate = { ($null -ne $script:guardBudget) -and (([double]$script:guardBudget.clock.Elapsed.TotalSeconds -gt $specEndSec) -or ($null -ne $contentEndUtc -and [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds -le 0.0)) }
-            $lateHit = $(if ($null -ne $script:guardBudget) { [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the leg spec $($g.path) answered after the end $($script:guardBudget.what) sized for its read, so the answer is not taken; no leg runs on it" } })
+            $lateHit = $(if ($null -ne $script:guardBudget) { [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the leg spec $($g.path) had no time left of what $($script:guardBudget.what) sized for its read, or answered after that end, so no answer is taken; no leg runs on it" } })
             $noAnswerHit =[pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
                 # changed in the wait into one the leg would throw on is LEG_SPEC_INVALID (or BAD_BACKEND) as on master; only a spec that is still runnable but is not the judged bytes
                 # is SPEC_CHANGED_AFTER_PREFLIGHT. Both come from ONE bounded read (Get-LegSpecRefusal answers '' with the sha256 of the bytes it judged), so no second read can differ.
                 $sr = @(Get-LegSpecRefusal $g.path $g.backend $specBound)
-                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { return $noAnswerHit }
+                # r6 pass 14 (adversary-c70bb815.json A4): a bound spent before the read (at or under 0) starts nothing (the native reader answers TIMEOUT before any task), so it
+                # is the typed no-room refusal, never a read given up on with its location unknown
+                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { if ($null -ne $script:guardBudget -and [double]$specBound -le 0.0) { return $lateHit }; return $noAnswerHit }
                 if (& $specLate) { return $lateHit }   # r6 A2: an answer after the sized end is not taken, whatever it says
                 if ($sr[0]) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$sr[0]; why = [string]$sr[1] } }
                 if ($g.specSha256 -and [string]$sr[2] -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $($sr[2]), judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
             } elseif ($g.specSha256) {
                 $specRead = Read-SpecBytesWithin $g.path $specBound
-                if ($specRead.state -ceq 'TIMEOUT') { return $noAnswerHit }
+                # r6 pass 14 A4: a spent bound started nothing: no room (skipped at the open guard, as below), never a read given up on
+                if ($specRead.state -ceq 'TIMEOUT') { if ($null -ne $script:guardBudget -and [double]$specBound -le 0.0) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }; return $noAnswerHit }
                 # r6 A2: an answer after the sized end is not taken; at the open guard the scalar form skips it as it skips a read it had no room for (the leg's own
                 # -ExpectSpecSha256 still binds the bytes it runs)
                 if (& $specLate) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }
@@ -1746,7 +1749,8 @@ function Get-InputContentRefusal {
             $noRoomHash = (-not $gaveUp) -and [bool]$st.artifactsUnhashed -and ($share - $shareClock.Elapsed.TotalSeconds) -lt $script:GuardReadMinSec
             # r6 (adversary-72ee3e2d.json A1): VenueChain bounds the manifest read and the hash on the guard's stopwatch only, so a wall clock stepped past the budget's UTC content
             # end after the sizing still returned an answer, and it was taken. An answer the guard holds once that end has passed is not taken (the typed no-room refusal)
-            if (-not $gaveUp -and $null -ne $contentEndUtc -and [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds -le 0.0) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the staged build for $short answered after the end of $($script:guardBudget.what), so the answer is not taken; no leg runs on it" } }
+            # r6 pass 14 (adversary-c70bb815.json A2): and one held after the share's STOPWATCH end ($shareEndSec), which VenueChain checks inside the call, not at its return
+            if (-not $gaveUp -and $null -ne $script:guardBudget -and (([double]$script:guardBudget.clock.Elapsed.TotalSeconds -gt [double]$shareEndSec) -or ($null -ne $contentEndUtc -and [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds -le 0.0))) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the staged build for $short answered after the end of $($script:guardBudget.what), so the answer is not taken; no leg runs on it" } }
             if ($st.state -ceq 'UNREACHABLE') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; locationUnknown = $gaveUp; noAnswer = $gaveUp; noRoom = $noRoomHash; readAbandoned = $gaveUp; why = "the staged build manifest for $short could not be read after the claim wait (or the open) within $within at $($st.path): $($st.error -replace '\s+', ' '); its digest cannot be re-validated, so no leg runs on it$(if ($gaveUp) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })" } }
             if ($st.state -cne 'STAGED' -and $st.state -cne 'NOT_STAGED') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; why = "the staged build manifest for $short read as '$($st.state)' after the claim wait; only STAGED with the validated digest opens a lease" } }
             if ($st.state -ceq 'NOT_STAGED') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'BUILD_NOT_STAGED'; why = "no staged build manifest for $short at $($st.path) any more; the runner stages and builds nothing" } }
