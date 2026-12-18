@@ -40,8 +40,9 @@ _WAIT_ALL_WITHOUT_TIMEOUT = re.compile(r"\]::Wait(?:All|Any)\(\s*[^,()]*(?:\([^(
 # r3 (adversary r2 A5): Wait(<a CancellationToken>) waits until the token is cancelled, which a run body never does.
 _TOKEN_ONLY_WAIT = re.compile(r"\.Wait(?:One)?\(\s*\[[^\]]*CancellationToken\][^,()]*\)", re.I)
 # r3: EndInvoke blocks until the invocation ends; it is bounded only after its own handle's WaitOne(<bound>) on the same line.
+# r7 (adversary r6 f6328e0a A4): "its own" is checked: EndInvoke($x) needs `$x.AsyncWaitHandle.WaitOne(...)) {` before it.
 _END_INVOKE = re.compile(r"\.EndInvoke\(", re.I)
-_BOUNDED_END_INVOKE = re.compile(r"\.AsyncWaitHandle\.WaitOne\(\$[A-Za-z_][A-Za-z0-9_]*\)\) \{.*\.EndInvoke\(", re.I)
+_END_INVOKE_OF = re.compile(r"\.EndInvoke\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\)", re.I)
 _GET_RESULT = re.compile(r"\.GetAwaiter\(\s*\)\.GetResult\(", re.I)
 _SYNC_STREAM_READ = re.compile(r"\.Standard(?:Output|Error)\.ReadToEnd(?:Async)?\(", re.I)
 # Adversary r2 pass 1 A7: an infinite timeout (-1, [Timeout]::Infinite) is no bound, and a wait whose arguments start on a later
@@ -51,20 +52,182 @@ _SPLIT_WAIT = re.compile(r"(?:\.|::)(?:WaitForExit|Wait|WaitAll|WaitAny|WaitOne)
 _KILL = re.compile(r"\.Kill\(", re.I)
 _EMPTY_CATCH = re.compile(r"\bcatch\s*(?:\[[^\]]*\]\s*)*\{\s*\}", re.I)
 # One line: `try { <x>.Kill($true) } catch { $<v> = "...$($_.Exception..." }`: the catch keeps the exception's text.
-_RECORDED_KILL = re.compile(r"try \{ \$[A-Za-z_][A-Za-z0-9_.]*\.Kill\(\$true\) \} catch \{ \$[A-Za-z_]+ \+?= \"[^\"]*\$\(\$_\.Exception\b")
+# r7 (adversary r6 f6328e0a A4): and <v> must be written out (Write-Host/-Output/-Warning/-Error or throw) in the same body.
+_RECORDED_KILL = re.compile(r"try \{ \$[A-Za-z_][A-Za-z0-9_.]*\.Kill\(\$true\) \} catch \{ \$([A-Za-z_]+) \+?= \"[^\"]*\$\(\$_\.Exception\b")
+
+# r7 (adversary r6 pass 0bf8e662 A4, f6328e0a A4, 689cc463 A5): the guard looked for spellings of -1, and -0x1, (- (1)),
+# 0xFFFFFFFF, [int]::Parse('-1') and a variable holding -1 got through. A wait's timeout is now admitted only in a shape whose
+# value cannot be negative, and everything else is refused:
+# - a decimal literal (no sign, no hex: 0xFFFFFFFF is -1 to PowerShell);
+# - `[int][Math]::Max(<decimal>, ...)` or `[Math]::Max(<decimal>, ...)`;
+# - `[int]($X - $Y)` right after `$Y -le $X -and` (or -lt) on the same line, with $Y only ever assigned an [int]/[long] cast
+#   (a string $Y compares as text) and $X itself admitted;
+# - `$name`, where $name is a parameter with a [ValidateRange(<decimal>, <decimal>)] (PowerShell enforces it on every
+#   assignment), a runspace parameter whose positional AddParameters value is admitted, or a variable whose every assignment
+#   in the body is a plain `=` of an admitted value (no compound assignment, ++/--, foreach, [ref], *-Variable or list target).
+_WAIT_CALL = re.compile(r"(?:\.|::)(WaitForExit|Wait|WaitAll|WaitAny|WaitOne)\(", re.I)
+_DECIMAL = re.compile(r"[0-9]+")
+_VARIABLE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+_GUARDED_DIFFERENCE = re.compile(r"\[int\]\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+-\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*\)", re.I)
+_MAX_WITH_DECIMAL_FLOOR = re.compile(r"(?:\[int\])?\[Math\]::Max\(", re.I)
+_RANGE_FLOOR = re.compile(r"\[ValidateRange\(\s*[0-9]+\s*,\s*[0-9]+\s*\)\]", re.I)
+_PARAM_BLOCK = re.compile(r"(?<![\w-])param\s*\(", re.I)
+_ADD_SCRIPT_OPEN = re.compile(r"\.AddScript\(\s*\{\s*$", re.I)
+_ADD_PARAMETERS = re.compile(r"\.AddParameters\(\s*@\(", re.I)
+_CAST_INTEGER = re.compile(r"\[(?:int|long)\]", re.I)
+_UNREAD_TIMEOUT = "a timeout that is not read as a bound (a decimal, a range-checked parameter or a checked variable)"
 
 RUNNER_START = "function Start-BoundedPipelineChild {"
 RUNNER_WAIT = "function Wait-BoundedPipelineChild {"
+
+
+def _closing(text: str, open_index: int) -> int | None:
+    """Index of the bracket that closes text[open_index] (one of `([{`), skipping quoted text; None if it does not close."""
+    depth = 0
+    quote = ""
+    index = open_index
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "`" and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _top_level(text: str, stops: str = ",") -> list[str]:
+    """text split at each top-level character in `stops` (outside brackets and quotes)."""
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    start = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "`" and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif depth == 0 and char in stops:
+            parts.append(text[start:index])
+            start = index + 1
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        index += 1
+    parts.append(text[start:])
+    return parts
+
+
+class _Body:
+    """The code of one `run:` body, read once: its lines, the joined text and every declared parameter."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = lines
+        self.text = "\n".join(lines)
+        # name (lower case) -> [(declaration, the positional AddParameters value bound to it, or None)]
+        self.params: dict[str, list[tuple[str, str | None]]] = {}
+        for match in _PARAM_BLOCK.finditer(self.text):
+            close = _closing(self.text, match.end() - 1)
+            if close is None:
+                continue
+            entries = _top_level(self.text[match.end() : close])
+            bound: list[str] | None = None
+            if _ADD_SCRIPT_OPEN.search(self.text[: match.start()]):
+                call = _ADD_PARAMETERS.search(self.text, close)
+                end = _closing(self.text, call.end() - 1) if call else None
+                if call and end is not None:
+                    bound = _top_level(self.text[call.end() : end])
+            for position, entry in enumerate(entries):
+                name = re.search(r"\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|$)", entry.strip())
+                if name:
+                    value = bound[position] if bound is not None and len(bound) == len(entries) else None
+                    self.params.setdefault(name.group(1).lower(), []).append((entry, value))
+
+    def assignments(self, name: str) -> list[tuple[str, str]] | None:
+        """(operator, right-hand side) of every assignment to $name, or None if the body binds it some other way."""
+        n = re.escape(name)
+        ref = rf"\$(?:\{{)?(?:(?:script|global|local|private):)?{n}(?:\}})?(?![\w])"
+        rebinds = (
+            rf"{ref}\s*(?:\+\+|--)", rf"(?:\+\+|--)\s*{ref}", rf"\bforeach\s*\(\s*{ref}", rf"\[ref\]\s*{ref}",
+            rf"(?:Set|New|Clear|Remove)-Variable\b[^;\n]*\b{n}\b", rf"-(?:Out|Error|Warning|Information|Pipeline)Variable\s*:?\s*{n}\b",
+            rf"(?:{ref}\s*,(?:\s*\$[\w:]+\s*,)*\s*\$[\w:]+|\$[\w:]+\s*,(?:\s*\$[\w:]+\s*,)*\s*{ref})\s*=(?!=)",
+        )
+        if any(re.search(pattern, self.text, re.I) for pattern in rebinds):
+            return None
+        found: list[tuple[str, str]] = []
+        for match in re.finditer(rf"{ref}\s*([-+*/%]?)=(?!=)", self.text, re.I):
+            rest = self.text[match.end() :]
+            found.append((match.group(1), _top_level(rest.split("\n", 1)[0], ";}|")[0]))
+        return found
+
+    def admitted(self, expr: str, prefix: str = "", seen: frozenset[str] = frozenset()) -> bool:
+        """True only if the timeout expression `expr` (with `prefix`, the code before the call on its line) cannot be negative."""
+        expr = expr.strip()
+        if _DECIMAL.fullmatch(expr):
+            return True
+        variable = _VARIABLE.fullmatch(expr)
+        if variable:
+            return self._admitted_variable(variable.group(1), seen)
+        difference = _GUARDED_DIFFERENCE.fullmatch(expr)
+        if difference:
+            whole, part = difference.groups()
+            guard = rf"\${re.escape(part)}\s+-l[et]\s+\${re.escape(whole)}\s+-and\s+[\w$.\[\]]*$"
+            casts = self.assignments(part)
+            return (
+                bool(re.search(guard, prefix, re.I)) and bool(casts) and part.lower() not in self.params
+                and all(op == "" and _CAST_INTEGER.match(value.strip()) for op, value in casts)
+                and self._admitted_variable(whole, seen)
+            )
+        floor = _MAX_WITH_DECIMAL_FLOOR.match(expr)
+        if floor and _closing(expr, floor.end() - 1) == len(expr) - 1:
+            return bool(_DECIMAL.fullmatch(_top_level(expr[floor.end() : -1])[0].strip()))
+        return False
+
+    def _admitted_variable(self, name: str, seen: frozenset[str]) -> bool:
+        key = name.lower()
+        if key in seen:
+            return False
+        seen = seen | {key}
+        declared = self.params.get(key)
+        if declared:
+            return all(_RANGE_FLOOR.search(entry) or (value is not None and self.admitted(value, "", seen)) for entry, value in declared)
+        assigned = self.assignments(name)
+        return bool(assigned) and all(op == "" and self.admitted(value, "", seen) for op, value in assigned)
 
 
 def unbounded_waits(body: str) -> list[str]:
     """`<line n>: <reason>` for each wait with no bound, and each swallowed Kill failure, in one `run:` body."""
     found: list[str] = []
     kills = bool(_KILL.search(body))
-    for number, line in enumerate(budget._ps_lines(body), start=1):
-        code = line.strip(" \t")
+    code_of = [line.strip(" \t") for line in budget._ps_lines(body)]
+    parsed = _Body([code for code in code_of if not budget._is_dropped(code)])
+    for number, code in enumerate(code_of, start=1):
         if budget._is_dropped(code):
             continue
+        for call in _WAIT_CALL.finditer(code):
+            close = _closing(code, call.end() - 1)
+            if close is None:
+                continue  # read by _SPLIT_WAIT (arguments on a later line) or refused below as unbalanced
+            arguments = _top_level(code[call.end() : close])
+            timeout = 1 if call.group(1).lower() in ("waitall", "waitany") else 0
+            if len(arguments) > timeout and arguments[timeout].strip() and not parsed.admitted(arguments[timeout], code[: call.start()]):
+                found.append(f"{number}: {_UNREAD_TIMEOUT}")
+                break
         for pattern, reason in (
             (_PARAMETERLESS_WAIT, "WaitForExit() has no bound"),
             (_PARAMETERLESS_TASK_WAIT, "Wait() has no bound"),
@@ -77,11 +240,20 @@ def unbounded_waits(body: str) -> list[str]:
         ):
             if pattern.search(code):
                 found.append(f"{number}: {reason}")
-        if _END_INVOKE.search(code) and not _BOUNDED_END_INVOKE.search(code):
+        ends = len(_END_INVOKE.findall(code))
+        own = [
+            end for end in _END_INVOKE_OF.finditer(code)
+            if re.search(rf"\${re.escape(end.group(1))}\.AsyncWaitHandle\.WaitOne\([^()]*\)\) \{{", code[: end.start()], re.I)
+        ]
+        if ends != len(own):
             found.append(f"{number}: EndInvoke without a bounded WaitOne first waits without a bound")
         if kills and _EMPTY_CATCH.search(code):
             found.append(f"{number}: an empty catch in a body that kills a child discards the failure")
-        if _KILL.search(code) and not _RECORDED_KILL.search(code):
+        recorded = _RECORDED_KILL.search(code)
+        written = recorded and re.search(
+            rf"(?:Write-(?:Host|Output|Warning|Error)|throw)\s+(?:\"[^\"]*)?\${re.escape(recorded.group(1))}\b", parsed.text, re.I
+        )
+        if _KILL.search(code) and not written:
             found.append(f"{number}: a Kill whose failure is not recorded")
     return found
 
@@ -204,6 +376,14 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "read wait loses its bound": ("$pending.AsyncWaitHandle.WaitOne($left)", "$pending.AsyncWaitHandle.WaitOne()"),
             "read wait made infinite": ("$pending.AsyncWaitHandle.WaitOne($left)", "$pending.AsyncWaitHandle.WaitOne(-1)"),
             "read collected with no wait first": ("if ($pending.AsyncWaitHandle.WaitOne($left)) { try {", "if ($true) { try {"),
+            # r7 (adversary r6 A4): each bound the guard now reads, removed in turn.
+            "grace range dropped": ("[ValidateRange(0, 3600000)][int]$GraceMilliseconds", "[int]$GraceMilliseconds"),
+            "deadline guard dropped": ("-not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit(", "-not ($c.Process.WaitForExit("),
+            "read deadline floor dropped": ("$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)", "$left = [int]($ReadMilliseconds - $watch.ElapsedMilliseconds)"),
+            "read wait made hex -1": ("$pending.AsyncWaitHandle.WaitOne($left)", "$pending.AsyncWaitHandle.WaitOne(-0x1)"),
+            "reader grace passed as -1": ("$Child.Sinks, $GraceMilliseconds))", "$Child.Sinks, -1))"),
+            "EndInvoke on another handle": ("[void]$reader.EndInvoke($pending)", "[void]$reader.EndInvoke($other)"),
+            "kill failure never written": ("Write-Host $kill }", "$null = $kill }"),
         }
         for label, (old, new) in mutations.items():
             with self.subTest(mutation=label):
@@ -254,6 +434,8 @@ class BoundedWaitGuardTests(unittest.TestCase):
         bounded = (
             "[Threading.Tasks.Task]::WaitAny($pendingTasks, 1000)",
             "$task.Wait(1000, [Threading.CancellationToken]::None)",
+            # r7: the bound is a range-checked parameter (the guard admits no undeclared timeout variable).
+            "param([ValidateRange(0, 60000)][int]$ReadMilliseconds = 1000)\n"
             "if ($pending.AsyncWaitHandle.WaitOne($ReadMilliseconds)) { try { $parts = @($reader.EndInvoke($pending)) } catch { } }",
         )
         for line in bounded:
@@ -272,6 +454,8 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "if ($timedOut) { try { $process.Kill($true) } catch { } }\n"
         )
         self.assertEqual(unbounded_waits(r1), [
+            # r7: $WaitMilliseconds is declared nowhere in this body, so its value is not read as a bound.
+            f"1: {_UNREAD_TIMEOUT}",
             "3: an empty catch in a body that kills a child discards the failure",
             "3: a Kill whose failure is not recorded",
             "5: WaitForExit() has no bound",
@@ -279,6 +463,138 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "7: an empty catch in a body that kills a child discards the failure",
             "7: a Kill whose failure is not recorded",
         ])
+
+    def test_the_guard_admits_only_a_timeout_it_can_read_as_bounded(self) -> None:
+        # r7 (adversary r6 pass 0bf8e662 A4, f6328e0a A4, 689cc463 A5): the guard looked for spellings of -1, so -0x1, (- (1)),
+        # [int]::Parse('-1') and a variable holding -1 were read as bounded. It now admits a timeout only in a shape it can read
+        # as non-negative, and refuses everything else.
+        unbounded = (
+            "$p.WaitForExit(-0x1)",
+            "$p.WaitForExit((- (1)))",
+            "$p.WaitForExit(0xFFFFFFFF)",
+            "$p.WaitForExit(-bnot 0)",
+            "$p.WaitForExit([int]::MinValue)",
+            "[Threading.Tasks.Task]::WaitAll($pumps, [int]::Parse('-1'))",
+            "$ms = -1\n$p.WaitForExit($ms)",
+            "$ms = 5\n$ms = -0x1\n$p.WaitForExit($ms)",
+            "$ms = 5; $ms -= 6\n$p.WaitForExit($ms)",
+            "$p.WaitForExit($undeclared)",
+            "param([int]$Grace = 5)\n$p.WaitForExit($Grace)",
+            "param([ValidateRange(-1, 10)][int]$Grace = 5)\n$p.WaitForExit($Grace)",
+            "$p.WaitForExit([int]($Budget - $e))",
+            "$e -ge $Budget -and $p.WaitForExit([int]($Budget - $e))",
+            "$p.WaitForExit([Math]::Max(-1, $left))",
+            "foreach ($ms in -1, 5) { [void]$p.WaitForExit($ms) }",
+            "$r = [powershell]::Create().AddScript({ param($Pumps, $Grace) [Threading.Tasks.Task]::WaitAll($Pumps, $Grace) }).AddParameters(@($pumps, -1))",
+            # Siblings of the same class: a variable bound some other way than one plain `=` of an admitted value.
+            "$MS = -1\n$ms = 5\n$p.WaitForExit($ms)",
+            "$script:ms = -1\n$ms = 5\n$p.WaitForExit($ms)",
+            "$ms = 5\n$a, $ms = 1, -1\n$p.WaitForExit($ms)",
+            "$ms = 0; $ms--\n$p.WaitForExit($ms)",
+            "$ms = 5\nSet-Variable -Name ms -Value -1\n$p.WaitForExit($ms)",
+            # A text $e compares as text: '01001' -le 1000 is true, and 1000 - '01001' is -1.
+            "param([ValidateRange(0, 10)][int]$Budget = 5)\n$e = '01001'; $ok = $e -le $Budget -and $p.WaitForExit([int]($Budget - $e))",
+            "param([ValidateRange(0, 10)][int]$Budget = 5)\n$e = [long]3; $ok = $e -le $Budget -or $p.WaitForExit([int]($Budget - $e))",
+        )
+        for body in unbounded:
+            with self.subTest(body=body):
+                self.assertNotEqual(unbounded_waits(body + "\n"), [], body)
+        bounded = (
+            "$p.WaitForExit(0)",
+            "$p.WaitForExit(15000)",
+            "$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)\n$p.WaitForExit($left)",
+            "param([ValidateRange(0, 3600000)][int]$Grace = 15000)\n[Threading.Tasks.Task]::WaitAll($pumps, $Grace)",
+            "param([ValidateRange(0, 10)]\n  [int]$Grace = 5\n)\n$p.WaitForExit($Grace)",
+            "param([ValidateRange(0, 10)][int]$Budget = 5)\n$e = [long]3; $ok = $e -le $Budget -and $p.WaitForExit([int]($Budget - $e))",
+            "param([ValidateRange(0, 10)][int]$G = 5)\n$r = [powershell]::Create().AddScript({ param($Pumps, $Grace) [Threading.Tasks.Task]::WaitAll($Pumps, $Grace) }).AddParameters(@($pumps, $G))",
+        )
+        for body in bounded:
+            with self.subTest(body=body):
+                self.assertEqual(unbounded_waits(body + "\n"), [], body)
+
+    def test_end_invoke_is_bounded_only_by_its_own_handle(self) -> None:
+        # r7 (adversary r6 f6328e0a A4): an EndInvoke after a WaitOne on ANOTHER invocation's handle waits without a bound.
+        other = "$left = 100\nif ($r1.AsyncWaitHandle.WaitOne($left)) { [void]$r2.EndInvoke($pending2) }\n"
+        self.assertIn("2: EndInvoke without a bounded WaitOne first waits without a bound", unbounded_waits(other))
+        own = "$left = 100\nif ($pending2.AsyncWaitHandle.WaitOne($left)) { [void]$r2.EndInvoke($pending2) }\n"
+        self.assertEqual(unbounded_waits(own), [])
+
+    def test_a_kill_failure_kept_in_a_variable_nobody_writes_is_not_recorded(self) -> None:
+        # r7 (adversary r6 f6328e0a A4): the catch kept the exception's text in $unused, which no line writes, so the failure was
+        # discarded all the same. The variable the catch assigns must reach Write-Host, Write-Output, Write-Warning, Write-Error
+        # or throw in the same body.
+        unused = 'try { $p.Kill($true) } catch { $unused = "kill failed: $($_.Exception.Message)" }\n'
+        self.assertIn("1: a Kill whose failure is not recorded", unbounded_waits(unused))
+        written = 'try { $p.Kill($true) } catch { $kill = "kill failed: $($_.Exception.Message)" }; Write-Host $kill\n'
+        self.assertEqual(unbounded_waits(written), [])
+
+
+# r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): the guard parses PowerShell numbers, so it is checked against PowerShell itself. Every
+# generated timeout the guard admits must convert, the way the method binder converts it, to a non-negative Int32 (or fail to
+# convert, so the wait throws instead of waiting).
+_ORACLE_ATOMS = (
+    "0", "1", "15000", "007", "0x1", "0xFFFFFFFF", "0x7FFFFFFF", "-1", "- 1", "-0x1", "-0", "(1)", "(- (1))",
+    "[int]::Parse('-1')", "[int]'-1'", "'-1'", "-bnot 0", "[Threading.Timeout]::Infinite", "[int]::MinValue",
+    "[int]::MaxValue", "1e0", "-1e0", "1kb", "0.4", "-0.4", "-0.6", "[double]::NaN", "$Bound", "-$Bound", "$Bound - 1001",
+    "[int](2 - 3)", "[Math]::Max(0, -5)", "[int][Math]::Max(0, -5)", "[Math]::Max(-1, -5)", "[Math]::Min(0, -1)",
+    "[int][Math]::Max(0, $Bound - 2000)", "[int][Math]::Max(0, [double]::NaN)",
+)
+_ORACLE_PRELUDE = "param([ValidateRange(0, 3600000)][int]$Bound = 1000)\n"
+
+
+def _oracle_expressions() -> list[str]:
+    exprs = list(_ORACLE_ATOMS)
+    for a in _ORACLE_ATOMS:
+        exprs += [f"-({a})", f"[int]({a})", f"[Math]::Max(0, {a})", f"[int][Math]::Max(0, {a})", f"[Math]::Max({a}, 0)"]
+        for b in _ORACLE_ATOMS:
+            exprs += [f"{a} - {b}", f"[int][Math]::Max({a}, {b})"]
+    return list(dict.fromkeys(exprs))
+
+
+_ORACLE_SCRIPT = r"""
+param([string]$In)
+$Bound = 1000
+$exprs = Get-Content -LiteralPath $In -Raw | ConvertFrom-Json
+$out = foreach ($x in $exprs) {
+  try { $v = Invoke-Expression $x; try { $i = [int]$v; if ($i -lt 0) { 'NEG' } else { 'OK' } } catch { 'THROW' } } catch { 'ERR' }
+}
+ConvertTo-Json -Compress -InputObject @($out)
+"""
+
+
+@unittest.skipUnless(PWSH, "pwsh not on PATH")
+class GuardTimeoutOracleTests(unittest.TestCase):
+    """Differential: the guard's verdict on each generated timeout against PowerShell's own value for it."""
+
+    def test_every_timeout_the_guard_admits_is_non_negative_in_powershell(self) -> None:
+        exprs = _oracle_expressions()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "exprs.json"
+            source.write_text(json.dumps(exprs), encoding="utf-8")
+            script = Path(tmp) / "oracle.ps1"
+            script.write_text(_ORACLE_SCRIPT, encoding="utf-8")
+            proc = subprocess.run(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), "-In", str(source)],
+                capture_output=True, text=True, timeout=240, creationflags=_NO_WINDOW,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdicts = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(verdicts), len(exprs))
+        oracle = dict(zip(exprs, verdicts))
+        self.assertTrue(set(verdicts) <= {"OK", "NEG", "THROW", "ERR"}, set(verdicts))
+        admitted: dict[str, list[str]] = {}
+        for expr in exprs:
+            for shape in (f"$p.WaitForExit({expr})", f"$ms = {expr}\n$p.WaitForExit($ms)", f"[Threading.Tasks.Task]::WaitAll($pumps, {expr})"):
+                if unbounded_waits(_ORACLE_PRELUDE + shape + "\n") == []:
+                    admitted.setdefault(expr, []).append(shape)
+        wrong = {expr: shapes for expr, shapes in admitted.items() if oracle[expr] == "NEG"}
+        self.assertEqual(wrong, {}, "the guard admitted a timeout PowerShell reads as negative (infinite or out of range)")
+        # Not vacuous: the oracle saw negative values, and the guard still admits the plain bounded shapes.
+        self.assertGreater(verdicts.count("NEG"), 100)
+        for expr in ("0", "15000", "$Bound", "[int][Math]::Max(0, $Bound - 2000)"):
+            with self.subTest(admitted=expr):
+                self.assertEqual(oracle[expr], "OK")
+                self.assertIn(expr, admitted)
 
 
 _PRELUDE = r"""
