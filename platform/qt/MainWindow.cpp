@@ -26728,6 +26728,16 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
     newEntry.config = config;
     newEntry.reason = buildReason;
     newEntry.processingClone = std::move( clone );
+    if( walkStamp == 0 )
+    {
+        // A render lookup applies the entry it builds too (adversary pass on f5075fe1, A6): it is what a later playing miss of
+        // this base generation holds.
+        m_dynamicGpuConfigHeldTuple.exposure = exposure;
+        m_dynamicGpuConfigHeldTuple.temperature = temperature;
+        m_dynamicGpuConfigHeldTuple.tint = tint;
+        m_dynamicGpuConfigHeldGen = baseGen;
+        m_dynamicGpuConfigHeldValid = true;
+    }
 
     if( m_dynamicGpuConfigCache.size() < kDynamicGpuConfigCacheCapacity )
     {
@@ -26760,6 +26770,11 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
 }
 
+MainWindow::DynamicGpuConfigBuildSnapshot::~DynamicGpuConfigBuildSnapshot()
+{
+    if( proc ) processingFreeClone( proc );
+}
+
 // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: GUI thread. The job carries the snapshot it is built from: a clone of the processing object
 // taken once per base generation and cache epoch (the identity every cache entry is keyed on), which nothing mutates; the worker
 // reads only it, never m_pProcessingObject. The clone still borrows the clip's dual-ISO state, so the clip free waits for the
@@ -26768,15 +26783,26 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
 bool MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front )
 {
     if( !m_pProcessingObject ) return false;
+    // The per-frame reconstruction peaks are part of the snapshot's identity too (adversary pass on f5075fe1, A5): the
+    // synchronous build clones the live processing object, whose peaks a frame can move without moving the base generation.
     if( !m_dynamicGpuConfigBuildSnapshot
      || m_dynamicGpuConfigBuildSnapshotGen != job.baseGen
-     || m_dynamicGpuConfigBuildSnapshotEpoch != job.epoch )
+     || m_dynamicGpuConfigBuildSnapshotEpoch != job.epoch
+     || m_dynamicGpuConfigBuildSnapshot->proc->highest_green_diso != m_pProcessingObject->highest_green_diso
+     || m_dynamicGpuConfigBuildSnapshot->proc->highest_green_gradient_diso != m_pProcessingObject->highest_green_gradient_diso )
     {
-        processingObject_t *snapshot = processingCloneForRenderOverride( m_pProcessingObject );
-        if( !snapshot ) return false;
-        m_dynamicGpuConfigBuildSnapshot.reset( snapshot, []( const processingObject_t *p ) {
-            processingFreeClone( const_cast<processingObject_t *>( p ) );
-        } );
+        processingObject_t *clone = processingCloneForRenderOverride( m_pProcessingObject );
+        if( !clone ) return false;
+        auto snapshot = std::make_shared<DynamicGpuConfigBuildSnapshot>();
+        snapshot->proc = clone;
+        snapshot->liveDualIso = clone->dual_iso;
+        if( clone->dual_iso )
+        {
+            // The worker reads the snapshot's own copy, never the clip's flag the GUI thread writes (A2).
+            snapshot->dualIso = *clone->dual_iso;
+            clone->dual_iso = &snapshot->dualIso;
+        }
+        m_dynamicGpuConfigBuildSnapshot = std::move( snapshot );
         m_dynamicGpuConfigBuildSnapshotGen = job.baseGen;
         m_dynamicGpuConfigBuildSnapshotEpoch = job.epoch;
     }
@@ -26785,24 +26811,26 @@ bool MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &j
         auto *queue = &m_dynamicGpuConfigBuildQueue;
         m_dynamicGpuConfigBuildThread = std::thread( [queue]() {
             // The build of dynamicOverrideCacheEntry's synchronous tail, from the job's snapshot: clone, exposure, white balance,
-            // config. It touches nothing of MainWindow but the queue.
+            // config. It touches nothing of MainWindow but the queue. The snapshot is held until the build is done (its clone
+            // reads the snapshot's dual-ISO copy); the built clone then carries the live pointer a synchronous clone carries.
             dynamic_prewarm::BuildJob work;
-            std::shared_ptr<const processingObject_t> source;
+            std::shared_ptr<const DynamicGpuConfigBuildSnapshot> source;
             while( queue->waitTake( work, source ) )
             {
                 QElapsedTimer workerClock;
                 workerClock.start();
                 DynamicGpuConfigBuildPayload payload;
-                processingObject_t *rawClone = processingCloneForRenderOverride( source.get() );
-                source.reset();
+                processingObject_t *rawClone = processingCloneForRenderOverride( source->proc );
                 if( rawClone )
                 {
                     std::shared_ptr<processingObject_t> clone( rawClone, &processingFreeClone );
                     processingSetExposureStops( clone.get(), receipt_grade::exposureStops( work.tuple.exposure ) );
                     processingSetWhiteBalance( clone.get(), work.tuple.temperature, receipt_grade::tint( work.tuple.tint ) );
                     payload.config = gpuPreviewProcessingBuildConfig( clone.get(), &payload.reason );
+                    clone->dual_iso = source->liveDualIso;
                     payload.processingClone = std::move( clone );
                 }
+                source.reset();
                 queue->finish( std::move( payload ), static_cast<double>( workerClock.nsecsElapsed() ) / 1.0e6 );
             }
         } );
@@ -26816,9 +26844,16 @@ bool MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &j
 void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen )
 {
     const uint64_t epoch = m_dynamicGpuConfigCacheEpoch;
+    const bool playing = ui->actionPlay->isChecked();
     m_dynamicGpuConfigBuildQueue.drain( baseGen, epoch,
         [this]( const dynamic_prewarm::BuildJob &job, DynamicGpuConfigBuildPayload &&payload ) {
-            if( !payload.processingClone ) return; // the clone failed: nothing is cached, as on the synchronous path
+            if( !payload.processingClone )
+            {
+                // The clone failed: nothing is cached, as on the synchronous path, and the pass waiting for it does not
+                // certify a tuple it never got (adversary pass on f5075fe1, A3); the next start walks again.
+                m_dynamicGpuConfigInstallWait.drop();
+                return;
+            }
             DynamicGpuConfigCacheEntry entry;
             entry.baseConfigGen = job.baseGen;
             entry.exposure = job.tuple.exposure;
@@ -26829,14 +26864,23 @@ void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen )
             entry.processingClone = std::move( payload.processingClone );
             dynamic_prewarm::installEntry( m_dynamicGpuConfigCache, kDynamicGpuConfigCacheCapacity, std::move( entry ),
                                            job.walkStamp, m_dynamicGpuConfigCacheUseCounter );
-        } );
+        },
+        playing ? kDynamicGpuConfigInstallsPerPlayingCall : static_cast<size_t>( -1 ) );
     // Not playing (Stop, pause, export): every lookup builds synchronously and exactly again, so the queued builds go and the
     // pass stops waiting for them (adversary pass on a86c7e0b, A6: a paused lookup and the worker would both build the same
-    // entry); the not-playing prewarm then completes the pass in one call, as before the worker.
-    if( !ui->actionPlay->isChecked() )
+    // entry). A pass that handed builds to the worker has visited tuples that are now not built, so it is ended and its digest
+    // cleared (adversary pass on f5075fe1, A3): the next not-playing start walks the curve again, synchronously and exactly.
+    if( !playing )
     {
+        const bool handedBuilds = m_dynamicGpuConfigInstallWait.active()
+                               || m_dynamicGpuConfigBuildQueue.outstanding( baseGen, epoch ) > 0;
         m_dynamicGpuConfigBuildQueue.cancel();
         m_dynamicGpuConfigInstallWait.drop();
+        if( handedBuilds )
+        {
+            abandonDynamicGpuConfigPrewarmPass();
+            m_dynamicGpuConfigCachePrewarmedDigest = 0;
+        }
         return;
     }
     if( m_dynamicGpuConfigInstallWait.settle( m_dynamicGpuConfigBuildQueue.outstanding( baseGen, epoch ), baseGen, epoch ) )

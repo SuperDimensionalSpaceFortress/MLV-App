@@ -741,8 +741,10 @@ public:
     // GUI thread. Drops the queued jobs of another identity than (baseGen, epoch) unbuilt, then hands each finished result of
     // this identity to install( job, payload ), in finish order; the others are dropped (their payload is freed here). Returns
     // how many went to install.
+    // maxInstalls bounds the results of this identity one call hands over (adversary pass on f5075fe1, A8: a playing call installs
+    // at most that many; the rest wait for the next call, in finish order).
     template <typename Install>
-    size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install )
+    size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install, size_t maxInstalls = static_cast<size_t>( -1 ) )
     {
         std::deque<Done> done;
         {
@@ -752,7 +754,13 @@ public:
                                                return q.job.baseGen != baseGen || q.job.epoch != epoch;
                                            } ),
                            m_queue.end() );
-            done.swap( m_done );
+            size_t taken = 0;
+            while( !m_done.empty() && taken < maxInstalls )
+            {
+                if( m_done.front().job.baseGen == baseGen && m_done.front().job.epoch == epoch ) ++taken;
+                done.push_back( std::move( m_done.front() ) );
+                m_done.pop_front();
+            }
         }
         size_t handed = 0;
         for( Done &d : done )
@@ -929,6 +937,7 @@ public:
         return true;
     }
     void drop( void ) { m_active = false; }
+    bool active( void ) const { return m_active; }
     uint64_t digest( void ) const { return m_digest; }
 
 private:

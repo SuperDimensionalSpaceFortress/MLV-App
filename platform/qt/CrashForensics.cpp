@@ -432,16 +432,15 @@ void writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString 
         t_lastLogAppendStatus = CrashForensics::LogAppendStatus::Failed;
         return;
     }
-    const qint64 sizeBefore = file.size();
-    const QByteArray bytes = line.toUtf8();
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2 (adversary pass on a86c7e0b, A10; on f5075fe1, A9): a failed append may leave a torn
+    // prefix. The file is never cut back (another writer may have appended after it); instead the next append of this process
+    // starts on a fresh line, so a retried record never runs on into that prefix.
+    static bool s_lastAppendFailed = false; // guarded by g_logMutex
+    QByteArray bytes = line.toUtf8();
+    if (s_lastAppendFailed) bytes.prepend('\n');
     const bool wroteAll = file.write(bytes) == static_cast<qint64>(bytes.size());
     const bool flushed = file.flush();
-    if (!(wroteAll && flushed)) {
-        // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2 (adversary pass on a86c7e0b, A10): a failed append leaves no torn prefix for a
-        // retry to run on into; the file goes back to its size before this append (best effort: a resize that fails too
-        // leaves the prefix, and the status still says Failed).
-        file.resize(sizeBefore);
-    }
+    s_lastAppendFailed = !(wroteAll && flushed);
     file.close();
     t_lastLogAppendStatus = (wroteAll && flushed) ? CrashForensics::LogAppendStatus::Written
                                                   : CrashForensics::LogAppendStatus::Failed;

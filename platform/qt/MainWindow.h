@@ -2313,12 +2313,25 @@ private:
         QString reason;
         std::shared_ptr<processingObject_t> processingClone;
     };
-    dynamic_prewarm::AsyncBuildQueue<processingObject_t, DynamicGpuConfigBuildPayload> m_dynamicGpuConfigBuildQueue;
+    // The snapshot a job is built from (adversary pass on f5075fe1, A2): a clone of the processing object whose dual-ISO flag
+    // points at a copy it owns, so the worker never reads clip memory the GUI thread writes; liveDualIso is the pointer a
+    // synchronous clone carries, put back on the worker's clone after the build (the render path then reads what it always read).
+    struct DynamicGpuConfigBuildSnapshot
+    {
+        processingObject_t *proc = nullptr;
+        int dualIso = 0;
+        int *liveDualIso = nullptr;
+        ~DynamicGpuConfigBuildSnapshot(); // frees proc (MainWindow.cpp)
+    };
+    dynamic_prewarm::AsyncBuildQueue<DynamicGpuConfigBuildSnapshot, DynamicGpuConfigBuildPayload> m_dynamicGpuConfigBuildQueue;
     std::thread m_dynamicGpuConfigBuildThread;
-    std::shared_ptr<const processingObject_t> m_dynamicGpuConfigBuildSnapshot;
+    std::shared_ptr<const DynamicGpuConfigBuildSnapshot> m_dynamicGpuConfigBuildSnapshot;
     uint64_t m_dynamicGpuConfigBuildSnapshotGen = 0;
     uint64_t m_dynamicGpuConfigBuildSnapshotEpoch = 0;
     dynamic_prewarm::InstallWait m_dynamicGpuConfigInstallWait;
+    // A playing call installs at most this many finished entries (adversary pass on f5075fe1, A8); the worker finishes about one
+    // per build (~68 ms), so the next call takes the rest.
+    static constexpr size_t kDynamicGpuConfigInstallsPerPlayingCall = 2;
     dynamic_prewarm::Tuple m_dynamicGpuConfigHeldTuple;
     uint64_t m_dynamicGpuConfigHeldGen = 0;
     bool m_dynamicGpuConfigHeldValid = false;

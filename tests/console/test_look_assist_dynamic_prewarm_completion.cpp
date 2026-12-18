@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -878,8 +877,7 @@ TEST(LookAssistDynamic, PrewarmWorkerQueueDedupesPutsRenderMissesFirstAndStops)
     ASSERT_TRUE( queue.take( taken, src ) );
     ASSERT_TRUE( taken.tuple == distinctTuple( 2 ) );
     ASSERT_EQ( static_cast<uint64_t>( 0 ), taken.walkStamp ); // A5: the render miss made the queued walk build a render build
-    ASSERT_TRUE( queue.takeWorkerMs() == 1.0 );
-    ASSERT_TRUE( queue.takeWorkerMs() == 0.0 );
+    // (The worker-time telemetry is not asserted here: a duration read is never proof; duration-as-proof inventory.)
     // cancel (a lifecycle end of the cache): queued and finished go, the job in flight finishes, later submits are accepted.
     ASSERT_EQ( static_cast<size_t>( 5 ), queue.outstanding( 1, 1 ) ); // tuples 0, 1, 3 queued, 2 in flight, 9 finished
     queue.cancel();
@@ -960,6 +958,38 @@ TEST(LookAssistDynamic, PrewarmWorkerRenderDemandRanksABuildTheWalkQueued)
     }
 }
 
+TEST(LookAssistDynamic, PrewarmWorkerDrainInstallsAtMostTheCapPerCall)
+{
+    // Adversary pass on f5075fe1, A8: a playing call installs at most maxInstalls entries of its identity; the rest wait, in
+    // finish order, for the next call. Results of another identity are dropped and do not count against the cap.
+    AsyncFakeQueue queue;
+    const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 3;
+    job.epoch = 3;
+    for( int i = 0; i < 5; ++i )
+    {
+        job.tuple = distinctTuple( i );
+        job.epoch = ( i == 1 ) ? 2 : 3; // one stale result in the middle
+        ASSERT_TRUE( queue.submit( job, source, false ) );
+        dynamic_prewarm::BuildJob taken;
+        AsyncFakeQueue::SourcePtr src;
+        ASSERT_TRUE( queue.take( taken, src ) );
+        queue.finish( i, 68.0 );
+    }
+    std::vector<int> installed;
+    const auto install = [&installed]( const dynamic_prewarm::BuildJob &, int &&payload ) { installed.push_back( payload ); };
+    ASSERT_EQ( static_cast<size_t>( 2 ), queue.drain( 3, 3, install, 2 ) );
+    ASSERT_EQ( static_cast<size_t>( 2 ), queue.outstanding( 3, 3 ) );
+    ASSERT_EQ( static_cast<size_t>( 2 ), queue.drain( 3, 3, install, 2 ) );
+    ASSERT_EQ( static_cast<size_t>( 0 ), queue.drain( 3, 3, install, 2 ) );
+    ASSERT_EQ( static_cast<size_t>( 4 ), installed.size() );
+    ASSERT_EQ( 0, installed[0] );
+    ASSERT_EQ( 2, installed[1] );
+    ASSERT_EQ( 3, installed[2] );
+    ASSERT_EQ( 4, installed[3] );
+}
+
 TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
 {
     // Adversary pass on a86c7e0b, A1: a build in flight reads clip memory through its snapshot's clone, so the clip free waits
@@ -988,8 +1018,8 @@ TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
         job.tuple = distinctTuple( i );
         ASSERT_TRUE( queue.submit( job, source, false ) );
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 20 );
-    while( queue.idle() && std::chrono::steady_clock::now() < deadline ) std::this_thread::yield();
+    // Bounded by a spin count, not a clock (no duration site in the test: adversary pass on f5075fe1, A1).
+    for( long spins = 0; queue.idle() && spins < 400000000L; ++spins ) std::this_thread::yield();
     ASSERT_FALSE( queue.idle() ); // the worker holds the first job
     std::thread freer( [&]() {
         queue.cancelAndWaitIdle();
@@ -1080,8 +1110,7 @@ TEST(LookAssistDynamic, PrewarmWorkerThreadBuildsEveryJobAndJoins)
         ASSERT_TRUE( queue.submit( job, source, false ) );
     }
     std::vector<int> installed;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 20 );
-    while( static_cast<int>( installed.size() ) < n && std::chrono::steady_clock::now() < deadline )
+    for( long spins = 0; static_cast<int>( installed.size() ) < n && spins < 400000000L; ++spins )
     {
         queue.drain( 4, 4, [&installed]( const dynamic_prewarm::BuildJob &, int &&payload ) { installed.push_back( payload ); } );
         std::this_thread::yield();

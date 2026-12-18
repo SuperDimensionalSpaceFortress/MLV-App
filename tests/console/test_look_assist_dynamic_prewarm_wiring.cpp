@@ -647,7 +647,27 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         QStringLiteral("void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen )"));
     ASSERT_FALSE(submitBody.isEmpty());
     ASSERT_TRUE(submitBody.contains(QStringLiteral("m_dynamicGpuConfigBuildThread = std::thread( [queue]() {")));
-    ASSERT_TRUE(submitBody.contains(QStringLiteral("processingObject_t *rawClone = processingCloneForRenderOverride( source.get() );")));
+    ASSERT_TRUE(submitBody.contains(QStringLiteral("processingObject_t *rawClone = processingCloneForRenderOverride( source->proc );")));
+    // Adversary pass on f5075fe1, A2: the snapshot's dual-ISO flag points at the snapshot's own copy; the worker holds the
+    // snapshot until the build is done and gives the built clone back the live pointer a synchronous clone carries.
+    ASSERT_TRUE(submitBody.contains(QRegularExpression(QStringLiteral(
+        "snapshot->dualIso = \\*clone->dual_iso;\\s*clone->dual_iso = &snapshot->dualIso;"))));
+    ASSERT_TRUE(submitBody.contains(QStringLiteral("snapshot->liveDualIso = clone->dual_iso;")));
+    {
+        const int built = submitBody.indexOf(QStringLiteral("payload.config = gpuPreviewProcessingBuildConfig( clone.get(), &payload.reason );"));
+        const int restore = submitBody.indexOf(QStringLiteral("clone->dual_iso = source->liveDualIso;"));
+        const int release = submitBody.indexOf(QStringLiteral("source.reset();"));
+        ASSERT_TRUE(built > 0 && restore > built && release > restore);
+    }
+    // A5: the per-frame reconstruction peaks are part of the snapshot identity.
+    ASSERT_TRUE(submitBody.contains(QStringLiteral(
+        "m_dynamicGpuConfigBuildSnapshot->proc->highest_green_diso != m_pProcessingObject->highest_green_diso")));
+    ASSERT_TRUE(submitBody.contains(QStringLiteral(
+        "m_dynamicGpuConfigBuildSnapshot->proc->highest_green_gradient_diso != m_pProcessingObject->highest_green_gradient_diso")));
+    // A6: a render lookup's synchronous build records the held tuple too.
+    ASSERT_TRUE(cacheBody.contains(QRegularExpression(QStringLiteral(
+        "newEntry\\.processingClone = std::move\\( clone \\);\\s*if\\( walkStamp == 0 \\)\\s*\\{[^}]*"
+        "m_dynamicGpuConfigHeldValid = true;\\s*\\}"))));
     ASSERT_TRUE(submitBody.contains(QStringLiteral("m_dynamicGpuConfigBuildSnapshotGen != job.baseGen")));
     ASSERT_TRUE(submitBody.contains(QStringLiteral("m_dynamicGpuConfigBuildSnapshotEpoch != job.epoch")));
     {
@@ -669,9 +689,20 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(installBody.contains(QStringLiteral("dynamic_prewarm::installEntry( m_dynamicGpuConfigCache, kDynamicGpuConfigCacheCapacity,")));
     ASSERT_TRUE(installBody.contains(QStringLiteral("m_dynamicGpuConfigInstallWait.settle(")));
     // A6: not playing, the queue is cancelled and the wait dropped (every lookup builds synchronously again), before any settle.
+    ASSERT_TRUE(installBody.contains(QStringLiteral("const bool playing = ui->actionPlay->isChecked();")));
     ASSERT_TRUE(installBody.contains(QRegularExpression(QStringLiteral(
-        "if\\( !ui->actionPlay->isChecked\\(\\) \\)\\s*\\{\\s*m_dynamicGpuConfigBuildQueue\\.cancel\\(\\);\\s*"
-        "m_dynamicGpuConfigInstallWait\\.drop\\(\\);\\s*return;\\s*\\}"))));
+        "if\\( !playing \\)\\s*\\{\\s*const bool handedBuilds = m_dynamicGpuConfigInstallWait\\.active\\(\\)\\s*"
+        "\\|\\| m_dynamicGpuConfigBuildQueue\\.outstanding\\( baseGen, epoch \\) > 0;\\s*"
+        "m_dynamicGpuConfigBuildQueue\\.cancel\\(\\);\\s*m_dynamicGpuConfigInstallWait\\.drop\\(\\);\\s*"
+        // f5075fe1 A3: a pass that handed builds over is ended and its digest cleared; the next start walks synchronously.
+        "if\\( handedBuilds \\)\\s*\\{\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);\\s*"
+        "m_dynamicGpuConfigCachePrewarmedDigest = 0;\\s*\\}\\s*return;\\s*\\}"))));
+    // f5075fe1 A3: a failed worker clone ends the wait (no digest for a tuple never built); A8: a playing call installs a bounded
+    // number of entries.
+    ASSERT_TRUE(installBody.contains(QRegularExpression(QStringLiteral(
+        "if\\( !payload\\.processingClone \\)\\s*\\{\\s*m_dynamicGpuConfigInstallWait\\.drop\\(\\);\\s*return;\\s*\\}"))));
+    ASSERT_TRUE(installBody.contains(QStringLiteral(
+        "playing ? kDynamicGpuConfigInstallsPerPlayingCall : static_cast<size_t>( -1 ) );")));
     ASSERT_TRUE(installBody.indexOf(QStringLiteral("m_dynamicGpuConfigBuildQueue.cancel();"))
                 < installBody.indexOf(QStringLiteral("m_dynamicGpuConfigInstallWait.settle(")));
     // (5) The worker is stopped and joined before the processing objects are freed, and before the record flush and the clip free.
@@ -730,10 +761,13 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "if\\( !ui->actionPlay->isChecked\\(\\)\\s*&& \\( !m_dynamicGpuConfigPrewarmDeferred\\.empty\\(\\) "
         "\\|\\| m_dynamicGpuConfigPrewarmWriter\\.droppedRecords > 0 \\) \\)\\s*\\{\\s*flushDynamicGpuConfigPrewarmRecords\\(\\);"))));
-    // A10: a failed append puts the log back to its size before the append.
-    ASSERT_TRUE(sinkBody.contains(QStringLiteral("const qint64 sizeBefore = file.size();")));
-    ASSERT_TRUE(sinkBody.contains(QRegularExpression(QStringLiteral(
-        "if \\(!\\(wroteAll && flushed\\)\\) \\{\\s*file\\.resize\\(sizeBefore\\);\\s*\\}\\s*file\\.close\\(\\);"))));
+    // a86c7e0b A10 / f5075fe1 A9: the log is never cut back (another writer may have appended); after a failed append the next
+    // append of this process starts on a fresh line.
+    ASSERT_FALSE(sinkBody.contains(QStringLiteral("file.resize(")));
+    ASSERT_TRUE(sinkBody.contains(QStringLiteral("if (s_lastAppendFailed) bytes.prepend('\\n');")) ||
+                sinkBody.contains(QRegularExpression(QStringLiteral("if \\(s_lastAppendFailed\\) bytes\\.prepend\\('\\s*'\\);"))));
+    ASSERT_TRUE(sinkBody.contains(QStringLiteral("s_lastAppendFailed = !(wroteAll && flushed);")));
+    ASSERT_TRUE(sinkBody.indexOf(QStringLiteral("bytes.prepend(")) < sinkBody.indexOf(QStringLiteral("const bool wroteAll")));
 }
 
 TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
