@@ -1199,7 +1199,8 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingSubmitNeverWaitsOnTheQueueMutex)
     ASSERT_TRUE( queue.take( taken, src ) );
     queue.finish( ParkingPayload( kParkingValue ), 50.0 );
     g_parkNextDestroy = true;
-    std::thread holder( [&queue]() { queue.cancel(); } ); // parks inside the mutex
+    // r5: cancel() frees what it drops after the unlock now; cancelAndWaitIdle (nothing in flight) still frees it under the mutex.
+    std::thread holder( [&queue]() { queue.cancelAndWaitIdle(); } ); // parks inside the mutex
     ASSERT_TRUE( waitFor( g_parked, 5000 ) );
     std::atomic<bool> done( false );
     bool first = false;
@@ -1248,7 +1249,8 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingCallsNeverWaitOnTheQueueMutex)
     ASSERT_TRUE( queue.take( taken, src ) );
     queue.finish( ParkingPayload( kParkingValue ), 50.0 );
     g_parkNextDestroy = true;
-    std::thread holder( [&queue]() { queue.cancel(); } ); // frees the finished result under the mutex, and parks there
+    // r5: a clip free's cancelAndWaitIdle (nothing in flight) frees the finished result under the mutex, and parks there.
+    std::thread holder( [&queue]() { queue.cancelAndWaitIdle(); } );
     ASSERT_TRUE( waitFor( g_parked, 5000 ) );
     std::atomic<bool> done( false );
     bool known = true;
@@ -1270,6 +1272,110 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingCallsNeverWaitOnTheQueueMutex)
     size_t n = 99;
     ASSERT_TRUE( queue.tryOutstanding( 3, 3, n ) );
     ASSERT_EQ( static_cast<size_t>( 0 ), n );
+    resetParking();
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerLifecycleCancelNeverWaitsOnTheQueueMutex)
+{
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r5 (adversary pass on 08afd594, A1): New Session (deleteSession) and the receipt reset call
+    // cancel() while Play can still be checked, and cancel locked the queue mutex blocking, so the GUI waited for the worker.
+    // The worker parks INSIDE the mutex (its take overwrites the last reference to a source whose free is slow). cancel returns
+    // at once, and the cancel still takes effect before anyone uses the queue: the job queued before it is never taken and no
+    // longer counts, the job in flight still counts, a job submitted after it is built, and a worker waiting for work does not
+    // read a deferred cancel as stop.
+    resetParking();
+    ParkingQueue queue;
+    const ParkingQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    const auto parkingSource = []() {
+        return ParkingQueue::SourcePtr( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+            parkHere();
+            delete s;
+        } );
+    };
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 3;
+    job.epoch = 3;
+    job.tuple = distinctTuple( 1 );
+    ASSERT_TRUE( queue.submit( job, source, false ) );   // A: the worker takes it
+    dynamic_prewarm::BuildJob before = job;
+    before.tuple = distinctTuple( 2 );
+    ASSERT_TRUE( queue.submit( before, source, false ) ); // B: queued before the cancel
+    bool tookA = false;
+    std::thread worker( [&]() {
+        dynamic_prewarm::BuildJob t;
+        ParkingQueue::SourcePtr held = parkingSource();
+        tookA = queue.take( t, held ); // frees held's source under the mutex, and parks there
+    } );
+    ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+    std::atomic<bool> done( false );
+    std::thread gui( [&]() {
+        queue.cancel();
+        done = true;
+    } );
+    const bool didNotWait = waitFor( done, 500 );
+    g_release = true;
+    worker.join();
+    gui.join();
+    ASSERT_TRUE( didNotWait );
+    ASSERT_TRUE( tookA );
+    ASSERT_EQ( static_cast<size_t>( 1 ), queue.outstanding( 3, 3 ) ); // A in flight; B went with the cancel
+    dynamic_prewarm::BuildJob taken;
+    ParkingQueue::SourcePtr src;
+    ASSERT_FALSE( queue.take( taken, src ) );                           // B is never built
+    queue.finish( ParkingPayload( 7 ), 1.0 );
+    dynamic_prewarm::BuildJob after = job;
+    after.tuple = distinctTuple( 3 );
+    ASSERT_TRUE( queue.submit( after, source, false ) );                // later submits are accepted
+    ASSERT_TRUE( queue.take( taken, src ) );
+    ASSERT_TRUE( sameBuild( taken, after ) );
+    queue.finish( ParkingPayload( 8 ), 1.0 );
+    ASSERT_EQ( static_cast<size_t>( 2 ), queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, ParkingPayload && ) {} ) );
+
+    // A deferred cancel with a job queued, then a worker waiting for work: it keeps waiting (not stop), and takes the next job.
+    resetParking();
+    dynamic_prewarm::BuildJob d = job;
+    d.tuple = distinctTuple( 4 );
+    ASSERT_TRUE( queue.submit( d, source, false ) );
+    dynamic_prewarm::BuildJob e = job;
+    e.tuple = distinctTuple( 5 );
+    ASSERT_TRUE( queue.submit( e, source, false ) );
+    std::thread worker2( [&]() {
+        dynamic_prewarm::BuildJob t;
+        ParkingQueue::SourcePtr held = parkingSource();
+        queue.take( t, held );
+    } );
+    ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+    std::atomic<bool> done2( false );
+    std::thread gui2( [&]() {
+        queue.cancel();
+        done2 = true;
+    } );
+    const bool didNotWait2 = waitFor( done2, 500 );
+    g_release = true;
+    worker2.join();
+    gui2.join();
+    ASSERT_TRUE( didNotWait2 );
+    queue.finish( ParkingPayload( 9 ), 1.0 );
+    std::atomic<bool> returned( false );
+    bool got = false;
+    dynamic_prewarm::BuildJob waited;
+    std::thread worker3( [&]() {
+        ParkingQueue::SourcePtr s;
+        got = queue.waitTake( waited, s );
+        returned = true;
+    } );
+    const bool returnedEarly = waitFor( returned, 200 );
+    dynamic_prewarm::BuildJob f = job;
+    f.tuple = distinctTuple( 6 );
+    ASSERT_TRUE( queue.submit( f, source, false ) );
+    const bool returnedLater = waitFor( returned, 5000 );
+    if( !returnedLater ) queue.stop();
+    worker3.join();
+    ASSERT_FALSE( returnedEarly );
+    ASSERT_TRUE( returnedLater );
+    ASSERT_TRUE( got );
+    ASSERT_TRUE( sameBuild( waited, f ) ); // E went with the cancel; F is the next job
+    queue.stop();
     resetParking();
 }
 

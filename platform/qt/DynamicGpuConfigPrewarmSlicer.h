@@ -18,6 +18,7 @@
 // Qt-free (std only) with an injectable clock and build callback, so tests/console can drive it with a fake clock.
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -704,6 +705,7 @@ public:
         {
             lock.lock();
         }
+        applyPendingCancelLocked();
         publishStagedLocked();
         return submitLocked( job, source, front );
     }
@@ -748,14 +750,20 @@ public:
     bool take( BuildJob &job, SourcePtr &source )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
+        applyPendingCancelLocked();
         return takeLocked( job, source );
     }
-    // Worker side, blocking (the production worker loop): waits for a job; false once stop() was called.
+    // Worker side, blocking (the production worker loop): waits for a job; false once stop() was called. A pending cancel that
+    // empties the queue it woke for sends it back to waiting (r5: a deferred cancel is not a stop).
     bool waitTake( BuildJob &job, SourcePtr &source )
     {
         std::unique_lock<std::mutex> lock( m_mutex );
-        m_cv.wait( lock, [this]() { return m_stopped || !m_queue.empty(); } );
-        return takeLocked( job, source );
+        for( ;; )
+        {
+            m_cv.wait( lock, [this]() { return m_stopped || !m_queue.empty(); } );
+            applyPendingCancelLocked();
+            if( m_stopped || !m_queue.empty() ) return takeLocked( job, source );
+        }
     }
     // Worker side: the result of the job in flight. After stop() it is dropped.
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 4 on dc4fae50, A2): the result's node is made and the payload moved into it
@@ -814,6 +822,7 @@ public:
                 {
                     lock.lock();
                 }
+                applyPendingCancelLocked();
                 if( !prepared )
                 {
                     publishStagedLocked();
@@ -854,14 +863,29 @@ public:
         return true;
     }
 
-    // Drops every staged and queued job and every finished result (a lifecycle end of the cache: clip free, New Session, receipt
-    // reset). The job in flight finishes and is dropped by the next drain (its epoch moved). Later submits are accepted.
+    // Drops every staged and queued job and every finished result (a lifecycle end of the cache: New Session, receipt reset).
+    // The job in flight finishes and is dropped by the next drain (its epoch moved). Later submits are accepted.
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r5 (adversary pass on 08afd594, A1): New Session and the receipt reset run with Play still
+    // checked, so cancel NEVER waits on the worker: it marks the cancel pending (m_cancelPending) and then only tries the
+    // mutex. The flag is set BEFORE the try, so whoever holds the mutex next, the worker or the GUI, applies it before it reads
+    // or uses the queue (submit, take, waitTake, drain; the counts skip what it drops): every job queued and every result
+    // finished before the cancel goes before anyone sees it, and a job submitted after it survives (a later submit applies the
+    // cancel before it queues). When the try succeeds the cancel is applied here, and the dropped jobs and results are freed
+    // after the unlock.
     void cancel( void )
     {
         dropStaged();
-        std::lock_guard<std::mutex> lock( m_mutex );
-        m_queue.clear();
-        m_done.clear();
+        std::deque<Queued> droppedQueue;
+        std::list<Done> droppedDone;
+        m_cancelPending.store( true, std::memory_order_release );
+        std::unique_lock<std::mutex> lock( m_mutex, std::try_to_lock );
+        if( !lock.owns_lock() ) return;
+        if( m_cancelPending.exchange( false, std::memory_order_acq_rel ) )
+        {
+            droppedQueue.swap( m_queue );
+            droppedDone.swap( m_done );
+        }
+        lock.unlock();
     }
 
     // cancel, then wait until no job is in flight (adversary pass on a86c7e0b, A1): a snapshot, and every clone the worker makes
@@ -871,6 +895,7 @@ public:
     {
         dropStaged();
         std::unique_lock<std::mutex> lock( m_mutex );
+        m_cancelPending.store( false, std::memory_order_relaxed );
         m_queue.clear();
         m_done.clear();
         m_idle.wait( lock, [this]() { return !m_inFlight; } );
@@ -889,6 +914,7 @@ public:
         dropStaged();
         std::lock_guard<std::mutex> lock( m_mutex );
         m_stopped = true;
+        m_cancelPending.store( false, std::memory_order_relaxed );
         m_queue.clear();
         m_done.clear();
         m_cv.notify_all();
@@ -986,16 +1012,26 @@ private:
     size_t outstandingLocked( uint64_t baseGen, uint64_t epoch ) const
     {
         size_t n = 0;
+        if( m_inFlight && m_current.baseGen == baseGen && m_current.epoch == epoch ) ++n;
+        if( m_cancelPending.load( std::memory_order_acquire ) ) return n; // r5: the queued and finished work goes with it
         for( const Queued &q : m_queue )
         {
             if( q.job.baseGen == baseGen && q.job.epoch == epoch ) ++n;
         }
-        if( m_inFlight && m_current.baseGen == baseGen && m_current.epoch == epoch ) ++n;
         for( const Done &d : m_done )
         {
             if( d.job.baseGen == baseGen && d.job.epoch == epoch ) ++n;
         }
         return n;
+    }
+
+    // Under m_mutex (r5, adversary pass on 08afd594, A1): applies a cancel that found the mutex busy. Every holder that reads or
+    // uses the queue calls it first.
+    void applyPendingCancelLocked( void )
+    {
+        if( !m_cancelPending.exchange( false, std::memory_order_acq_rel ) ) return;
+        m_queue.clear();
+        m_done.clear();
     }
 
     bool takeLocked( BuildJob &job, SourcePtr &source )
@@ -1021,6 +1057,8 @@ private:
     BuildJob m_current;
     bool m_inFlight = false;
     bool m_stopped = false;
+    // r5: set by a cancel before it tries the mutex; cleared (and applied) only under m_mutex.
+    std::atomic<bool> m_cancelPending{ false };
     double m_workerMs = 0.0;
 };
 
