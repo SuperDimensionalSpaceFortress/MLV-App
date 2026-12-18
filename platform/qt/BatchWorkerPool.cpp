@@ -523,8 +523,8 @@ bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<voi
                             spent );
 #else
     Q_UNUSED( memberHandles );
-    Q_UNUSED( spent );
-    return !jobHasActiveProcesses;
+    /* r12 (adversary ab7a74ac A3 sibling): an answer given once the wait is spent settles nothing, here as on Windows */
+    return !jobHasActiveProcesses && !spent();
 #endif
 }
 
@@ -572,16 +572,25 @@ BatchWorkerPool::CensusRead BatchWorkerPool::listedPids( bool queried, unsigned 
                                                          quint32 assignedNow, quint32 capacity, QVector<quint32> &pids,
                                                          quint32 &assigned, const std::function<bool()> &spent )
 {
-    Q_UNUSED( spent ); /* RED (r12): the old collecting, which appended after a query that ended after the wait */
     if( !queried && error != 234 /* ERROR_MORE_DATA */ ) return CensusRead::Failed;
-    for( quint32 i = 0; i < count && i < capacity; ++i ) pids.append( static_cast<quint32>( ids[i] ) );
+    /* r12 (adversary ab7a74ac A1): spent() before each append and once before the first, so a query that ended after the
+     * wait collects nothing, and no append starts once the wait is spent (takeCensus drops a Failed read's pids) */
+    for( quint32 i = 0;; ++i )
+    {
+        if( spent() ) return CensusRead::Failed;
+        if( i == count || i == capacity ) break;
+        pids.append( static_cast<quint32>( ids[i] ) );
+    }
     assigned = assignedNow;
     return queried ? CensusRead::Whole : CensusRead::Short;
 }
 
 void BatchWorkerPool::handOver( QVector<quint32> &owed, const QVector<quint32> &pids )
 {
-    owed += pids; /* RED (r12): the old hand-over, which owed a pid again each time it was handed over */
+    /* r12 (adversary ab7a74ac A2): a pid already owed is not owed again, so a census cut short at the same step on every
+     * tick leaves owed as long as it was */
+    for( quint32 pid : pids )
+        if( !owed.contains( pid ) ) owed.append( pid );
 }
 
 void BatchWorkerPool::closeTree( Child &child )
@@ -889,7 +898,10 @@ void BatchWorkerPool::settle( const QString &jobId )
      * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every census handle signaled, not only the job's
      * ActiveProcesses at 0 (the kernel lowers that first). No deadline for the slot, as before: it is held until then.
      * r12 (adversary a3864a6e A2): each tick has settleTickMs (settleTickSpent), so the UI thread runs no census step
-     * and no handle wait past it; a tick cut short leaves the tree not gone, and the next tick asks again. */
+     * and no handle wait past it; a tick cut short leaves the tree not gone, and the next tick asks again. r12 (adversary
+     * ab7a74ac A3): the release below is not a census step. It runs once per job, only after a tick confirmed the tree
+     * gone within its budget (treeGone answers false once spent): one CloseHandle per census handle held (this card's),
+     * then the job's close and jobFinished, which settle() ran before this card too. */
     QElapsedTimer tick;
     tick.start();
     const auto tickSpent = [&tick]() { return settleTickSpent( ( tick.nsecsElapsed() + 999999 ) / 1000000 ); };

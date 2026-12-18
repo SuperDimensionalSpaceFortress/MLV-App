@@ -187,9 +187,11 @@ public:
     static bool waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor );
     /* r12 (adversary a3864a6e A2): settle() runs on the UI thread, once per timer tick. Its census and its member waits
      * are handed this as spent(), tickElapsedMs being the tick's own clock (whole ms, rounded up): no census step and no
-     * handle wait starts once the tick has run settleTickMs, so a tick costs at most settleTickMs plus the one call it
-     * started in time. A census it cuts short keeps every pid it had not decided owed (takeCensus), and the next tick
-     * asks again (public for tests). */
+     * handle wait starts once the tick has run settleTickMs, so its census steps and handle waits end before settleTickMs
+     * plus the one call they started in time. A census it cuts short keeps every pid it had not decided owed (takeCensus),
+     * and the next tick asks again. r12 (adversary ab7a74ac A3): the release that follows a tick which confirmed the tree
+     * gone within its budget (closing the held handles and the job, then jobFinished) is not a census step and is not
+     * inside that bound; it runs once per job (public for tests). */
     static bool settleTickSpent( qint64 tickElapsedMs );
     /* r12 (adversary ab7a74ac A1): what the Windows census read collects once its JobObjectBasicProcessIdList query has
      * returned. queried: the query succeeded (the list is whole); else error is its GetLastError() (ERROR_MORE_DATA: the
