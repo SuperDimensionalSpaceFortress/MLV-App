@@ -2970,6 +2970,21 @@ function Test-DvVisualTwinName {
     ([string]$Name).IndexOf('-visual-', [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
+function Test-DvPairedSeekLook {
+    <#
+    .SYNOPSIS
+    LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): does this look block (a leg spec's `look`, or a receipt's `look`) carry paired stills? A look.pairedSeek
+    leg pauses its play at listed frames to take its stills, so its fps is no pace and it is never a measured matrix speed cell. Fails closed: any look.pairedSeek member
+    that is not the Boolean false (true, an object, a string, a number) and any look.pairedSeekFrames member count. Pure.
+    #>
+    param([AllowNull()]$Look)
+    if ($null -eq $Look -or $null -eq $Look.PSObject) { return $false }
+    $paired = $Look.PSObject.Properties['pairedSeek']
+    if ($null -ne $paired -and $null -ne $paired.Value -and -not ($paired.Value -is [bool] -and -not $paired.Value)) { return $true }
+    $frames = $Look.PSObject.Properties['pairedSeekFrames']
+    ($null -ne $frames -and $null -ne $frames.Value)
+}
+
 function Test-DvPathHasLinkBelow {
     <#
     .SYNOPSIS
@@ -3037,6 +3052,10 @@ function Get-DvLegSetPlan {
         # r6: refused by the RESOLVED spec (its legId and its file leaf), so no spelling of the reference gets a visual twin into a speed-cell matrix
         if ((Test-DvVisualTwinName $spec.legId) -or (Test-DvVisualTwinName ([IO.Path]::GetFileName($full)))) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a visual twin: its fps is capture-perturbed and is never a measured matrix speed cell"
+        }
+        # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): a paired-seek still leg (the grade corpus, the q1 paired and same-frame legs) pauses mid-play
+        if (Test-DvPairedSeekLook (Get-DvProp $spec 'look')) {   # (Get-DvProp: a speed spec has no look member, and this module runs StrictMode Latest)
+            throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a paired-seek still leg: it pauses its play at listed frames, so its fps is never a measured matrix speed cell"
         }
         # r11 (adversary r10 pass 3 A1, A2): the name the set reached is bound to the bytes read. Every committed spec under legs/ is named <legId>.json (pinned by
         # test_every_committed_leg_spec_is_named_by_its_leg_id), so a file reached under any other name (a hard link, a renamed copy, or a link flipped in after the walk above)
@@ -3435,6 +3454,10 @@ function Get-DvMatrixRow {
     $entrySpecLeaf = $(if ([string](Get-DvProp $PlanEntry 'specPath')) { [IO.Path]::GetFileName([string](Get-DvProp $PlanEntry 'specPath')) } else { '' })
     if ((Test-DvVisualTwinName (Get-DvProp $PlanEntry 'legId')) -or (Test-DvVisualTwinName (Get-DvProp $Receipt 'legId')) -or (Test-DvVisualTwinName $entrySpecLeaf)) {
         $row.note = 'a visual twin (capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
+    }
+    # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): the reader half of the planner's paired-seek refusal, judged on the receipt's own look block
+    if (Test-DvPairedSeekLook (Get-DvProp $Receipt 'look')) {
+        $row.note = 'a paired-seek still leg (it pauses its play at listed frames) is never a measured speed cell'; return [pscustomobject]$row
     }
     $display = Get-DvProp $Receipt 'display'
     if ($null -ne $display) {

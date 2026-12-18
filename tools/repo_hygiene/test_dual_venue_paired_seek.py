@@ -1993,8 +1993,9 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
 
     def test_r15_venues_json_gives_the_corpus_card_the_roles_of_the_look_assist_cards(self) -> None:
         """r15 (r14 OPEN, B2): receipt validation reads a leg's role from the COMMITTED venues.json (DualVenueRunner.psm1 Get-DvVenueRole), and a card the
-        table does not name takes defaultRole (supplementary) on both venues, so r14's three Bachelor legs ran as supplementary and could supply no acceptance
-        evidence. The corpus card plays the roles of the Look Assist A/B cards: Bachelor acceptance, Ultra-Magnus supplementary. (The same-frame s2 spec it
+        table does not name takes defaultRole (supplementary) on both venues, so r14's three Bachelor legs were recorded role=supplementary. The corpus card plays
+        the roles of the Look Assist A/B cards: Bachelor acceptance, Ultra-Magnus supplementary. The row sets the ROLE only: a production receipt is still ADVISORY,
+        so its acceptance verdict reads NOT_MEASURED (pass 10 A1, pinned by the next test). (The same-frame s2 spec it
         copies belongs to CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1, which the table does not name; its role is not the corpus's.)"""
         table = json.loads((DV / "venues.json").read_text(encoding="utf-8"))
         self.assertEqual(table["defaultRole"], "supplementary")
@@ -2005,6 +2006,105 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
         for rel in GRADE_CORPUS_LEGS:
             with self.subTest(leg=rel):
                 self.assertIn(json.loads((DV / rel).read_text(encoding="utf-8"))["card"], table["roles"])
+
+    @requires_windows_pwsh
+    def test_r15_a1_the_role_is_not_an_acceptance_verdict_an_advisory_pass_reads_not_measured(self) -> None:
+        """r15 (adversary pass 10 A1): the roles row sets the receipt's ROLE only. An acceptance VERDICT needs a VERIFIED receipt, and every production receipt is
+        ADVISORY (VENUE_ANCHOR_ABSENT, DUAL-VENUE-PASS-PROVENANCE-1), so a corpus leg's raw PASS on Bachelor reads NOT_MEASURED, as it does for every card. The corpus
+        evidence is the paired stills and contact sheets, never an acceptance PASS; this pins that boundary so no readout or PR text can claim more."""
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        proc, got = run_pwsh_json("$r = [pscustomobject]@{ outcome = 'PASS'; legId = 'm16-1456-grade-corpus-look-seek'; venue = [pscustomobject]@{ id = 'bachelor'; role = 'acceptance' } }\n"
+                                  "[ordered]@{ advisory = (Get-DvAcceptanceVerdict -Receipt $r -VerificationStatus 'ADVISORY').verdict;\n"
+                                  "  none = (Get-DvAcceptanceVerdict -Receipt $r -VerificationStatus '').verdict;\n"
+                                  "  verified = (Get-DvAcceptanceVerdict -Receipt $r -VerificationStatus 'VERIFIED').verdict } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(got, {"advisory": "NOT_MEASURED", "none": "NOT_MEASURED", "verified": "PASS"}, "only a VERIFIED receipt is an acceptance verdict")
+
+    @staticmethod
+    def paired_seek_specs() -> dict:
+        """Every committed leg spec under legs/ whose look block asks for paired stills (look.pairedSeek), the corpus legs and the q1 paired/same-frame legs."""
+        out = {}
+        for path in sorted((DV / "legs").glob("*.json")):
+            spec = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(spec.get("look"), dict) and "pairedSeek" in spec["look"]:
+                out[f"legs/{path.name}"] = spec
+        return out
+
+    @requires_windows_pwsh
+    def test_r15_a2_the_matrix_planner_refuses_every_paired_seek_still_leg_as_a_speed_cell(self) -> None:
+        """r15 (adversary pass 10 A2): a legset naming legs/m16-1456-grade-corpus-look-seek.json planned cpu-fullscreen-s2, and the matrix counted its fps as a
+        measured speed cell. A look.pairedSeek leg pauses its play at listed frames to take its stills, so its fps is no pace (NO_PACE_TWIN_BY_DESIGN: 'a look
+        measurement, never a pace claim'). The planner refuses every such spec -- the three corpus legs and the six q1 paired/same-frame legs, the whole class --
+        by the spec it resolves; an ordinary look leg of the same clip still plans (the control)."""
+        import shutil
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        specs = self.paired_seek_specs()
+        self.assertEqual(len(specs), 9, sorted(specs))
+        with tempfile.TemporaryDirectory(prefix="dve-paired-set-") as tmp:
+            root = Path(tmp) / "dual-venue"
+            shutil.copytree(DV, root)
+            sets = {}
+            for i, (rel, spec) in enumerate(sorted(specs.items())):
+                name = f"paired-{i:02d}"
+                sets[name] = rel
+                (root / "legsets" / f"{name}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": name, "card": spec["card"],
+                                                                          "clipId": spec["clipId"], "legs": [rel]}), encoding="utf-8")
+            control = json.loads((DV / "legs" / "m16-1243-display-fullscreen-s1.json").read_text(encoding="utf-8"))
+            (root / "legsets" / "control.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": "control", "card": control["card"],
+                                                                       "clipId": control["clipId"], "legs": ["legs/m16-1243-display-fullscreen-s1.json"]}), encoding="utf-8")
+            proc, got = run_pwsh_json(f"Import-Module '{root / 'DualVenueRunner.psm1'}' -Force\n"
+                                      f"$out = foreach ($f in Get-ChildItem -LiteralPath '{root / 'legsets'}' -Filter 'paired-*.json' | Sort-Object Name) {{\n"
+                                      "  try { $p = Get-DvLegSetPlan -LegSetPath $f.FullName; [ordered]@{ set = $f.BaseName; planned = @($p.plan).Count; why = '' } }\n"
+                                      "  catch { [ordered]@{ set = $f.BaseName; planned = 0; why = $_.Exception.Message } } }\n"
+                                      f"$c = Get-DvLegSetPlan -LegSetPath '{root / 'legsets' / 'control.json'}'\n"
+                                      "[ordered]@{ results = @($out); controlPlanned = @($c.plan).Count } | ConvertTo-Json -Compress -Depth 4")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(got["controlPlanned"], len(control["backends"]), "the control (an ordinary look leg) still plans one cell per backend")
+            self.assertEqual(sorted(r["set"] for r in got["results"]), sorted(sets))
+            for res in got["results"]:
+                with self.subTest(leg=sets[res["set"]]):
+                    self.assertEqual(res["planned"], 0, "the planner accepted a paired-seek still leg as a matrix speed cell")
+                    self.assertIn("DVE_LEGSET_INVALID", res["why"])
+                    self.assertIn("paired-seek", res["why"])
+
+    @requires_windows_pwsh
+    def test_r15_a2_the_matrix_reader_never_turns_a_paired_seek_receipt_into_a_measured_speed_cell(self) -> None:
+        """r15 (adversary pass 10 A2), the READER half: a receipt carrying a look.pairedSeek block (any value but a JSON null) yields the outcome and no rates
+        whatever plan entry reached it, so a hand-built plan, a baseline row or a legset that slipped the planner never counts it; the same receipt with no
+        look.pairedSeek block is read normally (the control)."""
+        import hashlib as _hashlib
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        with tempfile.TemporaryDirectory(prefix="dve-paired-row-") as tmp:
+            ev = Path(tmp) / "ev"
+            (ev / "logs").mkdir(parents=True)
+            log = "playback_smoke.summary session=1 presented_fps=24.00 avg_render_work_ms=28.5\n"
+            (ev / "logs" / "smoke-run.log").write_text(log, encoding="utf-8", newline="")
+            sha = _hashlib.sha256(log.encode("utf-8")).hexdigest()
+            cases = {"control-no-look": None, "control-look-without-paired": {"contactSheet": {"count": 6}},
+                     "paired-block": {"pairedSeek": {"count": 6, "files": []}}, "paired-empty-object": {"pairedSeek": {}},
+                     "paired-true": {"pairedSeek": True}, "paired-string": {"pairedSeek": "yes"}}
+            cases_path = Path(tmp) / "cases.json"
+            cases_path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES | ConvertFrom-Json\n"
+                                      "$rows = foreach ($p in $cases.PSObject.Properties) {\n"
+                                      "  $entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'cpu-fullscreen-s2'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 2; legId = 'm16-1243-display-fullscreen-s1' }\n"
+                                      "  $r = [ordered]@{ outcome = 'PASS'; receiptId = 'rid'; legId = 'm16-1243-display-fullscreen-s1'; evidence = [pscustomobject]@{ localEvidenceDir = $env:DVE_EV; logSha256 = $env:DVE_SHA } }\n"
+                                      "  if ($null -ne $p.Value) { $r.look = $p.Value }\n"
+                                      "  $row = Get-DvMatrixRow -PlanEntry $entry -Receipt ([pscustomobject]$r) -HostLoad ([pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true })\n"
+                                      "  [ordered]@{ case = $p.Name; outcome = $row.outcome; presentedFps = $row.presentedFps; note = $row.note; measured = (Test-DvMatrixRowMeasured -Row $row) } }\n"
+                                      "@($rows) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                      DVE_CASES=str(cases_path), DVE_EV=str(ev), DVE_SHA=sha)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            by = {r["case"]: r for r in got}
+            for case in ("control-no-look", "control-look-without-paired"):
+                self.assertEqual(by[case]["presentedFps"], 24.0, f"{case}: the fixture reads a rate for an ordinary receipt")
+                self.assertTrue(by[case]["measured"], case)
+            for case in ("paired-block", "paired-empty-object", "paired-true", "paired-string"):
+                with self.subTest(case=case):
+                    self.assertEqual(by[case]["outcome"], "PASS", "the outcome stays visible")
+                    self.assertIsNone(by[case]["presentedFps"], "a paired-seek leg pauses mid-play: its fps is never a measured cell")
+                    self.assertFalse(by[case]["measured"])
+                    self.assertIn("paired-seek", by[case]["note"])
 
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
