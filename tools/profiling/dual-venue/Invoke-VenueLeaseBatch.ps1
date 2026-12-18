@@ -566,6 +566,32 @@ public static class VenueLeaseBatchFinalPath {
             return h;
         } catch { h.Dispose(); throw; }
     }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    struct FileIdDescriptor { [FieldOffset(0)] public uint Size; [FieldOffset(4)] public int Type; [FieldOffset(8)] public long FileId; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeFileHandle OpenFileById(SafeFileHandle hint, ref FileIdDescriptor id, uint access, uint share, IntPtr security, uint flags);
+    // VANISHED-NAME-ZONE-1 r5 (adversary d3cff52a A1): whether the file whose identity is key (Identity's "serial:index") still exists ANYWHERE on its volume, opened by its file id
+    // (no name), with hint any folder on that volume. A folder moved aside keeps its id and opens; a deleted one does not (ERROR_INVALID_PARAMETER, probe-byid.ps1). Any other
+    // failure, or a hint on another volume, throws (unknown).
+    public static bool ExistsById(string hint, string key) {
+        string[] p = key.Split(':');
+        if (p.Length != 2 || p[0].Length != 8 || p[1].Length != 16) { throw new ArgumentException("not a file identity: '" + key + "'"); }
+        uint serial = Convert.ToUInt32(p[0], 16);
+        long id = Convert.ToInt64(p[1], 16);
+        using (SafeFileHandle v = CreateFileW(hint, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (v.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            ByHandleFileInformation vi;
+            if (!GetFileInformationByHandle(v, out vi)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (vi.VolumeSerial != serial) { throw new Win32Exception(17); }
+            FileIdDescriptor d = new FileIdDescriptor(); d.Size = 24; d.Type = 0; d.FileId = id;
+            using (SafeFileHandle h = OpenFileById(v, ref d, 0, 7, IntPtr.Zero, 0x02000000)) {
+                if (h.IsInvalid) { int e = Marshal.GetLastWin32Error(); if (e == 87 || e == 2 || e == 3) { return false; } throw new Win32Exception(e); }
+                ByHandleFileInformation i;
+                if (!GetFileInformationByHandle(h, out i)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                return i.VolumeSerial == serial;
+            }
+        }
+    }
     // r5 (adversary r5 A1): the path's final path and identity read on a pool thread and given up on after timeoutMs, so a path that stopped answering cannot hold the caller.
     // delayMs is the offline -GuardReadDelay seam (0 in production). false = no answer in time, or the read failed (the path cannot be opened now).
     public static bool LocateWithin(string path, int delayMs, int timeoutMs, out string physical, out string key) {
@@ -696,7 +722,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $owned = [Linq.Enumerable]::Contains([string[]]@($z.dirs), [string]$c.Name, [StringComparer]::OrdinalIgnoreCase)
                 foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $owned = $true } }
                 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a link entry listed and gone before its resolve names nothing (skipped); one still there that will not resolve throws
-                if ($owned) { $phys = Get-ListedPhysicalPath $c.FullName (New-ListedScope -Keep $zoneAt); if ($phys) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $phys; entry = $c.FullName } } }
+                # (r5, adversary d3cff52a A4: every link record carries nested and listedIn, so no StrictMode read of either throws)
+                if ($owned) { $phys = Get-ListedPhysicalPath $c.FullName (New-ListedScope -Keep $zoneAt); if ($phys) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $phys; nested = $false; entry = $c.FullName; listedIn = $null } } }
             }
             # r12 pass 2 (adversary r12 A1'): and a link BELOW an owned directory (quiet\x.job.ps1 -> a spec, or a junction in it) writes through just the same, whatever the target's link count:
             # anything under an owned directory is a runner output, so every reparse point found there is listed with its physical target. A link that cannot be resolved points at nothing.
@@ -710,7 +737,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($top.Count -eq 0) -Entry $(if ($top.Count -gt 0) { $top[0].entry } else { '' })
                 foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -Recurse -Scope $walk | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {   # (VANISHED-NAME-ZONE-1: a folder gone mid-walk is skipped)
                     $target = $(try { Get-PhysicalPath $c.FullName } catch { $null })
-                    if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true; entry = $c.FullName } }
+                    # r5 (adversary d3cff52a A2): listedIn, the record of the folder the link's entry was listed from, so its target's gone check holds that very folder
+                    if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true; entry = $c.FullName; listedIn = $c.listedScope.folder } }
                 }
             }
             $z.linked = $linked
@@ -721,7 +749,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
             # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: an owned directory seen present and gone at its identity names nothing (skipped); a link whose target will not identify is refused
             # unless the link entry itself is gone too (then it names nothing): a link that is still there with no target is a dangling link (fail closed)
             foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp (New-ListedScope -Keep $zoneAt); if ($oid) { $z.ownedIds[$d] = $oid.key } } }
-            foreach ($l in $z.linked) { $lid = Get-ListedIdentity $l.physical (New-ListedScope -Keep $zoneAt -Top $l.physical -Entry $l.entry); $l | Add-Member -NotePropertyName id -NotePropertyValue $(if ($lid) { $lid.key } else { $null }) }
+            # r5 (adversary d3cff52a A2): a nested link's scope names the folder its entry was listed from (held, and still that folder or nothing), not only the zone root
+            foreach ($l in $z.linked) { $lid = Get-ListedIdentity $l.physical (New-ListedScope -Keep $zoneAt -Top $l.physical -Entry $l.entry -Folder $l.listedIn);$l | Add-Member -NotePropertyName id -NotePropertyValue $(if ($lid) { $lid.key } else { $null }) }
             $z.linked = @($z.linked | Where-Object { $_.id })
         }
         # r10 (adversary r10 A1): and a HARD link is a second name for the same file, with its own final path, so the paths differ while the file is the one the runner writes. Compare file
@@ -893,10 +922,24 @@ function Test-ListedGone($ErrorRecord, [string]$Name, $Scope) {
     if ($homeAt) {
         try { $hk = ''; $hp = ''; $held = [VenueLeaseBatchFinalPath]::Hold([IO.Path]::GetFullPath([string]$homeAt.name), [ref]$hk, [ref]$hp) } catch {
             if (-not ((Test-GoneError $_) -and (Test-NothingAtName ([string]$homeAt.name)))) { return $false }
+            # r5 (adversary d3cff52a A1): nothing at the home's name is not yet a home gone: a folder MOVED aside (and put back before the anchor reads below) leaves its name
+            # empty too, and nothing would be held while the anchors read it as there. The home counts as gone only when its identity no longer exists on its volume.
+            if (Test-AnchorStillOnVolume $homeAt) { return $false }
         }
         if ($held -and $homeAt.key -and $hk -cne [string]$homeAt.key) { $held.Dispose(); return $false }
     }
     try { Test-ListedGoneHeld $Name $Scope } finally { if ($held) { $held.Dispose() } }
+}
+
+function Test-AnchorStillOnVolume($Anchor) {
+    # r5 (adversary d3cff52a A1): $true when the folder $Anchor names (its identity, key) still exists somewhere on its volume -- moved or renamed away, not deleted -- or that
+    # cannot be told (no key, no folder above it to reach the volume by, a read that failed): never "gone" on an unknown. $false only when the volume says no such file.
+    if (-not $Anchor.key) { return $true }
+    $at = [IO.Path]::GetFullPath($(if ($Anchor.phys) { [string]$Anchor.phys } else { [string]$Anchor.name }))
+    $hint = [IO.Path]::GetDirectoryName($at)
+    while ($hint -and -not [IO.Directory]::Exists($hint)) { $hint = [IO.Path]::GetDirectoryName($hint) }
+    if (-not $hint) { return $true }
+    try { [VenueLeaseBatchFinalPath]::ExistsById($hint, [string]$Anchor.key) } catch { $true }
 }
 
 function Get-ListedHome([string]$Name, $Scope) {
@@ -1322,7 +1365,7 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
-    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', 'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
+    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', 'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld', 'Test-AnchorStillOnVolume',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)

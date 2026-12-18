@@ -706,7 +706,7 @@ PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenize
 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r2 pass 3 (adversary 3c2c703d A8): the functions Get-RunDirOutputRefusal calls that $script:GuardWorkerFunctions also names. A fixture that
 # builds the runner's guard worker (Invoke-InputGuard copies every listed function into the worker by name) must define them, or the worker cannot be built.
 VANISHED_NAME_WORKER_FUNCTIONS = ("'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', "
-                                  "'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld'")
+                                  "'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld', 'Test-AnchorStillOnVolume'")
 
 
 def psq(value: object) -> str:
@@ -12080,7 +12080,7 @@ class VanishedNameZoneTests(unittest.TestCase):
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
             "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Get-DirectoryAnchor", "New-ListedScope", "New-ListedAnchor", "Get-AnchorState",
-            "Get-HeldListing", "Get-ListedHome", "Test-ListedGoneHeld")
+            "Get-HeldListing", "Get-ListedHome", "Test-ListedGoneHeld", "Test-AnchorStillOnVolume")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12560,7 +12560,8 @@ class VanishedNameZoneTests(unittest.TestCase):
         pre = ("$script:anchorDenied = $false; $anchor5 = ${function:Get-DirectoryAnchor}\n"
                f"$script:sub5 = (& $realPhys '{psq(sub)}').TrimEnd('\\')\n"
                "function Get-DirectoryAnchor([string]$Path) { if ($script:seam.fired -and -not $script:anchorDenied -and [IO.Path]::GetFullPath($Path).TrimEnd('\\') -ieq $script:sub5) {\n"
-               "    $script:anchorDenied = $true; [IO.Directory]::Delete($script:sub5, $true); throw [System.ComponentModel.Win32Exception]::new(5) }; & $anchor5 $Path }\n")
+               # (r5, adversary d3cff52a A5: the held home folder refuses the delete; that sharing failure must not stand in for the injected denial, so the Win32 5 is always thrown)
+               "    $script:anchorDenied = $true; try { [IO.Directory]::Delete($script:sub5, $true) } catch { $script:deleteRefused = $true }; throw [System.ComponentModel.Win32Exception]::new(5) }; & $anchor5 $Path }\n")
         post = "$out | Add-Member anchorDenied $script:anchorDenied\n"
         got = self._run("identity", deep, (deep,), pre=pre, post=post)
         self.assertTrue(got["anchorDenied"], got)
@@ -12618,6 +12619,87 @@ class VanishedNameZoneTests(unittest.TestCase):
         dest = self._run("identity", None, dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
         self.assertTrue(dest["decoyIn"], dest)
         self.assertTrue(dest["why"], f"a decoy that stood in for the absence check let a write into a folder holding an alias: {dest}")
+
+    # ---- r5 (adversary d3cff52a A1, A2)
+
+    def _moved_aside_for_the_gone_check(self, tag: str, restore: bool = True) -> tuple[str, str]:
+        # a `pre` and `post`: right before quiet\alias.json's identity read, quiet is MOVED aside (no decoy: nothing at its name, so its hold fails not-found and nothing is
+        # held); with restore, it is put back at the next anchor read, so every anchor sees the folder listed
+        quiet = self.run_dir / "quiet"
+        saved = self.case / f"saved-{tag}"
+        pre = ("$script:movedOut = $false; $script:restored = $false; $anchor7 = ${function:Get-DirectoryAnchor}\n"
+               "function Get-DirectoryAnchor([string]$Path) { if ($script:movedOut -and -not $script:restored -and $" + ("true" if restore else "false") + ") { $script:restored = $true; "
+               f"[IO.Directory]::Move('{psq(saved)}', '{psq(quiet)}') }}; & $anchor7 $Path }}\n"
+               + self._on_first("identity", "*\\quiet\\alias.json", f"[IO.Directory]::Move('{psq(quiet)}', '{psq(saved)}'); $script:movedOut = $true"))
+        post = "$out | Add-Member movedOut $script:movedOut; $out | Add-Member restored $script:restored\n"
+        return pre, post
+
+    def _put_quiet_back(self, tag: str) -> None:
+        saved = self.case / f"saved-{tag}"
+        if saved.exists():   # the guard refused before any anchor read put it back
+            shutil.move(str(saved), str(self.run_dir / "quiet"))
+
+    def test_r5_a1_a_listed_folder_moved_aside_for_the_gone_check_and_put_back_hides_no_alias(self) -> None:
+        # r5 (adversary d3cff52a A1): quiet holds alias.json, a hard link of the input. At alias.json's identity read quiet is moved aside (not deleted), so the read, quiet's
+        # own hold and both absence checks see nothing, and nothing is held; it is put back before the anchor reads, which see the folder listed. alias.json was skipped as gone:
+        # clear (folder destination: write permitted). A home whose name is empty but whose identity still exists on the volume is moved, not gone: refused. RED on d3cff52a.
+        os.link(self.spec, self.run_dir / "quiet" / "alias.json")
+        pre, post = self._moved_aside_for_the_gone_check("scan")
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["movedOut"], got)
+        self.assertTrue(got["why"], f"a folder moved aside for the gone check and put back hid the alias: {got}")
+        self._put_quiet_back("scan")
+        pre, post = self._moved_aside_for_the_gone_check("dest")
+        dest = self._run("identity", None, dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
+        self.assertTrue(dest["movedOut"], dest)
+        self.assertTrue(dest["why"], f"a folder moved aside for the gone check and put back let a write into a folder holding an alias: {dest}")
+
+    def test_r5_a1_sibling_a_listed_folder_moved_away_for_the_whole_check_is_no_gone_folder(self) -> None:
+        # the same move with no put-back: the folder and the alias in it still exist (elsewhere), so its names are not gone. r4 OPEN (known limit) for the folder a name was
+        # listed from; RED on d3cff52a (skipped as gone: clear).
+        os.link(self.spec, self.run_dir / "quiet" / "alias.json")
+        pre, post = self._moved_aside_for_the_gone_check("away", restore=False)
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["movedOut"], got)
+        self.assertFalse(got["restored"], got)
+        self._assert_unresolved(got)
+
+    def test_r5_a1_contrast_a_listed_folder_deleted_with_its_child_is_still_gone(self) -> None:
+        # the folder deleted, not moved: its identity no longer exists on the volume, so it and alias.json name nothing (skipped), as before
+        quiet = self.run_dir / "quiet"
+        q1 = quiet / "q1.out.txt"
+        self._assert_skipped(self._run("identity", q1, (quiet,)))
+
+    def test_r5_a2_a_subfolder_replaced_before_a_nested_link_target_check_is_a_lost_location(self) -> None:
+        # r5 (adversary d3cff52a A2): a one-name input. quiet\sub\j is a junction to jt. Right before jt's identity read, sub is moved aside, a prepared folder (holding a
+        # junction to the input's folder) put at its name, and jt removed. The gone check of jt was given only the zone root, jt and the entry: the entry is gone from the
+        # prepared sub, so the link was dropped and the prepared folder never checked: clear. The folder the entry was listed from is part of its scope now: another folder
+        # there is a lost location, OUTPUT_ZONE_UNRESOLVED. RED on d3cff52a.
+        (self.case / "spec-second-name.json").unlink()
+        sub = self.run_dir / "quiet" / "sub"
+        jt = self.case / "jt"
+        self._junction(sub / "j", jt)
+        prepared = self.case / "prepared-sub"
+        prepared.mkdir()
+        self._junction(prepared / "new", self.case)
+        ps = (f"[IO.Directory]::Move('{psq(sub)}', '{psq(self.case / 'sub-aside')}'); [IO.Directory]::Move('{psq(prepared)}', '{psq(sub)}'); "
+              f"[IO.Directory]::Delete('{psq(jt)}')")
+        self._assert_unresolved(self._run("identity", None, pre=self._on_first("identity", "*\\jt", ps)))
+
+    def test_r5_a2_contrast_a_nested_link_and_its_target_gone_under_the_same_subfolder_is_skipped(self) -> None:
+        # the same junction, but the entry and its target both removed while sub stays the folder listed: they name nothing (skipped)
+        (self.case / "spec-second-name.json").unlink()
+        sub = self.run_dir / "quiet" / "sub"
+        jt = self.case / "jt"
+        self._junction(sub / "j", jt)
+        ps = f"[IO.Directory]::Delete('{psq(sub / 'j')}'); [IO.Directory]::Delete('{psq(jt)}')"
+        self._assert_skipped(self._run("identity", None, pre=self._on_first("identity", "*\\jt", ps)))
+
+    def test_r5_a4_a_healthy_owned_junction_under_strict_mode_is_inspected(self) -> None:
+        # r5 (adversary d3cff52a A4, advisory, base same): quiet is a healthy junction and the input has a second name, so the hard-link scan reads `nested` off quiet's link record,
+        # which the top-level record lacked: under Set-StrictMode -Version 2.0 that threw, OUTPUT_ZONE_UNRESOLVED for a readable, unrelated tree. RED on d3cff52a.
+        self._quiet_as_junction()
+        self._assert_skipped(self._run("identity", None, pre="Set-StrictMode -Version 2.0\n"))
 
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
